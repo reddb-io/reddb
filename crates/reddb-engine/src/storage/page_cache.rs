@@ -19,6 +19,7 @@
 //! - "SIEVE is Simpler than LRU" (NSDI '24)
 
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -56,10 +57,51 @@ static SCAN_RING_BULK_WRITE_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SCAN_RING_RECYCLED_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SCAN_RING_PROTECTED_HOT_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-static BORROWED_PAGE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static BORROWED_PAGE_BYTES_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
-static BORROWED_PAGE_MISS_FALLBACKS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static OWNED_PAGE_CLONE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Number of 128-byte-padded thread-striped counters for process-wide borrowed
+/// and owned page-hit telemetry (`64` on 64-bit servers to eliminate cross-core
+/// MESI cache-line bouncing across 8–64 workers; `1` on 32-bit embedded builds).
+#[cfg(target_pointer_width = "64")]
+const GLOBAL_PAGE_HIT_STRIPES_COUNT: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const GLOBAL_PAGE_HIT_STRIPES_COUNT: usize = 1;
+
+static NEXT_GLOBAL_PAGE_HIT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn current_global_page_hit_stripe() -> usize {
+    if GLOBAL_PAGE_HIT_STRIPES_COUNT == 1 {
+        0
+    } else {
+        thread_local! {
+            static STRIPE: usize = NEXT_GLOBAL_PAGE_HIT_STRIPE
+                .fetch_add(1, Ordering::Relaxed)
+                & (GLOBAL_PAGE_HIT_STRIPES_COUNT - 1);
+        }
+        STRIPE.with(|&idx| idx)
+    }
+}
+
+#[repr(align(128))]
+struct GlobalPageHitStripe {
+    borrowed_hits: AtomicU64,
+    borrowed_bytes_saved: AtomicU64,
+    borrowed_miss_fallbacks: AtomicU64,
+    owned_clone_hits: AtomicU64,
+}
+
+impl GlobalPageHitStripe {
+    const fn new() -> Self {
+        Self {
+            borrowed_hits: AtomicU64::new(0),
+            borrowed_bytes_saved: AtomicU64::new(0),
+            borrowed_miss_fallbacks: AtomicU64::new(0),
+            owned_clone_hits: AtomicU64::new(0),
+        }
+    }
+}
+
+static GLOBAL_PAGE_HIT_STRIPES: [GlobalPageHitStripe; GLOBAL_PAGE_HIT_STRIPES_COUNT] =
+    [const { GlobalPageHitStripe::new() }; GLOBAL_PAGE_HIT_STRIPES_COUNT];
 
 #[inline]
 fn parse_scan_ring_disabled_flag(raw: &str) -> bool {
@@ -116,28 +158,46 @@ pub struct BorrowedPageStatsSnapshot {
 
 /// Return cumulative process-wide borrowed page hit counters.
 pub fn borrowed_page_stats_snapshot() -> BorrowedPageStatsSnapshot {
+    let mut borrowed_hits_total = 0u64;
+    let mut bytes_clone_avoided_total = 0u64;
+    let mut miss_fallbacks_total = 0u64;
+    for stripe in &GLOBAL_PAGE_HIT_STRIPES {
+        borrowed_hits_total =
+            borrowed_hits_total.saturating_add(stripe.borrowed_hits.load(Ordering::Relaxed));
+        bytes_clone_avoided_total = bytes_clone_avoided_total
+            .saturating_add(stripe.borrowed_bytes_saved.load(Ordering::Relaxed));
+        miss_fallbacks_total = miss_fallbacks_total
+            .saturating_add(stripe.borrowed_miss_fallbacks.load(Ordering::Relaxed));
+    }
     BorrowedPageStatsSnapshot {
         enabled: borrowed_page_hits_enabled(),
-        borrowed_hits_total: BORROWED_PAGE_HITS_TOTAL.load(Ordering::Relaxed),
-        bytes_clone_avoided_total: BORROWED_PAGE_BYTES_SAVED_TOTAL.load(Ordering::Relaxed),
-        miss_fallbacks_total: BORROWED_PAGE_MISS_FALLBACKS_TOTAL.load(Ordering::Relaxed),
+        borrowed_hits_total,
+        bytes_clone_avoided_total,
+        miss_fallbacks_total,
     }
 }
 
 #[inline]
 pub(crate) fn record_borrowed_page_hit(page_bytes: u64) {
-    BORROWED_PAGE_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
-    BORROWED_PAGE_BYTES_SAVED_TOTAL.fetch_add(page_bytes, Ordering::Relaxed);
+    let stripe = &GLOBAL_PAGE_HIT_STRIPES[current_global_page_hit_stripe()];
+    stripe.borrowed_hits.fetch_add(1, Ordering::Relaxed);
+    stripe
+        .borrowed_bytes_saved
+        .fetch_add(page_bytes, Ordering::Relaxed);
 }
 
 #[inline]
 pub(crate) fn record_borrowed_page_miss_fallback() {
-    BORROWED_PAGE_MISS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    GLOBAL_PAGE_HIT_STRIPES[current_global_page_hit_stripe()]
+        .borrowed_miss_fallbacks
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
 pub(crate) fn record_owned_page_clone_hit() {
-    OWNED_PAGE_CLONE_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    GLOBAL_PAGE_HIT_STRIPES[current_global_page_hit_stripe()]
+        .owned_clone_hits
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Cumulative count of resident `PageCache` hits that materialized an owned
@@ -146,7 +206,11 @@ pub(crate) fn record_owned_page_clone_hit() {
 /// recovery overlays, and cold I/O misses.
 #[inline]
 pub fn owned_page_clone_hits_total() -> u64 {
-    OWNED_PAGE_CLONE_HITS_TOTAL.load(Ordering::Relaxed)
+    let mut total = 0u64;
+    for stripe in &GLOBAL_PAGE_HIT_STRIPES {
+        total = total.saturating_add(stripe.owned_clone_hits.load(Ordering::Relaxed));
+    }
+    total
 }
 
 /// Returns `true` when `REDDB_DISABLE_SCAN_RING_STRATEGY` is set to a truthy
@@ -355,27 +419,114 @@ enum RingEvictOutcome {
     Evicted(Option<Box<Page>>),
 }
 
-/// Cache-line-isolated (`128 B`) `RwLock` preventing false sharing between
-/// `index`, `entries`, and structural locks across x86 adjacent-line prefetch
-/// pairs and ARM64 128 B coherency granules.
+/// Number of 128-byte-padded reader lock slots inside [`PaddedRwLock`] (`16`
+/// on 64-bit servers so 8–64 concurrent point-read threads hitting the same
+/// B-tree root shard never bounce a shared `RwLock` word; `1` on 32-bit
+/// embedded/ESP32 `nano` builds).
+#[cfg(target_pointer_width = "64")]
+const READER_LOCK_SLOTS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const READER_LOCK_SLOTS: usize = 1;
+
+static NEXT_READER_LOCK_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn current_reader_lock_slot() -> usize {
+    if READER_LOCK_SLOTS == 1 {
+        0
+    } else {
+        thread_local! {
+            static SLOT: usize =
+                NEXT_READER_LOCK_SLOT.fetch_add(1, Ordering::Relaxed) & (READER_LOCK_SLOTS - 1);
+        }
+        SLOT.with(|&idx| idx)
+    }
+}
+
 #[repr(align(128))]
-struct PaddedRwLock<T>(RwLock<T>);
+struct PaddedReadSlot(RwLock<()>);
+
+/// Reader-sharded, cache-line-isolated (`128 B`) `RwLock` preventing MESI
+/// coherence bouncing across concurrent readers even when all threads hit the
+/// exact same hot B-tree root page shard (`M-14`).
+///
+/// Readers take only their thread-assigned slot's fair `.read()` guard (zero
+/// cross-core invalidations and no writer starvation); writers take all slots
+/// in strict ascending order `0..READER_LOCK_SLOTS` (deadlock-free, strictly
+/// mutually exclusive).
+#[repr(align(128))]
+struct PaddedRwLock<T> {
+    slots: [PaddedReadSlot; READER_LOCK_SLOTS],
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: Shared `&T` access is synchronized by any per-slot read guard;
+// exclusive `&mut T` access holds every slot's write guard simultaneously.
+unsafe impl<T: Send> Send for PaddedRwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for PaddedRwLock<T> {}
+
+struct PaddedRwLockReadGuard<'a, T> {
+    _guard: RwLockReadGuard<'a, ()>,
+    data: &'a T,
+}
+
+impl<T> std::ops::Deref for PaddedRwLockReadGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+struct PaddedRwLockWriteGuard<'a, T> {
+    _guards: [RwLockWriteGuard<'a, ()>; READER_LOCK_SLOTS],
+    data: &'a mut T,
+}
+
+impl<T> std::ops::Deref for PaddedRwLockWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+impl<T> std::ops::DerefMut for PaddedRwLockWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.data
+    }
+}
 
 impl<T> PaddedRwLock<T> {
     #[inline]
     fn new(value: T) -> Self {
-        Self(RwLock::new(value))
+        Self {
+            slots: std::array::from_fn(|_| PaddedReadSlot(RwLock::new(()))),
+            data: UnsafeCell::new(value),
+        }
     }
 }
 
 #[inline]
-fn cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> RwLockReadGuard<'a, T> {
-    lock.0.read()
+fn cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> PaddedRwLockReadGuard<'a, T> {
+    let guard = lock.slots[current_reader_lock_slot()].0.read();
+    // SAFETY: Holding any slot's read guard excludes all writers.
+    PaddedRwLockReadGuard {
+        _guard: guard,
+        data: unsafe { &*lock.data.get() },
+    }
 }
 
 #[inline]
-fn cache_write<'a, T>(lock: &'a PaddedRwLock<T>) -> RwLockWriteGuard<'a, T> {
-    lock.0.write()
+fn cache_write<'a, T>(lock: &'a PaddedRwLock<T>) -> PaddedRwLockWriteGuard<'a, T> {
+    let guards = std::array::from_fn(|i| lock.slots[i].0.write());
+    // SAFETY: Holding all slot write guards in ascending order guarantees
+    // exclusive access against all readers and all other writers.
+    PaddedRwLockWriteGuard {
+        _guards: guards,
+        data: unsafe { &mut *lock.data.get() },
+    }
 }
 
 #[inline]
@@ -809,27 +960,14 @@ impl CacheStats {
     }
 }
 
-/// Number of thread-striped hit/miss counter lanes per shard (`8` on 64-bit
+/// Number of thread-striped hit/miss counter lanes per shard (`16` on 64-bit
 /// servers to eliminate `stats.hits` cache-line bouncing even on a single hot
-/// B-tree root page; `1` on 32-bit embedded/ESP32 `nano` builds).
-#[cfg(target_pointer_width = "64")]
-const STAT_STRIPES: usize = 8;
-#[cfg(not(target_pointer_width = "64"))]
-const STAT_STRIPES: usize = 1;
-
-static NEXT_STAT_THREAD_STRIPE: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    static STAT_THREAD_STRIPE: usize = NEXT_STAT_THREAD_STRIPE.fetch_add(1, Ordering::Relaxed) & (STAT_STRIPES - 1);
-}
+/// B-tree root page across 16+ threads; `1` on 32-bit embedded/ESP32 `nano`).
+const STAT_STRIPES: usize = READER_LOCK_SLOTS;
 
 #[inline]
 fn current_stat_stripe() -> usize {
-    if STAT_STRIPES == 1 {
-        0
-    } else {
-        STAT_THREAD_STRIPE.with(|&idx| idx)
-    }
+    current_reader_lock_slot()
 }
 
 #[repr(align(128))]
@@ -4102,5 +4240,40 @@ mod tests {
         assert!(cold.contains(10));
         assert!(cold.contains(11));
         assert_eq!(cold.stats().evictions, 0);
+    }
+
+    #[test]
+    fn m14_reader_sharded_page_cache_and_striped_global_counters() {
+        let cache = std::sync::Arc::new(PageCache::new(64));
+        let mut root = make_page(42);
+        root.set_lsn(777);
+        cache.insert(42, root);
+
+        let before = borrowed_page_stats_snapshot();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let c = std::sync::Arc::clone(&cache);
+                std::thread::Builder::new()
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || {
+                        for _ in 0..2_000 {
+                            let lsn = c.with_page(42, Page::lsn).expect("hot root hit");
+                            assert_eq!(lsn, 777);
+                            record_borrowed_page_hit(PAGE_SIZE as u64);
+                        }
+                    })
+                    .expect("spawn cache reader")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("cache reader");
+        }
+        let after = borrowed_page_stats_snapshot();
+        assert_eq!(cache.stats().hits, 16_000);
+        assert!(after.borrowed_hits_total >= before.borrowed_hits_total + 16_000);
+        assert!(
+            after.bytes_clone_avoided_total
+                >= before.bytes_clone_avoided_total + 16_000 * (PAGE_SIZE as u64)
+        );
     }
 }

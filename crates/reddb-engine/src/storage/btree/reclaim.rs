@@ -12,7 +12,7 @@ impl<P: PageStore> BTree<P> {
         Ok(Self {
             retirement_pin: Arc::clone(&self.retirement_pin),
             pager: Arc::new(pager),
-            root_page_id: RwLock::new(self.root_page_id()),
+            root_page_id: AtomicU32::new(self.root_page_id()),
             rightmost_leaf: RwLock::new(None),
             writer: parking_lot::ReentrantMutex::new(()),
         })

@@ -2,25 +2,138 @@
 //! A host publishes the sealed root with its data root after syncing both.
 use super::*;
 use reddb_file::page_proof::{self, PageProofRoot, PageReference, PROOF_LEVEL_MAX};
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::OnceLock;
+
+/// Number of 128-byte-padded reader lock slots protecting `TreePageStore::proof`.
+/// Eliminates cross-core MESI cache-line bouncing across concurrent point readers
+/// on 64-bit servers while keeping 32-bit / embedded builds single-slot (`M-14`).
+#[cfg(target_pointer_width = "64")]
+const PROOF_LOCK_SLOTS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const PROOF_LOCK_SLOTS: usize = 1;
+
+static NEXT_PROOF_LOCK_THREAD_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn proof_lock_thread_slot() -> usize {
+    if PROOF_LOCK_SLOTS == 1 {
+        0
+    } else {
+        thread_local! {
+            static SLOT: usize = NEXT_PROOF_LOCK_THREAD_SLOT
+                .fetch_add(1, AtomicOrdering::Relaxed)
+                & (PROOF_LOCK_SLOTS - 1);
+        }
+        SLOT.with(|&slot| slot)
+    }
+}
+
+#[repr(align(128))]
+struct PaddedProofLockSlot(parking_lot::RwLock<()>);
+
+/// Reader-sharded `RwLock` for `ProofState`. Readers only touch their own
+/// thread-assigned 128-byte cache line via fair `read()` (zero cross-core
+/// bouncing and no writer starvation); writers acquire all slots in strict
+/// ascending order `0..PROOF_LOCK_SLOTS` (deadlock-free, mutually exclusive).
+struct ProofRwLock<T> {
+    slots: [PaddedProofLockSlot; PROOF_LOCK_SLOTS],
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: Shared `&T` access is guarded by any per-slot read guard; exclusive
+// `&mut T` access holds every slot's write guard simultaneously.
+unsafe impl<T: Send> Send for ProofRwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for ProofRwLock<T> {}
+
+struct ProofRwLockReadGuard<'a, T> {
+    _guard: parking_lot::RwLockReadGuard<'a, ()>,
+    data: &'a T,
+}
+
+impl<T> std::ops::Deref for ProofRwLockReadGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+struct ProofRwLockWriteGuard<'a, T> {
+    _guards: [parking_lot::RwLockWriteGuard<'a, ()>; PROOF_LOCK_SLOTS],
+    data: &'a mut T,
+}
+
+impl<T> std::ops::Deref for ProofRwLockWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+impl<T> std::ops::DerefMut for ProofRwLockWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.data
+    }
+}
+
+impl<T> ProofRwLock<T> {
+    fn new(value: T) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| PaddedProofLockSlot(parking_lot::RwLock::new(()))),
+            data: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> ProofRwLockReadGuard<'_, T> {
+        let guard = self.slots[proof_lock_thread_slot()].0.read();
+        // SAFETY: Holding any slot's read guard excludes all writers.
+        ProofRwLockReadGuard {
+            _guard: guard,
+            data: unsafe { &*self.data.get() },
+        }
+    }
+
+    #[inline]
+    fn write(&self) -> ProofRwLockWriteGuard<'_, T> {
+        let guards = std::array::from_fn(|i| self.slots[i].0.write());
+        // SAFETY: Holding all slot write guards in ascending order guarantees
+        // exclusive access against all readers and all other writers.
+        ProofRwLockWriteGuard {
+            _guards: guards,
+            data: unsafe { &mut *self.data.get() },
+        }
+    }
+}
 
 pub(super) struct TreePageStore<P: PageStore> {
     inner: Arc<P>,
-    proof: Option<parking_lot::RwLock<ProofState>>,
+    proof: Option<ProofRwLock<ProofState>>,
     failed: AtomicBool,
 }
 
 struct KnownDigests {
     current: HashMap<u32, [u8; 32]>,
     prev: HashMap<u32, [u8; 32]>,
+    gen_max: usize,
 }
 
 impl KnownDigests {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_gen_max(KNOWN_DIGESTS_GEN_MAX)
+    }
+
+    fn with_gen_max(gen_max: usize) -> Self {
         Self {
             current: HashMap::new(),
             prev: HashMap::new(),
+            gen_max: gen_max.max(1),
         }
     }
 
@@ -36,7 +149,7 @@ impl KnownDigests {
     }
 
     fn insert(&mut self, page_id: u32, digest: [u8; 32]) {
-        if self.current.len() >= KNOWN_DIGESTS_GEN_MAX && !self.current.contains_key(&page_id) {
+        if self.current.len() >= self.gen_max && !self.current.contains_key(&page_id) {
             // O(1) 2-generation rotation: no O(N) retain scan and no cliff-wipe.
             self.prev = std::mem::take(&mut self.current);
         }
@@ -49,22 +162,134 @@ impl KnownDigests {
     }
 }
 
+/// Number of cache-line-isolated `KnownDigests` shards per B-tree (`32` on
+/// 64-bit servers so leaf-digest lookups scale linearly across cores with
+/// read-lock-first hits; `1` on 32-bit embedded builds).
+#[cfg(target_pointer_width = "64")]
+const KNOWN_DIGEST_SHARDS: usize = 32;
+#[cfg(not(target_pointer_width = "64"))]
+const KNOWN_DIGEST_SHARDS: usize = 1;
+
+/// Per-shard generation cap (`current` + `prev` <= `2 * SHARD_GEN_MAX`).
+/// On 64-bit servers this scales lazily up to 65,536 known leaf digests per
+/// tree (~2.6 MiB worst case at 1 GiB table size, 0 heap bytes when unused),
+/// preventing 4-level proof-tree walks on large published tables.
+#[cfg(target_pointer_width = "64")]
+const SHARD_KNOWN_DIGESTS_GEN_MAX: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const SHARD_KNOWN_DIGESTS_GEN_MAX: usize = KNOWN_DIGESTS_GEN_MAX;
+
+/// Number of lock-free direct-mapped `OnceLock` hot digest slots per sealed
+/// `ProofState` (`16` on 64-bit servers so the B-tree root and top interior
+/// pages resolve with ZERO locks and ZERO atomic RMWs across all cores).
+#[cfg(target_pointer_width = "64")]
+const HOT_DIGEST_SLOTS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const HOT_DIGEST_SLOTS: usize = 1;
+
+#[inline]
+fn known_digest_shard_index(page_id: u32) -> usize {
+    if KNOWN_DIGEST_SHARDS == 1 {
+        0
+    } else {
+        ((page_id as usize).wrapping_mul(0x9E37_79B9) >> 27) & (KNOWN_DIGEST_SHARDS - 1)
+    }
+}
+
+#[inline]
+fn hot_digest_slot_index(page_id: u32) -> usize {
+    if HOT_DIGEST_SLOTS == 1 {
+        0
+    } else {
+        ((page_id as usize).wrapping_mul(0x9E37_79B9) >> 28) & (HOT_DIGEST_SLOTS - 1)
+    }
+}
+
+#[repr(align(128))]
+struct KnownDigestsShard(parking_lot::RwLock<KnownDigests>);
+
+struct ShardedKnownDigests {
+    shards: [KnownDigestsShard; KNOWN_DIGEST_SHARDS],
+}
+
+impl ShardedKnownDigests {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                KnownDigestsShard(parking_lot::RwLock::new(KnownDigests::with_gen_max(
+                    SHARD_KNOWN_DIGESTS_GEN_MAX,
+                )))
+            }),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, page_id: u32) -> &parking_lot::RwLock<KnownDigests> {
+        &self.shards[known_digest_shard_index(page_id)].0
+    }
+
+    #[inline]
+    fn shard_mut(&mut self, page_id: u32) -> &mut KnownDigests {
+        self.shards[known_digest_shard_index(page_id)].0.get_mut()
+    }
+
+    /// Read-lock-first lookup: hot hits in `current` take ONLY a shared read
+    /// lock with zero writes. Falls back to a write lock solely to promote a
+    /// hit from `prev` into `current`.
+    #[inline]
+    fn get(&self, page_id: u32) -> Option<[u8; 32]> {
+        let shard = self.shard(page_id);
+        {
+            let guard = shard.read();
+            if let Some(&digest) = guard.current.get(&page_id) {
+                return Some(digest);
+            }
+            if !guard.prev.contains_key(&page_id) {
+                return None;
+            }
+        }
+        shard.write().get(page_id)
+    }
+
+    #[inline]
+    fn insert(&self, page_id: u32, digest: [u8; 32]) {
+        self.shard(page_id).write().insert(page_id, digest);
+    }
+
+    #[inline]
+    fn insert_mut(&mut self, page_id: u32, digest: [u8; 32]) {
+        self.shard_mut(page_id).insert(page_id, digest);
+    }
+
+    #[inline]
+    fn remove_mut(&mut self, page_id: u32) {
+        self.shard_mut(page_id).remove(page_id);
+    }
+}
+
 struct ProofState {
     root: PageProofRoot,
     sealed: bool,
-    /// Digests this state has already proven or set, by page. Without it every
-    /// page access walked the four proof levels again, copying and hashing a
-    /// node at each, and that was most of the cost of a tree operation.
-    known: parking_lot::Mutex<KnownDigests>,
+    /// Lock-free direct-mapped cache of proven digests for sealed trees
+    /// (typically populated first by the B-tree root and top interior pages).
+    /// Cleared unconditionally under `&mut self` on `begin_mutation` / `set`
+    /// so mutable trees never serve stale digests.
+    hot_slots: [OnceLock<(u32, [u8; 32])>; HOT_DIGEST_SLOTS],
+    /// Digests this state has already proven or set, sharded across 32
+    /// cache-line-isolated `RwLock<KnownDigests>` lanes. Without it every page
+    /// access walked the four proof levels again.
+    known: ShardedKnownDigests,
     /// Entries set since the proof nodes were last written. A page rewritten
     /// many times in one generation reaches its node once, and entries that
     /// share a node rewrite it together. Empty whenever the state is sealed.
     pending: BTreeMap<u32, [u8; 32]>,
 }
 
-/// Digests remembered per tree: its interior pages and its recent leaves.
+/// Digests remembered per tree on 32-bit/embedded builds and unit tests.
+#[cfg(any(test, not(target_pointer_width = "64")))]
 const KNOWN_DIGESTS_MAX: usize = 2048;
 /// Per-generation cap (`current` + `prev` stays strictly `<= KNOWN_DIGESTS_MAX`).
+#[cfg(any(test, not(target_pointer_width = "64")))]
 const KNOWN_DIGESTS_GEN_MAX: usize = KNOWN_DIGESTS_MAX / 2;
 /// Entries held back from the proof nodes before they are written anyway.
 const PENDING_ENTRIES_MAX: usize = 4096;
@@ -87,7 +312,7 @@ fn read_node<P: PageStore>(
     let node_generation = page_proof::node_generation(page.content(), level, prefix);
     if page.page_id() != reference.page_id
         || page.page_type()? != PageType::NativeMeta
-        || page_proof::page_digest(page.as_bytes()) != reference.digest
+        || page.image_digest() != reference.digest
         || node_generation.is_none_or(|value| value > generation)
     {
         return Err(invalid(reference.page_id, "unexpected proof node image"));
@@ -108,11 +333,23 @@ fn read_entry<P: PageStore>(
     generation: u64,
     index: usize,
 ) -> Result<[u8; page_proof::PROOF_REFERENCE_BYTES], PagerError> {
-    let page = read_node(pager, reference, level, prefix, generation)?;
-    let entry = &page.content()[page_proof::entry_range(level, index)];
-    let mut result = [0; page_proof::PROOF_REFERENCE_BYTES];
-    result[..entry.len()].copy_from_slice(entry);
-    Ok(result)
+    if reference.page_id == 0 {
+        return Err(invalid(0, "missing proof node"));
+    }
+    pager.with_read_page(reference.page_id, |page| {
+        let node_generation = page_proof::node_generation(page.content(), level, prefix);
+        if page.page_id() != reference.page_id
+            || page.page_type()? != PageType::NativeMeta
+            || page.image_digest() != reference.digest
+            || node_generation.is_none_or(|value| value > generation)
+        {
+            return Err(invalid(reference.page_id, "unexpected proof node image"));
+        }
+        let entry = &page.content()[page_proof::entry_range(level, index)];
+        let mut result = [0; page_proof::PROOF_REFERENCE_BYTES];
+        result[..entry.len()].copy_from_slice(entry);
+        Ok(result)
+    })?
 }
 
 fn expected_digest<P: PageStore>(
@@ -148,7 +385,7 @@ fn verified_page<P: PageStore>(
     page_id: u32,
 ) -> Result<Page, PagerError> {
     let page = pager.read_page(page_id)?;
-    if page.page_id() != page_id || page_proof::page_digest(page.as_bytes()) != expected {
+    if page.page_id() != page_id || page.image_digest() != expected {
         return Err(invalid(
             page_id,
             "page image differs from its published generation",
@@ -164,7 +401,7 @@ fn verified_page_with_strategy<P: PageStore>(
     strategy: &mut RingBufferContext,
 ) -> Result<Page, PagerError> {
     let page = pager.read_page_with_strategy(page_id, strategy)?;
-    if page.page_id() != page_id || page_proof::page_digest(page.as_bytes()) != expected {
+    if page.page_id() != page_id || page.image_digest() != expected {
         return Err(invalid(
             page_id,
             "page image differs from its published generation",
@@ -207,7 +444,7 @@ fn replace_entries<'a, P: PageStore>(
     page.update_checksum();
     let next = PageReference {
         page_id: page.page_id(),
-        digest: page_proof::page_digest(page.as_bytes()),
+        digest: page.image_digest(),
     };
     pager.write_page(next.page_id, page)?;
     if copied {
@@ -266,6 +503,12 @@ fn update_path<P: PageStore>(
 }
 
 impl ProofState {
+    fn clear_hot_slots(&mut self) {
+        for slot in &mut self.hot_slots {
+            let _ = slot.take();
+        }
+    }
+
     fn begin_mutation(&mut self) -> Result<(), PagerError> {
         if self.sealed {
             self.root.generation = self
@@ -274,6 +517,7 @@ impl ProofState {
                 .checked_add(1)
                 .ok_or_else(|| invalid(self.root.reference.page_id, "generation exhausted"))?;
             self.sealed = false;
+            self.clear_hot_slots();
         }
         Ok(())
     }
@@ -282,15 +526,28 @@ impl ProofState {
         Self {
             root,
             sealed: true,
-            known: parking_lot::Mutex::new(KnownDigests::new()),
+            hot_slots: std::array::from_fn(|_| OnceLock::new()),
+            known: ShardedKnownDigests::new(),
             pending: BTreeMap::new(),
         }
     }
 
-    /// The digest the proof holds for a page: remembered, set and not yet
-    /// written to its node, or read from the nodes.
+    /// The digest the proof holds for a page: lock-free hot slot (root/interior
+    /// pages on sealed trees), sharded read-lock-first known cache, pending
+    /// uncommitted writes, or verified 4-level proof-tree lookup.
     fn expected<P: PageStore>(&self, pager: &P, page_id: u32) -> Result<[u8; 32], PagerError> {
-        if let Some(digest) = self.known.lock().get(page_id) {
+        let hot_idx = hot_digest_slot_index(page_id);
+        if self.sealed {
+            if let Some(&(cached_id, digest)) = self.hot_slots[hot_idx].get() {
+                if cached_id == page_id {
+                    return Ok(digest);
+                }
+            }
+        }
+        if let Some(digest) = self.known.get(page_id) {
+            if self.sealed && self.hot_slots[hot_idx].get().is_none() {
+                let _ = self.hot_slots[hot_idx].set((page_id, digest));
+            }
             return Ok(digest);
         }
         let digest = match self.pending.get(&page_id) {
@@ -300,7 +557,10 @@ impl ProofState {
             Some(digest) => *digest,
             None => expected_digest(pager, self.root, page_id)?,
         };
-        self.known.lock().insert(page_id, digest);
+        self.known.insert(page_id, digest);
+        if self.sealed && self.hot_slots[hot_idx].get().is_none() {
+            let _ = self.hot_slots[hot_idx].set((page_id, digest));
+        }
         Ok(digest)
     }
 
@@ -331,7 +591,7 @@ impl ProofState {
     {
         let expected = self.expected(pager, page_id)?;
         pager.with_read_page(page_id, |page| {
-            if page.page_id() != page_id || page_proof::page_digest(page.as_bytes()) != expected {
+            if page.page_id() != page_id || page.image_digest() != expected {
                 return Err(invalid(
                     page_id,
                     "page image differs from its published generation",
@@ -352,11 +612,10 @@ impl ProofState {
         digest: [u8; 32],
     ) -> Result<(), PagerError> {
         self.begin_mutation()?;
-        let known = self.known.get_mut();
         if digest == [0; 32] {
-            known.remove(page_id);
+            self.known.remove_mut(page_id);
         } else {
-            known.insert(page_id, digest);
+            self.known.insert_mut(page_id, digest);
         }
         self.pending.insert(page_id, digest);
         if self.pending.len() >= PENDING_ENTRIES_MAX {
@@ -404,7 +663,7 @@ impl<P: PageStore> TreePageStore<P> {
         inner.enable_deferred_reclamation()?;
         Ok(Self {
             inner,
-            proof: Some(parking_lot::RwLock::new(ProofState::new(root))),
+            proof: Some(ProofRwLock::new(ProofState::new(root))),
             failed: AtomicBool::new(false),
         })
     }
@@ -422,11 +681,7 @@ impl<P: PageStore> TreePageStore<P> {
                     return Err(invalid(id, "legacy preparation found a misdirected page"));
                 }
                 page.verify_checksum()?;
-                state.set(
-                    self.inner.as_ref(),
-                    id,
-                    page_proof::page_digest(page.as_bytes()),
-                )?;
+                state.set(self.inner.as_ref(), id, page.image_digest())?;
             }
             state.write_pending(self.inner.as_ref())?;
             state.sealed = true;
@@ -710,7 +965,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
                 return Err(invalid(page_id, "write address mismatch"));
             }
             page.update_checksum();
-            let digest = page_proof::page_digest(page.as_bytes());
+            let digest = page.image_digest();
             self.inner.write_page(page_id, page)?;
             state.set(self.inner.as_ref(), page_id, digest)
         })();
@@ -735,7 +990,7 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
                 return Err(invalid(page_id, "write address mismatch"));
             }
             page.update_checksum();
-            let digest = page_proof::page_digest(page.as_bytes());
+            let digest = page.image_digest();
             self.inner
                 .write_page_with_strategy(page_id, page, strategy)?;
             state.set(self.inner.as_ref(), page_id, digest)
@@ -753,12 +1008,9 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         let result = (|| {
             let mut page = self.inner.allocate_page(kind)?;
             page.update_checksum();
+            let digest = page.image_digest();
             self.inner.write_page(page.page_id(), page.clone())?;
-            state.set(
-                self.inner.as_ref(),
-                page.page_id(),
-                page_proof::page_digest(page.as_bytes()),
-            )?;
+            state.set(self.inner.as_ref(), page.page_id(), digest)?;
             Ok(page)
         })();
         self.finish(result)
@@ -968,5 +1220,191 @@ mod tests {
         assert!(cache.current.len() + cache.prev.len() <= KNOWN_DIGESTS_MAX);
         cache.remove(1);
         assert_eq!(cache.get(1), None);
+    }
+
+    #[test]
+    fn tampered_page_image_rejected_even_after_hot_digest_and_slot_cache() {
+        let pages = Arc::new(Pages::default());
+        let live = store(&pages, PageProofRoot::default());
+        let id = leaf(&live);
+        rewrite(&live, id, 0x33);
+        let root = live.seal().expect("seal").expect("proof");
+
+        // Warm both `Page::image_digest()` and `ProofState::hot_slots` + `ShardedKnownDigests`.
+        let sealed = store(&pages, root);
+        for _ in 0..4 {
+            let b = sealed
+                .with_read_page(id, |p| p.content()[0])
+                .expect("warm verified borrowed read");
+            assert_eq!(b, 0x33);
+        }
+
+        // 1. Mutate the cached page in place via `as_bytes_mut` (1-bit flip)
+        //    without updating the proof: `invalidate_digest` must catch it.
+        {
+            let mut map = pages.pages.lock().expect("pages");
+            map.get_mut(&id).expect("stored page").as_bytes_mut()[256] ^= 0x01;
+        }
+        assert!(
+            sealed.with_read_page(id, |p| p.content()[0]).is_err(),
+            "single-bit tampered page must fail borrowed proof verification"
+        );
+
+        // 2. Freshly deserialized tampered on-disk bytes (`Page::from_bytes`)
+        //    on a clean sealed store must also fail immediately.
+        let sealed_disk = store(&pages, root);
+        {
+            let mut map = pages.pages.lock().expect("pages");
+            let mut raw = *map.get(&id).expect("stored page").as_bytes();
+            raw[256] ^= 0x01; // restore
+            raw[512] ^= 0x04; // flip a different bit in a fresh byte array
+            map.insert(id, Page::from_bytes(raw));
+        }
+        assert!(
+            sealed_disk.read_page(id).is_err(),
+            "tampered disk bytes must fail proof verification"
+        );
+
+        // 3. Mutating a sealed tree clears `hot_slots` (`begin_mutation`) so
+        //    stale pre-mutation images are rejected and the new image verifies.
+        {
+            let mut map = pages.pages.lock().expect("pages");
+            map.get_mut(&id).expect("stored page").as_bytes_mut()[512] ^= 0x04;
+        }
+        let live2 = store(&pages, root);
+        assert_eq!(
+            live2
+                .with_read_page(id, |p| p.content()[0])
+                .expect("populate hot_slot"),
+            0x33
+        );
+        let pre_mutation = pages.read_page(id).expect("pre-mutation image");
+        rewrite(&live2, id, 0x77);
+        assert_eq!(
+            live2
+                .with_read_page(id, |p| p.content()[0])
+                .expect("post-mutation image"),
+            0x77
+        );
+        pages.pages.lock().expect("pages").insert(id, pre_mutation);
+        assert!(
+            live2.with_read_page(id, |p| p.content()[0]).is_err(),
+            "stale pre-mutation image must be rejected after hot_slots invalidation"
+        );
+    }
+
+    #[test]
+    fn sharded_known_digests_promotes_hot_entries_and_bounds_per_shard() {
+        let cache = ShardedKnownDigests::new();
+        let target_id = 42u32;
+        let target_shard = known_digest_shard_index(target_id);
+        let hot_digest = [0xCC; 32];
+        cache.insert(target_id, hot_digest);
+
+        // Find other page IDs that hash to the exact same shard and roll two
+        // generations through that shard.
+        let mut same_shard_ids = Vec::new();
+        let mut candidate = 100u32;
+        while same_shard_ids.len() < SHARD_KNOWN_DIGESTS_GEN_MAX * 2 + 20 {
+            if known_digest_shard_index(candidate) == target_shard {
+                same_shard_ids.push(candidate);
+            }
+            candidate += 1;
+        }
+
+        for &id in &same_shard_ids[..SHARD_KNOWN_DIGESTS_GEN_MAX + 5] {
+            cache.insert(id, [id as u8; 32]);
+        }
+        // `target_id` rolled into `prev`; read-first -> write-promote brings it back.
+        assert_eq!(cache.get(target_id), Some(hot_digest));
+
+        for &id in &same_shard_ids[SHARD_KNOWN_DIGESTS_GEN_MAX + 5..] {
+            cache.insert(id, [id as u8; 32]);
+        }
+        assert_eq!(cache.get(target_id), Some(hot_digest));
+        assert_eq!(cache.get(same_shard_ids[0]), None);
+        let shard_guard = cache.shards[target_shard].0.read();
+        assert!(
+            shard_guard.current.len() + shard_guard.prev.len() <= SHARD_KNOWN_DIGESTS_GEN_MAX * 2
+        );
+    }
+
+    #[test]
+    fn concurrent_readers_and_writers_on_sharded_proof_store() {
+        let pages = Arc::new(Pages::default());
+        let live = store(&pages, PageProofRoot::default());
+        let ids: Vec<u32> = (0..128)
+            .map(|i| {
+                let id = leaf(&live);
+                rewrite(&live, id, (i as u8).wrapping_add(1));
+                id
+            })
+            .collect();
+        let root = live.seal().expect("seal").expect("proof");
+        let sealed = Arc::new(store(&pages, root));
+
+        // Phase 1: 8 concurrent readers hammering `with_read_page` on the same
+        // sealed store (exercising `ProofRwLock`, `hot_slots`, `ShardedKnownDigests`,
+        // and `Page::image_digest` under contention).
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let s = Arc::clone(&sealed);
+                let ids = ids.clone();
+                std::thread::Builder::new()
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || {
+                        for iter in 0..2_000usize {
+                            let idx = (iter.wrapping_mul(31) + tid * 17) % ids.len();
+                            let expected_byte = (idx as u8).wrapping_add(1);
+                            let got = s
+                                .with_read_page(ids[idx], |p| p.content()[0])
+                                .expect("sealed concurrent read");
+                            assert_eq!(got, expected_byte);
+                        }
+                    })
+                    .expect("spawn reader")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("reader thread");
+        }
+
+        // Phase 2: Concurrent readers + active writer mutating and re-sealing
+        // the same `TreePageStore` (verifies `ProofRwLock` writer exclusion and
+        // `hot_slots` invalidation never race or deadlock).
+        let mutable = Arc::new(live);
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let s = Arc::clone(&mutable);
+                let ids = ids.clone();
+                let stop = Arc::clone(&stop);
+                std::thread::Builder::new()
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || {
+                        let mut iter = 0usize;
+                        while !stop.load(AtomicOrdering::Relaxed) {
+                            let idx = (iter + tid * 13) % ids.len();
+                            let got = s
+                                .with_read_page(ids[idx], |p| p.content()[0])
+                                .expect("concurrent live read");
+                            assert_ne!(got, 0);
+                            iter += 1;
+                        }
+                    })
+                    .expect("spawn live reader")
+            })
+            .collect();
+        for round in 0..32u8 {
+            let idx = usize::from(round) % ids.len();
+            rewrite(&mutable, ids[idx], round.wrapping_add(100));
+            if round % 8 == 7 {
+                mutable.seal().expect("concurrent seal");
+            }
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        for h in reader_handles {
+            h.join().expect("live reader");
+        }
     }
 }

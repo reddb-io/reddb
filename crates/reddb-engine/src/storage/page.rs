@@ -27,6 +27,89 @@
 //! - Turso `core/storage/sqlite3_ondisk.rs` - PageType definitions
 
 use super::crc32::crc32;
+#[cfg(not(target_os = "espidf"))]
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+#[cfg(not(target_os = "espidf"))]
+use std::sync::OnceLock;
+
+/// Independent rollback switch (`M-14` published point-read scaling) disabling
+/// the per-`Page` lazy BLAKE3 digest cache (`Page::image_digest`). Defaults to
+/// enabled (`false`); setting `REDDB_DISABLE_PAGE_DIGEST_CACHE=1|true|yes|on`
+/// forces full 16 KiB BLAKE3 hashing on every page proof verification.
+pub const DISABLE_PAGE_DIGEST_CACHE_ENV: &str = "REDDB_DISABLE_PAGE_DIGEST_CACHE";
+
+#[cfg(not(target_os = "espidf"))]
+static PAGE_DIGEST_CACHE_DISABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(all(test, not(target_os = "espidf")))]
+thread_local! {
+    static TEST_PAGE_DIGEST_CACHE_DISABLED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[inline]
+fn parse_page_digest_cache_disabled_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when `REDDB_DISABLE_PAGE_DIGEST_CACHE` is set to a truthy
+/// value (`1`, `true`, `yes`, `on`).
+pub fn page_digest_cache_disabled_by_env() -> bool {
+    #[cfg(target_os = "espidf")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "espidf"))]
+    {
+        std::env::var(DISABLE_PAGE_DIGEST_CACHE_ENV)
+            .map(|raw| parse_page_digest_cache_disabled_flag(&raw))
+            .unwrap_or(false)
+    }
+}
+
+/// Returns `true` when per-`Page` lazy BLAKE3 image-digest caching is active
+/// (hot-path safe: cached `OnceLock` + relaxed atomic load, zero env syscalls).
+#[inline]
+pub fn page_digest_cache_enabled() -> bool {
+    #[cfg(target_os = "espidf")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "espidf"))]
+    {
+        #[cfg(test)]
+        if let Some(disabled) = TEST_PAGE_DIGEST_CACHE_DISABLED.with(|cell| cell.get()) {
+            return !disabled;
+        }
+        match PAGE_DIGEST_CACHE_DISABLED_OVERRIDE.load(AtomicOrdering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                static ENV_DISABLED: OnceLock<bool> = OnceLock::new();
+                !*ENV_DISABLED.get_or_init(page_digest_cache_disabled_by_env)
+            }
+        }
+    }
+}
+
+/// Runtime override for `REDDB_DISABLE_PAGE_DIGEST_CACHE`.
+pub fn set_page_digest_cache_disabled_override(disabled: Option<bool>) {
+    #[cfg(target_os = "espidf")]
+    let _ = disabled;
+    #[cfg(not(target_os = "espidf"))]
+    {
+        let code = match disabled {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        PAGE_DIGEST_CACHE_DISABLED_OVERRIDE.store(code, AtomicOrdering::Relaxed);
+    }
+}
 
 /// Page size in bytes (16KB, matching InnoDB's default for higher B-tree fanout)
 pub use reddb_file::PAGED_PAGE_SIZE as PAGE_SIZE;
@@ -323,6 +406,11 @@ pub struct Page {
     data: Box<[u8; PAGE_SIZE]>,
     #[cfg(not(target_os = "espidf"))]
     data: [u8; PAGE_SIZE],
+    /// Cached full-image BLAKE3 digest of `data`, populated lazily on first
+    /// verified read and unconditionally invalidated by every `&mut self`
+    /// mutator. Omitted on `espidf` to keep embedded page footprint minimal.
+    #[cfg(not(target_os = "espidf"))]
+    cached_digest: OnceLock<[u8; 32]>,
 }
 
 #[path = "page/impl.rs"]
@@ -957,5 +1045,113 @@ mod tests {
         }
         page.verify_checksum()
             .expect("restored page must pass verify_checksum");
+    }
+
+    #[test]
+    fn test_page_image_digest_invalidated_by_every_mutator() {
+        let mut page = Page::new(PageType::BTreeLeaf, 7);
+        let assert_exact = |p: &Page, label: &str| {
+            let expected = reddb_file::page_proof::page_digest(p.as_bytes());
+            assert_eq!(
+                p.image_digest(),
+                expected,
+                "first image_digest mismatch after {label}"
+            );
+            assert_eq!(
+                p.image_digest(),
+                expected,
+                "cached image_digest mismatch after {label}"
+            );
+            expected
+        };
+
+        let d0 = assert_exact(&page, "initial");
+
+        // `as_bytes_mut` single-bit flip
+        page.as_bytes_mut()[128] ^= 0x01;
+        let d1 = assert_exact(&page, "as_bytes_mut");
+        assert_ne!(d0, d1);
+
+        // `content_mut` single-bit flip
+        page.content_mut()[64] ^= 0x80;
+        let d2 = assert_exact(&page, "content_mut");
+        assert_ne!(d1, d2);
+
+        // `set_lsn`
+        page.set_lsn(0xDEAD_BEEF_1234_5678);
+        let d3 = assert_exact(&page, "set_lsn");
+        assert_ne!(d2, d3);
+
+        // `set_parent_id`
+        page.set_parent_id(123);
+        let d4 = assert_exact(&page, "set_parent_id");
+        assert_ne!(d3, d4);
+
+        // `set_right_child`
+        page.set_right_child(456);
+        let d5 = assert_exact(&page, "set_right_child");
+        assert_ne!(d4, d5);
+
+        // `set_free_start` & `set_free_end`
+        page.set_free_start(HEADER_SIZE as u16 + 8);
+        let d6 = assert_exact(&page, "set_free_start");
+        assert_ne!(d5, d6);
+        page.set_free_end(PAGE_SIZE as u16 - 32);
+        let d7 = assert_exact(&page, "set_free_end");
+        assert_ne!(d6, d7);
+
+        // `set_cell_count` + `set_cell_pointer`
+        page.set_cell_count(1);
+        let d8 = assert_exact(&page, "set_cell_count");
+        assert_ne!(d7, d8);
+        page.set_cell_pointer(0, PAGE_SIZE as u16 - 32)
+            .expect("cell pointer");
+        let d9 = assert_exact(&page, "set_cell_pointer");
+        assert_ne!(d8, d9);
+
+        // `set_header`
+        let fresh_hdr = PageHeader::new(PageType::BTreeLeaf, 7);
+        page.set_header(&fresh_hdr);
+        let d10 = assert_exact(&page, "set_header");
+        assert_ne!(d9, d10);
+
+        // `insert_cell` + `update_checksum`
+        page.insert_cell(b"k1", b"v1").expect("insert_cell");
+        let d11 = assert_exact(&page, "insert_cell");
+        assert_ne!(d10, d11);
+        page.update_checksum();
+        let d12 = assert_exact(&page, "update_checksum");
+        assert_ne!(d11, d12);
+
+        // `clone()` preserves cached digest, and mutating the clone invalidates
+        // ONLY the clone while leaving the original untouched.
+        let mut cloned = page.clone();
+        assert_eq!(cloned.image_digest(), d12);
+        cloned.as_bytes_mut()[PAGE_SIZE - 1] ^= 0x01;
+        let d_clone = assert_exact(&cloned, "clone mutation");
+        assert_ne!(d_clone, d12);
+        assert_eq!(page.image_digest(), d12);
+
+        // Header-page mutators (`write_page_count` and `write_freelist_head`)
+        let mut hdr = Page::new_header_page(10);
+        let h0 = assert_exact(&hdr, "new_header_page");
+        hdr.write_page_count(42);
+        let h1 = assert_exact(&hdr, "write_page_count");
+        assert_ne!(h0, h1);
+        hdr.write_freelist_head(9);
+        let h2 = assert_exact(&hdr, "write_freelist_head");
+        assert_ne!(h1, h2);
+
+        // Rollback switch (`REDDB_DISABLE_PAGE_DIGEST_CACHE`) still returns exact digest.
+        #[cfg(not(target_os = "espidf"))]
+        {
+            TEST_PAGE_DIGEST_CACHE_DISABLED.with(|cell| cell.set(Some(true)));
+            assert!(!page_digest_cache_enabled());
+            assert_eq!(
+                page.image_digest(),
+                reddb_file::page_proof::page_digest(page.as_bytes())
+            );
+            TEST_PAGE_DIGEST_CACHE_DISABLED.with(|cell| cell.set(None));
+        }
     }
 }

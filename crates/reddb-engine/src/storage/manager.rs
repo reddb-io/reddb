@@ -525,7 +525,6 @@ impl<T> ShardedRwLock<T> {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     fn try_write(&self) -> Option<ShardedRwLockWriteGuard<'_, T>> {
         let mut acquired: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; SHARDED_RWLOCK_SLOTS] =
@@ -538,6 +537,43 @@ impl<T> ShardedRwLock<T> {
         }
         let guards = acquired.map(|g| g.expect("all slots acquired"));
         // SAFETY: Holding all 16 write guards guarantees exclusive access.
+        Some(ShardedRwLockWriteGuard {
+            _guards: guards,
+            data: unsafe { &mut *self.data.get() },
+        })
+    }
+
+    #[inline]
+    fn try_write_for(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<ShardedRwLockWriteGuard<'_, T>> {
+        let mut deadline: Option<std::time::Instant> = None;
+        let mut acquired: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; SHARDED_RWLOCK_SLOTS] =
+            std::array::from_fn(|_| None);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(guard) = slot.0.try_write() {
+                acquired[i] = Some(guard);
+                continue;
+            }
+            let dl = match deadline {
+                Some(dl) => dl,
+                None => match std::time::Instant::now().checked_add(timeout) {
+                    Some(dl) => *deadline.insert(dl),
+                    None => {
+                        acquired[i] = Some(slot.0.write());
+                        continue;
+                    }
+                },
+            };
+            match slot.0.try_write_until(dl) {
+                Some(guard) => acquired[i] = Some(guard),
+                None => return None,
+            }
+        }
+        let guards = acquired.map(|g| g.expect("all slots acquired"));
+        // SAFETY: Holding all 16 write guards in ascending order guarantees
+        // exclusive access against all readers and all other writers.
         Some(ShardedRwLockWriteGuard {
             _guards: guards,
             data: unsafe { &mut *self.data.get() },
@@ -728,7 +764,10 @@ pub struct SegmentManager {
     visibility_map: VisibilityMap,
     uuid_check: parking_lot::Mutex<Option<UuidCheck>>,
     physical_root_cache: parking_lot::Mutex<Option<PhysicalRootCacheEntry>>,
-    backing: RwLock<Option<backing::BackingRead>>,
+    /// Disk-backed published collection view (reader-sharded to eliminate
+    /// cross-core MESI cache-line bouncing on concurrent published point reads,
+    /// `M-14`).
+    backing: ShardedRwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
     /// Removals whose WAL record was appended while a reader held the backing.
     /// The next holder of the backing lock folds them into its proof.
@@ -750,7 +789,7 @@ impl SegmentManager {
             row_update_gate: Arc::new(RwLock::new(())),
             uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
-            backing: RwLock::new(None),
+            backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
             collection: collection.into(),

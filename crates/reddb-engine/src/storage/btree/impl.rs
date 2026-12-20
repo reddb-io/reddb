@@ -26,7 +26,7 @@ impl<P: PageStore> BTree<P> {
         Self {
             retirement_pin: Arc::new(()),
             pager: Arc::new(super::page_proofs::TreePageStore::legacy(pager)),
-            root_page_id: RwLock::new(0),
+            root_page_id: AtomicU32::new(0),
             rightmost_leaf: RwLock::new(None),
             writer: parking_lot::ReentrantMutex::new(()),
         }
@@ -37,18 +37,16 @@ impl<P: PageStore> BTree<P> {
         Self {
             retirement_pin: Arc::new(()),
             pager: Arc::new(super::page_proofs::TreePageStore::legacy(pager)),
-            root_page_id: RwLock::new(root_page_id),
+            root_page_id: AtomicU32::new(root_page_id),
             rightmost_leaf: RwLock::new(None),
             writer: parking_lot::ReentrantMutex::new(()),
         }
     }
 
-    /// Get the root page ID
+    /// Get the root page ID (lock-free Acquire load)
+    #[inline]
     pub fn root_page_id(&self) -> u32 {
-        *self
-            .root_page_id
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.root_page_id.load(AtomicOrdering::Acquire)
     }
 
     /// Start an authenticated tree. Retired proof paths remain owned until
@@ -86,7 +84,7 @@ impl<P: PageStore> BTree<P> {
         Ok(Self {
             retirement_pin: Arc::new(()),
             pager: Arc::new(super::page_proofs::TreePageStore::verified(pager, proof)?),
-            root_page_id: RwLock::new(root_page_id),
+            root_page_id: AtomicU32::new(root_page_id),
             rightmost_leaf: RwLock::new(None),
             writer: parking_lot::ReentrantMutex::new(()),
         })
@@ -272,9 +270,7 @@ impl<P: PageStore> BTree<P> {
         page.update_checksum();
         let new_root = page.page_id();
         self.pager.write_page(new_root, page)?;
-        *self.root_page_id.write().map_err(|e| {
-            BTreeError::LockPoisoned(format!("insert: root_page_id write lock: {e}"))
-        })? = new_root;
+        self.root_page_id.store(new_root, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -987,9 +983,7 @@ impl<P: PageStore> BTree<P> {
         if page.cell_count() == 0 && page_id == root_id {
             self.pager.free_page(root_id)?;
             self.pager.reset_empty()?;
-            *self.root_page_id.write().map_err(|e| {
-                BTreeError::LockPoisoned(format!("delete: root_page_id write lock: {e}"))
-            })? = 0;
+            self.root_page_id.store(0, AtomicOrdering::Release);
         } else {
             self.rebalance_leaf(page_id, path)?;
         }
@@ -1051,12 +1045,7 @@ impl<P: PageStore> BTree<P> {
             });
         }
 
-        let (leaf_id, page) = self.find_leaf_page(root_id, key)?;
-
-        let position = match search_leaf(&page, key)? {
-            SearchResult::Found(pos) => pos,
-            SearchResult::NotFound(pos) => pos,
-        };
+        let (leaf_id, position) = self.find_leaf_and_position(root_id, key)?;
 
         Ok(BTreeCursor {
             _retirement_pin: Arc::clone(&self.retirement_pin),
@@ -1148,6 +1137,45 @@ impl<P: PageStore> BTree<P> {
             child_id = parent_id;
         }
         Ok(None)
+    }
+
+    /// Zero-clone descent from `page_id` resolving `(leaf_page_id, slot_pos)`
+    /// directly inside `with_read_page`, eliminating the 16 KiB leaf `Page`
+    /// clone previously performed and immediately discarded by `cursor_seek`
+    /// (`M-14`).
+    fn find_leaf_and_position(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, usize)> {
+        let mut current_id = page_id;
+
+        // A u32 page address space cannot contain a valid B-tree this deep.
+        // Bound corrupt child cycles before looping indefinitely.
+        for _ in 0..64 {
+            enum Step {
+                Leaf(usize),
+                Child(u32),
+            }
+            let step =
+                self.pager
+                    .with_read_page(current_id, |page| match page.page_type()? {
+                        PageType::BTreeLeaf => {
+                            let pos = match search_leaf(page, key)? {
+                                SearchResult::Found(pos) | SearchResult::NotFound(pos) => pos,
+                            };
+                            Ok(Step::Leaf(pos))
+                        }
+                        PageType::BTreeInterior => Ok(Step::Child(find_child(page, key)?)),
+                        other => Err(BTreeError::Corrupted(format!(
+                            "Unexpected page type in B-tree: {:?}",
+                            other
+                        ))),
+                    })??;
+            match step {
+                Step::Leaf(position) => return Ok((current_id, position)),
+                Step::Child(child_id) => current_id = child_id,
+            }
+        }
+        Err(BTreeError::Corrupted(
+            "B-tree descent exceeds maximum depth".into(),
+        ))
     }
 
     /// Read-only descent from `page_id` returning the leaf ID together with
@@ -1347,11 +1375,8 @@ impl<P: PageStore> BTree<P> {
                 new_root.update_checksum();
                 let new_root_id = new_root.page_id();
                 self.pager.write_page(new_root_id, new_root)?;
-                *self.root_page_id.write().map_err(|e| {
-                    BTreeError::LockPoisoned(format!(
-                        "insert_into_parent: root_page_id write lock: {e}"
-                    ))
-                })? = new_root_id;
+                self.root_page_id
+                    .store(new_root_id, AtomicOrdering::Release);
                 return Ok(());
             };
             let mut parent = self.pager.read_page(parent_id)?;
@@ -1665,11 +1690,7 @@ impl<P: PageStore> BTree<P> {
             if node_keys.is_empty() {
                 let next_root = node_children.first().copied().unwrap_or(0);
                 self.pager.free_page(node_id)?;
-                *self.root_page_id.write().map_err(|e| {
-                    BTreeError::LockPoisoned(format!(
-                        "rebalance_interior: root_page_id write lock: {e}"
-                    ))
-                })? = next_root;
+                self.root_page_id.store(next_root, AtomicOrdering::Release);
             }
             return Ok(None);
         }
@@ -2043,16 +2064,14 @@ impl<P: PageStore> BTree<P> {
             return self.rebalance_interior(page_id, path[..depth].to_vec());
         }
         self.pager.reset_empty()?;
-        *self.root_page_id.write().map_err(|e| {
-            BTreeError::LockPoisoned(format!("delete: root_page_id write lock: {e}"))
-        })? = 0;
+        self.root_page_id.store(0, AtomicOrdering::Release);
         Ok(())
     }
 }
 
 /// Zero-sized guard ensuring inline leaf-cell decoding inside a borrowed
 /// `PageCache` read guard can never perform I/O or re-enter the cache.
-struct NoIoPageStore;
+pub(super) struct NoIoPageStore;
 
 impl PageStore for NoIoPageStore {
     fn read_page(&self, _page_id: u32) -> Result<Page, PagerError> {

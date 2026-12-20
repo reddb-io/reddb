@@ -13,8 +13,48 @@ impl Page {
     /// Create a page from raw bytes
     pub fn from_bytes(data: [u8; PAGE_SIZE]) -> Self {
         #[cfg(target_os = "espidf")]
-        let data = Box::new(data);
-        Self { data }
+        {
+            Self {
+                data: Box::new(data),
+            }
+        }
+        #[cfg(not(target_os = "espidf"))]
+        {
+            Self {
+                data,
+                cached_digest: OnceLock::new(),
+            }
+        }
+    }
+
+    /// Invalidate any cached BLAKE3 image digest before mutating page bytes.
+    #[inline]
+    pub(super) fn invalidate_digest(&mut self) {
+        #[cfg(not(target_os = "espidf"))]
+        {
+            let _ = self.cached_digest.take();
+        }
+    }
+
+    /// Return the full-image BLAKE3 digest of this page
+    /// (`reddb_file::page_proof::page_digest`).
+    ///
+    /// Computed on first access after disk load or mutation and cached
+    /// lock-free in `OnceLock<[u8; 32]>` on non-embedded targets so hot RAM
+    /// cache hits verify against the proof tree in O(1) without rehashing
+    /// 16 KiB per hit. Every `&mut self` mutator unconditionally invalidates
+    /// the cached digest before exposing or modifying bytes.
+    #[inline]
+    pub fn image_digest(&self) -> [u8; 32] {
+        #[cfg(not(target_os = "espidf"))]
+        {
+            if page_digest_cache_enabled() {
+                return *self
+                    .cached_digest
+                    .get_or_init(|| reddb_file::page_proof::page_digest(self.as_bytes()));
+            }
+        }
+        reddb_file::page_proof::page_digest(self.as_bytes())
     }
 
     /// Create a page from a byte slice (must be exactly PAGE_SIZE)
@@ -36,6 +76,7 @@ impl Page {
     /// Get mutable raw page data
     #[inline]
     pub fn as_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
+        self.invalidate_digest();
         &mut self.data
     }
 
@@ -49,6 +90,7 @@ impl Page {
 
     /// Set page header
     pub fn set_header(&mut self, header: &PageHeader) {
+        self.invalidate_digest();
         let bytes = header.to_bytes();
         self.data[..HEADER_SIZE].copy_from_slice(&bytes);
     }
@@ -85,6 +127,7 @@ impl Page {
     /// for the change record. Pass `0` only on legacy / non-WAL
     /// write paths (DWB-protected freelist + header writes).
     pub fn set_lsn(&mut self, lsn: u64) {
+        self.invalidate_digest();
         reddb_file::set_paged_page_lsn(&mut self.data, lsn);
     }
 
@@ -95,6 +138,7 @@ impl Page {
 
     /// Set cell count
     pub fn set_cell_count(&mut self, count: u16) {
+        self.invalidate_digest();
         reddb_file::set_paged_page_cell_count(&mut self.data, count);
     }
 
@@ -105,6 +149,7 @@ impl Page {
 
     /// Set parent page ID
     pub fn set_parent_id(&mut self, parent_id: u32) {
+        self.invalidate_digest();
         reddb_file::set_paged_page_parent_id(&mut self.data, parent_id);
     }
 
@@ -115,6 +160,7 @@ impl Page {
 
     /// Set right child page ID (for interior nodes)
     pub fn set_right_child(&mut self, child_id: u32) {
+        self.invalidate_digest();
         reddb_file::set_paged_page_right_child(&mut self.data, child_id);
     }
 
@@ -125,6 +171,7 @@ impl Page {
 
     /// Set free_start offset
     pub fn set_free_start(&mut self, offset: u16) {
+        self.invalidate_digest();
         reddb_file::set_paged_page_free_start(&mut self.data, offset);
     }
 
@@ -135,6 +182,7 @@ impl Page {
 
     /// Set free_end offset
     pub fn set_free_end(&mut self, offset: u16) {
+        self.invalidate_digest();
         reddb_file::set_paged_page_free_end(&mut self.data, offset);
     }
 
@@ -147,11 +195,13 @@ impl Page {
     /// Get mutable content area
     #[inline]
     pub fn content_mut(&mut self) -> &mut [u8] {
+        self.invalidate_digest();
         &mut self.data[HEADER_SIZE..]
     }
 
     /// Calculate and update checksum
     pub fn update_checksum(&mut self) {
+        self.invalidate_digest();
         // Zero out checksum field before calculating
         reddb_file::clear_paged_page_checksum(&mut self.data);
         // Calculate CRC32 of entire page
@@ -200,6 +250,7 @@ impl Page {
             return Err(PageError::InvalidCellPointer(pointer));
         }
 
+        self.invalidate_digest();
         if !reddb_file::set_paged_cell_pointer(&mut self.data, index, pointer) {
             return Err(PageError::CellOutOfBounds(index));
         }
@@ -245,6 +296,8 @@ impl Page {
 
         // Allocate cell from end of page (growing upward)
         let cell_offset = header.free_end as usize - cell_size;
+
+        self.invalidate_digest();
 
         // Write cell data
         if !reddb_file::write_paged_cell(&mut self.data, cell_offset as u16, key, value) {
