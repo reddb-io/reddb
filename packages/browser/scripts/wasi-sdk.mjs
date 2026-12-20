@@ -16,6 +16,9 @@ const checksums = {
 
 export async function wasiSdk(targetDirectory) {
   if (process.env.WASI_SDK_PATH) return process.env.WASI_SDK_PATH
+  // The Rust cache can restore the SDK directory without its compiler binaries.
+  // Keep the checksummed SDK outside Cargo's target directory on Actions.
+  if (process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_TEMP) targetDirectory = process.env.RUNNER_TEMP
   const arch = process.arch === 'x64' ? 'x86_64' : process.arch
   const os = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform]
   const host = arch + '-' + os
