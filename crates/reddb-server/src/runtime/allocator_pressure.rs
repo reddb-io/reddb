@@ -6,12 +6,87 @@ use crate::storage::memory_pools::MemoryPool;
 use std::time::{Duration, Instant};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const PROACTIVE_CHECKPOINT_MIN_COOLDOWN: Duration = Duration::from_secs(15);
+const PROACTIVE_CHECKPOINT_MAX_COOLDOWN: Duration = Duration::from_secs(60);
+const PROACTIVE_CHECKPOINT_COOLDOWN_DUTY_FACTOR: u32 = 5;
+const PROACTIVE_PRESSURE_MIN_ROWS: usize = 512;
+const PROACTIVE_PRESSURE_MIN_WAL_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressureCheckpointLevel {
+    None,
+    /// `>= 75%` of working-set target on `SegmentArena` or `IndexMemory`:
+    /// yields to active cluster repair, enforces post-checkpoint cooldown, and
+    /// requires a meaningful pending delta so static `IndexMemory` never loops
+    /// 1-row checkpoints every 5 s (`B-35b`).
+    Proactive,
+    /// `>= 90%` of `SegmentArena` share, total budget, or cgroup/host memory:
+    /// runs immediately at `threshold = 1` regardless of repair or cooldown
+    /// to preserve strict OOM/memory-cap safety (`B-35b`).
+    Critical,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_checkpoint_pressure(
+    segment_used: u64,
+    segment_share: u64,
+    segment_target: u64,
+    index_used: u64,
+    index_target: u64,
+    total_used: u64,
+    total_budget: u64,
+    external: Option<(u64, u64)>,
+) -> PressureCheckpointLevel {
+    let pct = |used: u64, limit: u64| -> u128 {
+        (u128::from(used) * 100)
+            .checked_div(u128::from(limit))
+            .unwrap_or(0)
+    };
+    let critical = (segment_share > 0 && pct(segment_used, segment_share) >= 90)
+        || (total_budget > 0 && pct(total_used, total_budget) >= 90)
+        || external.is_some_and(|(u, l)| l > 0 && pct(u, l) >= 90);
+    if critical {
+        return PressureCheckpointLevel::Critical;
+    }
+    let segment_proactive =
+        segment_target > 0 && segment_used >= segment_target - segment_target / 4;
+    let index_proactive = index_target > 0 && index_used >= index_target - index_target / 4;
+    if segment_proactive || index_proactive {
+        PressureCheckpointLevel::Proactive
+    } else {
+        PressureCheckpointLevel::None
+    }
+}
+
+fn proactive_checkpoint_cooldown(
+    elapsed: Duration,
+    before_bytes: u64,
+    after_bytes: u64,
+) -> Duration {
+    let base = elapsed
+        .saturating_mul(PROACTIVE_CHECKPOINT_COOLDOWN_DUTY_FACTOR)
+        .clamp(
+            PROACTIVE_CHECKPOINT_MIN_COOLDOWN,
+            PROACTIVE_CHECKPOINT_MAX_COOLDOWN,
+        );
+    // If a pressure checkpoint freed < 10% of the pressured pools (e.g., static
+    // IndexMemory metadata remained resident), double backoff up to 60 s so
+    // `AllocatorPressure` never storms every 5 s (`B-35b`).
+    let freed = before_bytes.saturating_sub(after_bytes);
+    if before_bytes > 0 && freed.saturating_mul(10) < before_bytes {
+        base.saturating_mul(2)
+            .min(PROACTIVE_CHECKPOINT_MAX_COOLDOWN)
+    } else {
+        base
+    }
+}
 
 #[derive(Default)]
 pub(super) struct AllocatorPressure {
     next_check: Option<Instant>,
     low_samples: u8,
     retry_checkpoint: Option<Instant>,
+    next_proactive_checkpoint: Option<Instant>,
 }
 
 impl AllocatorPressure {
@@ -31,7 +106,8 @@ impl AllocatorPressure {
             return;
         }
         runtime.refresh_memory_accounting();
-        self.adjust_with_pressure(runtime, external.or_else(host_usage), governor_trim);
+        let external_usage = external.or_else(host_usage);
+        self.adjust_with_pressure(runtime, external_usage, governor_trim);
         let accounting = runtime.memory_accounting();
         let store = runtime.db().store();
         if store.config().resident_memory_bytes_max.is_none()
@@ -39,19 +115,83 @@ impl AllocatorPressure {
         {
             return;
         }
-        // A normal checkpoint publishes the overlay and its indexes together.
-        // Require pending WAL-backed rows so fixed index metadata alone cannot
-        // cause a checkpoint loop. Reader deferrals retain their own backoff.
-        let due = [MemoryPool::SegmentArena, MemoryPool::IndexMemory]
-            .into_iter()
-            .any(|pool| {
-                let target = accounting.working_set_target(accounting.share_bytes(pool));
-                target > 0 && accounting.used_bytes(pool) >= target - target / 4
-            });
-        if due {
-            if let Err(error) = runtime.checkpoint_pending_delta(1) {
-                self.retry_checkpoint = Some(Instant::now() + Duration::from_secs(30));
-                tracing::warn!(%error, "memory pressure checkpoint failed");
+        let segment_share = accounting.share_bytes(MemoryPool::SegmentArena);
+        let segment_used = accounting.used_bytes(MemoryPool::SegmentArena);
+        let segment_target = accounting.working_set_target(segment_share);
+        let index_share = accounting.share_bytes(MemoryPool::IndexMemory);
+        let index_used = accounting.used_bytes(MemoryPool::IndexMemory);
+        let index_target = accounting.working_set_target(index_share);
+        let total_used = accounting.total_used_bytes();
+        let total_budget = accounting.budget().resolved_bytes;
+
+        let level = classify_checkpoint_pressure(
+            segment_used,
+            segment_share,
+            segment_target,
+            index_used,
+            index_target,
+            total_used,
+            total_budget,
+            external,
+        );
+        let before_pool_bytes = segment_used.saturating_add(index_used);
+        match level {
+            PressureCheckpointLevel::None => {}
+            PressureCheckpointLevel::Critical => {
+                let started = Instant::now();
+                match runtime.checkpoint_pending_delta_critical(1) {
+                    Ok(true) => {
+                        let elapsed = started.elapsed();
+                        runtime.refresh_memory_accounting();
+                        let after_pool_bytes = accounting
+                            .used_bytes(MemoryPool::SegmentArena)
+                            .saturating_add(accounting.used_bytes(MemoryPool::IndexMemory));
+                        let cooldown = proactive_checkpoint_cooldown(
+                            elapsed,
+                            before_pool_bytes,
+                            after_pool_bytes,
+                        );
+                        self.next_proactive_checkpoint = Some(Instant::now() + cooldown);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.retry_checkpoint = Some(Instant::now() + Duration::from_secs(30));
+                        tracing::warn!(%error, "critical memory pressure checkpoint failed");
+                    }
+                }
+            }
+            PressureCheckpointLevel::Proactive => {
+                if self
+                    .next_proactive_checkpoint
+                    .is_some_and(|next| now < next)
+                    || runtime.cluster_repair_active()
+                {
+                    return;
+                }
+                let started = Instant::now();
+                match runtime.checkpoint_pending_delta_proactive(
+                    PROACTIVE_PRESSURE_MIN_ROWS,
+                    PROACTIVE_PRESSURE_MIN_WAL_BYTES,
+                ) {
+                    Ok(true) => {
+                        let elapsed = started.elapsed();
+                        runtime.refresh_memory_accounting();
+                        let after_pool_bytes = accounting
+                            .used_bytes(MemoryPool::SegmentArena)
+                            .saturating_add(accounting.used_bytes(MemoryPool::IndexMemory));
+                        let cooldown = proactive_checkpoint_cooldown(
+                            elapsed,
+                            before_pool_bytes,
+                            after_pool_bytes,
+                        );
+                        self.next_proactive_checkpoint = Some(Instant::now() + cooldown);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.retry_checkpoint = Some(Instant::now() + Duration::from_secs(30));
+                        tracing::warn!(%error, "memory pressure checkpoint failed");
+                    }
+                }
             }
         }
     }
@@ -354,5 +494,92 @@ mod tests {
         assert_eq!(usage_at(root, "0::/missing/host/path\n"), Some((300, 400)));
         assert_eq!(usage_at(root, "0::/\n"), Some((300, 400)));
         assert_eq!(usage_at(root, "0::/../../outside\n"), None);
+    }
+
+    #[test]
+    fn b35b_pressure_classification_separates_proactive_from_critical_and_paces_ineffective_trims()
+    {
+        const MIB: u64 = 1024 * 1024;
+
+        // Healthy pools (< 75%) -> no pressure checkpoint.
+        assert_eq!(
+            classify_checkpoint_pressure(
+                10 * MIB,
+                100 * MIB,
+                100 * MIB,
+                20 * MIB,
+                100 * MIB,
+                30 * MIB,
+                512 * MIB,
+                Some((100 * MIB, 512 * MIB)),
+            ),
+            PressureCheckpointLevel::None
+        );
+
+        // Static IndexMemory sitting at 78% while SegmentArena & total RAM are
+        // healthy -> Proactive only (never Critical 1-row bypass).
+        assert_eq!(
+            classify_checkpoint_pressure(
+                5 * MIB,
+                100 * MIB,
+                100 * MIB,
+                78 * MIB,
+                100 * MIB,
+                83 * MIB,
+                512 * MIB,
+                Some((150 * MIB, 512 * MIB)),
+            ),
+            PressureCheckpointLevel::Proactive
+        );
+
+        // SegmentArena >= 90% of its share -> Critical (OOM safety).
+        assert_eq!(
+            classify_checkpoint_pressure(
+                90 * MIB,
+                100 * MIB,
+                100 * MIB,
+                10 * MIB,
+                100 * MIB,
+                100 * MIB,
+                512 * MIB,
+                None,
+            ),
+            PressureCheckpointLevel::Critical
+        );
+
+        // Cgroup memory >= 90% -> Critical even when logical pool usage is modest.
+        assert_eq!(
+            classify_checkpoint_pressure(
+                10 * MIB,
+                100 * MIB,
+                100 * MIB,
+                10 * MIB,
+                100 * MIB,
+                20 * MIB,
+                512 * MIB,
+                Some((461 * MIB, 512 * MIB)),
+            ),
+            PressureCheckpointLevel::Critical
+        );
+
+        // Cooldown pacing: effective reclaim keeps base cooldown (>= 15s),
+        // while an ineffective static-IndexMemory checkpoint (< 10% freed)
+        // doubles backoff up to 60s so it cannot loop every 5s.
+        assert_eq!(
+            proactive_checkpoint_cooldown(Duration::from_secs(2), 100 * MIB, 50 * MIB),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            proactive_checkpoint_cooldown(Duration::from_secs(2), 100 * MIB, 98 * MIB),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            proactive_checkpoint_cooldown(Duration::from_secs(5), 100 * MIB, 99 * MIB),
+            Duration::from_secs(50)
+        );
+        assert_eq!(
+            proactive_checkpoint_cooldown(Duration::from_secs(10), 100 * MIB, 99 * MIB),
+            Duration::from_secs(60)
+        );
     }
 }

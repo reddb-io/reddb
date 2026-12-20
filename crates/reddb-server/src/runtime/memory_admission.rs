@@ -11,7 +11,78 @@ use reddb_types::Value;
 pub(super) const CLUSTER_DELTA_ROWS: usize = 2_048;
 const _: () =
     assert!(CLUSTER_DELTA_ROWS <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4);
+/// Steady-state burst row cap (`50%` of `CHECKPOINT_MUTATIONS_MAX = 8,192`) so
+/// continuous small-row bursts (`3-7 MiB` WAL) coalesce instead of triggering
+/// multi-second full publications every 2.5-5 s (`B-35b`).
+const CLUSTER_BURST_ROW_CAP_MAX: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+/// Higher row safety ceiling during active cluster repair or post-checkpoint
+/// cooldown (`75%` of `CHECKPOINT_MUTATIONS_MAX = 12,288`): lets mirror repair
+/// finish unimpeded while keeping a 4,096-row safety buffer below
+/// `CHECKPOINT_MUTATIONS_MAX` so sparse delta publication never spills into
+/// full-table republish (`B-35b`).
+const CLUSTER_REPAIR_ROW_CAP_MAX: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX * 3 / 4;
 const CLUSTER_DELTA_WAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Adaptive post-checkpoint cooldown (`max(10s, elapsed * 5)`, capped at `30s`)
+/// bounds `vault_publication_lock` duty cycle (`<= ~17%`) under continuous
+/// cluster writes while hard resource limits (`wal >= 256 MiB`, `large_delta`,
+/// `repair_row_cap`) still cut immediately (`B-35b`).
+const CLUSTER_CHECKPOINT_MIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+const CLUSTER_CHECKPOINT_MAX_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+const CLUSTER_CHECKPOINT_COOLDOWN_DUTY_FACTOR: u32 = 5;
+
+pub(super) fn cluster_normal_row_cap(threshold: usize) -> usize {
+    threshold
+        .saturating_mul(4)
+        .min(CLUSTER_BURST_ROW_CAP_MAX)
+        .max(threshold)
+}
+
+pub(super) fn cluster_repair_row_cap(threshold: usize) -> usize {
+    threshold
+        .saturating_mul(6)
+        .min(CLUSTER_REPAIR_ROW_CAP_MAX)
+        .max(cluster_normal_row_cap(threshold))
+}
+
+pub(super) fn cluster_checkpoint_cooldown(elapsed: std::time::Duration) -> std::time::Duration {
+    elapsed
+        .saturating_mul(CLUSTER_CHECKPOINT_COOLDOWN_DUTY_FACTOR)
+        .clamp(
+            CLUSTER_CHECKPOINT_MIN_COOLDOWN,
+            CLUSTER_CHECKPOINT_MAX_COOLDOWN,
+        )
+}
+
+/// Exact trigger classification logged on `'background checkpoint completed'`
+/// so standalone vs 3N cluster causes are 100% observable (`B-35b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackgroundCheckpointSource {
+    WalCap,
+    LargeDelta,
+    RowCap,
+    RepairRowCap,
+    QuietWindow,
+    AgeCap,
+    AllocatorPressure,
+    AllocatorPressureCritical,
+}
+
+impl BackgroundCheckpointSource {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::WalCap => "wal_cap",
+            Self::LargeDelta => "large_delta",
+            Self::RowCap => "row_cap",
+            Self::RepairRowCap => "repair_row_cap",
+            Self::QuietWindow => "quiet_window",
+            Self::AgeCap => "age_cap",
+            Self::AllocatorPressure => "allocator_pressure",
+            Self::AllocatorPressureCritical => "allocator_pressure_critical",
+        }
+    }
+}
 
 // Use an eighth of the WAL cap (32 MiB at the normal row threshold) for large
 // rows so checkpoints stay well within the 30 s HTTP handler deadline even on
@@ -21,17 +92,44 @@ fn cluster_large_delta_bytes(threshold: usize) -> u64 {
     (CLUSTER_DELTA_WAL_BYTES / 8) * threshold as u64 / CLUSTER_DELTA_ROWS as u64
 }
 
-/// Owned by the maintenance thread. Sampling the WAL also sees overwrites
-/// that do not advance the count of distinct rows. No clock on the write path.
-pub(super) struct ClusterCheckpointWindow {
+#[derive(Debug, Clone, Copy)]
+struct ActiveCheckpointWindow {
     first: std::time::Instant,
     changed: std::time::Instant,
     wal: u64,
     repair_deferred: bool,
 }
 
+/// Owned by the maintenance thread. Sampling the WAL also sees overwrites
+/// that do not advance the count of distinct rows. No clock on the write path.
+pub(super) struct ClusterCheckpointWindow {
+    active: Option<ActiveCheckpointWindow>,
+    cooldown_until: Option<std::time::Instant>,
+}
+
 impl ClusterCheckpointWindow {
-    fn ready(
+    fn clear_active(pending: &mut Option<Self>, now: std::time::Instant) {
+        if let Some(window) = pending.as_mut() {
+            window.active = None;
+            if window.cooldown_until.is_none_or(|until| now >= until) {
+                *pending = None;
+            }
+        }
+    }
+
+    pub(super) fn record_completed(
+        pending: &mut Option<Self>,
+        finished_at: std::time::Instant,
+        elapsed: std::time::Duration,
+    ) {
+        let cooldown = cluster_checkpoint_cooldown(elapsed);
+        *pending = Some(Self {
+            active: None,
+            cooldown_until: Some(finished_at + cooldown),
+        });
+    }
+
+    fn evaluate(
         pending: &mut Option<Self>,
         now: std::time::Instant,
         threshold: usize,
@@ -39,7 +137,7 @@ impl ClusterCheckpointWindow {
         wal: u64,
         quiet: Option<std::time::Duration>,
         repairing: bool,
-    ) -> bool {
+    ) -> Option<BackgroundCheckpointSource> {
         use std::time::Duration;
         // Leave half the byte budget for the burst following the row trigger.
         // Mixed receipts and attachments can otherwise exceed 200 MiB while
@@ -51,32 +149,86 @@ impl ClusterCheckpointWindow {
             && (rows < threshold || wal >= CLUSTER_DELTA_WAL_BYTES / 2)
             && wal / rows as u64 > CLUSTER_DELTA_WAL_BYTES / 2 / CLUSTER_DELTA_ROWS as u64;
         if rows < threshold && wal < CLUSTER_DELTA_WAL_BYTES && !large_delta {
-            *pending = None;
-            return false;
+            Self::clear_active(pending, now);
+            return None;
         }
-        let window = pending.get_or_insert(Self {
+        let state = pending.get_or_insert(Self {
+            active: None,
+            cooldown_until: None,
+        });
+        let in_cooldown = state.cooldown_until.is_some_and(|until| now < until);
+        if !in_cooldown {
+            state.cooldown_until = None;
+        }
+        let active = state.active.get_or_insert(ActiveCheckpointWindow {
             first: now,
             changed: now,
             wal,
             repair_deferred: false,
         });
-        let age = now.duration_since(window.first);
+        let age = now.duration_since(active.first);
         // The first heartbeat can precede the first backfill. Remember the
         // outage until this window drains, even if the age cap falls in that gap.
-        window.repair_deferred |= repairing;
-        if window.wal != wal || quiet.is_none() || repairing {
-            window.changed = now;
-            window.wal = wal;
+        active.repair_deferred |= repairing;
+        if active.wal != wal || quiet.is_none() || repairing {
+            active.changed = now;
+            active.wal = wal;
         }
-        // Let a burst finish before admitting catalog I/O. Continuous traffic
-        // may spend at most another eighth of the journal. Preserve the
-        // stagger between replicas and bound the wait under repeated updates.
-        wal >= CLUSTER_DELTA_WAL_BYTES
-            || (large_delta && !window.repair_deferred)
-            || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
-            || quiet.is_some_and(|period| now.duration_since(window.changed) >= period)
-            || (rows >= threshold
-                && age >= Duration::from_secs(if window.repair_deferred { 60 } else { 30 }))
+
+        // 1. Hard WAL byte cap (`256 MiB`) always fires immediately.
+        if wal >= CLUSTER_DELTA_WAL_BYTES {
+            return Some(BackgroundCheckpointSource::WalCap);
+        }
+        // 2. Large-row / attachment delta cuts early unless repair is deferring it.
+        if large_delta && !active.repair_deferred {
+            return Some(BackgroundCheckpointSource::LargeDelta);
+        }
+        // 3. Hard sparse-delta row safety ceiling (`<= 75%` of CHECKPOINT_MUTATIONS_MAX)
+        //    fires even during active repair or post-checkpoint cooldown so
+        //    publications never spill into full-table republish.
+        let repair_row_cap = cluster_repair_row_cap(threshold);
+        if rows >= repair_row_cap {
+            return Some(if active.repair_deferred || repairing || in_cooldown {
+                BackgroundCheckpointSource::RepairRowCap
+            } else {
+                BackgroundCheckpointSource::RowCap
+            });
+        }
+        // 4. Pace non-critical background checkpoints after a recent publication
+        //    so slow multi-collection pauses cannot storm every 2.5-5 s at 3-7 MB WAL.
+        if in_cooldown {
+            return None;
+        }
+        // 5. Normal continuous-burst row cap (`4x threshold`, <= 8,192 rows) fires
+        //    when not actively repairing (under repair we hold up to `repair_row_cap`).
+        let normal_row_cap = cluster_normal_row_cap(threshold);
+        if !active.repair_deferred && !repairing && rows >= normal_row_cap {
+            return Some(BackgroundCheckpointSource::RowCap);
+        }
+        // 6. Idle cluster quiet window.
+        if quiet.is_some_and(|period| now.duration_since(active.changed) >= period) {
+            return Some(BackgroundCheckpointSource::QuietWindow);
+        }
+        // 7. Bounded age cap (`30s` normal, `60s` while repair-deferred).
+        if rows >= threshold
+            && age >= Duration::from_secs(if active.repair_deferred { 60 } else { 30 })
+        {
+            return Some(BackgroundCheckpointSource::AgeCap);
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn ready(
+        pending: &mut Option<Self>,
+        now: std::time::Instant,
+        threshold: usize,
+        rows: usize,
+        wal: u64,
+        quiet: Option<std::time::Duration>,
+        repairing: bool,
+    ) -> bool {
+        Self::evaluate(pending, now, threshold, rows, wal, quiet, repairing).is_some()
     }
 }
 
@@ -516,13 +668,58 @@ impl crate::RedDBRuntime {
         self.checkpoint_local_with(deferral, None)
     }
 
+    /// Whether cluster membership/mirror repair is actively running on this node.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn cluster_repair_active(&self) -> bool {
+        self.cluster_coordinator().is_some_and(|coord| {
+            !coord.supervisor().has_valid_cluster_lease() || coord.checkpoint_recovery_pending()
+        })
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn cluster_repair_active(&self) -> bool {
+        false
+    }
+
     /// Run on the runtime's single maintenance worker. Enter through normal
     /// checkpoint admission, with no statement, range or publication lock held.
     pub(super) fn checkpoint_pending_delta(&self, threshold: usize) -> RedDBResult<bool> {
-        // Allocator pressure must not wait for cluster quiescence or a repair.
-        self.checkpoint_delta_if_due(threshold, None, &mut None, || {
-            Some(std::time::Duration::ZERO)
-        })
+        self.checkpoint_delta_if_due(
+            threshold,
+            None,
+            &mut None,
+            || Some(std::time::Duration::ZERO),
+            Some(BackgroundCheckpointSource::AllocatorPressure),
+        )
+    }
+
+    /// Proactive allocator-pressure checkpoint requiring a meaningful pending
+    /// delta (`threshold` rows OR `wal_limit` bytes) so static `IndexMemory`
+    /// never loops 1-row background checkpoints every 5 s (`B-35b`).
+    pub(super) fn checkpoint_pending_delta_proactive(
+        &self,
+        threshold: usize,
+        wal_limit: u64,
+    ) -> RedDBResult<bool> {
+        self.checkpoint_delta_if_due(
+            threshold,
+            Some(wal_limit),
+            &mut None,
+            || Some(std::time::Duration::ZERO),
+            Some(BackgroundCheckpointSource::AllocatorPressure),
+        )
+    }
+
+    /// Critical / near-OOM allocator-pressure checkpoint: fires immediately at
+    /// `threshold` rows regardless of cluster quiescence or repair (`B-35b`).
+    pub(super) fn checkpoint_pending_delta_critical(&self, threshold: usize) -> RedDBResult<bool> {
+        self.checkpoint_delta_if_due(
+            threshold,
+            None,
+            &mut None,
+            || Some(std::time::Duration::ZERO),
+            Some(BackgroundCheckpointSource::AllocatorPressureCritical),
+        )
     }
 
     pub(super) fn checkpoint_cluster_delta(
@@ -536,6 +733,7 @@ impl crate::RedDBRuntime {
             Some(cluster_large_delta_bytes(threshold)),
             pending,
             quiet,
+            None,
         )
     }
 
@@ -545,6 +743,7 @@ impl crate::RedDBRuntime {
         wal_limit: Option<u64>,
         pending: &mut Option<ClusterCheckpointWindow>,
         quiet: impl FnOnce() -> Option<std::time::Duration>,
+        pressure_source: Option<BackgroundCheckpointSource>,
     ) -> RedDBResult<bool> {
         let db = self.db();
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
@@ -554,36 +753,52 @@ impl crate::RedDBRuntime {
         {
             return Ok(false);
         }
+        let started = std::time::Instant::now();
         let Some((rows, wal)) = db.store().checkpoint_delta_progress(threshold, wal_limit) else {
-            *pending = None;
+            ClusterCheckpointWindow::clear_active(pending, started);
             return Ok(false);
         };
-        let started = std::time::Instant::now();
-        let quiet = quiet();
-        #[cfg(not(target_family = "wasm"))]
-        let repairing = quiet.is_none()
-            && self.cluster_coordinator().is_some_and(|coord| {
-                !coord.supervisor().has_valid_cluster_lease() || coord.checkpoint_recovery_pending()
-            });
-        #[cfg(target_family = "wasm")]
-        let repairing = false;
-        if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet, repairing)
+        let (source, waited_ms, repairing, repair_deferred) = if let Some(source) = pressure_source
         {
-            return Ok(false);
-        }
-        let waited_ms = pending
-            .take()
-            .map(|w| started.duration_since(w.first).as_millis() as u64);
+            (source, Some(0u64), self.cluster_repair_active(), false)
+        } else {
+            let quiet = quiet();
+            let repairing = quiet.is_none() && self.cluster_repair_active();
+            let Some(source) = ClusterCheckpointWindow::evaluate(
+                pending, started, threshold, rows, wal, quiet, repairing,
+            ) else {
+                return Ok(false);
+            };
+            let (waited_ms, repair_deferred) =
+                pending
+                    .as_ref()
+                    .and_then(|w| w.active)
+                    .map_or((None, false), |a| {
+                        (
+                            Some(started.duration_since(a.first).as_millis() as u64),
+                            a.repair_deferred,
+                        )
+                    });
+            (source, waited_ms, repairing, repair_deferred)
+        };
         if !self.hardware_governor().should_shed_background() {
             self.try_reclaim_history_burst();
         }
         self.checkpoint_for_pressure(true)?;
+        let elapsed = started.elapsed();
+        if pressure_source.is_none() {
+            ClusterCheckpointWindow::record_completed(pending, std::time::Instant::now(), elapsed);
+        }
         tracing::info!(
             target: "reddb::checkpoint",
-            elapsed_ms = started.elapsed().as_millis() as u64,
+            source = source.as_str(),
+            elapsed_ms = elapsed.as_millis() as u64,
             waited_ms,
             rows,
+            threshold,
             wal,
+            repair_active = repairing,
+            repair_deferred,
             "background checkpoint completed"
         );
         Ok(true)
@@ -1030,13 +1245,17 @@ mod tests {
 
     #[test]
     fn repair_can_delay_age_only_checkpoint_but_never_resource_limits() {
-        use super::{ClusterCheckpointWindow, CLUSTER_DELTA_ROWS};
+        use super::{
+            cluster_repair_row_cap, BackgroundCheckpointSource, ClusterCheckpointWindow,
+            CLUSTER_DELTA_ROWS,
+        };
         use std::time::{Duration, Instant};
         let start = Instant::now();
         let mut pending = None;
         let threshold = CLUSTER_DELTA_ROWS / 2;
-        let mut ready = |ms, repairing: bool, rows, wal| {
-            ClusterCheckpointWindow::ready(
+        let repair_cap = cluster_repair_row_cap(threshold);
+        let mut eval = |ms, repairing: bool, rows, wal| {
+            ClusterCheckpointWindow::evaluate(
                 &mut pending,
                 start + Duration::from_millis(ms),
                 threshold,
@@ -1046,25 +1265,44 @@ mod tests {
                 repairing,
             )
         };
-        assert!(!ready(0, false, threshold, 1));
-        assert!(!ready(30000, true, threshold, 1));
-        assert!(!ready(32249, false, threshold, 1));
-        assert!(ready(32250, false, threshold, 1));
-        assert!(ready(33000, true, CLUSTER_DELTA_ROWS, 1));
-        assert!(ready(34000, true, threshold, 256 * 1024 * 1024));
-        assert!(!ready(59999, true, threshold, 2));
-        assert!(ready(60000, true, threshold, 2));
+        assert_eq!(eval(0, false, threshold, 1), None);
+        assert_eq!(eval(30000, true, threshold, 1), None);
+        assert_eq!(eval(32249, false, threshold, 1), None);
+        assert_eq!(
+            eval(32250, false, threshold, 1),
+            Some(BackgroundCheckpointSource::QuietWindow)
+        );
+        // Active repair defers mid-burst row counts (e.g. 3,072 rows at small WAL)
+        // but still honors hard sparse-delta row and WAL resource ceilings.
+        assert_eq!(eval(33000, true, repair_cap - 1, 5 * 1024 * 1024), None);
+        assert_eq!(
+            eval(33000, true, repair_cap, 1),
+            Some(BackgroundCheckpointSource::RepairRowCap)
+        );
+        assert_eq!(
+            eval(34000, true, threshold, 256 * 1024 * 1024),
+            Some(BackgroundCheckpointSource::WalCap)
+        );
+        assert_eq!(eval(59999, true, threshold, 2), None);
+        assert_eq!(
+            eval(60000, true, threshold, 2),
+            Some(BackgroundCheckpointSource::AgeCap)
+        );
     }
 
     #[test]
     fn cluster_checkpoint_window_waits_for_wal_quiet_but_caps_rows_bytes_and_age() {
-        use super::{ClusterCheckpointWindow, CLUSTER_DELTA_ROWS};
+        use super::{
+            cluster_normal_row_cap, BackgroundCheckpointSource, ClusterCheckpointWindow,
+            CLUSTER_DELTA_ROWS,
+        };
         use std::time::{Duration, Instant};
         let start = Instant::now();
         let threshold = CLUSTER_DELTA_ROWS / 2;
+        let normal_cap = cluster_normal_row_cap(threshold);
         let mut pending = None;
-        let mut ready = |millis, rows, wal| {
-            ClusterCheckpointWindow::ready(
+        let mut eval = |millis, rows, wal| {
+            ClusterCheckpointWindow::evaluate(
                 &mut pending,
                 start + Duration::from_millis(millis),
                 threshold,
@@ -1074,15 +1312,255 @@ mod tests {
                 false,
             )
         };
-        assert!(!ready(0, threshold, 1));
-        assert!(!ready(800, threshold, 2));
-        assert!(!ready(1799, threshold, 2));
-        assert!(ready(1800, threshold, 2));
-        assert!(!ready(2000, CLUSTER_DELTA_ROWS - 1, 3));
-        assert!(ready(2100, CLUSTER_DELTA_ROWS, 4));
-        assert!(ready(2200, threshold, 256 * 1024 * 1024));
-        assert!(!ready(29999, threshold, 5));
-        assert!(ready(30000, threshold, 6));
+        assert_eq!(eval(0, threshold, 1), None);
+        assert_eq!(eval(800, threshold, 2), None);
+        assert_eq!(eval(1799, threshold, 2), None);
+        assert_eq!(
+            eval(1800, threshold, 2),
+            Some(BackgroundCheckpointSource::QuietWindow)
+        );
+        assert_eq!(eval(2000, normal_cap - 1, 3), None);
+        assert_eq!(
+            eval(2100, normal_cap, 4),
+            Some(BackgroundCheckpointSource::RowCap)
+        );
+        assert_eq!(
+            eval(2200, threshold, 256 * 1024 * 1024),
+            Some(BackgroundCheckpointSource::WalCap)
+        );
+        assert_eq!(eval(29999, threshold, 5), None);
+        assert_eq!(
+            eval(30000, threshold, 6),
+            Some(BackgroundCheckpointSource::AgeCap)
+        );
+    }
+
+    #[test]
+    fn b35b_continuous_burst_and_active_repair_do_not_storm_at_small_wal() {
+        use super::{
+            cluster_normal_row_cap, cluster_repair_row_cap, BackgroundCheckpointSource,
+            ClusterCheckpointWindow, CLUSTER_DELTA_ROWS, CLUSTER_DELTA_WAL_BYTES,
+        };
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let threshold = CLUSTER_DELTA_ROWS; // 2,048 steady-state
+        let normal_cap = cluster_normal_row_cap(threshold); // 8,192
+        let repair_cap = cluster_repair_row_cap(threshold); // 12,288
+        let mut pending = None;
+
+        // Reproduce Slot 12B reddb-node-2: 3,072-7,500 rows at 3.1-7.1 MB WAL
+        // under continuous writes (`quiet = None`) must NOT fire every 2.5-5 s.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                start + Duration::from_millis(2_500),
+                threshold,
+                3_072,
+                3_200_000,
+                None,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                start + Duration::from_millis(5_000),
+                threshold,
+                6_000,
+                7_100_000,
+                None,
+                false,
+            ),
+            None
+        );
+        // Reaching the 50% sparse-delta burst cap (8,192 rows) fires RowCap when healthy.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                start + Duration::from_millis(8_000),
+                threshold,
+                normal_cap,
+                9_500_000,
+                None,
+                false,
+            ),
+            Some(BackgroundCheckpointSource::RowCap)
+        );
+
+        // During active repair, even 8,192 rows defers to let mirror catch-up finish,
+        // cutting only at the 75% sparse-delta safety ceiling (12,288 rows) or 256 MiB WAL.
+        let mut repair_pending = None;
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut repair_pending,
+                start + Duration::from_secs(3),
+                threshold,
+                normal_cap,
+                9_500_000,
+                None,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut repair_pending,
+                start + Duration::from_secs(6),
+                threshold,
+                repair_cap,
+                14_000_000,
+                None,
+                true,
+            ),
+            Some(BackgroundCheckpointSource::RepairRowCap)
+        );
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut repair_pending,
+                start + Duration::from_secs(7),
+                threshold,
+                threshold,
+                CLUSTER_DELTA_WAL_BYTES,
+                None,
+                true,
+            ),
+            Some(BackgroundCheckpointSource::WalCap)
+        );
+    }
+
+    #[test]
+    fn b35b_post_checkpoint_cooldown_paces_slow_publications_while_preserving_safety_caps() {
+        use super::{
+            cluster_checkpoint_cooldown, cluster_normal_row_cap, cluster_repair_row_cap,
+            BackgroundCheckpointSource, ClusterCheckpointWindow, CLUSTER_DELTA_ROWS,
+            CLUSTER_DELTA_WAL_BYTES,
+        };
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let threshold = CLUSTER_DELTA_ROWS;
+        let normal_cap = cluster_normal_row_cap(threshold);
+        let repair_cap = cluster_repair_row_cap(threshold);
+
+        // A 2,237 ms publication sets an 11,185 ms adaptive cooldown (duty cycle <= ~17%).
+        let slow_elapsed = Duration::from_millis(2_237);
+        let cooldown = cluster_checkpoint_cooldown(slow_elapsed);
+        assert_eq!(cooldown, Duration::from_millis(11_185));
+
+        let mut pending = None;
+        ClusterCheckpointWindow::record_completed(&mut pending, t0, slow_elapsed);
+
+        // At +3s and +8s (inside cooldown): small-WAL bursts and quiet ticks defer.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                t0 + Duration::from_secs(3),
+                threshold,
+                3_072,
+                4_000_000,
+                Some(Duration::ZERO),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                t0 + Duration::from_secs(8),
+                threshold,
+                normal_cap,
+                7_100_000,
+                None,
+                false,
+            ),
+            None
+        );
+
+        // Hard safety limits STILL cut immediately inside cooldown.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                t0 + Duration::from_secs(9),
+                threshold,
+                repair_cap,
+                14_000_000,
+                None,
+                false,
+            ),
+            Some(BackgroundCheckpointSource::RepairRowCap)
+        );
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                t0 + Duration::from_secs(9),
+                threshold,
+                threshold,
+                CLUSTER_DELTA_WAL_BYTES,
+                None,
+                false,
+            ),
+            Some(BackgroundCheckpointSource::WalCap)
+        );
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                t0 + Duration::from_secs(9),
+                threshold,
+                320,
+                32 * 1024 * 1024,
+                None,
+                false,
+            ),
+            Some(BackgroundCheckpointSource::LargeDelta)
+        );
+
+        // Once cooldown expires (+12s), normal RowCap fires cleanly again.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate(
+                &mut pending,
+                t0 + Duration::from_secs(12),
+                threshold,
+                normal_cap,
+                9_000_000,
+                None,
+                false,
+            ),
+            Some(BackgroundCheckpointSource::RowCap)
+        );
+    }
+
+    #[test]
+    fn b35b_proactive_pressure_requires_meaningful_delta_while_critical_fires_at_one_row() {
+        use crate::api::DurabilityMode;
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("b35b-pressure.rdb"))
+            .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+            .unwrap()
+            .with_durability_mode(DurabilityMode::WalDurableGrouped);
+        let mut rt = RedDBRuntime::with_options(options).unwrap();
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        rt.execute_query("INSERT INTO items (id, body) VALUES (0, 'seed')")
+            .unwrap();
+        rt.checkpoint().unwrap();
+
+        for id in 1..=5 {
+            rt.execute_query(&format!(
+                "INSERT INTO items (id, body) VALUES ({id}, 'small')"
+            ))
+            .unwrap();
+        }
+        // Proactive allocator pressure must NOT fire a full publication for 5 rows (< 512 / < 8 MiB).
+        assert!(!rt
+            .checkpoint_pending_delta_proactive(512, 8 * 1024 * 1024)
+            .unwrap());
+        // Critical / near-OOM pressure MUST still publish immediately at threshold = 1.
+        assert!(rt.checkpoint_pending_delta_critical(1).unwrap());
+        // After draining, another critical call is a clean no-op.
+        assert!(!rt.checkpoint_pending_delta_critical(1).unwrap());
     }
 
     use super::*;
