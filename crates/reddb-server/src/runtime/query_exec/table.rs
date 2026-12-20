@@ -2689,7 +2689,11 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(table_alias),
             )
         });
+        let is_document_collection = db
+            .collection_contract(table_name)
+            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
         let use_parallel = !manager.has_backing()
+            && !is_document_collection
             && !crate::runtime::function_budget::stored_function_active()
             && !crate::runtime::masking::active_table_has_masking(table_name)
             && !filter_requires_statement_context
@@ -3066,7 +3070,9 @@ fn execute_runtime_canonical_table_query_inner(
         let mut streaming_top_k_ordered = false;
         if pushed_window.is_none() && query.sessionize.is_none() {
             if let Some(manager) = db.store().get_collection(table_name) {
-                if manager.has_backing() {
+                if super::document_scan::can_use_borrowed_document_scan(
+                    db, &manager, query, table_name,
+                ) {
                     let mut select_cols = extract_select_column_names(&effective_projections);
                     let _ = append_order_by_columns(&mut select_cols, query);
                     let snapshot = crate::runtime::impl_core::capture_current_snapshot();

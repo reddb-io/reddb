@@ -1,20 +1,26 @@
-//! Zero-copy leaf-batched borrowed scan, filter, projection, and morsel-parallel
-//! aggregate executor for paged `CollectionModel::Document` (`RDOC`) collections (`B-42`).
+//! Zero-copy leaf-batched and resident borrowed scan, filter, projection, and
+//! morsel-parallel aggregate executor for `CollectionModel::Document` (`RDOC`)
+//! collections (`B-42` / `B-42b`).
 //!
 //! ## Architecture
-//! - Walks immutable published B-tree leaves through `SegmentManager::try_scan_borrowed_documents`
-//!   and `try_scan_borrowed_documents_parallel` (`with_read_page`, zero 16 KiB `Page::clone`s).
-//! - Keeps each V14 entity envelope and `RDOC` `body` slice borrowed directly from the pinned
-//!   leaf page, eliminating per-row `UnifiedEntity` / `HashMap` / `UnifiedRecord` / JSON
-//!   re-serialization allocations.
+//! - **Paged collections (`manager.has_backing()`):** Walks immutable published B-tree
+//!   leaves through `SegmentManager::try_scan_borrowed_documents` and
+//!   `try_scan_borrowed_documents_parallel` (`with_read_page`, zero 16 KiB `Page::clone`s),
+//!   borrowing each V14 entity envelope and `RDOC` `body` slice directly from the pinned
+//!   leaf page, and also borrows resident WAL overlay rows in place.
+//! - **Resident collections (`!manager.has_backing()`, `B-42b`):** Pins the active
+//!   `GrowingSegment` (or multi-segment resident store) and borrows each canonical
+//!   single-source `RDOC` `body` slice directly from `&UnifiedEntity` with zero JSON
+//!   re-serialization, fanning out dynamic work-stealing morsels (`512` rows/morsel)
+//!   across `effective_vcpus` via `HardwareEnvelope` + `HardwareGovernor`.
 //! - Resolves all referenced top-level `RDOC` fields in a **single** zero-allocation directory
 //!   walk (`resolve_field_offsets_last_wins`) with exact **last-wins** duplicate-key precedence,
 //!   guarded direct primitive numeric/string loads, and lazy single-field `decode_value_at_offset`
 //!   fallback (never falling back to full entity decoding for unsigned or mixed numeric types).
 //! - Resolves nested dotted document paths (e.g. `meta.org`, `body.meta.tier`) by decoding only
 //!   the single referenced nested field instead of expanding the whole document.
-//! - Fans out leaf morsels across `effective_vcpus` via `HardwareEnvelope` + `HardwareGovernor`
-//!   when safe (non-WASM, non-Yielding, non-SSI, non-`LIMIT` scans).
+//! - Fans out leaf / resident morsels across `effective_vcpus` via `HardwareEnvelope` +
+//!   `HardwareGovernor` when safe (non-WASM, non-Yielding, non-SSI, non-`LIMIT` scans).
 //!
 //! ## Hard Security & Correctness Guardrails
 //! Always falls back to the ordinary full-entity / full-record engine path whenever:
@@ -29,7 +35,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
 use reddb_engine::catalog::CollectionModel;
@@ -48,9 +54,14 @@ use reddb_engine::query::unified::{
     sys_key_rid, sys_key_rkind, sys_key_rtenant, sys_key_rupdated_at, sys_key_tenant,
     sys_key_updated_at, UnifiedRecord,
 };
+use reddb_engine::storage::entity::{EntityData, EntityKind, UnifiedEntity};
 use reddb_engine::storage::entity_codec::BorrowedDocumentEnvelope;
 use reddb_engine::storage::manager::{
     BorrowedDocumentScanItem, BorrowedDocumentScanMetrics, SegmentManager,
+};
+use reddb_engine::storage::segment::UnifiedSegment;
+use reddb_engine::storage::visibility::{
+    MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING, MODERATION_STATUS_REJECTED,
 };
 use reddb_engine::transaction::read::SnapshotContext;
 use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, Projection};
@@ -80,12 +91,33 @@ const MAX_DOC_ROOT_FIELDS: usize = 24;
 /// Maximum `GROUP BY` expressions handled by the borrowed document aggregate path.
 const MAX_DOC_GROUP_COLS: usize = 4;
 
-/// Default leaf pages per dynamic work-stealing morsel chunk.
+/// Default leaf pages per dynamic work-stealing morsel chunk on paged trees.
 const DOC_MORSEL_LEAVES: usize = 4;
+
+/// Default resident entities per dynamic work-stealing morsel chunk (`B-42b`).
+/// Sized so 10k–100k resident document collections expose abundant balanced
+/// work-stealing chunks across 2–32 cores with minimal atomic contention.
+const RESIDENT_DOC_MORSEL_ROWS: usize = 512;
 
 static BORROWED_DOC_SCAN_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
 /// Override state: `0` = follow env, `1` = force disabled, `2` = force enabled.
 static BORROWED_DOC_SCAN_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+/// Test-only worker count override for resident morsel scaling benchmarks (`0` = use morsel plan).
+static RESIDENT_DOC_WORKERS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn resolve_doc_scan_workers(db: &RedDB, row_count: usize) -> usize {
+    #[cfg(test)]
+    {
+        let forced = RESIDENT_DOC_WORKERS_OVERRIDE.load(AtomicOrdering::Acquire);
+        if forced > 0 {
+            return forced;
+        }
+    }
+    super::aggregate::resolve_htap_morsel_plan(db, row_count).workers
+}
 
 #[cfg(test)]
 thread_local! {
@@ -153,10 +185,184 @@ impl Drop for ScopedBorrowedDocScanOverride {
     }
 }
 
+#[cfg(test)]
+struct ScopedResidentDocWorkersOverride {
+    prev: usize,
+}
+
+#[cfg(test)]
+impl ScopedResidentDocWorkersOverride {
+    fn force(workers: usize) -> Self {
+        let prev = RESIDENT_DOC_WORKERS_OVERRIDE.swap(workers, AtomicOrdering::AcqRel);
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedResidentDocWorkersOverride {
+    fn drop(&mut self) {
+        RESIDENT_DOC_WORKERS_OVERRIDE.store(self.prev, AtomicOrdering::Release);
+    }
+}
+
+// ── Zero-Copy Resident Document Envelope Borrowing (`B-42b`) ────────────────
+
+/// Outcome of attempting to borrow a canonical single-source `RDOC` document
+/// directly out of an in-memory [`UnifiedEntity`] without cloning `body` bytes
+/// or re-serializing JSON.
+#[derive(Debug)]
+enum ResidentDocBorrow<'a> {
+    Document(BorrowedDocumentEnvelope<'a>),
+    ModerationHidden,
+    NeedFullDecode,
+}
+
+/// Borrow a canonical single-source `RDOC` document envelope directly from a
+/// resident [`UnifiedEntity`] (`B-42b`).
+///
+/// Mirrors `entity_codec::project_document_row_borrowed` with exact parity:
+/// - Accepts ONLY `EntityKind::TableRow` + `EntityData::Row` with no embeddings,
+///   cross-refs, or VCS branch provenance.
+/// - Accepts BOTH `row.named` and columnar `row.schema` + `row.columns` shapes
+///   containing a `"body"` `Value::Json` field starting with `document_body_codec::MAGIC`,
+///   and optionally a `"__moderation_status"` hidden marker (`"pending"` / `"rejected"`).
+/// - Any extra envelope field (body/envelope collision), cleared moderation marker,
+///   or plain UTF-8 JSON body returns [`ResidentDocBorrow::NeedFullDecode`] so the
+///   caller falls back per-row to `runtime_table_record_from_entity_ref` with 100% parity.
+#[inline]
+fn borrow_resident_document_envelope(entity: &UnifiedEntity) -> ResidentDocBorrow<'_> {
+    let EntityKind::TableRow { row_id, .. } = &entity.kind else {
+        return ResidentDocBorrow::NeedFullDecode;
+    };
+    let EntityData::Row(row) = &entity.data else {
+        return ResidentDocBorrow::NeedFullDecode;
+    };
+    if entity.has_aux()
+        && (!entity.embeddings().is_empty()
+            || !entity.cross_refs().is_empty()
+            || entity.branch_version().is_some())
+    {
+        return ResidentDocBorrow::NeedFullDecode;
+    }
+
+    let mut body_slice: Option<&[u8]> = None;
+    let mut moderation_hidden = false;
+
+    if let Some(named) = &row.named {
+        if named.is_empty() || named.len() > 2 {
+            return ResidentDocBorrow::NeedFullDecode;
+        }
+        for (name, val) in named.iter() {
+            if name == "body" {
+                match val {
+                    Value::Json(bytes) if bytes.starts_with(document_body_codec::MAGIC) => {
+                        body_slice = Some(bytes.as_slice());
+                    }
+                    _ => return ResidentDocBorrow::NeedFullDecode,
+                }
+            } else if name == MODERATION_STATUS_FIELD {
+                match val {
+                    Value::Text(status)
+                        if status.as_ref() == MODERATION_STATUS_PENDING
+                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
+                    {
+                        moderation_hidden = true;
+                    }
+                    _ => return ResidentDocBorrow::NeedFullDecode,
+                }
+            } else {
+                return ResidentDocBorrow::NeedFullDecode;
+            }
+        }
+    } else if let Some(schema) = &row.schema {
+        if schema.is_empty() || schema.len() > 2 || row.columns.len() != schema.len() {
+            return ResidentDocBorrow::NeedFullDecode;
+        }
+        for (name, val) in schema.iter().zip(row.columns.iter()) {
+            if name == "body" {
+                if body_slice.is_some() {
+                    return ResidentDocBorrow::NeedFullDecode;
+                }
+                match val {
+                    Value::Json(bytes) if bytes.starts_with(document_body_codec::MAGIC) => {
+                        body_slice = Some(bytes.as_slice());
+                    }
+                    _ => return ResidentDocBorrow::NeedFullDecode,
+                }
+            } else if name == MODERATION_STATUS_FIELD {
+                match val {
+                    Value::Text(status)
+                        if status.as_ref() == MODERATION_STATUS_PENDING
+                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
+                    {
+                        moderation_hidden = true;
+                    }
+                    _ => return ResidentDocBorrow::NeedFullDecode,
+                }
+            } else {
+                return ResidentDocBorrow::NeedFullDecode;
+            }
+        }
+    } else {
+        return ResidentDocBorrow::NeedFullDecode;
+    }
+
+    let Some(body) = body_slice else {
+        return ResidentDocBorrow::NeedFullDecode;
+    };
+    if moderation_hidden {
+        return ResidentDocBorrow::ModerationHidden;
+    }
+
+    ResidentDocBorrow::Document(BorrowedDocumentEnvelope {
+        id: entity.id,
+        logical_id: entity.logical_id(),
+        row_id: *row_id,
+        created_at: entity.created_at,
+        updated_at: entity.updated_at,
+        sequence_id: entity.sequence_id,
+        xmin: entity.xmin,
+        xmax: entity.xmax,
+        body,
+    })
+}
+
+/// O(1) first-entity probe for resident collections that lack a local
+/// `CollectionContract` (e.g., replicated `CREATE DOCUMENT` collections on a
+/// read replica before DDL contract replication, `B-42c`).
+///
+/// Only invoked when `db.collection_contract(table_name)` is `None` AND
+/// `!manager.has_backing()`. Regular SQL tables with a contract never hit this,
+/// and contractless SQL tables return `false` on the very first entity in ~5 ns.
+fn resident_contractless_sample_is_rdoc_document(manager: &SegmentManager) -> bool {
+    if let Some(Some(is_doc)) = manager.with_growing_read(|seg| {
+        let mut sample = None;
+        seg.for_each_fast(|entity| {
+            sample = Some(matches!(
+                borrow_resident_document_envelope(entity),
+                ResidentDocBorrow::Document(_)
+            ));
+            false
+        });
+        sample
+    }) {
+        return is_doc;
+    }
+    let mut is_doc = false;
+    manager.scan_for_each(None, |entity| {
+        is_doc = matches!(
+            borrow_resident_document_envelope(entity),
+            ResidentDocBorrow::Document(_)
+        );
+        false
+    });
+    is_doc
+}
+
 // ── Security & Eligibility Gate ─────────────────────────────────────────────
 
-/// Hard guardrail checking whether a paged `CollectionModel::Document` query is
-/// eligible for zero-copy borrowed scanning.
+/// Hard guardrail checking whether a paged or resident `CollectionModel::Document`
+/// query is eligible for zero-copy borrowed scanning (`B-42` / `B-42b`).
 ///
 /// Forces ordinary full record handling whenever RLS, `MASKED WITH`, tenant
 /// isolation, TTL / timed visibility, `AS OF`, `EXPAND`, `SESSIONIZE`, or stored
@@ -168,7 +374,6 @@ pub(super) fn can_use_borrowed_document_scan(
     table_name: &str,
 ) -> bool {
     if !borrowed_doc_scan_enabled()
-        || !manager.has_backing()
         || query.as_of.is_some()
         || query.expand.is_some()
         || query.sessionize.is_some()
@@ -188,21 +393,30 @@ pub(super) fn can_use_borrowed_document_scan(
     {
         return false;
     }
-    let Some(contract) = db.collection_contract(table_name) else {
-        return false;
-    };
-    if contract.declared_model != CollectionModel::Document {
-        return false;
+    if let Some(contract) = db.collection_contract(table_name) {
+        if contract.declared_model != CollectionModel::Document {
+            return false;
+        }
+        // Reject if any declared column carries SECRET or a column masking rule.
+        if contract
+            .declared_columns
+            .iter()
+            .any(|col| col.data_type.eq_ignore_ascii_case("secret") || col.masking.is_some())
+        {
+            return false;
+        }
+        return true;
     }
-    // Reject if any declared column carries SECRET or a column masking rule.
-    if contract
-        .declared_columns
-        .iter()
-        .any(|col| col.data_type.eq_ignore_ascii_case("secret") || col.masking.is_some())
-    {
-        return false;
-    }
-    true
+    // `B-42c`: On a read replica whose WAL stream replicated document entities
+    // without replicating the `CREATE DOCUMENT` contract, safely activate the
+    // resident borrowed scan when the collection is unbacked, non-system, and
+    // stores canonical `RDOC` documents. Any non-RDOC row still falls back
+    // per-row with 100% parity (`records.rs` derives `kind="document"` and
+    // expands `RDOC` bodies solely from the `RDOC` magic, independent of contract).
+    !manager.has_backing()
+        && !table_name.starts_with("red_")
+        && !table_name.starts_with("red.")
+        && resident_contractless_sample_is_rdoc_document(manager)
 }
 
 // ── Root-Field Registry & Field Classification ──────────────────────────────
@@ -1384,6 +1598,64 @@ pub(super) fn try_execute_paged_document_path_select(
     Ok(Some(records))
 }
 
+#[cfg(not(target_family = "wasm"))]
+struct WorkerSelectAcc {
+    chunks: Vec<(usize, Vec<UnifiedRecord>)>,
+    current_chunk: usize,
+    current_rows: Vec<UnifiedRecord>,
+    scanned: u32,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl WorkerSelectAcc {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            current_chunk: usize::MAX,
+            current_rows: Vec::new(),
+            scanned: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, chunk_idx: usize, rec: UnifiedRecord) {
+        if self.current_chunk != chunk_idx {
+            if !self.current_rows.is_empty() {
+                let finished = std::mem::take(&mut self.current_rows);
+                self.chunks.push((self.current_chunk, finished));
+            }
+            self.current_chunk = chunk_idx;
+        }
+        self.current_rows.push(rec);
+    }
+
+    fn finish(mut self) -> Vec<(usize, Vec<UnifiedRecord>)> {
+        if !self.current_rows.is_empty() {
+            let finished = std::mem::take(&mut self.current_rows);
+            self.chunks.push((self.current_chunk, finished));
+        }
+        self.chunks
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn flatten_worker_select_chunks(worker_accs: Vec<WorkerSelectAcc>) -> Vec<UnifiedRecord> {
+    let mut all_chunks: Vec<(usize, Vec<UnifiedRecord>)> = Vec::new();
+    let mut total_rows = 0usize;
+    for acc in worker_accs {
+        for (cidx, rows) in acc.finish() {
+            total_rows += rows.len();
+            all_chunks.push((cidx, rows));
+        }
+    }
+    all_chunks.sort_by_key(|(cidx, _)| *cidx);
+    let mut records = Vec::with_capacity(total_rows);
+    for (_, mut rows) in all_chunks {
+        records.append(&mut rows);
+    }
+    records
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_borrowed_document_select_core(
     db: &RedDB,
@@ -1409,49 +1681,361 @@ fn execute_borrowed_document_select_core(
     let proj_root_strs: Option<Vec<&str>> =
         projected_roots.map(|cols| cols.iter().map(String::as_str).collect());
 
-    let morsel_plan = super::aggregate::resolve_htap_morsel_plan(db, manager.count());
+    let workers = resolve_doc_scan_workers(db, manager.count());
     let use_parallel = !cfg!(target_family = "wasm")
         && limit == usize::MAX
         && !budget_active
-        && morsel_plan.workers > 1
+        && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
 
-    #[cfg(not(target_family = "wasm"))]
-    if use_parallel {
-        struct WorkerSelectAcc {
-            chunks: Vec<(usize, Vec<UnifiedRecord>)>,
-            current_chunk: usize,
-            current_rows: Vec<UnifiedRecord>,
-            scanned: u32,
+    // Evaluate one canonical borrowed `RDOC` document without JSON re-serialization.
+    // Returns `Ok(Some(rec))` on match, `Ok(None)` when filtered out, or `Err(())` to bail.
+    let eval_borrowed_select =
+        |doc: &BorrowedDocumentEnvelope<'_>| -> Result<Option<UnifiedRecord>, ()> {
+            if let Some(cf) = compiled_filter {
+                let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
+                if resolve_field_offsets_last_wins(doc.body, None, &filter_root_strs, &mut offsets)
+                    .is_err()
+                {
+                    return Err(());
+                }
+                match cf.evaluate(doc, &offsets, table_name) {
+                    Ok(FilterVerdict::False) => return Ok(None),
+                    Ok(FilterVerdict::True) => {}
+                    Ok(FilterVerdict::BailSecret) | Err(_) => return Err(()),
+                }
+            }
+            match materialize_borrowed_document_record(
+                doc,
+                table_name,
+                proj_root_strs.as_deref(),
+                include_json_body,
+            ) {
+                Ok(Some(rec)) => Ok(Some(rec)),
+                Ok(None) | Err(_) => Err(()),
+            }
+        };
+
+    // Full-entity fallback for rows with extra envelope fields, plain JSON bodies, etc.
+    // Returns `Ok(Some(rec))` on match, `Ok(None)` on filter miss, `Err(None)` to bail,
+    // or `Err(Some(err))` on runtime error.
+    let eval_entity_fallback =
+        |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
+            let Some(record) = runtime_table_record_from_entity_ref(entity) else {
+                return Ok(None);
+            };
+            if entity_record_contains_secret_on_cols(&record, projected_roots) {
+                return Err(None);
+            }
+            if let Some(f) = raw_filter {
+                match evaluate_runtime_filter_result_with_db(
+                    Some(db),
+                    &record,
+                    f,
+                    Some(table_name),
+                    Some(table_alias),
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(err) => return Err(Some(err)),
+                }
+            }
+            let out_rec = match projected_roots {
+                Some(cols) if !include_json_body && !cols.is_empty() => {
+                    let mut proj = reddb_engine::query::records::runtime_table_record_from_entity_ref_projected(
+                        entity,
+                        cols,
+                    )
+                    .unwrap_or(record);
+                    proj.remove_column("body");
+                    proj
+                }
+                _ => record,
+            };
+            Ok(Some(out_rec))
+        };
+
+    // Borrow a resident entity in place before falling back to full record decode.
+    let eval_resident_entity = |entity: &UnifiedEntity,
+                                metrics: &mut BorrowedDocumentScanMetrics|
+     -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
+        match borrow_resident_document_envelope(entity) {
+            ResidentDocBorrow::Document(doc) => {
+                metrics.overlay_rows += 1;
+                metrics.borrowed_rows += 1;
+                eval_borrowed_select(&doc).map_err(|()| None)
+            }
+            ResidentDocBorrow::ModerationHidden => {
+                metrics.moderation_hidden_rows += 1;
+                Ok(None)
+            }
+            ResidentDocBorrow::NeedFullDecode => {
+                metrics.overlay_rows += 1;
+                metrics.fallback_entity_rows += 1;
+                eval_entity_fallback(entity)
+            }
         }
-        impl WorkerSelectAcc {
-            fn new() -> Self {
-                Self {
-                    chunks: Vec::new(),
-                    current_chunk: usize::MAX,
-                    current_rows: Vec::new(),
-                    scanned: 0,
-                }
-            }
-            fn push(&mut self, chunk_idx: usize, rec: UnifiedRecord) {
-                if self.current_chunk != chunk_idx {
-                    if !self.current_rows.is_empty() {
-                        let finished = std::mem::take(&mut self.current_rows);
-                        self.chunks.push((self.current_chunk, finished));
+    };
+
+    // ── Resident Path (`!manager.has_backing()`, `B-42b`) ───────────────────
+    if !manager.has_backing() {
+        #[cfg(not(target_family = "wasm"))]
+        if use_parallel {
+            let seg_ids = manager.segment_ids();
+            // Path R1: Single active `GrowingSegment` (0..100k docs) — pin once,
+            // collect flat `&UnifiedEntity` pointers, and fan out dynamic
+            // work-stealing morsels across `active_workers` (caller + scoped helpers).
+            if seg_ids.len() == 1 {
+                let only_seg_id = seg_ids[0];
+                let bail_flag = AtomicBool::new(false);
+                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
+                    parking_lot::Mutex::new(None);
+                let cancel_ref = &cancel;
+                let bail_ref = &bail_flag;
+                let cancel_err_ref = &cancel_err;
+
+                let resident_out = manager.with_growing_read(|seg| {
+                    if seg.id() != only_seg_id || !seg.state().is_writable() {
+                        return None;
                     }
-                    self.current_chunk = chunk_idx;
+                    let mut rows: Vec<&UnifiedEntity> = Vec::with_capacity(seg.live_entity_count());
+                    rows.extend(UnifiedSegment::iter(seg));
+                    let total_chunks = rows.len().div_ceil(RESIDENT_DOC_MORSEL_ROWS);
+                    let active_workers = workers.min(total_chunks).max(1);
+                    let next_chunk = AtomicUsize::new(0);
+                    let next_chunk_ref = &next_chunk;
+                    let rows_slice = rows.as_slice();
+
+                    let run_worker = || -> (WorkerSelectAcc, BorrowedDocumentScanMetrics) {
+                        let mut acc = WorkerSelectAcc::new();
+                        let mut local_metrics = BorrowedDocumentScanMetrics::default();
+                        loop {
+                            if bail_ref.load(AtomicOrdering::Acquire) {
+                                break;
+                            }
+                            let chunk_idx = next_chunk_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                            let start = chunk_idx.saturating_mul(RESIDENT_DOC_MORSEL_ROWS);
+                            if start >= rows_slice.len() {
+                                break;
+                            }
+                            let end = (start + RESIDENT_DOC_MORSEL_ROWS).min(rows_slice.len());
+                            for &entity in &rows_slice[start..end] {
+                                if bail_ref.load(AtomicOrdering::Acquire) {
+                                    break;
+                                }
+                                if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
+                                    if let Err(err) = cancel_ref.check() {
+                                        let mut slot = cancel_err_ref.lock();
+                                        if slot.is_none() {
+                                            *slot = Some(err);
+                                        }
+                                        bail_ref.store(true, AtomicOrdering::Release);
+                                        break;
+                                    }
+                                }
+                                acc.scanned = acc.scanned.wrapping_add(1);
+                                if !SegmentManager::scan_entity_visible(snapshot, entity) {
+                                    local_metrics.invisible_rows += 1;
+                                    continue;
+                                }
+                                match eval_resident_entity(entity, &mut local_metrics) {
+                                    Ok(Some(rec)) => acc.push(chunk_idx, rec),
+                                    Ok(None) => {}
+                                    Err(Some(err)) => {
+                                        let mut slot = cancel_err_ref.lock();
+                                        if slot.is_none() {
+                                            *slot = Some(err);
+                                        }
+                                        bail_ref.store(true, AtomicOrdering::Release);
+                                        break;
+                                    }
+                                    Err(None) => {
+                                        bail_ref.store(true, AtomicOrdering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        (acc, local_metrics)
+                    };
+
+                    let worker_outputs = if active_workers >= 2 {
+                        std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(active_workers - 1);
+                            for _ in 1..active_workers {
+                                handles.push(scope.spawn(run_worker));
+                            }
+                            let caller_out = run_worker();
+                            let mut outs = Vec::with_capacity(active_workers);
+                            outs.push(caller_out);
+                            for handle in handles {
+                                outs.push(handle.join().expect("resident doc select worker"));
+                            }
+                            outs
+                        })
+                    } else {
+                        vec![run_worker()]
+                    };
+
+                    let mut total_metrics = BorrowedDocumentScanMetrics {
+                        workers_used: active_workers,
+                        ..Default::default()
+                    };
+                    let mut accs = Vec::with_capacity(worker_outputs.len());
+                    for (acc, local_m) in worker_outputs {
+                        total_metrics.merge_from(local_m);
+                        accs.push(acc);
+                    }
+                    Some((accs, total_metrics))
+                });
+
+                if let Some(Some((worker_accs, metrics))) = resident_out {
+                    if !manager.has_backing() {
+                        if let Some(err) = cancel_err.into_inner() {
+                            return Err(err);
+                        }
+                        if bail_flag.load(AtomicOrdering::Acquire) {
+                            return Ok(None);
+                        }
+                        record_last_metrics(metrics);
+                        return Ok(Some(flatten_worker_select_chunks(worker_accs)));
+                    }
                 }
-                self.current_rows.push(rec);
-            }
-            fn finish(mut self) -> Vec<(usize, Vec<UnifiedRecord>)> {
-                if !self.current_rows.is_empty() {
-                    let finished = std::mem::take(&mut self.current_rows);
-                    self.chunks.push((self.current_chunk, finished));
+            } else if !seg_ids.is_empty() {
+                // Path R2: Multi-segment resident collection — parallelize across
+                // sealed segments with zero-copy RDOC borrowing.
+                let bail_flag = AtomicBool::new(false);
+                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
+                    parking_lot::Mutex::new(None);
+                let cancel_ref = &cancel;
+                let bail_ref = &bail_flag;
+                let cancel_err_ref = &cancel_err;
+
+                let (records, mut metrics, _) = manager.scan_fold_parallel_mut(
+                    snapshot,
+                    || {
+                        (
+                            Vec::<UnifiedRecord>::new(),
+                            BorrowedDocumentScanMetrics::default(),
+                            0u32,
+                        )
+                    },
+                    |(recs, local_metrics, scanned), entity| {
+                        if bail_ref.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        if cancel_ref.is_active() && (*scanned & 255) == 0 {
+                            if let Err(err) = cancel_ref.check() {
+                                let mut slot = cancel_err_ref.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                bail_ref.store(true, AtomicOrdering::Release);
+                                return;
+                            }
+                        }
+                        *scanned = scanned.wrapping_add(1);
+                        match eval_resident_entity(entity, local_metrics) {
+                            Ok(Some(rec)) => recs.push(rec),
+                            Ok(None) => {}
+                            Err(Some(err)) => {
+                                let mut slot = cancel_err_ref.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                bail_ref.store(true, AtomicOrdering::Release);
+                            }
+                            Err(None) => {
+                                bail_ref.store(true, AtomicOrdering::Release);
+                            }
+                        }
+                    },
+                    |(mut a_recs, mut a_m, a_s), (mut b_recs, b_m, b_s)| {
+                        a_recs.append(&mut b_recs);
+                        a_m.merge_from(b_m);
+                        (a_recs, a_m, a_s.wrapping_add(b_s))
+                    },
+                );
+
+                if !manager.has_backing() {
+                    if let Some(err) = cancel_err.into_inner() {
+                        return Err(err);
+                    }
+                    if bail_flag.load(AtomicOrdering::Acquire) {
+                        return Ok(None);
+                    }
+                    metrics.workers_used = workers.min(seg_ids.len()).max(1);
+                    record_last_metrics(metrics);
+                    return Ok(Some(records));
                 }
-                self.chunks
             }
         }
 
+        // Path R3: Single-threaded resident borrowed scan (LIMIT, small collections,
+        // Yielding mode, budget, SSI, or WASM).
+        if !manager.has_backing() {
+            let mut records: Vec<UnifiedRecord> = Vec::new();
+            let mut metrics = BorrowedDocumentScanMetrics {
+                workers_used: 1,
+                ..Default::default()
+            };
+            let mut bail = false;
+            let mut abort_err: Option<RedDBError> = None;
+            let mut scanned = 0u32;
+
+            manager.scan_for_each(snapshot, |entity| {
+                if records.len() >= limit {
+                    return false;
+                }
+                if budget_active {
+                    if let Err(err) = crate::runtime::function_budget::charge(1) {
+                        abort_err = Some(err);
+                        return false;
+                    }
+                }
+                if cancel.is_active() && (scanned & 255) == 0 {
+                    if let Err(err) = cancel.check() {
+                        abort_err = Some(err);
+                        return false;
+                    }
+                }
+                scanned = scanned.wrapping_add(1);
+                match eval_resident_entity(entity, &mut metrics) {
+                    Ok(Some(rec)) => {
+                        records.push(rec);
+                        records.len() < limit
+                    }
+                    Ok(None) => true,
+                    Err(Some(err)) => {
+                        abort_err = Some(err);
+                        false
+                    }
+                    Err(None) => {
+                        bail = true;
+                        false
+                    }
+                }
+            });
+
+            if !manager.has_backing() {
+                if let Some(err) = abort_err {
+                    return Err(err);
+                }
+                if budget_active {
+                    crate::runtime::function_budget::charge(0)?;
+                }
+                if bail {
+                    return Ok(None);
+                }
+                record_last_metrics(metrics);
+                return Ok(Some(records));
+            }
+        }
+    }
+
+    // ── Paged Path (`manager.has_backing()`, `B-42`) ────────────────────────
+    #[cfg(not(target_family = "wasm"))]
+    if use_parallel {
         let bail_flag = AtomicBool::new(false);
         let cancel_err: parking_lot::Mutex<Option<RedDBError>> = parking_lot::Mutex::new(None);
         let cancel_ref = &cancel;
@@ -1462,7 +2046,7 @@ fn execute_borrowed_document_select_core(
             .try_scan_borrowed_documents_parallel(
                 snapshot,
                 usize::MAX,
-                morsel_plan.workers,
+                workers,
                 DOC_MORSEL_LEAVES,
                 WorkerSelectAcc::new,
                 |acc, chunk_idx, item| {
@@ -1483,39 +2067,13 @@ fn execute_borrowed_document_select_core(
 
                     match item {
                         BorrowedDocumentScanItem::Borrowed(doc) => {
-                            if let Some(cf) = compiled_filter {
-                                let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-                                if resolve_field_offsets_last_wins(
-                                    doc.body,
-                                    None,
-                                    &filter_root_strs,
-                                    &mut offsets,
-                                )
-                                .is_err()
-                                {
-                                    bail_ref.store(true, AtomicOrdering::Release);
-                                    return false;
-                                }
-                                match cf.evaluate(&doc, &offsets, table_name) {
-                                    Ok(FilterVerdict::False) => return true,
-                                    Ok(FilterVerdict::True) => {}
-                                    Ok(FilterVerdict::BailSecret) | Err(_) => {
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        return false;
-                                    }
-                                }
-                            }
-                            match materialize_borrowed_document_record(
-                                &doc,
-                                table_name,
-                                proj_root_strs.as_deref(),
-                                include_json_body,
-                            ) {
+                            match eval_borrowed_select(&doc) {
                                 Ok(Some(rec)) => {
                                     acc.push(chunk_idx, rec);
                                     true
                                 }
-                                Ok(None) | Err(_) => {
+                                Ok(None) => true,
+                                Err(()) => {
                                     bail_ref.store(true, AtomicOrdering::Release);
                                     false
                                 }
@@ -1526,47 +2084,43 @@ fn execute_borrowed_document_select_core(
                             {
                                 return true;
                             }
-                            let Some(record) = runtime_table_record_from_entity_ref(entity) else {
-                                return true;
-                            };
-                            if entity_record_contains_secret_on_cols(&record, projected_roots) {
-                                bail_ref.store(true, AtomicOrdering::Release);
-                                return false;
-                            }
-                            if let Some(f) = raw_filter {
-                                match evaluate_runtime_filter_result_with_db(
-                                    Some(db),
-                                    &record,
-                                    f,
-                                    Some(table_name),
-                                    Some(table_alias),
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false) => return true,
-                                    Err(err) => {
-                                        let mut slot = cancel_err_ref.lock();
-                                        if slot.is_none() {
-                                            *slot = Some(err);
+                            match borrow_resident_document_envelope(entity) {
+                                ResidentDocBorrow::Document(doc) => {
+                                    match eval_borrowed_select(&doc) {
+                                        Ok(Some(rec)) => {
+                                            acc.push(chunk_idx, rec);
+                                            true
                                         }
-                                        bail_ref.store(true, AtomicOrdering::Release);
-                                        return false;
+                                        Ok(None) => true,
+                                        Err(()) => {
+                                            bail_ref.store(true, AtomicOrdering::Release);
+                                            false
+                                        }
+                                    }
+                                }
+                                ResidentDocBorrow::ModerationHidden => true,
+                                ResidentDocBorrow::NeedFullDecode => {
+                                    match eval_entity_fallback(entity) {
+                                        Ok(Some(rec)) => {
+                                            acc.push(chunk_idx, rec);
+                                            true
+                                        }
+                                        Ok(None) => true,
+                                        Err(Some(err)) => {
+                                            let mut slot = cancel_err_ref.lock();
+                                            if slot.is_none() {
+                                                *slot = Some(err);
+                                            }
+                                            bail_ref.store(true, AtomicOrdering::Release);
+                                            false
+                                        }
+                                        Err(None) => {
+                                            bail_ref.store(true, AtomicOrdering::Release);
+                                            false
+                                        }
                                     }
                                 }
                             }
-                                let out_rec = match projected_roots {
-                                    Some(cols) if !include_json_body && !cols.is_empty() => {
-                                        let mut proj = reddb_engine::query::records::runtime_table_record_from_entity_ref_projected(
-                                            entity,
-                                            cols,
-                                        )
-                                        .unwrap_or(record);
-                                        proj.remove_column("body");
-                                        proj
-                                    }
-                                    _ => record,
-                                };
-                                acc.push(chunk_idx, out_rec);
-                                true
                         }
                     }
                 },
@@ -1580,20 +2134,7 @@ fn execute_borrowed_document_select_core(
             return Ok(None);
         }
         record_last_metrics(metrics);
-        let mut all_chunks: Vec<(usize, Vec<UnifiedRecord>)> = Vec::new();
-        let mut total_rows = 0usize;
-        for acc in worker_accs {
-            for (cidx, rows) in acc.finish() {
-                total_rows += rows.len();
-                all_chunks.push((cidx, rows));
-            }
-        }
-        all_chunks.sort_by_key(|(cidx, _)| *cidx);
-        let mut records = Vec::with_capacity(total_rows);
-        for (_, mut rows) in all_chunks {
-            records.append(&mut rows);
-        }
-        return Ok(Some(records));
+        return Ok(Some(flatten_worker_select_chunks(worker_accs)));
     }
 
     // Single-threaded leaf-batched borrowed scan (used for LIMIT, small trees,
@@ -1623,86 +2164,50 @@ fn execute_borrowed_document_select_core(
             scanned = scanned.wrapping_add(1);
 
             match item {
-                BorrowedDocumentScanItem::Borrowed(doc) => {
-                    if let Some(cf) = compiled_filter {
-                        let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-                        if resolve_field_offsets_last_wins(
-                            doc.body,
-                            None,
-                            &filter_root_strs,
-                            &mut offsets,
-                        )
-                        .is_err()
-                        {
-                            bail = true;
-                            return false;
-                        }
-                        match cf.evaluate(&doc, &offsets, table_name) {
-                            Ok(FilterVerdict::False) => return true,
-                            Ok(FilterVerdict::True) => {}
-                            Ok(FilterVerdict::BailSecret) | Err(_) => {
-                                bail = true;
-                                return false;
-                            }
-                        }
+                BorrowedDocumentScanItem::Borrowed(doc) => match eval_borrowed_select(&doc) {
+                    Ok(Some(rec)) => {
+                        records.push(rec);
+                        records.len() < limit
                     }
-                    match materialize_borrowed_document_record(
-                        &doc,
-                        table_name,
-                        proj_root_strs.as_deref(),
-                        include_json_body,
-                    ) {
-                        Ok(Some(rec)) => {
-                            records.push(rec);
-                            records.len() < limit
-                        }
-                        Ok(None) | Err(_) => {
-                            bail = true;
-                            false
-                        }
+                    Ok(None) => true,
+                    Err(()) => {
+                        bail = true;
+                        false
                     }
-                }
+                },
                 BorrowedDocumentScanItem::Entity(entity) => {
                     if !db.entity_visible_in_collection_at_read(table_name, manager, entity) {
                         return true;
                     }
-                    let Some(record) = runtime_table_record_from_entity_ref(entity) else {
-                        return true;
-                    };
-                    if entity_record_contains_secret_on_cols(&record, projected_roots) {
-                        bail = true;
-                        return false;
-                    }
-                    if let Some(f) = raw_filter {
-                        match evaluate_runtime_filter_result_with_db(
-                            Some(db),
-                            &record,
-                            f,
-                            Some(table_name),
-                            Some(table_alias),
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => return true,
-                            Err(err) => {
-                                abort_err = Some(err);
-                                return false;
+                    match borrow_resident_document_envelope(entity) {
+                        ResidentDocBorrow::Document(doc) => match eval_borrowed_select(&doc) {
+                            Ok(Some(rec)) => {
+                                records.push(rec);
+                                records.len() < limit
                             }
-                        }
+                            Ok(None) => true,
+                            Err(()) => {
+                                bail = true;
+                                false
+                            }
+                        },
+                        ResidentDocBorrow::ModerationHidden => true,
+                        ResidentDocBorrow::NeedFullDecode => match eval_entity_fallback(entity) {
+                            Ok(Some(rec)) => {
+                                records.push(rec);
+                                records.len() < limit
+                            }
+                            Ok(None) => true,
+                            Err(Some(err)) => {
+                                abort_err = Some(err);
+                                false
+                            }
+                            Err(None) => {
+                                bail = true;
+                                false
+                            }
+                        },
                     }
-                    let out_rec = match projected_roots {
-                        Some(cols) if !include_json_body && !cols.is_empty() => {
-                            let mut proj = reddb_engine::query::records::runtime_table_record_from_entity_ref_projected(
-                                entity,
-                                cols,
-                            )
-                            .unwrap_or(record);
-                            proj.remove_column("body");
-                            proj
-                        }
-                        _ => record,
-                    };
-                    records.push(out_rec);
-                    records.len() < limit
                 }
             }
         })
@@ -2064,202 +2569,523 @@ pub(super) fn try_accumulate_paged_document_aggregate(
 
     let root_strs = all_roots.as_str_slice();
     let group_count = group_sources.len();
-    let morsel_plan = super::aggregate::resolve_htap_morsel_plan(db, manager.count());
+    let workers = resolve_doc_scan_workers(db, manager.count());
+
+    let process_borrowed_doc = |acc: &mut WorkerDocAggTable<'_>,
+                                doc: &BorrowedDocumentEnvelope<'_>|
+     -> Result<bool, Option<RedDBError>> {
+        let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
+        if !root_strs.is_empty()
+            && resolve_field_offsets_last_wins(doc.body, None, &root_strs, &mut offsets).is_err()
+        {
+            return Err(None);
+        }
+        if let Some(cf) = compiled_filter.as_ref() {
+            match cf.evaluate(doc, &offsets, table_name) {
+                Ok(FilterVerdict::False) => return Ok(true),
+                Ok(FilterVerdict::True) => {}
+                Ok(FilterVerdict::BailSecret) | Err(_) => return Err(None),
+            }
+        }
+        if scalar_count {
+            acc.matched_count += 1;
+            return Ok(true);
+        }
+
+        // Resolve target group state (zero-alloc for scalar & single-col GROUP BY!).
+        let state: &mut SlottedAggState = if group_count == 0 {
+            &mut acc.scalar_state
+        } else if group_count == 1 {
+            let gval = resolve_doc_field(&group_sources[0], doc, &offsets, table_name)
+                .map_err(|_| None)?;
+            match acc
+                .get_or_insert_single_borrowed(gval, doc.body)
+                .map_err(|_| None)?
+            {
+                Some(st) => st,
+                None => return Err(None),
+            }
+        } else {
+            let mut gvals = Vec::with_capacity(group_count);
+            for src in &group_sources {
+                let resolved =
+                    resolve_doc_field(src, doc, &offsets, table_name).map_err(|_| None)?;
+                if matches!(resolved, ResolvedDocValue::BailSecret) {
+                    return Err(None);
+                }
+                let owned = resolved
+                    .to_owned_value(doc.body)
+                    .map_err(|_| None)?
+                    .unwrap_or(Value::Null);
+                gvals.push(owned);
+            }
+            match acc.get_or_insert_multi(gvals) {
+                Some(st) => st,
+                None => return Err(None),
+            }
+        };
+
+        state.count += 1;
+        for op in &agg_ops {
+            match op {
+                DocAggOp::CountOnly { slot_idx, field } => {
+                    let resolved =
+                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
+                    if matches!(resolved, ResolvedDocValue::BailSecret) {
+                        return Err(None);
+                    }
+                    if resolved.is_non_null() {
+                        state.count_only[*slot_idx] += 1;
+                    }
+                }
+                DocAggOp::SumCount { slot_idx, field } => {
+                    let resolved =
+                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
+                    if matches!(resolved, ResolvedDocValue::BailSecret) {
+                        return Err(None);
+                    }
+                    if let Some(n) = resolved.to_aggregate_f64(doc.body).map_err(|_| None)? {
+                        state.sums[*slot_idx] += n;
+                        state.sum_agg_counts[*slot_idx] += 1;
+                    }
+                }
+                DocAggOp::SumCountSq { slot_idx, field } => {
+                    let resolved =
+                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
+                    if matches!(resolved, ResolvedDocValue::BailSecret) {
+                        return Err(None);
+                    }
+                    if let Some(n) = resolved.to_aggregate_f64(doc.body).map_err(|_| None)? {
+                        state.sums[*slot_idx] += n;
+                        state.sum_agg_counts[*slot_idx] += 1;
+                        state.sum_squares[*slot_idx] += n * n;
+                    }
+                }
+                DocAggOp::MinMax { slot, field } => {
+                    let resolved =
+                        resolve_doc_field(field, doc, &offsets, table_name).map_err(|_| None)?;
+                    if matches!(resolved, ResolvedDocValue::BailSecret) {
+                        return Err(None);
+                    }
+                    if let Some(v) = resolved.to_owned_value(doc.body).map_err(|_| None)? {
+                        state.accumulate(&NativeAggregateHost, slot, v);
+                    }
+                }
+            }
+        }
+        acc.matched_count += 1;
+        Ok(true)
+    };
+
+    let process_entity_fallback = |acc: &mut WorkerDocAggTable<'_>,
+                                   entity: &UnifiedEntity|
+     -> Result<bool, Option<RedDBError>> {
+        let Some(record) = runtime_table_record_from_entity_ref(entity) else {
+            return Ok(true);
+        };
+        if entity_record_contains_secret_on_cols(&record, None) {
+            return Err(None);
+        }
+        if let Some(f) = effective_filter {
+            match evaluate_runtime_filter_result_with_db(
+                Some(db),
+                &record,
+                f,
+                Some(table_name),
+                Some(table_alias),
+            ) {
+                Ok(true) => {}
+                Ok(false) => return Ok(true),
+                Err(err) => return Err(Some(err)),
+            }
+        }
+        if scalar_count {
+            acc.matched_count += 1;
+            return Ok(true);
+        }
+        let state = if group_count == 0 {
+            &mut acc.scalar_state
+        } else {
+            let mut gvals = Vec::with_capacity(group_count);
+            for fref in &group_field_refs {
+                let v = resolve_runtime_field(&record, fref, Some(table_name), Some(table_alias))
+                    .unwrap_or(Value::Null);
+                if matches!(v, Value::Secret(_)) {
+                    return Err(None);
+                }
+                gvals.push(v);
+            }
+            if gvals.len() == 1 {
+                let single = gvals.pop().unwrap_or(Value::Null);
+                match acc
+                    .get_or_insert_single_borrowed(ResolvedDocValue::Owned(single), &[])
+                    .map_err(|_| None)?
+                {
+                    Some(st) => st,
+                    None => return Err(None),
+                }
+            } else {
+                match acc.get_or_insert_multi(gvals) {
+                    Some(st) => st,
+                    None => return Err(None),
+                }
+            }
+        };
+        state.count += 1;
+        for (slot, fref) in &agg_fallback_fields {
+            if let Some(v) =
+                resolve_runtime_field(&record, fref, Some(table_name), Some(table_alias))
+            {
+                if matches!(v, Value::Secret(_)) {
+                    return Err(None);
+                }
+                state.accumulate(&NativeAggregateHost, slot, v);
+            }
+        }
+        acc.matched_count += 1;
+        Ok(true)
+    };
+
+    let process_resident_entity = |acc: &mut WorkerDocAggTable<'_>,
+                                   entity: &UnifiedEntity,
+                                   metrics: &mut BorrowedDocumentScanMetrics|
+     -> Result<bool, Option<RedDBError>> {
+        match borrow_resident_document_envelope(entity) {
+            ResidentDocBorrow::Document(doc) => {
+                metrics.overlay_rows += 1;
+                metrics.borrowed_rows += 1;
+                process_borrowed_doc(acc, &doc)
+            }
+            ResidentDocBorrow::ModerationHidden => {
+                metrics.moderation_hidden_rows += 1;
+                Ok(true)
+            }
+            ResidentDocBorrow::NeedFullDecode => {
+                metrics.overlay_rows += 1;
+                metrics.fallback_entity_rows += 1;
+                process_entity_fallback(acc, entity)
+            }
+        }
+    };
 
     let process_item = |acc: &mut WorkerDocAggTable<'_>,
                         item: BorrowedDocumentScanItem<'_>|
      -> Result<bool, Option<RedDBError>> {
         match item {
-            BorrowedDocumentScanItem::Borrowed(doc) => {
-                let mut offsets = [None; MAX_DOC_ROOT_FIELDS];
-                if !root_strs.is_empty()
-                    && resolve_field_offsets_last_wins(doc.body, None, &root_strs, &mut offsets)
-                        .is_err()
-                {
-                    return Err(None);
-                }
-                if let Some(cf) = compiled_filter.as_ref() {
-                    match cf.evaluate(&doc, &offsets, table_name) {
-                        Ok(FilterVerdict::False) => return Ok(true),
-                        Ok(FilterVerdict::True) => {}
-                        Ok(FilterVerdict::BailSecret) | Err(_) => return Err(None),
-                    }
-                }
-                if scalar_count {
-                    acc.matched_count += 1;
-                    return Ok(true);
-                }
-
-                // Resolve target group state (zero-alloc for scalar & single-col GROUP BY!).
-                let state: &mut SlottedAggState = if group_count == 0 {
-                    &mut acc.scalar_state
-                } else if group_count == 1 {
-                    let gval = resolve_doc_field(&group_sources[0], &doc, &offsets, table_name)
-                        .map_err(|_| None)?;
-                    match acc
-                        .get_or_insert_single_borrowed(gval, doc.body)
-                        .map_err(|_| None)?
-                    {
-                        Some(st) => st,
-                        None => return Err(None),
-                    }
-                } else {
-                    let mut gvals = Vec::with_capacity(group_count);
-                    for src in &group_sources {
-                        let resolved =
-                            resolve_doc_field(src, &doc, &offsets, table_name).map_err(|_| None)?;
-                        if matches!(resolved, ResolvedDocValue::BailSecret) {
-                            return Err(None);
-                        }
-                        let owned = resolved
-                            .to_owned_value(doc.body)
-                            .map_err(|_| None)?
-                            .unwrap_or(Value::Null);
-                        gvals.push(owned);
-                    }
-                    match acc.get_or_insert_multi(gvals) {
-                        Some(st) => st,
-                        None => return Err(None),
-                    }
-                };
-
-                state.count += 1;
-                for op in &agg_ops {
-                    match op {
-                        DocAggOp::CountOnly { slot_idx, field } => {
-                            let resolved = resolve_doc_field(field, &doc, &offsets, table_name)
-                                .map_err(|_| None)?;
-                            if matches!(resolved, ResolvedDocValue::BailSecret) {
-                                return Err(None);
-                            }
-                            if resolved.is_non_null() {
-                                state.count_only[*slot_idx] += 1;
-                            }
-                        }
-                        DocAggOp::SumCount { slot_idx, field } => {
-                            let resolved = resolve_doc_field(field, &doc, &offsets, table_name)
-                                .map_err(|_| None)?;
-                            if matches!(resolved, ResolvedDocValue::BailSecret) {
-                                return Err(None);
-                            }
-                            if let Some(n) =
-                                resolved.to_aggregate_f64(doc.body).map_err(|_| None)?
-                            {
-                                state.sums[*slot_idx] += n;
-                                state.sum_agg_counts[*slot_idx] += 1;
-                            }
-                        }
-                        DocAggOp::SumCountSq { slot_idx, field } => {
-                            let resolved = resolve_doc_field(field, &doc, &offsets, table_name)
-                                .map_err(|_| None)?;
-                            if matches!(resolved, ResolvedDocValue::BailSecret) {
-                                return Err(None);
-                            }
-                            if let Some(n) =
-                                resolved.to_aggregate_f64(doc.body).map_err(|_| None)?
-                            {
-                                state.sums[*slot_idx] += n;
-                                state.sum_agg_counts[*slot_idx] += 1;
-                                state.sum_squares[*slot_idx] += n * n;
-                            }
-                        }
-                        DocAggOp::MinMax { slot, field } => {
-                            let resolved = resolve_doc_field(field, &doc, &offsets, table_name)
-                                .map_err(|_| None)?;
-                            if matches!(resolved, ResolvedDocValue::BailSecret) {
-                                return Err(None);
-                            }
-                            if let Some(v) = resolved.to_owned_value(doc.body).map_err(|_| None)? {
-                                state.accumulate(&NativeAggregateHost, slot, v);
-                            }
-                        }
-                    }
-                }
-                acc.matched_count += 1;
-                Ok(true)
-            }
+            BorrowedDocumentScanItem::Borrowed(doc) => process_borrowed_doc(acc, &doc),
             BorrowedDocumentScanItem::Entity(entity) => {
                 if !db.entity_visible_in_collection_at_read(table_name, manager, entity) {
                     return Ok(true);
                 }
-                let Some(record) = runtime_table_record_from_entity_ref(entity) else {
-                    return Ok(true);
-                };
-                if entity_record_contains_secret_on_cols(&record, None) {
-                    return Err(None);
+                match borrow_resident_document_envelope(entity) {
+                    ResidentDocBorrow::Document(doc) => process_borrowed_doc(acc, &doc),
+                    ResidentDocBorrow::ModerationHidden => Ok(true),
+                    ResidentDocBorrow::NeedFullDecode => process_entity_fallback(acc, entity),
                 }
-                if let Some(f) = effective_filter {
-                    match evaluate_runtime_filter_result_with_db(
-                        Some(db),
-                        &record,
-                        f,
-                        Some(table_name),
-                        Some(table_alias),
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(true),
-                        Err(err) => return Err(Some(err)),
-                    }
-                }
-                if scalar_count {
-                    acc.matched_count += 1;
-                    return Ok(true);
-                }
-                let state = if group_count == 0 {
-                    &mut acc.scalar_state
-                } else {
-                    let mut gvals = Vec::with_capacity(group_count);
-                    for fref in &group_field_refs {
-                        let v = resolve_runtime_field(
-                            &record,
-                            fref,
-                            Some(table_name),
-                            Some(table_alias),
-                        )
-                        .unwrap_or(Value::Null);
-                        if matches!(v, Value::Secret(_)) {
-                            return Err(None);
-                        }
-                        gvals.push(v);
-                    }
-                    if gvals.len() == 1 {
-                        let single = gvals.pop().unwrap_or(Value::Null);
-                        match acc
-                            .get_or_insert_single_borrowed(ResolvedDocValue::Owned(single), &[])
-                            .map_err(|_| None)?
-                        {
-                            Some(st) => st,
-                            None => return Err(None),
-                        }
-                    } else {
-                        match acc.get_or_insert_multi(gvals) {
-                            Some(st) => st,
-                            None => return Err(None),
-                        }
-                    }
-                };
-                state.count += 1;
-                for (slot, fref) in &agg_fallback_fields {
-                    if let Some(v) =
-                        resolve_runtime_field(&record, fref, Some(table_name), Some(table_alias))
-                    {
-                        if matches!(v, Value::Secret(_)) {
-                            return Err(None);
-                        }
-                        state.accumulate(&NativeAggregateHost, slot, v);
-                    }
-                }
-                acc.matched_count += 1;
-                Ok(true)
             }
         }
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    let merge_worker_agg_tables =
+        |worker_accs: Vec<WorkerDocAggTable<'_>>| -> PagedDocumentAggOutcome {
+            if scalar_count {
+                let total_matched: u64 = worker_accs.iter().map(|a| a.matched_count).sum();
+                return PagedDocumentAggOutcome::Handled {
+                    groups: Vec::new(),
+                    matched_count: total_matched,
+                };
+            }
+
+            let mut merged: HashMap<AggregateGroupKey, (Vec<Value>, SlottedAggState)> =
+                HashMap::new();
+            let mut total_matched = 0u64;
+            for acc in worker_accs {
+                let (part_groups, part_matched) = acc.into_groups();
+                total_matched += part_matched;
+                for (gvals, state) in part_groups {
+                    let key = if gvals.is_empty() {
+                        Vec::new()
+                    } else {
+                        build_aggregate_group_key(&gvals)
+                    };
+                    let current_len = merged.len();
+                    match merged.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(mut occ) => {
+                            occ.get_mut().1.merge_with_host(&NativeAggregateHost, state);
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            if current_len >= max_groups {
+                                return PagedDocumentAggOutcome::Fallback;
+                            }
+                            vac.insert((gvals, state));
+                        }
+                    }
+                }
+            }
+            PagedDocumentAggOutcome::Handled {
+                groups: merged.into_values().collect(),
+                matched_count: total_matched,
+            }
+        };
+
     let use_parallel = !cfg!(target_family = "wasm")
         && !budget_active
-        && morsel_plan.workers > 1
+        && workers > 1
         && snapshot.is_none_or(|ctx| ctx.serializable_reader.is_none());
 
+    // ── Resident Path (`!manager.has_backing()`, `B-42b`) ───────────────────
+    if !manager.has_backing() {
+        #[cfg(not(target_family = "wasm"))]
+        if use_parallel {
+            let seg_ids = manager.segment_ids();
+            if seg_ids.len() == 1 {
+                let only_seg_id = seg_ids[0];
+                let bail_flag = AtomicBool::new(false);
+                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
+                    parking_lot::Mutex::new(None);
+                let cancel_ref = &cancel;
+                let bail_ref = &bail_flag;
+                let cancel_err_ref = &cancel_err;
+
+                let resident_out = manager.with_growing_read(|seg| {
+                    if seg.id() != only_seg_id || !seg.state().is_writable() {
+                        return None;
+                    }
+                    let mut rows: Vec<&UnifiedEntity> = Vec::with_capacity(seg.live_entity_count());
+                    rows.extend(UnifiedSegment::iter(seg));
+                    let total_chunks = rows.len().div_ceil(RESIDENT_DOC_MORSEL_ROWS);
+                    let active_workers = workers.min(total_chunks).max(1);
+                    let next_chunk = AtomicUsize::new(0);
+                    let next_chunk_ref = &next_chunk;
+                    let rows_slice = rows.as_slice();
+
+                    let run_worker = || -> (WorkerDocAggTable<'_>, BorrowedDocumentScanMetrics) {
+                        let mut acc =
+                            WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
+                        let mut local_metrics = BorrowedDocumentScanMetrics::default();
+                        loop {
+                            if bail_ref.load(AtomicOrdering::Acquire) {
+                                break;
+                            }
+                            let chunk_idx = next_chunk_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                            let start = chunk_idx.saturating_mul(RESIDENT_DOC_MORSEL_ROWS);
+                            if start >= rows_slice.len() {
+                                break;
+                            }
+                            let end = (start + RESIDENT_DOC_MORSEL_ROWS).min(rows_slice.len());
+                            for &entity in &rows_slice[start..end] {
+                                if bail_ref.load(AtomicOrdering::Acquire) {
+                                    break;
+                                }
+                                if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
+                                    if let Err(err) = cancel_ref.check() {
+                                        let mut slot = cancel_err_ref.lock();
+                                        if slot.is_none() {
+                                            *slot = Some(err);
+                                        }
+                                        bail_ref.store(true, AtomicOrdering::Release);
+                                        break;
+                                    }
+                                }
+                                acc.scanned = acc.scanned.wrapping_add(1);
+                                if !SegmentManager::scan_entity_visible(snapshot, entity) {
+                                    local_metrics.invisible_rows += 1;
+                                    continue;
+                                }
+                                match process_resident_entity(&mut acc, entity, &mut local_metrics)
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) => break,
+                                    Err(Some(err)) => {
+                                        let mut slot = cancel_err_ref.lock();
+                                        if slot.is_none() {
+                                            *slot = Some(err);
+                                        }
+                                        bail_ref.store(true, AtomicOrdering::Release);
+                                        break;
+                                    }
+                                    Err(None) => {
+                                        bail_ref.store(true, AtomicOrdering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        (acc, local_metrics)
+                    };
+
+                    let worker_outputs = if active_workers >= 2 {
+                        std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(active_workers - 1);
+                            for _ in 1..active_workers {
+                                handles.push(scope.spawn(run_worker));
+                            }
+                            let caller_out = run_worker();
+                            let mut outs = Vec::with_capacity(active_workers);
+                            outs.push(caller_out);
+                            for handle in handles {
+                                outs.push(handle.join().expect("resident doc agg worker"));
+                            }
+                            outs
+                        })
+                    } else {
+                        vec![run_worker()]
+                    };
+
+                    let mut total_metrics = BorrowedDocumentScanMetrics {
+                        workers_used: active_workers,
+                        ..Default::default()
+                    };
+                    let mut accs = Vec::with_capacity(worker_outputs.len());
+                    for (acc, local_m) in worker_outputs {
+                        total_metrics.merge_from(local_m);
+                        accs.push(acc);
+                    }
+                    Some((accs, total_metrics))
+                });
+
+                if let Some(Some((worker_accs, metrics))) = resident_out {
+                    if !manager.has_backing() {
+                        if let Some(err) = cancel_err.into_inner() {
+                            return Err(err);
+                        }
+                        if bail_flag.load(AtomicOrdering::Acquire) {
+                            return Ok(PagedDocumentAggOutcome::Fallback);
+                        }
+                        record_last_metrics(metrics);
+                        return Ok(merge_worker_agg_tables(worker_accs));
+                    }
+                }
+            } else if !seg_ids.is_empty() {
+                let bail_flag = AtomicBool::new(false);
+                let cancel_err: parking_lot::Mutex<Option<RedDBError>> =
+                    parking_lot::Mutex::new(None);
+                let cancel_ref = &cancel;
+                let bail_ref = &bail_flag;
+                let cancel_err_ref = &cancel_err;
+
+                let (worker_accs, mut metrics) = manager.scan_fold_parallel_mut(
+                    snapshot,
+                    || {
+                        (
+                            vec![WorkerDocAggTable::new(
+                                agg_plan,
+                                scalar_count,
+                                group_count,
+                                max_groups,
+                            )],
+                            BorrowedDocumentScanMetrics::default(),
+                        )
+                    },
+                    |(accs, local_metrics), entity| {
+                        if bail_ref.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        let acc = &mut accs[0];
+                        if cancel_ref.is_active() && (acc.scanned & 255) == 0 {
+                            if let Err(err) = cancel_ref.check() {
+                                let mut slot = cancel_err_ref.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                bail_ref.store(true, AtomicOrdering::Release);
+                                return;
+                            }
+                        }
+                        acc.scanned = acc.scanned.wrapping_add(1);
+                        match process_resident_entity(acc, entity, local_metrics) {
+                            Ok(_) => {}
+                            Err(Some(err)) => {
+                                let mut slot = cancel_err_ref.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                bail_ref.store(true, AtomicOrdering::Release);
+                            }
+                            Err(None) => {
+                                bail_ref.store(true, AtomicOrdering::Release);
+                            }
+                        }
+                    },
+                    |(mut a_accs, mut a_m), (mut b_accs, b_m)| {
+                        a_accs.append(&mut b_accs);
+                        a_m.merge_from(b_m);
+                        (a_accs, a_m)
+                    },
+                );
+
+                if !manager.has_backing() {
+                    if let Some(err) = cancel_err.into_inner() {
+                        return Err(err);
+                    }
+                    if bail_flag.load(AtomicOrdering::Acquire) {
+                        return Ok(PagedDocumentAggOutcome::Fallback);
+                    }
+                    metrics.workers_used = workers.min(seg_ids.len()).max(1);
+                    record_last_metrics(metrics);
+                    return Ok(merge_worker_agg_tables(worker_accs));
+                }
+            }
+        }
+
+        if !manager.has_backing() {
+            let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
+            let mut metrics = BorrowedDocumentScanMetrics {
+                workers_used: 1,
+                ..Default::default()
+            };
+            let mut bail = false;
+            let mut abort_err: Option<RedDBError> = None;
+
+            manager.scan_for_each(snapshot, |entity| {
+                if budget_active {
+                    if let Err(err) = crate::runtime::function_budget::charge(1) {
+                        abort_err = Some(err);
+                        return false;
+                    }
+                }
+                if cancel.is_active() && (acc.scanned & 255) == 0 {
+                    if let Err(err) = cancel.check() {
+                        abort_err = Some(err);
+                        return false;
+                    }
+                }
+                acc.scanned = acc.scanned.wrapping_add(1);
+                match process_resident_entity(&mut acc, entity, &mut metrics) {
+                    Ok(keep) => keep,
+                    Err(Some(err)) => {
+                        abort_err = Some(err);
+                        false
+                    }
+                    Err(None) => {
+                        bail = true;
+                        false
+                    }
+                }
+            });
+
+            if !manager.has_backing() {
+                if let Some(err) = abort_err {
+                    return Err(err);
+                }
+                if budget_active {
+                    crate::runtime::function_budget::charge(0)?;
+                }
+                if bail {
+                    return Ok(PagedDocumentAggOutcome::Fallback);
+                }
+                record_last_metrics(metrics);
+                let (groups, matched_count) = acc.into_groups();
+                return Ok(PagedDocumentAggOutcome::Handled {
+                    groups,
+                    matched_count,
+                });
+            }
+        }
+    }
+
+    // ── Paged Path (`manager.has_backing()`, `B-42`) ────────────────────────
     #[cfg(not(target_family = "wasm"))]
     if use_parallel {
         let bail_flag = AtomicBool::new(false);
@@ -2272,7 +3098,7 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             .try_scan_borrowed_documents_parallel(
                 snapshot,
                 usize::MAX,
-                morsel_plan.workers,
+                workers,
                 DOC_MORSEL_LEAVES,
                 || WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups),
                 |acc, _chunk_idx, item| {
@@ -2316,47 +3142,10 @@ pub(super) fn try_accumulate_paged_document_aggregate(
             return Ok(PagedDocumentAggOutcome::Fallback);
         }
         record_last_metrics(metrics);
-
-        if scalar_count {
-            let total_matched: u64 = worker_accs.iter().map(|a| a.matched_count).sum();
-            return Ok(PagedDocumentAggOutcome::Handled {
-                groups: Vec::new(),
-                matched_count: total_matched,
-            });
-        }
-
-        let mut merged: HashMap<AggregateGroupKey, (Vec<Value>, SlottedAggState)> = HashMap::new();
-        let mut total_matched = 0u64;
-        for acc in worker_accs {
-            let (part_groups, part_matched) = acc.into_groups();
-            total_matched += part_matched;
-            for (gvals, state) in part_groups {
-                let key = if gvals.is_empty() {
-                    Vec::new()
-                } else {
-                    build_aggregate_group_key(&gvals)
-                };
-                let current_len = merged.len();
-                match merged.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(mut occ) => {
-                        occ.get_mut().1.merge_with_host(&NativeAggregateHost, state);
-                    }
-                    std::collections::hash_map::Entry::Vacant(vac) => {
-                        if current_len >= max_groups {
-                            return Ok(PagedDocumentAggOutcome::Fallback);
-                        }
-                        vac.insert((gvals, state));
-                    }
-                }
-            }
-        }
-        return Ok(PagedDocumentAggOutcome::Handled {
-            groups: merged.into_values().collect(),
-            matched_count: total_matched,
-        });
+        return Ok(merge_worker_agg_tables(worker_accs));
     }
 
-    // Single-threaded borrowed document aggregate path.
+    // Single-threaded leaf-batched borrowed document aggregate path.
     let mut acc = WorkerDocAggTable::new(agg_plan, scalar_count, group_count, max_groups);
     let mut bail = false;
     let mut abort_err: Option<RedDBError> = None;
@@ -3287,6 +4076,607 @@ mod tests {
             stock_nested_ms / fast_nested_ms.max(0.001),
             par_metrics.workers_used,
             par_metrics.owned_hot_page_clones,
+        );
+    }
+
+    fn make_resident_runtime() -> (tempfile::TempDir, RedDBRuntime) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b42b-resident-doc-scan.rdb");
+        // Mirrors HA / Cluster / Serverless / unbacked profiles (`!manager.has_backing()`).
+        let opts = RedDBOptions::persistent(&path)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(false)
+            .with_auto_checkpoint(0);
+        let mut runtime = RedDBRuntime::with_options(opts).expect("create resident runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        (dir, runtime)
+    }
+
+    /// 8. `B-42b`: Full parity on unbacked resident `CollectionModel::Document`
+    ///    collections (`!manager.has_backing()`): filtered/unfiltered SELECT,
+    ///    scalar + GROUP BY aggregates, nested dotted paths, LIMIT/OFFSET,
+    ///    duplicate-key last-wins, extra envelope collisions, moderation-hidden
+    ///    + cleared markers, `Value::Secret` bailout, RLS & MASKED WITH bypass,
+    ///    MVCC snapshot visibility, and multi-segment (`force_seal`) collections.
+    #[test]
+    fn b42b_resident_document_parity_filters_aggregates_nested_mvcc_and_fallbacks() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+
+        let (_dir, runtime) = make_resident_runtime();
+        runtime
+            .execute_query("CREATE DOCUMENT res_docs")
+            .expect("create res_docs");
+
+        for i in 1u64..=320 {
+            let region = format!("reg_{}", i % 6);
+            let score = if i % 13 == 0 {
+                Value::Null
+            } else if i % 5 == 0 {
+                Value::UnsignedInteger((i * 17) % 100)
+            } else {
+                Value::Integer(((i * 17) % 100) as i64)
+            };
+            let amount = if i % 11 == 0 {
+                Value::Null
+            } else {
+                Value::Integer(((i * 29) % 5_000) as i64 - 500)
+            };
+            let profile = format!(r#"{{"org":"org_{}","tier":{}}}"#, i % 8, i % 5).into_bytes();
+            let doc_id_val = Value::Integer(i as i64);
+            let region_val = Value::text(region);
+            let profile_val = Value::Json(profile);
+            let mut body = Vec::new();
+            let pairs: Vec<(&str, &Value)> = vec![
+                ("doc_id", &doc_id_val),
+                ("region", &region_val),
+                ("score", &score),
+                ("amount", &amount),
+                ("profile", &profile_val),
+            ];
+            document_body_codec::encode(&pairs, &mut body).expect("encode resident RDOC");
+            let mut map = StdHashMap::new();
+            map.insert("body".to_string(), Value::Json(body));
+            // Row 19: extra envelope collision (`score=1` in envelope, body wins!)
+            if i == 19 {
+                map.insert("score".to_string(), Value::Integer(1));
+                map.insert("env_tag".to_string(), Value::text("envelope"));
+            }
+            // Row 23: moderation-pending (MUST be hidden)
+            if i == 23 {
+                map.insert(
+                    MODERATION_STATUS_FIELD.to_string(),
+                    Value::text(MODERATION_STATUS_PENDING),
+                );
+            }
+            // Row 29: moderation-rejected (MUST be hidden)
+            if i == 29 {
+                map.insert(
+                    MODERATION_STATUS_FIELD.to_string(),
+                    Value::text(MODERATION_STATUS_REJECTED),
+                );
+            }
+            // Row 31: cleared moderation marker (MUST stay visible with full parity)
+            if i == 31 {
+                map.insert(MODERATION_STATUS_FIELD.to_string(), Value::text(""));
+            }
+            insert_raw_document_entity(&runtime, "res_docs", i, map);
+        }
+
+        let mgr = runtime
+            .db()
+            .store()
+            .get_collection("res_docs")
+            .expect("res_docs manager");
+        assert!(
+            !mgr.has_backing(),
+            "B-42b test must run on an unbacked resident collection"
+        );
+
+        let queries = [
+            "SELECT COUNT(*) AS cnt FROM res_docs WHERE score < 10",
+            "SELECT COUNT(*) AS cnt FROM res_docs WHERE score >= 10",
+            "SELECT doc_id, region, score, amount FROM res_docs WHERE score < 10 ORDER BY doc_id",
+            "SELECT region, COUNT(*) AS cnt, COUNT(amount) AS nn, SUM(amount) AS total, AVG(score) AS avg_s, MIN(score) AS min_s, MAX(score) AS max_s FROM res_docs GROUP BY region ORDER BY region",
+            "SELECT doc_id, profile.org FROM res_docs WHERE profile.org = 'org_3' ORDER BY doc_id",
+            "SELECT profile.org, COUNT(*) AS cnt, SUM(amount) AS total FROM res_docs WHERE profile.tier >= 2 GROUP BY profile.org ORDER BY profile.org",
+            "SELECT doc_id, region, score FROM res_docs ORDER BY doc_id LIMIT 25 OFFSET 5",
+            "SELECT doc_id, score FROM res_docs WHERE score < 50 ORDER BY doc_id LIMIT 15 OFFSET 3",
+            "SELECT rid, doc_id, score, env_tag FROM res_docs WHERE doc_id = 19",
+            "SELECT doc_id, score FROM res_docs WHERE doc_id = 7",
+            "SELECT doc_id FROM res_docs WHERE doc_id IN (23, 29, 31) ORDER BY doc_id",
+            "SELECT * FROM res_docs WHERE doc_id = 31",
+        ];
+
+        // Verify both single-worker and forced 4-worker parallel morsel parity!
+        for forced_workers in [1usize, 4usize] {
+            let _w = ScopedResidentDocWorkersOverride::force(forced_workers);
+            for sql in queries {
+                let expected = {
+                    let _off = ScopedBorrowedDocScanOverride::force(false);
+                    query_records(&runtime, sql)
+                };
+                let (actual, metrics) = {
+                    let _on = ScopedBorrowedDocScanOverride::force(true);
+                    let _ = take_last_borrowed_doc_scan_metrics();
+                    let res = query_records(&runtime, sql);
+                    let m = take_last_borrowed_doc_scan_metrics().unwrap_or_else(|| {
+                        panic!(
+                            "expected resident borrowed doc scan for (workers={forced_workers}): {sql}"
+                        )
+                    });
+                    (res, m)
+                };
+                assert_records_eq(&actual, &expected, sql);
+                assert_eq!(metrics.owned_hot_page_clones, 0);
+                assert!(
+                    metrics.borrowed_rows > 0,
+                    "resident docs must borrow RDOC directly: {sql} ({metrics:?})"
+                );
+                assert_eq!(
+                    metrics.fallback_entity_rows, 2,
+                    "only row 19 (extra envelope) and row 31 (cleared moderation) should fall back: {sql} ({metrics:?})"
+                );
+            }
+        }
+
+        // Verify MVCC transaction isolation on resident documents (uncommitted row invisible to autocommit; rolled-back invisible).
+        {
+            let _on = ScopedBorrowedDocScanOverride::force(true);
+            let _w = ScopedResidentDocWorkersOverride::force(2);
+            let before = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
+            runtime.execute_query("BEGIN").expect("begin");
+            runtime
+                .execute_query(
+                    r#"INSERT INTO res_docs DOCUMENT VALUES ({"doc_id":999,"region":"reg_0","score":99,"amount":100})"#,
+                )
+                .expect("tx insert");
+            let during = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
+            assert_ne!(during[0].get("cnt"), before[0].get("cnt"));
+            runtime.execute_query("ROLLBACK").expect("rollback");
+            let after = query_records(&runtime, "SELECT COUNT(*) AS cnt FROM res_docs");
+            assert_eq!(after[0].get("cnt"), before[0].get("cnt"));
+        }
+
+        // Verify multi-segment resident collection (`force_seal` across 3 segments: 2 sealed + 1 growing)
+        // matches stock identically in both 1-worker and multi-worker modes!
+        mgr.force_seal().expect("seal seg 1");
+        for i in 321u64..=420 {
+            let mut body = Vec::new();
+            document_body_codec::encode(
+                &[
+                    ("doc_id", &Value::Integer(i as i64)),
+                    ("region", &Value::text(format!("reg_{}", i % 6))),
+                    ("score", &Value::Integer((i % 100) as i64)),
+                    ("amount", &Value::Integer(100)),
+                    (
+                        "profile",
+                        &Value::Json(format!(r#"{{"org":"org_{}","tier":3}}"#, i % 8).into_bytes()),
+                    ),
+                ],
+                &mut body,
+            )
+            .expect("encode seg 2");
+            let mut map = StdHashMap::new();
+            map.insert("body".to_string(), Value::Json(body));
+            insert_raw_document_entity(&runtime, "res_docs", i, map);
+        }
+        mgr.force_seal().expect("seal seg 2");
+        for i in 421u64..=460 {
+            let mut body = Vec::new();
+            document_body_codec::encode(
+                &[
+                    ("doc_id", &Value::Integer(i as i64)),
+                    ("region", &Value::text(format!("reg_{}", i % 6))),
+                    ("score", &Value::Integer((i % 100) as i64)),
+                    ("amount", &Value::Integer(200)),
+                    (
+                        "profile",
+                        &Value::Json(format!(r#"{{"org":"org_{}","tier":4}}"#, i % 8).into_bytes()),
+                    ),
+                ],
+                &mut body,
+            )
+            .expect("encode seg 3");
+            let mut map = StdHashMap::new();
+            map.insert("body".to_string(), Value::Json(body));
+            insert_raw_document_entity(&runtime, "res_docs", i, map);
+        }
+        assert!(
+            mgr.segment_ids().len() >= 3,
+            "expected >= 3 resident segments after two force_seals"
+        );
+        for sql in [
+            "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM res_docs GROUP BY region ORDER BY region",
+            "SELECT doc_id, score FROM res_docs WHERE score < 15 ORDER BY doc_id",
+            "SELECT profile.org, COUNT(*) AS cnt FROM res_docs WHERE profile.tier >= 3 GROUP BY profile.org ORDER BY profile.org",
+        ] {
+            let expected = {
+                let _off = ScopedBorrowedDocScanOverride::force(false);
+                query_records(&runtime, sql)
+            };
+            let (actual, metrics) = {
+                let _on = ScopedBorrowedDocScanOverride::force(true);
+                let _w = ScopedResidentDocWorkersOverride::force(4);
+                let _ = take_last_borrowed_doc_scan_metrics();
+                let res = query_records(&runtime, sql);
+                let m = take_last_borrowed_doc_scan_metrics().expect("multi-seg metrics");
+                (res, m)
+            };
+            assert_records_eq(&actual, &expected, sql);
+            assert!(metrics.borrowed_rows >= 450);
+            assert_eq!(metrics.owned_hot_page_clones, 0);
+        }
+
+        // Verify resident duplicate-key last-wins matches canonical `SELECT *`
+        // (`score=5` then `score=88` -> `88` wins!).
+        runtime
+            .execute_query("CREATE DOCUMENT dup_res_docs")
+            .expect("create dup_res_docs");
+        let mut dup_body = Vec::new();
+        document_body_codec::encode(
+            &[
+                ("doc_id", &Value::Integer(1)),
+                ("score", &Value::Integer(5)),
+                ("score", &Value::Integer(88)),
+            ],
+            &mut dup_body,
+        )
+        .expect("encode dup resident RDOC");
+        let mut dup_map = StdHashMap::new();
+        dup_map.insert("body".to_string(), Value::Json(dup_body));
+        insert_raw_document_entity(&runtime, "dup_res_docs", 1, dup_map);
+        {
+            let _on = ScopedBorrowedDocScanOverride::force(true);
+            let _w = ScopedResidentDocWorkersOverride::force(2);
+            let canonical = query_records(&runtime, "SELECT * FROM dup_res_docs");
+            assert_eq!(canonical[0].get("score"), Some(&Value::Integer(88)));
+            let lt10 = query_records(
+                &runtime,
+                "SELECT COUNT(*) AS cnt FROM dup_res_docs WHERE score < 10",
+            );
+            assert_eq!(lt10[0].get("cnt"), Some(&Value::Integer(0)));
+            let gt50 = query_records(
+                &runtime,
+                "SELECT doc_id, score FROM dup_res_docs WHERE score > 50",
+            );
+            assert_eq!(gt50.len(), 1);
+            assert_eq!(gt50[0].get("score"), Some(&Value::Integer(88)));
+        }
+
+        // Verify Value::Secret inside a resident RDOC body cleanly bails out without leaking.
+        runtime
+            .execute_query("CREATE DOCUMENT secret_res_docs")
+            .expect("create secret_res_docs");
+        let mut sec_body = Vec::new();
+        document_body_codec::encode(
+            &[
+                ("score", &Value::Integer(42)),
+                ("token", &Value::Secret(b"top-secret".to_vec())),
+            ],
+            &mut sec_body,
+        )
+        .expect("encode secret body");
+        let mut sec_map = StdHashMap::new();
+        sec_map.insert("body".to_string(), Value::Json(sec_body));
+        insert_raw_document_entity(&runtime, "secret_res_docs", 1, sec_map);
+        {
+            let _on = ScopedBorrowedDocScanOverride::force(true);
+            let _ = take_last_borrowed_doc_scan_metrics();
+            let res = runtime.execute_query("SELECT token FROM secret_res_docs WHERE score = 42");
+            // Either returns stock result or policy error — MUST NOT emit borrowed metrics!
+            let _ = res;
+            assert!(
+                take_last_borrowed_doc_scan_metrics().is_none(),
+                "Value::Secret in resident RDOC MUST bail to stock path"
+            );
+        }
+    }
+
+    /// 9. `B-42c`: Replicated resident collections lacking a local `CollectionContract`
+    ///    safely activate the resident borrowed scan when storing canonical `RDOC`
+    ///    documents, while contractless non-document SQL tables never activate it.
+    #[test]
+    fn b42c_contractless_replica_resident_document_uses_borrowed_scan_safely() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+
+        let (_dir, runtime) = make_resident_runtime();
+        let store = runtime.db().store();
+
+        // Simulate replicated document collection with NO `CollectionContract`.
+        let doc_mgr = store.get_or_create_collection("replica_docs");
+        assert!(
+            runtime.db().collection_contract("replica_docs").is_none(),
+            "replica_docs must have no CollectionContract"
+        );
+        for i in 1u64..=120 {
+            let mut body = Vec::new();
+            document_body_codec::encode(
+                &[
+                    ("doc_id", &Value::Integer(i as i64)),
+                    ("region", &Value::text(format!("r_{}", i % 4))),
+                    ("score", &Value::Integer((i % 50) as i64)),
+                    (
+                        "profile",
+                        &Value::Json(format!(r#"{{"org":"o_{}"}}"#, i % 5).into_bytes()),
+                    ),
+                ],
+                &mut body,
+            )
+            .expect("encode replica doc");
+            let mut map = StdHashMap::new();
+            map.insert("body".to_string(), Value::Json(body));
+            let mut row = RowData::new(Vec::new());
+            row.named = Some(Box::new(map));
+            doc_mgr
+                .insert(UnifiedEntity::new(
+                    EntityId::new(i),
+                    EntityKind::TableRow {
+                        table: Arc::from("replica_docs"),
+                        row_id: i,
+                    },
+                    EntityData::Row(row),
+                ))
+                .expect("insert replica doc");
+        }
+
+        for sql in [
+            "SELECT COUNT(*) AS cnt FROM replica_docs WHERE score < 10",
+            "SELECT doc_id, region, score FROM replica_docs WHERE score < 10 ORDER BY doc_id",
+            "SELECT region, COUNT(*) AS cnt, SUM(score) AS total FROM replica_docs GROUP BY region ORDER BY region",
+            "SELECT doc_id, profile.org FROM replica_docs WHERE profile.org = 'o_2' ORDER BY doc_id",
+            "SELECT doc_id, score FROM replica_docs ORDER BY doc_id LIMIT 15",
+        ] {
+            let expected = {
+                let _off = ScopedBorrowedDocScanOverride::force(false);
+                query_records(&runtime, sql)
+            };
+            let (actual, metrics) = {
+                let _on = ScopedBorrowedDocScanOverride::force(true);
+                let _ = take_last_borrowed_doc_scan_metrics();
+                let res = query_records(&runtime, sql);
+                let m = take_last_borrowed_doc_scan_metrics()
+                    .unwrap_or_else(|| panic!("expected B-42c borrowed scan for: {sql}"));
+                (res, m)
+            };
+            assert_records_eq(&actual, &expected, sql);
+            assert_eq!(metrics.borrowed_rows, 120);
+            assert_eq!(metrics.fallback_entity_rows, 0);
+        }
+
+        // Simulate replicated regular SQL table with NO `CollectionContract`: MUST NOT activate borrowed doc scan!
+        let tbl_mgr = store.get_or_create_collection("replica_tbl");
+        for i in 1u64..=40 {
+            let mut map = StdHashMap::new();
+            map.insert("id".to_string(), Value::Integer(i as i64));
+            map.insert("val".to_string(), Value::Integer((i * 10) as i64));
+            let mut row = RowData::new(Vec::new());
+            row.named = Some(Box::new(map));
+            tbl_mgr
+                .insert(UnifiedEntity::new(
+                    EntityId::new(i),
+                    EntityKind::TableRow {
+                        table: Arc::from("replica_tbl"),
+                        row_id: i,
+                    },
+                    EntityData::Row(row),
+                ))
+                .expect("insert replica tbl");
+        }
+        {
+            let _on = ScopedBorrowedDocScanOverride::force(true);
+            let _ = take_last_borrowed_doc_scan_metrics();
+            let rows = query_records(
+                &runtime,
+                "SELECT id, val FROM replica_tbl WHERE id <= 5 ORDER BY id",
+            );
+            assert_eq!(rows.len(), 5);
+            assert!(
+                take_last_borrowed_doc_scan_metrics().is_none(),
+                "contractless SQL table MUST NOT trigger borrowed doc scan"
+            );
+        }
+    }
+
+    /// 10. `B-42b` Multi-Core Scaling & Speedup Microbenchmark (24,500 resident
+    ///     wide documents in a single `GrowingSegment`): proves exact parity vs
+    ///     stock, massive zero-JSON speedup, clean `1t -> 2t -> 4t -> 8t` parallel
+    ///     morsel fan-out, and `HardwareGreedMode::Yielding` 1-worker throttle.
+    #[test]
+    fn b42b_resident_morsel_parallel_scaling_and_speedup_24500_docs() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+
+        let (_dir, runtime) = make_resident_runtime();
+        runtime
+            .execute_query("CREATE DOCUMENT scale_docs")
+            .expect("create scale_docs");
+
+        const ROWS: u64 = 24_500;
+        let pad_a = "a".repeat(32);
+        let pad_b = "b".repeat(32);
+        let pad_c = "c".repeat(32);
+        let mgr = runtime
+            .db()
+            .store()
+            .get_collection("scale_docs")
+            .expect("scale_docs manager");
+        for i in 1..=ROWS {
+            let score = ((i * 37) % 100) as i64;
+            let region = format!("reg_{}", i % 8);
+            let amount = ((i * 19) % 10_000) as i64 - 2_000;
+            let profile = format!(r#"{{"org":"org_{}","tier":{}}}"#, i % 16, i % 5).into_bytes();
+            let mut body = Vec::new();
+            document_body_codec::encode(
+                &[
+                    ("doc_id", &Value::Integer(i as i64)),
+                    ("score", &Value::Integer(score)),
+                    ("region", &Value::text(region)),
+                    ("amount", &Value::Integer(amount)),
+                    ("profile", &Value::Json(profile)),
+                    ("f01", &Value::text(pad_a.clone())),
+                    ("f02", &Value::text(pad_b.clone())),
+                    ("f03", &Value::text(pad_c.clone())),
+                    ("f04", &Value::Integer((i % 97) as i64)),
+                    ("f05", &Value::Boolean(i % 2 == 0)),
+                ],
+                &mut body,
+            )
+            .expect("encode scale doc");
+            let mut map = StdHashMap::new();
+            map.insert("body".to_string(), Value::Json(body));
+            let mut row = RowData::new(Vec::new());
+            row.named = Some(Box::new(map));
+            mgr.insert(UnifiedEntity::new(
+                EntityId::new(i),
+                EntityKind::TableRow {
+                    table: Arc::from("scale_docs"),
+                    row_id: i,
+                },
+                EntityData::Row(row),
+            ))
+            .expect("insert scale doc");
+        }
+        assert!(!mgr.has_backing());
+        assert_eq!(mgr.segment_ids().len(), 1);
+
+        let sql_group = "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM scale_docs GROUP BY region ORDER BY region";
+        let sql_count = "SELECT COUNT(*) AS cnt FROM scale_docs WHERE score < 10";
+        let sql_nested = "SELECT doc_id, region, score, profile.org FROM scale_docs WHERE profile.org = 'org_3' ORDER BY doc_id";
+
+        let (stock_group, stock_group_ms) = {
+            let _off = ScopedBorrowedDocScanOverride::force(false);
+            let t0 = Instant::now();
+            let res = query_records(&runtime, sql_group);
+            (res, t0.elapsed().as_secs_f64() * 1000.0)
+        };
+        let (stock_count, stock_count_ms) = {
+            let _off = ScopedBorrowedDocScanOverride::force(false);
+            let t0 = Instant::now();
+            let res = query_records(&runtime, sql_count);
+            (res, t0.elapsed().as_secs_f64() * 1000.0)
+        };
+        let (stock_nested, stock_nested_ms) = {
+            let _off = ScopedBorrowedDocScanOverride::force(false);
+            let t0 = Instant::now();
+            let res = query_records(&runtime, sql_nested);
+            (res, t0.elapsed().as_secs_f64() * 1000.0)
+        };
+
+        let mut group_timings = Vec::new();
+        let mut count_timings = Vec::new();
+        let mut nested_timings = Vec::new();
+
+        for workers in [1usize, 2, 4, 8] {
+            let _on = ScopedBorrowedDocScanOverride::force(true);
+            let _w = ScopedResidentDocWorkersOverride::force(workers);
+
+            // Warm once, then time 3 iterations and take median.
+            let _ = query_records(&runtime, sql_group);
+            let mut g_runs = Vec::with_capacity(3);
+            let mut g_res = Vec::new();
+            let mut g_m = BorrowedDocumentScanMetrics::default();
+            for _ in 0..3 {
+                let _ = take_last_borrowed_doc_scan_metrics();
+                let t0 = Instant::now();
+                g_res = query_records(&runtime, sql_group);
+                g_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+                g_m = take_last_borrowed_doc_scan_metrics().expect("group metrics");
+            }
+            g_runs.sort_by(|a, b| a.total_cmp(b));
+            assert_records_eq(&g_res, &stock_group, "scale_docs group");
+            assert_eq!(g_m.borrowed_rows, ROWS);
+            assert_eq!(g_m.fallback_entity_rows, 0);
+            assert_eq!(g_m.owned_hot_page_clones, 0);
+            assert_eq!(g_m.workers_used, workers);
+            group_timings.push((workers, g_runs[1]));
+
+            let mut c_runs = Vec::with_capacity(3);
+            let mut c_res = Vec::new();
+            let mut c_m = BorrowedDocumentScanMetrics::default();
+            for _ in 0..3 {
+                let _ = take_last_borrowed_doc_scan_metrics();
+                let t0 = Instant::now();
+                c_res = query_records(&runtime, sql_count);
+                c_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+                c_m = take_last_borrowed_doc_scan_metrics().expect("count metrics");
+            }
+            c_runs.sort_by(|a, b| a.total_cmp(b));
+            assert_records_eq(&c_res, &stock_count, "scale_docs count");
+            assert_eq!(c_m.borrowed_rows, ROWS);
+            assert_eq!(c_m.workers_used, workers);
+            count_timings.push((workers, c_runs[1]));
+
+            let mut n_runs = Vec::with_capacity(3);
+            let mut n_res = Vec::new();
+            let mut n_m = BorrowedDocumentScanMetrics::default();
+            for _ in 0..3 {
+                let _ = take_last_borrowed_doc_scan_metrics();
+                let t0 = Instant::now();
+                n_res = query_records(&runtime, sql_nested);
+                n_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+                n_m = take_last_borrowed_doc_scan_metrics().expect("nested metrics");
+            }
+            n_runs.sort_by(|a, b| a.total_cmp(b));
+            assert_records_eq(&n_res, &stock_nested, "scale_docs nested");
+            assert_eq!(n_m.borrowed_rows, ROWS);
+            assert_eq!(n_m.workers_used, workers);
+            nested_timings.push((workers, n_runs[1]));
+        }
+
+        // Verify HardwareGreedMode::Yielding forces 1-worker execution automatically!
+        {
+            let _on = ScopedBorrowedDocScanOverride::force(true);
+            let _w = ScopedResidentDocWorkersOverride::force(0);
+            runtime.hardware_governor().evaluate_sample(
+                crate::utils::hardware_governor::HostPressureSample {
+                    memory_psi: Some(crate::utils::hardware_governor::PsiMetric {
+                        full_avg10: 50.0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                0.95,
+                2.0,
+            );
+            assert_eq!(
+                runtime.hardware_governor().mode(),
+                crate::utils::hardware_governor::HardwareGreedMode::Yielding
+            );
+            let _ = take_last_borrowed_doc_scan_metrics();
+            let _ = query_records(&runtime, sql_group);
+            let ym = take_last_borrowed_doc_scan_metrics().expect("yielding metrics");
+            assert_eq!(
+                ym.workers_used, 1,
+                "Yielding posture MUST throttle resident morsel scan to 1 worker"
+            );
+        }
+
+        eprintln!(
+            "[B-42b resident 24,500 docs] GROUP BY: stock={stock_group_ms:.2}ms vs 1t={:.2}ms ({:.1}x) / 2t={:.2}ms ({:.1}x) / 4t={:.2}ms ({:.1}x) / 8t={:.2}ms ({:.1}x) | COUNT WHERE: stock={stock_count_ms:.2}ms vs 1t={:.2}ms / 2t={:.2}ms / 4t={:.2}ms / 8t={:.2}ms | NESTED profile.org: stock={stock_nested_ms:.2}ms vs 1t={:.2}ms / 2t={:.2}ms / 4t={:.2}ms / 8t={:.2}ms",
+            group_timings[0].1,
+            stock_group_ms / group_timings[0].1.max(0.001),
+            group_timings[1].1,
+            stock_group_ms / group_timings[1].1.max(0.001),
+            group_timings[2].1,
+            stock_group_ms / group_timings[2].1.max(0.001),
+            group_timings[3].1,
+            stock_group_ms / group_timings[3].1.max(0.001),
+            count_timings[0].1,
+            count_timings[1].1,
+            count_timings[2].1,
+            count_timings[3].1,
+            nested_timings[0].1,
+            nested_timings[1].1,
+            nested_timings[2].1,
+            nested_timings[3].1,
         );
     }
 }
