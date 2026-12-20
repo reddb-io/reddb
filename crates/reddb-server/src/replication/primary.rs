@@ -945,6 +945,9 @@ fn primary_wal_prune_stride() -> u64 {
     })
 }
 
+const SLOT_PERSIST_STRIDE_LSN: u64 = 1_024;
+const SLOT_PERSIST_INTERVAL_MS: u64 = 1_000;
+
 enum ProjectionMsg {
     Append(Vec<(u64, Arc<[u8]>)>),
     Flush {
@@ -1494,10 +1497,22 @@ impl PrimaryReplication {
                     if !slots_dirty.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    let _publication = metadata_store
-                        .as_ref()
-                        .map(|store| store.vault_publication_lock.lock());
-                    let slots_guard = slots.read().unwrap_or_else(|e| e.into_inner());
+                    // Never block `reddb-primary-proj` behind a foreground caller
+                    // holding `vault_publication_lock` (e.g. `CREATE KV` / `CREATE TABLE`
+                    // awaiting `drain_async_projections` or `sync_durable_projections` —
+                    // `B-55` AB-BA deadlock). Leave `slots_dirty = true` when contended
+                    // so the next heartbeat or explicit `flush_dirty_slots()` persists
+                    // slots once the lock clears.
+                    let _publication = match metadata_store.as_ref() {
+                        Some(store) => match store.vault_publication_lock.try_lock() {
+                            Some(guard) => Some(guard),
+                            None => return,
+                        },
+                        None => None,
+                    };
+                    let Ok(slots_guard) = slots.try_read() else {
+                        return;
+                    };
                     if !slots_dirty.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
@@ -1638,9 +1653,11 @@ impl PrimaryReplication {
                                 boot_projection_reconcile_needed
                                     .store(true, std::sync::atomic::Ordering::Release);
                             }
-                            if saw_flush_slots {
-                                flush_slots_bg();
-                            }
+                            // Reply to foreground `Flush` callers BEFORE running
+                            // opportunistic background slot persistence (`B-55`) so
+                            // DDL / boot-reconcile callers holding `vault_publication_lock`
+                            // release the lock immediately instead of serializing behind
+                            // slot catalog writes.
                             if let Some((sync_disk, reply)) = pending_flush {
                                 let final_res = match res {
                                     Ok(()) if sync_disk => {
@@ -1657,6 +1674,9 @@ impl PrimaryReplication {
                                     other => other,
                                 };
                                 let _ = reply.send(final_res);
+                            }
+                            if saw_flush_slots {
+                                flush_slots_bg();
                             }
                             if saw_shutdown {
                                 break;
@@ -2597,9 +2617,6 @@ impl PrimaryReplication {
         now_ms: u128,
         persist_immediately: bool,
     ) {
-        const SLOT_PERSIST_STRIDE_LSN: u64 = 1_024;
-        const SLOT_PERSIST_INTERVAL_MS: u64 = 1_000;
-
         let now_u64 = u64::try_from(now_ms).unwrap_or(u64::MAX);
         if !persist_immediately {
             let mut need_persist = false;
@@ -3075,3 +3092,127 @@ fn persist_slots_with_parts(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod b55_deadlock_tests {
+    use super::*;
+    use crate::api::{DurabilityMode, RedDBOptions};
+    use crate::replication::ReplicationConfig;
+    use crate::RedDBRuntime;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn b55_flush_slots_bg_never_deadlocks_against_vault_publication_lock_holder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b55_primary.rdb");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&db_path)
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
+                .with_replication(ReplicationConfig::primary()),
+        )
+        .expect("open primary runtime");
+        let primary = rt.primary_replication().expect("primary replication");
+        let store = rt.db().store();
+        let _stream = primary.register_active_wal_stream();
+        primary.register_replica("r1".to_string());
+
+        // Hold `vault_publication_lock` just like `CREATE KV` (`impl_ddl.rs:401`)
+        // + `flush_primary_outbox` (`transactional_replication.rs:2152`), then
+        // queue `ProjectionMsg::FlushSlots` from a concurrent replica ACK thread
+        // and immediately call `try_append_logical_records` + `sync_durable_projections`.
+        let _pub_guard = store.vault_publication_lock.lock();
+        let started = Instant::now();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let primary_c = Arc::clone(&primary);
+        let ack_thread = std::thread::spawn(move || {
+            // Advance by `SLOT_PERSIST_STRIDE_LSN` per ACK so `advance_slot`
+            // deterministically queues `ProjectionMsg::FlushSlots` while the
+            // foreground holds `vault_publication_lock`.
+            for step in 1u64..=8 {
+                let lsn = step * SLOT_PERSIST_STRIDE_LSN;
+                primary_c.ack_replica_lsn_from_rpc("r1", lsn, lsn, 0, 0);
+            }
+            let _ = done_tx.send(());
+        });
+        // Give the background ACK thread a moment to queue `ProjectionMsg::FlushSlots`.
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Both synchronous catalog append (`drain_async_projections(false)`) and
+        // `sync_durable_projections()` must complete promptly without deadlocking
+        // against `reddb-primary-proj::flush_slots_bg`.
+        let mut rec = [(1u64, b"b55-catalog-record".to_vec())];
+        primary
+            .try_append_logical_records(&mut rec)
+            .expect("try_append_logical_records must not deadlock");
+        primary
+            .sync_durable_projections()
+            .expect("sync_durable_projections must not deadlock");
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replica ack thread completed");
+        ack_thread.join().expect("join ack thread");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "projection flush stalled while vault_publication_lock was held: {:?}",
+            started.elapsed()
+        );
+
+        // Once the foreground drops `vault_publication_lock`, explicit slot flush
+        // persists dirty slots cleanly.
+        drop(_pub_guard);
+        primary.flush_dirty_slots();
+        assert!(
+            !primary.has_dirty_slots(),
+            "dirty slots must flush cleanly after vault_publication_lock is released"
+        );
+    }
+
+    #[test]
+    fn b55_create_kv_with_active_stream_and_concurrent_slot_acks_never_deadlocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b55_create_kv.rdb");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&db_path)
+                .with_durability_mode(DurabilityMode::Strict)
+                .with_replication(ReplicationConfig::primary()),
+        )
+        .expect("open primary runtime");
+        let primary = rt.primary_replication().expect("primary replication");
+        let _stream = primary.register_active_wal_stream();
+        primary.register_replica("r1".to_string());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let primary_c = Arc::clone(&primary);
+        let ack_worker = std::thread::spawn(move || {
+            let mut step = 1u64;
+            while !stop_c.load(Ordering::Acquire) {
+                let lsn = step * SLOT_PERSIST_STRIDE_LSN;
+                primary_c.ack_replica_lsn_from_rpc("r1", lsn, lsn, 0, 0);
+                step = step.saturating_add(1);
+                std::thread::yield_now();
+            }
+        });
+
+        let started = Instant::now();
+        rt.execute_query("SET CONFIG durability.mode = 'strict'")
+            .expect("set strict");
+        rt.execute_query("CREATE KV IF NOT EXISTS bench_kv_strict")
+            .expect("create kv under strict + concurrent slot acks");
+        rt.execute_query("SET CONFIG durability.mode = 'async_window(1000)'")
+            .expect("set async_window");
+        rt.execute_query("CREATE KV IF NOT EXISTS bench_kv_async")
+            .expect("create kv under async_window + concurrent slot acks");
+
+        stop.store(true, Ordering::Release);
+        ack_worker.join().expect("join ack worker");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "CREATE KV stalled under concurrent replica slot ACKs: {:?}",
+            started.elapsed()
+        );
+    }
+}
