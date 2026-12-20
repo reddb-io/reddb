@@ -795,17 +795,16 @@ impl<'a> KvAtomicOps<'a> {
         if let Some(_guard) = rmw_lock.try_lock() {
             return self.incr_locked(model, collection, key, by, ttl_ms);
         }
-        if model == crate::catalog::CollectionModel::KV && by == 1 {
-            if let Some(ttl) = ttl_ms {
-                if let Some(result) = super::kv_counter_queue::increment(
-                    self.runtime,
-                    &rmw_lock,
-                    collection,
-                    key,
-                    ttl,
-                )? {
-                    return Ok(result);
-                }
+        if model == crate::catalog::CollectionModel::KV {
+            if let Some(result) = super::kv_counter_queue::increment(
+                self.runtime,
+                &rmw_lock,
+                collection,
+                key,
+                by,
+                ttl_ms,
+            )? {
+                return Ok(result);
             }
         }
         let _guard = rmw_lock.lock();
@@ -941,15 +940,19 @@ impl<'a> KvAtomicOps<'a> {
         Ok(next)
     }
 
-    /// Publish a chain of positive unit increments while the caller holds the
-    /// key lock. A decline is always before the first durable mutation.
+    /// Publish a chain of contended counter deltas (`KV INCR`, `KV INCR BY n`,
+    /// `KV DECR`) in a single WAL batch while the caller holds the key lock
+    /// (`B-47`). A decline is always before the first durable mutation.
     pub(super) fn try_increment_group(
         &self,
         collection: &str,
         key: &str,
-        ttl_ms: u64,
-        count: usize,
+        ttl_ms: Option<u64>,
+        deltas: &[i64],
     ) -> RedDBResult<Option<Vec<i64>>> {
+        if deltas.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let db = self.runtime.db();
         let store = db.store();
         let topology = self
@@ -957,10 +960,12 @@ impl<'a> KvAtomicOps<'a> {
             .index_store_ref()
             .collection_topology_lock(collection);
         let _topology = topology.read();
-        // Replication and subscription payloads can read the row by RID
-        // after publication. They need the scalar path to see each version.
+        // Replication, cluster range shipping, and subscription payloads can
+        // inspect each replaced RID after publication. They need the scalar
+        // path to preserve per-operation replacement lineage.
         if !super::kv_write::atomic_available(self.runtime, collection)?
             || self.runtime.primary_replication().is_some()
+            || self.runtime.has_cluster_coordinator()
             || self.runtime.is_rls_enabled(collection)
             || self.runtime.tenant_column(collection).is_some()
             || !self
@@ -986,16 +991,30 @@ impl<'a> KvAtomicOps<'a> {
             .check_write(super::write_gate::WriteKind::Dml)?;
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
-        let Some(last) = start.checked_add(count as i64) else {
-            // The valid prefix must still succeed on each caller's scalar path.
-            return Ok(None);
-        };
+        let mut values = Vec::with_capacity(deltas.len());
+        let mut running = start;
+        for &delta in deltas {
+            let Some(next) = running.checked_add(delta) else {
+                // The valid prefix must still succeed on each caller's scalar path.
+                return Ok(None);
+            };
+            running = next;
+            values.push(next);
+        }
+        let last = running;
         let tags = self.try_tags_for_key(collection, key)?;
-        let mut metadata = ttl_metadata(Some(ttl_ms)).expect("explicit counter expiry");
+        let effective_ttl_ms = match ttl_ms {
+            Some(ms) => Some(ms),
+            None => self.existing_ttl_ms(collection, key)?,
+        };
+        if effective_ttl_ms.is_some_and(|ms| ms < 1000) {
+            return Ok(None);
+        }
+        let mut metadata = ttl_metadata(effective_ttl_ms).unwrap_or_default();
         if let Some((name, value)) = kv_tags_metadata(&tags) {
             metadata.fields.insert(name, value);
         }
-        let values: Vec<_> = (start + 1..=last).collect();
+        let metadata_opt = (!metadata.fields.is_empty()).then_some(&metadata);
         let fields = |value| {
             vec![
                 ("key".to_owned(), Value::text(key)),
@@ -1003,7 +1022,7 @@ impl<'a> KvAtomicOps<'a> {
             ]
         };
         let bytes = super::memory_admission::estimate_row_growth(&fields(last))
-            .saturating_mul(count as u64);
+            .saturating_mul(deltas.len() as u64);
         let Ok(_reservation) = self.runtime.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             collection,
@@ -1011,8 +1030,8 @@ impl<'a> KvAtomicOps<'a> {
         ) else {
             return Ok(None);
         };
-        let mut entities = Vec::with_capacity(count);
-        let mut ids = Vec::with_capacity(count);
+        let mut entities = Vec::with_capacity(deltas.len());
+        let mut ids = Vec::with_capacity(deltas.len());
         for &value in &values {
             let mut entity =
                 super::mutation::build_table_entity(&store, collection, fields(value), &[], &[]);
@@ -1027,7 +1046,7 @@ impl<'a> KvAtomicOps<'a> {
             .index_store_ref()
             .begin_indexed_mutation(collection);
         if !store
-            .publish_keyed_chain(collection, key, entities, &metadata, previous)
+            .publish_keyed_chain(collection, key, entities, metadata_opt, previous)
             .map_err(|e| RedDBError::Internal(format!("{e:?}")))?
         {
             return Ok(None);
