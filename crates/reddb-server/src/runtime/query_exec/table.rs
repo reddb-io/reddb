@@ -1595,11 +1595,14 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── TID BITMAP PATH: AND multiple hash indexes for multi-predicate queries ──
+    // ── MULTI-INDEX AND PATH: intersect multiple resident hash indexes ────────
     // `WHERE a = 1 AND b = 2 [AND range_col op val]` with hash indexes on a, b
     // and optional sorted index on range_col:
-    // - Look up each equality index → admitted 64-bit candidate bitmap
-    // - AND the Roaring bitmaps within each high-32 partition (smallest-first)
+    // - Look up each equality index → admitted `HashCandidates`
+    // - Intersect adaptively (`IndexStore::intersect_candidates`, `selection/README.md` §3):
+    //   empty short-circuit, verified-sorted binary search (`small <= big / 64`),
+    //   stack-only 64-bucket unordered bitset (`small <= 64`, chain `<= 4`), or
+    //   admitted 64-bit `RoaringTreemap` fallback for comparable large lists
     // - Optionally narrow further via sorted range scan filtered by the intersection set
     // - Fetch only the surviving rows; re-apply full compiled filter for residual predicates
     // Only fires when ≥2 indexed equality columns exist in the filter.
@@ -1612,7 +1615,7 @@ fn execute_runtime_canonical_table_query_inner(
     ) {
         let mut eq_candidates: Vec<(String, Vec<u8>, reddb_types::Value)> = Vec::new();
         extract_all_eq_candidates(filter, &mut eq_candidates);
-        // Avoid allocating bitmap metadata for predicates without resident
+        // Avoid allocating candidate metadata for predicates without resident
         // postings. Each lookup below rechecks the backing after this hint.
         eq_candidates.retain(|(column, _, _)| {
             idx_store
@@ -1628,14 +1631,14 @@ fn execute_runtime_canonical_table_query_inner(
             let metadata_bytes = eq_candidates
                 .len()
                 .checked_mul(std::mem::size_of::<
-                    super::super::index_store::candidates::CandidateBitmap,
+                    crate::storage::unified::hash_index::HashCandidates,
                 >())
                 .ok_or_else(|| {
                     RedDBError::Internal("index bitmap metadata size overflow".into())
                 })?;
-            let _bitmap_metadata = idx_store.candidate_workspace(metadata_bytes)?;
-            let mut bitmaps = Vec::new();
-            bitmaps
+            let _candidate_metadata = idx_store.candidate_workspace(metadata_bytes)?;
+            let mut candidate_lists = Vec::new();
+            candidate_lists
                 .try_reserve_exact(eq_candidates.len())
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
             for (col, val_bytes, _val) in &eq_candidates {
@@ -1649,29 +1652,18 @@ fn execute_runtime_canonical_table_query_inner(
                         )
                         .map_err(|error| RedDBError::Internal(error.to_string()))?
                     {
-                        bitmaps.push(idx_store.candidate_bitmap(ids)?);
+                        candidate_lists.push(ids);
                     }
                 }
             }
 
-            // Only use bitmap AND when we have ≥2 bitmaps (otherwise single-index path below)
-            if bitmaps.len() >= 2 {
-                // Intersect all bitmaps — start from the smallest for best performance
-                bitmaps.sort_unstable_by_key(|b| b.len());
-                let mut intersection = bitmaps.remove(0);
-                for other in &bitmaps {
-                    intersection.intersect_with(other); // word-level AND — O(n/32)
-                }
-                if intersection.is_empty() {
+            // Only use multi-index AND when we have ≥2 resident lists (otherwise single-index path below)
+            if candidate_lists.len() >= 2 {
+                let intersected = idx_store.intersect_candidates(candidate_lists)?;
+                drop(_candidate_metadata);
+                if intersected.is_empty() {
                     return Ok(Vec::new());
                 }
-                // Convert to HashSet<u64> for compatibility with try_sorted_index_filtered_by_set.
-                // The intersection is already small (post-AND), so this conversion is cheap.
-                drop(bitmaps);
-                drop(_bitmap_metadata);
-                let intersection_set = idx_store.candidate_set(intersection.iter())?;
-                drop(intersection);
-                let intersection = intersection_set;
 
                 let table_name = query.table.as_str();
                 let table_alias = query.alias.as_deref().unwrap_or(table_name);
@@ -1680,7 +1672,7 @@ fn execute_runtime_canonical_table_query_inner(
                     .get_collection(table_name)
                     .and_then(|m| m.column_schema());
                 // Always re-apply the full filter — residual predicates (range, OR, etc.)
-                // not captured by the eq-bitmap path must still be checked.
+                // not captured by the eq-intersection path must still be checked.
                 let compiled_filter = match schema_arc.as_ref() {
                     Some(schema) => {
                         super::filter_compiled::CompiledEntityFilter::compile_with_schema(
@@ -1707,41 +1699,34 @@ fn execute_runtime_canonical_table_query_inner(
                 // Optional: narrow via sorted range index filtered by the eq-intersection set.
                 // Handles `WHERE city='NYC' AND status='active' AND age > 30` fully in-index.
                 // Uses find_range_predicate_with_sorted_index (not extract_cross_index_predicates)
-                // because the eq predicates are already handled by the bitmap intersection above.
+                // because the eq predicates are already handled by the intersection above.
                 let entity_ids = if let Some(range_filter) =
                     find_range_predicate_with_sorted_index(filter, table_name, idx_store)
                 {
-                    // Sorted-range scan filtered by the eq-bitmap intersection set
+                    let filter_set =
+                        idx_store.candidate_set(intersected.iter().map(|id| id.raw()))?;
+                    drop(intersected);
+                    // Sorted-range scan filtered by the eq-intersection set
                     if let Some(range_ids) = try_sorted_index_filtered_by_set(
                         range_filter,
                         table_name,
                         idx_store,
-                        &intersection,
+                        &filter_set,
                         limit,
                     )? {
                         range_ids
                     } else {
                         // Sorted range not applicable; use eq-intersection directly
-                        {
-                            let mut candidates = idx_store.collect_candidates(
-                                intersection.iter().copied().map(EntityId::new),
-                            )?;
-                            candidates
-                                .as_mut_slice()
-                                .sort_unstable_by_key(|id| id.raw());
-                            candidates
-                        }
-                    }
-                } else {
-                    // No range predicate; just sort eq-intersection for sequential access
-                    {
                         let mut candidates = idx_store
-                            .collect_candidates(intersection.iter().copied().map(EntityId::new))?;
+                            .collect_candidates(filter_set.iter().copied().map(EntityId::new))?;
                         candidates
                             .as_mut_slice()
                             .sort_unstable_by_key(|id| id.raw());
                         candidates
                     }
+                } else {
+                    // Already deduplicated and sorted ascending by EntityId for sequential access
+                    intersected
                 };
 
                 let Some(records) = indexed_table_records(
@@ -5286,6 +5271,95 @@ mod tests {
         assert_eq!(
             ids,
             vec![Value::BigInt(5), Value::BigInt(250), Value::BigInt(599)]
+        );
+    }
+
+    #[test]
+    fn skewed_and_disordered_multi_index_intersection_preserves_order_range_and_deletes() {
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_memory_budget(32 * 1024 * 1024),
+        )
+        .expect("runtime");
+        for sql in [
+            "CREATE TABLE skew_and (id INT PRIMARY KEY, rare INT, common INT, score INT, tag TEXT)",
+            "CREATE INDEX idx_skew_rare ON skew_and (rare) USING HASH",
+            "CREATE INDEX idx_skew_common ON skew_and (common) USING HASH",
+            "CREATE INDEX idx_skew_score ON skew_and (score) USING BTREE",
+        ] {
+            rt.execute_query(sql).expect("ddl");
+        }
+
+        // 1,024 rows: `common = 1` matches 1,000 rows, `rare = 1` matches 8 rows (IDs 100..=800 step 100).
+        for batch in (0..1024i64).step_by(128) {
+            let vals: Vec<String> = (batch..batch + 128)
+                .map(|id| {
+                    let common = if id < 1000 { 1 } else { 2 };
+                    let rare = if id >= 100 && id <= 800 && id % 100 == 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    let tag = if id == 400 { "skip" } else { "keep" };
+                    format!("({id}, {rare}, {common}, {id}, '{tag}')")
+                })
+                .collect();
+            rt.execute_query(&format!(
+                "INSERT INTO skew_and (id, rare, common, score, tag) VALUES {}",
+                vals.join(", ")
+            ))
+            .expect("seed");
+        }
+
+        let extract_ids = |res: &crate::RuntimeQueryResult| -> Vec<i64> {
+            res.result
+                .records
+                .iter()
+                .map(|r| match r.get("id") {
+                    Some(Value::Integer(v)) => *v,
+                    other => panic!("expected Integer id, got {other:?}"),
+                })
+                .collect()
+        };
+
+        // 1. Skewed sorted fast path (8 vs 1,000) with residual filter, ORDER BY, LIMIT, OFFSET.
+        let r1 = rt
+            .execute_query(
+                "SELECT id FROM skew_and WHERE rare = 1 AND common = 1 AND tag = 'keep' \
+                 ORDER BY id DESC LIMIT 3 OFFSET 1",
+            )
+            .expect("skewed eq");
+        assert_eq!(extract_ids(&r1), vec![700, 600, 500]);
+
+        // 2. Empty predicate short-circuit.
+        let empty = rt
+            .execute_query("SELECT id FROM skew_and WHERE rare = 9999 AND common = 1")
+            .expect("empty eq");
+        assert!(empty.result.records.is_empty());
+
+        // 3. Delete rows in the middle of `common = 1` so HashIndex::swap_remove disorders its
+        //    posting list, exercising the tiny 64-bucket unordered bitset path!
+        rt.execute_query("DELETE FROM skew_and WHERE id IN (5, 50, 200, 350)")
+            .expect("delete to disorder postings");
+        let r2 = rt
+            .execute_query("SELECT id FROM skew_and WHERE rare = 1 AND common = 1 ORDER BY id ASC")
+            .expect("disordered eq");
+        assert_eq!(extract_ids(&r2), vec![100, 300, 400, 500, 600, 700, 800]);
+
+        // 4. Combined multi-index eq AND + sorted range filter + ORDER BY + LIMIT/OFFSET.
+        let r3 = rt
+            .execute_query(
+                "SELECT id FROM skew_and \
+                 WHERE rare = 1 AND common = 1 AND score BETWEEN 150 AND 750 \
+                 ORDER BY id DESC LIMIT 3 OFFSET 1",
+            )
+            .expect("eq + range");
+        assert_eq!(extract_ids(&r3), vec![600, 500, 400]);
+
+        assert_eq!(
+            rt.memory_accounting()
+                .used_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers),
+            0,
+            "all candidate workspaces must be released"
         );
     }
 }
