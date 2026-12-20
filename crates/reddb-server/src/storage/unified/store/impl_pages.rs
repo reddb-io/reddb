@@ -1244,10 +1244,22 @@ impl UnifiedStore {
             std::process::exit(185);
         }
         let release_ms = lap();
+        self.volume_deltas
+            .record_publication_phases(proofs_ms, catalog_switch_ms, release_ms);
         if retired_ms + proofs_ms + resume_ms + catalog_switch_ms + release_ms
             >= CHECKPOINT_PHASES_REPORTED_FROM_MS
         {
             tracing::info!(
+                retired_ms,
+                proofs_ms,
+                resume_ms,
+                catalog_switch_ms,
+                release_ms,
+                trees = live.len(),
+                "checkpoint publication"
+            );
+        } else {
+            tracing::debug!(
                 retired_ms,
                 proofs_ms,
                 resume_ms,
@@ -3514,6 +3526,7 @@ impl UnifiedStore {
         };
         let prepared = prepared.or(auto_prepared.as_ref());
         let _vault_guard = self.vault_publication_lock.lock();
+        self.volume_deltas.begin_checkpoint_phase_accum();
         // Writers wait from here to the end. Each lap is one phase of that
         // wait, reported below when the whole of it was long enough to feel.
         let held = std::time::Instant::now();
@@ -4340,10 +4353,34 @@ impl UnifiedStore {
         let bases_ms = phase();
 
         let held_ms = held.elapsed().as_millis() as u64;
+        self.volume_deltas.record_checkpoint_phases(
+            held_ms,
+            wal_sync_ms,
+            collections_ms,
+            catalog_ms,
+            indexes_ms,
+            publication_ms,
+            wal_truncation_ms,
+            bases_ms,
+        );
         #[cfg(test)]
         LAST_CHECKPOINT_LOCK_HOLD_MS.store(held_ms, Ordering::Release);
         if held_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
             tracing::info!(
+                held_ms,
+                wal_sync_ms,
+                collections_ms,
+                catalog_ms,
+                indexes_ms,
+                publication_ms,
+                wal_truncation_ms,
+                bases_ms,
+                collections = collections.len(),
+                deferred = deferred_for_readers.len(),
+                "checkpoint held writers"
+            );
+        } else {
+            tracing::debug!(
                 held_ms,
                 wal_sync_ms,
                 collections_ms,

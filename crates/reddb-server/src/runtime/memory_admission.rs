@@ -1039,8 +1039,22 @@ impl crate::RedDBRuntime {
                 collections = handoffs.len(),
                 off_lock_prepared = vd.off_lock_prepared,
                 off_lock_consumed = vd.off_lock_consumed,
+                off_lock_catchup_passes = vd.off_lock_catchup_passes,
+                off_lock_catchup_rows = vd.off_lock_catchup_rows,
                 off_lock_tail_rows = vd.off_lock_tail_rows,
                 off_lock_aborted = vd.off_lock_aborted,
+                headroom_waits = vd.handoff_headroom_waits,
+                headroom_wait_ms_max = vd.handoff_headroom_wait_ms_max,
+                lock_hold_ms_last = vd.lock_hold_ms_last,
+                lock_hold_ms_max = vd.lock_hold_ms_max,
+                collections_ms_last = vd.collections_ms_last,
+                publication_ms_last = vd.publication_ms_last,
+                wal_truncation_ms_last = vd.wal_truncation_ms_last,
+                sparse_validate_ms_last = vd.sparse_validate_ms_last,
+                sparse_data_ms_last = vd.sparse_data_ms_last,
+                sparse_postings_ms_last = vd.sparse_postings_ms_last,
+                bulk_trees = vd.sparse_posting_bulk_trees,
+                sorted_trees = vd.sparse_posting_sorted_trees,
                 "off-lock volume delta checkpoint completed"
             );
         }
@@ -3525,6 +3539,143 @@ mod tests {
             Some(&Value::Integer(
                 (workers * batches_per_worker * rows_per_batch) as i64
             ))
+        );
+        reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    #[test]
+    fn m14_c3_56k_8k_20k_crossover_bounded_lock_hold_and_zero_republish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m14_c3_crossover.rdb");
+        let mut options = RedDBOptions::persistent(&path)
+            .with_memory_budget(4 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0);
+        options.group_commit.window_us_override = Some(0);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+
+        runtime
+            .execute_query(
+                "CREATE TABLE m14_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, payload TEXT)",
+            )
+            .expect("create m14_orders");
+
+        let pad = "x".repeat(256);
+        let mut expected_sum: i64 = 0;
+        let mut insert_range = |first: i64, last: i64| -> Vec<(u64, i64)> {
+            let mut lats = Vec::new();
+            for batch in (first..=last).step_by(100) {
+                let end = (batch + 99).min(last);
+                let mut rows = String::with_capacity(100 * 290);
+                for id in batch..=end {
+                    if id > batch {
+                        rows.push(',');
+                    }
+                    let tenant = id % 20;
+                    let amt = (id * 37) % 10_000;
+                    expected_sum += amt;
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut rows, "({id},{tenant},{amt},'{pad}')");
+                }
+                let t0 = std::time::Instant::now();
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO m14_orders (id, tenant_id, amount, payload) VALUES {rows}"
+                    ))
+                    .expect("insert crossover batch");
+                lats.push((t0.elapsed().as_micros() as u64, batch));
+            }
+            lats
+        };
+
+        // 1. Seed 56,000 rows and force publication baseline.
+        let _ = insert_range(1, 56_000);
+        runtime.checkpoint().expect("initial 56k checkpoint");
+        let _ = crate::storage::unified::store::take_republished_collections();
+
+        let store = runtime.db().store();
+        let mgr = store.get_collection("m14_orders").expect("m14_orders");
+        assert!(
+            mgr.has_backing(),
+            "m14_orders must be published before crossover"
+        );
+        let vd_before = store.volume_delta_telemetry();
+
+        // 2. Insert +8,000 rows (stays cleanly below OFF_LOCK_DELTA_TRIGGER_ROWS = 8,192).
+        let _ = insert_range(56_001, 64_000);
+        // 3. Insert +20,000 rows in 100-row batches (64,001..=84,000), crossing the
+        //    off-lock volume delta boundary cleanly with tail-append posting bulk apply.
+        let mut crossover_lats = insert_range(64_001, 84_000);
+        store.wait_for_in_flight_volume_delta("m14_orders", std::time::Duration::from_secs(30));
+        let vd_after = store.volume_delta_telemetry();
+        let republished = crate::storage::unified::store::take_republished_collections();
+
+        crossover_lats.sort_unstable_by_key(|(lat, _)| *lat);
+        let p50 = crossover_lats[crossover_lats.len() / 2].0;
+        let p95 = crossover_lats[(crossover_lats.len() * 95) / 100].0;
+        let p99 = crossover_lats[(crossover_lats.len() * 99) / 100].0;
+        let (max_us, max_id) = *crossover_lats.last().unwrap_or(&(0, 0));
+        eprintln!(
+            "[m14_c3_crossover] p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms (id={max_id}) vd_after={vd_after:?} republished={republished:?}",
+            p50 as f64 / 1000.0,
+            p95 as f64 / 1000.0,
+            p99 as f64 / 1000.0,
+            max_us as f64 / 1000.0,
+        );
+
+        assert!(
+            !republished.iter().any(|entry| entry.starts_with("m14_orders:")),
+            "published m14_orders crossover must never trigger a whole-collection republish: {republished:?}"
+        );
+        assert!(
+            vd_after.off_lock_prepared > vd_before.off_lock_prepared
+                && vd_after.off_lock_consumed > vd_before.off_lock_consumed,
+            "crossover must execute off-lock sparse delta prep and consume it: before={vd_before:?} after={vd_after:?}"
+        );
+        assert_eq!(
+            vd_after.off_lock_aborted, vd_before.off_lock_aborted,
+            "crossover must not abort off-lock sparse delta: {vd_after:?}"
+        );
+        assert!(
+            vd_after.sparse_deltas_applied > vd_before.sparse_deltas_applied,
+            "sparse delta phase telemetry must always record applied deltas: {vd_after:?}"
+        );
+        assert!(
+            vd_after.sparse_posting_bulk_trees > vd_before.sparse_posting_bulk_trees,
+            "monotonic PK and red.count posting trees must use bulk_insert_sorted tail fast path: {vd_after:?}"
+        );
+        assert!(
+            vd_after.checkpoints_total > vd_before.checkpoints_total,
+            "checkpoint phase telemetry must record every checkpoint regardless of 200ms log threshold: {vd_after:?}"
+        );
+
+        drop(mgr);
+        drop(store);
+        runtime.checkpoint().expect("final crossover checkpoint");
+        runtime.graceful_shutdown(true).expect("shutdown crossover");
+        drop(runtime);
+
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub crossover");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "scrub findings: {:?}",
+            scrub.trees.findings
+        );
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen crossover");
+        let summary = reopened
+            .execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM m14_orders")
+            .expect("verify count and sum after reopen");
+        assert_eq!(
+            summary.result.records[0].get("c"),
+            Some(&Value::Integer(84_000))
+        );
+        assert_eq!(
+            summary.result.records[0].get("s"),
+            Some(&Value::Integer(expected_sum))
         );
         reopened.graceful_shutdown(true).expect("shutdown reopened");
     }

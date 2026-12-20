@@ -25,9 +25,10 @@
 //!    transaction-local writes, SSI readers, unsupported types, or tight memory
 //!    headroom bypass immediately to the exact reader.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use reddb_engine::storage::entity::{EntityId, UnifiedEntity};
@@ -68,6 +69,11 @@ const DEFAULT_MIN_BACKED_ROWS: u64 = 1_024;
 /// Maximum distinct changed physical IDs eligible for sparse bitmap repair
 /// before preferring full refill or exact fallback.
 const REPAIR_MAX_DIRTY_ROWS: usize = 16_384;
+
+/// Maximum bounded micro-catch-up passes executed at the end of a full
+/// projection build when concurrent background MVCC reclamation or sparse
+/// writes advance `checkpoint_revisions` / `backing_removed_rows` mid-scan.
+const MAX_BUILD_CATCHUP_PASSES: usize = 3;
 
 /// Dirty-row percentage threshold (`>= 35%`) at which full refill beats sparse
 /// tile-by-tile repair.
@@ -406,6 +412,25 @@ struct CacheState {
     access_clock: u64,
 }
 
+/// Exact reason an accelerated SQL projection request fell back to the exact
+/// reader (`M-14` `c5` observability). Every fallback increments both the
+/// aggregate `fallbacks` counter and exactly one reason counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackReason {
+    UnsupportedShape,
+    SnapshotIneligible,
+    PoolDisabled,
+    BackingUnpinned,
+    NoSealedImage,
+    BelowMinRows,
+    AdmissionsPaused,
+    WarmingObservations,
+    BudgetDenied,
+    RacedMutation,
+    UnsupportedValue,
+    RepairAborted,
+}
+
 /// Cumulative telemetry snapshot for [`ElasticSqlProjectionCache`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ElasticSqlProjectionStats {
@@ -413,14 +438,32 @@ pub struct ElasticSqlProjectionStats {
     pub builds: u64,
     pub hits: u64,
     pub parallel_hits: u64,
+    pub serial_hits: u64,
     pub covered_snapshot_scans: u64,
     pub repairs: u64,
     pub repaired_base_slots: u64,
     pub repaired_overlay_rows: u64,
+    pub build_catchup_passes: u64,
+    pub build_catchup_rows: u64,
     pub refills: u64,
     pub invalidations: u64,
     pub fallbacks: u64,
     pub pressure_evictions: u64,
+    pub last_effective_workers: u64,
+    pub last_build_us: u64,
+    pub last_scan_us: u64,
+    pub fallback_unsupported_shape: u64,
+    pub fallback_snapshot_ineligible: u64,
+    pub fallback_pool_disabled: u64,
+    pub fallback_backing_unpinned: u64,
+    pub fallback_no_sealed_image: u64,
+    pub fallback_below_min_rows: u64,
+    pub fallback_admissions_paused: u64,
+    pub fallback_warming_observations: u64,
+    pub fallback_budget_denied: u64,
+    pub fallback_raced_mutation: u64,
+    pub fallback_unsupported_value: u64,
+    pub fallback_repair_aborted: u64,
 }
 
 /// Outcome of attempting an accelerated projection scan.
@@ -514,14 +557,32 @@ pub struct ElasticSqlProjectionCache {
     builds: AtomicU64,
     hits: AtomicU64,
     parallel_hits: AtomicU64,
+    serial_hits: AtomicU64,
     covered_snapshot_scans: AtomicU64,
     repairs: AtomicU64,
     repaired_base_slots: AtomicU64,
     repaired_overlay_rows: AtomicU64,
+    build_catchup_passes: AtomicU64,
+    build_catchup_rows: AtomicU64,
     refills: AtomicU64,
     invalidations: AtomicU64,
     fallbacks: AtomicU64,
     pressure_evictions: AtomicU64,
+    last_effective_workers: AtomicU64,
+    last_build_us: AtomicU64,
+    last_scan_us: AtomicU64,
+    fallback_unsupported_shape: AtomicU64,
+    fallback_snapshot_ineligible: AtomicU64,
+    fallback_pool_disabled: AtomicU64,
+    fallback_backing_unpinned: AtomicU64,
+    fallback_no_sealed_image: AtomicU64,
+    fallback_below_min_rows: AtomicU64,
+    fallback_admissions_paused: AtomicU64,
+    fallback_warming_observations: AtomicU64,
+    fallback_budget_denied: AtomicU64,
+    fallback_raced_mutation: AtomicU64,
+    fallback_unsupported_value: AtomicU64,
+    fallback_repair_aborted: AtomicU64,
 }
 
 impl std::fmt::Debug for ElasticSqlProjectionCache {
@@ -546,15 +607,53 @@ impl ElasticSqlProjectionCache {
             builds: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             parallel_hits: AtomicU64::new(0),
+            serial_hits: AtomicU64::new(0),
             covered_snapshot_scans: AtomicU64::new(0),
             repairs: AtomicU64::new(0),
             repaired_base_slots: AtomicU64::new(0),
             repaired_overlay_rows: AtomicU64::new(0),
+            build_catchup_passes: AtomicU64::new(0),
+            build_catchup_rows: AtomicU64::new(0),
             refills: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
             pressure_evictions: AtomicU64::new(0),
+            last_effective_workers: AtomicU64::new(0),
+            last_build_us: AtomicU64::new(0),
+            last_scan_us: AtomicU64::new(0),
+            fallback_unsupported_shape: AtomicU64::new(0),
+            fallback_snapshot_ineligible: AtomicU64::new(0),
+            fallback_pool_disabled: AtomicU64::new(0),
+            fallback_backing_unpinned: AtomicU64::new(0),
+            fallback_no_sealed_image: AtomicU64::new(0),
+            fallback_below_min_rows: AtomicU64::new(0),
+            fallback_admissions_paused: AtomicU64::new(0),
+            fallback_warming_observations: AtomicU64::new(0),
+            fallback_budget_denied: AtomicU64::new(0),
+            fallback_raced_mutation: AtomicU64::new(0),
+            fallback_unsupported_value: AtomicU64::new(0),
+            fallback_repair_aborted: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn record_fallback(&self, reason: FallbackReason) {
+        self.fallbacks.fetch_add(1, Ordering::Relaxed);
+        let counter = match reason {
+            FallbackReason::UnsupportedShape => &self.fallback_unsupported_shape,
+            FallbackReason::SnapshotIneligible => &self.fallback_snapshot_ineligible,
+            FallbackReason::PoolDisabled => &self.fallback_pool_disabled,
+            FallbackReason::BackingUnpinned => &self.fallback_backing_unpinned,
+            FallbackReason::NoSealedImage => &self.fallback_no_sealed_image,
+            FallbackReason::BelowMinRows => &self.fallback_below_min_rows,
+            FallbackReason::AdmissionsPaused => &self.fallback_admissions_paused,
+            FallbackReason::WarmingObservations => &self.fallback_warming_observations,
+            FallbackReason::BudgetDenied => &self.fallback_budget_denied,
+            FallbackReason::RacedMutation => &self.fallback_raced_mutation,
+            FallbackReason::UnsupportedValue => &self.fallback_unsupported_value,
+            FallbackReason::RepairAborted => &self.fallback_repair_aborted,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> ElasticSqlProjectionStats {
@@ -564,14 +663,34 @@ impl ElasticSqlProjectionCache {
             builds: self.builds.load(Ordering::Relaxed),
             hits: self.hits.load(Ordering::Relaxed),
             parallel_hits: self.parallel_hits.load(Ordering::Relaxed),
+            serial_hits: self.serial_hits.load(Ordering::Relaxed),
             covered_snapshot_scans: self.covered_snapshot_scans.load(Ordering::Relaxed),
             repairs: self.repairs.load(Ordering::Relaxed),
             repaired_base_slots: self.repaired_base_slots.load(Ordering::Relaxed),
             repaired_overlay_rows: self.repaired_overlay_rows.load(Ordering::Relaxed),
+            build_catchup_passes: self.build_catchup_passes.load(Ordering::Relaxed),
+            build_catchup_rows: self.build_catchup_rows.load(Ordering::Relaxed),
             refills: self.refills.load(Ordering::Relaxed),
             invalidations: self.invalidations.load(Ordering::Relaxed),
             fallbacks: self.fallbacks.load(Ordering::Relaxed),
             pressure_evictions: self.pressure_evictions.load(Ordering::Relaxed),
+            last_effective_workers: self.last_effective_workers.load(Ordering::Relaxed),
+            last_build_us: self.last_build_us.load(Ordering::Relaxed),
+            last_scan_us: self.last_scan_us.load(Ordering::Relaxed),
+            fallback_unsupported_shape: self.fallback_unsupported_shape.load(Ordering::Relaxed),
+            fallback_snapshot_ineligible: self.fallback_snapshot_ineligible.load(Ordering::Relaxed),
+            fallback_pool_disabled: self.fallback_pool_disabled.load(Ordering::Relaxed),
+            fallback_backing_unpinned: self.fallback_backing_unpinned.load(Ordering::Relaxed),
+            fallback_no_sealed_image: self.fallback_no_sealed_image.load(Ordering::Relaxed),
+            fallback_below_min_rows: self.fallback_below_min_rows.load(Ordering::Relaxed),
+            fallback_admissions_paused: self.fallback_admissions_paused.load(Ordering::Relaxed),
+            fallback_warming_observations: self
+                .fallback_warming_observations
+                .load(Ordering::Relaxed),
+            fallback_budget_denied: self.fallback_budget_denied.load(Ordering::Relaxed),
+            fallback_raced_mutation: self.fallback_raced_mutation.load(Ordering::Relaxed),
+            fallback_unsupported_value: self.fallback_unsupported_value.load(Ordering::Relaxed),
+            fallback_repair_aborted: self.fallback_repair_aborted.load(Ordering::Relaxed),
         }
     }
 
@@ -671,18 +790,19 @@ impl ElasticSqlProjectionCache {
         if request.agg_col_names.len() > MAX_ELASTIC_AGG_SLOTS
             || request.agg_col_names.len() != request.agg_col_indices.len()
         {
-            self.fallbacks.fetch_add(1, Ordering::Relaxed);
+            self.record_fallback(FallbackReason::UnsupportedShape);
             return Ok(None);
         }
         // Strict bypass for branches, transaction-local writes, or SSI readers.
         if let Some(ctx) = snapshot {
             if ctx.branch.is_some() || !ctx.own_xids.is_empty() || ctx.serializable_reader.is_some()
             {
-                self.fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.record_fallback(FallbackReason::SnapshotIneligible);
                 return Ok(None);
             }
         }
         if !self.pool.is_enabled() {
+            self.record_fallback(FallbackReason::PoolDisabled);
             return Ok(None);
         }
 
@@ -713,17 +833,18 @@ impl ElasticSqlProjectionCache {
             },
             Build {
                 is_refill: bool,
+                target_cut: CertifiedBaseCut,
                 retired_prev: Option<Arc<SqlProjectionGeneration>>,
             },
-            Bypass,
+            Bypass(FallbackReason),
         }
 
         let outcome = manager.try_with_pinned_backing(|view| {
             let Some(sealed_image) = view.source().sealed_primary_image() else {
-                return Ok(Action::Bypass);
+                return Ok(Action::Bypass(FallbackReason::NoSealedImage));
             };
             if view.total_entities() < min_rows {
-                return Ok(Action::Bypass);
+                return Ok(Action::Bypass(FallbackReason::BelowMinRows));
             }
             let current_cut = CertifiedBaseCut {
                 sealed_image,
@@ -733,11 +854,7 @@ impl ElasticSqlProjectionCache {
                 total_base_entities: view.total_entities(),
             };
             let current_revisions = manager.checkpoint_revisions();
-            let mut current_removed = manager.backing_removed_rows();
-            if current_removed.len() > 1 {
-                current_removed.sort_unstable();
-                current_removed.dedup();
-            }
+            let current_removed = sorted_dedup_removed(manager);
 
             let existing = {
                 let mut state = self.state.lock();
@@ -766,14 +883,12 @@ impl ElasticSqlProjectionCache {
                         if let Some(mut changed_ids) =
                             manager.checkpoint_mutations_since(&prev.overlay_revisions)
                         {
-                            // Include any newly added base physical removals.
-                            if current_removed.len() > prev.removed_ids.len() {
-                                for &id in &current_removed {
-                                    if prev.removed_ids.binary_search(&id).is_err() {
-                                        changed_ids.push(id);
-                                    }
-                                }
-                            }
+                            // Include any base physical removal differences.
+                            extend_symmetric_diff(
+                                &prev.removed_ids,
+                                &current_removed,
+                                &mut changed_ids,
+                            );
                             changed_ids.sort_unstable();
                             changed_ids.dedup();
                             let total_rows = prev.total_rows().max(1);
@@ -798,11 +913,12 @@ impl ElasticSqlProjectionCache {
                         drop(prev);
                         return Ok(Action::Build {
                             is_refill: true,
+                            target_cut: current_cut,
                             retired_prev: removed_prev,
                         });
                     }
                     // Tight headroom or frozen: bypass repair and fall back cleanly.
-                    return Ok(Action::Bypass);
+                    return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
                 }
 
                 // Base publication changed: default to invalidation on publication.
@@ -816,10 +932,11 @@ impl ElasticSqlProjectionCache {
                     if let Some(old) = removed_prev {
                         self.retire_generation(old);
                     }
-                    return Ok(Action::Bypass);
+                    return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
                 }
                 return Ok(Action::Build {
                     is_refill: true,
+                    target_cut: current_cut,
                     retired_prev: removed_prev,
                 });
             }
@@ -827,7 +944,7 @@ impl ElasticSqlProjectionCache {
             // No cached projection yet: enforce passive repeat admission gate
             // so one-off ad-hoc GROUP BY queries pay zero build overhead.
             if !self.pool.is_accepting_admissions() {
-                return Ok(Action::Bypass);
+                return Ok(Action::Bypass(FallbackReason::AdmissionsPaused));
             }
             let should_build = {
                 let mut state = self.state.lock();
@@ -849,21 +966,23 @@ impl ElasticSqlProjectionCache {
             if should_build {
                 Ok(Action::Build {
                     is_refill: false,
+                    target_cut: current_cut,
                     retired_prev: None,
                 })
             } else {
-                Ok(Action::Bypass)
+                Ok(Action::Bypass(FallbackReason::WarmingObservations))
             }
         })?;
 
         let Some(action) = outcome else {
+            self.record_fallback(FallbackReason::BackingUnpinned);
             return Ok(None);
         };
 
         match action {
             Action::Serve(gen) => Ok(Some(gen)),
-            Action::Bypass => {
-                self.fallbacks.fetch_add(1, Ordering::Relaxed);
+            Action::Bypass(reason) => {
+                self.record_fallback(reason);
                 Ok(None)
             }
             Action::Repair {
@@ -884,43 +1003,79 @@ impl ElasticSqlProjectionCache {
                         &current_removed,
                     )
                 })?;
-                if let Some(Some(new_gen)) = repaired {
-                    let replaced = self.install_generation(key, Arc::clone(&new_gen));
-                    if let Some(old) = replaced {
-                        self.retire_replaced_generation(old, Some(new_gen.as_ref()));
+                match repaired {
+                    Some(Ok(new_gen)) => {
+                        let replaced = self.install_generation(key, Arc::clone(&new_gen));
+                        if let Some(old) = replaced {
+                            self.retire_replaced_generation(old, Some(new_gen.as_ref()));
+                        }
+                        self.repairs.fetch_add(1, Ordering::Relaxed);
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        Ok(Some(new_gen))
                     }
-                    self.repairs.fetch_add(1, Ordering::Relaxed);
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Some(new_gen));
+                    Some(Err(reason)) => {
+                        self.record_fallback(reason);
+                        Ok(None)
+                    }
+                    None => {
+                        self.record_fallback(FallbackReason::BackingUnpinned);
+                        Ok(None)
+                    }
                 }
-                self.fallbacks.fetch_add(1, Ordering::Relaxed);
-                Ok(None)
             }
             Action::Build {
                 is_refill,
+                target_cut,
                 retired_prev,
             } => {
                 if let Some(old) = retired_prev {
                     self.retire_generation(old);
                 }
+                let build_started = Instant::now();
                 let built = manager.try_with_pinned_backing(|view| {
                     self.build_generation_pinned(manager, view, &key, request)
                 })?;
-                if let Some(Some(new_gen)) = built {
-                    let replaced = self.install_generation(key, Arc::clone(&new_gen));
-                    if let Some(old) = replaced {
-                        self.retire_generation(old);
+                self.last_build_us.store(
+                    build_started.elapsed().as_micros() as u64,
+                    Ordering::Relaxed,
+                );
+                match built {
+                    Some(Ok(new_gen)) => {
+                        let replaced = self.install_generation(key, Arc::clone(&new_gen));
+                        if let Some(old) = replaced {
+                            self.retire_generation(old);
+                        }
+                        if is_refill {
+                            self.refills.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.builds.fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        Ok(Some(new_gen))
                     }
-                    if is_refill {
-                        self.refills.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        self.builds.fetch_add(1, Ordering::Relaxed);
+                    Some(Err(reason)) => {
+                        if is_refill && self.pool.is_accepting_admissions() {
+                            // Keep an already-hot query warm across a transient
+                            // post-checkpoint refill abort so the very next query
+                            // retries building immediately instead of wasting an
+                            // extra `WarmingObservations` cold pass.
+                            let mut state = self.state.lock();
+                            state.observations.insert(
+                                key,
+                                PendingObservation {
+                                    cut: target_cut,
+                                    count: min_obs.saturating_sub(1),
+                                },
+                            );
+                        }
+                        self.record_fallback(reason);
+                        Ok(None)
                     }
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Some(new_gen));
+                    None => {
+                        self.record_fallback(FallbackReason::BackingUnpinned);
+                        Ok(None)
+                    }
                 }
-                self.fallbacks.fetch_add(1, Ordering::Relaxed);
-                Ok(None)
             }
         }
     }
@@ -966,15 +1121,21 @@ impl ElasticSqlProjectionCache {
     /// Build a brand-new clean [`SqlProjectionGeneration`] from the pinned base
     /// plus current resident overlay, charging every tile and metadata byte
     /// strictly BEFORE allocation.
+    ///
+    /// If concurrent background MVCC reclamation or sparse foreground writes
+    /// advance `checkpoint_revisions` / `backing_removed_rows` while scanning
+    /// the pinned base, performs up to [`MAX_BUILD_CATCHUP_PASSES`] bounded
+    /// linearizable delta catch-up micro-passes in place instead of discarding
+    /// the entire build (`M-14` `c5`).
     fn build_generation_pinned(
         &self,
         manager: &SegmentManager,
         view: &PinnedBackingView<'_>,
         key: &SqlProjectionKey,
         request: &ElasticProjectionRequest<'_>,
-    ) -> Result<Option<Arc<SqlProjectionGeneration>>, StoreError> {
+    ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
         let Some(sealed_image) = view.source().sealed_primary_image() else {
-            return Ok(None);
+            return Ok(Err(FallbackReason::NoSealedImage));
         };
         let cut = CertifiedBaseCut {
             sealed_image,
@@ -986,24 +1147,21 @@ impl ElasticSqlProjectionCache {
         let boundary = key.boundary_tag();
         let limit_bytes = view.read_bytes_max();
 
-        // Capture overlay journal watermark BEFORE scanning so any concurrent
-        // mutation during build is detected deterministically.
-        let revisions_before = manager.checkpoint_revisions();
-        let mut removed_ids = manager.backing_removed_rows();
-        if removed_ids.len() > 1 {
-            removed_ids.sort_unstable();
-            removed_ids.dedup();
-        }
+        // Capture overlay journal & physical-removal watermarks BEFORE scanning
+        // so any concurrent mutation or MVCC GC deletion during build is caught
+        // and reconciled deterministically.
+        let mut revisions_cur = manager.checkpoint_revisions();
+        let mut removed_cur = sorted_dedup_removed(manager);
 
         // Pre-charge base tiles before scanning.
         let expected_base_rows = usize::try_from(view.total_entities()).unwrap_or(usize::MAX);
         if expected_base_rows == usize::MAX {
-            return Ok(None);
+            return Ok(Err(FallbackReason::BudgetDenied));
         }
         let initial_tile_count = expected_base_rows.div_ceil(ROWS_PER_ELASTIC_TILE);
         let Some(mut base_tiles_mut) = self.pool.try_acquire_tiles(initial_tile_count, boundary)
         else {
-            return Ok(None);
+            return Ok(Err(FallbackReason::BudgetDenied));
         };
 
         let mut base_row_count = 0usize;
@@ -1023,7 +1181,7 @@ impl ElasticSqlProjectionCache {
                 for tile in base_tiles_mut {
                     self.pool.retire_mut(tile);
                 }
-                return Ok(None);
+                return Ok(Err(FallbackReason::UnsupportedValue));
             }
             prev_entity_id = Some(raw_id);
 
@@ -1037,7 +1195,7 @@ impl ElasticSqlProjectionCache {
                         for tile in base_tiles_mut {
                             self.pool.retire_mut(tile);
                         }
-                        return Ok(None);
+                        return Ok(Err(FallbackReason::BudgetDenied));
                     }
                 }
             }
@@ -1059,7 +1217,7 @@ impl ElasticSqlProjectionCache {
                     for tile in base_tiles_mut {
                         self.pool.retire_mut(tile);
                     }
-                    return Ok(None);
+                    return Ok(Err(FallbackReason::UnsupportedValue));
                 };
                 row
             };
@@ -1082,9 +1240,9 @@ impl ElasticSqlProjectionCache {
         }
 
         // Apply resident overlay rows: patch shadowed base slots in place and
-        // collect new overlay-only rows into sorted `overlay_tiles`.
+        // collect new overlay-only rows in ascending EntityId order.
         let resident_ids = view.resident_identities();
-        let mut overlay_rows: Vec<CompactProjRow> = Vec::new();
+        let mut overlay_rows: BTreeMap<u64, CompactProjRow> = BTreeMap::new();
         for id in resident_ids {
             let raw_id = id.raw();
             let mut row_opt: Option<CompactProjRow> = None;
@@ -1105,7 +1263,7 @@ impl ElasticSqlProjectionCache {
                 for tile in base_tiles_mut {
                     self.pool.retire_mut(tile);
                 }
-                return Ok(None);
+                return Ok(Err(FallbackReason::UnsupportedValue));
             }
             if let Some(row) = row_opt {
                 if let Some((tile_idx, slot)) = locate_slot_in_mut_tiles(
@@ -1116,18 +1274,108 @@ impl ElasticSqlProjectionCache {
                 ) {
                     write_tile_row_at(&mut base_tiles_mut[tile_idx], slot, &row);
                 } else {
-                    overlay_rows.push(row);
+                    overlay_rows.insert(raw_id, row);
                 }
             }
         }
 
-        // Verify linearizability: no concurrent overlay mutation raced our scan.
-        let revisions_after = manager.checkpoint_revisions();
-        if revisions_after != revisions_before {
-            for tile in base_tiles_mut {
-                self.pool.retire_mut(tile);
+        // Verify linearizability against BOTH overlay revisions AND physical
+        // base removals. If background MVCC GC or sparse writers touched rows
+        // during the scan, reconcile ONLY the changed IDs in up to
+        // `MAX_BUILD_CATCHUP_PASSES` micro-passes instead of discarding the build.
+        let mut revisions_after = manager.checkpoint_revisions();
+        let mut removed_after = sorted_dedup_removed(manager);
+        let mut catchup_pass = 0usize;
+        let mut catchup_rows_total = 0u64;
+        while revisions_after != revisions_cur || removed_after != removed_cur {
+            if catchup_pass >= MAX_BUILD_CATCHUP_PASSES {
+                for tile in base_tiles_mut {
+                    self.pool.retire_mut(tile);
+                }
+                return Ok(Err(FallbackReason::RacedMutation));
             }
-            return Ok(None);
+            catchup_pass += 1;
+            // Capture target watermark BEFORE collecting `checkpoint_mutations_since`
+            // so `delta_ids` is guaranteed to be a superset of `(revisions_cur, target_revisions]`.
+            let target_revisions = manager.checkpoint_revisions();
+            let target_removed = sorted_dedup_removed(manager);
+            let Some(mut delta_ids) = manager.checkpoint_mutations_since(&revisions_cur) else {
+                for tile in base_tiles_mut {
+                    self.pool.retire_mut(tile);
+                }
+                return Ok(Err(FallbackReason::RacedMutation));
+            };
+            extend_symmetric_diff(&removed_cur, &target_removed, &mut delta_ids);
+            delta_ids.sort_unstable();
+            delta_ids.dedup();
+            if delta_ids.len() > REPAIR_MAX_DIRTY_ROWS {
+                for tile in base_tiles_mut {
+                    self.pool.retire_mut(tile);
+                }
+                return Ok(Err(FallbackReason::RacedMutation));
+            }
+            for id in delta_ids {
+                let raw_id = id.raw();
+                if let Some((tile_idx, slot)) = locate_slot_in_mut_tiles(
+                    &base_tiles_mut,
+                    &base_tile_max_ids,
+                    base_row_count,
+                    raw_id,
+                ) {
+                    let Some(patched) = resolve_repaired_base_row(
+                        view,
+                        id,
+                        limit_bytes,
+                        request,
+                        &mut text_dict,
+                        &mut all_agg_values_int,
+                    )?
+                    else {
+                        for tile in base_tiles_mut {
+                            self.pool.retire_mut(tile);
+                        }
+                        return Ok(Err(FallbackReason::UnsupportedValue));
+                    };
+                    write_tile_row_at(&mut base_tiles_mut[tile_idx], slot, &patched);
+                } else {
+                    let mut row_opt: Option<CompactProjRow> = None;
+                    let mut row_unsupported = false;
+                    let _ = view.visit_resident(id, limit_bytes, |entity| {
+                        match compact_row_from_entity(
+                            entity,
+                            request,
+                            &mut text_dict,
+                            &mut all_agg_values_int,
+                        ) {
+                            Some(row) => row_opt = Some(row),
+                            None => row_unsupported = true,
+                        }
+                        true
+                    })?;
+                    if row_unsupported {
+                        for tile in base_tiles_mut {
+                            self.pool.retire_mut(tile);
+                        }
+                        return Ok(Err(FallbackReason::UnsupportedValue));
+                    }
+                    if let Some(row) = row_opt {
+                        overlay_rows.insert(raw_id, row);
+                    } else {
+                        overlay_rows.remove(&raw_id);
+                    }
+                }
+                catchup_rows_total += 1;
+            }
+            revisions_cur = target_revisions;
+            removed_cur = target_removed;
+            revisions_after = manager.checkpoint_revisions();
+            removed_after = sorted_dedup_removed(manager);
+        }
+        if catchup_pass > 0 {
+            self.build_catchup_passes
+                .fetch_add(catchup_pass as u64, Ordering::Relaxed);
+            self.build_catchup_rows
+                .fetch_add(catchup_rows_total, Ordering::Relaxed);
         }
 
         // Pack sorted `overlay_rows` into `64 KiB` `ElasticTile`s.
@@ -1138,9 +1386,9 @@ impl ElasticSqlProjectionCache {
             for tile in base_tiles_mut {
                 self.pool.retire_mut(tile);
             }
-            return Ok(None);
+            return Ok(Err(FallbackReason::BudgetDenied));
         };
-        for (i, row) in overlay_rows.iter().enumerate() {
+        for (i, row) in overlay_rows.values().enumerate() {
             write_tile_row_at(
                 &mut overlay_tiles_mut[i / ROWS_PER_ELASTIC_TILE],
                 i % ROWS_PER_ELASTIC_TILE,
@@ -1151,7 +1399,7 @@ impl ElasticSqlProjectionCache {
         // Charge auxiliary metadata (tile_max_ids + removed_ids + overlay_revisions + text_dict).
         let aux_bytes = estimate_generation_aux_bytes(
             base_tile_max_ids.len(),
-            removed_ids.len(),
+            removed_after.len(),
             revisions_after.len(),
             text_dict.bytes_estimated,
         );
@@ -1162,7 +1410,7 @@ impl ElasticSqlProjectionCache {
             for tile in overlay_tiles_mut {
                 self.pool.retire_mut(tile);
             }
-            return Ok(None);
+            return Ok(Err(FallbackReason::BudgetDenied));
         };
 
         let base_tiles: Vec<ElasticTile> = base_tiles_mut
@@ -1180,10 +1428,10 @@ impl ElasticSqlProjectionCache {
             overlay_row_count,
         );
 
-        Ok(Some(Arc::new(SqlProjectionGeneration {
+        Ok(Ok(Arc::new(SqlProjectionGeneration {
             cut,
             overlay_revisions: revisions_after,
-            removed_ids,
+            removed_ids: removed_after,
             base_tiles,
             base_row_count,
             base_tile_max_ids,
@@ -1216,10 +1464,10 @@ impl ElasticSqlProjectionCache {
         changed_ids: &[EntityId],
         expected_revisions: &[(u64, u64)],
         expected_removed: &[EntityId],
-    ) -> Result<Option<Arc<SqlProjectionGeneration>>, StoreError> {
+    ) -> Result<Result<Arc<SqlProjectionGeneration>, FallbackReason>, StoreError> {
         // Re-verify base cut identity before copying any tiles.
         let Some(sealed_image) = view.source().sealed_primary_image() else {
-            return Ok(None);
+            return Ok(Err(FallbackReason::NoSealedImage));
         };
         if sealed_image != prev.cut.sealed_image
             || view.root_page() != prev.cut.root_page
@@ -1227,7 +1475,7 @@ impl ElasticSqlProjectionCache {
             || view.format_version() != prev.cut.format_version
             || view.total_entities() != prev.cut.total_base_entities
         {
-            return Ok(None);
+            return Ok(Err(FallbackReason::RepairAborted));
         }
 
         let boundary = key.boundary_tag();
@@ -1255,7 +1503,7 @@ impl ElasticSqlProjectionCache {
         let Some(mut replacement_base_muts) =
             self.pool.try_acquire_tiles(dirty_tile_count, boundary)
         else {
-            return Ok(None);
+            return Ok(Err(FallbackReason::BudgetDenied));
         };
 
         let mut text_dict = prev.text_dict.clone();
@@ -1304,7 +1552,7 @@ impl ElasticSqlProjectionCache {
                             &prev.base_tiles,
                             new_base_tiles,
                         );
-                        return Ok(None);
+                        return Ok(Err(FallbackReason::UnsupportedValue));
                     };
                     write_tile_row_at(&mut tile_mut, slot, &patched_row);
                     repaired_slots_count += 1;
@@ -1351,7 +1599,7 @@ impl ElasticSqlProjectionCache {
                 })?;
                 if row_unsupported {
                     retire_newly_allocated_base_tiles(&self.pool, &prev.base_tiles, new_base_tiles);
-                    return Ok(None);
+                    return Ok(Err(FallbackReason::UnsupportedValue));
                 }
                 if let Some(row) = row_opt {
                     merged_overlay.push(row);
@@ -1363,7 +1611,7 @@ impl ElasticSqlProjectionCache {
             let needed_tiles = new_count.div_ceil(ROWS_PER_ELASTIC_TILE);
             let Some(mut overlay_muts) = self.pool.try_acquire_tiles(needed_tiles, boundary) else {
                 retire_newly_allocated_base_tiles(&self.pool, &prev.base_tiles, new_base_tiles);
-                return Ok(None);
+                return Ok(Err(FallbackReason::BudgetDenied));
             };
             for (i, row) in merged_overlay.iter().enumerate() {
                 write_tile_row_at(
@@ -1381,13 +1629,15 @@ impl ElasticSqlProjectionCache {
             )
         };
 
-        // Phase 4: Verify no concurrent overlay mutation raced our repair.
-        if manager.checkpoint_revisions() != expected_revisions {
+        // Phase 4: Verify no concurrent overlay mutation or physical removal raced our repair.
+        if manager.checkpoint_revisions() != expected_revisions
+            || sorted_dedup_removed(manager).as_slice() != expected_removed
+        {
             retire_newly_allocated_base_tiles(&self.pool, &prev.base_tiles, new_base_tiles);
             if !Arc::ptr_eq_tile_slices(&prev.overlay_tiles, &new_overlay_tiles) {
                 self.pool.retire_tiles(new_overlay_tiles);
             }
-            return Ok(None);
+            return Ok(Err(FallbackReason::RacedMutation));
         }
 
         let aux_bytes = estimate_generation_aux_bytes(
@@ -1401,7 +1651,7 @@ impl ElasticSqlProjectionCache {
             if !Arc::ptr_eq_tile_slices(&prev.overlay_tiles, &new_overlay_tiles) {
                 self.pool.retire_tiles(new_overlay_tiles);
             }
-            return Ok(None);
+            return Ok(Err(FallbackReason::BudgetDenied));
         };
 
         let (min_xid, max_xid) = compute_generation_xid_bounds(
@@ -1416,7 +1666,7 @@ impl ElasticSqlProjectionCache {
         self.repaired_overlay_rows
             .fetch_add(repaired_overlay_count, Ordering::Relaxed);
 
-        Ok(Some(Arc::new(SqlProjectionGeneration {
+        Ok(Ok(Arc::new(SqlProjectionGeneration {
             cut: prev.cut.clone(),
             overlay_revisions: expected_revisions.to_vec(),
             removed_ids: expected_removed.to_vec(),
@@ -1455,7 +1705,23 @@ impl ElasticSqlProjectionCache {
         if covered {
             self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
         }
-        Self::scan_generation_serial(&gen, snapshot, covered, request.agg_col_names.len(), visit)
+        let scan_started = Instant::now();
+        let outcome = Self::scan_generation_serial(
+            &gen,
+            snapshot,
+            covered,
+            request.agg_col_names.len(),
+            visit,
+        )?;
+        self.last_scan_us
+            .store(scan_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.last_effective_workers.store(1, Ordering::Relaxed);
+        if matches!(outcome, ElasticProjectionScanOutcome::Handled(())) {
+            self.serial_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.record_fallback(FallbackReason::UnsupportedValue);
+        }
+        Ok(outcome)
     }
 
     /// Unified single-lookup execution for backed single-column `GROUP BY`
@@ -1500,6 +1766,7 @@ impl ElasticSqlProjectionCache {
             self.covered_snapshot_scans.fetch_add(1, Ordering::Relaxed);
         }
 
+        let scan_started = Instant::now();
         let agg_slots = request.agg_col_names.len();
         let can_parallel = !cfg!(target_family = "wasm")
             && allow_parallel
@@ -1519,17 +1786,29 @@ impl ElasticSqlProjectionCache {
                     max_groups,
                     cancel,
                 )? {
+                    self.last_scan_us
+                        .store(scan_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    self.last_effective_workers
+                        .store(effective_workers as u64, Ordering::Relaxed);
                     self.parallel_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(ElasticProjectionScanOutcome::Handled(Some(folded)));
                 }
             }
         }
 
-        match Self::scan_generation_serial(&gen, snapshot, covered, agg_slots, visit)? {
+        let outcome = Self::scan_generation_serial(&gen, snapshot, covered, agg_slots, visit)?;
+        self.last_scan_us
+            .store(scan_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.last_effective_workers.store(1, Ordering::Relaxed);
+        match outcome {
             ElasticProjectionScanOutcome::Handled(()) => {
+                self.serial_hits.fetch_add(1, Ordering::Relaxed);
                 Ok(ElasticProjectionScanOutcome::Handled(None))
             }
-            ElasticProjectionScanOutcome::Fallback => Ok(ElasticProjectionScanOutcome::Fallback),
+            ElasticProjectionScanOutcome::Fallback => {
+                self.record_fallback(FallbackReason::UnsupportedValue);
+                Ok(ElasticProjectionScanOutcome::Fallback)
+            }
         }
     }
 
@@ -2106,6 +2385,41 @@ impl TileSlicePtrEq for Arc<SqlProjectionGeneration> {
     }
 }
 
+fn sorted_dedup_removed(manager: &SegmentManager) -> Vec<EntityId> {
+    let mut removed = manager.backing_removed_rows();
+    if removed.len() > 1 {
+        removed.sort_unstable();
+        removed.dedup();
+    }
+    removed
+}
+
+fn extend_symmetric_diff(prev: &[EntityId], next: &[EntityId], out: &mut Vec<EntityId>) {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < prev.len() && j < next.len() {
+        match prev[i].cmp(&next[j]) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                out.push(prev[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(next[j]);
+                j += 1;
+            }
+        }
+    }
+    if i < prev.len() {
+        out.extend_from_slice(&prev[i..]);
+    }
+    if j < next.len() {
+        out.extend_from_slice(&next[j..]);
+    }
+}
+
 fn estimate_generation_aux_bytes(
     base_tile_count: usize,
     removed_count: usize,
@@ -2598,5 +2912,292 @@ mod tests {
         let rt2 = open_persistent_runtime(&dir, "stage2_par.rdb", 256 * 1024 * 1024);
         let reopen_oracle = run_group_agg_map(&rt2, sum_sql);
         assert_eq!(after_ckpt, reopen_oracle);
+    }
+
+    fn sum_fallback_reasons(st: &ElasticSqlProjectionStats) -> u64 {
+        st.fallback_unsupported_shape
+            + st.fallback_snapshot_ineligible
+            + st.fallback_pool_disabled
+            + st.fallback_backing_unpinned
+            + st.fallback_no_sealed_image
+            + st.fallback_below_min_rows
+            + st.fallback_admissions_paused
+            + st.fallback_warming_observations
+            + st.fallback_budget_denied
+            + st.fallback_raced_mutation
+            + st.fallback_unsupported_value
+            + st.fallback_repair_aborted
+    }
+
+    #[test]
+    fn m14_c5_fallback_reasons_sum_to_fallbacks_and_mvcc_gc_recovery_avoids_cliff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 2 * 1024 * 1024 * 1024);
+
+        rt.execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
+            .expect("create orders");
+        for start in (0..2_400i64).step_by(300) {
+            let values = (start..start + 300)
+                .map(|id| format!("({id}, {}, {})", id % 12, (id * 11) % 1_000))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO orders (id, grp, amt) VALUES {values}"
+            ))
+            .expect("insert orders");
+        }
+        rt.checkpoint().expect("initial checkpoint");
+
+        let sql = "SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp";
+        // Query 1: warming observation -> exact fallback reason recorded.
+        let expected = run_group_agg_map(&rt, sql);
+        let st1 = rt
+            .memory_accounting()
+            .elastic_sql_projection_stats()
+            .expect("stats");
+        assert_eq!(st1.fallbacks, 1);
+        assert_eq!(st1.fallback_warming_observations, 1);
+        assert_eq!(sum_fallback_reasons(&st1), st1.fallbacks);
+
+        // Query 2 & 3: build + hit.
+        assert_eq!(run_group_agg_map(&rt, sql), expected);
+        assert_eq!(run_group_agg_map(&rt, sql), expected);
+        let st2 = rt
+            .memory_accounting()
+            .elastic_sql_projection_stats()
+            .expect("stats");
+        assert_eq!(st2.builds, 1);
+        assert_eq!(st2.hits, 2);
+        assert_eq!(st2.serial_hits + st2.parallel_hits, st2.hits);
+        assert!(st2.last_effective_workers >= 1);
+        assert_eq!(sum_fallback_reasons(&st2), st2.fallbacks);
+
+        // Simulate c4 updates leaving dead MVCC versions, then forced checkpoint
+        // invalidating the prior base cut.
+        rt.execute_query("UPDATE orders SET amt = amt + 5 WHERE id < 400")
+            .expect("update 400");
+        rt.checkpoint().expect("forced checkpoint after updates");
+
+        // Race concurrent overlay writes (simulating background MVCC reclaim /
+        // sparse writes advancing `checkpoint_revisions` mid-build) against the
+        // post-checkpoint GROUP BY: bounded micro-catch-up must build cleanly
+        // without falling into a 6-query fallback cliff!
+        let rt_bg = rt.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut next_id = 10_000i64;
+            while !stop_bg.load(Ordering::Relaxed) && next_id < 10_060 {
+                let _ = rt_bg.execute_query(&format!(
+                    "INSERT INTO orders (id, grp, amt) VALUES ({next_id}, {}, 7)",
+                    next_id % 12
+                ));
+                next_id += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        let mut post_hits = 0u64;
+        for _ in 0..6 {
+            let _ = run_group_agg_map(&rt, sql);
+            let s = rt
+                .memory_accounting()
+                .elastic_sql_projection_stats()
+                .expect("stats");
+            if s.hits > st2.hits {
+                post_hits = s.hits - st2.hits;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("join writer");
+
+        // Verify post-settlement exact parity against fresh exact reader and
+        // confirm projection recovered cleanly (zero prolonged fallback cliff).
+        let final_agg = run_group_agg_map(&rt, sql);
+        let st_final = rt
+            .memory_accounting()
+            .elastic_sql_projection_stats()
+            .expect("stats");
+        assert!(
+            st_final.invalidations >= 1,
+            "forced checkpoint must invalidate prior cut: {st_final:?}"
+        );
+        assert!(
+            post_hits >= 3 && (st_final.builds + st_final.refills) >= 2 && st_final.refills >= 1,
+            "post-checkpoint projection must rebuild cleanly via refill without 6-query fallback cliff: post_hits={post_hits} stats={st_final:?}"
+        );
+        assert!(
+            st_final.fallbacks <= 2,
+            "post-checkpoint recovery must not fall into a multi-query fallback cliff: {st_final:?}"
+        );
+        assert_eq!(
+            sum_fallback_reasons(&st_final),
+            st_final.fallbacks,
+            "every fallback must be attributed to exactly one reason: {st_final:?}"
+        );
+        assert!(
+            rt.db()
+                .store()
+                .get_collection("orders")
+                .expect("orders")
+                .backing_is_free(),
+            "projection must keep backing_is_free() == true"
+        );
+
+        // Compare final result with exact cold-reopen oracle.
+        drop(rt);
+        let rt_oracle = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 256 * 1024 * 1024);
+        assert_eq!(final_agg, run_group_agg_map(&rt_oracle, sql));
+    }
+
+    #[test]
+    fn m14_c5_cpu_only_yielding_preserves_elastic_projection_while_memory_pressure_evicts() {
+        use crate::utils::hardware_governor::{
+            CgroupCpuTick, HardwareGreedMode, HostPressureSample, PsiMetric,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = open_persistent_runtime(&dir, "c5_cpu_yield.rdb", 2 * 1024 * 1024 * 1024);
+
+        rt.execute_query("CREATE TABLE sales (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
+            .expect("create sales");
+        for start in (0..1_500i64).step_by(300) {
+            let values = (start..start + 300)
+                .map(|id| format!("({id}, {}, {})", id % 10, (id * 3) % 500))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!("INSERT INTO sales (id, grp, amt) VALUES {values}"))
+                .expect("insert sales");
+        }
+        rt.checkpoint().expect("checkpoint");
+
+        let sql = "SELECT grp, COUNT(*), SUM(amt) FROM sales GROUP BY grp";
+        let expected = run_group_agg_map(&rt, sql);
+        assert_eq!(run_group_agg_map(&rt, sql), expected);
+        let before = rt
+            .memory_accounting()
+            .elastic_sql_projection_stats()
+            .expect("stats");
+        assert_eq!(before.cached_entries, 1);
+        assert_eq!(before.hits, 1);
+
+        // 1. Feed pure CPU CFS throttling with abundant free RAM (8% used, 0 mem PSI):
+        //    governor enters Yielding for CPU background shedding, but MUST NOT
+        //    freeze elastic borrowing or wipe warm projections!
+        let gov = rt.hardware_governor();
+        let vcpus = rt.hardware_envelope().effective_vcpus.max(1.0);
+        let budget_usec = (2.0 * vcpus * 1_000_000.0) as u64;
+        let _ = gov.evaluate_sample(
+            HostPressureSample {
+                cgroup_cpu: Some(CgroupCpuTick {
+                    usage_usec: 1_000_000,
+                    throttled_usec: 0,
+                    nr_throttled: 0,
+                }),
+                ..Default::default()
+            },
+            0.08,
+            2.0,
+        );
+        let cpu_posture = gov.evaluate_sample(
+            HostPressureSample {
+                cgroup_cpu: Some(CgroupCpuTick {
+                    usage_usec: 1_000_000 + budget_usec,
+                    throttled_usec: budget_usec / 2,
+                    nr_throttled: 20,
+                }),
+                ..Default::default()
+            },
+            0.08,
+            2.0,
+        );
+        assert_eq!(cpu_posture.mode, HardwareGreedMode::Yielding);
+        assert!(
+            !cpu_posture.pause_elastic_borrowing,
+            "CPU-only CFS throttling with abundant free RAM must not pause elastic borrowing"
+        );
+        assert!(!cpu_posture.pressure_trim_requested);
+        rt.memory_accounting().apply_governor_posture(
+            cpu_posture.elastic_reserve_bp,
+            cpu_posture.pause_elastic_borrowing,
+        );
+        let _ = rt
+            .memory_accounting()
+            .shed_elastic_accelerators_under_pressure(
+                4,
+                None,
+                cpu_posture.pressure_trim_requested,
+                0,
+            );
+        assert!(
+            !rt.memory_accounting()
+                .elastic_slab_pool_stats()
+                .expect("slab stats")
+                .frozen,
+            "elastic slab pool must stay unfrozen under pure CPU throttling"
+        );
+        assert_eq!(run_group_agg_map(&rt, sql), expected);
+        let after_cpu = rt
+            .memory_accounting()
+            .elastic_sql_projection_stats()
+            .expect("stats");
+        assert_eq!(after_cpu.cached_entries, 1);
+        assert_eq!(after_cpu.hits, 2);
+        assert_eq!(after_cpu.pressure_evictions, 0);
+
+        // 2. Feed real memory pressure (88% utilization + mem PSI):
+        //    governor MUST pause elastic borrowing and evict cached projections immediately!
+        let mem_posture = gov.evaluate_sample(
+            HostPressureSample {
+                memory_psi: Some(PsiMetric {
+                    some_avg10: 12.0,
+                    full_avg10: 3.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            0.88,
+            2.0,
+        );
+        assert_eq!(mem_posture.mode, HardwareGreedMode::Yielding);
+        assert!(
+            mem_posture.pause_elastic_borrowing,
+            "real memory pressure must pause elastic borrowing"
+        );
+        assert!(mem_posture.pressure_trim_requested);
+        rt.memory_accounting().apply_governor_posture(
+            mem_posture.elastic_reserve_bp,
+            mem_posture.pause_elastic_borrowing,
+        );
+        let _ = rt
+            .memory_accounting()
+            .shed_elastic_accelerators_under_pressure(
+                1,
+                None,
+                mem_posture.pressure_trim_requested,
+                0,
+            );
+        assert!(
+            rt.memory_accounting()
+                .elastic_slab_pool_stats()
+                .expect("slab stats")
+                .frozen,
+            "real memory pressure must freeze elastic slab pool"
+        );
+        let after_mem = rt
+            .memory_accounting()
+            .elastic_sql_projection_stats()
+            .expect("stats");
+        assert_eq!(after_mem.cached_entries, 0);
+        assert!(after_mem.pressure_evictions >= 1);
+
+        // Subsequent query while frozen must fail closed cleanly with exact reason.
+        assert_eq!(run_group_agg_map(&rt, sql), expected);
+        let after_frozen = rt
+            .memory_accounting()
+            .elastic_sql_projection_stats()
+            .expect("stats");
+        assert!(after_frozen.fallback_admissions_paused >= 1);
+        assert_eq!(sum_fallback_reasons(&after_frozen), after_frozen.fallbacks);
     }
 }

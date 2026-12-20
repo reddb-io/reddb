@@ -6,13 +6,15 @@ enum SparseCheckpointValue {
     Cached,
     Wal(super::checkpoint_wal::WalRowReference),
     Verified(Vec<u8>),
+    VerifiedPrekeyed { key: Vec<u8>, value: Vec<u8> },
     Projected(Vec<u8>),
 }
 
 /// Pre-validated, pre-serialized row produced off-lock by
-/// `prepare_sparse_cold_deltas` for consumption inside
+/// `prepare_sparse_cold_delta` for consumption inside
 /// `apply_sparse_checkpoint_tree_with` without re-reading segments or WAL.
 pub(super) struct PreverifiedSparseRow {
+    pub(super) key: Vec<u8>,
     pub(super) bytes: Vec<u8>,
     pub(super) is_insert: bool,
 }
@@ -327,6 +329,14 @@ const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_se
 /// as many rows (`B-35a`) while leaving 4,096 rows of headroom for in-flight
 /// statements and staying well below `3/4 * ROW_REFERENCES_FLOOR_BYTES`.
 pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
+/// Earlier off-lock sparse delta trigger on dedicated server memory budgets
+/// (`> 512 MiB` resident cap): starting off-lock WAL proof verification and
+/// posting projection at `50%` of `CHECKPOINT_MUTATIONS_MAX` (`8,192` rows)
+/// triples the non-blocking runway before `DELTA_HANDOFF_HEADROOM_LIMIT`
+/// (`6,144` rows vs `2,048` rows) and shrinks each published delta lock hold
+/// while keeping `<= 512 MiB` edge devices unchanged at `DELTA_CHECKPOINT_ROWS`.
+pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
 /// A collection up to this size is copied by a checkpoint in two or three
 /// seconds (30 to 50 microseconds a row): about what its deltas would hold
 /// writers for, and one stretch instead of several.
@@ -407,11 +417,35 @@ pub(crate) struct VolumeDeltaTelemetry {
     pub handoff_coalesced: u64,
     pub handoff_inline_fallback: u64,
     pub handoff_headroom_waits: u64,
+    pub handoff_headroom_wait_ms_max: u64,
+    pub handoff_headroom_wait_ms_total: u64,
     pub completed: u64,
     pub off_lock_prepared: u64,
     pub off_lock_consumed: u64,
+    pub off_lock_catchup_passes: u64,
+    pub off_lock_catchup_rows: u64,
     pub off_lock_tail_rows: u64,
     pub off_lock_aborted: u64,
+    pub checkpoints_total: u64,
+    pub lock_hold_ms_last: u64,
+    pub lock_hold_ms_max: u64,
+    pub lock_hold_ms_total: u64,
+    pub wal_sync_ms_last: u64,
+    pub collections_ms_last: u64,
+    pub catalog_ms_last: u64,
+    pub indexes_ms_last: u64,
+    pub publication_ms_last: u64,
+    pub wal_truncation_ms_last: u64,
+    pub bases_ms_last: u64,
+    pub sparse_deltas_applied: u64,
+    pub sparse_validate_ms_last: u64,
+    pub sparse_data_ms_last: u64,
+    pub sparse_postings_ms_last: u64,
+    pub sparse_posting_bulk_trees: u64,
+    pub sparse_posting_sorted_trees: u64,
+    pub pub_proofs_ms_last: u64,
+    pub pub_catalog_switch_ms_last: u64,
+    pub pub_release_ms_last: u64,
 }
 
 #[derive(Default)]
@@ -424,6 +458,9 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     /// each other (`M-14` Stage 1B).
     next_staging_id: u64,
     staging_first_pubs: HashMap<u64, ActiveFirstPubStaging>,
+    cur_sparse_validate_ms: u64,
+    cur_sparse_data_ms: u64,
+    cur_sparse_postings_ms: u64,
     telemetry: VolumeDeltaTelemetry,
 }
 
@@ -626,6 +663,15 @@ impl VolumeDeltaCoordinator {
         self.state.lock().telemetry.off_lock_prepared += 1;
     }
 
+    pub(super) fn note_off_lock_catchup(&self, added_rows: usize) {
+        let mut state = self.state.lock();
+        state.telemetry.off_lock_catchup_passes += 1;
+        state.telemetry.off_lock_catchup_rows = state
+            .telemetry
+            .off_lock_catchup_rows
+            .saturating_add(added_rows as u64);
+    }
+
     pub(super) fn note_off_lock_consumed(&self, tail_rows: usize) {
         let mut state = self.state.lock();
         state.telemetry.off_lock_consumed += 1;
@@ -637,6 +683,77 @@ impl VolumeDeltaCoordinator {
 
     pub(super) fn note_off_lock_aborted(&self) {
         self.state.lock().telemetry.off_lock_aborted += 1;
+    }
+
+    pub(super) fn begin_checkpoint_phase_accum(&self) {
+        let mut state = self.state.lock();
+        state.cur_sparse_validate_ms = 0;
+        state.cur_sparse_data_ms = 0;
+        state.cur_sparse_postings_ms = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_checkpoint_phases(
+        &self,
+        held_ms: u64,
+        wal_sync_ms: u64,
+        collections_ms: u64,
+        catalog_ms: u64,
+        indexes_ms: u64,
+        publication_ms: u64,
+        wal_truncation_ms: u64,
+        bases_ms: u64,
+    ) {
+        let mut state = self.state.lock();
+        let sv = state.cur_sparse_validate_ms;
+        let sd = state.cur_sparse_data_ms;
+        let sp = state.cur_sparse_postings_ms;
+        let t = &mut state.telemetry;
+        t.checkpoints_total = t.checkpoints_total.saturating_add(1);
+        t.lock_hold_ms_last = held_ms;
+        t.lock_hold_ms_max = t.lock_hold_ms_max.max(held_ms);
+        t.lock_hold_ms_total = t.lock_hold_ms_total.saturating_add(held_ms);
+        t.wal_sync_ms_last = wal_sync_ms;
+        t.collections_ms_last = collections_ms;
+        t.catalog_ms_last = catalog_ms;
+        t.indexes_ms_last = indexes_ms;
+        t.publication_ms_last = publication_ms;
+        t.wal_truncation_ms_last = wal_truncation_ms;
+        t.bases_ms_last = bases_ms;
+        t.sparse_validate_ms_last = sv;
+        t.sparse_data_ms_last = sd;
+        t.sparse_postings_ms_last = sp;
+    }
+
+    pub(super) fn record_publication_phases(
+        &self,
+        proofs_ms: u64,
+        catalog_switch_ms: u64,
+        release_ms: u64,
+    ) {
+        let mut state = self.state.lock();
+        let t = &mut state.telemetry;
+        t.pub_proofs_ms_last = proofs_ms;
+        t.pub_catalog_switch_ms_last = catalog_switch_ms;
+        t.pub_release_ms_last = release_ms;
+    }
+
+    pub(super) fn record_sparse_delta_phases(
+        &self,
+        validate_ms: u64,
+        data_ms: u64,
+        postings_ms: u64,
+        bulk_trees: u64,
+        sorted_trees: u64,
+    ) {
+        let mut state = self.state.lock();
+        state.cur_sparse_validate_ms = state.cur_sparse_validate_ms.saturating_add(validate_ms);
+        state.cur_sparse_data_ms = state.cur_sparse_data_ms.saturating_add(data_ms);
+        state.cur_sparse_postings_ms = state.cur_sparse_postings_ms.saturating_add(postings_ms);
+        let t = &mut state.telemetry;
+        t.sparse_deltas_applied = t.sparse_deltas_applied.saturating_add(1);
+        t.sparse_posting_bulk_trees = t.sparse_posting_bulk_trees.saturating_add(bulk_trees);
+        t.sparse_posting_sorted_trees = t.sparse_posting_sorted_trees.saturating_add(sorted_trees);
     }
 
     pub(super) fn release(&self, collection: &str, completed: bool) {
@@ -658,7 +775,8 @@ impl VolumeDeltaCoordinator {
             return;
         }
         state.telemetry.handoff_headroom_waits += 1;
-        let deadline = std::time::Instant::now() + max_wait;
+        let started = std::time::Instant::now();
+        let deadline = started + max_wait;
         while state.in_flight.contains(collection) {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
@@ -670,6 +788,13 @@ impl VolumeDeltaCoordinator {
                 break;
             }
         }
+        let waited_ms = started.elapsed().as_millis() as u64;
+        state.telemetry.handoff_headroom_wait_ms_max =
+            state.telemetry.handoff_headroom_wait_ms_max.max(waited_ms);
+        state.telemetry.handoff_headroom_wait_ms_total = state
+            .telemetry
+            .handoff_headroom_wait_ms_total
+            .saturating_add(waited_ms);
     }
 
     pub(crate) fn telemetry(&self) -> VolumeDeltaTelemetry {
@@ -1207,8 +1332,14 @@ impl UnifiedStore {
             }
             // Mutations first: cheap, and an upper bound on the rows.
             let mutations = self.checkpoint_mutations(&name, &manager);
+            let server_off_lock_headroom = self
+                .config
+                .resident_memory_bytes_max
+                .is_some_and(|limit| limit > 512 * 1024 * 1024);
             let due = if references_nearly_full {
                 super::impl_pages::CHECKPOINT_BATCH_ROWS
+            } else if server_off_lock_headroom {
+                OFF_LOCK_DELTA_TRIGGER_ROWS
             } else {
                 DELTA_CHECKPOINT_ROWS
             };
@@ -2241,7 +2372,13 @@ impl UnifiedStore {
                         delta.replacements.push(id.raw());
                     }
                 }
-                upserts.push((id, SparseCheckpointValue::Verified(pre.bytes)));
+                upserts.push((
+                    id,
+                    SparseCheckpointValue::VerifiedPrekeyed {
+                        key: pre.key,
+                        value: pre.bytes,
+                    },
+                ));
                 continue;
             }
             let existing = if base_max_id.is_some_and(|max_id| id.raw() > max_id) {
@@ -2469,25 +2606,42 @@ impl UnifiedStore {
                 result
             })
         };
-        let mut batch = Vec::with_capacity(upserts.len().min(4_096));
+        let (batch_rows_cap, batch_bytes_cap) = if verified_budget >= 8 * 1024 * 1024 {
+            (
+                crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
+                8 * 1024 * 1024,
+            )
+        } else {
+            (4_096, 4 * 1024 * 1024)
+        };
+        let mut batch = Vec::with_capacity(upserts.len().min(batch_rows_cap));
         let mut batch_bytes = 0_usize;
         for (id, source) in upserts {
-            let value = match source {
-                SparseCheckpointValue::Cached => retained
-                    .rows
-                    .get(&(collection.to_owned(), id))
-                    .expect("validated retained image")
-                    .clone(),
-                SparseCheckpointValue::Wal(reference) => wal_reader
-                    .checkpoint_row_bytes(reference)
-                    .map_err(StoreError::Io)?,
+            let (key, value) = match source {
+                SparseCheckpointValue::Cached => (
+                    id.raw().to_be_bytes().to_vec(),
+                    retained
+                        .rows
+                        .get(&(collection.to_owned(), id))
+                        .expect("validated retained image")
+                        .clone(),
+                ),
+                SparseCheckpointValue::Wal(reference) => (
+                    id.raw().to_be_bytes().to_vec(),
+                    wal_reader
+                        .checkpoint_row_bytes(reference)
+                        .map_err(StoreError::Io)?,
+                ),
                 SparseCheckpointValue::Verified(value)
-                | SparseCheckpointValue::Projected(value) => value,
+                | SparseCheckpointValue::Projected(value) => {
+                    (id.raw().to_be_bytes().to_vec(), value)
+                }
+                SparseCheckpointValue::VerifiedPrekeyed { key, value } => (key, value),
             };
-            let key = id.raw().to_be_bytes().to_vec();
             let bytes = key.len() + value.len();
             if !batch.is_empty()
-                && (batch_bytes.saturating_add(bytes) > 4 * 1024 * 1024 || batch.len() >= 4_096)
+                && (batch_bytes.saturating_add(bytes) > batch_bytes_cap
+                    || batch.len() >= batch_rows_cap)
             {
                 apply_inline_skipped_bytes += batch_bytes;
                 apply(&batch, batch_bytes)?;

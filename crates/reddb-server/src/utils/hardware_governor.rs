@@ -486,10 +486,16 @@ impl HardwareGovernor {
             self.effective_vcpus,
             self.is_serverless,
         );
-        // Only ask `AllocatorPressure` to actively trim cold caches if memory pressure
-        // or severe co-tenant stalls are actually present.
-        posture.pressure_trim_requested = next_mode == HardwareGreedMode::Yielding
+        // Only ask `AllocatorPressure` to actively trim cold caches and pause
+        // elastic memory borrowing if memory pressure (or Serverless) is
+        // actually present. Pure CPU throttling / CFS bursts with abundant RAM
+        // must keep disposable elastic accelerators active so repeated scans
+        // cut CPU burn instead of evicting projections and re-decoding rows
+        // serially (`M-14` `c5`).
+        let memory_pressure_yielding = next_mode == HardwareGreedMode::Yielding
             && (mem_psi_some >= 5.0 || mem_psi_full >= 2.0 || mem_util >= 0.80);
+        posture.pressure_trim_requested = memory_pressure_yielding;
+        posture.pause_elastic_borrowing = self.is_serverless || memory_pressure_yielding;
 
         let hint = classify_bottleneck_hint(
             cpu_psi_some,
@@ -1078,6 +1084,10 @@ mod tests {
         assert!(
             !p.pressure_trim_requested,
             "CPU throttling alone should not evict caches"
+        );
+        assert!(
+            !p.pause_elastic_borrowing,
+            "CPU throttling alone with abundant RAM must not pause elastic accelerators"
         );
     }
 

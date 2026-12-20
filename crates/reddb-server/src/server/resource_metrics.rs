@@ -1760,6 +1760,718 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             "reddb_primary_wal_projection_records_total {records_total}"
         );
     }
+
+    // M-14 Stage 2/3 elastic slab pool & SQL projection telemetry (c5 observability).
+    let slab = accounting.elastic_slab_pool_stats().unwrap_or_default();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_enabled Whether the unified disposable 64 KiB elastic slab pool is enabled (1) or disabled (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_elastic_slab_pool_enabled gauge");
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_enabled {}",
+        u8::from(slab.enabled)
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_frozen Whether elastic slab borrowing is currently frozen under memory pressure (1) or open (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_elastic_slab_pool_frozen gauge");
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_frozen {}",
+        u8::from(slab.frozen)
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_max_cap_bytes Maximum elastic slab pool cap in bytes."
+    );
+    let _ = writeln!(body, "# TYPE reddb_elastic_slab_pool_max_cap_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_max_cap_bytes {}",
+        slab.max_cap_bytes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_current_cap_bytes Active adaptive elastic slab pool soft cap in bytes."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_slab_pool_current_cap_bytes gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_current_cap_bytes {}",
+        slab.current_cap_bytes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_total_charged_bytes Total bytes currently charged by the elastic slab pool."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_slab_pool_total_charged_bytes gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_total_charged_bytes {}",
+        slab.total_charged_bytes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_live_tiles Number of live 64 KiB elastic tiles currently rented."
+    );
+    let _ = writeln!(body, "# TYPE reddb_elastic_slab_pool_live_tiles gauge");
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_live_tiles {}",
+        slab.live_tiles
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_free_tiles Number of free reusable 64 KiB elastic tiles cached in the pool."
+    );
+    let _ = writeln!(body, "# TYPE reddb_elastic_slab_pool_free_tiles gauge");
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_free_tiles {}",
+        slab.free_tiles
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_retired_tiles Number of retired elastic tiles queued for incremental reclamation."
+    );
+    let _ = writeln!(body, "# TYPE reddb_elastic_slab_pool_retired_tiles gauge");
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_retired_tiles {}",
+        slab.retired_tiles
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_pinned_tiles Number of retired elastic tiles still pinned by active readers."
+    );
+    let _ = writeln!(body, "# TYPE reddb_elastic_slab_pool_pinned_tiles gauge");
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_pinned_tiles {}",
+        slab.pinned_tiles
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_tile_reuses_total Cumulative 64 KiB elastic tile reuses from the free list."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_slab_pool_tile_reuses_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_tile_reuses_total {}",
+        slab.tile_reuses
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_tiles_reclaimed_total Cumulative elastic tiles reclaimed back to the allocator."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_slab_pool_tiles_reclaimed_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_tiles_reclaimed_total {}",
+        slab.tiles_reclaimed
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_slab_pool_file_refault_sheds_total Cumulative idle elastic slab give-backs triggered by file workingset refaults."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_slab_pool_file_refault_sheds_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_slab_pool_file_refault_sheds_total {}",
+        slab.file_refault_sheds
+    );
+
+    let proj = accounting
+        .elastic_sql_projection_stats()
+        .unwrap_or_default();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_cached_entries Number of cached narrow SQL projection generations currently resident."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_cached_entries gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_cached_entries {}",
+        proj.cached_entries
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_builds_total Cumulative narrow SQL projection generations built."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_builds_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_builds_total {}",
+        proj.builds
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_hits_total Cumulative SQL aggregations served from a cached narrow projection."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_hits_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_hits_total {}",
+        proj.hits
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_parallel_hits_total Cumulative parallel multi-worker SQL projection hits."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_parallel_hits_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_parallel_hits_total {}",
+        proj.parallel_hits
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_serial_hits_total Cumulative single-worker SQL projection hits."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_serial_hits_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_serial_hits_total {}",
+        proj.serial_hits
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_covered_snapshot_scans_total Cumulative projection scans verified with O(1) snapshot coverage."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_covered_snapshot_scans_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_covered_snapshot_scans_total {}",
+        proj.covered_snapshot_scans
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_repairs_total Cumulative incremental journal repairs applied to cached SQL projections."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_repairs_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_repairs_total {}",
+        proj.repairs
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_repaired_base_slots_total Cumulative base projection slots updated by sparse journal repair."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_repaired_base_slots_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_repaired_base_slots_total {}",
+        proj.repaired_base_slots
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_repaired_overlay_rows_total Cumulative overlay rows merged during journal repair."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_repaired_overlay_rows_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_repaired_overlay_rows_total {}",
+        proj.repaired_overlay_rows
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_build_catchup_passes_total Cumulative bounded micro-catch-up passes executed during projection builds."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_build_catchup_passes_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_build_catchup_passes_total {}",
+        proj.build_catchup_passes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_build_catchup_rows_total Cumulative concurrent mutation or GC rows reconciled during projection build catch-up."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_build_catchup_rows_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_build_catchup_rows_total {}",
+        proj.build_catchup_rows
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_refills_total Cumulative full refills triggered after dense mutation deltas."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_refills_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_refills_total {}",
+        proj.refills
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_invalidations_total Cumulative projection invalidations due to base cut or DDL changes."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_invalidations_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_invalidations_total {}",
+        proj.invalidations
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_fallbacks_total Cumulative projection requests that fell back to the exact reader."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_fallbacks_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_fallbacks_total {}",
+        proj.fallbacks
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_pressure_evictions_total Cumulative projection entries shed under memory pressure."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_pressure_evictions_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_pressure_evictions_total {}",
+        proj.pressure_evictions
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_last_effective_workers Effective worker count used by the most recent SQL projection hit."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_last_effective_workers gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_last_effective_workers {}",
+        proj.last_effective_workers
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_last_build_microseconds Duration in microseconds of the most recent SQL projection build."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_last_build_microseconds gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_last_build_microseconds {}",
+        proj.last_build_us
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_last_scan_microseconds Duration in microseconds of the most recent SQL projection scan."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_last_scan_microseconds gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_elastic_sql_projection_last_scan_microseconds {}",
+        proj.last_scan_us
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_elastic_sql_projection_fallback_reasons_total Cumulative SQL projection fallbacks broken down by exact reason."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_elastic_sql_projection_fallback_reasons_total counter"
+    );
+    for (reason, count) in [
+        ("unsupported_shape", proj.fallback_unsupported_shape),
+        ("snapshot_ineligible", proj.fallback_snapshot_ineligible),
+        ("pool_disabled", proj.fallback_pool_disabled),
+        ("backing_unpinned", proj.fallback_backing_unpinned),
+        ("no_sealed_image", proj.fallback_no_sealed_image),
+        ("below_min_rows", proj.fallback_below_min_rows),
+        ("admissions_paused", proj.fallback_admissions_paused),
+        ("warming_observations", proj.fallback_warming_observations),
+        ("budget_denied", proj.fallback_budget_denied),
+        ("raced_mutation", proj.fallback_raced_mutation),
+        ("unsupported_value", proj.fallback_unsupported_value),
+        ("repair_aborted", proj.fallback_repair_aborted),
+    ] {
+        let _ = writeln!(
+            body,
+            "reddb_elastic_sql_projection_fallback_reasons_total{{reason=\"{reason}\"}} {count}"
+        );
+    }
+
+    // M-14 c3 checkpoint volume-delta & unconditional phase-hold telemetry (no 200ms threshold blind spots).
+    let store = runtime.db().store();
+    let vd = store.volume_delta_telemetry();
+    let fp = store.first_publication_telemetry();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_handoff_enqueued_total Cumulative off-lock volume delta handoffs enqueued."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_handoff_enqueued_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_handoff_enqueued_total {}",
+        vd.handoff_enqueued
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_handoff_coalesced_total Cumulative concurrent volume delta triggers coalesced into an in-flight handoff."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_handoff_coalesced_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_handoff_coalesced_total {}",
+        vd.handoff_coalesced
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_handoff_inline_fallback_total Cumulative volume delta triggers that fell back to inline execution."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_handoff_inline_fallback_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_handoff_inline_fallback_total {}",
+        vd.handoff_inline_fallback
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_headroom_waits_total Cumulative foreground writer waits paced at the mutation journal headroom limit."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_headroom_waits_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_headroom_waits_total {}",
+        vd.handoff_headroom_waits
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_headroom_wait_ms_max Peak foreground writer headroom wait duration in milliseconds."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_headroom_wait_ms_max gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_headroom_wait_ms_max {}",
+        vd.handoff_headroom_wait_ms_max
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_headroom_wait_ms_total Cumulative foreground writer headroom wait time in milliseconds."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_headroom_wait_ms_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_headroom_wait_ms_total {}",
+        vd.handoff_headroom_wait_ms_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_completed_total Cumulative off-lock volume delta handoffs completed."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_completed_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_completed_total {}",
+        vd.completed
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_off_lock_prepared_total Cumulative sparse cold deltas pre-verified off-lock."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_off_lock_prepared_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_off_lock_prepared_total {}",
+        vd.off_lock_prepared
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_off_lock_consumed_total Cumulative off-lock pre-verified sparse deltas consumed inside publication."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_off_lock_consumed_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_off_lock_consumed_total {}",
+        vd.off_lock_consumed
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_off_lock_catchup_passes_total Cumulative off-lock catch-up passes executed during sparse delta prep."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_off_lock_catchup_passes_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_off_lock_catchup_passes_total {}",
+        vd.off_lock_catchup_passes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_off_lock_catchup_rows_total Cumulative concurrent tail rows pre-verified off-lock during sparse catch-up."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_off_lock_catchup_rows_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_off_lock_catchup_rows_total {}",
+        vd.off_lock_catchup_rows
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_off_lock_tail_rows_total Cumulative remaining tail rows validated synchronously under lock."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_off_lock_tail_rows_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_off_lock_tail_rows_total {}",
+        vd.off_lock_tail_rows
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_volume_delta_off_lock_aborted_total Cumulative off-lock sparse delta preps invalidated before consumption."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_volume_delta_off_lock_aborted_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_volume_delta_off_lock_aborted_total {}",
+        vd.off_lock_aborted
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_lock_holds_total Cumulative paged checkpoints recorded regardless of hold duration."
+    );
+    let _ = writeln!(body, "# TYPE reddb_checkpoint_lock_holds_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_lock_holds_total {}",
+        vd.checkpoints_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_lock_hold_ms_last Writer-exclusion lock hold duration in milliseconds for the most recent checkpoint."
+    );
+    let _ = writeln!(body, "# TYPE reddb_checkpoint_lock_hold_ms_last gauge");
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_lock_hold_ms_last {}",
+        vd.lock_hold_ms_last
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_lock_hold_ms_max Peak writer-exclusion lock hold duration in milliseconds across all checkpoints."
+    );
+    let _ = writeln!(body, "# TYPE reddb_checkpoint_lock_hold_ms_max gauge");
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_lock_hold_ms_max {}",
+        vd.lock_hold_ms_max
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_lock_hold_ms_total Cumulative writer-exclusion lock hold time in milliseconds."
+    );
+    let _ = writeln!(body, "# TYPE reddb_checkpoint_lock_hold_ms_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_lock_hold_ms_total {}",
+        vd.lock_hold_ms_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_phase_ms_last Duration in milliseconds of each checkpoint sub-phase from the most recent checkpoint."
+    );
+    let _ = writeln!(body, "# TYPE reddb_checkpoint_phase_ms_last gauge");
+    for (phase, ms) in [
+        ("wal_sync", vd.wal_sync_ms_last),
+        ("collections", vd.collections_ms_last),
+        ("catalog", vd.catalog_ms_last),
+        ("indexes", vd.indexes_ms_last),
+        ("publication", vd.publication_ms_last),
+        ("wal_truncation", vd.wal_truncation_ms_last),
+        ("bases", vd.bases_ms_last),
+        ("sparse_validate", vd.sparse_validate_ms_last),
+        ("sparse_data", vd.sparse_data_ms_last),
+        ("sparse_postings", vd.sparse_postings_ms_last),
+        ("pub_proofs", vd.pub_proofs_ms_last),
+        ("pub_catalog_switch", vd.pub_catalog_switch_ms_last),
+        ("pub_release", vd.pub_release_ms_last),
+    ] {
+        let _ = writeln!(
+            body,
+            "reddb_checkpoint_phase_ms_last{{phase=\"{phase}\"}} {ms}"
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_sparse_deltas_applied_total Cumulative sparse cold deltas applied in place."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_sparse_deltas_applied_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_sparse_deltas_applied_total {}",
+        vd.sparse_deltas_applied
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_sparse_posting_trees_total Cumulative index posting tree updates by apply mode (bulk tail-append vs sorted leaf-batch)."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_sparse_posting_trees_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_sparse_posting_trees_total{{mode=\"bulk\"}} {}",
+        vd.sparse_posting_bulk_trees
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_sparse_posting_trees_total{{mode=\"sorted\"}} {}",
+        vd.sparse_posting_sorted_trees
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_first_publication_asked_total Cumulative first-publication volume triggers claimed."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_first_publication_asked_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_first_publication_asked_total {}",
+        fp.asked
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_first_publication_installed_total Cumulative collections that installed initial paged backing via volume first publication."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_first_publication_installed_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_first_publication_installed_total {}",
+        fp.installed
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_checkpoint_first_publication_outer_lock_hold_us_max Peak outer publication lock hold in microseconds during volume checkpoints."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_checkpoint_first_publication_outer_lock_hold_us_max gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_checkpoint_first_publication_outer_lock_hold_us_max {}",
+        fp.outer_lock_hold_us_max
+    );
 }
 
 #[cfg(test)]
@@ -2502,5 +3214,76 @@ mod tests {
             parse_prometheus_u64(&metrics, "reddb_geo_envelope_hollow_fallbacks_total")
                 > before.hollow_fallbacks_total
         );
+    }
+
+    #[test]
+    fn render_resource_metrics_emits_c3_checkpoint_phases_and_c5_elastic_projection_series() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("c3_c5_metrics.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let runtime = RedDBRuntime::with_options(opts).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)")
+            .expect("create table");
+        for start in (0..1_200i64).step_by(200) {
+            let values = (start..start + 200)
+                .map(|id| format!("({id}, {}, {})", id % 10, (id * 7) % 100))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO orders (id, grp, amt) VALUES {values}"
+                ))
+                .expect("insert batch");
+        }
+        runtime.checkpoint().expect("checkpoint");
+        // Trigger warming observation + build + cached hit.
+        for _ in 0..3 {
+            let res = runtime
+                .execute_query("SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp")
+                .expect("group by");
+            assert_eq!(res.result.records.len(), 10);
+        }
+
+        let mut body = String::new();
+        render_resource_metrics(&mut body, &runtime);
+
+        assert_eq!(
+            parse_prometheus_u64(&body, "reddb_elastic_slab_pool_enabled"),
+            1
+        );
+        assert_eq!(
+            parse_prometheus_u64(&body, "reddb_elastic_slab_pool_frozen"),
+            0
+        );
+        assert!(parse_prometheus_u64(&body, "reddb_elastic_sql_projection_cached_entries") >= 1);
+        assert!(parse_prometheus_u64(&body, "reddb_elastic_sql_projection_builds_total") >= 1);
+        assert!(parse_prometheus_u64(&body, "reddb_elastic_sql_projection_hits_total") >= 2);
+        assert!(
+            parse_prometheus_u64(
+                &body,
+                "reddb_elastic_sql_projection_fallback_reasons_total{reason=\"warming_observations\"}"
+            ) >= 1
+        );
+        assert!(body.contains(
+            "reddb_elastic_sql_projection_fallback_reasons_total{reason=\"raced_mutation\"} "
+        ));
+        assert!(body.contains(
+            "reddb_elastic_sql_projection_fallback_reasons_total{reason=\"admissions_paused\"} "
+        ));
+        assert!(body.contains("reddb_elastic_sql_projection_last_effective_workers "));
+        assert!(body.contains("reddb_elastic_sql_projection_last_build_microseconds "));
+        assert!(body.contains("reddb_elastic_sql_projection_last_scan_microseconds "));
+        assert!(parse_prometheus_u64(&body, "reddb_checkpoint_lock_holds_total") >= 1);
+        assert!(body.contains("reddb_checkpoint_lock_hold_ms_last "));
+        assert!(body.contains("reddb_checkpoint_lock_hold_ms_max "));
+        assert!(body.contains("reddb_checkpoint_volume_delta_headroom_wait_ms_max "));
+        assert!(body.contains("reddb_checkpoint_phase_ms_last{phase=\"collections\"} "));
+        assert!(body.contains("reddb_checkpoint_phase_ms_last{phase=\"sparse_postings\"} "));
+        assert!(body.contains("reddb_checkpoint_sparse_posting_trees_total{mode=\"bulk\"} "));
+        assert!(body.contains("reddb_checkpoint_sparse_posting_trees_total{mode=\"sorted\"} "));
     }
 }
