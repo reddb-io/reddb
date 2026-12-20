@@ -1,32 +1,12 @@
-//! B-tree leaf prefetch — Phase 5 / PLAN.md backlog 3.6.
+//! Cold-scan page prefetch and coalesced batched read adapter (Wave 6A).
 //!
-//! Issues OS-level read-ahead hints for the next leaf block in a
-//! range scan, so the kernel can DMA the page into the buffer pool
-//! while the cursor is still consuming the current one.
-//!
-//! Mirrors PG's `BufferPrefetchPage` via `posix_fadvise(WILLNEED)`
-//! on Linux and `madvise(MADV_WILLNEED)` on macOS / BSD.
-//!
-//! ## Why
-//!
-//! reddb's range scan in `engine/btree.rs` walks leaves
-//! sequentially. The buffer-pool fetch for leaf N+1 happens only
-//! after the cursor finishes leaf N, so the disk read serializes
-//! with the CPU's tuple processing. Prefetch breaks that
-//! dependency: as soon as the cursor lands on leaf N's halfway
-//! point, we tell the kernel to start fetching N+1 in the
-//! background.
-//!
-//! ## Wiring
-//!
-//! `BTreeCursor` checks "are we past 50% of the current leaf?" and asks
-//! `Pager::prefetch_hint` to call `prefetch_page(next_leaf_id)`. The cursor
-//! already knows `next_leaf_id` from the leaf header.
-//!
-//! The actual `posix_fadvise` syscall is OS-specific and behind
-//! a stub on platforms that don't support it (Windows). reddb
-//! ships Linux-first so the Linux path is the one this module
-//! actually exercises.
+//! Bridges `storage::engine::pager` to `reddb_file::read_stream`'s PG 19-style
+//! split `readahead_distance` / `combine_distance` planner and zero-dependency
+//! Linux `io_uring` / `preadv` / `posix_fadvise` / macOS `F_RDADVISE` executor.
+
+use reddb_file::read_stream::{
+    coalesce_page_runs, ContiguousRun, ReadStreamConfig, ReadStreamExecutor,
+};
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
@@ -36,8 +16,8 @@ use std::os::unix::io::AsRawFd;
 /// callers should log and continue.
 #[derive(Debug)]
 pub enum PrefetchError {
-    /// posix_fadvise / madvise returned non-zero. Wrapped so
-    /// the caller can decide whether to log or escalate.
+    /// Underlying OS prefetch syscall (`io_uring` / `posix_fadvise` / `F_RDADVISE`)
+    /// returned an error.
     SyscallFailed(std::io::Error),
     /// Platform doesn't support read-ahead hints; the call
     /// becomes a no-op but we surface the unsupported state
@@ -58,24 +38,24 @@ impl std::error::Error for PrefetchError {}
 
 /// Tell the OS to start fetching the byte range
 /// `[offset, offset + length)` of `file` into the page cache.
-/// Returns `Ok(())` when the syscall succeeds (no guarantee
-/// the data actually arrives — that's up to the kernel).
 ///
 /// **Linux**: invokes `posix_fadvise(fd, off, len, POSIX_FADV_WILLNEED)`.
-/// **macOS / BSD**: stub returning `Unsupported`. A future commit
-/// adds `fcntl(F_RDADVISE)` for Darwin.
-/// **Windows**: stub returning `Unsupported`.
+/// **macOS**: invokes `fcntl(fd, F_RDADVISE, &radvisory)`.
+/// **Windows / WASI**: returns `Err(PrefetchError::Unsupported)`.
 pub fn prefetch_range(file: &std::fs::File, offset: u64, length: u64) -> Result<(), PrefetchError> {
+    if length == 0 {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
-        // POSIX_FADV_WILLNEED == 3 on Linux. Hardcoded so we
-        // don't pull libc into the dep graph.
-        const POSIX_FADV_WILLNEED: i32 = 3;
         let fd = file.as_raw_fd();
-        // SAFETY: fd is a valid open file descriptor for the
-        // lifetime of `file`. The syscall takes raw integers.
         let ret = unsafe {
-            libc_like::posix_fadvise(fd, offset as i64, length as i64, POSIX_FADV_WILLNEED)
+            libc::posix_fadvise(
+                fd,
+                offset as libc::off_t,
+                length as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            )
         };
         if ret == 0 {
             Ok(())
@@ -85,7 +65,21 @@ pub fn prefetch_range(file: &std::fs::File, offset: u64, length: u64) -> Result<
             ))
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let radvisory = libc::radvisory {
+            ra_offset: offset as libc::off_t,
+            ra_count: length.min(i32::MAX as u64) as libc::c_int,
+        };
+        let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &radvisory) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(PrefetchError::SyscallFailed(std::io::Error::last_os_error()))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (file, offset, length);
         Err(PrefetchError::Unsupported)
@@ -93,8 +87,6 @@ pub fn prefetch_range(file: &std::fs::File, offset: u64, length: u64) -> Result<
 }
 
 /// Prefetch a single page identified by `(file, page_id, page_size)`.
-/// Convenience wrapper for `prefetch_range` that does the
-/// `offset = page_id * page_size` math.
 pub fn prefetch_page(
     file: &std::fs::File,
     page_id: u64,
@@ -103,12 +95,41 @@ pub fn prefetch_page(
     prefetch_range(file, page_id * page_size as u64, page_size as u64)
 }
 
-/// Tiny libc shim — only the one function we need, declared
-/// extern so we don't pull the full `libc` crate into the dep
-/// graph. Linux ABI is stable for this call.
-#[cfg(target_os = "linux")]
-mod libc_like {
-    extern "C" {
-        pub fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+/// Coalesce `runs` and submit asynchronous kernel prefetch via `executor`
+/// (`io_uring` `IORING_OP_FADVISE` batch -> `posix_fadvise` / `F_RDADVISE` fallback).
+pub fn prefetch_runs_with_executor(
+    executor: &mut ReadStreamExecutor,
+    file: &std::fs::File,
+    runs: &[ContiguousRun],
+    page_size: usize,
+) -> Result<(), PrefetchError> {
+    executor
+        .prefetch_runs(file, runs, page_size)
+        .map_err(PrefetchError::SyscallFailed)
+}
+
+/// Coalesce `page_ids` according to `config.effective_combine_pages()` and read
+/// every page in batched `io_uring` / `preadv` / positional-read runs, returning
+/// raw page byte buffers in the exact input order of `page_ids`.
+pub fn read_pages_coalesced_raw(
+    executor: &mut ReadStreamExecutor,
+    file: &std::fs::File,
+    page_ids: &[u32],
+    config: ReadStreamConfig,
+) -> std::io::Result<Vec<Vec<u8>>> {
+    if page_ids.is_empty() {
+        return Ok(Vec::new());
     }
+    let pages_u64: Vec<u64> = page_ids.iter().map(|&id| u64::from(id)).collect();
+    let runs = coalesce_page_runs(&pages_u64, config.effective_combine_pages());
+    let run_buffers = executor.read_runs(file, &runs, config.page_size)?;
+    let mut out = Vec::with_capacity(page_ids.len());
+    for (run, buf) in runs.iter().zip(run_buffers.iter()) {
+        for idx in 0..run.page_count {
+            let start = idx * config.page_size;
+            let end = start + config.page_size;
+            out.push(buf[start..end].to_vec());
+        }
+    }
+    Ok(out)
 }

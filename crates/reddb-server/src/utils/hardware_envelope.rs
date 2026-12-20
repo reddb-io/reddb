@@ -72,9 +72,60 @@ pub struct AutoTuningPlan {
     pub replication_wal_buffer_bytes: usize,
     /// Parallel shard/range replication shipper concurrency.
     pub cluster_shipper_concurrency: usize,
+    /// Cold-scan asynchronous lookahead distance in pages (PG 19 split read stream).
+    ///
+    /// Auto-tuned from [`StorageTier`], `hw_queues`, and memory budget:
+    /// NVMe `16..=32`, SSD `8..=16`, SD/network `4..=8`, serverless/tmpfs `4`.
+    pub readahead_distance: usize,
+    /// Maximum contiguous pages coalesced into one `io_uring` / `preadv` /
+    /// `posix_fadvise` batch (further capped at `128 KiB / page_size`).
+    pub combine_distance: usize,
     /// Whether background maintenance threads (checkpoint, compaction, backfill) should
     /// request reduced OS CPU & I/O scheduling priority.
     pub bg_maintenance_low_priority: bool,
+}
+
+impl AutoTuningPlan {
+    /// Resolve the live cold-scan `readahead_distance` under the current
+    /// [`crate::utils::hardware_governor::HardwareGreedMode`]: halves lookahead
+    /// (down to `>= 2`) while [`crate::utils::hardware_governor::HardwareGreedMode::Yielding`]
+    /// to avoid thrashing shared storage under Linux PSI contention.
+    pub const fn effective_readahead_distance(
+        &self,
+        mode: crate::utils::hardware_governor::HardwareGreedMode,
+    ) -> usize {
+        let base = if self.readahead_distance == 0 {
+            1
+        } else {
+            self.readahead_distance
+        };
+        match mode {
+            crate::utils::hardware_governor::HardwareGreedMode::Greedy
+            | crate::utils::hardware_governor::HardwareGreedMode::Balanced => base,
+            crate::utils::hardware_governor::HardwareGreedMode::Yielding => {
+                let halved = base / 2;
+                if halved < 2 {
+                    2
+                } else {
+                    halved
+                }
+            }
+        }
+    }
+
+    /// Build a [`reddb_file::read_stream::ReadStreamConfig`] for `page_size`
+    /// under `mode`.
+    pub const fn read_stream_config(
+        &self,
+        page_size: usize,
+        mode: crate::utils::hardware_governor::HardwareGreedMode,
+    ) -> reddb_file::read_stream::ReadStreamConfig {
+        reddb_file::read_stream::ReadStreamConfig::new(
+            self.effective_readahead_distance(mode),
+            self.combine_distance,
+            page_size,
+        )
+    }
 }
 
 impl HardwareEnvelope {
@@ -234,6 +285,32 @@ impl HardwareEnvelope {
                 .min(self.hw_queues.max(4).saturating_mul(2))
         };
 
+        // PG 19 split `readahead_distance` / `combine_distance` cold-scan tuning:
+        // scale lookahead concurrency with storage queue depth while capping
+        // coalesced I/O runs cleanly on small-RAM / microSD / serverless tiers.
+        let low_ram = self.memory_budget_bytes < 512 * MIB;
+        let readahead_distance = if is_serverless || low_ram {
+            4
+        } else {
+            match self.storage_tier {
+                StorageTier::Nvme => (16usize.saturating_add(self.hw_queues.min(16))).clamp(16, 32),
+                StorageTier::Ssd => (8usize.saturating_add(self.hw_queues.min(8))).clamp(8, 16),
+                StorageTier::SdOrNetwork => {
+                    (4usize.saturating_add(self.hw_queues.min(4))).clamp(4, 8)
+                }
+                StorageTier::Tmpfs => 4,
+            }
+        };
+        let combine_distance = if is_serverless || low_ram {
+            8
+        } else if matches!(self.storage_tier, StorageTier::SdOrNetwork)
+            || self.memory_budget_bytes < GIB
+        {
+            16
+        } else {
+            32
+        };
+
         AutoTuningPlan {
             tokio_workers,
             io_execution_workers,
@@ -245,6 +322,8 @@ impl HardwareEnvelope {
             snapshot_apply_concurrency,
             replication_wal_buffer_bytes,
             cluster_shipper_concurrency,
+            readahead_distance,
+            combine_distance,
             bg_maintenance_low_priority: true,
         }
     }
@@ -272,6 +351,8 @@ impl HardwareEnvelope {
                 snapshot_apply_concurrency = plan.snapshot_apply_concurrency,
                 replication_wal_buffer_bytes = plan.replication_wal_buffer_bytes,
                 cluster_shipper_concurrency = plan.cluster_shipper_concurrency,
+                readahead_distance = plan.readahead_distance,
+                combine_distance = plan.combine_distance,
                 "hardware envelope and auto-tuning plan resolved"
             );
         });
@@ -360,6 +441,8 @@ mod tests {
         assert_eq!(plan.group_commit_window_us, 1_512);
         assert_eq!(plan.snapshot_apply_concurrency, 1);
         assert_eq!(plan.replication_wal_buffer_bytes, (96 * MIB) as usize);
+        assert_eq!(plan.readahead_distance, 5);
+        assert_eq!(plan.combine_distance, 16);
         assert!(plan.bg_maintenance_low_priority);
     }
 
@@ -385,6 +468,20 @@ mod tests {
         assert_eq!(plan.snapshot_apply_concurrency, 4);
         assert_eq!(plan.replication_wal_buffer_bytes, (128 * MIB) as usize);
         assert_eq!(plan.cluster_shipper_concurrency, 16);
+        assert_eq!(plan.readahead_distance, 24);
+        assert_eq!(plan.combine_distance, 32);
+        assert_eq!(
+            plan.effective_readahead_distance(
+                crate::utils::hardware_governor::HardwareGreedMode::Yielding
+            ),
+            12
+        );
+        let stream_cfg = plan.read_stream_config(
+            16 * 1024,
+            crate::utils::hardware_governor::HardwareGreedMode::Greedy,
+        );
+        assert_eq!(stream_cfg.readahead_distance, 24);
+        assert_eq!(stream_cfg.effective_combine_pages(), 8); // 128 KiB / 16 KiB
     }
 
     #[test]
@@ -411,6 +508,8 @@ mod tests {
         assert_eq!(plan.snapshot_apply_concurrency, 1);
         assert_eq!(plan.replication_wal_buffer_bytes, (4 * MIB) as usize);
         assert_eq!(plan.cluster_shipper_concurrency, 2);
+        assert_eq!(plan.readahead_distance, 4);
+        assert_eq!(plan.combine_distance, 8);
     }
 
     #[test]
