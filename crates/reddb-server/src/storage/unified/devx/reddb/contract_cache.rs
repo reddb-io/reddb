@@ -130,4 +130,140 @@ mod tests {
         }
         assert!(cache.singleflight_coalesced_total() >= 1);
     }
+
+    #[test]
+    fn b56_contract_cache_never_deadlocks_against_vault_publication_lock_holder() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b56_abba.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(&db_path)
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .expect("cluster preset"),
+        )
+        .expect("open persistent runtime");
+        rt.execute_query("CREATE TABLE seed_tbl (id INT PRIMARY KEY)")
+            .expect("create seed_tbl");
+
+        let db = rt.db();
+        let store = db.store();
+
+        // Reproduce the exact B-56 AB-BA lock-order inversion deterministically:
+        // 1. Thread A acquires `vault_publication_lock` and invalidates the
+        //    contract cache (matching `CREATE TABLE` / `CREATE KV` across
+        //    `save_collection_contract` + `persist_metadata`).
+        // 2. Thread B misses the cache, takes `CollectionContractCache::load_lock`,
+        //    and blocks inside `load_or_bootstrap_physical_metadata` waiting on
+        //    Thread A's `vault_publication_lock`.
+        // 3. Thread A calls `collection_contract` + `has_foreign_keys` while still
+        //    holding `vault_publication_lock` — must bypass contended `load_lock`
+        //    and complete immediately instead of deadlocking forever.
+        let _pub_guard = store.vault_publication_lock.lock();
+        db.invalidate_collection_contract_cache();
+
+        let reader_started = Arc::new(AtomicBool::new(false));
+        let reader_started_c = Arc::clone(&reader_started);
+        let db_reader = Arc::clone(&db);
+        let (reader_tx, reader_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            reader_started_c.store(true, Ordering::Release);
+            let contract = db_reader.collection_contract("seed_tbl");
+            let _ = reader_tx.send(contract.is_some());
+        });
+
+        while !reader_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let Thread B enter `CollectionContractCache::get_or_load` and block on
+        // `vault_publication_lock` while holding `load_lock`.
+        std::thread::sleep(Duration::from_millis(25));
+
+        let started = Instant::now();
+        let found = db.collection_contract("seed_tbl");
+        assert!(
+            found.is_some(),
+            "seed_tbl contract must load under outer lock"
+        );
+        let _ = db.has_foreign_keys(Some("seed_tbl"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "collection_contract under vault_publication_lock stalled: {:?}",
+            started.elapsed()
+        );
+
+        drop(_pub_guard);
+        let reader_ok = reader_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("concurrent reader must unblock after vault_publication_lock drops");
+        assert!(
+            reader_ok,
+            "concurrent reader must observe seed_tbl contract"
+        );
+        reader.join().expect("join reader");
+    }
+
+    #[test]
+    fn b56_concurrent_create_table_and_contract_readers_never_deadlock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b56_ddl_stress.rdb");
+        let rt = Arc::new(
+            crate::RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(&db_path)
+                    .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                    .expect("cluster preset"),
+            )
+            .expect("open persistent runtime"),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let rt_c = Arc::clone(&rt);
+            let stop_c = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Acquire) {
+                    let db = rt_c.db();
+                    let _ = db.collection_contract("t0");
+                    let _ = db.has_foreign_keys(None);
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let rt_ddl = Arc::clone(&rt);
+        let ddl = std::thread::spawn(move || {
+            rt_ddl
+                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            for i in 0..16 {
+                rt_ddl
+                    .execute_query(&format!(
+                        "CREATE TABLE t{i} (id INT PRIMARY KEY, body TEXT)"
+                    ))
+                    .expect("create table");
+            }
+            let _ = done_tx.send(());
+        });
+
+        let started = Instant::now();
+        done_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("CREATE TABLE under concurrent contract readers must never deadlock");
+        stop.store(true, Ordering::Release);
+        ddl.join().expect("join ddl");
+        for r in readers {
+            r.join().expect("join reader");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "DDL stress took too long: {:?}",
+            started.elapsed()
+        );
+    }
 }

@@ -184,8 +184,12 @@ impl RedDB {
     ) -> std::sync::Arc<
         std::collections::HashMap<String, std::sync::Arc<crate::physical::CollectionContract>>,
     > {
+        let bypass = self
+            .store
+            .vault_publication_lock
+            .is_owned_by_current_thread();
         self.collection_contract_cache
-            .get_or_load(|| self.load_collection_contracts())
+            .get_or_load_or_bypass(bypass, || self.load_collection_contracts())
     }
 
     fn load_collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
@@ -195,8 +199,12 @@ impl RedDB {
     }
 
     pub(crate) fn has_foreign_keys(&self, table: Option<&str>) -> bool {
+        let bypass = self
+            .store
+            .vault_publication_lock
+            .is_owned_by_current_thread();
         self.collection_contract_cache
-            .has_foreign_keys(table, || self.load_collection_contracts())
+            .has_foreign_keys_or_bypass(table, bypass, || self.load_collection_contracts())
     }
 
     pub(crate) fn invalidate_collection_contract_cache(&self) {

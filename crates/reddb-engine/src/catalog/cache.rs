@@ -50,18 +50,37 @@ impl CollectionContractCache {
         self.singleflight_coalesced.load(Ordering::Relaxed)
     }
 
-    pub fn get_or_load(
+    pub fn get_or_load(&self, load: impl FnMut() -> Vec<CollectionContract>) -> Arc<ContractMap> {
+        self.get_or_load_or_bypass(false, load)
+    }
+
+    /// Look up or populate the immutable catalog snapshot.
+    ///
+    /// When `bypass_if_contended` is `true` (used when the caller already holds
+    /// an outer storage publication fence such as `vault_publication_lock`),
+    /// attempts non-blocking `load_lock.try_lock()` instead of blocking behind
+    /// another cache-miss loader that may itself be waiting for that outer
+    /// fence (`B-56` AB-BA deadlock). Non-holding callers continue to use full
+    /// single-flight coalescing.
+    pub fn get_or_load_or_bypass(
         &self,
+        bypass_if_contended: bool,
         mut load: impl FnMut() -> Vec<CollectionContract>,
     ) -> Arc<ContractMap> {
         if let Some(contracts) = self.state.read().contracts.as_ref() {
             return Arc::clone(contracts);
         }
 
-        let _build_guard = self.load_lock.lock();
-        if let Some(contracts) = self.state.read().contracts.as_ref() {
-            self.singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
-            return Arc::clone(contracts);
+        let _build_guard = if bypass_if_contended {
+            self.load_lock.try_lock()
+        } else {
+            Some(self.load_lock.lock())
+        };
+        if _build_guard.is_some() {
+            if let Some(contracts) = self.state.read().contracts.as_ref() {
+                self.singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
+                return Arc::clone(contracts);
+            }
         }
 
         loop {
@@ -97,6 +116,17 @@ impl CollectionContractCache {
     pub fn has_foreign_keys(
         &self,
         table: Option<&str>,
+        load: impl FnMut() -> Vec<CollectionContract>,
+    ) -> bool {
+        self.has_foreign_keys_or_bypass(table, false, load)
+    }
+
+    /// Like [`Self::has_foreign_keys`], bypassing `load_lock` when contended if
+    /// the caller already owns an outer storage publication fence (`B-56`).
+    pub fn has_foreign_keys_or_bypass(
+        &self,
+        table: Option<&str>,
+        bypass_if_contended: bool,
         mut load: impl FnMut() -> Vec<CollectionContract>,
     ) -> bool {
         let contains = |tables: &HashSet<String>| match table {
@@ -107,7 +137,7 @@ impl CollectionContractCache {
             if let Some(tables) = &self.state.read().foreign_key_tables {
                 return contains(tables);
             }
-            self.get_or_load(&mut load);
+            self.get_or_load_or_bypass(bypass_if_contended, &mut load);
             let mut state = self.state.write();
             let Some(contracts) = state.contracts.as_ref() else {
                 continue;
