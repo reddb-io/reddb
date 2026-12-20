@@ -4,7 +4,7 @@
   import { listenRest, stopRest, type LocalDB } from './local-rest'
   import QuickPreferences from './QuickPreferences.svelte'
   import {
-    Accordion, Alert, Badge, Button, CodeBlock, DescriptionList, Divider, Field, FileInput, Heading, Icon,
+    Accordion, Alert, Button, CodeBlock, DescriptionList, Divider, Field, FileInput, Heading, Icon,
     Kbd, Link, LoadingIndicator, Logo, Navbar, Prose, Stack, StatusIndicator, Tabs, Text, Textarea,
   } from '@reddb-io/design-system/base'
   import { ApplicationShell, SidebarPanel, Toolbar } from '@reddb-io/design-system/app'
@@ -13,7 +13,6 @@
   import { sqlGrammar } from './sql-grammar'
   import { BrowserError, openDatabase, openEmbedded, restoreDatabase, type Database } from '@reddb-io/browser'
   import RedDBWorker from '@reddb-io/browser/worker?worker'
-  import { version as browserVersion } from '@reddb-io/browser/package.json'
 
   // The desktop and mobile Navbar actions share the same selection.
   let theme = $state(document.documentElement.dataset.colorScheme ?? 'dark')
@@ -317,7 +316,6 @@
         </Stack>
       {/snippet}
       {#snippet actions()}
-        <Badge>{browserVersion}</Badge>
         <QuickPreferences portuguese bind:theme bind:density/>
       {/snippet}
     </Navbar>

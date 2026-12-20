@@ -9,11 +9,11 @@ QUEUE READ refresh_jobs GROUP workers CONSUMER w1 COUNT 2;</code></pre>
 <p>After refreshing the fares, replace both strings below with the <code>message_id</code> values from the read. The separate <code>delivery_id</code> identifies an attempt and is invalid in this batch command.</p>
 <pre><code class="language-sql">QUEUE ACK refresh_jobs BATCH GROUP workers ('first-id', 'second-id');</code></pre>
 <h2 id="leases">Choose what survives a restart</h2>
-<p>With the default <code>LEASE_DURABILITY DURABLE</code>, the write-ahead log records claims and extensions. For short jobs that can safely run again, keep leases in memory on work queues or, from 1.62.7, on fanout queues. Pushes and acknowledgements still follow the queue's persistence policy.</p>
+<p>With the default <code>LEASE_DURABILITY DURABLE</code>, the write-ahead log records claims and extensions. For short jobs that can safely run again, keep leases in memory on work queues or fanout queues. Pushes and acknowledgements still follow the queue's persistence policy.</p>
 <pre><code class="language-sql">ALTER QUEUE refresh_jobs SET LEASE_DURABILITY VOLATILE;</code></pre>
 <aside data-note="warning" title="Plan for redelivery"><p>A restart discards volatile leases. An unacknowledged job can return immediately, even if a worker already completed its external action. Deduplicate by a stable job key and acknowledge after the action succeeds.</p></aside>
 <h2 id="replay">Replay one fanout group</h2>
-<p>On RedDB 1.62.7 or later, create two groups, then move alerts to the end of the retained messages. Predict which routes each group will see after the next push.</p>
+<p>Create two groups, then move alerts to the end of the retained messages. Predict which routes each group will see after the next push.</p>
 <pre><code class="language-sql">CREATE QUEUE fare_updates FANOUT;
 QUEUE GROUP CREATE fare_updates pricing;
 QUEUE GROUP CREATE fare_updates alerts;
@@ -29,4 +29,4 @@ QUEUE READ fare_updates GROUP alerts CONSUMER a1 COUNT 2;</code></pre>
 <p><code>SEEK</code> works only on fanout queues. Use <code>TO OFFSET 0</code> for the first retained entry or <code>TO POSITION</code> to resume at the first message at or beyond a queue position. A group cursor cannot recover messages that retention has removed. Moving it leaves other groups unchanged.</p>
 <h2 id="redwire">Bound outstanding work over RedWire</h2>
 <p>A binary client sends <code>QueuePush</code> (0x36) to publish and <code>QueueSubscribe</code> (0x34) to open a subscription. Set prefetch to the number of deliveries the worker can handle concurrently. Each <code>QueueEventPush</code> (0x2F) consumes credit. Use <code>QueueAck</code> (0x35) on the matching stream to acknowledge deliveries and replenish credit. Delivery pauses when credit runs out.</p>
-<p>From 1.62.7, a <a href="{{page:deploy-cluster}}#ownership">cluster member</a> can coordinate binary pushes, acknowledgements, subscriptions and waiting reads even when another member owns the queue. To test routing, subscribe on one member and publish on another. Verify the acknowledged job stays consumed after reconnecting.</p>
+<p>A <a href="{{page:deploy-cluster}}#ownership">cluster member</a> can coordinate binary pushes, acknowledgements, subscriptions and waiting reads even when another member owns the queue. To test routing, subscribe on one member and publish on another. Verify the acknowledged job stays consumed after reconnecting.</p>

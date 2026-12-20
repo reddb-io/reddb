@@ -3,6 +3,7 @@
 @import '../../../vendor/ds/theme/theme.css';
 @import '../../../vendor/ds/theme/theme-base.css';
 @import '../../../vendor/ds/theme/theme-application.css';
+@import '../vendor/docs-ds/packages/theme/dist/theme-marketing.css';
 @import '../../../vendor/ds/theme/scheme-light.css';
 @import '../../../vendor/ds/theme/scheme-dark.css';
 @import '../../../vendor/ds/tokens/density-tiny.css';

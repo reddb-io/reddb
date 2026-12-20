@@ -119,14 +119,14 @@ let row = vec![
 
 RedDB can coerce safe inputs (for example string to `Ipv4` or `Email`) and rejects invalid values early.
 
-### Upgrading tables written by 1.46.0 and earlier
+### Migrating text stored in typed columns
 
-Earlier writers could store text in columns declared as `UUID`, `MACADDR`,
+Legacy tables may contain text in columns declared as `UUID`, `MACADDR`,
 `IPADDR` (including `IP` and `INET`), `NODEREF`, `EDGEREF`, `ROWREF`,
-`VECTORREF`, or `DECIMAL_TEXT`. If your tables received string literals for
-these types, recreate their schema and indexes in a fresh database and reload
-through the new writer before serving traffic. Resolve invalid literals and
-values that become duplicates after normalization during the reload.
+`VECTORREF`, or `DECIMAL_TEXT`. If these columns still store text, recreate
+their schema and indexes in a fresh database and reload the data through RedDB
+before serving traffic. During the reload, resolve invalid literals and values
+that become duplicates after normalization.
 
 > [!WARNING]
 > Opening an old file does not convert its existing rows or index keys.
