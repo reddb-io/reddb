@@ -382,6 +382,109 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// Build and publish any missing non-deferred secondary index trees
+    /// (including user-declared optional HASH/BTREE indexes) over a single
+    /// collection's existing immutable checkpoint base (`B-41`).
+    ///
+    /// Returns immediately with zero I/O when the store is read-only, has no
+    /// disk residency limit, the collection has no published disk base
+    /// (`root_page_id == 0`), or every non-deferred secondary index already has
+    /// a compatible published tree for the current data generation.
+    pub(crate) fn publish_collection_secondary_indices(
+        &self,
+        collection: &str,
+    ) -> Result<(), StoreError> {
+        if self.is_read_only()
+            || self.config.resident_memory_bytes_max.is_none()
+            || self.pager.is_none()
+        {
+            return Ok(());
+        }
+        let collection = Self::canonical_collection(collection);
+        let needs_publish = {
+            let _publication = self.vault_publication_lock.lock();
+            let trees = self.btree_indices.read();
+            let Some(data) = trees.get(collection) else {
+                return Ok(());
+            };
+            if data.root_page_id() == 0 {
+                return Ok(());
+            }
+            let specs = self.secondary_index_specs.read();
+            let Some(collection_specs) = specs.get(collection) else {
+                return Ok(());
+            };
+            let keys = self.key_indices.read();
+            let same_gen = keys
+                .get(collection)
+                .filter(|generation| generation.source.ptr_eq(&Arc::downgrade(data)));
+            collection_specs.iter().any(|(name, spec)| {
+                !spec.deferred
+                    && !same_gen
+                        .and_then(|generation| generation.secondary.get(name))
+                        .is_some_and(|published| {
+                            published.identity == spec.identity
+                                || spec.predecessors.contains(&published.identity)
+                        })
+            })
+        };
+        if !needs_publish {
+            return Ok(());
+        }
+        let limit = usize::try_from(self.config.resident_memory_bytes_max.expect("disk profile"))
+            .unwrap_or(usize::MAX);
+        self.flush_paged_registry_with(|| {
+            let Some(pager) = self.pager.as_ref() else {
+                return Ok(());
+            };
+            let Some(data) = self.btree_indices.read().get(collection).cloned() else {
+                return Ok(());
+            };
+            if data.root_page_id() == 0 {
+                return Ok(());
+            }
+            let prev = self.key_indices.read().get(collection).cloned();
+            let same_gen = prev
+                .as_ref()
+                .filter(|index| index.source.ptr_eq(&Arc::downgrade(&data)));
+            let next_secondary =
+                self.checkpoint_secondary_indices(collection, &data, same_gen, pager, limit)?;
+            let updated = if let Some(existing) = same_gen {
+                let mut cloned = existing.clone();
+                cloned.secondary = next_secondary;
+                cloned
+            } else {
+                PublishedKeyIndex {
+                    indexed: false,
+                    source: Arc::downgrade(&data),
+                    tree: Self::new_derived_btree(pager)?,
+                    secondary: next_secondary,
+                }
+            };
+            let previous = self
+                .key_indices
+                .write()
+                .insert(collection.to_owned(), updated);
+            if let Some(old) = previous {
+                let current_keys = self.key_indices.read();
+                let current = current_keys.get(collection);
+                let mut to_retire = Vec::new();
+                for tree in old.trees() {
+                    if !current
+                        .is_some_and(|idx| idx.trees().any(|retained| Arc::ptr_eq(retained, tree)))
+                    {
+                        to_retire.push(Arc::clone(tree));
+                    }
+                }
+                drop(current_keys);
+                for tree in to_retire {
+                    self.retire_btree(tree);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Pin an immutable index only if both the data generation and definition
     /// still match, or the tree was published under a definition this one
     /// declares as a predecessor. A miss requires rebuilding or a correct scan

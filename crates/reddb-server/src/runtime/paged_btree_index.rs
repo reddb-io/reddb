@@ -3914,14 +3914,6 @@ mod tests {
     #[test]
     fn opening_the_store_does_not_checkpoint_for_an_index_a_user_declared() {
         let (_directory, runtime, options) = fixture();
-        // Declared over rows that are already in the disk base: its tree is
-        // built by a checkpoint, and none has run when the store closes.
-        runtime
-            .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
-            .expect("declare");
-        drop(runtime);
-
-        let runtime = open(&options);
         let compare = |column: &str, value| Filter::Compare {
             field: FieldRef::column("ordered_rows", column),
             op: reddb_rql::ast::CompareOp::Eq,
@@ -3939,6 +3931,27 @@ mod tests {
                 .expect("lookup")
                 .map(|candidates| candidates.len())
         };
+        // Live CREATE INDEX over an existing disk base publishes the
+        // collection's secondary tree immediately (`B-41`).
+        runtime
+            .execute_query("CREATE INDEX ordered_label_id ON ordered_rows (label, id) USING BTREE")
+            .expect("declare");
+        assert_eq!(lookup(&runtime), Some(1));
+        // Simulate a store that reopened with an unpublished optional
+        // user-declared index (e.g. crash before secondary publication or
+        // older catalog): opening must not block taking a checkpoint for it.
+        runtime
+            .db()
+            .store()
+            .rebuild_secondary_indices_on_next_checkpoint("ordered_rows", &["ordered_label_id"]);
+        runtime
+            .db()
+            .store()
+            .flush_paged_registry()
+            .expect("persist missing optional index");
+        drop(runtime);
+
+        let runtime = open(&options);
         // Opening did not take a checkpoint to build it: the index declines
         // and the statement reads the collection.
         assert_eq!(lookup(&runtime), None);
