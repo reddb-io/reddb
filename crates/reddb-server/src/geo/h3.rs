@@ -70,6 +70,12 @@ pub fn lat_lng_to_cell(lat: f64, lon: f64, res: u8) -> u64 {
     }
 }
 
+/// Returns `true` when `cell` is a syntactically valid non-zero H3 cell index.
+#[inline]
+pub fn is_valid_cell(cell: u64) -> bool {
+    cell != 0 && CellIndex::try_from(cell).is_ok()
+}
+
 /// Decode an H3 cell id to its center `(lat, lon)` in degrees.
 ///
 /// Returns `(0.0, 0.0)` for an invalid cell id.

@@ -1341,6 +1341,97 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         dbm.evictions_total
     );
 
+    let geo_env = crate::storage::geo_envelope::geo_envelope_stats_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_enabled Whether Lazy 32-Byte 8-Sided Convex Geo Page-Envelope & Existing-H3 Reuse is enabled (1) or disabled via REDDB_DISABLE_GEO_ENVELOPE (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_geo_envelope_enabled gauge");
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_enabled {}",
+        u8::from(geo_env.enabled)
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_envelopes_built_total Cumulative 32-byte 8-sided convex leaf geo envelopes constructed lazily."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_geo_envelope_envelopes_built_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_envelopes_built_total {}",
+        geo_env.envelopes_built_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_probes_total Cumulative spatial queries served via 8-sided convex geo page-envelope pruning."
+    );
+    let _ = writeln!(body, "# TYPE reddb_geo_envelope_probes_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_probes_total {}",
+        geo_env.probes_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_pages_pruned_total Cumulative immutable leaf pages skipped by 8-sided convex geo page-envelope pruning."
+    );
+    let _ = writeln!(body, "# TYPE reddb_geo_envelope_pages_pruned_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_pages_pruned_total {}",
+        geo_env.pages_pruned_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_rows_pruned_total Cumulative base rows skipped without decoding by 8-sided convex geo page-envelope pruning."
+    );
+    let _ = writeln!(body, "# TYPE reddb_geo_envelope_rows_pruned_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_rows_pruned_total {}",
+        geo_env.rows_pruned_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_h3_reuses_total Cumulative spatial queries accelerated by reusing existing stored H3 cells or an existing H3 index."
+    );
+    let _ = writeln!(body, "# TYPE reddb_geo_envelope_h3_reuses_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_h3_reuses_total {}",
+        geo_env.h3_reuses_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_h3_pages_pruned_total Cumulative immutable leaf pages skipped by reusing stored H3 cells in 256-bit leaf Blooms."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_geo_envelope_h3_pages_pruned_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_h3_pages_pruned_total {}",
+        geo_env.h3_pages_pruned_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_geo_envelope_hollow_fallbacks_total Cumulative non-selective or hollow-ring spatial queries that gracefully fell back to sequential row scan."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_geo_envelope_hollow_fallbacks_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_geo_envelope_hollow_fallbacks_total {}",
+        geo_env.hollow_fallbacks_total
+    );
+
     let vsq = crate::storage::engine::vector_sq8::vector_sq8_stats_snapshot();
     let vsq_bytes = runtime.db().vector_sq8_cache_bytes_in_use();
     let vsq_entries = runtime.db().vector_sq8_cache_entries();
@@ -2304,5 +2395,112 @@ mod tests {
         );
         assert!(metrics.contains("reddb_warmup_manifest_corrupt_fallbacks_total "));
         assert!(metrics.contains("reddb_warmup_manifest_last_prewarm_microseconds "));
+    }
+
+    #[test]
+    fn runtime_exports_geo_envelope_and_h3_reuse_live_metrics() {
+        let _doc_lock = crate::storage::doc_bitmap_cache::doc_bitmap_override_lock();
+        let _geo_lock = crate::storage::geo_envelope::geo_envelope_override_lock();
+        let dir = tempfile::tempdir().expect("geo envelope metrics dir");
+        let db_path = dir.path().join("geo-envelope-metrics.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        let cell_nw = crate::geo::h3::lat_lng_to_cell(-23.40, -46.80, 7);
+        let cell_ne = crate::geo::h3::lat_lng_to_cell(-23.42, -46.47, 7);
+        let pad = "g".repeat(320);
+
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            seed.execute_query("CREATE DOCUMENT geo_metrics")
+                .expect("create geo_metrics");
+            for i in 0..320usize {
+                let (lat, lon, h3_cell) = if i < 300 {
+                    (-23.40, -46.80, cell_nw)
+                } else {
+                    (-23.42, -46.47, cell_ne)
+                };
+                let body = format!(
+                    r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"h3_r7":{h3_cell},"pad":"{pad}_{i}"}}"#
+                );
+                seed.execute_query(&format!("INSERT INTO geo_metrics DOCUMENT VALUES ({body})"))
+                    .expect("insert geo doc");
+            }
+            seed.checkpoint().expect("checkpoint geo_metrics");
+        }
+
+        let runtime = RedDBRuntime::with_options(opts).expect("reopen geo_metrics");
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+
+        let before = crate::storage::geo_envelope::geo_envelope_stats_snapshot();
+        // Exercise lazy 8-sided envelope build + probe.
+        for _ in 0..3 {
+            let res = runtime
+                .execute_query(
+                    "SELECT COUNT(*) AS n FROM geo_metrics WHERE GEO_WITHIN(loc, POLYGON((-23.44 -46.49), (-23.41 -46.49), (-23.41 -46.46), (-23.44 -46.46)))",
+                )
+                .expect("geo within count");
+            assert_eq!(
+                res.result.records[0].get("n"),
+                Some(&reddb_types::Value::Integer(20))
+            );
+        }
+        // Exercise hollow/non-selective fallback.
+        let all = runtime
+            .execute_query(
+                "SELECT COUNT(*) AS n FROM geo_metrics WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))",
+            )
+            .expect("geo all count");
+        assert_eq!(
+            all.result.records[0].get("n"),
+            Some(&reddb_types::Value::Integer(320))
+        );
+        // Exercise stored H3 cell Bloom reuse.
+        let h3_sql = format!("SELECT COUNT(*) AS n FROM geo_metrics WHERE h3_r7 = {cell_ne}");
+        for _ in 0..3 {
+            let res = runtime.execute_query(&h3_sql).expect("h3 cell count");
+            assert_eq!(
+                res.result.records[0].get("n"),
+                Some(&reddb_types::Value::Integer(20))
+            );
+        }
+
+        let mut metrics = String::new();
+        render_resource_metrics(&mut metrics, &runtime);
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_enabled"),
+            1
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_envelopes_built_total")
+                > before.envelopes_built_total
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_probes_total") > before.probes_total
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_pages_pruned_total")
+                > before.pages_pruned_total
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_rows_pruned_total")
+                > before.rows_pruned_total
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_h3_reuses_total")
+                > before.h3_reuses_total
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_h3_pages_pruned_total")
+                > before.h3_pages_pruned_total
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_geo_envelope_hollow_fallbacks_total")
+                > before.hollow_fallbacks_total
+        );
     }
 }

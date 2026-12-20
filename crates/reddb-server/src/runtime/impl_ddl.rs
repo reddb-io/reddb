@@ -2492,13 +2492,31 @@ impl RedDBRuntime {
         let own_xids = self.own_transaction_xids();
         let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
             Vec::new();
-        manager.for_each_entity(|e| {
-            if filter_unique_live && !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids) {
-                return true;
-            }
-            entity_fields.push((e.id, project_index_fields(e)));
-            true
-        });
+        if matches!(method_kind, super::index_store::IndexMethodKind::H3 { .. })
+            && manager.has_backing()
+        {
+            manager
+                .try_for_each_entity(usize::MAX, |e| {
+                    if filter_unique_live
+                        && !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids)
+                    {
+                        return true;
+                    }
+                    entity_fields.push((e.id, project_index_fields(e)));
+                    true
+                })
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        } else {
+            manager.for_each_entity(|e| {
+                if filter_unique_live
+                    && !snapshots.row_reserves_unique_key(e.xmin, e.xmax, &own_xids)
+                {
+                    return true;
+                }
+                entity_fields.push((e.id, project_index_fields(e)));
+                true
+            });
+        }
 
         if filter_unique_live {
             // Only live rows reserve a key: the dead versions of an updated or
