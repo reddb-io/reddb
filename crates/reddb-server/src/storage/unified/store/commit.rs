@@ -174,10 +174,10 @@ type CommitStateMutex = parking_lot::Mutex<CommitState>;
 type CommitStateCondvar = parking_lot::Condvar;
 use std::time::{Duration, Instant};
 
-/// Cache-line padded `AtomicU64` (`#[repr(align(64))]`) eliminating cross-core
-/// L1/L2 MESI false sharing on hot WAL lane counters and the global monotonic
-/// `commit_seq` (`NEXT_STORE_TX_ID`).
-#[repr(align(64))]
+/// 128-byte cache-line-pair padded `AtomicU64` (`#[repr(align(128))]`)
+/// eliminating x86 adjacent-line prefetcher and ARM64 128B L2 MESI false
+/// sharing on hot WAL lane counters and the global monotonic `commit_seq`.
+#[repr(align(128))]
 #[derive(Debug, Default)]
 pub(crate) struct CachePaddedAtomicU64(AtomicU64);
 
@@ -325,6 +325,12 @@ struct CommitState {
     first_pending_at: Option<Instant>,
     next_pending_at: Option<Instant>,
     flushing: bool,
+    /// End LSN absorbed into the currently in-flight `fdatasync` wave (`0` when
+    /// idle). Used by `XLogFlushPipelined` (`handoff` + `absorb`) so covered
+    /// followers (`target_lsn <= flushing_target_lsn`) park on `cond` while the
+    /// lowest uncovered waiter (`target_lsn > flushing_target_lsn`) claims the
+    /// single-leader `next_leader_cond` baton.
+    flushing_target_lsn: u64,
     /// True while a caller-thread leader is inside its bounded EWMA
     /// micro-linger waiting for returning peers to fill `linger_target_*`.
     lingering: bool,
@@ -335,8 +341,8 @@ struct CommitState {
     /// a 100% gap-free global `durable_commit_seq` across `K` striped lanes.
     flushing_min_tx_id: u64,
     waiters: usize,
-    /// Number of direct-leader-eligible threads parked on `next_leader_cond`
-    /// waiting to receive the flush baton without a thundering-herd wakeup.
+    /// Number of uncovered direct-leader-eligible threads parked on
+    /// `next_leader_cond` waiting to receive the wave `N+1` flush baton.
     handoff_waiters: usize,
     shutdown: bool,
     last_error: Option<String>,
@@ -352,6 +358,7 @@ impl CommitState {
             first_pending_at: None,
             next_pending_at: None,
             flushing: false,
+            flushing_target_lsn: 0,
             lingering: false,
             linger_target_stmts: 1,
             linger_target_bytes: 1,
@@ -617,11 +624,11 @@ const fn decode_durability_mode(code: u8) -> DurabilityMode {
     }
 }
 
-/// One independent cache-line padded WAL stripe (`wal_0 .. wal_{K-1}`).
+/// One independent 128-byte cache-line-pair padded WAL stripe (`wal_0 .. wal_{K-1}`).
 ///
-/// Aligning each lane to 64 bytes prevents L1/L2 cache-line bouncing between
-/// concurrent writers committing to even/odd lanes on different CPU cores.
-#[repr(align(64))]
+/// Aligning each lane to 128 bytes eliminates both x86 adjacent-line prefetcher
+/// and ARM64 128B L2 MESI false sharing between concurrent writers on different cores.
+#[repr(align(128))]
 struct WalLane {
     lane_id: usize,
     wal_path: PathBuf,
@@ -3893,6 +3900,8 @@ impl StoreCommitCoordinator {
                         let wave = lane.queue.drain_ping_pong();
                         let drained_count = wave.len().max(drained_stmts).max(1);
                         state.flushing_min_tx_id = wave.min_tx_id;
+                        state.flushing_target_lsn =
+                            wave.start_lsn.saturating_add(wave.bytes.len() as u64);
                         drop(state);
 
                         let sync_result = Self::write_and_sync_wave(
@@ -3910,6 +3919,7 @@ impl StoreCommitCoordinator {
                         state = state_lock.lock();
                         state.flushing = false;
                         state.flushing_min_tx_id = 0;
+                        state.flushing_target_lsn = 0;
                         match sync_result {
                             Ok(durable_lsn) => {
                                 state.durable_lsn = state.durable_lsn.max(durable_lsn);
@@ -3977,10 +3987,15 @@ impl StoreCommitCoordinator {
                     }
                     // parking_lot::Condvar mutates the guard in place —
                     // no LockResult to unwrap, no poisoning to fold.
-                    // The first direct-leader-eligible waiter arriving behind an
-                    // active flush claims the single-leader handoff slot so it
-                    // receives the baton immediately upon wave completion.
-                    if direct_leader_eligible && state.handoff_waiters == 0 {
+                    // `XLogFlushPipelined` handoff + absorb: waiters already
+                    // covered by the in-flight wave (`target_lsn <= flushing_target_lsn`)
+                    // park on `cond` to be absorbed on completion. Only the
+                    // first UNCOVERED waiter (`target_lsn > flushing_target_lsn`)
+                    // claims the single-leader `next_leader_cond` baton so wave
+                    // `N+1` starts `fdatasync` immediately before waking wave
+                    // `N`'s followers.
+                    let uncovered = target_lsn > state.flushing_target_lsn;
+                    if direct_leader_eligible && uncovered && state.handoff_waiters == 0 {
                         state.handoff_waiters = state.handoff_waiters.saturating_add(1);
                         lane.next_leader_cond.wait(&mut state);
                         state.handoff_waiters = state.handoff_waiters.saturating_sub(1);
@@ -4184,8 +4199,13 @@ impl StoreCommitCoordinator {
             let flush_started = Instant::now();
             let wave = queue.drain_ping_pong();
             let drained_count = wave.len().max(drained_stmts).max(1);
-            if wave.min_tx_id > 0 {
-                state_lock.lock().flushing_min_tx_id = wave.min_tx_id;
+            let wave_end_lsn = wave.start_lsn.saturating_add(wave.bytes.len() as u64);
+            {
+                let mut g = state_lock.lock();
+                if wave.min_tx_id > 0 {
+                    g.flushing_min_tx_id = wave.min_tx_id;
+                }
+                g.flushing_target_lsn = wave_end_lsn;
             }
 
             let sync_result = Self::write_and_sync_wave(
@@ -4208,6 +4228,7 @@ impl StoreCommitCoordinator {
             let mut guard = state_lock.lock();
             guard.flushing = false;
             guard.flushing_min_tx_id = 0;
+            guard.flushing_target_lsn = 0;
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
@@ -8157,9 +8178,9 @@ mod tests {
     }
 
     #[test]
-    fn cache_padded_wal_lane_and_atomic_are_64_byte_aligned() {
-        assert_eq!(std::mem::align_of::<WalLane>(), 64);
-        assert_eq!(std::mem::align_of::<CachePaddedAtomicU64>(), 64);
+    fn cache_padded_wal_lane_and_atomic_are_128_byte_aligned() {
+        assert_eq!(std::mem::align_of::<WalLane>(), 128);
+        assert_eq!(std::mem::align_of::<CachePaddedAtomicU64>(), 128);
     }
 
     #[test]
@@ -9193,6 +9214,65 @@ mod bounded_wal_replay_tests {
         assert!(
             burst_fsyncs < total_commits / 2,
             "expected BurstLingerPredictor to coalesce >=2x on 8-thread burst ({burst_fsyncs} vs {total_commits})"
+        );
+    }
+
+    #[test]
+    fn xlog_flush_pipelined_32_writers_strict_acid_and_coalesced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("xlog_pipelined_32t.wal");
+        let coord = Arc::new(
+            StoreCommitCoordinator::open(
+                path.clone(),
+                DurabilityMode::WalDurableGrouped,
+                GroupCommitOptions {
+                    window_us_override: Some(0),
+                    ..GroupCommitOptions::default()
+                },
+            )
+            .expect("open commit coordinator"),
+        );
+
+        const WRITERS: usize = 32;
+        const ROUNDS: usize = 12;
+        let before_fsyncs = coord.fsync_count();
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::with_capacity(WRITERS);
+        for w in 0..WRITERS {
+            let coord_c = Arc::clone(&coord);
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                for r in 0..ROUNDS {
+                    let action = StoreWalAction::CreateCollection {
+                        name: format!("p32_{w:02}_{r:02}"),
+                    };
+                    coord_c
+                        .append_actions(std::slice::from_ref(&action))
+                        .expect("pipelined strict append");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let fsyncs = coord.fsync_count().saturating_sub(before_fsyncs);
+        let total = (WRITERS * ROUNDS) as u64;
+        assert!(
+            fsyncs < total / 2,
+            "expected pipelined handoff+absorb to coalesce 32t writers ({fsyncs} fsyncs for {total} commits)"
+        );
+        // Re-open and replay the WAL from disk to verify 100% strict ACID
+        // durability of every single acknowledged write (zero lost commits).
+        let mut replayed = 0usize;
+        for item in WalReader::open(&path).expect("open wal reader").iter() {
+            let _record = item.expect("valid wal record");
+            replayed += 1;
+        }
+        assert_eq!(
+            replayed,
+            WRITERS * ROUNDS,
+            "every acknowledged commit across 32 threads must survive on disk"
         );
     }
 }

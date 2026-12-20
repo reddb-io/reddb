@@ -302,10 +302,9 @@ struct UuidCheck {
     segments: Vec<(u64, u64)>,
 }
 
-/// Cache-line-padded mutex preventing false sharing across adjacent PK stripes
-/// on multi-core writers (`parking_lot::Mutex<()>` is 1 byte, so 64 unpadded
-/// mutexes would collide on a single 64-byte L1 cache line).
-#[repr(align(64))]
+/// 128-byte cache-line-pair padded mutex preventing false sharing across
+/// adjacent PK stripes on x86 adjacent-line prefetchers and ARM64 128B L2 lines.
+#[repr(align(128))]
 pub struct CachePaddedMutex(parking_lot::Mutex<()>);
 
 impl CachePaddedMutex {
@@ -324,9 +323,10 @@ impl Default for CachePaddedMutex {
     }
 }
 
-/// Cache-line-padded wrapper (`#[repr(align(64))]`) preventing cross-core L1/L2
-/// false sharing between write-hot atomic counters and read-hot segment locks.
-#[repr(align(64))]
+/// 128-byte cache-line-pair padded wrapper (`#[repr(align(128))]`) preventing
+/// cross-core L1/L2 false sharing between write-hot atomic counters and
+/// read-hot segment locks.
+#[repr(align(128))]
 struct CachePadded<T>(T);
 
 impl<T> CachePadded<T> {

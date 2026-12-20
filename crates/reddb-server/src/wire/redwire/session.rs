@@ -589,12 +589,14 @@ fn redwire_is_fast_point_select(frame: &Frame) -> bool {
 
 async fn write_frame_direct<W>(
     writer: &mut W,
+    send_buf: &mut crate::wire::adaptive_buf::AdaptiveWireSendBuf,
     runtime: &RedDBRuntime,
     mut frame: Frame,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
+    use crate::wire::adaptive_buf::ZERO_COPY_BYPASS_THRESHOLD;
     use reddb_wire::redwire::{Flags, FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
     frame.flags = Flags::from_bits(frame.flags.bits() & !Flags::COMPRESSED.bits());
     let capacity = frame
@@ -608,6 +610,18 @@ where
                 "redwire: response exceeds frame limit",
             )
         })?;
+    if capacity <= ZERO_COPY_BYPASS_THRESHOLD {
+        // Fast path: encode directly into the reused per-session adaptive send
+        // buffer (zero per-frame heap allocation; trims back to FRAME_KEEP=16 KiB
+        // after any oversized spike).
+        let buf = send_buf.as_mut_vec();
+        buf.clear();
+        buf.reserve(capacity);
+        reddb_wire::redwire::codec::encode_uncompressed_frame_into(&frame, buf);
+        drop(frame);
+        return send_buf.flush_and_trim(writer).await;
+    }
+    // Oversized frame (>64 KiB): zero-copy bypass via budget-admitted buffer.
     let bytes = runtime
         .serialize_query_buffer(capacity, frame.payload.capacity(), move |buffer| {
             reddb_wire::redwire::codec::encode_uncompressed_frame_into(&frame, buffer);
@@ -619,12 +633,13 @@ where
                 "redwire: response exceeds shared memory budget",
             )
         })?;
-    writer.write_all(&bytes).await?;
-    writer.flush().await
+    send_buf.write_or_bypass(writer, &bytes).await?;
+    send_buf.flush_and_trim(writer).await
 }
 
 async fn write_legacy_response_direct<W>(
     writer: &mut W,
+    send_buf: &mut crate::wire::adaptive_buf::AdaptiveWireSendBuf,
     runtime: &RedDBRuntime,
     response: crate::wire::listener::LegacyQueryResponse,
     correlation_id: u64,
@@ -632,10 +647,21 @@ async fn write_legacy_response_direct<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    use crate::wire::adaptive_buf::ZERO_COPY_BYPASS_THRESHOLD;
     use reddb_wire::redwire::builder::BorrowedLegacyReply;
     let capacity = BorrowedLegacyReply::new(&response, correlation_id)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
         .encoded_len();
+    if capacity <= ZERO_COPY_BYPASS_THRESHOLD {
+        let buf = send_buf.as_mut_vec();
+        buf.clear();
+        buf.reserve(capacity);
+        BorrowedLegacyReply::new(&response, correlation_id)
+            .expect("validated immutable legacy response")
+            .encode_into(buf);
+        drop(response);
+        return send_buf.flush_and_trim(writer).await;
+    }
     let bytes = runtime
         .serialize_query_buffer(capacity, response.unadmitted_capacity(), move |buffer| {
             BorrowedLegacyReply::new(&response, correlation_id)
@@ -649,8 +675,8 @@ where
                 "redwire: response exceeds shared memory budget",
             )
         })?;
-    writer.write_all(&bytes).await?;
-    writer.flush().await
+    send_buf.write_or_bypass(writer, &bytes).await?;
+    send_buf.flush_and_trim(writer).await
 }
 
 /// Returns `true` when this runtime can safely execute RedWire frames inline
@@ -788,6 +814,7 @@ where
         session.browser_login.is_none() && can_run_redwire_inline(runtime.as_ref());
     if inline_capable {
         let mut direct_stream = tokio::io::BufReader::with_capacity(8192, stream);
+        let mut direct_send_buf = crate::wire::adaptive_buf::AdaptiveWireSendBuf::new();
         loop {
             let frame = match read_frame_async(&mut direct_stream).await {
                 Ok(frame) => frame,
@@ -808,8 +835,13 @@ where
                 ) {
                     let err_frame =
                         build_error_frame_lossy(frame.correlation_id, &error.to_string());
-                    write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), err_frame)
-                        .await?;
+                    write_frame_direct(
+                        direct_stream.get_mut(),
+                        &mut direct_send_buf,
+                        runtime.as_ref(),
+                        err_frame,
+                    )
+                    .await?;
                     continue;
                 }
             }
@@ -818,14 +850,26 @@ where
                     frame.correlation_id,
                     &format!("redwire: {:?} is server-only", frame.kind),
                 );
-                write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), err_frame).await?;
+                write_frame_direct(
+                    direct_stream.get_mut(),
+                    &mut direct_send_buf,
+                    runtime.as_ref(),
+                    err_frame,
+                )
+                .await?;
                 continue;
             }
             match frame.kind {
                 MessageKind::Bye => return Ok(()),
                 MessageKind::Ping => {
                     let pong = Frame::new(MessageKind::Pong, frame.correlation_id, Vec::new());
-                    write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), pong).await?;
+                    write_frame_direct(
+                        direct_stream.get_mut(),
+                        &mut direct_send_buf,
+                        runtime.as_ref(),
+                        pong,
+                    )
+                    .await?;
                 }
                 MessageKind::Prepare => {
                     let raw = execute_with_redwire_context(&base_op_ctx, session.role, || {
@@ -836,7 +880,13 @@ where
                         )
                     });
                     let reply = rewrap_length_prefixed_handler_response(&raw, frame.correlation_id);
-                    write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), reply).await?;
+                    write_frame_direct(
+                        direct_stream.get_mut(),
+                        &mut direct_send_buf,
+                        runtime.as_ref(),
+                        reply,
+                    )
+                    .await?;
                 }
                 MessageKind::Query
                 | MessageKind::QueryWithParams
@@ -853,6 +903,7 @@ where
                             );
                             write_frame_direct(
                                 direct_stream.get_mut(),
+                                &mut direct_send_buf,
                                 runtime.as_ref(),
                                 err_frame,
                             )
@@ -925,12 +976,18 @@ where
                     };
                     match response {
                         QueryResponse::Frame(reply) => {
-                            write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), reply)
-                                .await?;
+                            write_frame_direct(
+                                direct_stream.get_mut(),
+                                &mut direct_send_buf,
+                                runtime.as_ref(),
+                                reply,
+                            )
+                            .await?;
                         }
                         QueryResponse::Legacy(legacy, corr) => {
                             write_legacy_response_direct(
                                 direct_stream.get_mut(),
+                                &mut direct_send_buf,
                                 runtime.as_ref(),
                                 legacy,
                                 corr,

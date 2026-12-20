@@ -7,7 +7,7 @@
 //! does not hide I/O failures in a destructor. It is not a transaction API.
 use super::freelist::FreeList;
 use super::page::{Page, PageError, PageType, PAGE_SIZE};
-use super::page_cache::PageCache;
+use super::page_cache::{PageCache, RingBufferContext};
 use super::pager_io::{self, FIRST_ALLOCATABLE_PAGE};
 use super::AtomicU64;
 use reddb_file::VfsFile;
@@ -453,7 +453,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// another thread's ownership epoch evicted is on its way to the file.
     pub fn try_read_page(&self, page_id: u32) -> Result<Option<Page>, PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
-        self.read_page_now(page_id, true)
+        self.read_page_now(page_id, true, None)
     }
 
     /// Between two [`Self::try_read_page`] calls that declined. An eviction
@@ -1148,14 +1148,36 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn read_page(&self, page_id: u32) -> Result<Page, PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
-            if let Some(page) = self.read_page_now(page_id, true)? {
+            if let Some(page) = self.read_page_now(page_id, true, None)? {
                 return Ok(page);
             }
             self.wait_to_retry_read();
         }
     }
 
-    fn read_page_now(&self, page_id: u32, verify: bool) -> Result<Option<Page>, PagerError> {
+    /// Read a page using a bounded [`RingBufferContext`] (`256 KiB` `BulkRead`
+    /// ring for sequential scans, preventing cache-pollution eviction of hot
+    /// OLTP working sets).
+    pub fn read_page_with_strategy(
+        &self,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        super::scan_metrics::record(|m| m.logical_page_reads += 1);
+        loop {
+            if let Some(page) = self.read_page_now(page_id, true, Some(strategy))? {
+                return Ok(page);
+            }
+            self.wait_to_retry_read();
+        }
+    }
+
+    fn read_page_now(
+        &self,
+        page_id: u32,
+        verify: bool,
+        mut strategy: Option<&mut RingBufferContext>,
+    ) -> Result<Option<Page>, PagerError> {
         if self.config.read_only {
             if let Some(page) = self
                 .read_only_recovery
@@ -1170,7 +1192,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         }
         // Check cache first
-        if let Some(page) = self.cache.get(page_id) {
+        let cached = match strategy.as_deref_mut() {
+            Some(ctx) => self.cache.get_with_strategy(page_id, ctx),
+            None => self.cache.get(page_id),
+        };
+        if let Some(page) = cached {
             super::scan_metrics::record(|m| m.page_cache_hits += 1);
             return Ok(Some(page));
         }
@@ -1190,7 +1216,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let Some(_ownership) = self.ownership_mutations.try_lock() else {
             return self.read_outside_epoch(page_id, read);
         };
-        if let Some(page) = self.cache.get(page_id) {
+        let cached_after_lock = match strategy.as_deref_mut() {
+            Some(ctx) => self.cache.get_with_strategy(page_id, ctx),
+            None => self.cache.get(page_id),
+        };
+        if let Some(page) = cached_after_lock {
             super::scan_metrics::record(|m| m.page_cache_hits += 1);
             return Ok(Some(page));
         }
@@ -1199,7 +1229,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let page = read()?;
 
         // Add to cache
-        if let Some(dirty_page) = self.cache.insert_if_absent(page_id, page.clone()) {
+        let evicted_dirty = match strategy {
+            Some(ctx) => self
+                .cache
+                .insert_if_absent_with_strategy(page_id, page.clone(), ctx),
+            None => self.cache.insert_if_absent(page_id, page.clone()),
+        };
+        if let Some(dirty_page) = evicted_dirty {
             // Evicted page was dirty, need to write it back
             self.write_evicted_dirty_page(dirty_page, None)?;
         }
@@ -1214,7 +1250,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn read_page_no_checksum(&self, page_id: u32) -> Result<Page, PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
-            if let Some(page) = self.read_page_now(page_id, false)? {
+            if let Some(page) = self.read_page_now(page_id, false, None)? {
                 return Ok(page);
             }
             self.wait_to_retry_read();

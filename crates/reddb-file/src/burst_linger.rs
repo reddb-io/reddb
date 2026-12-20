@@ -88,8 +88,10 @@ impl LingerDecision {
     }
 }
 
-/// Cache-line padded, lock-free EWMA burst predictor for WAL group commit.
-#[repr(align(64))]
+/// 128-byte cache-line-pair padded, lock-free EWMA burst predictor for WAL
+/// group commit (eliminates x86 adjacent-line prefetcher and ARM64 128B L2
+/// false sharing across concurrent commit threads).
+#[repr(align(128))]
 #[derive(Debug)]
 pub struct BurstLingerPredictor {
     /// Exponentially weighted moving average of observed overlapping writers
@@ -309,8 +311,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn predictor_is_64_byte_cache_line_aligned() {
-        assert_eq!(std::mem::align_of::<BurstLingerPredictor>(), 64);
+    fn predictor_is_128_byte_cache_line_aligned() {
+        assert_eq!(std::mem::align_of::<BurstLingerPredictor>(), 128);
     }
 
     #[test]

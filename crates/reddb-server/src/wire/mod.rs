@@ -1,3 +1,4 @@
+pub(crate) mod adaptive_buf;
 pub(crate) mod admission;
 pub mod listener;
 pub mod postgres;

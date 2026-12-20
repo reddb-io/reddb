@@ -22,8 +22,150 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use super::page::Page;
+use super::page::{Page, PAGE_SIZE};
 use super::AtomicU64;
+
+/// PostgreSQL-style `BAS_BULKREAD` ring size: `256 KiB` (`16` × 16 KiB pages).
+/// Bounds sequential-scan page-cache footprint so full table scans recycle
+/// their own ring slots instead of evicting the hot OLTP working set.
+pub const BULK_READ_RING_BYTES: usize = 256 * 1024;
+
+/// PostgreSQL-style `BAS_BULKWRITE` ring size: `16 MiB` (`1,024` × 16 KiB pages).
+/// Bounds bulk-load / `COPY` dirty page footprint while keeping sequential
+/// writeback batches large enough for NVMe throughput.
+pub const BULK_WRITE_RING_BYTES: usize = 16 * 1024 * 1024;
+
+/// Number of pages in the default `BulkRead` ring (`16` pages at 16 KiB/page).
+pub const BULK_READ_RING_PAGES: usize = BULK_READ_RING_BYTES / PAGE_SIZE;
+
+/// Number of pages in the default `BulkWrite` ring (`1,024` pages at 16 KiB/page).
+pub const BULK_WRITE_RING_PAGES: usize = BULK_WRITE_RING_BYTES / PAGE_SIZE;
+
+/// Page-cache admission & eviction policy (modeled after PostgreSQL's
+/// `BufferAccessStrategy` / `freelist.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BufferAccessStrategy {
+    /// Standard SIEVE page cache behavior (default for OLTP point lookups and updates).
+    #[default]
+    Normal,
+    /// `256 KiB` ring buffer for sequential / bulk read scans (`BAS_BULKREAD`).
+    /// Reads hit the cache without marking SIEVE `visited`, and newly fetched
+    /// cold pages recycle their own ring slots instead of evicting hot pages.
+    BulkRead,
+    /// `16 MiB` ring buffer for bulk inserts / loads (`BAS_BULKWRITE`).
+    BulkWrite,
+    /// Custom ring capacity in pages (clamped to `>= 1`).
+    CustomRing(usize),
+}
+
+impl BufferAccessStrategy {
+    /// Target ring capacity in pages, or `None` for [`BufferAccessStrategy::Normal`].
+    #[inline]
+    pub const fn ring_pages(self) -> Option<usize> {
+        match self {
+            Self::Normal => None,
+            Self::BulkRead => Some(if BULK_READ_RING_PAGES == 0 {
+                1
+            } else {
+                BULK_READ_RING_PAGES
+            }),
+            Self::BulkWrite => Some(if BULK_WRITE_RING_PAGES == 0 {
+                1
+            } else {
+                BULK_WRITE_RING_PAGES
+            }),
+            Self::CustomRing(n) => Some(if n == 0 { 1 } else { n }),
+        }
+    }
+}
+
+/// Per-scan / per-bulk-operation ring buffer state for [`PageCache`] operations.
+#[derive(Debug, Clone)]
+pub struct RingBufferContext {
+    strategy: BufferAccessStrategy,
+    max_pages: usize,
+    ring: VecDeque<u32>,
+    recycled_pages: u64,
+    protected_hot_pages: u64,
+}
+
+impl RingBufferContext {
+    /// Create a ring context for `strategy`.
+    pub fn new(strategy: BufferAccessStrategy) -> Self {
+        let max_pages = strategy.ring_pages().unwrap_or(0);
+        Self {
+            strategy,
+            max_pages,
+            ring: VecDeque::with_capacity(max_pages.min(1024)),
+            recycled_pages: 0,
+            protected_hot_pages: 0,
+        }
+    }
+
+    /// Create a `256 KiB` bulk-read ring context (`BAS_BULKREAD`).
+    pub fn bulk_read() -> Self {
+        Self::new(BufferAccessStrategy::BulkRead)
+    }
+
+    /// Create a `16 MiB` bulk-write ring context (`BAS_BULKWRITE`).
+    pub fn bulk_write() -> Self {
+        Self::new(BufferAccessStrategy::BulkWrite)
+    }
+
+    #[inline]
+    pub const fn strategy(&self) -> BufferAccessStrategy {
+        self.strategy
+    }
+
+    #[inline]
+    pub const fn max_pages(&self) -> usize {
+        self.max_pages
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ring.is_empty()
+    }
+
+    /// Number of cold ring pages recycled directly so hot OLTP pages stayed resident.
+    #[inline]
+    pub const fn recycled_pages(&self) -> u64 {
+        self.recycled_pages
+    }
+
+    /// Number of hot pages observed in the cache or promoted while in the ring
+    /// and deliberately spared from ring eviction.
+    #[inline]
+    pub const fn protected_hot_pages(&self) -> u64 {
+        self.protected_hot_pages
+    }
+
+    /// Pop the oldest victim in the ring that maps to `target_shard` (preserving
+    /// per-shard slot balance so the incoming insert never triggers SIEVE eviction
+    /// of hot OLTP pages on that shard), falling back to the global FIFO front.
+    fn pop_victim_for_shard(&mut self, target_shard: usize, shard_mask: usize) -> Option<u32> {
+        if let Some(pos) = self
+            .ring
+            .iter()
+            .position(|&pid| (pid as usize & shard_mask) == target_shard)
+        {
+            self.ring.remove(pos)
+        } else {
+            self.ring.pop_front()
+        }
+    }
+}
+
+enum RingEvictOutcome {
+    Absent,
+    PromotedToHot,
+    Evicted(Option<Box<Page>>),
+}
 
 fn cache_read<'a, T>(lock: &'a RwLock<T>) -> RwLockReadGuard<'a, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -294,6 +436,9 @@ impl AtomicCacheStats {
 /// SIEVE-based page cache
 ///
 /// Thread-safe page cache using the SIEVE eviction algorithm.
+/// Padded to 128 bytes so adjacent shards never false-share across cores or
+/// adjacent-line hardware prefetchers (x86 L2 spatial prefetcher / ARM64).
+#[repr(align(128))]
 pub struct PageCacheShard {
     /// Maximum number of pages to cache
     capacity: usize,
@@ -382,6 +527,15 @@ impl PageCacheShard {
     /// Returns None if page is not in cache (cache miss).
     /// On hit, marks the page as visited (SIEVE).
     pub fn get(&self, page_id: u32) -> Option<Page> {
+        self.get_with_touch(page_id, true)
+    }
+
+    /// Get a page from cache with optional SIEVE `visited` marking.
+    ///
+    /// Bulk scans (`BufferAccessStrategy::BulkRead`) pass `touch_visited = false`
+    /// so sequential scans can still benefit from cached pages without inflating
+    /// cold pages' SIEVE retention bits.
+    pub fn get_with_touch(&self, page_id: u32, touch_visited: bool) -> Option<Page> {
         // Check if page is in cache
         let index = cache_read(&self.index);
         let slot = match index.get(&page_id) {
@@ -417,13 +571,11 @@ impl PageCacheShard {
             let page = entry.page.as_ref().clone();
             drop(entries);
 
-            // Mark visited lock-free. Confirm the slot still tags this
-            // page id first: if a racing eviction repurposed the slot
-            // we simply skip the mark (benign — at worst one extra
-            // SIEVE cycle, never a wrong-page write). The tag check
-            // never changes hit/miss accounting; the requested page was
-            // validated under the entries lock, so this is a hit.
-            if self.meta.tag(slot) == page_id {
+            // Mark visited lock-free unless suppressed by a bulk-scan strategy.
+            // Confirm the slot still tags this page id first: if a racing
+            // eviction repurposed the slot we simply skip the mark (benign —
+            // at worst one extra SIEVE cycle, never a wrong-page write).
+            if touch_visited && self.meta.tag(slot) == page_id {
                 self.meta.mark_visited(slot);
             }
 
@@ -433,6 +585,70 @@ impl PageCacheShard {
         } else {
             self.stats.misses.fetch_add(1, Ordering::Relaxed);
             None
+        }
+    }
+
+    /// Evict a specific page previously placed in a [`RingBufferContext`],
+    /// recycling its slot directly instead of sweeping hot SIEVE entries.
+    ///
+    /// Matches PostgreSQL's `GetBufferFromRing` safety rule: if another OLTP
+    /// worker touched the page while it sat in the scan's ring (`visited == true`),
+    /// pinned it, or (when `allow_dirty == false`) dirtied it, leave it promoted
+    /// in the hot cache and report [`RingEvictOutcome::PromotedToHot`].
+    fn evict_ring_victim(&self, page_id: u32, allow_dirty: bool) -> RingEvictOutcome {
+        let _structure = cache_lock(&self.structure);
+        let slot = {
+            let index = cache_read(&self.index);
+            match index.get(&page_id) {
+                Some(&s) => s,
+                None => return RingEvictOutcome::Absent,
+            }
+        };
+        if self.meta.is_visited(slot) {
+            return RingEvictOutcome::PromotedToHot;
+        }
+        let (evicted_page, dirty) = {
+            let mut entries = cache_write(&self.entries);
+            let Some(entry) = entries.get(slot).and_then(|e| e.as_ref()) else {
+                return RingEvictOutcome::Absent;
+            };
+            if entry.page_id != page_id {
+                return RingEvictOutcome::Absent;
+            }
+            if entry.pin_count > 0 || (!allow_dirty && entry.dirty) {
+                return RingEvictOutcome::PromotedToHot;
+            }
+            let entry = entries[slot].take().expect("validated ring victim");
+            if entry.dirty {
+                self.dirty_evictions.fetch_add(1, Ordering::SeqCst);
+            }
+            (entry.page, entry.dirty)
+        };
+        self.meta.vacate(slot);
+        {
+            let mut index = cache_write(&self.index);
+            index.remove(&page_id);
+        }
+        {
+            let mut fifo = cache_lock(&self.fifo);
+            if let Some(pos) = fifo.iter().position(|&id| id == page_id) {
+                fifo.remove(pos);
+                let mut hand = cache_lock(&self.hand);
+                if pos < *hand && *hand > 0 {
+                    *hand -= 1;
+                }
+            }
+        }
+        {
+            let mut free_slots = cache_lock(&self.free_slots);
+            free_slots.push(slot);
+        }
+        self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+        if dirty {
+            self.stats.writebacks.fetch_add(1, Ordering::Relaxed);
+            RingEvictOutcome::Evicted(Some(evicted_page))
+        } else {
+            RingEvictOutcome::Evicted(None)
         }
     }
 
@@ -1053,6 +1269,110 @@ impl PageCache {
 
     pub fn get(&self, page_id: u32) -> Option<Page> {
         self.shard_for(page_id).get(page_id)
+    }
+
+    /// Strategy-aware page lookup. Under [`BufferAccessStrategy::BulkRead`],
+    /// hits return the cached page without setting the SIEVE `visited` bit so
+    /// sequential scans do not distort hot working-set eviction order.
+    pub fn get_with_strategy(&self, page_id: u32, ctx: &mut RingBufferContext) -> Option<Page> {
+        let touch_visited = matches!(ctx.strategy, BufferAccessStrategy::Normal);
+        let hit = self
+            .shard_for(page_id)
+            .get_with_touch(page_id, touch_visited);
+        if hit.is_some() && !touch_visited {
+            ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+        }
+        hit
+    }
+
+    /// Strategy-aware clean insertion (does not overwrite a newer resident image).
+    ///
+    /// When `ctx` uses a ring strategy (`BulkRead` / `BulkWrite` / `CustomRing`)
+    /// and the ring is full, recycles the oldest unvisited clean page from the
+    /// ring BEFORE inserting `page_id` so the scan's cold pages never evict the
+    /// hot OLTP working set.
+    pub fn insert_if_absent_with_strategy(
+        &self,
+        page_id: u32,
+        page: Page,
+        ctx: &mut RingBufferContext,
+    ) -> Option<Page> {
+        if matches!(ctx.strategy, BufferAccessStrategy::Normal) {
+            return self.insert_if_absent(page_id, page);
+        }
+        if self.contains(page_id) {
+            ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+            return None;
+        }
+        let shard_mask = self.shards.len() - 1;
+        let target_shard = (page_id as usize) & shard_mask;
+        while ctx.ring.len() >= ctx.max_pages {
+            let Some(victim) = ctx.pop_victim_for_shard(target_shard, shard_mask) else {
+                break;
+            };
+            match self.shard_for(victim).evict_ring_victim(victim, false) {
+                RingEvictOutcome::Evicted(_) => {
+                    ctx.recycled_pages = ctx.recycled_pages.saturating_add(1);
+                    break;
+                }
+                RingEvictOutcome::PromotedToHot => {
+                    ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+                }
+                RingEvictOutcome::Absent => {}
+            }
+        }
+        let evicted = self.shard_for(page_id).insert_if_absent(page_id, page);
+        if ctx.max_pages > 0 {
+            ctx.ring.push_back(page_id);
+        }
+        evicted
+    }
+
+    /// Strategy-aware dirty insertion for bulk loads (`BulkWrite` `16 MiB` ring).
+    ///
+    /// Returns every dirty page evicted (0, 1, or rarely 2 across shards) so the
+    /// caller can write all dirty victims back losslessly.
+    pub fn insert_dirty_with_strategy(
+        &self,
+        page_id: u32,
+        page: Page,
+        ctx: &mut RingBufferContext,
+    ) -> Vec<Page> {
+        if matches!(ctx.strategy, BufferAccessStrategy::Normal) {
+            return self.insert_dirty(page_id, page).into_iter().collect();
+        }
+        if self.contains(page_id) {
+            ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+            return self.insert_dirty(page_id, page).into_iter().collect();
+        }
+        let mut dirty_victims = Vec::new();
+        let shard_mask = self.shards.len() - 1;
+        let target_shard = (page_id as usize) & shard_mask;
+        while ctx.ring.len() >= ctx.max_pages {
+            let Some(victim) = ctx.pop_victim_for_shard(target_shard, shard_mask) else {
+                break;
+            };
+            match self.shard_for(victim).evict_ring_victim(victim, true) {
+                RingEvictOutcome::Evicted(dirty_opt) => {
+                    ctx.recycled_pages = ctx.recycled_pages.saturating_add(1);
+                    if let Some(dirty_page) = dirty_opt {
+                        dirty_victims.push(*dirty_page);
+                    }
+                    break;
+                }
+                RingEvictOutcome::PromotedToHot => {
+                    ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+                }
+                RingEvictOutcome::Absent => {}
+            }
+        }
+        if let Some(dirty_page) = self.shard_for(page_id).insert_dirty(page_id, page) {
+            dirty_victims.push(dirty_page);
+        }
+        if ctx.max_pages > 0 {
+            ctx.ring.push_back(page_id);
+        }
+        dirty_victims
     }
 
     /// Dirty images evicted so far. Each is the only copy of its page's
@@ -2022,6 +2342,85 @@ mod tests {
             sharded_parallel,
             WORKERS,
             legacy_parallel
+        );
+    }
+
+    #[test]
+    fn bulk_read_ring_protects_hot_oltp_working_set_from_scan_eviction() {
+        assert_eq!(BULK_READ_RING_PAGES, 16);
+        assert_eq!(BULK_WRITE_RING_PAGES, 1024);
+        assert!(std::mem::align_of::<PageCacheShard>() >= 128);
+
+        // 8 shards × 8 pages/shard = 64-page cache.
+        // Fill 48 slots with hot OLTP working-set pages (6 per shard, leaving
+        // 2 ring slots per shard = 16 pages total = exact 256 KiB BulkRead ring).
+        let cache = PageCache::new(64);
+        for hot_id in 0..48_u32 {
+            cache.insert(hot_id, make_page(hot_id));
+            assert!(cache.get(hot_id).is_some()); // mark hot in SIEVE
+        }
+
+        // Now run a 256-page cold sequential scan (4× the entire cache size!)
+        // using the 256 KiB BulkRead ring buffer.
+        let mut ring = RingBufferContext::bulk_read();
+        assert_eq!(ring.max_pages(), 16);
+        for cold_id in 1000..1256_u32 {
+            assert!(cache.get_with_strategy(cold_id, &mut ring).is_none());
+            assert!(cache
+                .insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring)
+                .is_none());
+        }
+
+        // Every single hot OLTP page must still be resident in the cache!
+        let surviving_hot = (0..48_u32).filter(|&id| cache.contains(id)).count();
+        assert_eq!(
+            surviving_hot, 48,
+            "BulkRead ring must preserve 100% of the hot OLTP working set across a 4x-cache sequential scan"
+        );
+        assert!(
+            ring.recycled_pages() >= 240,
+            "BulkRead ring should recycle its own cold pages (got {})",
+            ring.recycled_pages()
+        );
+    }
+
+    #[test]
+    fn bulk_read_ring_spares_page_promoted_by_concurrent_oltp_hit() {
+        let cache = PageCache::new(64);
+        let mut ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(8));
+        for cold_id in 500..508_u32 {
+            cache.insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring);
+        }
+        // An OLTP query hits page 500 while it sits at the head of the scan ring,
+        // flipping its SIEVE `visited` bit to true.
+        assert!(cache.get(500).is_some());
+
+        // Scan continues for 64 more pages; page 500 must stay promoted in the
+        // hot cache rather than getting evicted by the ring.
+        for cold_id in 508..572_u32 {
+            cache.insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut ring);
+        }
+        assert!(
+            cache.contains(500),
+            "page promoted by an OLTP hit while in the scan ring must be spared"
+        );
+        assert!(ring.protected_hot_pages() >= 1);
+    }
+
+    #[test]
+    fn bulk_write_ring_returns_all_dirty_victims_losslessly() {
+        let cache = PageCache::new(64);
+        let mut ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(8));
+        let mut evicted_dirty = 0usize;
+        for id in 100..140_u32 {
+            let victims = cache.insert_dirty_with_strategy(id, make_page(id), &mut ring);
+            evicted_dirty += victims.len();
+        }
+        let still_resident = (100..140_u32).filter(|&id| cache.contains(id)).count();
+        assert_eq!(
+            still_resident + evicted_dirty,
+            40,
+            "every dirty page from BulkWrite must either remain cached or be returned for writeback"
         );
     }
 }
