@@ -480,23 +480,72 @@ impl WalAppendQueue {
         let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
         let start_lsn = state.next_lsn;
         let before_len = state.staging_buf.len();
+        // Frame directly into the contiguous ping-pong staging buffer even when
+        // `retain == true` (`M-15` Slice 2), eliminating an intermediate frame
+        // allocation + copy and moving checkpoint proof hashing outside the lock.
+        if let Err(err) = reddb_file::encode_main_wal_record_frame_into(
+            reddb_file::MainWalRecordFrameRef::TxCommitBatch {
+                tx_id,
+                actions: encoded_actions,
+            },
+            crate::storage::wal::record::WAL_DEFAULT_TERM,
+            &mut state.staging_buf,
+        ) {
+            state.staging_buf.truncate(before_len);
+            return Err(err);
+        }
+        let frame_len = (state.staging_buf.len() - before_len) as u64;
+        let end_lsn = start_lsn + frame_len;
+        state.next_lsn = end_lsn;
+        state.batch_count = state.batch_count.saturating_add(1);
+        if state.min_tx_id == 0 || tx_id < state.min_tx_id {
+            state.min_tx_id = tx_id;
+        }
+        state.max_tx_id = state.max_tx_id.max(tx_id);
+        drop(state);
+        self.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
         let mut references = if retain {
-            let (blob, refs) = CheckpointWalBatch::encode(tx_id, encoded_actions, wal_generation)?;
-            state.staging_buf.extend_from_slice(&blob);
-            refs
+            CheckpointWalBatch::from_encoded_actions(
+                frame_len as usize,
+                encoded_actions,
+                wal_generation,
+            )?
         } else {
-            if let Err(err) = reddb_file::encode_main_wal_record_frame_into(
-                reddb_file::MainWalRecordFrameRef::TxCommitBatch {
-                    tx_id,
-                    actions: encoded_actions,
-                },
-                crate::storage::wal::record::WAL_DEFAULT_TERM,
-                &mut state.staging_buf,
-            ) {
+            CheckpointWalBatch::default()
+        };
+        references.relocate_on_lane(start_lsn, lane_id)?;
+        Ok((tx_id, start_lsn, end_lsn, references))
+    }
+
+    /// Enqueue a pre-serialized, pre-hashed bulk-insert action directly into
+    /// the lane's ping-pong staging buffer using O(1) `Hasher::combine` and
+    /// precomputed per-row proofs (`M-15` Slice 2).
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_preframed_commit_batch(
+        &self,
+        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        extra_encoded: &[Vec<u8>],
+        retain: bool,
+        wal_generation: u64,
+        lane_id: u8,
+    ) -> io::Result<(u64, u64, u64, super::checkpoint_wal::CheckpointWalBatch)> {
+        use super::checkpoint_wal::CheckpointWalBatch;
+        let mut state = self.pending.lock();
+        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
+        let start_lsn = state.next_lsn;
+        let before_len = state.staging_buf.len();
+        let primary_offset = match reddb_file::encode_preframed_tx_commit_batch_into(
+            tx_id,
+            &prepared.preframed,
+            extra_encoded,
+            crate::storage::wal::record::WAL_DEFAULT_TERM,
+            &mut state.staging_buf,
+        ) {
+            Ok(offset) => offset,
+            Err(err) => {
                 state.staging_buf.truncate(before_len);
                 return Err(err);
             }
-            CheckpointWalBatch::default()
         };
         let frame_len = (state.staging_buf.len() - before_len) as u64;
         let end_lsn = start_lsn + frame_len;
@@ -508,7 +557,23 @@ impl WalAppendQueue {
         state.max_tx_id = state.max_tx_id.max(tx_id);
         drop(state);
         self.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
-        references.relocate_on_lane(start_lsn, lane_id)?;
+        let references = if retain {
+            let action_offset_in_wal =
+                start_lsn
+                    .checked_add(primary_offset as u64)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
+                    })?;
+            CheckpointWalBatch::from_precomputed(
+                &prepared.collection,
+                &prepared.row_refs,
+                action_offset_in_wal,
+                wal_generation,
+                lane_id,
+            )?
+        } else {
+            CheckpointWalBatch::default()
+        };
         Ok((tx_id, start_lsn, end_lsn, references))
     }
 
@@ -1726,6 +1791,127 @@ impl StoreCommitCoordinator {
             async_override_ms,
             references,
         ))
+    }
+
+    /// Preframed counterpart to [`Self::enqueue_paged_actions`] (`M-15` Slice 2).
+    pub(super) fn enqueue_preframed_paged_action(
+        &self,
+        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        extra_actions: &[StoreWalAction],
+        retain: bool,
+    ) -> io::Result<(
+        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+        usize,
+        u64,
+        u64,
+        u64,
+        Option<u64>,
+        super::checkpoint_wal::CheckpointWalBatch,
+    )> {
+        self.check_write_error()?;
+        debug_assert!(!matches!(self.effective_mode(), DurabilityMode::Strict));
+        let async_override_ms = if !self.has_collection_async_overrides.load(Ordering::Relaxed)
+            || prepared.collection.starts_with("red.")
+            || !extra_actions.is_empty()
+        {
+            None
+        } else {
+            let canonical = UnifiedStore::canonical_collection(&prepared.collection);
+            self.collection_async_windows.read().get(canonical).copied()
+        };
+        // Bulk multi-row batches route to lane 0 identically to `select_lane_for_actions`.
+        let lane_id = 0usize;
+        let lane = &self.lanes[lane_id];
+        let epoch = Arc::clone(&lane.queue.epoch).read_arc();
+        let generation = self.wal_generation.load(Ordering::Acquire);
+        let extra_encoded: Vec<Vec<u8>> =
+            extra_actions.iter().map(StoreWalAction::encode).collect();
+        let extra_len: u64 = extra_encoded.iter().map(|e| e.len() as u64).sum();
+        let wal_bytes = (prepared.preframed.len() as u64).saturating_add(extra_len);
+        let (_tx_id, _start, end, references) = lane.queue.enqueue_preframed_commit_batch(
+            prepared,
+            &extra_encoded,
+            retain,
+            generation,
+            lane_id as u8,
+        )?;
+        Ok((
+            epoch,
+            lane_id,
+            generation,
+            end,
+            wal_bytes,
+            async_override_ms,
+            references,
+        ))
+    }
+
+    /// Synchronous (`Strict` / inline-ready) append for a preframed bulk action (`M-15` Slice 2).
+    pub(super) fn append_preframed_action(
+        &self,
+        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        extra_actions: &[StoreWalAction],
+        retain: bool,
+        ready: bool,
+    ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
+        use super::checkpoint_wal::CheckpointWalBatch;
+        self.check_write_error()?;
+        let mode = self.effective_mode();
+        let extra_encoded: Vec<Vec<u8>> =
+            extra_actions.iter().map(StoreWalAction::encode).collect();
+        let lane_id = 0usize;
+        let lane = &self.lanes[lane_id];
+        let _epoch = lane.queue.epoch.read();
+        let generation = self.wal_generation.load(Ordering::Acquire);
+        if matches!(mode, DurabilityMode::Strict) {
+            let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
+            let mut blob = Vec::new();
+            let primary_offset = reddb_file::encode_preframed_tx_commit_batch_into(
+                tx_id,
+                &prepared.preframed,
+                &extra_encoded,
+                crate::storage::wal::record::WAL_DEFAULT_TERM,
+                &mut blob,
+            )?;
+            let start = lane.wal.lock().append_bytes(&blob)?;
+            self.sync_wal_lane(lane, Some(start + blob.len() as u64), tx_id)?;
+            return if retain {
+                let action_offset_in_wal =
+                    start.checked_add(primary_offset as u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
+                    })?;
+                CheckpointWalBatch::from_precomputed(
+                    &prepared.collection,
+                    &prepared.row_refs,
+                    action_offset_in_wal,
+                    generation,
+                    lane_id as u8,
+                )
+            } else {
+                Ok(CheckpointWalBatch::default())
+            };
+        }
+        let async_override_ms = if matches!(mode, DurabilityMode::WalDurableGrouped)
+            && self.has_collection_async_overrides.load(Ordering::Relaxed)
+            && !prepared.collection.starts_with("red.")
+            && extra_actions.is_empty()
+        {
+            let canonical = UnifiedStore::canonical_collection(&prepared.collection);
+            self.collection_async_windows.read().get(canonical).copied()
+        } else {
+            None
+        };
+        let extra_len: u64 = extra_encoded.iter().map(|e| e.len() as u64).sum();
+        let wal_bytes = (prepared.preframed.len() as u64).saturating_add(extra_len);
+        let (_tx_id, _start, end, references) = lane.queue.enqueue_preframed_commit_batch(
+            prepared,
+            &extra_encoded,
+            retain,
+            generation,
+            lane_id as u8,
+        )?;
+        self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready, async_override_ms)?;
+        Ok(references)
     }
 
     fn append_actions_impl(
@@ -5014,6 +5200,251 @@ impl UnifiedStore {
             })),
             epoch_guard,
         }))
+    }
+
+    /// Preframed counterpart to [`Self::enqueue_grouped_actions_with_projection`]
+    /// (`M-15` Slice 2): avoids cloning `StoreWalAction` and encodes directly
+    /// from the off-lock [`PreparedBulkWalAction`].
+    pub(super) fn enqueue_preframed_grouped_action(
+        &self,
+        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        track: bool,
+    ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
+        let mode = self.effective_durability_mode();
+        if matches!(mode, DurabilityMode::Strict)
+            || (self.config.embedded_wal_path.is_some()
+                && !matches!(mode, DurabilityMode::WalDurableGrouped))
+            || deferred_store_wal_capture_active()
+            || self.is_read_only()
+            || prepared.row_count == 0
+        {
+            return Ok(None);
+        }
+        if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            let _publication = self.vault_publication_lock.lock();
+            let mut extra_actions = Vec::new();
+            let epoch_guard = self.append_result_cache_epoch_action_for_collection(
+                &prepared.collection,
+                &mut extra_actions,
+            )?;
+            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(1 + extra_actions.len());
+            payloads.push(prepared.action_bytes().to_vec());
+            for action in &extra_actions {
+                payloads.push(action.encode());
+            }
+            let options = self.config.group_commit;
+            return session
+                .enqueue_owned(
+                    payloads,
+                    reddb_file::embedded::EmbeddedGroupCommitOptions {
+                        window: StoreCommitCoordinator::resolve_window(&options),
+                        max_statements: options.max_statements,
+                        max_wal_bytes: options.max_wal_bytes,
+                    },
+                )
+                .map(|pending| {
+                    Some(PendingResultCacheAppend {
+                        backend: PendingGroupedBackend::Embedded(Some(pending)),
+                        epoch_guard,
+                    })
+                })
+                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())));
+        }
+        let Some(commit) = &self.commit else {
+            return Ok(None);
+        };
+        self.full_compact_clean.store(false, Ordering::Release);
+        self.ensure_pager_writeback_available()?;
+        let _publication = self.vault_publication_lock.lock();
+        let mut extra_actions = Vec::new();
+        let epoch_guard = self.append_result_cache_epoch_action_for_collection(
+            &prepared.collection,
+            &mut extra_actions,
+        )?;
+        let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms, references) =
+            commit
+                .enqueue_preframed_paged_action(prepared, &extra_actions, track)
+                .map_err(StoreError::Io)?;
+        if track {
+            self.remember_precomputed_checkpoint_rows(
+                &prepared.collection,
+                prepared.action_bytes(),
+                &prepared.row_refs,
+                references,
+            );
+        }
+        Ok(Some(PendingResultCacheAppend {
+            backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
+                commit: Arc::clone(commit),
+                _epoch: epoch,
+                lane_id,
+                wal_generation,
+                target_lsn,
+                wal_bytes,
+                async_override_ms,
+            })),
+            epoch_guard,
+        }))
+    }
+
+    /// Synchronous/fallback write completion for a preframed bulk action (`M-15` Slice 2).
+    pub(super) fn finish_preframed_paged_write(
+        &self,
+        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        track: bool,
+    ) -> Result<(), StoreError> {
+        if deferred_store_wal_capture_active() {
+            // Reconstruct StoreWalAction only when an explicit deferred WAL
+            // capture (transaction) is active.
+            let action = StoreWalAction::decode(prepared.action_bytes()).map_err(StoreError::Io)?;
+            return self.finish_paged_write_for_projection(vec![action], track);
+        }
+        if self.config.embedded_wal_path.is_some() {
+            return self.append_embedded_preframed_with_resident(prepared, true);
+        }
+        if self.is_read_only() || (self.pager.is_none() && self.commit.is_none()) {
+            return Ok(());
+        }
+        self.full_compact_clean.store(false, Ordering::Release);
+        self.ensure_pager_writeback_available()?;
+        let _publication = self.vault_publication_lock.lock();
+        let mut extra_actions = Vec::new();
+        let epoch_guard = self.append_result_cache_epoch_action_for_collection(
+            &prepared.collection,
+            &mut extra_actions,
+        )?;
+        let mut references = super::checkpoint_wal::CheckpointWalBatch::default();
+        let result = match self.effective_durability_mode() {
+            DurabilityMode::Strict => {
+                if let Some(commit) = &self.commit {
+                    references = commit
+                        .append_preframed_action(prepared, &extra_actions, track, true)
+                        .map_err(StoreError::Io)?;
+                }
+                self.flush_paged_state()
+            }
+            DurabilityMode::WalDurableGrouped | DurabilityMode::Async => {
+                if let Some(commit) = &self.commit {
+                    references = commit
+                        .append_preframed_action(prepared, &extra_actions, track, true)
+                        .map_err(StoreError::Io)?;
+                    Ok(())
+                } else {
+                    self.flush_paged_state()
+                }
+            }
+        };
+        result?;
+        if track {
+            self.remember_precomputed_checkpoint_rows(
+                &prepared.collection,
+                prepared.action_bytes(),
+                &prepared.row_refs,
+                references,
+            );
+        }
+        if let Some(guard) = epoch_guard {
+            guard.commit();
+        }
+        Ok(())
+    }
+
+    fn append_embedded_preframed_with_resident(
+        &self,
+        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        resident_covers_actions: bool,
+    ) -> Result<(), StoreError> {
+        let Some(path) = self.config.embedded_wal_path.as_deref() else {
+            return Ok(());
+        };
+        let _publication = self.vault_publication_lock.lock();
+        let mut extra_actions = Vec::new();
+        let epoch_guard = self.append_result_cache_epoch_action_for_collection(
+            &prepared.collection,
+            &mut extra_actions,
+        )?;
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(1 + extra_actions.len());
+        payloads.push(prepared.action_bytes().to_vec());
+        for action in &extra_actions {
+            payloads.push(action.encode());
+        }
+        let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        let result = match self.append_embedded_payloads(path, &payloads) {
+            Ok(_) => Ok(()),
+            Err(crate::api::RedDBError::InvalidOperation(msg))
+                if msg.contains("embedded wal region full") =>
+            {
+                self.recover_full_embedded_wal_inner(
+                    path,
+                    &payloads,
+                    encoded_len,
+                    resident_covers_actions,
+                    false,
+                )
+            }
+            Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
+        };
+        if result.is_ok() {
+            if let Some(guard) = epoch_guard {
+                guard.commit();
+            }
+        }
+        result
+    }
+
+    /// Complete a preframed grouped append outside `vault_publication_lock` (`M-15` Slice 2).
+    pub(crate) fn complete_preframed_grouped_action(
+        &self,
+        pending: &mut PendingResultCacheAppend,
+        prepared: Option<&super::checkpoint_wal::PreparedBulkWalAction>,
+    ) -> Result<(), StoreError> {
+        // On the paged path, `complete_grouped_actions_with_resident` never
+        // inspects `actions`; on Embedded WAL overflow, recover directly from
+        // the already-encoded `prepared` bytes.
+        if matches!(pending.backend, PendingGroupedBackend::Paged(_)) {
+            return self.complete_grouped_actions_with_resident(pending, &[], true);
+        }
+        if DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some()) {
+            let fallback_actions = prepared
+                .map(|p| StoreWalAction::decode(p.action_bytes()).map(|a| vec![a]))
+                .transpose()
+                .map_err(StoreError::Io)?
+                .unwrap_or_default();
+            return self.complete_grouped_actions_with_resident(pending, &fallback_actions, true);
+        }
+        let result = match &mut pending.backend {
+            PendingGroupedBackend::Embedded(slot) => {
+                let Some(embedded) = slot.take() else {
+                    return Ok(());
+                };
+                match embedded.wait() {
+                    Ok(_) => Ok(()),
+                    Err(crate::RedDBError::InvalidOperation(message))
+                        if message.contains("embedded wal region full") =>
+                    {
+                        if let Some(prepared) = prepared {
+                            self.append_embedded_preframed_with_resident(prepared, true)
+                        } else {
+                            Err(StoreError::Io(io::Error::other(message)))
+                        }
+                    }
+                    Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
+                }
+            }
+            PendingGroupedBackend::Paged(_) => unreachable!(),
+        };
+        if result.is_ok() {
+            if let Some(guard) = pending.epoch_guard.take() {
+                guard.commit();
+            }
+        } else {
+            pending.epoch_guard = None;
+        }
+        result
     }
 
     pub(crate) fn begin_deferred_fsync_scope(&self) -> DeferredFsyncScope<'_> {

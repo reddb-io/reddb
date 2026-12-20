@@ -486,8 +486,8 @@ pub use spill::{
 pub use store_wal::{
     decode_store_wal_action_frame, encode_store_wal_action_frame,
     encode_store_wal_action_frame_ref, store_wal_entity_record_count,
-    visit_store_wal_entity_records, StoreWalActionFrame, StoreWalActionFrameRef,
-    STORE_WAL_ACTION_VERSION,
+    visit_store_wal_entity_records, write_bulk_upsert_action_header, StoreWalActionFrame,
+    StoreWalActionFrameRef, STORE_WAL_ACTION_VERSION,
 };
 pub use table_def::{decode_table_def, encode_table_def, TABLE_DEF_MAGIC};
 pub use transaction_wal::{
@@ -516,9 +516,10 @@ pub use wal_record::{
     decode_main_wal_record_frame, decode_main_wal_record_frame_with_authority,
     encode_main_wal_commit_batch_with_visitor, encode_main_wal_record_frame,
     encode_main_wal_record_frame_into, encode_main_wal_record_frame_with_authority,
-    encode_main_wal_record_frame_with_authority_into, visit_main_wal_commit_batch_actions,
-    MainWalCompression, MainWalRecordAuthority, MainWalRecordFrame, MainWalRecordFrameRef,
-    MainWalRecordType, MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
+    encode_main_wal_record_frame_with_authority_into, encode_preframed_tx_commit_batch_into,
+    visit_main_wal_commit_batch_actions, MainWalCompression, MainWalRecordAuthority,
+    MainWalRecordFrame, MainWalRecordFrameRef, MainWalRecordType, PreframedCommitAction,
+    MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
 };
 pub use write_governor::{
     compute_dirty_ceiling, global_write_governor, write_governor_disabled_by_env, WriteGovernor,

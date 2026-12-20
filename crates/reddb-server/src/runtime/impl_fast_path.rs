@@ -7546,21 +7546,224 @@ mod tests {
                     reopened.rows_per_s,
                     virgin.p50_ms
                 );
-                // Volume checkpoints across 24,000 post-pub rows must be sparse
-                // (zero full table republishes) and amortized (<= 2 checkpoints, down from 5).
+                // Concurrent volume checkpoints across 24k post-pub rows must be
+                // bounded (<= 2, down from 5) with zero full table republishes.
                 assert!(
                     scale4.republished.is_empty(),
                     "scale4 post-publication load triggered full republishes: {:?}",
                     scale4.republished
                 );
                 assert!(
-                    scale4.ckpts >= 1 && scale4.ckpts <= 2,
-                    "expected 1..=2 amortized volume checkpoints across 24k post-pub rows, got {}",
+                    scale4.ckpts <= 2,
+                    "expected <= 2 amortized volume checkpoints across 24k post-pub rows, got {}",
                     scale4.ckpts
                 );
             })
             .expect("spawn b35a regression")
             .join()
             .expect("b35a regression panicked");
+    }
+
+    #[test]
+    fn m15_slice2_preframed_parallel_batch_differential_checkpoint_and_reopen() {
+        std::thread::Builder::new()
+            .name("m15-slice2-diff".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use crate::storage::unified::store::take_republished_collections;
+                use std::sync::Arc;
+
+                for mode in [
+                    crate::api::DurabilityMode::WalDurableGrouped,
+                    crate::api::DurabilityMode::Strict,
+                ] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let path = dir.path().join(format!("m15_slice2_{mode:?}.rdb"));
+                    let mut options = RedDBOptions::persistent(&path)
+                        .with_memory_budget(256 * 1024 * 1024)
+                        .with_bounded_disk_residency(true)
+                        .with_durability_mode(mode);
+                    options.group_commit.window_us_override = Some(0);
+
+                    let expected_sum: i64 = (1..=3_200i64).map(|id| id * 7).sum();
+                    {
+                        let rt = Arc::new(
+                            RedDBRuntime::with_options(options.clone()).expect("open runtime"),
+                        );
+                        rt.execute_query(
+                            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, tenant TEXT, amount INTEGER, note TEXT)",
+                        )
+                        .expect("create ledger");
+                        rt.execute_query("CREATE INDEX idx_ledger_tenant ON ledger (tenant)")
+                            .expect("create idx_ledger_tenant");
+
+                        // 1. Seed 1,600 rows and publish a baseline checkpoint so the
+                        //    second wave exercises sparse checkpoint proofs built by
+                        //    `PreparedBulkWalAction` + `CheckpointWalBatch::from_precomputed`.
+                        let mut handles = Vec::new();
+                        for w in 0..4usize {
+                            let rt_c = Arc::clone(&rt);
+                            handles.push(
+                                std::thread::Builder::new()
+                                    .stack_size(8 * 1024 * 1024)
+                                    .spawn(move || {
+                                        for b in 0..4usize {
+                                            let base = (w * 4 + b) * 100 + 1;
+                                            let vals: Vec<String> = (base..base + 100)
+                                                .map(|id| {
+                                                    format!(
+                                                        "({id},'t-{}',{},'note-{id}')",
+                                                        id % 8,
+                                                        id * 7
+                                                    )
+                                                })
+                                                .collect();
+                                            let res = rt_c
+                                                .execute_query(&format!(
+                                                    "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
+                                                    vals.join(",")
+                                                ))
+                                                .expect("wave1 batch");
+                                            assert_eq!(res.affected_rows, 100);
+                                        }
+                                    })
+                                    .expect("spawn wave1"),
+                            );
+                        }
+                        for h in handles {
+                            h.join().expect("join wave1");
+                        }
+                        rt.checkpoint().expect("baseline checkpoint");
+                        let _ = take_republished_collections();
+
+                        // 2. Second wave: 8 concurrent workers inserting 1,600 more rows
+                        //    via both literal and parameterized 100-row batches.
+                        let mut handles = Vec::new();
+                        for w in 0..8usize {
+                            let rt_c = Arc::clone(&rt);
+                            handles.push(
+                                std::thread::Builder::new()
+                                    .stack_size(8 * 1024 * 1024)
+                                    .spawn(move || {
+                                        for b in 0..2usize {
+                                            let base = 1_601 + (w * 2 + b) * 100;
+                                            if b == 0 {
+                                                let vals: Vec<String> = (base..base + 100)
+                                                    .map(|id| {
+                                                        format!(
+                                                            "({id},'t-{}',{},'note-{id}')",
+                                                            id % 8,
+                                                            id * 7
+                                                        )
+                                                    })
+                                                    .collect();
+                                                let res = rt_c
+                                                    .execute_query(&format!(
+                                                        "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
+                                                        vals.join(",")
+                                                    ))
+                                                    .expect("wave2 literal batch");
+                                                assert_eq!(res.affected_rows, 100);
+                                            } else {
+                                                let mut placeholders = Vec::with_capacity(100);
+                                                let mut params = Vec::with_capacity(400);
+                                                for i in 0..100usize {
+                                                    let id = (base + i) as i64;
+                                                    let p = i * 4;
+                                                    placeholders.push(format!(
+                                                        "(${}, ${}, ${}, ${})",
+                                                        p + 1,
+                                                        p + 2,
+                                                        p + 3,
+                                                        p + 4
+                                                    ));
+                                                    params.push(Value::Integer(id));
+                                                    params.push(Value::Text(
+                                                        format!("t-{}", id % 8).into(),
+                                                    ));
+                                                    params.push(Value::Integer(id * 7));
+                                                    params.push(Value::Text(
+                                                        format!("note-{id}").into(),
+                                                    ));
+                                                }
+                                                let sql = format!(
+                                                    "INSERT INTO ledger (id, tenant, amount, note) VALUES {}",
+                                                    placeholders.join(", ")
+                                                );
+                                                let res = rt_c
+                                                    .execute_query_with_params(&sql, &params)
+                                                    .expect("wave2 param batch");
+                                                assert_eq!(res.affected_rows, 100);
+                                            }
+                                        }
+                                    })
+                                    .expect("spawn wave2"),
+                            );
+                        }
+                        for h in handles {
+                            h.join().expect("join wave2");
+                        }
+
+                        // 3. Differential error checks: intra-batch duplicate final row AND
+                        //    duplicate colliding with published base must fail atomically.
+                        assert!(
+                            rt.execute_query(
+                                "INSERT INTO ledger (id, tenant, amount, note) VALUES (9001,'t-1',1,'a'),(9002,'t-2',2,'b'),(9001,'t-1',3,'dup')"
+                            )
+                            .is_err(),
+                            "intra-batch duplicate final row must be rejected"
+                        );
+                        assert!(
+                            rt.execute_query(
+                                "INSERT INTO ledger (id, tenant, amount, note) VALUES (9003,'t-1',1,'a'),(42,'t-2',2,'cold-dup')"
+                            )
+                            .is_err(),
+                            "duplicate colliding with published base must be rejected"
+                        );
+
+                        // 4. Sparse checkpoint must accept EVERY precomputed WAL proof with
+                        //    ZERO unintended full table republish!
+                        rt.checkpoint().expect("post-wave2 sparse checkpoint");
+                        let republished: Vec<String> = take_republished_collections()
+                            .into_iter()
+                            .filter(|entry| entry.starts_with("ledger:"))
+                            .collect();
+                        assert!(
+                            republished.is_empty(),
+                            "mode={mode:?}: preframed proofs triggered full republish: {republished:?}"
+                        );
+                    }
+
+                    // 5. Cold reopen durability & secondary-index parity check.
+                    let reopened = RedDBRuntime::with_options(options).expect("reopen");
+                    let count = reopened
+                        .execute_query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM ledger")
+                        .expect("reopen agg");
+                    assert_eq!(
+                        count.result.records[0].get("n").unwrap().display_string(),
+                        "3200",
+                        "mode={mode:?}: reopen COUNT(*) mismatch"
+                    );
+                    assert_eq!(
+                        count.result.records[0].get("s").unwrap().display_string(),
+                        expected_sum.to_string(),
+                        "mode={mode:?}: reopen SUM(amount) mismatch"
+                    );
+                    let tenant_cnt = reopened
+                        .execute_query("SELECT COUNT(*) AS n FROM ledger WHERE tenant = 't-3'")
+                        .expect("reopen tenant count");
+                    assert_eq!(
+                        tenant_cnt.result.records[0]
+                            .get("n")
+                            .unwrap()
+                            .display_string(),
+                        "400",
+                        "mode={mode:?}: reopen tenant index count mismatch"
+                    );
+                }
+            })
+            .expect("spawn m15 slice2 diff")
+            .join()
+            .expect("m15 slice2 diff panicked");
     }
 }

@@ -34,6 +34,79 @@ pub(super) struct CheckpointWalRow {
     reference: WalRowReference,
 }
 
+/// Precomputed checkpoint proof metadata for one table row inside a flat
+/// `BulkUpsertEntityRecords` WAL action (`M-15` Slice 2).
+///
+/// `offset` is relative to byte 0 of the encoded action; `checksum` is the
+/// exact `crc32fast::hash` of the native entity record slice, computed off-lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrecomputedWalRowRef {
+    pub(crate) entity_id: EntityId,
+    pub(crate) offset: usize,
+    pub(crate) length: u32,
+    pub(crate) checksum: u32,
+    pub(crate) plain_record: bool,
+}
+
+/// Complete off-lock prepared bulk-insert WAL payload (`M-15` Slice 2):
+/// - single contiguous `BulkUpsertEntityRecords` action buffer (1 allocation
+///   instead of `N` per-row `Vec<u8>`s),
+/// - precomputed outer `[action_len || action_bytes]` `crc32fast::Hasher`
+///   ready for O(1) `Hasher::combine` under the WAL staging mutex, and
+/// - precomputed per-row checkpoint proofs (`row_refs`) ready for O(N) integer
+///   relocation with zero action re-parsing or hashing under lock.
+pub(crate) struct PreparedBulkWalAction {
+    pub(crate) collection: String,
+    pub(crate) preframed: reddb_file::PreframedCommitAction,
+    pub(crate) row_refs: Vec<PrecomputedWalRowRef>,
+    pub(crate) row_count: usize,
+}
+
+impl PreparedBulkWalAction {
+    pub(crate) fn build(
+        collection: &str,
+        entities: &[UnifiedEntity],
+        format_version: u32,
+    ) -> std::io::Result<Self> {
+        let estimated_bytes = entities.len().saturating_mul(256).saturating_add(64);
+        let mut action_bytes = Vec::with_capacity(estimated_bytes);
+        let flat_refs =
+            reddb_engine::storage::metadata_codec::append_paged_entity_records_bulk_action(
+                &mut action_bytes,
+                collection,
+                entities,
+                format_version,
+            )?;
+        let mut row_refs = Vec::with_capacity(flat_refs.len());
+        for flat in flat_refs {
+            if !flat.is_table_row {
+                continue;
+            }
+            let end = flat.offset + flat.length as usize;
+            let checksum = crc32fast::hash(&action_bytes[flat.offset..end]);
+            row_refs.push(PrecomputedWalRowRef {
+                entity_id: flat.entity_id,
+                offset: flat.offset,
+                length: flat.length,
+                checksum,
+                plain_record: flat.plain_record,
+            });
+        }
+        let preframed = reddb_file::PreframedCommitAction::new(action_bytes)?;
+        Ok(Self {
+            collection: collection.to_string(),
+            preframed,
+            row_refs,
+            row_count: entities.len(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn action_bytes(&self) -> &[u8] {
+        self.preframed.bytes()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CheckpointWalBatch {
     rows: Vec<CheckpointWalRow>,
@@ -58,6 +131,74 @@ impl CheckpointWalBatch {
             |action_offset, action| batch.visit_action(action_offset, action, generation),
         )?;
         Ok((bytes, batch))
+    }
+
+    /// Build exact row references from already-framed action slices after
+    /// dropping the staging mutex (`M-15` Slice 2), avoiding an intermediate
+    /// frame buffer allocation on the non-preframed path.
+    pub(super) fn from_encoded_actions(
+        frame_len: usize,
+        actions: &[Vec<u8>],
+        generation: u64,
+    ) -> std::io::Result<Self> {
+        let mut batch = Self::default();
+        if actions.len() > ROW_REFERENCES_MAX {
+            batch.incomplete = true;
+            return Ok(batch);
+        }
+        reddb_file::visit_main_wal_commit_batch_actions(frame_len, actions, |offset, action| {
+            batch.visit_action(offset, action, generation)
+        })?;
+        Ok(batch)
+    }
+
+    /// Materialize checkpoint row proofs directly from off-lock precomputed
+    /// offsets and CRC32 checksums (`M-15` Slice 2), eliminating action
+    /// re-parsing, frame decoding, and per-row CRC32 hashing on the commit path.
+    pub(super) fn from_precomputed(
+        collection: &str,
+        pre_refs: &[PrecomputedWalRowRef],
+        action_offset_in_wal: u64,
+        generation: u64,
+        lane: u8,
+    ) -> std::io::Result<Self> {
+        if pre_refs.is_empty() {
+            return Ok(Self::default());
+        }
+        let per_row_bytes = collection.len().saturating_add(192);
+        let total_bytes = pre_refs.len().saturating_mul(per_row_bytes);
+        if pre_refs.len() > ROW_REFERENCES_MAX || total_bytes > REFERENCE_BATCH_BYTES_MAX {
+            return Ok(Self {
+                rows: Vec::new(),
+                bytes: 0,
+                incomplete: true,
+            });
+        }
+        let mut rows = Vec::with_capacity(pre_refs.len());
+        for row in pre_refs {
+            let offset = action_offset_in_wal
+                .checked_add(row.offset as u64)
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "WAL row offset overflow")
+                })?;
+            rows.push(CheckpointWalRow {
+                collection: collection.to_owned(),
+                id: row.entity_id,
+                reference: WalRowReference {
+                    generation,
+                    lane,
+                    offset,
+                    length: row.length,
+                    checksum: row.checksum,
+                    plain_record: row.plain_record,
+                },
+            });
+        }
+        Ok(Self {
+            rows,
+            bytes: total_bytes,
+            incomplete: false,
+        })
     }
 
     /// Recover exact row references from the span and unmodified action bytes of
@@ -1306,6 +1447,88 @@ mod tests {
                     err.contains("stale replacement"),
                     "unexpected oracle error: {err}"
                 );
+            }
+        }
+
+        #[test]
+        fn m15_precomputed_checkpoint_wal_batch_matches_scanned_encode_exactly() {
+            let schema = Arc::new(vec![
+                "id".to_string(),
+                "tenant".to_string(),
+                "bal".to_string(),
+            ]);
+            let mut entities = Vec::with_capacity(50);
+            for i in 1u64..=50 {
+                let mut row = crate::storage::RowData::new(vec![
+                    reddb_types::Value::Integer(i as i64),
+                    reddb_types::Value::Text(format!("t-{}", i % 8).into()),
+                    reddb_types::Value::Integer((i * 13) as i64),
+                ]);
+                row.schema = Some(Arc::clone(&schema));
+                let mut e = UnifiedEntity::new(
+                    EntityId::new(500 + i),
+                    EntityKind::TableRow {
+                        table: Arc::from("accounts"),
+                        row_id: i,
+                    },
+                    EntityData::Row(row),
+                );
+                e.set_xmin(77);
+                entities.push(e);
+            }
+            let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
+            let prepared =
+                PreparedBulkWalAction::build("accounts", &entities, format_version).expect("build");
+
+            let tx_id = 919u64;
+            let generation = 3u64;
+            let start_lsn = 4096u64;
+            let lane = 0u8;
+
+            // Legacy encode + rescan path
+            let encoded_actions = vec![prepared.action_bytes().to_vec()];
+            let (legacy_blob, mut legacy_batch) =
+                CheckpointWalBatch::encode(tx_id, &encoded_actions, generation)
+                    .expect("legacy encode");
+            legacy_batch
+                .relocate_on_lane(start_lsn, lane)
+                .expect("relocate legacy");
+
+            // M-15 Slice 2 preframed + precomputed path
+            let mut fast_blob = Vec::new();
+            let primary_offset = reddb_file::encode_preframed_tx_commit_batch_into(
+                tx_id,
+                &prepared.preframed,
+                &[],
+                crate::storage::wal::record::WAL_DEFAULT_TERM,
+                &mut fast_blob,
+            )
+            .expect("preframed encode");
+            let fast_batch = CheckpointWalBatch::from_precomputed(
+                &prepared.collection,
+                &prepared.row_refs,
+                start_lsn + primary_offset as u64,
+                generation,
+                lane,
+            )
+            .expect("from_precomputed");
+
+            assert_eq!(
+                fast_blob, legacy_blob,
+                "preframed WAL frame must match legacy byte-for-byte"
+            );
+            assert_eq!(fast_batch.incomplete, legacy_batch.incomplete);
+            assert_eq!(fast_batch.bytes, legacy_batch.bytes);
+            assert_eq!(fast_batch.rows.len(), legacy_batch.rows.len());
+            for (fast, legacy) in fast_batch.rows.iter().zip(legacy_batch.rows.iter()) {
+                assert_eq!(fast.collection, legacy.collection);
+                assert_eq!(fast.id, legacy.id);
+                assert_eq!(fast.reference.generation, legacy.reference.generation);
+                assert_eq!(fast.reference.lane, legacy.reference.lane);
+                assert_eq!(fast.reference.offset, legacy.reference.offset);
+                assert_eq!(fast.reference.length, legacy.reference.length);
+                assert_eq!(fast.reference.checksum, legacy.reference.checksum);
+                assert_eq!(fast.reference.plain_record, legacy.reference.plain_record);
             }
         }
     }
