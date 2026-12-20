@@ -23,7 +23,7 @@ use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use reddb_server::api::RedDBOptions;
@@ -54,11 +54,6 @@ use json_rpc::{
 const ABI_VERSION: u32 = 1;
 const MAX_POOLED_RPC_SESSIONS: usize = 32;
 
-/// Distinct connection-id range for handle-scoped SQL transactions (`BEGIN`..
-/// `COMMIT`) so FFI handles never collide with `rpc_stdio` (`1_000_000..`) or
-/// PGWire/gRPC pools.
-static FFI_SQL_TX_CONN_ID: AtomicU64 = AtomicU64::new(2_000_000);
-
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReddbStatus {
@@ -84,7 +79,6 @@ pub(crate) struct OpenEngine {
     rpc_prepared: RwLock<HashMap<u64, RpcPreparedMeta>>,
     primary_session: Mutex<EmbeddedRpcSession>,
     session_pool: Mutex<Vec<EmbeddedRpcSession>>,
-    sql_tx_lock: Mutex<()>,
     sql_tx_conn_id: u64,
     sql_tx_active: AtomicBool,
     rpc_tx_active: AtomicBool,
@@ -144,14 +138,14 @@ impl OpenEngine {
         let initial_dirty = is_persistent && (!existed_before_open || has_pending_wal);
         let runtime = Arc::new(runtime);
         let primary_session = EmbeddedRpcSession::new(Arc::clone(&runtime));
+        let sql_tx_conn_id = primary_session.connection_id();
         Ok(Self {
             runtime,
             prepared: Arc::new(PreparedRegistry::new()),
             rpc_prepared: RwLock::new(HashMap::new()),
             primary_session: Mutex::new(primary_session),
             session_pool: Mutex::new(Vec::new()),
-            sql_tx_lock: Mutex::new(()),
-            sql_tx_conn_id: FFI_SQL_TX_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            sql_tx_conn_id,
             sql_tx_active: AtomicBool::new(false),
             rpc_tx_active: AtomicBool::new(false),
             is_persistent,
@@ -178,27 +172,33 @@ impl OpenEngine {
     }
 
     #[inline]
+    pub(crate) fn tx_active(&self) -> bool {
+        self.sql_tx_active() || self.rpc_tx_active()
+    }
+
+    #[inline]
     pub(crate) fn mark_dirty(&self) {
         if self.is_persistent && !self.needs_checkpoint.load(Ordering::Relaxed) {
             self.needs_checkpoint.store(true, Ordering::Release);
         }
     }
 
-    /// Execute a closure serialized on this handle's SQL transaction connection
-    /// ID, refreshing `sql_tx_active` from `runtime.current_xid()`.
+    /// Execute a closure serialized on this handle's unified primary-session /
+    /// SQL transaction connection ID, refreshing `sql_tx_active` from
+    /// `runtime.connection_in_transaction(self.sql_tx_conn_id)`.
     pub(crate) fn with_sql_tx_connection<R>(
         &self,
         operation: impl FnOnce() -> Result<R, (ReddbStatus, String)>,
     ) -> Result<R, (ReddbStatus, String)> {
-        let _guard = self.sql_tx_lock.lock().map_err(|_| {
+        let _guard = self.primary_session.lock().map_err(|_| {
             (
                 ReddbStatus::InternalError,
-                "embedded transaction lock is poisoned".to_string(),
+                "embedded session lock is poisoned".to_string(),
             )
         })?;
         let _conn_guard = ConnIdGuard::install(self.sql_tx_conn_id);
         let result = operation();
-        let active = self.runtime.current_xid().is_some();
+        let active = self.runtime.connection_in_transaction(self.sql_tx_conn_id);
         self.sql_tx_active.store(active, Ordering::Release);
         result
     }
@@ -225,9 +225,9 @@ impl OpenEngine {
             return Ok(());
         }
         if self.sql_tx_active.swap(false, Ordering::AcqRel) {
-            if let Ok(_lock) = self.sql_tx_lock.lock() {
+            if let Ok(_session) = self.primary_session.lock() {
                 let _conn_guard = ConnIdGuard::install(self.sql_tx_conn_id);
-                if self.runtime.current_xid().is_some() {
+                if self.runtime.connection_in_transaction(self.sql_tx_conn_id) {
                     let _ = self.runtime.execute_query("ROLLBACK");
                 }
             }
@@ -417,10 +417,16 @@ fn dispatch_rpc_on_engine(
         "prepare" => Ok((handle_rpc_prepare(engine, &id, params), false)),
         "execute_prepared" => Ok((handle_rpc_execute_prepared(engine, &id, params), false)),
         "version" | "health" => run_on_pooled_session(engine, request, false),
-        "get" => run_on_pooled_session(engine, request, false),
+        "get" => {
+            if engine.tx_active() {
+                run_on_primary_session(engine, request, false)
+            } else {
+                run_on_pooled_session(engine, request, false)
+            }
+        }
         "query" => dispatch_rpc_query(engine, request, params),
         "insert" | "bulk_insert" | "delete" => {
-            if engine.rpc_tx_active() {
+            if engine.tx_active() {
                 run_on_primary_session(engine, request, true)
             } else {
                 run_on_pooled_session(engine, request, true)
@@ -478,30 +484,29 @@ fn dispatch_rpc_query(
         return run_on_primary_session(engine, request, may_mutate);
     }
     if session_scoped || engine.sql_tx_active() {
-        let mut session = engine.take_pooled_session();
-        let response = engine.with_sql_tx_connection(|| {
-            // Execute SQL directly on the handle's shared SQL transaction
-            // connection ID when `query` carries no special `result_format`
-            // or ASK routing so `reddb_call("BEGIN")` interoperates with
-            // `reddb_exec` / `reddb_stmt_step`.
-            let parsed_req = json::from_str::<JsonValue>(request).ok();
-            let id = parsed_req
-                .as_ref()
-                .and_then(|v| v.get("id"))
-                .cloned()
-                .unwrap_or(JsonValue::Null);
-            let result_format = params
-                .and_then(|p| p.get("result_format"))
-                .and_then(JsonValue::as_str);
-            if result_format.is_none() && !sql.trim_start().to_ascii_uppercase().starts_with("ASK")
-            {
+        // Execute SQL directly on the handle's unified primary-session / SQL
+        // transaction connection ID when `query` carries no special
+        // `result_format` or ASK routing so `reddb_call("BEGIN")` interoperates
+        // with `reddb_exec`, `reddb_stmt_step`, and primary-session RPC methods
+        // (such as `sync.row.v1`, `query.open`, and `tx.*`).
+        let parsed_req = json::from_str::<JsonValue>(request).ok();
+        let id = parsed_req
+            .as_ref()
+            .and_then(|v| v.get("id"))
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        let result_format = params
+            .and_then(|p| p.get("result_format"))
+            .and_then(JsonValue::as_str);
+        if result_format.is_none() && !sql.trim_start().to_ascii_uppercase().starts_with("ASK") {
+            let response = engine.with_sql_tx_connection(|| {
                 let bind_values = match decode_optional_params(params, "params") {
                     Ok(v) => v,
                     Err(msg) => return Ok(error_rpc_response(&id, "INVALID_PARAMS", &msg)),
                 };
                 let qr = QueryRequestExecutor::new(&engine.runtime, &engine.prepared)
                     .execute(QueryRequest::sql(sql, bind_values));
-                return Ok(match qr {
+                Ok(match qr {
                     Ok(owned) => {
                         if statement_type_may_mutate(owned.statement_type) {
                             engine.mark_dirty();
@@ -517,16 +522,11 @@ fn dispatch_rpc_query(
                             };
                         error_rpc_response(&id, code, &err.to_string())
                     }
-                });
-            }
-            let (resp, _closed) = session.handle(request);
-            if may_mutate {
-                engine.mark_dirty();
-            }
-            Ok(resp)
-        })?;
-        engine.return_pooled_session(session);
-        return Ok((response, false));
+                })
+            })?;
+            return Ok((response, false));
+        }
+        return run_on_primary_session(engine, request, may_mutate);
     }
 
     run_on_pooled_session(engine, request, may_mutate)
@@ -630,7 +630,7 @@ fn handle_rpc_execute_prepared(
         }
     };
 
-    let qr = if meta.session_scoped_sql || engine.sql_tx_active() {
+    let qr = if meta.session_scoped_sql || engine.tx_active() {
         match engine.with_sql_tx_connection(|| Ok(run())) {
             Ok(res) => res,
             Err((_, msg)) => return error_rpc_response(id, "INTERNAL_ERROR", &msg),
@@ -700,6 +700,10 @@ fn run_on_primary_session(
         )
     })?;
     let (response, closed) = session.handle(request);
+    let active = engine
+        .runtime
+        .connection_in_transaction(engine.sql_tx_conn_id);
+    engine.sql_tx_active.store(active, Ordering::Release);
     if may_mutate && !response.contains("\"error\"") {
         engine.mark_dirty();
     }
@@ -927,7 +931,7 @@ pub unsafe extern "C" fn reddb_exec(
                     .execute_query(query)
                     .map_err(|error| (ReddbStatus::CallError, error.to_string()))
             };
-            let qr = if sql_is_session_scoped(query) || eng.sql_tx_active() {
+            let qr = if sql_is_session_scoped(query) || eng.tx_active() {
                 eng.with_sql_tx_connection(run)?
             } else {
                 run()?
@@ -1701,6 +1705,94 @@ mod tests {
 
             reddb_stmt_finalize(st_auto);
             reddb_stmt_finalize(st_grp);
+            close(handle);
+        }
+    }
+
+    #[test]
+    fn sql_begin_unifies_with_sync_row_and_primary_session_methods() {
+        unsafe {
+            let handle = open(None);
+            exec_sql(
+                handle,
+                "CREATE TABLE note_drafts (id TEXT PRIMARY KEY, base_rev TEXT, revision TEXT, body TEXT)",
+            );
+
+            let sync_req = r#"{"jsonrpc":"2.0","id":20,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":null,"server":{"id":"one","revision":"v1","body":"original"}}}"#;
+
+            // 1. In autocommit mode, sync.row.v1 applies the initial row cleanly.
+            let ok_sync = call(handle, sync_req);
+            assert!(
+                ok_sync.contains("\"synced\""),
+                "autocommit sync.row.v1 should succeed: {ok_sync}"
+            );
+
+            // 2. Opening a SQL transaction via JSON-RPC `query` (`BEGIN`) MUST be visible
+            //    to `sync.row.v1` on the unified primary session and reject with `autocommit`.
+            let begin_resp = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":21,"method":"query","params":{"sql":"BEGIN"}}"#,
+            );
+            assert!(
+                !begin_resp.contains("\"error\""),
+                "RPC BEGIN should succeed: {begin_resp}"
+            );
+            let rejected = call(handle, sync_req);
+            assert!(
+                rejected.contains("\"error\"") && rejected.contains("autocommit"),
+                "sync.row.v1 inside SQL BEGIN must reject with autocommit error: {rejected}"
+            );
+
+            // Writes inside the active SQL transaction are visible to subsequent RPC `query`,
+            // and rolled back cleanly on RPC `ROLLBACK`.
+            exec_sql(
+                handle,
+                "UPDATE note_drafts SET body = 'uncommitted' WHERE id = 'one'",
+            );
+            let in_tx = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":22,"method":"query","params":{"sql":"SELECT body FROM note_drafts WHERE id = 'one'"}}"#,
+            );
+            assert!(
+                in_tx.contains("uncommitted"),
+                "query inside SQL BEGIN must see uncommitted update: {in_tx}"
+            );
+            let rb_resp = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":23,"method":"query","params":{"sql":"ROLLBACK"}}"#,
+            );
+            assert!(
+                !rb_resp.contains("\"error\""),
+                "RPC ROLLBACK should succeed: {rb_resp}"
+            );
+            let after_rb = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":24,"method":"query","params":{"sql":"SELECT body FROM note_drafts WHERE id = 'one'"}}"#,
+            );
+            assert!(
+                after_rb.contains("original"),
+                "ROLLBACK must restore original row: {after_rb}"
+            );
+
+            // 3. Direct C-ABI `reddb_exec("BEGIN")` MUST also block `sync.row.v1` with `autocommit`.
+            exec_sql(handle, "BEGIN");
+            let rejected_exec = call(handle, sync_req);
+            assert!(
+                rejected_exec.contains("\"error\"") && rejected_exec.contains("autocommit"),
+                "sync.row.v1 inside reddb_exec(BEGIN) must reject with autocommit error: {rejected_exec}"
+            );
+            exec_sql(handle, "ROLLBACK");
+
+            // 4. After ROLLBACK returns to autocommit, sync.row.v1 is accepted again.
+            let after_sync = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":25,"method":"sync.row.v1","params":{"drafts":"note_drafts","id":"one","draft":{"id":"one","base_rev":"v1","revision":"v1","body":"original"},"server":{"id":"one","revision":"v1","body":"original"}}}"#,
+            );
+            assert!(
+                after_sync.contains("\"synced\""),
+                "sync.row.v1 must succeed after ROLLBACK: {after_sync}"
+            );
+
             close(handle);
         }
     }

@@ -433,7 +433,7 @@ fn execute_prepared_core(
         }
     };
 
-    if session_scoped_sql || engine.sql_tx_active() {
+    if session_scoped_sql || engine.tx_active() {
         engine.with_sql_tx_connection(run_direct)
     } else {
         run_direct()
