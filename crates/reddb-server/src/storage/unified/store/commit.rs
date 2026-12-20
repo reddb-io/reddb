@@ -1050,6 +1050,7 @@ impl StoreCommitCoordinator {
         let wal_bg = Arc::clone(&lane.wal);
         let queue_bg = Arc::clone(&lane.queue);
         let state_bg = Arc::clone(&lane.state);
+        let next_leader_bg = Arc::clone(&lane.next_leader_cond);
         let predictor_bg = Arc::clone(&lane.predictor);
         let fsync_bg = Arc::clone(&lane.fsync_count);
         let durable_seq_bg = Arc::clone(&lane.durable_commit_seq);
@@ -1063,6 +1064,7 @@ impl StoreCommitCoordinator {
                 wal_bg,
                 queue_bg,
                 state_bg,
+                next_leader_bg,
                 predictor_bg,
                 fsync_bg,
                 durable_seq_bg,
@@ -1175,9 +1177,14 @@ impl StoreCommitCoordinator {
         self.collection_async_windows.read().get(canonical).copied()
     }
 
-    /// Resolve per-collection `ASYNC_WINDOW(ms)` when EVERY action in `actions`
-    /// is a pure data mutation targeting a collection that explicitly opted in.
-    /// System (`red.*`) writes and DDL always stay strictly durable.
+    /// Resolve per-collection `ASYNC_WINDOW(ms)` when EVERY data action in
+    /// `actions` targets a collection that explicitly opted in (`B-54`).
+    /// Accompanying `red.cluster.range_cursor` advances written in the same
+    /// atomic hot-mirror WAL batch inherit the data batch's async window so
+    /// mirror data and its range cursor commit together without forcing a
+    /// synchronous `fdatasync` per mirror frame. Standalone cursor updates
+    /// (reset/rollback), other system (`red.*`) writes, and DDL always stay
+    /// strictly synchronous.
     fn collection_async_window_for_actions(&self, actions: &[StoreWalAction]) -> Option<u64> {
         if !self.has_collection_async_overrides.load(Ordering::Relaxed) || actions.is_empty() {
             return None;
@@ -1187,7 +1194,18 @@ impl StoreCommitCoordinator {
             return None;
         }
         let mut min_ms: Option<u64> = None;
+        let mut has_user_action = false;
         for action in actions {
+            match action {
+                StoreWalAction::UpsertEntityRecord { collection, .. }
+                | StoreWalAction::DeleteEntityRecord { collection, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                    if collection == super::range_cursor::RANGE_CURSOR_COLLECTION =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
             let collection = match action {
                 StoreWalAction::UpsertEntityRecord { collection, .. }
                 | StoreWalAction::DeleteEntityRecord { collection, .. }
@@ -1201,9 +1219,10 @@ impl StoreCommitCoordinator {
                 _ => return None,
             };
             let window_ms = *overrides.get(collection)?;
+            has_user_action = true;
             min_ms = Some(min_ms.map_or(window_ms, |prev| prev.min(window_ms)));
         }
-        min_ms
+        has_user_action.then_some(min_ms?)
     }
 
     pub(crate) fn open(
@@ -4262,6 +4281,7 @@ impl StoreCommitCoordinator {
         wal: Arc<WalMutex>,
         queue: Arc<WalAppendQueue>,
         state: Arc<(CommitStateMutex, CommitStateCondvar)>,
+        next_leader_cond: Arc<CommitStateCondvar>,
         predictor: Arc<reddb_file::BurstLingerPredictor>,
         fsync_count: Arc<CachePaddedAtomicU64>,
         durable_commit_seq: Arc<CachePaddedAtomicU64>,
@@ -4302,7 +4322,8 @@ impl StoreCommitCoordinator {
                     };
                     let immediate = eff_window.is_zero()
                         || guard.pending_wal_bytes >= flush_watermark
-                        || guard.waiters > 0;
+                        || guard.waiters > 0
+                        || guard.handoff_waiters > 0;
                     if !immediate {
                         let deadline = guard.first_pending_at.unwrap_or(started) + eff_window;
                         loop {
@@ -4310,6 +4331,7 @@ impl StoreCommitCoordinator {
                             if now >= deadline
                                 || guard.pending_wal_bytes >= flush_watermark
                                 || guard.waiters > 0
+                                || guard.handoff_waiters > 0
                                 || guard.flushing
                                 || guard.pending_target_lsn <= guard.durable_lsn
                             {
@@ -4498,12 +4520,24 @@ impl StoreCommitCoordinator {
                     predictor.record_flush(drained_count, remaining_pending, flush_elapsed, now);
                     guard.last_error = None;
                     let _ = target_lsn;
+                    // Wake any foreground `XLogFlushPipelined` handoff leader parked
+                    // on `next_leader_cond` while this background flush ran (e.g. a
+                    // synchronous write arriving concurrently with an async-window
+                    // background flusher).
+                    if guard.handoff_waiters > 0 {
+                        if remaining_pending > 0 {
+                            next_leader_cond.notify_one();
+                        } else {
+                            next_leader_cond.notify_all();
+                        }
+                    }
                 }
                 Err(err) => {
                     predictor.reset();
                     guard.last_error = Some(format!("WAL failed; reopen required: {err}"));
                     // A failed write may have left a partial batch. Do not
                     // retry it in a busy loop or later acknowledge its LSN.
+                    next_leader_cond.notify_all();
                     cond.notify_all();
                     return;
                 }
@@ -4981,9 +5015,15 @@ impl UnifiedStore {
             debug_assert!(captured);
             return Ok(());
         }
-        if self.config.durability_mode == DurabilityMode::WalDurableGrouped
-            && !self.vault_publication_lock.is_owned_by_current_thread()
-            && (self.config.embedded_wal_path.is_some() || self.commit.is_some())
+        let effective_mode = self.effective_durability_mode();
+        if !self.vault_publication_lock.is_owned_by_current_thread()
+            && ((self.commit.is_some()
+                && matches!(
+                    effective_mode,
+                    DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+                ))
+                || (self.config.embedded_wal_path.is_some()
+                    && matches!(effective_mode, DurabilityMode::WalDurableGrouped)))
         {
             // Split-phase durable commit: hold `vault_publication_lock` only
             // for the ~300ns WAL enqueue, then drop the publication lock BEFORE
@@ -5189,7 +5229,7 @@ impl UnifiedStore {
             .embedded_commit_session
             .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
         let options = self.config.group_commit;
-        let grouped = self.config.durability_mode == DurabilityMode::WalDurableGrouped;
+        let grouped = self.effective_durability_mode() == DurabilityMode::WalDurableGrouped;
         let window = if grouped {
             StoreCommitCoordinator::resolve_window(&options)
         } else {
@@ -9773,5 +9813,213 @@ mod bounded_wal_replay_tests {
             WRITERS * ROUNDS,
             "every acknowledged commit across 32 threads must survive on disk"
         );
+    }
+
+    #[test]
+    fn b54_collection_async_window_honors_accompanying_range_cursor_and_keeps_standalone_cursor_sync(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b54_cursor_async.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(&db_path)
+                .with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .expect("open persistent runtime");
+        rt.execute_query(
+            "CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')",
+        )
+        .expect("create fast_tbl");
+        rt.execute_query("CREATE TABLE strict_tbl (id INT PRIMARY KEY, body TEXT)")
+            .expect("create strict_tbl");
+        let store = rt.db().store();
+        let baseline = store.wal_fsync_count();
+
+        // 1. Hot-mirror batch combining async-window user rows + accompanying
+        //    `red.cluster.range_cursor` advance must NOT force per-batch fsyncs.
+        for seq in 1u64..=24 {
+            let entity = UnifiedEntity::new(
+                EntityId::new(10_000 + seq),
+                EntityKind::TableRow {
+                    table: std::sync::Arc::from("fast_tbl"),
+                    row_id: seq,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![
+                        reddb_types::Value::Integer(seq as i64),
+                        reddb_types::Value::text(format!("v{seq}")),
+                    ],
+                    vec!["id".to_string(), "body".to_string()],
+                )),
+            );
+            let pending = {
+                let _pub_guard = store.vault_publication_lock.lock();
+                let capture = StoreWalCaptureGuard::begin(None);
+                store.insert("fast_tbl", entity).expect("insert fast row");
+                store
+                    .stage_range_cursor(
+                        "fast_tbl",
+                        1,
+                        Some(super::super::range_cursor::RangeCursor {
+                            epoch: 1,
+                            term: 1,
+                            lsn: seq,
+                            tail: None,
+                        }),
+                    )
+                    .expect("stage range cursor");
+                let actions = capture.finish();
+                store
+                    .enqueue_deferred_store_wal_actions(actions)
+                    .expect("enqueue async mirror batch")
+            };
+            if let Some((mut pending, fallback)) = pending {
+                store
+                    .complete_grouped_actions(&mut pending, &fallback)
+                    .expect("complete async mirror batch");
+            }
+        }
+        let after_fast = store.wal_fsync_count();
+        assert!(
+            after_fast.saturating_sub(baseline) < 4,
+            "async-window hot-mirror batches with range cursor must not fsync per batch (got {} fsyncs for 24 batches)",
+            after_fast.saturating_sub(baseline)
+        );
+
+        // 2. Standalone cursor invalidation (no user data action) must stay
+        //    strictly synchronous!
+        let before_reset = store.wal_fsync_count();
+        {
+            let pending = {
+                let _pub_guard = store.vault_publication_lock.lock();
+                let capture = StoreWalCaptureGuard::begin(None);
+                store
+                    .stage_range_cursor("fast_tbl", 1, None)
+                    .expect("clear range cursor");
+                let actions = capture.finish();
+                store
+                    .enqueue_deferred_store_wal_actions(actions)
+                    .expect("enqueue cursor clear")
+            };
+            if let Some((mut pending, fallback)) = pending {
+                store
+                    .complete_grouped_actions(&mut pending, &fallback)
+                    .expect("complete cursor clear");
+            }
+        }
+        assert!(
+            store.wal_fsync_count() > before_reset,
+            "standalone range cursor reset must remain synchronously durable"
+        );
+
+        // 3. Hot-mirror batch for a strict/sync collection + cursor must still
+        //    fsync synchronously on every batch.
+        let before_strict = store.wal_fsync_count();
+        for seq in 1u64..=3 {
+            let entity = UnifiedEntity::new(
+                EntityId::new(20_000 + seq),
+                EntityKind::TableRow {
+                    table: std::sync::Arc::from("strict_tbl"),
+                    row_id: seq,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![
+                        reddb_types::Value::Integer(seq as i64),
+                        reddb_types::Value::text("strict"),
+                    ],
+                    vec!["id".to_string(), "body".to_string()],
+                )),
+            );
+            let pending = {
+                let _pub_guard = store.vault_publication_lock.lock();
+                let capture = StoreWalCaptureGuard::begin(None);
+                store
+                    .insert("strict_tbl", entity)
+                    .expect("insert strict row");
+                store
+                    .stage_range_cursor(
+                        "strict_tbl",
+                        1,
+                        Some(super::super::range_cursor::RangeCursor {
+                            epoch: 1,
+                            term: 1,
+                            lsn: seq,
+                            tail: None,
+                        }),
+                    )
+                    .expect("stage strict cursor");
+                let actions = capture.finish();
+                store
+                    .enqueue_deferred_store_wal_actions(actions)
+                    .expect("enqueue strict mirror batch")
+            };
+            if let Some((mut pending, fallback)) = pending {
+                store
+                    .complete_grouped_actions(&mut pending, &fallback)
+                    .expect("complete strict mirror batch");
+            }
+        }
+        assert!(
+            store.wal_fsync_count().saturating_sub(before_strict) >= 3,
+            "strict collection hot-mirror batches must remain synchronously durable"
+        );
+    }
+
+    #[test]
+    fn b54_background_flusher_wakes_handoff_waiters_without_deadlock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("handoff.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(&db_path)
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
+                .with_group_commit_window_ms(0),
+        )
+        .expect("open persistent runtime");
+        rt.execute_query(
+            "CREATE TABLE async_tbl (id INT PRIMARY KEY) WITH (durability = 'async_window(1)')",
+        )
+        .expect("create async_tbl");
+        rt.execute_query("CREATE TABLE sync_tbl (id INT PRIMARY KEY)")
+            .expect("create sync_tbl");
+        let store = rt.db().store();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let store_bg = Arc::clone(&store);
+        let worker = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for tid in 0..4u64 {
+                let st = Arc::clone(&store_bg);
+                handles.push(std::thread::spawn(move || {
+                    for iter in 0..40u64 {
+                        let coll = if iter % 3 == 0 {
+                            "async_tbl"
+                        } else {
+                            "sync_tbl"
+                        };
+                        let id = 1_000_000 + tid * 10_000 + iter;
+                        let entity = UnifiedEntity::new(
+                            EntityId::new(id),
+                            EntityKind::TableRow {
+                                table: std::sync::Arc::from(coll),
+                                row_id: id,
+                            },
+                            EntityData::Row(RowData::with_names(
+                                vec![reddb_types::Value::Integer(id as i64)],
+                                vec!["id".to_string()],
+                            )),
+                        );
+                        st.insert(coll, entity).expect("concurrent insert");
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("worker join");
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx.recv_timeout(Duration::from_secs(10)).expect(
+            "concurrent sync + async_window writes must never deadlock on next_leader_cond",
+        );
+        worker.join().expect("driver join");
     }
 }
