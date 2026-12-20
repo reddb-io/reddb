@@ -157,6 +157,7 @@ pub(super) struct FastRangeLimitPlan {
     out_schema: Arc<Vec<Arc<str>>>,
     out_col_indices: Vec<usize>,
     expected_row_schema: Arc<Vec<String>>,
+    projects_all: bool,
     limit: usize,
     offset: usize,
 }
@@ -171,6 +172,7 @@ pub(super) struct FastPointLookupPlan {
     out_schema: Arc<Vec<Arc<str>>>,
     out_col_indices: Vec<usize>,
     expected_row_schema: Arc<Vec<String>>,
+    projects_all: bool,
     limit: Option<usize>,
     /// Direct handles cached once per DDL epoch so hot point lookups execute
     /// with ZERO global `RwLock::read()` acquisitions (`M-14`).
@@ -750,6 +752,27 @@ fn row_col_val<'a>(
         return row.columns.get(col_idx);
     }
     row.get_field(&expected_schema[col_idx])
+}
+
+/// True when a named row carries any undeclared custom field not present in
+/// `expected_schema`. Used by `SELECT *` fast paths (`B-40`) so FLEXIBLE /
+/// Dynamic rows with custom fields fall back cleanly without dropping them,
+/// while columnar resident rows (`named.is_none()`) pay a single null check
+/// and cold paged declared-only rows stay on the fast path.
+#[inline]
+fn row_has_extra_named_fields(
+    row: &crate::storage::unified::RowData,
+    expected_schema: &[String],
+) -> bool {
+    let Some(named) = row.named.as_deref() else {
+        return false;
+    };
+    if named.len() > expected_schema.len() {
+        return true;
+    }
+    named
+        .keys()
+        .any(|k| !expected_schema.iter().any(|col| col == k))
 }
 
 #[inline]
@@ -1477,6 +1500,7 @@ impl RedDBRuntime {
             }
         }
         let out_schema = fast_output_schema(&projections, &mut out_columns)?;
+        let projects_all = matches!(projections.as_slice(), [Projection::All]);
 
         Some(Ok(Arc::new(FastPointLookupPlan {
             table: tq.table,
@@ -1488,6 +1512,7 @@ impl RedDBRuntime {
             out_schema,
             out_col_indices,
             expected_row_schema: row_schema,
+            projects_all,
             limit: tq.limit.map(|l| l as usize),
             manager,
             schema_epoch,
@@ -1550,6 +1575,9 @@ impl RedDBRuntime {
             let Some(row) = entity.data.as_row() else {
                 return Err(());
             };
+            if plan.projects_all && row_has_extra_named_fields(row, &plan.expected_row_schema) {
+                return Err(());
+            }
             let Some(filter_val) = row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
             else {
                 return Err(());
@@ -1899,6 +1927,10 @@ impl RedDBRuntime {
                 fallback = true;
                 return;
             };
+            if plan.projects_all && row_has_extra_named_fields(row, &plan.expected_row_schema) {
+                fallback = true;
+                return;
+            }
             let Some(filter_val) = row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
             else {
                 fallback = true;
@@ -2360,6 +2392,7 @@ impl RedDBRuntime {
             }
         }
         let out_schema = fast_output_schema(&projections, &mut out_columns)?;
+        let projects_all = matches!(projections.as_slice(), [Projection::All]);
 
         Some(Ok(Arc::new(FastRangeLimitPlan {
             table: tq.table,
@@ -2376,6 +2409,7 @@ impl RedDBRuntime {
             out_schema,
             out_col_indices,
             expected_row_schema: row_schema,
+            projects_all,
             limit,
             offset,
         })))
@@ -2648,6 +2682,12 @@ impl RedDBRuntime {
                         fallback = true;
                         return;
                     };
+                    if plan.projects_all
+                        && row_has_extra_named_fields(row, &plan.expected_row_schema)
+                    {
+                        fallback = true;
+                        return;
+                    }
                     let mut values = Vec::with_capacity(plan.out_schema.len());
                     for &ci in &plan.out_col_indices {
                         let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
@@ -2798,6 +2838,12 @@ impl RedDBRuntime {
                         fallback = true;
                         return;
                     };
+                    if plan.projects_all
+                        && row_has_extra_named_fields(row, &plan.expected_row_schema)
+                    {
+                        fallback = true;
+                        return;
+                    }
                     let mut values = Vec::with_capacity(plan.out_schema.len());
                     for &ci in &plan.out_col_indices {
                         let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
