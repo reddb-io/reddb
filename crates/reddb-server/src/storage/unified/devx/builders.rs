@@ -619,17 +619,11 @@ impl VectorBuilder {
             entity.set_branch_origin(epoch);
         }
 
+        let metadata = (!self.metadata.is_empty()).then(|| Metadata::with_fields(self.metadata));
         let id = self
             .store
-            .insert_auto(&self.collection, entity)
+            .insert_auto_with_metadata(&self.collection, entity, metadata)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
-        // Store metadata
-        if !self.metadata.is_empty() {
-            let _ =
-                self.store
-                    .set_metadata(&self.collection, id, Metadata::with_fields(self.metadata));
-        }
 
         Ok(id)
     }
@@ -931,17 +925,11 @@ impl DocumentBuilder {
         }
         run_preprocessors(&self.preprocessors, &mut entity)?;
 
+        let metadata = (!self.metadata.is_empty()).then(|| Metadata::with_fields(self.metadata));
         let id = self
             .store
-            .insert_auto(&self.collection, entity)
+            .insert_auto_with_metadata(&self.collection, entity, metadata)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
-        // Store metadata
-        if !self.metadata.is_empty() {
-            let _ =
-                self.store
-                    .set_metadata(&self.collection, id, Metadata::with_fields(self.metadata));
-        }
 
         Ok(id)
     }

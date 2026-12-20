@@ -1646,7 +1646,19 @@ impl UnifiedStore {
         collection: &str,
         entity: UnifiedEntity,
     ) -> Result<EntityId, StoreError> {
-        let (id, mut pending) = self.insert_auto_enqueued(collection, entity)?;
+        self.insert_auto_with_metadata(collection, entity, None)
+    }
+
+    /// Atomically insert an entity together with optional metadata in a single
+    /// WAL record and publication fence.
+    pub fn insert_auto_with_metadata(
+        &self,
+        collection: &str,
+        entity: UnifiedEntity,
+        metadata: Option<Metadata>,
+    ) -> Result<EntityId, StoreError> {
+        let (id, mut pending) =
+            self.insert_auto_enqueued_with_metadata(collection, entity, metadata)?;
         if let Some((mut wal_pending, actions, unversioned_before)) = pending.take() {
             if let Err(error) = self.complete_grouped_actions(&mut wal_pending, &actions) {
                 let _publication = self.vault_publication_lock.lock();
@@ -1693,6 +1705,27 @@ impl UnifiedStore {
         ),
         StoreError,
     > {
+        self.insert_auto_enqueued_with_metadata(collection, entity, None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn insert_auto_enqueued_with_metadata(
+        &self,
+        collection: &str,
+        entity: UnifiedEntity,
+        metadata: Option<Metadata>,
+    ) -> Result<
+        (
+            EntityId,
+            Option<(
+                super::commit::PendingResultCacheAppend,
+                Vec<StoreWalAction>,
+                Option<(Arc<SegmentManager>, Vec<(u64, u64)>)>,
+            )>,
+        ),
+        StoreError,
+    > {
+        let metadata = metadata.filter(|m| !m.fields.is_empty());
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
         // Include the WAL append in the checkpoint publication fence.
@@ -1757,12 +1790,15 @@ impl UnifiedStore {
         let format_version = self.format_version();
         let (id, serialized_record) = if persist_record {
             let (id, rec) = manager.insert_and_map(entity, |stored| {
-                Self::serialize_entity_record(stored, None, format_version)
+                Self::serialize_entity_record(stored, metadata.as_ref(), format_version)
             })?;
             (id, Some(rec))
         } else {
             (manager.insert(entity)?, None)
         };
+        if let Some(metadata) = metadata {
+            manager.set_metadata(id, metadata)?;
+        }
         // `register_entity_id` already advances the atomic counter on
         // the allocation path above (`self.next_entity_id()`), so the
         // second call here is a no-op CAS loop on the hot path. Only
@@ -1975,6 +2011,31 @@ impl UnifiedStore {
             return Ok(None);
         };
         manager.try_get(id, limit_bytes)
+    }
+
+    /// Fallible single-probe read of an entity together with its metadata.
+    ///
+    /// Decodes a cold paged B-tree record once when callers need both the
+    /// payload and its metadata (e.g. filtered vector search and RLS).
+    pub fn try_get_with_metadata(
+        &self,
+        collection: &str,
+        id: EntityId,
+        limit_bytes: usize,
+    ) -> Result<Option<(UnifiedEntity, Option<Metadata>)>, StoreError> {
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(None);
+        };
+        if let Some(entity) = manager.get_with(id, |entity| entity.clone()) {
+            let metadata = match manager.get_metadata(id) {
+                Some(metadata) => Some(metadata),
+                None => manager.try_get_metadata(id, limit_bytes)?,
+            };
+            return Ok(Some((entity, metadata)));
+        }
+        Ok(manager
+            .try_get_cold_with_metadata(id, limit_bytes)?
+            .map(|(entity, metadata, _rev)| (entity, metadata)))
     }
 
     /// Resolve a table row by stable logical identity.
@@ -2671,9 +2732,14 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Get metadata for an entity
+    /// Get metadata for an entity (resident or cold paged backing).
     pub fn get_metadata(&self, collection: &str, id: EntityId) -> Option<Metadata> {
-        self.get_collection(collection)?.get_metadata(id)
+        // Historical best-effort adapter mirroring `Self::get`. Authoritative
+        // host reads use `try_get_metadata` so a failed cold read cannot become
+        // a successful "missing" result.
+        self.try_get_metadata(collection, id, usize::MAX)
+            .ok()
+            .flatten()
     }
 
     /// Fallible metadata access for authoritative reads and mutation preimages.

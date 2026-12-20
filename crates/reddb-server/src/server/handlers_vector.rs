@@ -32,78 +32,125 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     };
 
     let mut vectors: Vec<ClusterVectorItem> = Vec::new();
-    manager.for_each_entity(|entity| {
-        let linked_row_from_refs = entity
-            .cross_refs()
-            .iter()
-            .find(|cross_ref| matches!(cross_ref.ref_type, RefType::VectorToRow))
-            .map(|cross_ref| (cross_ref.target.raw(), cross_ref.target_collection.clone()));
-        let linked_row_from_metadata =
-            store
-                .get_metadata(&collection, entity.id)
-                .and_then(|metadata| {
-                    match (
-                        metadata.get("_source_row_id"),
-                        metadata.get("_source_collection"),
-                    ) {
-                        (
-                            Some(MetadataValue::Int(row_id)),
-                            Some(MetadataValue::String(collection)),
-                        ) if *row_id >= 0 => Some((*row_id as u64, collection.clone())),
-                        (
-                            Some(MetadataValue::Timestamp(row_id)),
-                            Some(MetadataValue::String(collection)),
-                        ) => Some((*row_id, collection.clone())),
-                        _ => None,
+    let mut collect_entity =
+        |entity: &crate::storage::UnifiedEntity,
+         preloaded_metadata: Option<Option<&crate::storage::Metadata>>| {
+            let linked_row_from_refs = entity
+                .cross_refs()
+                .iter()
+                .find(|cross_ref| matches!(cross_ref.ref_type, RefType::VectorToRow))
+                .map(|cross_ref| (cross_ref.target.raw(), cross_ref.target_collection.clone()));
+            let loaded_metadata;
+            let metadata = match preloaded_metadata {
+                Some(metadata) => metadata,
+                None => {
+                    loaded_metadata = store
+                        .try_get_metadata(&collection, entity.id, usize::MAX)
+                        .ok()
+                        .flatten();
+                    loaded_metadata.as_ref()
+                }
+            };
+            let linked_row_from_metadata = metadata.and_then(|metadata| {
+                match (
+                    metadata.get("_source_row_id"),
+                    metadata.get("_source_collection"),
+                ) {
+                    (Some(MetadataValue::Int(row_id)), Some(MetadataValue::String(collection)))
+                        if *row_id >= 0 =>
+                    {
+                        Some((*row_id as u64, collection.clone()))
                     }
-                });
-        let linked_row = linked_row_from_refs.or(linked_row_from_metadata);
+                    (
+                        Some(MetadataValue::Timestamp(row_id)),
+                        Some(MetadataValue::String(collection)),
+                    ) => Some((*row_id, collection.clone())),
+                    _ => None,
+                }
+            });
+            let linked_row = linked_row_from_refs.or(linked_row_from_metadata);
 
-        if let Some(vector) = entity.data.as_vector() {
-            if !vector.dense.is_empty() {
-                let (linked_row_id, linked_row_collection) = linked_row
-                    .map(|(row_id, collection)| (Some(row_id), Some(collection)))
-                    .unwrap_or((None, None));
-                vectors.push(ClusterVectorItem {
-                    entity_id: entity.id.raw(),
-                    vector: vector.dense.clone(),
-                    linked_row_id,
-                    linked_row_collection,
-                    content: vector.content.clone(),
-                });
-                return true;
+            if let Some(vector) = entity.data.as_vector() {
+                if !vector.dense.is_empty() {
+                    let (linked_row_id, linked_row_collection) = linked_row
+                        .map(|(row_id, collection)| (Some(row_id), Some(collection)))
+                        .unwrap_or((None, None));
+                    vectors.push(ClusterVectorItem {
+                        entity_id: entity.id.raw(),
+                        vector: vector.dense.clone(),
+                        linked_row_id,
+                        linked_row_collection,
+                        content: vector.content.clone(),
+                    });
+                    return;
+                }
             }
-        }
 
-        let id = entity.id.raw();
-        // Try embeddings first
-        {
-            let embs = entity.embeddings();
-            if let Some(emb) = embs.first() {
-                vectors.push(ClusterVectorItem {
-                    entity_id: id,
-                    vector: emb.vector.clone(),
-                    linked_row_id: None,
-                    linked_row_collection: None,
-                    content: None,
-                });
-                return true;
+            let id = entity.id.raw();
+            // Try embeddings first
+            {
+                let embs = entity.embeddings();
+                if let Some(emb) = embs.first() {
+                    vectors.push(ClusterVectorItem {
+                        entity_id: id,
+                        vector: emb.vector.clone(),
+                        linked_row_id: None,
+                        linked_row_collection: None,
+                        content: None,
+                    });
+                    return;
+                }
+            }
+            // Try field from row data
+            if let Some(row) = entity.data.as_row() {
+                if let Some(Value::Vector(v)) = row.get_field(&field) {
+                    vectors.push(ClusterVectorItem {
+                        entity_id: id,
+                        vector: v.clone(),
+                        linked_row_id: None,
+                        linked_row_collection: None,
+                        content: None,
+                    });
+                }
+            }
+        };
+
+    let cold_cursor = {
+        let _publication = store.vault_publication_lock.lock();
+        manager.try_paged_entity_cursor(None)
+    };
+    match cold_cursor {
+        Ok(Some(cursor)) => {
+            for record in cursor {
+                match record {
+                    Ok((entity, metadata)) => {
+                        if entity.xmax != 0 {
+                            continue;
+                        }
+                        collect_entity(&entity, Some(metadata.as_ref()));
+                    }
+                    Err(error) => {
+                        return json_response(
+                            500,
+                            err(&format!("failed to read paged vector entity: {error}")),
+                        );
+                    }
+                }
             }
         }
-        // Try field from row data
-        if let Some(row) = entity.data.as_row() {
-            if let Some(Value::Vector(v)) = row.get_field(&field) {
-                vectors.push(ClusterVectorItem {
-                    entity_id: id,
-                    vector: v.clone(),
-                    linked_row_id: None,
-                    linked_row_collection: None,
-                    content: None,
-                });
-            }
+        Ok(None) => {
+            manager.for_each_entity(|entity| {
+                collect_entity(entity, None);
+                true
+            });
         }
-        true
-    });
+        Err(error) => {
+            return json_response(
+                500,
+                err(&format!("failed to open paged vector cursor: {error}")),
+            );
+        }
+    }
 
     if vectors.is_empty() {
         return json_response(400, err("no vectors found in collection"));
@@ -207,4 +254,66 @@ fn err(msg: &str) -> JsonValue {
     obj.insert("ok".to_string(), JsonValue::Bool(false));
     obj.insert("error".to_string(), JsonValue::String(msg.to_string()));
     JsonValue::Object(obj)
+}
+
+#[cfg(test)]
+mod b50_tests {
+    use super::*;
+    use crate::api::RedDBOptions;
+
+    #[test]
+    fn b50_vector_cluster_preserves_cold_vectors_and_linked_row_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b50_cluster.rdb");
+        let open_opts = || {
+            let mut opts = RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
+            opts.bounded_disk_residency = true;
+            opts
+        };
+
+        {
+            let rt = RedDBRuntime::with_options(open_opts()).expect("open");
+            for sql in [
+                "CREATE VECTOR cluster_vecs DIM 2 METRIC cosine",
+                "INSERT INTO cluster_vecs VECTOR (dense, content) VALUES ([1.0, 0.0], 'item-a') \
+                 WITH METADATA (_source_row_id=11, _source_collection='items')",
+                "INSERT INTO cluster_vecs VECTOR (dense, content) VALUES ([0.8, 0.6], 'item-b') \
+                 WITH METADATA (_source_row_id=42, _source_collection='items')",
+            ] {
+                rt.execute_query(sql).expect(sql);
+            }
+            rt.checkpoint().expect("checkpoint");
+        }
+
+        let rt = RedDBRuntime::with_options(open_opts()).expect("reopen");
+        assert!(
+            rt.db()
+                .store()
+                .get_collection("cluster_vecs")
+                .expect("collection")
+                .has_backing(),
+            "cluster_vecs must be cold-backed after reopen"
+        );
+
+        let body = br#"{"collection":"cluster_vecs","algorithm":"kmeans","k":2}"#.to_vec();
+        let resp = handle_vector_cluster(&rt, body);
+        assert_eq!(resp.status, 200, "cold vector cluster must return 200");
+        let json: JsonValue = json_from_slice(&resp.body).expect("valid cluster json");
+        assert_eq!(
+            json.get("total_vectors").and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+        let assignments = json
+            .get("assignments")
+            .and_then(|v| v.as_array())
+            .expect("assignments array");
+        assert!(
+            assignments.iter().any(|a| {
+                a.get("content").and_then(|v| v.as_str()) == Some("item-b")
+                    && a.get("linked_row_id").and_then(|v| v.as_f64()) == Some(42.0)
+                    && a.get("linked_row_collection").and_then(|v| v.as_str()) == Some("items")
+            }),
+            "cold vector cluster must preserve linked_row metadata from paged backing: {json}"
+        );
+    }
 }

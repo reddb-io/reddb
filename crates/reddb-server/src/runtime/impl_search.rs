@@ -726,19 +726,54 @@ impl RedDBRuntime {
         let rls_enabled = self.is_rls_enabled(collection);
         let mut rls_cache = HashMap::new();
 
-        let vectors: Vec<(u64, Vec<f32>)> = manager
-            .scan(snapshot.as_ref(), |_| true)
-            .into_iter()
-            .filter(|entity| {
-                !rls_enabled || self.search_entity_rls_allowed(collection, entity, &mut rls_cache)
-            })
-            .filter_map(|entity| match &entity.data {
-                EntityData::Vector(data) if !data.dense.is_empty() => {
-                    Some((entity.id.raw(), data.dense.clone()))
+        let cold_cursor = {
+            let _publication = store.vault_publication_lock.lock();
+            manager.try_paged_entity_cursor(snapshot.clone())?
+        };
+        let mut vectors: Vec<(u64, Vec<f32>)> = Vec::new();
+        if let Some(cursor) = cold_cursor {
+            for record in cursor {
+                let (entity, metadata) = record?;
+                if (snapshot.is_none() && entity.xmax != 0)
+                    || !crate::runtime::impl_core::entity_visible_with_context(
+                        snapshot.as_ref(),
+                        &entity,
+                    )
+                {
+                    continue;
                 }
-                _ => None,
-            })
-            .collect();
+                if rls_enabled
+                    && !self.search_entity_rls_allowed_with_metadata(
+                        collection,
+                        &entity,
+                        Some(metadata.as_ref()),
+                        &mut rls_cache,
+                    )
+                {
+                    continue;
+                }
+                if let EntityData::Vector(data) = &entity.data {
+                    if !data.dense.is_empty() {
+                        vectors.push((entity.id.raw(), data.dense.clone()));
+                    }
+                }
+            }
+        } else {
+            vectors = manager
+                .scan(snapshot.as_ref(), |_| true)
+                .into_iter()
+                .filter(|entity| {
+                    !rls_enabled
+                        || self.search_entity_rls_allowed(collection, entity, &mut rls_cache)
+                })
+                .filter_map(|entity| match &entity.data {
+                    EntityData::Vector(data) if !data.dense.is_empty() => {
+                        Some((entity.id.raw(), data.dense.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
 
         if vectors.is_empty() {
             return Err(RedDBError::Query(format!(
@@ -1101,11 +1136,21 @@ impl RedDBRuntime {
         entity: &UnifiedEntity,
         rls_cache: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     ) -> bool {
+        self.search_entity_rls_allowed_with_metadata(collection, entity, None, rls_cache)
+    }
+
+    pub(crate) fn search_entity_rls_allowed_with_metadata(
+        &self,
+        collection: &str,
+        entity: &UnifiedEntity,
+        preloaded_metadata: Option<Option<&crate::storage::Metadata>>,
+        rls_cache: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
+    ) -> bool {
         use crate::runtime::impl_core::{rls_policy_filter, rls_policy_filter_for_kind};
         use crate::storage::unified::entity::EntityKind;
         use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
 
-        // RLS gate â€” only evaluate when the table has it enabled.
+        // RLS gate — only evaluate when the table has it enabled.
         if !self.is_rls_enabled(collection) {
             return true;
         }
@@ -1118,7 +1163,7 @@ impl RedDBRuntime {
             rls_policy_filter_for_kind(self, collection, PolicyAction::Select, kind)
         });
         let Some(filter) = filter else {
-            // RLS on but no policy matches this role/action â‡’ deny.
+            // RLS on but no policy matches this role/action → deny.
             return false;
         };
         if matches!(entity.kind, EntityKind::Vector { .. }) {
@@ -1129,14 +1174,27 @@ impl RedDBRuntime {
             else {
                 return false;
             };
-            let metadata = self
-                .inner
-                .db
-                .snapshot()
-                .store()
-                .get_metadata(collection, entity.id)
-                .unwrap_or_default();
-            let metadata = crate::application::entity::metadata_to_json(&metadata);
+            let loaded_metadata;
+            let metadata_ref = match preloaded_metadata {
+                Some(Some(metadata)) => metadata,
+                Some(None) => {
+                    loaded_metadata = crate::storage::Metadata::default();
+                    &loaded_metadata
+                }
+                None => {
+                    loaded_metadata = self
+                        .inner
+                        .db
+                        .snapshot()
+                        .store()
+                        .try_get_metadata(collection, entity.id, usize::MAX)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    &loaded_metadata
+                }
+            };
+            let metadata = crate::application::entity::metadata_to_json(metadata_ref);
             record.set("metadata", Value::Json(metadata.to_string().into_bytes()));
             return super::join_filter::evaluate_runtime_filter_with_db(
                 Some(&self.inner.db.snapshot()),
