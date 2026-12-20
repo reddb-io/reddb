@@ -2247,6 +2247,16 @@ impl RedDBRuntime {
         }
 
         if inserted_count > 0 {
+            if matches!(query.entity_type, InsertEntityType::Row) {
+                self.record_custom_table_fields(&query.table, &query.columns);
+                if let Some(OnConflictAction::DoUpdate { assignments, .. }) =
+                    query.on_conflict.as_ref().map(|clause| &clause.action)
+                {
+                    let conflict_cols: Vec<String> =
+                        assignments.iter().map(|(col, _)| col.clone()).collect();
+                    self.record_custom_table_fields(&query.table, &conflict_cols);
+                }
+            }
             self.note_table_write(&query.table);
         }
 
@@ -2260,6 +2270,74 @@ impl RedDBRuntime {
             result.result = returning;
         }
         Ok(result)
+    }
+
+    /// Persist newly observed undeclared custom fields on `FLEXIBLE`
+    /// (`SchemaMode::SemiStructured`) tables so sparse custom-field predicates
+    /// (`WHERE custom_col + 1 > 10`) evaluate missing fields to `NULL` even
+    /// after a paged checkpoint and cold reopen, while keeping genuine typos
+    /// rejecting with `unknown column`.
+    ///
+    /// Zero overhead on strict tables, homogeneous/declared-only writes, and
+    /// repeat writes of already-observed custom fields.
+    pub(crate) fn record_custom_table_fields(&self, table: &str, columns: &[String]) {
+        if columns.is_empty() || table.starts_with("red.") {
+            return;
+        }
+        let db = self.inner.db.snapshot();
+        let Some(contract) = db.collection_contract_arc(table) else {
+            return;
+        };
+        if !contract.declared_model.is_table()
+            || contract.schema_mode != crate::catalog::SchemaMode::SemiStructured
+            || contract.declared_columns.is_empty()
+        {
+            return;
+        }
+        let custom_cols: Vec<String> = columns
+            .iter()
+            .filter(|col| {
+                !col.starts_with('_')
+                    && resolve_sql_ttl_metadata_key(col).is_none()
+                    && !contract
+                        .declared_columns
+                        .iter()
+                        .any(|declared| declared.name == **col)
+            })
+            .cloned()
+            .collect();
+        if custom_cols.is_empty() {
+            return;
+        }
+        let store = db.store();
+        let Some(manager) = store.get_collection(table) else {
+            return;
+        };
+        manager.register_observed_row_fields(custom_cols.iter().cloned());
+        if !manager.mark_custom_fields_persisted(&custom_cols) {
+            return;
+        }
+        let config_key = format!("table_custom_fields.{table}");
+        let mut merged: std::collections::BTreeSet<String> = manager
+            .persisted_custom_fields_snapshot()
+            .into_iter()
+            .collect();
+        if let Ok(Some(Value::Array(existing))) = store.try_get_storage_metadata(&config_key) {
+            for item in existing {
+                if let Value::Text(name) = item {
+                    merged.insert(name.to_string());
+                }
+            }
+        }
+        // Keep only undeclared custom fields in the durable metadata entry.
+        merged.retain(|name| {
+            !contract
+                .declared_columns
+                .iter()
+                .any(|declared| declared.name == *name)
+        });
+        let array = Value::Array(merged.into_iter().map(Value::text).collect());
+        let _ = store.try_set_storage_metadata_value(&config_key, array);
     }
 
     pub(crate) fn validate_insert_conflict_select(
@@ -3416,6 +3494,9 @@ impl RedDBRuntime {
         drop(reservations);
 
         if affected > 0 {
+            if query.target == UpdateTarget::Rows {
+                self.record_custom_table_fields(&query.table, &compiled_plan.row_modified_columns);
+            }
             let native_row_update = query.target == UpdateTarget::Rows
                 && published_mutations
                     .iter()
@@ -3658,6 +3739,9 @@ impl RedDBRuntime {
         persistence?;
 
         if affected > 0 {
+            if query.target == UpdateTarget::Rows {
+                self.record_custom_table_fields(&query.table, &compiled_plan.row_modified_columns);
+            }
             let native_row_update = query.target == UpdateTarget::Rows
                 && published_mutations
                     .iter()

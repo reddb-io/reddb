@@ -58,7 +58,9 @@ pub fn collection_contract_from_create_table(
         description: query.description.clone(),
         description_generated: false,
         declared_model: super::CollectionModel::TABLE,
-        schema_mode: super::SchemaMode::SemiStructured,
+        schema_mode: query
+            .schema_mode
+            .unwrap_or(super::SchemaMode::SemiStructured),
         origin: super::ContractOrigin::Explicit,
         version: 1,
         created_at_unix_ms: now,

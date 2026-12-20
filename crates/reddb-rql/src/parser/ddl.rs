@@ -85,6 +85,7 @@ impl<'a> Parser<'a> {
             vault_own_master_key: false,
             ai_policy: None,
             durability: None,
+            schema_mode: None,
         }))
     }
 
@@ -261,6 +262,23 @@ impl<'a> Parser<'a> {
         let mut ai_policy = reddb_types::catalog::AiPolicy::default();
         let mut description = None;
         let mut durability: Option<String> = None;
+        let mut schema_mode: Option<reddb_types::catalog::SchemaMode> = None;
+
+        // Accept `CREATE TABLE t (...) FLEXIBLE [WITH (...)]` and
+        // `CREATE TABLE t (...) STRICT [WITH (...)]` before `WITH`.
+        if as_select.is_none() {
+            if self.consume_ident_ci("FLEXIBLE")? {
+                self.assign_schema_mode(
+                    &mut schema_mode,
+                    reddb_types::catalog::SchemaMode::SemiStructured,
+                )?;
+            } else if self.consume_ident_ci("STRICT")? {
+                self.assign_schema_mode(
+                    &mut schema_mode,
+                    reddb_types::catalog::SchemaMode::Strict,
+                )?;
+            }
+        }
 
         while as_select.is_none() && self.consume(&Token::With)? {
             if self.consume_ident_ci("EVENTS")? {
@@ -344,6 +362,26 @@ impl<'a> Parser<'a> {
                 } else if self.consume_ident_ci("DURABILITY")? {
                     let _ = self.consume(&Token::Eq)?;
                     durability = Some(self.parse_durability_option()?);
+                } else if self.consume_ident_ci("FLEXIBLE")? {
+                    let on = self.parse_bool_assign()?;
+                    let mode = if on {
+                        reddb_types::catalog::SchemaMode::SemiStructured
+                    } else {
+                        reddb_types::catalog::SchemaMode::Strict
+                    };
+                    self.assign_schema_mode(&mut schema_mode, mode)?;
+                } else if self.consume_ident_ci("STRICT")? {
+                    let on = self.parse_bool_assign()?;
+                    let mode = if on {
+                        reddb_types::catalog::SchemaMode::Strict
+                    } else {
+                        reddb_types::catalog::SchemaMode::SemiStructured
+                    };
+                    self.assign_schema_mode(&mut schema_mode, mode)?;
+                } else if self.consume_ident_ci("SCHEMA_MODE")? {
+                    let _ = self.consume(&Token::Eq)?;
+                    let mode = self.parse_schema_mode_option()?;
+                    self.assign_schema_mode(&mut schema_mode, mode)?;
                 } else {
                     default_ttl_ms = self.parse_create_table_ttl_clause()?;
                 }
@@ -381,44 +419,47 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Shorthand: trailing `APPEND ONLY` keyword pair (PG / ClickHouse
-        // style). Accepted after partition spec / tenant spec / or on
-        // its own. `WITH (append_only = true)` is the other form and
-        // handled above.
-        if !append_only && self.consume_ident_ci("APPEND")? {
-            if !self.consume_ident_ci("ONLY")? {
-                return Err(ParseError::expected(
-                    vec!["ONLY"],
-                    self.peek(),
-                    self.position(),
-                ));
+        // Trailing table-level modifiers accepted in any order after column /
+        // WITH / PARTITION BY clauses:
+        // - `APPEND ONLY` (PG / ClickHouse style)
+        // - `FLEXIBLE` / `STRICT` (RedDB / SurrealDB / SQLite style)
+        // - `TENANT BY (col | root.sub.path)`
+        loop {
+            if !append_only && self.consume_ident_ci("APPEND")? {
+                if !self.consume_ident_ci("ONLY")? {
+                    return Err(ParseError::expected(
+                        vec!["ONLY"],
+                        self.peek(),
+                        self.position(),
+                    ));
+                }
+                append_only = true;
+            } else if as_select.is_none() && self.consume_ident_ci("FLEXIBLE")? {
+                self.assign_schema_mode(
+                    &mut schema_mode,
+                    reddb_types::catalog::SchemaMode::SemiStructured,
+                )?;
+            } else if as_select.is_none() && self.consume_ident_ci("STRICT")? {
+                self.assign_schema_mode(
+                    &mut schema_mode,
+                    reddb_types::catalog::SchemaMode::Strict,
+                )?;
+            } else if tenant_by.is_none() && self.consume_ident_ci("TENANT")? {
+                self.expect(Token::By)?;
+                self.expect(Token::LParen)?;
+                // Allow keyword-idents (`metadata`, `type`, `data`) as
+                // column names — SQL treats them as bare identifiers in
+                // this context.
+                let mut path = self.expect_ident_or_keyword()?;
+                while self.consume(&Token::Dot)? {
+                    let next = self.expect_ident_or_keyword()?;
+                    path = format!("{path}.{next}");
+                }
+                self.expect(Token::RParen)?;
+                tenant_by = Some(path);
+            } else {
+                break;
             }
-            append_only = true;
-        }
-
-        // Shorthand: `TENANT BY (col)` or `TENANT BY (root.sub.path)`
-        // trailing clause (after partition spec if both are used).
-        //
-        // Dotted paths let non-table models declare tenancy over their
-        // natural nested structures — `metadata.tenant` for vectors,
-        // `payload.tenant` for queue messages, `tags.cluster` for
-        // timeseries, `properties.org` for graphs. The read-path
-        // resolver already navigates these paths via
-        // `resolve_runtime_document_path`; here we just store the
-        // dotted string and let the policy evaluator do the rest.
-        if tenant_by.is_none() && self.consume_ident_ci("TENANT")? {
-            self.expect(Token::By)?;
-            self.expect(Token::LParen)?;
-            // Allow keyword-idents (`metadata`, `type`, `data`) as
-            // column names — SQL treats them as bare identifiers in
-            // this context.
-            let mut path = self.expect_ident_or_keyword()?;
-            while self.consume(&Token::Dot)? {
-                let next = self.expect_ident_or_keyword()?;
-                path = format!("{path}.{next}");
-            }
-            self.expect(Token::RParen)?;
-            tenant_by = Some(path);
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
@@ -444,7 +485,53 @@ impl<'a> Parser<'a> {
             vault_own_master_key: false,
             ai_policy: (!ai_policy.is_empty()).then_some(ai_policy),
             durability,
+            schema_mode,
         }))
+    }
+
+    fn assign_schema_mode(
+        &self,
+        slot: &mut Option<reddb_types::catalog::SchemaMode>,
+        next: reddb_types::catalog::SchemaMode,
+    ) -> Result<(), ParseError> {
+        if let Some(existing) = *slot {
+            if existing != next {
+                return Err(ParseError::new(
+                    format!(
+                        "conflicting schema mode clauses: '{}' vs '{}'",
+                        existing.as_str(),
+                        next.as_str()
+                    ),
+                    self.position(),
+                ));
+            }
+        }
+        *slot = Some(next);
+        Ok(())
+    }
+
+    fn parse_schema_mode_option(&mut self) -> Result<reddb_types::catalog::SchemaMode, ParseError> {
+        let raw = if matches!(self.peek(), Token::String(_)) {
+            match self.parse_literal_value()? {
+                Value::Text(s) => s.to_string(),
+                other => {
+                    return Err(ParseError::new(
+                        format!("schema_mode expects a mode string, got {other:?}"),
+                        self.position(),
+                    ));
+                }
+            }
+        } else {
+            self.expect_ident_or_keyword()?
+        };
+        reddb_types::catalog::SchemaMode::from_sql_name(&raw).ok_or_else(|| {
+            ParseError::new(
+                format!(
+                    "invalid schema_mode '{raw}': expected strict, flexible, semi_structured, or dynamic"
+                ),
+                self.position(),
+            )
+        })
     }
 
     fn parse_durability_option(&mut self) -> Result<String, ParseError> {
@@ -638,6 +725,7 @@ impl<'a> Parser<'a> {
             vault_own_master_key,
             ai_policy: None,
             durability: None,
+            schema_mode: None,
         }))
     }
 
@@ -1236,6 +1324,25 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("APPEND_ONLY")? {
                 let on = self.parse_bool_assign()?;
                 Ok(AlterOperation::SetAppendOnly(on))
+            } else if self.consume_ident_ci("FLEXIBLE")? {
+                let on = self.parse_bool_assign()?;
+                Ok(AlterOperation::SetSchemaMode(if on {
+                    reddb_types::catalog::SchemaMode::SemiStructured
+                } else {
+                    reddb_types::catalog::SchemaMode::Strict
+                }))
+            } else if self.consume_ident_ci("STRICT")? {
+                let on = self.parse_bool_assign()?;
+                Ok(AlterOperation::SetSchemaMode(if on {
+                    reddb_types::catalog::SchemaMode::Strict
+                } else {
+                    reddb_types::catalog::SchemaMode::SemiStructured
+                }))
+            } else if self.consume_ident_ci("SCHEMA_MODE")? {
+                let _ = self.consume(&Token::Eq)?;
+                Ok(AlterOperation::SetSchemaMode(
+                    self.parse_schema_mode_option()?,
+                ))
             } else if self.consume_ident_ci("VERSIONED")? {
                 let on = self.parse_bool_assign()?;
                 Ok(AlterOperation::SetVersioned(on))
@@ -1255,7 +1362,15 @@ impl<'a> Parser<'a> {
                 })
             } else {
                 Err(ParseError::expected(
-                    vec!["DESCRIPTION", "APPEND_ONLY", "VERSIONED", "RETENTION"],
+                    vec![
+                        "DESCRIPTION",
+                        "APPEND_ONLY",
+                        "FLEXIBLE",
+                        "STRICT",
+                        "SCHEMA_MODE",
+                        "VERSIONED",
+                        "RETENTION",
+                    ],
                     self.peek(),
                     self.position(),
                 ))
@@ -2932,5 +3047,105 @@ mod tests {
             "SELECT CAST(title AS VARCHAR(255)), score::double precision, published_at::timestamp(0) without time zone FROM laravel_posts"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn parse_create_and_alter_table_schema_mode_clauses() {
+        use reddb_types::catalog::SchemaMode;
+
+        let parse_create = |sql: &str| match crate::parser::parse(sql).expect(sql).query {
+            QueryExpr::CreateTable(t) => t,
+            other => panic!("expected CreateTable for {sql}, got {other:?}"),
+        };
+
+        assert_eq!(parse_create("CREATE TABLE t (id INT)").schema_mode, None);
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) FLEXIBLE").schema_mode,
+            Some(SchemaMode::SemiStructured)
+        );
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) STRICT").schema_mode,
+            Some(SchemaMode::Strict)
+        );
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) WITH (flexible = true)").schema_mode,
+            Some(SchemaMode::SemiStructured)
+        );
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) WITH (flexible = false)").schema_mode,
+            Some(SchemaMode::Strict)
+        );
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) WITH (strict = true)").schema_mode,
+            Some(SchemaMode::Strict)
+        );
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) WITH (strict = false)").schema_mode,
+            Some(SchemaMode::SemiStructured)
+        );
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) WITH (schema_mode = 'dynamic')").schema_mode,
+            Some(SchemaMode::Dynamic)
+        );
+        assert_eq!(
+            parse_create("CREATE TABLE t (id INT) WITH (schema_mode = STRICT)").schema_mode,
+            Some(SchemaMode::Strict)
+        );
+        let combined = parse_create(
+            "CREATE TABLE t (id INT, org TEXT) FLEXIBLE WITH (timestamps = true) APPEND ONLY TENANT BY (org)",
+        );
+        assert_eq!(combined.schema_mode, Some(SchemaMode::SemiStructured));
+        assert!(combined.timestamps);
+        assert!(combined.append_only);
+        assert_eq!(combined.tenant_by.as_deref(), Some("org"));
+
+        let combined_trailing =
+            parse_create("CREATE TABLE t (id INT, org TEXT) APPEND ONLY STRICT TENANT BY (org)");
+        assert_eq!(combined_trailing.schema_mode, Some(SchemaMode::Strict));
+        assert!(combined_trailing.append_only);
+        assert_eq!(combined_trailing.tenant_by.as_deref(), Some("org"));
+
+        // Conflicting / unknown schema modes fail cleanly.
+        assert!(crate::parser::parse(
+            "CREATE TABLE t (id INT) WITH (strict = true, flexible = true)"
+        )
+        .is_err());
+        assert!(
+            crate::parser::parse("CREATE TABLE t (id INT) WITH (strict = true) FLEXIBLE").is_err()
+        );
+        assert!(
+            crate::parser::parse("CREATE TABLE t (id INT) WITH (schema_mode = 'bogus')").is_err()
+        );
+
+        // ALTER TABLE SET FLEXIBLE / STRICT / SCHEMA_MODE.
+        let QueryExpr::AlterTable(alter) = crate::parser::parse(
+            "ALTER TABLE t SET FLEXIBLE = true, SET STRICT = true, SET FLEXIBLE = false, SET SCHEMA_MODE = 'dynamic', SET SCHEMA_MODE = semi_structured",
+        )
+        .expect("alter schema_mode")
+        .query
+        else {
+            panic!("expected AlterTable");
+        };
+        assert_eq!(alter.operations.len(), 5);
+        assert!(matches!(
+            alter.operations[0],
+            AlterOperation::SetSchemaMode(SchemaMode::SemiStructured)
+        ));
+        assert!(matches!(
+            alter.operations[1],
+            AlterOperation::SetSchemaMode(SchemaMode::Strict)
+        ));
+        assert!(matches!(
+            alter.operations[2],
+            AlterOperation::SetSchemaMode(SchemaMode::Strict)
+        ));
+        assert!(matches!(
+            alter.operations[3],
+            AlterOperation::SetSchemaMode(SchemaMode::Dynamic)
+        ));
+        assert!(matches!(
+            alter.operations[4],
+            AlterOperation::SetSchemaMode(SchemaMode::SemiStructured)
+        ));
     }
 }

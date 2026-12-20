@@ -24,13 +24,6 @@ pub struct AnalyticalStorageConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchemaMode {
-    Strict,
-    SemiStructured,
-    Dynamic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContractOrigin {
     Explicit,
     Implicit,

@@ -86,14 +86,51 @@ impl RecordRow<'_> {
             self.table_alias,
             secret_input,
             |collection, column| {
-                self.db
-                    .and_then(|db| db.collection_contract_arc(collection))
-                    .is_some_and(|contract| {
-                        contract
-                            .declared_columns
-                            .iter()
-                            .any(|declared| declared.name == column && !declared.not_null)
-                    })
+                let Some(db) = self.db else {
+                    return false;
+                };
+                let Some(contract) = db.collection_contract_arc(collection) else {
+                    return false;
+                };
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter()
+                    .find(|declared| declared.name == column)
+                {
+                    return !declared.not_null;
+                }
+                match contract.schema_mode {
+                    crate::catalog::SchemaMode::Strict => false,
+                    crate::catalog::SchemaMode::Dynamic => true,
+                    crate::catalog::SchemaMode::SemiStructured => {
+                        let store = db.store();
+                        let Some(manager) = store.get_collection(collection) else {
+                            return false;
+                        };
+                        if manager.has_observed_row_field(column) {
+                            return true;
+                        }
+                        if manager.try_mark_custom_fields_hydrated() {
+                            if let Ok(Some(Value::Array(items))) = store.try_get_storage_metadata(
+                                &format!("table_custom_fields.{collection}"),
+                            ) {
+                                let fields: Vec<String> = items
+                                    .into_iter()
+                                    .filter_map(|v| match v {
+                                        Value::Text(name) => Some(name.to_string()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if !fields.is_empty() {
+                                    manager.mark_custom_fields_persisted(&fields);
+                                    manager.register_observed_row_fields(fields);
+                                    return manager.has_observed_row_field(column);
+                                }
+                            }
+                        }
+                        false
+                    }
+                }
             },
         )
     }
