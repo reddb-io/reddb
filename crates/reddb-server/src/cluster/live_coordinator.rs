@@ -141,6 +141,210 @@ thread_local! {
     /// the current range and records exact entity IDs for range-isolated CDC.
     static CLUSTER_RANGE_WRITE_SCOPE: RefCell<Option<ClusterRangeWriteScope>> =
         const { RefCell::new(None) };
+    /// Active cluster scatter-read ownership filter (`B-81b`).
+    /// Installed around local scatter legs so `query_exec::table` filters
+    /// matched visible entities directly against this node's owned hash-slot
+    /// spans without mutating `TableQuery` projections (preserving HASH/BTREE
+    /// index plans and never exposing private shard columns like `body`).
+    static CLUSTER_SCATTER_READ_SCOPE: RefCell<Option<ClusterScatterReadScope>> =
+        const { RefCell::new(None) };
+
+    #[cfg(test)]
+    static LAST_CLUSTER_SCATTER_READ_OUTCOME: Cell<ClusterScatterReadOutcome> =
+        const { Cell::new(ClusterScatterReadOutcome::EMPTY) };
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClusterScatterReadOutcome {
+    pub(crate) enforced: bool,
+    pub(crate) saw_missing_key: bool,
+    pub(crate) hash_index_probes: u64,
+    pub(crate) sorted_index_probes: u64,
+    pub(crate) entities_checked: u64,
+    pub(crate) entities_accepted: u64,
+}
+
+impl ClusterScatterReadOutcome {
+    #[cfg(test)]
+    const EMPTY: Self = Self {
+        enforced: false,
+        saw_missing_key: false,
+        hash_index_probes: 0,
+        sorted_index_probes: 0,
+        entities_checked: 0,
+        entities_accepted: 0,
+    };
+}
+
+struct ClusterScatterReadScope {
+    collection: String,
+    shard_col: String,
+    time_bucket_ns: Option<u64>,
+    optional_vector_content: bool,
+    owned_spans: Vec<(u16, u16)>,
+    enforced: bool,
+    saw_missing_key: bool,
+    hash_index_probes: u64,
+    sorted_index_probes: u64,
+    entities_checked: u64,
+    entities_accepted: u64,
+}
+
+struct ClusterScatterReadScopeGuard {
+    prev: Option<ClusterScatterReadScope>,
+}
+
+impl ClusterScatterReadScopeGuard {
+    fn enter(
+        collection: String,
+        shard_col: String,
+        time_bucket_ns: Option<u64>,
+        optional_vector_content: bool,
+        owned_spans: Vec<(u16, u16)>,
+    ) -> Self {
+        let scope = ClusterScatterReadScope {
+            collection,
+            shard_col,
+            time_bucket_ns,
+            optional_vector_content,
+            owned_spans,
+            enforced: false,
+            saw_missing_key: false,
+            hash_index_probes: 0,
+            sorted_index_probes: 0,
+            entities_checked: 0,
+            entities_accepted: 0,
+        };
+        let prev = CLUSTER_SCATTER_READ_SCOPE.with(|cell| cell.borrow_mut().replace(scope));
+        Self { prev }
+    }
+
+    fn take_outcome(&self) -> ClusterScatterReadOutcome {
+        CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|scope| ClusterScatterReadOutcome {
+                    enforced: scope.enforced,
+                    saw_missing_key: scope.saw_missing_key,
+                    hash_index_probes: scope.hash_index_probes,
+                    sorted_index_probes: scope.sorted_index_probes,
+                    entities_checked: scope.entities_checked,
+                    entities_accepted: scope.entities_accepted,
+                })
+                .unwrap_or_default()
+        })
+    }
+}
+
+impl Drop for ClusterScatterReadScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Returns `true` when the current thread is executing a private-shard-key
+/// cluster scatter-read leg on `table` (`B-81b`).
+pub(crate) fn is_cluster_scatter_read_scoped(table: &str) -> bool {
+    CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|scope| scope.collection == table)
+    })
+}
+
+/// Reset per-attempt enforcement tracking at the start of a table execution
+/// pass so retries (e.g. optimistic index fallback) never inherit stale flags.
+pub(crate) fn reset_cluster_scatter_read_attempt(table: &str) {
+    CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+        if let Some(scope) = cell.borrow_mut().as_mut() {
+            if scope.collection == table {
+                scope.enforced = false;
+                scope.saw_missing_key = false;
+            }
+        }
+    });
+}
+
+/// Evaluate whether `entity` belongs to one of the local node's owned hash
+/// ranges for the active cluster scatter-read scope (`B-81b`). Must be called
+/// on the visible, hydrated, UNMASKED entity so masking policies never alter
+/// shard-key extraction.
+pub(crate) fn cluster_scatter_read_accepts_entity(
+    table: &str,
+    entity: &crate::storage::UnifiedEntity,
+    fallback_schema: Option<&[String]>,
+) -> bool {
+    CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(scope) = borrow.as_mut() else {
+            return true;
+        };
+        if scope.collection != table {
+            return true;
+        }
+        scope.entities_checked = scope.entities_checked.saturating_add(1);
+        let Some(key_bytes) = extract_scatter_entity_shard_key(
+            entity,
+            &scope.shard_col,
+            scope.time_bucket_ns,
+            scope.optional_vector_content,
+            fallback_schema,
+        ) else {
+            scope.saw_missing_key = true;
+            return false;
+        };
+        let slot = hash_shard_key_to_slot(&key_bytes).value();
+        let owned = scope
+            .owned_spans
+            .iter()
+            .any(|&(start, end)| slot >= start && slot < end);
+        if owned {
+            scope.entities_accepted = scope.entities_accepted.saturating_add(1);
+        }
+        owned
+    })
+}
+
+/// Record that `query_exec::table` enforced cluster range ownership for the
+/// current scatter-read pass on `table`.
+pub(crate) fn mark_cluster_scatter_read_enforced(table: &str) {
+    CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+        if let Some(scope) = cell.borrow_mut().as_mut() {
+            if scope.collection == table {
+                scope.enforced = true;
+            }
+        }
+    });
+}
+
+/// Record that a HASH index probe executed on the current scatter-read pass.
+pub(crate) fn record_cluster_scatter_read_hash_probe(table: &str) {
+    CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+        if let Some(scope) = cell.borrow_mut().as_mut() {
+            if scope.collection == table {
+                scope.hash_index_probes = scope.hash_index_probes.saturating_add(1);
+            }
+        }
+    });
+}
+
+/// Record that a sorted (BTREE) index probe executed on the current scatter-read pass.
+pub(crate) fn record_cluster_scatter_read_sorted_probe(table: &str) {
+    CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
+        if let Some(scope) = cell.borrow_mut().as_mut() {
+            if scope.collection == table {
+                scope.sorted_index_probes = scope.sorted_index_probes.saturating_add(1);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn take_last_cluster_scatter_read_outcome() -> ClusterScatterReadOutcome {
+    LAST_CLUSTER_SCATTER_READ_OUTCOME.with(|cell| cell.replace(ClusterScatterReadOutcome::EMPTY))
 }
 
 struct ClusterRangeWriteScope {
@@ -9058,58 +9262,138 @@ impl LiveClusterCoordinator {
                 encode_partial_agg_result(sql, spec, &partials)
             } else {
                 let source = scatter_shard_field(&shard_col);
-                let mut local = parsed_tq.clone();
-                let hidden = local
-                    .as_mut()
-                    .and_then(|tq| project_shard_field(tq, source));
-                let key = hidden.as_deref().unwrap_or(source);
-                let mut raw = if let Some(mut tq) =
-                    local.filter(|q| hidden.is_some() || q.limit.is_some() || q.offset.is_some())
-                {
-                    // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
-                    // rows so surviving owned rows are never prematurely truncated.
-                    tq.limit = None;
-                    tq.offset = None;
-                    runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?
+                let can_use_private_scatter_scope = parsed_tq.as_ref().is_some_and(|tq| {
+                    !tq.distinct
+                        && tq.distinct_on.is_empty()
+                        && tq.group_by.is_empty()
+                        && tq.group_by_exprs.is_empty()
+                        && tq.sessionize.is_none()
+                        && tq.grouping_sets.is_empty()
+                        && matches!(tq.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+                        && tq.table == coll_name
+                });
+                let private_scoped_result = if can_use_private_scatter_scope {
+                    if let Some(owned_spans) = self.owned_hash_spans_for(coll_id) {
+                        let optional_vector_content =
+                            shard_col == "content"
+                                && runtime.db().collection_contract_arc(coll_name).is_some_and(
+                                    |c| c.declared_model == crate::catalog::CollectionModel::Vector,
+                                );
+                        let mut local_tq = parsed_tq
+                            .as_ref()
+                            .expect("can_use_private_scatter_scope implies parsed_tq")
+                            .clone();
+                        // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
+                        // rows so surviving owned rows are never prematurely truncated.
+                        local_tq.limit = None;
+                        local_tq.offset = None;
+                        let scope_guard = ClusterScatterReadScopeGuard::enter(
+                            coll_name.to_string(),
+                            shard_col.clone(),
+                            time_bucket_ns,
+                            optional_vector_content,
+                            owned_spans,
+                        );
+                        let raw =
+                            runtime.execute_prepared_query(sql, QueryExpr::Table(local_tq))?;
+                        let outcome = scope_guard.take_outcome();
+                        drop(scope_guard);
+                        #[cfg(test)]
+                        LAST_CLUSTER_SCATTER_READ_OUTCOME.with(|cell| cell.set(outcome));
+                        if outcome.enforced {
+                            if outcome.saw_missing_key {
+                                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                            }
+                            let needs_explicit_key =
+                                generation.pending && !self.only_displaced_installs(coll_id);
+                            if needs_explicit_key
+                                || generation != self.collection_read_generation(coll_name)
+                            {
+                                let projects_key = parsed_tq.as_ref().is_some_and(|tq| {
+                                    tq.select_items.iter().any(|item| match item {
+                                        SelectItem::Wildcard => true,
+                                        SelectItem::Expr {
+                                            expr: Expr::Column { field, .. },
+                                            alias: None,
+                                        } => field_ref_matches(field, source),
+                                        _ => false,
+                                    })
+                                });
+                                if !projects_key {
+                                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                                }
+                            }
+                            let mut raw = raw;
+                            raw.result.pre_serialized_json = None;
+                            Some(raw)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 } else {
-                    runtime.execute_query_with_params(sql, params)?
+                    None
                 };
-                // A projection can omit (or alias another column as) the shard
-                // key. During a reset we must prove every row belongs to us.
-                let needs_explicit_key = generation.pending
-                    && (hidden.is_none() || !self.only_displaced_installs(coll_id));
-                if needs_explicit_key || generation != self.collection_read_generation(coll_name) {
-                    let projects_key = parsed_tq.as_ref().is_some_and(|tq| {
-                        tq.select_items.iter().any(|item| match item {
-                            SelectItem::Wildcard => true,
-                            SelectItem::Expr {
-                                expr: Expr::Column { field, .. },
-                                alias: None,
-                            } => field_ref_matches(field, source),
-                            _ => false,
-                        })
-                    });
-                    if hidden.is_some()
-                        || !projects_key
-                        || raw.result.records.iter().any(|r| r.get(key).is_none())
+
+                if let Some(raw) = private_scoped_result {
+                    raw
+                } else {
+                    let mut local = parsed_tq.clone();
+                    let hidden = local
+                        .as_mut()
+                        .and_then(|tq| project_shard_field(tq, source));
+                    let key = hidden.as_deref().unwrap_or(source);
+                    let mut raw = if let Some(mut tq) = local
+                        .filter(|q| hidden.is_some() || q.limit.is_some() || q.offset.is_some())
                     {
-                        return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
+                        // rows so surviving owned rows are never prematurely truncated.
+                        tq.limit = None;
+                        tq.offset = None;
+                        runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?
+                    } else {
+                        runtime.execute_query_with_params(sql, params)?
+                    };
+                    // A projection can omit (or alias another column as) the shard
+                    // key. During a reset we must prove every row belongs to us.
+                    let needs_explicit_key = generation.pending
+                        && (hidden.is_none() || !self.only_displaced_installs(coll_id));
+                    if needs_explicit_key
+                        || generation != self.collection_read_generation(coll_name)
+                    {
+                        let projects_key = parsed_tq.as_ref().is_some_and(|tq| {
+                            tq.select_items.iter().any(|item| match item {
+                                SelectItem::Wildcard => true,
+                                SelectItem::Expr {
+                                    expr: Expr::Column { field, .. },
+                                    alias: None,
+                                } => field_ref_matches(field, source),
+                                _ => false,
+                            })
+                        });
+                        if hidden.is_some()
+                            || !projects_key
+                            || raw.result.records.iter().any(|r| r.get(key).is_none())
+                        {
+                            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                        }
                     }
-                }
-                self.filter_result_to_owned_ranges(
-                    &mut raw,
-                    coll_id,
-                    &shard_col,
-                    key,
-                    time_bucket_ns,
-                )?;
-                if let Some(hidden) = hidden {
-                    raw.result.columns.retain(|c| c != &hidden);
-                    for row in &mut raw.result.records {
-                        row.remove_column(&hidden);
+                    self.filter_result_to_owned_ranges(
+                        &mut raw,
+                        coll_id,
+                        &shard_col,
+                        key,
+                        time_bucket_ns,
+                    )?;
+                    if let Some(hidden) = hidden {
+                        raw.result.columns.retain(|c| c != &hidden);
+                        for row in &mut raw.result.records {
+                            row.remove_column(&hidden);
+                        }
                     }
+                    raw
                 }
-                raw
             };
             check_owned_ranges()?;
             self.check_read_generation(coll_name, generation)?;
@@ -9647,6 +9931,22 @@ impl LiveClusterCoordinator {
             }
         }
         Ok(groups)
+    }
+
+    fn owned_hash_spans_for(&self, coll_id: &CollectionId) -> Option<Vec<(u16, u16)>> {
+        let catalog = self.catalog.read();
+        if catalog.shard_key_mode(coll_id) != Some(ShardKeyMode::Hash) {
+            return None;
+        }
+        let mut spans: Vec<(u16, u16)> = Vec::new();
+        for range in catalog.ranges_for(coll_id) {
+            if range.role_of(&self.local_identity) == RangeRole::Owner {
+                let wire = WireRangeOwnership::from_range(range);
+                spans.push((wire.slot_start, wire.slot_end));
+            }
+        }
+        spans.sort_unstable();
+        Some(spans)
     }
 
     fn owned_hash_filter_for(
@@ -14710,6 +15010,124 @@ fn native_document_key(value: &Value) -> Vec<u8> {
         }
     }
     value_to_shard_key_bytes(&Value::Null)
+}
+
+fn extract_scatter_entity_shard_key(
+    entity: &crate::storage::UnifiedEntity,
+    shard_col: &str,
+    time_bucket_ns: Option<u64>,
+    optional_vector_content: bool,
+    fallback_schema: Option<&[String]>,
+) -> Option<Vec<u8>> {
+    match &entity.data {
+        crate::storage::EntityData::Row(row) if shard_col == DOCUMENT_SHARD_COLUMN => {
+            if let Some(val) = row_field_ci(row, "body") {
+                return Some(native_document_key(val));
+            }
+            if let Some(schema) = fallback_schema {
+                if let Some(idx) = schema.iter().position(|n| n.eq_ignore_ascii_case("body")) {
+                    if let Some(val) = row.columns.get(idx) {
+                        return Some(native_document_key(val));
+                    }
+                }
+            }
+            row.columns.first().map(native_document_key)
+        }
+        crate::storage::EntityData::Row(row) => {
+            if let Some(named) = &row.named {
+                if let Some(val) = named
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
+                    .map(|(_, v)| v)
+                {
+                    return Some(value_to_shard_key_bytes_bucketed(val, time_bucket_ns));
+                }
+            }
+            if let Some(schema) = row.schema.as_deref().map(Vec::as_slice).or(fallback_schema) {
+                if let Some(idx) = schema
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(shard_col))
+                {
+                    if let Some(val) = row.columns.get(idx) {
+                        return Some(value_to_shard_key_bytes_bucketed(val, time_bucket_ns));
+                    }
+                }
+            }
+            if shard_col.eq_ignore_ascii_case("_entity_id") || shard_col.eq_ignore_ascii_case("rid")
+            {
+                return Some(value_to_shard_key_bytes_bucketed(
+                    &Value::UnsignedInteger(entity.logical_id().raw()),
+                    time_bucket_ns,
+                ));
+            }
+            if row.named.is_none() && row.schema.is_none() && fallback_schema.is_none() {
+                return row
+                    .columns
+                    .first()
+                    .map(|v| value_to_shard_key_bytes_bucketed(v, time_bucket_ns));
+            }
+            None
+        }
+        crate::storage::EntityData::TimeSeries(point)
+            if point.tags.contains_key("__reddb_kind") =>
+        {
+            match (point.tags.get("__tenant_id"), point.tags.get("__namespace")) {
+                (Some(tenant), Some(namespace)) => Some(metrics_shard_key(tenant, namespace)),
+                _ => Some(entity.id.raw().to_be_bytes().to_vec()),
+            }
+        }
+        crate::storage::EntityData::TimeSeries(point) => {
+            if shard_col.eq_ignore_ascii_case("metric") {
+                return Some(point.metric.as_bytes().to_vec());
+            }
+            if shard_col.eq_ignore_ascii_case("timestamp") {
+                return Some(value_to_shard_key_bytes_bucketed(
+                    &Value::UnsignedInteger(point.timestamp_ns),
+                    time_bucket_ns,
+                ));
+            }
+            if let Some((_, tag)) = point
+                .tags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
+            {
+                return Some(tag.as_bytes().to_vec());
+            }
+            point
+                .fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(shard_col))
+                .map(|(_, value)| value_to_shard_key_bytes_bucketed(value, time_bucket_ns))
+        }
+        crate::storage::EntityData::Vector(vector) if shard_col == "content" => {
+            if let Some(content) = vector.content.as_deref() {
+                Some(content.as_bytes().to_vec())
+            } else if optional_vector_content {
+                Some(value_to_shard_key_bytes(&Value::Null))
+            } else {
+                None
+            }
+        }
+        crate::storage::EntityData::Node(_) | crate::storage::EntityData::Edge(_)
+            if shard_col == "label" =>
+        {
+            Some(entity.kind.collection().as_bytes().to_vec())
+        }
+        crate::storage::EntityData::Node(node) => node
+            .properties
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
+            .map(|(_, v)| value_to_shard_key_bytes_bucketed(v, time_bucket_ns)),
+        crate::storage::EntityData::Edge(edge) => edge
+            .properties
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
+            .map(|(_, v)| value_to_shard_key_bytes_bucketed(v, time_bucket_ns)),
+        crate::storage::EntityData::QueueMessage(_) => {
+            Some(entity.kind.collection().as_bytes().to_vec())
+        }
+        _ => None,
+    }
 }
 
 fn extract_entity_shard_key_for_collection(
@@ -26598,7 +27016,9 @@ mod tests {
             SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
         };
         use crate::replication::FailoverProfile;
-        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+        use crate::runtime::query_request::{
+            ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
+        };
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
@@ -26899,6 +27319,633 @@ mod tests {
             assert_eq!(
                 sel.result.records[0].get("score").unwrap().display_string(),
                 "42"
+            );
+            rt.graceful_shutdown(true).expect("shutdown reopened");
+        }
+    }
+
+    #[test]
+    fn b81b_indexed_doc_scatter_uses_hash_index_without_exposing_body() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query("CREATE COLLECTION bench_docs KIND document")
+            .unwrap();
+        rt.execute_query("CREATE INDEX idx_doc_id ON bench_docs (doc_id) USING HASH")
+            .unwrap();
+        rt.execute_query("CREATE INDEX idx_score ON bench_docs (score) USING BTREE")
+            .unwrap();
+
+        let mut owned_doc_id: Option<i64> = None;
+        let mut mirrored_doc_id: Option<i64> = None;
+        let mut owned_in_score_band = 0usize;
+        for i in 1..=300i64 {
+            let id = format!("doc-{i}");
+            let slot = hash_shard_key_to_slot(format!("\"{id}\"").as_bytes()).value();
+            let is_owned = slot < 8192;
+            let score = 1000 + i;
+            if is_owned && owned_doc_id.is_none() {
+                owned_doc_id = Some(i);
+            }
+            if !is_owned && mirrored_doc_id.is_none() {
+                mirrored_doc_id = Some(i);
+            }
+            if is_owned && (1050..=1070).contains(&score) {
+                owned_in_score_band += 1;
+            }
+            let region = if i % 2 == 0 { "us-east" } else { "eu-west" };
+            rt.execute_query(&format!(
+                r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"id":"{id}","doc_id":{i},"region":"{region}","score":{score}}})"#
+            ))
+            .unwrap();
+        }
+        let owned_doc_id = owned_doc_id.expect("at least one owned doc");
+        let mirrored_doc_id = mirrored_doc_id.expect("at least one mirrored doc");
+        assert!(owned_in_score_band > 0, "expected owned docs in score band");
+
+        // Also seed an already-expired TTL document in the owned slot span
+        // (without running any background sweeper) to prove TTL visibility is
+        // enforced before private shard-key admission.
+        let expired_id = (1000..2000)
+            .map(|n| format!("exp-{n}"))
+            .find(|id| hash_shard_key_to_slot(format!("\"{id}\"").as_bytes()).value() < 8192)
+            .expect("owned expired id");
+        let expired_doc_id = 9999i64;
+        rt.execute_query(&format!(
+            r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"id":"{expired_id}","doc_id":{expired_doc_id},"region":"us-east","score":7777}}) WITH EXPIRES AT 1"#
+        ))
+        .unwrap();
+
+        let (coord, _lower, _upper) = two_mirrored_ranges(rt.clone());
+        assert!(coord.runtime.set(rt).is_ok());
+        let coll = CollectionId::new("bench_docs").unwrap();
+        let split = (PRODUCTION_HASH_SLOT_COUNT / 2).to_be_bytes().to_vec();
+        let local_owner = coord.local_identity.clone();
+        let remote_owner = node_identity_for_id("node-3");
+        let lower_doc = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(RangeBound::Min, RangeBound::Key(split.clone())).unwrap(),
+            local_owner.clone(),
+            [remote_owner.clone()],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        let upper_doc = RangeOwnership::establish(
+            coll,
+            RangeId::new(2),
+            ShardKeyMode::Hash,
+            RangeBounds::new(RangeBound::Key(split), RangeBound::Max).unwrap(),
+            remote_owner,
+            [local_owner],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "bench_docs".into(),
+            shard_column: DOCUMENT_SHARD_COLUMN.into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![
+                WireRangeOwnership::from_range(&lower_doc),
+                WireRangeOwnership::from_range(&upper_doc),
+            ],
+            time_bucket_ns: None,
+        });
+
+        let assert_no_private_leak = |res: &RuntimeQueryResult, expected_cols: &[&str]| {
+            assert_eq!(res.result.columns, expected_cols);
+            for col in &res.result.columns {
+                assert_ne!(col, "body", "private body leaked in columns");
+                assert!(
+                    !col.starts_with("__reddb_shard_key"),
+                    "private shard key leaked in columns: {col}"
+                );
+            }
+            for rec in &res.result.records {
+                assert!(rec.get("body").is_none(), "private body leaked in record");
+                assert!(
+                    rec.iter_fields()
+                        .all(|(k, _)| !k.starts_with("__reddb_shard_key")),
+                    "private shard key leaked in record fields"
+                );
+            }
+        };
+
+        // 1. Owned document equality lookup uses HASH index in O(1) without exposing body.
+        let _ = take_last_cluster_scatter_read_outcome();
+        let owned_sql =
+            format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {owned_doc_id}");
+        let owned_res = coord
+            .intercept_query(&owned_sql, &[], None, 0, true)
+            .expect("owned scatter")
+            .expect("handled by scatter");
+        let outcome = take_last_cluster_scatter_read_outcome();
+        assert!(outcome.enforced, "private scatter scope must enforce");
+        assert!(
+            outcome.hash_index_probes >= 1,
+            "expected HASH index probe on scatter leg, got {outcome:?}"
+        );
+        assert!(
+            outcome.entities_checked <= 2,
+            "expected O(1) HASH candidate check (<=2), scanned {} entities",
+            outcome.entities_checked
+        );
+        assert_eq!(outcome.entities_accepted, 1);
+        assert_eq!(owned_res.result.records.len(), 1);
+        assert_no_private_leak(&owned_res, &["doc_id", "region", "score"]);
+        assert_eq!(
+            owned_res.result.records[0]
+                .get("score")
+                .unwrap()
+                .display_string(),
+            (1000 + owned_doc_id).to_string()
+        );
+
+        // 2. Non-owner mirror lookup also probes HASH index in O(1) and returns 0 rows.
+        let mirror_sql = format!(
+            "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {mirrored_doc_id}"
+        );
+        let mirror_res = coord
+            .intercept_query(&mirror_sql, &[], None, 0, true)
+            .expect("mirror scatter")
+            .expect("handled by scatter");
+        let mirror_outcome = take_last_cluster_scatter_read_outcome();
+        assert!(mirror_outcome.enforced);
+        assert!(
+            mirror_outcome.hash_index_probes >= 1,
+            "expected HASH index probe on mirror leg, got {mirror_outcome:?}"
+        );
+        assert!(
+            mirror_outcome.entities_checked <= 2,
+            "mirror leg should only check O(1) HASH candidate, checked {}",
+            mirror_outcome.entities_checked
+        );
+        assert_eq!(mirror_outcome.entities_accepted, 0);
+        assert!(mirror_res.result.records.is_empty());
+
+        // 3. BTREE range lookup preserves sorted index probe & filters to owned rows only.
+        let btree_res = coord
+            .intercept_query(
+                "SELECT doc_id, score FROM bench_docs WHERE score BETWEEN 1050 AND 1070",
+                &[],
+                None,
+                0,
+                true,
+            )
+            .expect("btree scatter")
+            .expect("handled by scatter");
+        let btree_outcome = take_last_cluster_scatter_read_outcome();
+        assert!(btree_outcome.enforced);
+        assert!(
+            btree_outcome.sorted_index_probes >= 1,
+            "expected BTREE sorted index probe, got {btree_outcome:?}"
+        );
+        assert_eq!(btree_res.result.records.len(), owned_in_score_band);
+        assert_no_private_leak(&btree_res, &["doc_id", "score"]);
+
+        // 4. User-supplied aliases work cleanly without leaking body / __reddb_shard_key.
+        let alias_sql =
+            format!("SELECT doc_id AS d, score AS s FROM bench_docs WHERE doc_id = {owned_doc_id}");
+        let alias_res = coord
+            .intercept_query(&alias_sql, &[], None, 0, true)
+            .expect("alias scatter")
+            .expect("handled by scatter");
+        let alias_outcome = take_last_cluster_scatter_read_outcome();
+        assert!(alias_outcome.enforced);
+        assert_eq!(alias_res.result.records.len(), 1);
+        assert_no_private_leak(&alias_res, &["d", "s"]);
+        assert_eq!(
+            alias_res.result.records[0]
+                .get("d")
+                .unwrap()
+                .display_string(),
+            owned_doc_id.to_string()
+        );
+        let mirror_alias_sql = format!(
+            "SELECT doc_id AS d, score AS s FROM bench_docs WHERE doc_id = {mirrored_doc_id}"
+        );
+        let mirror_alias_res = coord
+            .intercept_query(&mirror_alias_sql, &[], None, 0, true)
+            .expect("mirror alias scatter")
+            .expect("handled by scatter");
+        assert!(mirror_alias_res.result.records.is_empty());
+
+        // 5. Missing-field projection preserves schema without leaking body.
+        let missing_sql = format!(
+            "SELECT doc_id, nonexistent_field FROM bench_docs WHERE doc_id = {owned_doc_id}"
+        );
+        let missing_res = coord
+            .intercept_query(&missing_sql, &[], None, 0, true)
+            .expect("missing field scatter")
+            .expect("handled by scatter");
+        assert_eq!(missing_res.result.records.len(), 1);
+        assert_no_private_leak(&missing_res, &["doc_id", "nonexistent_field"]);
+
+        // 6. TTL-expired owned document is excluded even with no background sweeper.
+        let expired_sql =
+            format!("SELECT doc_id, score FROM bench_docs WHERE doc_id = {expired_doc_id}");
+        let expired_res = coord
+            .intercept_query(&expired_sql, &[], None, 0, true)
+            .expect("expired scatter")
+            .expect("handled by scatter");
+        let expired_outcome = take_last_cluster_scatter_read_outcome();
+        assert!(expired_outcome.enforced);
+        assert!(
+            expired_res.result.records.is_empty(),
+            "TTL-expired owned doc must be excluded on scatter read"
+        );
+    }
+
+    #[test]
+    fn b81b_live_3n_rf3_balanced_and_missing_id_doc_lookup_parity_and_reopen() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{
+            ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_paths: Vec<PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("b81b_node_{i}.rdb")))
+            .collect();
+
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(6)
+            .enable_all()
+            .build()
+            .expect("build scoped cluster runtime");
+        cluster_rt.block_on(async {
+            let n_ranges: u16 = 3;
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+
+            let listeners: Vec<std::net::TcpListener> = (0..3)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                .collect();
+            let addrs: Vec<String> = listeners
+                .iter()
+                .map(|l| l.local_addr().expect("addr").to_string())
+                .collect();
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let node_ids = ["n1", "n2", "n3"];
+            let sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::new();
+            let mut coords = Vec::new();
+            let mut sups = Vec::new();
+            let mut servers = Vec::new();
+
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    &db_paths[i],
+                ))
+                .expect("open persistent rt");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable result cache");
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        FailoverProfile::AGGRESSIVE,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let coord = LiveClusterCoordinator::new(
+                    ClusterConfig::new(
+                        "b81b-3n",
+                        node_ids[i],
+                        &urls[i],
+                        "",
+                        "",
+                        cluster_peers.clone(),
+                    ),
+                    Arc::clone(&sup),
+                );
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach");
+                rt.attach_cluster_coordinator(Arc::clone(&coord));
+                let srv = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = srv.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+
+            // Create BOTH balanced explicit-id (`dist_docs`) AND missing-id (`bench_docs`).
+            for (coll, shard_col) in [
+                ("dist_docs", DOCUMENT_SHARD_COLUMN),
+                ("bench_docs", DOCUMENT_SHARD_COLUMN),
+            ] {
+                let create_sql = format!("CREATE COLLECTION {coll} KIND document");
+                for rt in &rts {
+                    let _guard = LocalExecGuard::enter();
+                    rt.execute_query(&create_sql).expect("create collection");
+                }
+                let coll_id = CollectionId::new(coll).unwrap();
+                let ranges: Vec<WireRangeOwnership> = (0..3)
+                    .map(|idx| {
+                        let lo = if idx == 0 {
+                            RangeBound::Min
+                        } else {
+                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                        };
+                        let hi = if idx == 2 {
+                            RangeBound::Max
+                        } else {
+                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                        };
+                        let m1 = (idx + 1) % 3;
+                        let m2 = (idx + 2) % 3;
+                        let range = RangeOwnership::establish(
+                            coll_id.clone(),
+                            RangeId::new((idx + 1) as u64),
+                            ShardKeyMode::Hash,
+                            RangeBounds::new(lo, hi).expect("bounds"),
+                            node_identity_for_id(node_ids[idx]),
+                            [
+                                node_identity_for_id(node_ids[m1]),
+                                node_identity_for_id(node_ids[m2]),
+                            ],
+                            PlacementMetadata::with_replication_factor(3),
+                        );
+                        WireRangeOwnership::from_range(&range)
+                    })
+                    .collect();
+                let ev = ClusterCatalogEvent::EstablishCollection {
+                    collection: coll.into(),
+                    shard_column: shard_col.into(),
+                    shard_key_mode: "hash".into(),
+                    ranges,
+                    time_bucket_ns: None,
+                };
+                for c in &coords {
+                    c.apply_catalog_event(ev.clone());
+                    c.known_ddl_sqls
+                        .write()
+                        .insert(coll.into(), (create_sql.clone(), shard_col.into()));
+                }
+            }
+
+            let rts_bg = rts.clone();
+            let coords_bg = coords.clone();
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let exec = |node: usize, sql: &str| {
+                    QueryRequestExecutor::new(&rts_bg[node], &reg)
+                        .execute(QueryRequest::sql(sql, vec![]))
+                };
+                let exec_params = |node: usize, sql: &str, params: Vec<ParamValue>| {
+                    QueryRequestExecutor::new(&rts_bg[node], &reg)
+                        .execute(QueryRequest::sql(sql, params))
+                };
+                let wait_mirrors = |coll: &str| {
+                    for rid in 1..=3u64 {
+                        let max_lsn = coords_bg
+                            .iter()
+                            .map(|c| c.local_range_applied_lsn(coll, rid))
+                            .max()
+                            .unwrap_or(0);
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < deadline
+                            && coords_bg
+                                .iter()
+                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                };
+
+                // Propagate HASH indexes to [1, 1, 1] on both collections via B-81a.
+                exec(
+                    0,
+                    "CREATE INDEX idx_dist_doc ON dist_docs (doc_id) USING HASH",
+                )
+                .expect("create dist_docs index");
+                exec(
+                    1,
+                    "CREATE INDEX idx_bench_doc ON bench_docs (doc_id) USING HASH",
+                )
+                .expect("create bench_docs index");
+
+                // Seed 30 balanced explicit-id docs across all 3 owners + 24 missing-id docs.
+                let mut owners_hit = BTreeSet::new();
+                for i in 1..=30i64 {
+                    let id = format!("dist-{i}");
+                    let slot = hash_shard_key_to_slot(format!("\"{id}\"").as_bytes()).value();
+                    let owner = if slot < 5461 {
+                        0
+                    } else if slot < 10922 {
+                        1
+                    } else {
+                        2
+                    };
+                    owners_hit.insert(owner);
+                    exec(
+                        (i as usize) % 3,
+                        &format!(
+                            r#"INSERT INTO dist_docs DOCUMENT VALUES ({{"id":"{id}","doc_id":{i},"region":"r{owner}","score":{}}})"#,
+                            i * 10
+                        ),
+                    )
+                    .expect("insert dist doc");
+                }
+                assert_eq!(owners_hit.len(), 3, "dist_docs must span all 3 owners");
+
+                for i in 1..=24i64 {
+                    exec(
+                        (i as usize) % 3,
+                        &format!(
+                            r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"doc_id":{i},"region":"anon","score":{}}})"#,
+                            i * 100
+                        ),
+                    )
+                    .expect("insert missing-id doc");
+                }
+                wait_mirrors("dist_docs");
+                wait_mirrors("bench_docs");
+
+                let assert_clean_lookup = |res: &RuntimeQueryResult, doc_id: i64, score: i64| {
+                    assert_eq!(res.result.columns, vec!["doc_id", "region", "score"]);
+                    assert_eq!(res.result.records.len(), 1);
+                    let rec = &res.result.records[0];
+                    assert!(rec.get("body").is_none(), "body must not leak");
+                    assert!(
+                        rec.iter_fields()
+                            .all(|(k, _)| !k.starts_with("__reddb_shard_key")),
+                        "private shard key must not leak"
+                    );
+                    assert_eq!(
+                        rec.get("doc_id").unwrap().display_string(),
+                        doc_id.to_string()
+                    );
+                    assert_eq!(
+                        rec.get("score").unwrap().display_string(),
+                        score.to_string()
+                    );
+                };
+
+                // Query across ALL 3 alternating ingress points (literal + prepared).
+                for target in [1i64, 7, 15, 29] {
+                    for ingress in 0..3 {
+                        let lit = exec(
+                            ingress,
+                            &format!(
+                                "SELECT doc_id, region, score FROM dist_docs WHERE doc_id = {target}"
+                            ),
+                        )
+                        .expect("dist literal lookup");
+                        assert_clean_lookup(&lit, target, target * 10);
+
+                        let prep = exec_params(
+                            ingress,
+                            "SELECT doc_id, region, score FROM dist_docs WHERE doc_id = $1",
+                            vec![ParamValue::Int64(target)],
+                        )
+                        .expect("dist prepared lookup");
+                        assert_clean_lookup(&prep, target, target * 10);
+                    }
+                }
+                for target in [1i64, 12, 24] {
+                    for ingress in 0..3 {
+                        let lit = exec(
+                            ingress,
+                            &format!(
+                                "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {target}"
+                            ),
+                        )
+                        .expect("bench literal lookup");
+                        assert_clean_lookup(&lit, target, target * 100);
+                    }
+                }
+
+                // B-82 secondary-key UPDATE + DELETE via mirror ingress, then verify indexed lookup parity.
+                let upd = exec(1, "UPDATE dist_docs SET score = 9999 WHERE doc_id = 7")
+                    .expect("update dist doc 7");
+                assert_eq!(upd.affected_rows, 1);
+                let del = exec(2, "DELETE FROM dist_docs WHERE doc_id = 15")
+                    .expect("delete dist doc 15");
+                assert_eq!(del.affected_rows, 1);
+
+                let upd_anon = exec(2, "UPDATE bench_docs SET score = 8888 WHERE doc_id = 12")
+                    .expect("update bench doc 12");
+                assert_eq!(upd_anon.affected_rows, 1);
+                let del_anon = exec(0, "DELETE FROM bench_docs WHERE doc_id = 24")
+                    .expect("delete bench doc 24");
+                assert_eq!(del_anon.affected_rows, 1);
+
+                wait_mirrors("dist_docs");
+                wait_mirrors("bench_docs");
+
+                for ingress in 0..3 {
+                    let s7 = exec(
+                        ingress,
+                        "SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 7",
+                    )
+                    .expect("select updated dist 7");
+                    assert_clean_lookup(&s7, 7, 9999);
+                    let s15 = exec(
+                        ingress,
+                        "SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 15",
+                    )
+                    .expect("select deleted dist 15");
+                    assert!(s15.result.records.is_empty());
+
+                    let b12 = exec(
+                        ingress,
+                        "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 12",
+                    )
+                    .expect("select updated bench 12");
+                    assert_clean_lookup(&b12, 12, 8888);
+                    let b24 = exec(
+                        ingress,
+                        "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 24",
+                    )
+                    .expect("select deleted bench 24");
+                    assert!(b24.result.records.is_empty());
+                }
+            })
+            .await
+            .expect("join b81b cluster phase");
+
+            // Clean shutdown before standalone `.rdb` reopen verification.
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
+
+        // Independently reopen every physical `.rdb` file and assert 100% equality & index retention.
+        for (i, path) in db_paths.iter().enumerate() {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
+                .expect("reopen b81b standalone");
+            let d7 = rt
+                .execute_query("SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 7")
+                .expect("reopen dist 7");
+            assert_eq!(d7.result.records.len(), 1, "node-{i} dist_docs 7");
+            assert_eq!(d7.result.columns, vec!["doc_id", "region", "score"]);
+            assert_eq!(
+                d7.result.records[0].get("score").unwrap().display_string(),
+                "9999"
+            );
+            let d15 = rt
+                .execute_query("SELECT doc_id, region, score FROM dist_docs WHERE doc_id = 15")
+                .expect("reopen dist 15");
+            assert!(
+                d15.result.records.is_empty(),
+                "node-{i} dist_docs 15 deleted"
+            );
+
+            let b12 = rt
+                .execute_query("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 12")
+                .expect("reopen bench 12");
+            assert_eq!(b12.result.records.len(), 1, "node-{i} bench_docs 12");
+            assert_eq!(b12.result.columns, vec!["doc_id", "region", "score"]);
+            assert_eq!(
+                b12.result.records[0].get("score").unwrap().display_string(),
+                "8888"
+            );
+            let b24 = rt
+                .execute_query("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = 24")
+                .expect("reopen bench 24");
+            assert!(
+                b24.result.records.is_empty(),
+                "node-{i} bench_docs 24 deleted"
             );
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
