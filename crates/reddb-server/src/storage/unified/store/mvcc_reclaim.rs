@@ -71,6 +71,56 @@ const MAINTENANCE_FENCE_WAIT: std::time::Duration = std::time::Duration::from_mi
 /// collection queue behind it.
 pub(super) const MAINTENANCE_WALK_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// Maximum wall-clock duration a single `maintenance_fence` acquisition inside
+/// `reclaim_mvcc_tick_with` may hold `vault_publication_lock` before flushing
+/// its slice, handing the lock off fairly (`unlock_fair`), and yielding to
+/// waiting foreground writers (`B-102`).
+const RECLAIM_FENCE_SLICE_MAX: std::time::Duration = std::time::Duration::from_millis(2);
+/// Maximum cumulative wall-clock budget for multi-slice resumption within one
+/// `reclaim_mvcc_tick_with` call (stays within the 15 ms maintenance burst cap).
+const RECLAIM_TOTAL_SLICE_WALL_MAX: std::time::Duration = std::time::Duration::from_millis(12);
+/// Inspect at least this many positions per slice before checking elapsed slice
+/// time, and re-check every `RECLAIM_SLICE_CHECK_STRIDE` positions to avoid
+/// per-row clock overhead while bounding lock holds on cold B-tree scans.
+const RECLAIM_SLICE_CHECK_STRIDE: usize = 64;
+/// Maximum dead versions deleted under a single `maintenance_fence` slice so
+/// `delete_batch_between_walks` cannot stretch a fence hold while idle bursts
+/// still drain up to the full `reclaim_budget` across consecutive slices.
+const RECLAIM_DELETE_BATCH_MAX: usize = 64;
+
+#[cfg(test)]
+mod slice_test_hooks {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        pub(super) static SLICE_MAX_ROWS_OVERRIDE: Cell<usize> = const { Cell::new(0) };
+        pub(super) static SLICE_COUNT: Cell<u64> = const { Cell::new(0) };
+        pub(super) static MAX_SLICE_HOLD_US: Cell<u64> = const { Cell::new(0) };
+        pub(super) static BETWEEN_SLICES: RefCell<Option<Box<dyn FnMut(usize)>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn reset() {
+        SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(0));
+        SLICE_COUNT.with(|c| c.set(0));
+        MAX_SLICE_HOLD_US.with(|c| c.set(0));
+        BETWEEN_SLICES.with(|c| *c.borrow_mut() = None);
+    }
+
+    pub(super) fn record_slice(hold_us: u64) {
+        SLICE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        MAX_SLICE_HOLD_US.with(|c| c.set(c.get().max(hold_us)));
+    }
+
+    pub(super) fn run_between_slices(completed_slices: usize) {
+        let cb = BETWEEN_SLICES.with(|cell| cell.borrow_mut().take());
+        if let Some(mut f) = cb {
+            f(completed_slices);
+            BETWEEN_SLICES.with(|cell| *cell.borrow_mut() = Some(f));
+        }
+    }
+}
+
 impl UnifiedStore {
     pub(crate) fn mvcc_reclaim_cursor(&self, collection: String) -> Option<MvccReclaimCursor> {
         let manager = self.get_collection(&collection)?;
@@ -310,169 +360,276 @@ impl UnifiedStore {
         )
     }
 
-    /// Resolves the collection's cutoff inside the publication fence, so a
-    /// retention decision cannot race a concurrent change of that policy.
+    /// Resolves the collection's cutoff inside each `maintenance_fence` slice,
+    /// so a retention or snapshot-horizon decision cannot race a concurrent
+    /// change of policy or a newly opened reader snapshot.
+    ///
+    /// To prevent multi-thousand-row background scans from stalling foreground
+    /// writers behind `vault_publication_lock`, work is sliced into bounded
+    /// lock-hold intervals (`<= RECLAIM_FENCE_SLICE_MAX`, `<= RECLAIM_DELETE_BATCH_MAX`
+    /// deletions per slice). Each slice flushes its own validated deletions,
+    /// drops all generation pins, and releases the fence with `unlock_fair`
+    /// before yielding. When no writer contends for the fence, subsequent slices
+    /// resume immediately via `try_lock` so idle dead-version drains retain full
+    /// throughput; when a writer claims the fence, the tick returns cleanly with
+    /// exact cursor position preserved (`B-102`).
     pub(crate) fn reclaim_mvcc_tick_with(
         &self,
         cursor: &mut MvccReclaimCursor,
         snapshots: &SnapshotManager,
-        cutoff: impl FnOnce(&str) -> Result<u64, StoreError>,
+        mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
         scan_budget: usize,
         reclaim_budget: usize,
     ) -> Result<usize, StoreError> {
-        let Some(_publication) = self.maintenance_fence() else {
-            return Ok(0);
-        };
-        let Some(manager) = self.get_collection(&cursor.collection) else {
-            cursor.invalidated = true;
-            return Ok(0);
-        };
-        if !Arc::ptr_eq(&manager, &cursor.manager) {
-            cursor.invalidated = true;
-            return Ok(0);
-        }
-        let reclaim_budget = reclaim_budget.min(self.maintenance_allowance(&cursor.collection));
-        if reclaim_budget == 0 {
-            // The pass ends here: the caller moves on to the next collection
-            // and comes back to this one after the checkpoint.
-            cursor.waits_for_checkpoint = true;
-            return Ok(0);
-        }
-        let cutoff = cutoff(&cursor.collection)?;
+        let tick_started = std::time::Instant::now();
+        let read_limit = self.mvcc_reclaim_read_limit();
+        let mut decoded_bytes = 0_usize;
         let mut scan_left = scan_budget;
-        let mut reclaim = Vec::with_capacity(reclaim_budget);
-        while scan_left > 0 && reclaim.len() < reclaim_budget && !cursor.scan.finished() {
-            let work = scan_left.min(reclaim_budget - reclaim.len());
-            let mut work_left = work;
-            let ids = manager.physical_scan_batch(&mut cursor.scan, &mut work_left);
-            scan_left -= work - work_left;
-            manager.for_each_id(&ids, |_, entity| {
-                if matches!(
-                    entity.kind,
-                    EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                ) && reclaimable(snapshots, cutoff, entity.xmin, entity.xmax)
-                {
-                    reclaim.push(entity.id);
+        let mut reclaim_left = reclaim_budget;
+        let mut total_reclaimed = 0_usize;
+        let mut slice_index = 0_usize;
+
+        while scan_left > 0
+            && reclaim_left > 0
+            && decoded_bytes < read_limit
+            && !cursor.finished()
+        {
+            if slice_index > 0 {
+                if tick_started.elapsed() >= RECLAIM_TOTAL_SLICE_WALL_MAX {
+                    break;
                 }
-            });
-        }
-        if !manager.has_backing() {
-            cursor.cold_finished = true;
-        }
-        if scan_left > 0 && reclaim.len() < reclaim_budget && !cursor.cold_finished {
-            let previous_visibility = cursor.cold_is_visibility;
-            let after = (previous_visibility == Some(true))
-                .then_some(cursor.cold_after.as_deref())
-                .flatten();
-            let mut inventory = if let Some(index) =
-                self.count_visibility_cursor(&cursor.collection, &manager, after)?
-            {
-                cursor.cold_is_visibility = Some(true);
-                ColdInventory::Visibility(index)
+                std::thread::yield_now();
+            }
+            let Some(publication) = (if slice_index == 0 {
+                self.maintenance_fence()
             } else {
-                let after = (previous_visibility == Some(false))
-                    .then_some(cursor.cold_after.as_deref())
-                    .flatten();
-                let tree = self
-                    .btree_indices
-                    .read()
-                    .get(&cursor.collection)
-                    .cloned()
-                    .ok_or_else(|| {
-                        StoreError::Serialization("native GC base has no published tree".into())
-                    })?;
-                let mut native = tree
-                    .cursor_seek(after.unwrap_or_default())
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                if let Some(after) = after {
-                    if native
-                        .peek_key()
-                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-                        .as_deref()
-                        == Some(after)
-                    {
-                        native
-                            .skip_next()
-                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                    }
-                }
-                cursor.cold_is_visibility = Some(false);
-                ColdInventory::Payloads(native)
+                self.vault_publication_lock.try_lock()
+            }) else {
+                break;
             };
-            let read_limit = self.mvcc_reclaim_read_limit();
-            let mut decoded_bytes = 0_usize;
-            let mut projection = [0; SECONDARY_KEY_BYTES_MAX];
-            while scan_left > 0 && reclaim.len() < reclaim_budget && decoded_bytes < read_limit {
-                scan_left -= 1;
-                let (id, candidate) = match &mut inventory {
-                    ColdInventory::Payloads(native) => {
-                        let Some(key) = native
-                            .peek_key()
-                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-                        else {
-                            cursor.cold_finished = true;
-                            break;
-                        };
-                        let raw: [u8; 8] = key.as_slice().try_into().map_err(|_| {
-                            StoreError::Serialization("invalid GC physical identity".into())
-                        })?;
-                        native
-                            .skip_next()
-                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                        cursor.cold_after = Some(key);
-                        (EntityId::new(u64::from_be_bytes(raw)), true)
-                    }
-                    ColdInventory::Visibility(index) => {
-                        let Some((length, id)) = index.next_posting(&mut projection)? else {
-                            cursor.cold_finished = true;
-                            break;
-                        };
-                        if length != 17 || projection[16] > 1 {
-                            return Err(StoreError::Serialization(
-                                "invalid GC visibility projection".into(),
-                            ));
-                        }
-                        let position = cursor
-                            .cold_after
-                            .get_or_insert_with(|| Vec::with_capacity(25));
-                        position.clear();
-                        position.extend_from_slice(&projection[..length]);
-                        position.extend_from_slice(&id.raw().to_be_bytes());
-                        let xmin = u64::from_be_bytes(
-                            projection[..8].try_into().expect("eight-byte xmin"),
-                        );
-                        let xmax = u64::from_be_bytes(
-                            projection[8..16].try_into().expect("eight-byte xmax"),
-                        );
-                        (id, reclaimable(snapshots, cutoff, xmin, xmax))
-                    }
-                };
-                if !candidate {
-                    continue;
+            slice_index += 1;
+            let slice_started = std::time::Instant::now();
+            #[cfg(test)]
+            let test_slice_max_rows = slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.get());
+            #[cfg(not(test))]
+            let test_slice_max_rows = 0usize;
+
+            let Some(manager) = self.get_collection(&cursor.collection) else {
+                cursor.invalidated = true;
+                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                break;
+            };
+            if !Arc::ptr_eq(&manager, &cursor.manager) {
+                cursor.invalidated = true;
+                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                break;
+            }
+            let allowance = self.maintenance_allowance(&cursor.collection);
+            if allowance == 0 {
+                // The pass ends here: the caller moves on to the next collection
+                // and comes back to this one after the checkpoint.
+                cursor.waits_for_checkpoint = true;
+                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                break;
+            }
+            let slice_reclaim_budget = reclaim_left.min(allowance).min(RECLAIM_DELETE_BATCH_MAX);
+            let slice_cutoff = match cutoff(&cursor.collection) {
+                Ok(c) => c,
+                Err(err) => {
+                    parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                    return Err(err);
                 }
-                // Positions inventory a possibly superseded generation. Only
-                // the current base/overlay can authorize physical reclamation.
-                if let Some(entity) = manager.try_get(id, read_limit)? {
-                    decoded_bytes = decoded_bytes.saturating_add(
-                        crate::storage::unified::memory_size::entity_bytes(&entity),
-                    );
+            };
+            let mut slice_scanned = 0_usize;
+            let mut slice_budget_hit = false;
+            let mut reclaim = Vec::with_capacity(slice_reclaim_budget);
+
+            while scan_left > 0 && reclaim.len() < slice_reclaim_budget && !cursor.scan.finished() {
+                let stride = if test_slice_max_rows > 0 {
+                    test_slice_max_rows.saturating_sub(slice_scanned)
+                } else {
+                    RECLAIM_SLICE_CHECK_STRIDE
+                };
+                if stride == 0 {
+                    slice_budget_hit = true;
+                    break;
+                }
+                let work = scan_left
+                    .min(slice_reclaim_budget - reclaim.len())
+                    .min(stride);
+                let mut work_left = work;
+                let ids = manager.physical_scan_batch(&mut cursor.scan, &mut work_left);
+                let batch_scanned = work - work_left;
+                scan_left -= batch_scanned;
+                slice_scanned += batch_scanned;
+                manager.for_each_id(&ids, |_, entity| {
                     if matches!(
                         entity.kind,
                         EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                    ) && reclaimable(snapshots, cutoff, entity.xmin, entity.xmax)
+                    ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                     {
-                        reclaim.push(id);
+                        reclaim.push(entity.id);
                     }
+                });
+                if (test_slice_max_rows > 0 && slice_scanned >= test_slice_max_rows)
+                    || (slice_scanned >= RECLAIM_SLICE_CHECK_STRIDE
+                        && slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX)
+                {
+                    slice_budget_hit = true;
+                    break;
                 }
             }
-        } // Release primary and visibility generation pins before publication.
-        reclaim.sort_unstable();
-        reclaim.dedup();
-        let reclaimed = self
-            .delete_batch_between_walks(&cursor.collection, &reclaim)?
-            .len();
-        self.charge_maintenance(&cursor.collection, reclaimed);
-        Ok(reclaimed)
+            if !manager.has_backing() {
+                cursor.cold_finished = true;
+            }
+            if !slice_budget_hit
+                && scan_left > 0
+                && reclaim.len() < slice_reclaim_budget
+                && decoded_bytes < read_limit
+                && !cursor.cold_finished
+            {
+                let previous_visibility = cursor.cold_is_visibility;
+                let after = (previous_visibility == Some(true))
+                    .then_some(cursor.cold_after.as_deref())
+                    .flatten();
+                let mut inventory = if let Some(index) =
+                    self.count_visibility_cursor(&cursor.collection, &manager, after)?
+                {
+                    cursor.cold_is_visibility = Some(true);
+                    ColdInventory::Visibility(index)
+                } else {
+                    let after = (previous_visibility == Some(false))
+                        .then_some(cursor.cold_after.as_deref())
+                        .flatten();
+                    let tree = self
+                        .btree_indices
+                        .read()
+                        .get(&cursor.collection)
+                        .cloned()
+                        .ok_or_else(|| {
+                            StoreError::Serialization("native GC base has no published tree".into())
+                        })?;
+                    let mut native = tree
+                        .cursor_seek(after.unwrap_or_default())
+                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                    if let Some(after) = after {
+                        if native
+                            .peek_key()
+                            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                            .as_deref()
+                            == Some(after)
+                        {
+                            native.skip_next().map_err(|e| {
+                                StoreError::Io(std::io::Error::other(e.to_string()))
+                            })?;
+                        }
+                    }
+                    cursor.cold_is_visibility = Some(false);
+                    ColdInventory::Payloads(native)
+                };
+                let mut projection = [0; SECONDARY_KEY_BYTES_MAX];
+                while scan_left > 0
+                    && reclaim.len() < slice_reclaim_budget
+                    && decoded_bytes < read_limit
+                {
+                    if test_slice_max_rows > 0 && slice_scanned >= test_slice_max_rows {
+                        break;
+                    }
+                    scan_left -= 1;
+                    slice_scanned += 1;
+                    let (id, candidate) = match &mut inventory {
+                        ColdInventory::Payloads(native) => {
+                            let Some(key) = native.peek_key().map_err(|e| {
+                                StoreError::Io(std::io::Error::other(e.to_string()))
+                            })?
+                            else {
+                                cursor.cold_finished = true;
+                                break;
+                            };
+                            let raw: [u8; 8] = key.as_slice().try_into().map_err(|_| {
+                                StoreError::Serialization("invalid GC physical identity".into())
+                            })?;
+                            native.skip_next().map_err(|e| {
+                                StoreError::Io(std::io::Error::other(e.to_string()))
+                            })?;
+                            cursor.cold_after = Some(key);
+                            (EntityId::new(u64::from_be_bytes(raw)), true)
+                        }
+                        ColdInventory::Visibility(index) => {
+                            let Some((length, id)) = index.next_posting(&mut projection)? else {
+                                cursor.cold_finished = true;
+                                break;
+                            };
+                            if length != 17 || projection[16] > 1 {
+                                return Err(StoreError::Serialization(
+                                    "invalid GC visibility projection".into(),
+                                ));
+                            }
+                            let position = cursor
+                                .cold_after
+                                .get_or_insert_with(|| Vec::with_capacity(25));
+                            position.clear();
+                            position.extend_from_slice(&projection[..length]);
+                            position.extend_from_slice(&id.raw().to_be_bytes());
+                            let xmin = u64::from_be_bytes(
+                                projection[..8].try_into().expect("eight-byte xmin"),
+                            );
+                            let xmax = u64::from_be_bytes(
+                                projection[8..16].try_into().expect("eight-byte xmax"),
+                            );
+                            (id, reclaimable(snapshots, slice_cutoff, xmin, xmax))
+                        }
+                    };
+                    if candidate {
+                        // Positions inventory a possibly superseded generation. Only
+                        // the current base/overlay can authorize physical reclamation.
+                        if let Some(entity) = manager.try_get(id, read_limit)? {
+                            decoded_bytes = decoded_bytes.saturating_add(
+                                crate::storage::unified::memory_size::entity_bytes(&entity),
+                            );
+                            if matches!(
+                                entity.kind,
+                                EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
+                            ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
+                            {
+                                reclaim.push(id);
+                            }
+                        }
+                        if slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX {
+                            break;
+                        }
+                    } else if slice_scanned >= RECLAIM_SLICE_CHECK_STRIDE
+                        && slice_scanned.is_multiple_of(RECLAIM_SLICE_CHECK_STRIDE)
+                        && slice_started.elapsed() >= RECLAIM_FENCE_SLICE_MAX
+                    {
+                        break;
+                    }
+                }
+            } // Release primary and visibility generation pins before publication.
+
+            if !reclaim.is_empty() {
+                reclaim.sort_unstable();
+                reclaim.dedup();
+                let reclaimed = self
+                    .delete_batch_between_walks(&cursor.collection, &reclaim)?
+                    .len();
+                self.charge_maintenance(&cursor.collection, reclaimed);
+                total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+                reclaim_left = reclaim_left.saturating_sub(reclaimed);
+            }
+
+            #[cfg(test)]
+            slice_test_hooks::record_slice(slice_started.elapsed().as_micros() as u64);
+
+            // Fair handoff: if any foreground writer is parked on
+            // `vault_publication_lock`, hand ownership directly to it instead
+            // of allowing the next slice's `try_lock` to barge ahead.
+            parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+            #[cfg(test)]
+            slice_test_hooks::run_between_slices(slice_index);
+        }
+
+        Ok(total_reclaimed)
     }
 
     pub(crate) fn mvcc_reclaim_read_limit(&self) -> usize {
@@ -931,6 +1088,454 @@ mod tests {
                 .records[0]
                 .get("len"),
             Some(&Value::UnsignedInteger(3))
+        );
+    }
+
+    #[test]
+    fn b102_fence_hold_is_sliced_under_concurrent_writers_and_unblocks_inserts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b102_concurrent.rdb");
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = Arc::new(RedDBRuntime::with_options(options).expect("open paged runtime"));
+        runtime
+            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+            .expect("disable background autovacuum");
+        runtime
+            .execute_query("CREATE TABLE b102_churn (id INT PRIMARY KEY, payload TEXT)")
+            .expect("create table");
+
+        // Seed 1,000 paged rows with 256 B payloads and update 300 of them to
+        // produce a cold B-tree + dead-version backlog.
+        let payload = "p".repeat(256);
+        let mut next_id = 1i64;
+        for _ in 0..10 {
+            let vals = (0..100)
+                .map(|_| {
+                    let id = next_id;
+                    next_id += 1;
+                    format!("({id}, '{payload}')")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b102_churn (id, payload) VALUES {vals}"
+                ))
+                .expect("seed batch");
+        }
+        runtime
+            .execute_query("UPDATE b102_churn SET payload = 'updated' WHERE id <= 300")
+            .expect("create dead versions");
+        runtime.checkpoint().expect("publish paged backing");
+
+        let store = runtime.db().store();
+        assert!(store
+            .get_collection("b102_churn")
+            .expect("collection")
+            .has_backing());
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_started = Arc::new(std::sync::Barrier::new(2));
+        let inserts_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let rt_w = Arc::clone(&runtime);
+        let stop_w = Arc::clone(&stop);
+        let started_w = Arc::clone(&writer_started);
+        let done_w = Arc::clone(&inserts_done);
+        let writer = std::thread::spawn(move || {
+            started_w.wait();
+            let mut id = 10_000i64;
+            while !stop_w.load(Ordering::Acquire) {
+                rt_w.execute_query(&format!(
+                    "INSERT INTO b102_churn (id, payload) VALUES ({id}, 'live-{id}')"
+                ))
+                .expect("concurrent insert succeeds");
+                done_w.fetch_add(1, Ordering::Relaxed);
+                id += 1;
+                std::thread::yield_now();
+            }
+        });
+
+        slice_test_hooks::reset();
+        let mut cursor = store
+            .mvcc_reclaim_cursor("b102_churn".to_string())
+            .expect("cursor");
+        writer_started.wait();
+
+        let mut reclaimed_total = 0usize;
+        let snapshots = runtime.snapshot_manager();
+        for _ in 0..64 {
+            let reclaimed = store
+                .reclaim_mvcc_tick_with(
+                    &mut cursor,
+                    &snapshots,
+                    |_| Ok(runtime.mvcc_vacuum_cutoff_xid()),
+                    8_192,
+                    1_024,
+                )
+                .expect("sliced reclaim tick");
+            reclaimed_total += reclaimed;
+            if cursor.finished() {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        writer.join().expect("join writer");
+
+        let slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
+        slice_test_hooks::reset();
+
+        assert!(
+            cursor.finished(),
+            "cursor must complete cleanly under concurrent writers"
+        );
+        assert_eq!(
+            reclaimed_total, 300,
+            "all 300 dead versions must be reclaimed under concurrent inserts"
+        );
+        assert!(
+            slices >= 2,
+            "reclaim must split across multiple fence slices, got {slices}"
+        );
+        let inserted = inserts_done.load(Ordering::Acquire);
+        assert!(
+            inserted > 0,
+            "concurrent writer must make forward progress between slices"
+        );
+
+        let expected_rows = 1_000 + inserted as i64;
+        let count = runtime
+            .execute_query("SELECT COUNT(*) AS c FROM b102_churn")
+            .expect("count after concurrent reclaim");
+        assert_eq!(
+            count.result.records[0].get("c"),
+            Some(&Value::Integer(expected_rows))
+        );
+        runtime.graceful_shutdown(true).expect("shutdown");
+    }
+
+    #[test]
+    fn b102_idle_cleanup_drains_full_budget_and_preserves_cursor_across_slices() {
+        // 1. Multi-slice single-tick idle throughput check (in-memory store
+        //    avoids host disk fsync jitter while exercising the exact same
+        //    8,192 / 1,024 sliced loop).
+        {
+            let mem_rt = fixture();
+            let mut next_id = 1i64;
+            for _ in 0..4 {
+                let vals = (0..100)
+                    .map(|_| {
+                        let id = next_id;
+                        next_id += 1;
+                        format!("({id}, 0)")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                mem_rt
+                    .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"))
+                    .expect("seed mem rows");
+            }
+            mem_rt
+                .execute_query("UPDATE reclaim_rows SET n = 1 WHERE id <= 250")
+                .expect("create 250 dead versions");
+            let mem_store = mem_rt.db().store();
+            slice_test_hooks::reset();
+            // Cap each slice to 8 scanned positions so multi-slice resumption
+            // inside a single tick is deterministic even in unoptimized debug
+            // builds under CI CPU contention.
+            slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(8));
+            let mut cursor = mem_store
+                .mvcc_reclaim_cursor("reclaim_rows".to_string())
+                .expect("open mem cursor");
+            let snapshots = mem_rt.snapshot_manager();
+            let mut max_tick_reclaimed = 0usize;
+            let mut max_tick_slices = 0u64;
+            let mut mem_total = 0usize;
+            for _ in 0..32 {
+                if cursor.finished() {
+                    break;
+                }
+                let slices_before = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
+                let tick_reclaimed = mem_store
+                    .reclaim_mvcc_tick(
+                        &mut cursor,
+                        &snapshots,
+                        mem_rt.mvcc_vacuum_cutoff_xid(),
+                        8_192,
+                        1_024,
+                    )
+                    .expect("idle mem tick");
+                let tick_slices =
+                    slice_test_hooks::SLICE_COUNT.with(|c| c.get()) - slices_before;
+                max_tick_reclaimed = max_tick_reclaimed.max(tick_reclaimed);
+                max_tick_slices = max_tick_slices.max(tick_slices);
+                mem_total += tick_reclaimed;
+            }
+            slice_test_hooks::reset();
+            assert!(cursor.finished(), "idle mem cursor must complete");
+            assert_eq!(mem_total, 250, "all 250 idle dead versions must drain");
+            assert!(
+                max_tick_reclaimed > 8,
+                "idle tick must resume across multiple slices in one tick (> 8), got max={max_tick_reclaimed}"
+            );
+            assert!(
+                max_tick_slices >= 2,
+                "expected multi-slice execution inside an idle tick, got max={max_tick_slices}"
+            );
+        }
+
+        // 2. Full paged persistent drain + cursor preservation + reopen parity.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b102_idle.rdb");
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("open idle runtime");
+            runtime
+                .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+                .expect("disable background autovacuum");
+            runtime
+                .execute_query("CREATE TABLE b102_idle (id INT PRIMARY KEY, n INT)")
+                .expect("create table");
+
+            let mut next_id = 1i64;
+            for _ in 0..8 {
+                let vals = (0..100)
+                    .map(|_| {
+                        let id = next_id;
+                        next_id += 1;
+                        format!("({id}, 0)")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!("INSERT INTO b102_idle (id, n) VALUES {vals}"))
+                    .expect("seed idle rows");
+            }
+            runtime
+                .execute_query("UPDATE b102_idle SET n = 1 WHERE id <= 300")
+                .expect("create 300 dead versions");
+            runtime.checkpoint().expect("publish idle base");
+
+            let store = runtime.db().store();
+            slice_test_hooks::reset();
+            let mut cursor = store
+                .mvcc_reclaim_cursor("b102_idle".to_string())
+                .expect("open cursor");
+            let snapshots = runtime.snapshot_manager();
+
+            let mut total = 0usize;
+            for _ in 0..16 {
+                if cursor.finished() {
+                    break;
+                }
+                total += store
+                    .reclaim_mvcc_tick(
+                        &mut cursor,
+                        &snapshots,
+                        runtime.mvcc_vacuum_cutoff_xid(),
+                        8_192,
+                        1_024,
+                    )
+                    .expect("idle paged tick");
+            }
+            let total_slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
+            slice_test_hooks::reset();
+            assert!(cursor.finished(), "idle cursor must finish completely");
+            assert!(total_slices >= 5, "300 dead versions must span >= 5 64-row slices, got {total_slices}");
+            assert_eq!(total, 300, "zero leaked dead versions expected");
+            assert_eq!(
+                store
+                    .get_collection("b102_idle")
+                    .expect("collection")
+                    .count(),
+                800,
+                "only 800 live rows must remain physically"
+            );
+
+            runtime.checkpoint().expect("checkpoint after idle drain");
+            runtime.graceful_shutdown(true).expect("shutdown idle");
+        }
+
+        // Reopen and verify exact live count and updated values survive cleanly.
+        let reopened = RedDBRuntime::with_options(options).expect("reopen idle");
+        let check = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1")
+            .expect("verify reopened updated rows");
+        assert_eq!(
+            check.result.records[0].get("c"),
+            Some(&Value::Integer(300))
+        );
+        let check_all = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM b102_idle")
+            .expect("verify reopened total rows");
+        assert_eq!(
+            check_all.result.records[0].get("c"),
+            Some(&Value::Integer(800))
+        );
+        reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    #[test]
+    fn b102_snapshot_horizon_and_collection_drop_revalidated_across_yield_boundaries() {
+        // Part A: Cutoff / snapshot horizon narrows between slice 0 and slice 1.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b102_horizon.rdb");
+        let mut config = UnifiedStoreConfig::default().with_page_cache_slots(16);
+        config.resident_memory_bytes_max = Some(8 * 1024 * 1024);
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).unwrap();
+            store.create_collection("rows").unwrap();
+            let snapshots = SnapshotManager::new();
+            let xid_old = snapshots.begin();
+            snapshots.commit(xid_old);
+            let xid_mid = snapshots.begin();
+            snapshots.commit(xid_mid);
+
+            // Seed 160 dead versions retired at `xid_mid` plus 20 live rows.
+            for id in 1..=180u64 {
+                let mut entity = UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "rows",
+                    id,
+                    vec![Value::Integer(id as i64)],
+                );
+                if id <= 160 {
+                    entity.xmax = xid_mid;
+                }
+                store.insert("rows", entity).unwrap();
+            }
+            store.persist().unwrap();
+
+            // Force small 32-row slices and lower the cutoff between slice 0 and
+            // slice 1 to simulate a newly pinned retention/snapshot horizon.
+            slice_test_hooks::reset();
+            slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(32));
+            let dynamic_cutoff = Arc::new(std::sync::atomic::AtomicU64::new(xid_mid + 1));
+            let cutoff_hook = Arc::clone(&dynamic_cutoff);
+            slice_test_hooks::BETWEEN_SLICES.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |completed_slices| {
+                    if completed_slices == 1 {
+                        // Drop cutoff back to `xid_mid` so `xmax == xid_mid` is
+                        // NO LONGER strictly `< cutoff` on slice 1+!
+                        cutoff_hook.store(xid_mid, Ordering::SeqCst);
+                    }
+                }));
+            });
+
+            let mut cursor = store.mvcc_reclaim_cursor("rows".into()).unwrap();
+            let cutoff_read = Arc::clone(&dynamic_cutoff);
+            let reclaimed_first = store
+                .reclaim_mvcc_tick_with(
+                    &mut cursor,
+                    &snapshots,
+                    |_| Ok(cutoff_read.load(Ordering::SeqCst)),
+                    512,
+                    512,
+                )
+                .unwrap();
+            slice_test_hooks::reset();
+
+            // Slice 0 scanned at most 32 dead rows (or fewer if the 2 ms wall
+            // cap fired first in debug mode). Slice 1+ re-evaluated
+            // cutoff = xid_mid and MUST NOT reclaim ANY remaining dead rows!
+            assert!(
+                (1..=32).contains(&reclaimed_first),
+                "slice 0 must reclaim between 1 and 32 rows and slice 1+ must revalidate narrowed cutoff, got {reclaimed_first}"
+            );
+            assert_eq!(
+                store.get_collection("rows").unwrap().count(),
+                180 - reclaimed_first,
+                "remaining protected dead rows + 20 live rows must remain intact"
+            );
+
+            // Once horizon advances again, a fresh cursor reclaims the remaining dead rows cleanly.
+            let mut cursor2 = store.mvcc_reclaim_cursor("rows".into()).unwrap();
+            let mut reclaimed_rest = 0usize;
+            for _ in 0..16 {
+                reclaimed_rest += store
+                    .reclaim_mvcc_tick(&mut cursor2, &snapshots, xid_mid + 1, 512, 512)
+                    .unwrap();
+                if cursor2.finished() {
+                    break;
+                }
+            }
+            assert!(cursor2.finished());
+            assert_eq!(reclaimed_rest, 160 - reclaimed_first);
+            assert_eq!(store.get_collection("rows").unwrap().count(), 20);
+            store.persist().unwrap();
+        }
+        let reopened = UnifiedStore::open_with_config(&path, config).unwrap();
+        assert_eq!(reopened.get_collection("rows").unwrap().count(), 20);
+
+        // Part B: Collection replaced between slice 0 and slice 1 invalidates cursor safely.
+        let runtime = fixture();
+        let vals = (1..=100)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!("INSERT INTO reclaim_rows (id, n) VALUES {vals}"))
+            .expect("seed");
+        runtime
+            .execute_query("UPDATE reclaim_rows SET n = 1")
+            .expect("create dead versions");
+        let store = runtime.db().store();
+        let mut cursor = store
+            .mvcc_reclaim_cursor("reclaim_rows".to_string())
+            .expect("cursor");
+
+        slice_test_hooks::reset();
+        slice_test_hooks::SLICE_MAX_ROWS_OVERRIDE.with(|c| c.set(16));
+        let store_drop = Arc::clone(&store);
+        slice_test_hooks::BETWEEN_SLICES.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |completed_slices| {
+                if completed_slices == 1 {
+                    store_drop.drop_collection("reclaim_rows").unwrap();
+                    store_drop.create_collection("reclaim_rows").unwrap();
+                    let fresh = UnifiedEntity::table_row(
+                        EntityId::new(999),
+                        "reclaim_rows",
+                        999,
+                        vec![Value::Integer(999)],
+                    );
+                    store_drop.insert("reclaim_rows", fresh).unwrap();
+                }
+            }));
+        });
+        let snapshots = runtime.snapshot_manager();
+        let mut reclaimed = 0usize;
+        for _ in 0..4 {
+            reclaimed += store
+                .reclaim_mvcc_tick(
+                    &mut cursor,
+                    &snapshots,
+                    runtime.mvcc_vacuum_cutoff_xid(),
+                    512,
+                    512,
+                )
+                .expect("reclaim handles mid-tick collection replacement");
+            if cursor.finished() {
+                break;
+            }
+        }
+        slice_test_hooks::reset();
+
+        assert!(reclaimed <= 16);
+        assert!(
+            cursor.finished(),
+            "replaced collection between slices must invalidate cursor"
+        );
+        assert_eq!(
+            store
+                .get_collection("reclaim_rows")
+                .expect("new collection")
+                .count(),
+            1,
+            "replacement collection row must remain untouched"
         );
     }
 }
