@@ -151,6 +151,32 @@ test('file:// persists across close/open and holds the single-writer lock', opts
   }
 })
 
+/** `file:///C:/x` and `file://C:/x` on Windows; `file:///tmp/x` elsewhere. */
+async function checkFileUriForms(options) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'reddb-file-uri-'))
+  const file = path.join(dir, 'data.rdb').replaceAll('\\', '/')
+  try {
+    const first = await connect(`file:///${file.replace(/^\//, '')}`, options)
+    try {
+      await first.query('CREATE TABLE p (id INTEGER, v TEXT)')
+      await first.query("INSERT INTO p (id, v) VALUES (7, 'persisted')")
+    } finally { await first.close() }
+
+    const second = await connect(`file://${file}`, options)
+    try {
+      assert.equal(rows(await second.query('SELECT v FROM p WHERE id = 7'))[0].v, 'persisted')
+    } finally { await second.close() }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+test('native file URI forms open the same database', opts, () => checkFileUriForms())
+
+test('stdio file URI forms open the same database',
+  { skip: binary ? false : 'no red binary (set REDDB_BINARY_PATH)' }, () =>
+    checkFileUriForms({ binary }))
+
 /** Run `fn` with env vars set, restoring them afterwards. */
 async function withEnv(vars, fn) {
   const saved = {}
