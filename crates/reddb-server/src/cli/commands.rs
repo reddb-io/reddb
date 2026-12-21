@@ -471,6 +471,7 @@ fn server_flags() -> Vec<FlagSchema> {
                 "replica",
                 "witness",
                 "cluster-member",
+                "router",
             ]),
         FlagSchema::new("role")
             .with_short('r')
@@ -482,6 +483,7 @@ fn server_flags() -> Vec<FlagSchema> {
                 "replica",
                 "witness",
                 "cluster-member",
+                "router",
             ])
             .with_default("standalone"),
         storage_profile_flag(),

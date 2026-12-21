@@ -156,10 +156,20 @@ pub fn resolve_operational_bootstrap(
     let topology = topology.unwrap_or_else(|| node_role.implied_topology());
     validate_topology_node_role(topology, node_role)?;
 
-    let process_role = process_node_role
-        .unwrap_or(node_role)
-        .process_role()
-        .to_string();
+    // The CLI schema supplies --role=standalone even when the user only
+    // selected REDDB_NODE_ROLE or --node-role. Never boot a data runtime for
+    // an explicitly selected stateless router.
+    let process_role = match (node_role, process_node_role) {
+        (
+            OperationalNodeRole::Router,
+            None | Some(OperationalNodeRole::Standalone | OperationalNodeRole::Router),
+        ) => "router",
+        (OperationalNodeRole::Router, _) | (_, Some(OperationalNodeRole::Router)) => {
+            return Err("router role conflicts with the selected node role".into())
+        }
+        _ => process_node_role.unwrap_or(node_role).process_role(),
+    }
+    .to_string();
 
     let storage_profile = resolve_storage_selection(&input, topology)?;
     let config_file_path = resolve_config_file_path(input.config_file_path.as_deref());
@@ -454,6 +464,33 @@ mod tests {
         .unwrap();
 
         assert_eq!(plan.config_file_path, "/custom/reddb.json");
+    }
+
+    #[test]
+    fn b118e_router_role_survives_cli_schema_defaults() {
+        use crate::cli::{commands, schema::SchemaParser, token, types::FlagValue};
+
+        for flag in [Some("--role"), Some("--node-role"), None] {
+            let mut args = vec!["server".to_string()];
+            if let Some(flag) = flag {
+                args.extend([flag.to_string(), "router".to_string()]);
+            }
+            let parser = SchemaParser::new(commands::flags_for_command(Some("server")));
+            let result = parser.parse(&token::tokenize(&args));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
+                role_flag: result.flags.get("role").map(FlagValue::as_str_value),
+                node_role: result
+                    .flags
+                    .get("node-role")
+                    .map(FlagValue::as_str_value)
+                    .or_else(|| flag.is_none().then(|| "router".into())),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(plan.topology, OperationalTopology::Cluster);
+            assert_eq!(plan.process_role, "router", "{flag:?}");
+        }
     }
 
     #[test]
