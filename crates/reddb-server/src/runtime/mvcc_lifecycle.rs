@@ -1215,6 +1215,7 @@ impl RedDBRuntime {
                         .update(old.clone())
                         .map_err(|error| RedDBError::Internal(error.to_string()))?;
                     store.context_index().index_entity(collection, &old);
+                    super::impl_kv::restore_kv_tag_index_for_entity(self, &store, collection, &old);
                     let fields = crate::application::ports::entity_row_fields_snapshot(&old);
                     self.index_store_ref()
                         .index_entity_insert(collection, old_id, &fields)
@@ -1281,7 +1282,14 @@ impl RedDBRuntime {
                     } else {
                         entity.set_xmax(previous_xmax);
                     }
-                    let _ = manager.update(entity);
+                    let _ = manager.update(entity.clone());
+                    store.context_index().index_entity(&collection, &entity);
+                    super::impl_kv::restore_kv_tag_index_for_entity(
+                        self,
+                        &store,
+                        &collection,
+                        &entity,
+                    );
                 }
             }
         }
@@ -1416,7 +1424,11 @@ impl RedDBRuntime {
                         } else {
                             entity.set_xmax(*previous_xmax);
                         }
-                        let _ = manager.update(entity);
+                        let _ = manager.update(entity.clone());
+                        store.context_index().index_entity(collection, &entity);
+                        super::impl_kv::restore_kv_tag_index_for_entity(
+                            self, &store, collection, &entity,
+                        );
                         revived += 1;
                     }
                 }

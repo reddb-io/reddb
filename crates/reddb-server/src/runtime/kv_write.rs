@@ -52,6 +52,69 @@ pub(crate) fn create_batch(
         contract.ensure_model(CollectionModel::VAULT)?;
     } else {
         contract.ensure_model(CollectionModel::KV)?;
+        let versioned = super::kv_read::is_versioned(runtime, CollectionModel::KV, collection)?;
+        let mut seen_keys = std::collections::HashSet::with_capacity(inputs.len());
+        let mut has_duplicate_keys = false;
+        for input in &inputs {
+            if !seen_keys.insert(input.key.as_str()) {
+                has_duplicate_keys = true;
+                break;
+            }
+        }
+        let has_existing_key = if !versioned && !has_duplicate_keys {
+            let store = db.store();
+            if store
+                .get_collection(collection)
+                .is_some_and(|m| m.count() > 0)
+            {
+                let resolver = super::kv_read::KvReadResolver::for_keyed_model(
+                    runtime,
+                    CollectionModel::KV,
+                    collection,
+                )?;
+                let mut found_existing = false;
+                for input in &inputs {
+                    if resolver.identity(&input.key)?.is_some() {
+                        found_existing = true;
+                        break;
+                    }
+                }
+                found_existing
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // Overwrites, duplicate batch keys, or versioned KV collections must
+        // go through keyed MVCC replacement so `KV GET`, `KV LIST`, and SQL
+        // `SELECT` never observe duplicate live versions and `ROLLBACK` /
+        // `SAVEPOINT` restores prior committed rows cleanly (`B-83`).
+        if versioned || has_duplicate_keys || has_existing_key {
+            let ops = super::impl_kv::KvAtomicOps::new(runtime);
+            let store = db.store();
+            let mut outputs = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                let (_, id) = ops.set_with_tags_and_metadata(
+                    collection,
+                    &input.key,
+                    input.value,
+                    None,
+                    &[],
+                    false,
+                    input.metadata,
+                )?;
+                outputs.push(CreateEntityOutput {
+                    id,
+                    entity: if need_entities {
+                        store.get(collection, id)
+                    } else {
+                        None
+                    },
+                });
+            }
+            return Ok(outputs);
+        }
     }
     let mut rows = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -70,9 +133,19 @@ pub(crate) fn create_batch(
             vector_links: Vec::new(),
         });
     }
-    let result = runtime
-        .mutation_engine()
-        .apply(collection.to_string(), rows)?;
+    let apply = || {
+        runtime
+            .mutation_engine()
+            .apply(collection.to_string(), rows)
+    };
+    let result = if !vault
+        && runtime.current_xid().is_some()
+        && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+    {
+        runtime.with_deferred_store_wal_if_transaction(apply)?
+    } else {
+        apply()?
+    };
     let store = db.store();
     Ok(result
         .ids
