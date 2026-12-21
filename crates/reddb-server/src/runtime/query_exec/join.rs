@@ -714,7 +714,7 @@ impl JoinAggregateGroup {
             sensitive_keys: vec![false; values.len()],
             values,
             sensitive: sensitive.to_vec(),
-            integer_sums: vec![Some(0); state.sums.len()],
+            integer_sums: vec![Some(0); state.sum_slot_count()],
             state,
         }
     }

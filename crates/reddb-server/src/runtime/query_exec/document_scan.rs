@@ -41,8 +41,7 @@ use std::sync::{Arc, OnceLock};
 use reddb_engine::catalog::CollectionModel;
 use reddb_engine::query::planning::aggregation::AggregateGroupBinding;
 use reddb_engine::query::runtime::aggregation::{
-    add_exact_sum_float, add_exact_sum_int, build_aggregate_group_key, AggregateGroupKey,
-    CompiledAggPlan, ProjSlot, SlottedAggState,
+    build_aggregate_group_key, AggregateGroupKey, CompiledAggPlan, ProjSlot, SlottedAggState,
 };
 use reddb_engine::query::runtime::field_resolution::{
     parse_runtime_document_path, resolve_runtime_document_json_path,
@@ -2687,20 +2686,9 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                     }
                     if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
                         match input {
-                            DocSumInput::Int(v) => add_exact_sum_int(
-                                &mut state.sums[*slot_idx],
-                                &mut state.sum_ints[*slot_idx],
-                                &mut state.sum_has_float[*slot_idx],
-                                v,
-                            ),
-                            DocSumInput::Float(f) => add_exact_sum_float(
-                                &mut state.sums[*slot_idx],
-                                state.sum_ints[*slot_idx],
-                                &mut state.sum_has_float[*slot_idx],
-                                f,
-                            ),
+                            DocSumInput::Int(v) => state.add_sum_int_sample(*slot_idx, v),
+                            DocSumInput::Float(f) => state.add_sum_float_sample(*slot_idx, f),
                         }
-                        state.sum_agg_counts[*slot_idx] += 1;
                     }
                 }
                 DocAggOp::SumCountSq { slot_idx, field } => {
@@ -2712,25 +2700,14 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                     if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
                         let n = match input {
                             DocSumInput::Int(v) => {
-                                add_exact_sum_int(
-                                    &mut state.sums[*slot_idx],
-                                    &mut state.sum_ints[*slot_idx],
-                                    &mut state.sum_has_float[*slot_idx],
-                                    v,
-                                );
+                                state.add_sum_int_sample(*slot_idx, v);
                                 v as f64
                             }
                             DocSumInput::Float(f) => {
-                                add_exact_sum_float(
-                                    &mut state.sums[*slot_idx],
-                                    state.sum_ints[*slot_idx],
-                                    &mut state.sum_has_float[*slot_idx],
-                                    f,
-                                );
+                                state.add_sum_float_sample(*slot_idx, f);
                                 f
                             }
                         };
-                        state.sum_agg_counts[*slot_idx] += 1;
                         state.sum_squares[*slot_idx] += n * n;
                     }
                 }

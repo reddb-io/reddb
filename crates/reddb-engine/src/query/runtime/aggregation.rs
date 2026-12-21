@@ -799,9 +799,9 @@ impl CompiledAggPlan {
 #[doc(hidden)]
 pub struct SlottedAggState {
     pub count: u64,
-    pub sums: Vec<f64>,
-    pub sum_ints: Vec<i128>,
-    pub sum_has_float: Vec<bool>,
+    sums: Vec<f64>,
+    sum_ints: Vec<i128>,
+    sum_has_float: Vec<bool>,
     pub sum_agg_counts: Vec<u64>,
     pub sum_squares: Vec<f64>,
     pub count_only: Vec<u64>,
@@ -846,6 +846,142 @@ impl SlottedAggState {
             merged_tdigests: vec![None; plan.n_tdigest_merge],
             approx_top_k: vec![None; plan.n_approx_top_k],
         }
+    }
+
+    #[inline]
+    pub fn sum_slot_count(&self) -> usize {
+        self.sums.len()
+    }
+
+    /// Accumulate one exact integer sample into `slot`, keeping `sums`,
+    /// `sum_ints`, `sum_has_float`, and `sum_agg_counts` synchronized.
+    #[inline]
+    pub fn add_sum_int_sample(&mut self, slot: usize, value: i128) {
+        add_exact_sum_int(
+            &mut self.sums[slot],
+            &mut self.sum_ints[slot],
+            &mut self.sum_has_float[slot],
+            value,
+        );
+        self.sum_agg_counts[slot] += 1;
+    }
+
+    /// Accumulate one floating-point sample into `slot`, keeping `sums`,
+    /// `sum_ints`, `sum_has_float`, and `sum_agg_counts` synchronized.
+    #[inline]
+    pub fn add_sum_float_sample(&mut self, slot: usize, value: f64) {
+        add_exact_sum_float(
+            &mut self.sums[slot],
+            self.sum_ints[slot],
+            &mut self.sum_has_float[slot],
+            value,
+        );
+        self.sum_agg_counts[slot] += 1;
+    }
+
+    /// Accumulate a pre-summed batch of `count` exact integers into `slot`.
+    #[inline]
+    pub fn add_sum_int_batch(&mut self, slot: usize, sum: i128, count: u64) {
+        if count == 0 {
+            return;
+        }
+        add_exact_sum_int(
+            &mut self.sums[slot],
+            &mut self.sum_ints[slot],
+            &mut self.sum_has_float[slot],
+            sum,
+        );
+        self.sum_agg_counts[slot] += count;
+    }
+
+    /// Replace `slot` with a precomputed exact integer sum of `count` values.
+    #[inline]
+    pub fn set_sum_int(&mut self, slot: usize, sum: i128, count: u64) {
+        if count == 0 {
+            self.sums[slot] = 0.0;
+            self.sum_ints[slot] = 0;
+            self.sum_has_float[slot] = false;
+            self.sum_agg_counts[slot] = 0;
+        } else {
+            self.sums[slot] = sum as f64;
+            self.sum_ints[slot] = sum;
+            self.sum_has_float[slot] = false;
+            self.sum_agg_counts[slot] = count;
+        }
+    }
+
+    /// Replace `slot` with a precomputed floating-point sum of `count` values.
+    #[inline]
+    pub fn set_sum_float(&mut self, slot: usize, sum: f64, count: u64) {
+        if count == 0 {
+            self.sums[slot] = 0.0;
+            self.sum_ints[slot] = 0;
+            self.sum_has_float[slot] = false;
+            self.sum_agg_counts[slot] = 0;
+        } else {
+            self.sums[slot] = sum;
+            self.sum_ints[slot] = 0;
+            self.sum_has_float[slot] = true;
+            self.sum_agg_counts[slot] = count;
+        }
+    }
+
+    /// Fill every sum slot with a precomputed floating-point sum of `count` values.
+    #[inline]
+    pub fn fill_sum_float(&mut self, sum: f64, count: u64) {
+        if count == 0 {
+            self.sums.fill(0.0);
+            self.sum_ints.fill(0);
+            self.sum_has_float.fill(false);
+            self.sum_agg_counts.fill(0);
+        } else {
+            self.sums.fill(sum);
+            self.sum_ints.fill(0);
+            self.sum_has_float.fill(true);
+            self.sum_agg_counts.fill(count);
+        }
+    }
+
+    /// Borrow the synchronized sum vectors for native spill encoding.
+    #[inline]
+    pub fn spill_sums(&self) -> (&[f64], &[i128], &[bool]) {
+        (&self.sums, &self.sum_ints, &self.sum_has_float)
+    }
+
+    /// Reconstruct the sum portion of a spilled `SlottedAggState`, validating
+    /// that all three parallel sum vectors have identical length.
+    pub fn with_spilled_sums(
+        count: u64,
+        sums: Vec<f64>,
+        sum_ints: Vec<i128>,
+        sum_has_float: Vec<bool>,
+    ) -> Result<Self, &'static str> {
+        if sums.len() != sum_ints.len() || sums.len() != sum_has_float.len() {
+            return Err("spilled aggregate sum slot length mismatch");
+        }
+        Ok(Self {
+            count,
+            sums,
+            sum_ints,
+            sum_has_float,
+            sum_agg_counts: Vec::new(),
+            sum_squares: Vec::new(),
+            count_only: Vec::new(),
+            mins: Vec::new(),
+            maxs: Vec::new(),
+            all_values: Vec::new(),
+            concat_values: Vec::new(),
+            first_values: Vec::new(),
+            last_values: Vec::new(),
+            array_values: Vec::new(),
+            distinct_sets: Vec::new(),
+            sum_distinct_values: Vec::new(),
+            approx_hlls: Vec::new(),
+            merged_hlls: Vec::new(),
+            approx_tdigests: Vec::new(),
+            merged_tdigests: Vec::new(),
+            approx_top_k: Vec::new(),
+        })
     }
 }
 
