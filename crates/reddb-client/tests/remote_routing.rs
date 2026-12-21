@@ -855,3 +855,854 @@ async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
     r2_task.abort();
     r3_task.abort();
 }
+
+#[tokio::test]
+async fn b118c_read_only_mode_sends_wire_flags_and_never_falls_back_to_primary_by_default() {
+    use reddb_client::{ClientConnectOptions, ConnectionMode, JsonValue, RoutingMode};
+    use std::sync::atomic::AtomicBool;
+
+    // --- 1. RedWire: Hello.read_only=true + zero primary fallback by default ---
+    let primary_queries = Arc::new(AtomicU64::new(0));
+    let replica_queries = Arc::new(AtomicU64::new(0));
+    let saw_ro_hello_primary = Arc::new(AtomicBool::new(false));
+    let saw_ro_hello_replica = Arc::new(AtomicBool::new(false));
+
+    let topology = Arc::new(RwLock::new(Topology {
+        epoch: 1,
+        primary: Endpoint {
+            addr: String::new(),
+            region: "us".into(),
+        },
+        replicas: Vec::new(),
+    }));
+
+    async fn spawn_ro_wire_node(
+        label: &'static str,
+        topology: Membership,
+        query_count: Arc<AtomicU64>,
+        saw_ro_hello: Arc<AtomicBool>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = format!("red://{}", listener.local_addr().expect("addr"));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let topology = Arc::clone(&topology);
+                let query_count = Arc::clone(&query_count);
+                let saw_ro_hello = Arc::clone(&saw_ro_hello);
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 2];
+                    if stream.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let features = reddb_wire::query_with_params::FEATURE_PARAMS
+                        | reddb_wire::routing::FEATURE_TOPOLOGY
+                        | reddb_wire::redwire::FEATURE_READ_ONLY;
+                    while let Ok(frame) = redwire::read_frame_async(&mut stream).await {
+                        let bye = frame.kind == MessageKind::Bye;
+                        let (kind, payload) = match frame.kind {
+                            MessageKind::Hello => {
+                                let hello =
+                                    redwire::Hello::from_payload(&frame.payload).expect("hello");
+                                if hello.read_only {
+                                    assert_ne!(
+                                        hello.features & reddb_wire::redwire::FEATURE_READ_ONLY,
+                                        0,
+                                        "read_only Hello must set FEATURE_READ_ONLY"
+                                    );
+                                    saw_ro_hello.store(true, Ordering::SeqCst);
+                                }
+                                (
+                                    MessageKind::HelloAck,
+                                    redwire::build_hello_ack(1, "anonymous", features, None),
+                                )
+                            }
+                            MessageKind::AuthResponse => (
+                                MessageKind::AuthOk,
+                                redwire::build_auth_ok_payload(
+                                    "b118c-sess",
+                                    "anonymous",
+                                    "read",
+                                    features,
+                                ),
+                            ),
+                            MessageKind::Topology => (
+                                MessageKind::Result,
+                                reddb_wire::encode_topology(&*topology.read().await),
+                            ),
+                            MessageKind::Query | MessageKind::QueryWithParams => {
+                                query_count.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    MessageKind::Result,
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "statement": "select",
+                                        "columns": ["node"],
+                                        "records": [{ "node": label }],
+                                        "affected": 0,
+                                    }))
+                                    .unwrap(),
+                                )
+                            }
+                            MessageKind::Bye => (MessageKind::Bye, Vec::new()),
+                            other => panic!("unexpected frame {other:?}"),
+                        };
+                        let resp = redwire::build_reply_frame(frame.correlation_id, kind, payload)
+                            .expect("reply");
+                        if redwire::write_frame_async(&mut stream, &resp)
+                            .await
+                            .is_err()
+                            || bye
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    let (primary_addr, primary_task) = spawn_ro_wire_node(
+        "primary",
+        Arc::clone(&topology),
+        Arc::clone(&primary_queries),
+        Arc::clone(&saw_ro_hello_primary),
+    )
+    .await;
+    let (replica_addr, replica_task) = spawn_ro_wire_node(
+        "replica",
+        Arc::clone(&topology),
+        Arc::clone(&replica_queries),
+        Arc::clone(&saw_ro_hello_replica),
+    )
+    .await;
+
+    {
+        let mut t = topology.write().await;
+        t.primary.addr = primary_addr.clone();
+        t.replicas = vec![ReplicaInfo {
+            addr: replica_addr.clone(),
+            region: "us".into(),
+            healthy: true,
+            lag_ms: 25,
+            last_applied_lsn: 100,
+            rebootstrapping: false,
+        }];
+    }
+
+    // 1a. Healthy replica within maxLagMs=50 serves read; Hello.read_only=true sent.
+    let db = Reddb::connect(&format!(
+        "{primary_addr}?mode=read-only&routing=direct&maxLagMs=50"
+    ))
+    .await
+    .expect("connect ro");
+    assert_eq!(db.connection_mode(), ConnectionMode::ReadOnly);
+    assert_eq!(db.effective_routing_mode(), Some(RoutingMode::Direct));
+    let row = db.query("SELECT node FROM t").await.expect("ro select");
+    assert_eq!(
+        row.rows[0][0].1,
+        reddb_client::ValueOut::String("replica".into())
+    );
+    assert!(saw_ro_hello_replica.load(Ordering::SeqCst));
+    assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(replica_queries.load(Ordering::SeqCst), 1);
+
+    // 1b. Writes rejected locally with ErrorCode::ReadOnly without hitting primary.
+    let write_err = db
+        .query("INSERT INTO t (id) VALUES (1)")
+        .await
+        .expect_err("ro insert must fail");
+    assert_eq!(write_err.code, ErrorCode::ReadOnly);
+    let ins_err = db
+        .insert("t", &JsonValue::object([("id", JsonValue::number(1.0))]))
+        .await
+        .expect_err("ro insert helper must fail");
+    assert_eq!(ins_err.code, ErrorCode::ReadOnly);
+    let del_err = db
+        .delete("t", "1")
+        .await
+        .expect_err("ro delete helper must fail");
+    assert_eq!(del_err.code, ErrorCode::ReadOnly);
+    assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
+    db.close().await.expect("close");
+
+    // 1c. Replica exceeds maxLagMs=10 -> default allowPrimaryFallback=false FAILS CLOSED,
+    //     NEVER silently falling back to primary!
+    let strict_db = Reddb::connect(&format!(
+        "{primary_addr}?mode=read-only&routing=direct&maxLagMs=10"
+    ))
+    .await
+    .expect("connect strict lag");
+    let err = strict_db
+        .query("SELECT node FROM t")
+        .await
+        .expect_err("must fail closed when no replica meets maxLagMs");
+    assert_eq!(err.code, ErrorCode::ReadOnly);
+    assert_eq!(
+        primary_queries.load(Ordering::SeqCst),
+        0,
+        "primary MUST NEVER be hit when allowPrimaryFallback=false"
+    );
+    strict_db.close().await.expect("close");
+
+    // 1d. Explicit allowPrimaryFallback=true allows fallback to primary with Hello.read_only=true.
+    let fallback_db = Reddb::connect_with_options(
+        &primary_addr,
+        ClientConnectOptions::new()
+            .with_mode(ConnectionMode::ReadOnly)
+            .with_routing(RoutingMode::Direct)
+            .with_max_lag_ms(10)
+            .with_allow_primary_fallback(true),
+    )
+    .await
+    .expect("connect explicit fallback");
+    let res = fallback_db
+        .query("SELECT node FROM t")
+        .await
+        .expect("explicit fallback succeeds");
+    assert_eq!(
+        res.rows[0][0].1,
+        reddb_client::ValueOut::String("primary".into())
+    );
+    assert!(saw_ro_hello_primary.load(Ordering::SeqCst));
+    assert_eq!(primary_queries.load(Ordering::SeqCst), 1);
+    fallback_db.close().await.expect("close");
+
+    primary_task.abort();
+    replica_task.abort();
+
+    // --- 2. HTTP: X-RedDB-Read-Only: true header + fail-closed zero primary fallback ---
+    let http_primary_hits = Arc::new(AtomicU64::new(0));
+    let http_replica_hits = Arc::new(AtomicU64::new(0));
+    let http_saw_ro_header = Arc::new(AtomicBool::new(false));
+    let http_topo = Arc::new(RwLock::new(Topology {
+        epoch: 1,
+        primary: Endpoint {
+            addr: String::new(),
+            region: String::new(),
+        },
+        replicas: Vec::new(),
+    }));
+
+    async fn spawn_ro_http_node(
+        label: &'static str,
+        topology: Membership,
+        hits: Arc<AtomicU64>,
+        saw_ro: Arc<AtomicBool>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = format!("http://{}", listener.local_addr().expect("addr"));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let topology = Arc::clone(&topology);
+                let hits = Arc::clone(&hits);
+                let saw_ro = Arc::clone(&saw_ro);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        if stream.read_exact(&mut b).await.is_err() {
+                            return;
+                        }
+                        req.push(b[0]);
+                    }
+                    let headers = String::from_utf8_lossy(&req).to_string();
+                    let len = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    if len > 0 && stream.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let (status, payload) = if headers.starts_with("GET /v1/topology") {
+                        (
+                            "200 OK",
+                            reddb_wire::routing::topology_json(&*topology.read().await).to_string(),
+                        )
+                    } else if headers.starts_with("GET /cluster/topology") {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                    } else if headers.starts_with("GET /health") {
+                        ("200 OK", r#"{"ok":true}"#.to_string())
+                    } else {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if headers
+                            .to_ascii_lowercase()
+                            .contains("x-reddb-read-only: true")
+                        {
+                            saw_ro.store(true, Ordering::SeqCst);
+                        }
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "statement": "select",
+                                "columns": ["node"],
+                                "records": [{ "node": label }]
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    let (hp_addr, hp_task) = spawn_ro_http_node(
+        "http-primary",
+        Arc::clone(&http_topo),
+        Arc::clone(&http_primary_hits),
+        Arc::clone(&http_saw_ro_header),
+    )
+    .await;
+    let (hr_addr, hr_task) = spawn_ro_http_node(
+        "http-replica",
+        Arc::clone(&http_topo),
+        Arc::clone(&http_replica_hits),
+        Arc::clone(&http_saw_ro_header),
+    )
+    .await;
+    {
+        let mut t = http_topo.write().await;
+        t.primary.addr = hp_addr.clone();
+        t.replicas = vec![ReplicaInfo {
+            addr: hr_addr.clone(),
+            region: String::new(),
+            healthy: true,
+            lag_ms: 10,
+            last_applied_lsn: 50,
+            rebootstrapping: false,
+        }];
+    }
+
+    let http_ro = Reddb::connect(&format!(
+        "{hp_addr}?mode=read-only&routing=direct&maxLagMs=30"
+    ))
+    .await
+    .expect("http ro");
+    let res = http_ro.query("SELECT 1").await.expect("http ro select");
+    assert_eq!(
+        res.rows[0][0].1,
+        reddb_client::ValueOut::String("http-replica".into())
+    );
+    assert!(http_saw_ro_header.load(Ordering::SeqCst));
+    assert_eq!(http_primary_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(http_replica_hits.load(Ordering::SeqCst), 1);
+    http_ro.close().await.expect("close");
+
+    hp_task.abort();
+    hr_task.abort();
+}
+
+fn dummy_tls_server_config() -> Arc<rustls::ServerConfig> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+    Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .expect("TLS server"),
+    )
+}
+
+#[tokio::test]
+async fn b118c_single_endpoint_never_dials_advertised_peers_and_pins_to_seed() {
+    use reddb_client::RoutingMode;
+
+    let peer_dials = Arc::new(AtomicU64::new(0));
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind peer");
+    let peer_wire_addr = format!("red://{}", peer_listener.local_addr().expect("peer addr"));
+    let peer_dials_c = Arc::clone(&peer_dials);
+    let peer_task = tokio::spawn(async move {
+        loop {
+            if peer_listener.accept().await.is_ok() {
+                peer_dials_c.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let topology = Arc::new(RwLock::new(Topology {
+        epoch: 1,
+        primary: Endpoint {
+            addr: String::new(),
+            region: String::new(),
+        },
+        replicas: vec![ReplicaInfo {
+            addr: peer_wire_addr.clone(),
+            region: String::new(),
+            healthy: true,
+            lag_ms: 0,
+            last_applied_lsn: 10,
+            rebootstrapping: false,
+        }],
+    }));
+    let (seed_addr, seed_task) = start_node(
+        "red",
+        "seed-only",
+        Arc::clone(&topology),
+        dummy_tls_server_config(),
+    )
+    .await;
+    topology.write().await.primary.addr = seed_addr.clone();
+
+    let db = Reddb::connect(&format!(
+        "{seed_addr}?token=test-token&routing=single-endpoint&mode=read-only"
+    ))
+    .await
+    .expect("connect single-endpoint");
+    assert_eq!(
+        db.effective_routing_mode(),
+        Some(RoutingMode::SingleEndpoint)
+    );
+    for _ in 0..10 {
+        let res = db.query("SELECT node FROM t").await.expect("seed read");
+        assert_eq!(
+            res.rows[0][0].1,
+            reddb_client::ValueOut::String("seed-only".into())
+        );
+    }
+    assert_eq!(
+        peer_dials.load(Ordering::SeqCst),
+        0,
+        "single-endpoint MUST NEVER dial advertised peer addresses"
+    );
+    db.close().await.expect("close");
+    seed_task.abort();
+    peer_task.abort();
+}
+
+#[tokio::test]
+async fn b118c_direct_sharded_owner_routing_hot_mirror_replicas_and_0x31_moved_retry() {
+    use reddb_client::RoutingMode;
+
+    // Choose deterministic keys in slot range 0..8192 (range 1, no mirror) and
+    // slot range 8192..16384 (range 2, with hot_mirror_replica).
+    let key_range1 = (0..1000u32)
+        .map(|i| format!("k1-{i}"))
+        .find(|k| reddb_wire::routing::hash_shard_key_to_slot(k.as_bytes()) < 8192)
+        .expect("key in 0..8192");
+    let key_range2 = (0..1000u32)
+        .map(|i| format!("k2-{i}"))
+        .find(|k| reddb_wire::routing::hash_shard_key_to_slot(k.as_bytes()) >= 8192)
+        .expect("key in 8192..16384");
+
+    let owner_a_hits = Arc::new(AtomicU64::new(0));
+    let owner_b_hits = Arc::new(AtomicU64::new(0));
+    let mirror_b_hits = Arc::new(AtomicU64::new(0));
+    let write_attempts_a = Arc::new(AtomicU64::new(0));
+    let moved_once_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drop_write_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let owner_a_addr_holder: Arc<RwLock<String>> = Arc::new(RwLock::new(String::new()));
+
+    async fn spawn_shard_redwire(
+        label: &'static str,
+        hits: Arc<AtomicU64>,
+        write_attempts: Arc<AtomicU64>,
+        moved_once: Arc<std::sync::atomic::AtomicBool>,
+        moved_target: Arc<RwLock<String>>,
+        drop_write: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits);
+                let write_attempts = Arc::clone(&write_attempts);
+                let moved_once = Arc::clone(&moved_once);
+                let moved_target = Arc::clone(&moved_target);
+                let drop_write = Arc::clone(&drop_write);
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 2];
+                    if stream.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let features = reddb_wire::query_with_params::FEATURE_PARAMS
+                        | reddb_wire::redwire::FEATURE_READ_ONLY;
+                    while let Ok(frame) = redwire::read_frame_async(&mut stream).await {
+                        let bye = frame.kind == MessageKind::Bye;
+                        let reply = match frame.kind {
+                            MessageKind::Hello => redwire::build_reply_frame(
+                                frame.correlation_id,
+                                MessageKind::HelloAck,
+                                redwire::build_hello_ack(1, "anonymous", features, None),
+                            )
+                            .unwrap(),
+                            MessageKind::AuthResponse => redwire::build_reply_frame(
+                                frame.correlation_id,
+                                MessageKind::AuthOk,
+                                redwire::build_auth_ok_payload(
+                                    "shard-sess",
+                                    "anonymous",
+                                    "write",
+                                    features,
+                                ),
+                            )
+                            .unwrap(),
+                            MessageKind::QueryWithParams => {
+                                let req =
+                                    reddb_wire::query_with_params::decode_query_with_params_request(
+                                        &frame.payload,
+                                    )
+                                    .expect("qwp");
+                                if req
+                                    .sql
+                                    .trim_start()
+                                    .to_ascii_uppercase()
+                                    .starts_with("INSERT")
+                                {
+                                    write_attempts.fetch_add(1, Ordering::SeqCst);
+                                    if drop_write.load(Ordering::SeqCst) {
+                                        // Drop connection mid-write: client MUST NOT auto-retry!
+                                        drop(stream);
+                                        return;
+                                    }
+                                }
+                                if moved_once.swap(false, Ordering::SeqCst) {
+                                    let target = moved_target.read().await.clone();
+                                    reddb_wire::build_moved_redirect_frame(
+                                        frame.correlation_id,
+                                        &reddb_wire::MovedRedirect {
+                                            slot: Some(u64::from(
+                                                reddb_wire::routing::hash_shard_key_to_slot(
+                                                    b"moved",
+                                                ),
+                                            )),
+                                            collection: "orders".to_string(),
+                                            range_id: 2,
+                                            owner_addr: target,
+                                            ownership_epoch: 2,
+                                            catalog_version: 2,
+                                            reason: "rebalance".to_string(),
+                                        },
+                                    )
+                                } else {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    redwire::build_reply_frame(
+                                        frame.correlation_id,
+                                        MessageKind::Result,
+                                        serde_json::to_vec(&serde_json::json!({
+                                            "statement": "select",
+                                            "columns": ["node"],
+                                            "records": [{ "node": label }],
+                                            "affected": 0,
+                                        }))
+                                        .unwrap(),
+                                    )
+                                    .unwrap()
+                                }
+                            }
+                            MessageKind::Bye => redwire::build_reply_frame(
+                                frame.correlation_id,
+                                MessageKind::Bye,
+                                Vec::new(),
+                            )
+                            .unwrap(),
+                            other => panic!("unexpected frame {other:?}"),
+                        };
+                        if redwire::write_frame_async(&mut stream, &reply)
+                            .await
+                            .is_err()
+                            || bye
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    let (owner_a_addr, task_a) = spawn_shard_redwire(
+        "owner-a",
+        Arc::clone(&owner_a_hits),
+        Arc::clone(&write_attempts_a),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::clone(&owner_a_addr_holder),
+        Arc::clone(&drop_write_a),
+    )
+    .await;
+    *owner_a_addr_holder.write().await = format!("red://{owner_a_addr}");
+
+    let (owner_b_addr, task_b) = spawn_shard_redwire(
+        "owner-b",
+        Arc::clone(&owner_b_hits),
+        Arc::new(AtomicU64::new(0)),
+        Arc::clone(&moved_once_b),
+        Arc::clone(&owner_a_addr_holder),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await;
+    let (mirror_b_addr, task_m) = spawn_shard_redwire(
+        "mirror-b",
+        Arc::clone(&mirror_b_hits),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::clone(&owner_a_addr_holder),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await;
+
+    // HTTP `/cluster/topology` seed advertising both ranges + hot_mirror_replicas.
+    let topo_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind topo");
+    let topo_http_url = format!("http://{}", topo_listener.local_addr().unwrap());
+    let topo_json = serde_json::json!({
+        "cluster_id": "b118c-test",
+        "peers": [
+            { "node_id": "node-a", "redwire_addr": owner_a_addr, "http_addr": topo_http_url },
+            { "node_id": "node-b", "redwire_addr": owner_b_addr, "http_addr": topo_http_url },
+            { "node_id": "mirror-b", "redwire_addr": mirror_b_addr, "http_addr": topo_http_url },
+        ],
+        "ranges": [
+            {
+                "collection": "orders",
+                "range_id": 1,
+                "shard_column": "id",
+                "slot_start": 0,
+                "slot_end": 8192,
+                "owner_id": "node-a",
+                "owner_redwire_addr": owner_a_addr,
+                "hot_mirror_replicas": [],
+                "ownership_epoch": 1,
+                "catalog_version": 1,
+            },
+            {
+                "collection": "orders",
+                "range_id": 2,
+                "shard_column": "id",
+                "slot_start": 8192,
+                "slot_end": 16384,
+                "owner_id": "node-b",
+                "owner_redwire_addr": owner_b_addr,
+                "hot_mirror_replicas": ["mirror-b"],
+                "ownership_epoch": 1,
+                "catalog_version": 1,
+            }
+        ]
+    })
+    .to_string();
+    let topo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = topo_listener.accept().await else {
+                break;
+            };
+            let body = topo_json.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    req.push(b[0]);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1. RW direct client: 1-hop owner routing straight to owner-b for range 2!
+    let rw_db = Reddb::connect(&format!(
+        "red://{owner_a_addr}?routing=direct&clusterHttpSeed={topo_http_url}"
+    ))
+    .await
+    .expect("connect rw direct");
+    assert_eq!(rw_db.effective_routing_mode(), Some(RoutingMode::Direct));
+    let res = rw_db
+        .query_for_key(
+            "orders",
+            key_range2.as_bytes(),
+            "SELECT node FROM orders WHERE id = $1",
+            vec![Value::Text(key_range2.clone())],
+        )
+        .await
+        .expect("1-hop owner-b");
+    assert_eq!(
+        res.rows[0][0].1,
+        reddb_client::ValueOut::String("owner-b".into())
+    );
+    assert_eq!(owner_b_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(owner_a_hits.load(Ordering::SeqCst), 0);
+
+    // 2. 0x31 MovedRedirect invalidation + bounded retry: owner-b redirects to owner-a!
+    moved_once_b.store(true, Ordering::SeqCst);
+    let moved_res = rw_db
+        .query_for_key(
+            "orders",
+            key_range2.as_bytes(),
+            "SELECT node FROM orders WHERE id = $1",
+            vec![Value::Text(key_range2.clone())],
+        )
+        .await
+        .expect("0x31 MOVED retry succeeds");
+    assert_eq!(
+        moved_res.rows[0][0].1,
+        reddb_client::ValueOut::String("owner-a".into())
+    );
+    assert_eq!(owner_a_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Ambiguous write after TCP drop MUST NEVER be auto-retried!
+    drop_write_a.store(true, Ordering::SeqCst);
+    let write_err = rw_db
+        .query_for_key(
+            "orders",
+            key_range1.as_bytes(),
+            "INSERT INTO orders (id) VALUES ($1)",
+            vec![Value::Text(key_range1.clone())],
+        )
+        .await
+        .expect_err("dropped write must return error");
+    assert_eq!(write_err.code, ErrorCode::Network);
+    assert_eq!(
+        write_attempts_a.load(Ordering::SeqCst),
+        1,
+        "ambiguous write must NEVER be auto-retried"
+    );
+    rw_db.close().await.expect("close rw");
+
+    // 4. RO direct client: routes range 2 reads to hot_mirror_replicas (`mirror-b`)
+    //    and fails closed on range 1 (zero hot_mirror_replicas, allowPrimaryFallback=false)!
+    let ro_db = Reddb::connect(&format!(
+        "red://{owner_a_addr}?mode=read-only&routing=direct&clusterHttpSeed={topo_http_url}"
+    ))
+    .await
+    .expect("connect ro direct");
+    let mirror_res = ro_db
+        .query_for_key(
+            "orders",
+            key_range2.as_bytes(),
+            "SELECT node FROM orders WHERE id = $1",
+            vec![Value::Text(key_range2.clone())],
+        )
+        .await
+        .expect("ro hot_mirror_replicas");
+    assert_eq!(
+        mirror_res.rows[0][0].1,
+        reddb_client::ValueOut::String("mirror-b".into())
+    );
+    assert_eq!(mirror_b_hits.load(Ordering::SeqCst), 1);
+
+    let hits_a_before = owner_a_hits.load(Ordering::SeqCst);
+    let no_mirror_err = ro_db
+        .query_for_key(
+            "orders",
+            key_range1.as_bytes(),
+            "SELECT node FROM orders WHERE id = $1",
+            vec![Value::Text(key_range1.clone())],
+        )
+        .await
+        .expect_err(
+            "range with zero hot_mirror_replicas must fail closed when allowPrimaryFallback=false",
+        );
+    assert_eq!(no_mirror_err.code, ErrorCode::ReadOnly);
+    assert_eq!(
+        owner_a_hits.load(Ordering::SeqCst),
+        hits_a_before,
+        "range owner MUST NOT be hit when hot_mirror_replicas is empty and allowPrimaryFallback=false"
+    );
+    ro_db.close().await.expect("close ro");
+
+    task_a.abort();
+    task_b.abort();
+    task_m.abort();
+    topo_task.abort();
+}
+
+#[tokio::test]
+async fn b118c_auto_routing_degrades_to_single_endpoint_when_peers_unreachable() {
+    use reddb_client::RoutingMode;
+
+    // Bind & immediately drop a listener to get a guaranteed-closed port (fast ECONNREFUSED).
+    let dead_port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral")
+        .local_addr()
+        .unwrap()
+        .port();
+    let unreachable_peer = format!("red://127.0.0.1:{dead_port}");
+
+    let topology = Arc::new(RwLock::new(Topology {
+        epoch: 1,
+        primary: Endpoint {
+            addr: String::new(),
+            region: String::new(),
+        },
+        replicas: vec![ReplicaInfo {
+            addr: unreachable_peer,
+            region: String::new(),
+            healthy: true,
+            lag_ms: 0,
+            last_applied_lsn: 10,
+            rebootstrapping: false,
+        }],
+    }));
+    let (seed_addr, seed_task) = start_node(
+        "red",
+        "auto-seed",
+        Arc::clone(&topology),
+        dummy_tls_server_config(),
+    )
+    .await;
+    topology.write().await.primary.addr = seed_addr.clone();
+
+    let db = Reddb::connect(&format!("{seed_addr}?token=test-token&routing=auto"))
+        .await
+        .expect("connect auto");
+    assert_eq!(
+        db.effective_routing_mode(),
+        Some(RoutingMode::SingleEndpoint),
+        "auto routing must degrade to SingleEndpoint when all advertised remote peers are unreachable"
+    );
+    for _ in 0..5 {
+        let res = db
+            .query("SELECT node FROM t")
+            .await
+            .expect("degraded seed query");
+        assert_eq!(
+            res.rows[0][0].1,
+            reddb_client::ValueOut::String("auto-seed".into())
+        );
+    }
+    db.close().await.expect("close");
+    seed_task.abort();
+}
+
+#[tokio::test]
+async fn b118c_invalid_uri_routing_and_mode_options_fail_closed() {
+    for bad_uri in [
+        "http://127.0.0.1:1?mode=invalid",
+        "http://127.0.0.1:1?routing=magic",
+        "http://127.0.0.1:1?maxLagMs=nope",
+        "http://127.0.0.1:1?allowPrimaryFallback=maybe",
+    ] {
+        let err = Reddb::connect(bad_uri)
+            .await
+            .expect_err(&format!("expected InvalidUri for {bad_uri}"));
+        assert_eq!(err.code, ErrorCode::InvalidUri, "for {bad_uri}");
+    }
+}

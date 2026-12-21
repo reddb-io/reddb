@@ -21,6 +21,50 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    async fn cluster_topology_json(&self) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+
+    async fn query_envelope_or_moved(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<std::result::Result<serde_json::Value, reddb_wire::MovedRedirect>> {
+        self.query_json(sql, params, None).await.map(Ok)
+    }
+
+    async fn query_for_key(
+        &self,
+        _collection: &str,
+        _shard_key: &[u8],
+        sql: &str,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        if params.is_empty() {
+            self.query(sql).await
+        } else {
+            self.query_with(sql, params).await
+        }
+    }
+
+    async fn query_for_key_json(
+        &self,
+        _collection: &str,
+        _shard_key: &[u8],
+        sql: &str,
+        params: &[Value],
+    ) -> Result<serde_json::Value> {
+        self.query_json(sql, params, None).await
+    }
+
+    fn connection_mode(&self) -> crate::ConnectionMode {
+        crate::ConnectionMode::ReadWrite
+    }
+
+    fn effective_routing_mode(&self) -> Option<crate::RoutingMode> {
+        None
+    }
+
     async fn query(&self, sql: &str) -> Result<QueryResult>;
 
     async fn health_json(&self) -> Result<serde_json::Value> {
@@ -379,6 +423,9 @@ impl Transport for HttpAdapter {
         Ok(reddb_wire::routing::topology_from_json(&value)
             .map(|topology| crate::topology::TopologyConsumer::consume(topology, None)))
     }
+    async fn cluster_topology_json(&self) -> Result<Option<serde_json::Value>> {
+        self.0.cluster_topology_json().await
+    }
     fn name(&self) -> &'static str {
         "http"
     }
@@ -457,6 +504,15 @@ impl Transport for RedWireAdapter {
     async fn topology(&self, protocol: &str) -> Result<Option<crate::topology::ClusterMembership>> {
         redwire_client(&mut *self.0.lock().await)?
             .topology(protocol)
+            .await
+    }
+    async fn query_envelope_or_moved(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<std::result::Result<serde_json::Value, reddb_wire::MovedRedirect>> {
+        redwire_client(&mut *self.0.lock().await)?
+            .query_with_options_or_moved(sql, params, None)
             .await
     }
     fn name(&self) -> &'static str {

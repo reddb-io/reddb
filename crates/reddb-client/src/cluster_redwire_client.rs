@@ -7,9 +7,11 @@
 //! reconnects / refreshes topology automatically on owner failover.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use reddb_wire::sql_routing::{sql_route, SqlRoute};
 use serde_json::Value as SerdeValue;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -30,6 +32,9 @@ pub struct ClusterRedWireClient {
     http_agent: ureq::Agent,
     conns: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<RedWireClient>>>>>,
     failover_retry_budget: Duration,
+    read_only: bool,
+    allow_primary_fallback: bool,
+    replica_rr: Arc<AtomicUsize>,
 }
 
 impl ClusterRedWireClient {
@@ -58,7 +63,29 @@ impl ClusterRedWireClient {
             http_agent: ureq::Agent::new_with_config(config),
             conns: Arc::new(AsyncMutex::new(HashMap::new())),
             failover_retry_budget: DEFAULT_FAILOVER_RETRY_BUDGET,
+            read_only: false,
+            allow_primary_fallback: true,
+            replica_rr: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Enable strict per-connection read-only mode (`Hello.read_only = true` +
+    /// `hot_mirror_replicas` read preference). Defaults `allow_primary_fallback`
+    /// to `false` when `read_only` is `true` so BI/dashboard traffic never hits
+    /// a range owner unless explicitly opted in.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        if read_only {
+            self.allow_primary_fallback = false;
+        }
+        self
+    }
+
+    /// Explicitly control whether a read-only client may fall back to the range
+    /// owner when no `hot_mirror_replicas` endpoint is healthy.
+    pub fn with_allow_primary_fallback(mut self, allow: bool) -> Self {
+        self.allow_primary_fallback = allow;
+        self
     }
 
     /// Configure how long [`Self::query_for_key`] refreshes topology and retries
@@ -96,6 +123,29 @@ impl ClusterRedWireClient {
                         let json: SerdeValue = serde_json::from_str(&body).map_err(|e| {
                             ClientError::new(ErrorCode::Protocol, format!("parse topology: {e}"))
                         })?;
+                        let mut peers_http = Vec::new();
+                        let mut peer_redwire_by_id = HashMap::new();
+                        if let Some(peers) = json.get("peers").and_then(SerdeValue::as_array) {
+                            for p in peers {
+                                if let Some(addr) = p
+                                    .get("http_addr")
+                                    .and_then(SerdeValue::as_str)
+                                    .map(normalize_http_base)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    peers_http.push(addr);
+                                }
+                                if let (Some(id), Some(rw)) = (
+                                    p.get("node_id").and_then(SerdeValue::as_str),
+                                    p.get("redwire_addr")
+                                        .and_then(SerdeValue::as_str)
+                                        .map(normalize_redwire_addr)
+                                        .filter(|s| !s.is_empty()),
+                                ) {
+                                    peer_redwire_by_id.insert(id.to_string(), rw);
+                                }
+                            }
+                        }
                         let mut routes = Vec::new();
                         if let Some(ranges) = json.get("ranges").and_then(SerdeValue::as_array) {
                             for r in ranges {
@@ -108,6 +158,22 @@ impl ClusterRedWireClient {
                                 if rw_addr.is_empty() {
                                     continue;
                                 }
+                                let hot_mirror_replica_addrs = r
+                                    .get("hot_mirror_replicas")
+                                    .and_then(SerdeValue::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(SerdeValue::as_str)
+                                            .filter_map(|rep| {
+                                                peer_redwire_by_id.get(rep).cloned().or_else(|| {
+                                                    let norm = normalize_redwire_addr(rep);
+                                                    (rep.contains(':') && !norm.is_empty())
+                                                        .then_some(norm)
+                                                })
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
                                 routes.push(ClusterRangeRoute {
                                     collection: r
                                         .get("collection")
@@ -134,6 +200,7 @@ impl ClusterRedWireClient {
                                         .unwrap_or_default()
                                         .to_string(),
                                     owner_addr: normalize_redwire_addr(&rw_addr),
+                                    hot_mirror_replica_addrs,
                                     ownership_epoch: r
                                         .get("ownership_epoch")
                                         .and_then(SerdeValue::as_u64)
@@ -148,19 +215,6 @@ impl ClusterRedWireClient {
                                         .unwrap_or("id")
                                         .to_string(),
                                 });
-                            }
-                        }
-                        let mut peers_http = Vec::new();
-                        if let Some(peers) = json.get("peers").and_then(SerdeValue::as_array) {
-                            for p in peers {
-                                if let Some(addr) = p
-                                    .get("http_addr")
-                                    .and_then(SerdeValue::as_str)
-                                    .map(normalize_http_base)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    peers_http.push(addr);
-                                }
                             }
                         }
                         return Ok((routes, peers_http));
@@ -209,10 +263,53 @@ impl ClusterRedWireClient {
             .map(|r| r.owner_addr.clone())
     }
 
+    /// Resolve a `hot_mirror_replicas` RedWire `host:port` for `(collection, shard_key)`
+    /// using round-robin selection across advertised hot-mirror replicas.
+    pub fn target_redwire_read_replica_for(
+        &self,
+        collection: &str,
+        shard_key: &[u8],
+    ) -> Option<String> {
+        let cache = self.cache.read().expect("routing cache lock");
+        let route = cache.route_key(collection, shard_key)?;
+        if route.hot_mirror_replica_addrs.is_empty() {
+            return None;
+        }
+        let idx =
+            self.replica_rr.fetch_add(1, Ordering::Relaxed) % route.hot_mirror_replica_addrs.len();
+        Some(route.hot_mirror_replica_addrs[idx].clone())
+    }
+
+    fn target_for_query(&self, collection: &str, shard_key: &[u8]) -> Result<String> {
+        if self.read_only {
+            if let Some(replica) = self.target_redwire_read_replica_for(collection, shard_key) {
+                return Ok(replica);
+            }
+            if !self.allow_primary_fallback {
+                return Err(ClientError::new(
+                    ErrorCode::ReadOnly,
+                    format!(
+                        "no hot_mirror_replicas available for collection `{collection}` and allowPrimaryFallback=false"
+                    ),
+                ));
+            }
+        }
+        self.target_redwire_owner_for(collection, shard_key)
+            .ok_or_else(|| {
+                ClientError::new(
+                    ErrorCode::InvalidUri,
+                    format!(
+                        "no RedWire route cached for collection `{collection}` (call refresh_topology)"
+                    ),
+                )
+            })
+    }
+
     /// Execute a single-key parameterized query in **1 hop** over binary RedWire
-    /// TCP directly against the owning node, automatically updating [`RoutingCache`]
-    /// on `MessageKind::MovedRedirect` (`0x31`) and transparently retrying owner
-    /// disconnect / failover handoff within `failover_retry_budget`.
+    /// TCP directly against the owning node (or `hot_mirror_replicas` when
+    /// `read_only = true`), updating [`RoutingCache`] on
+    /// `MessageKind::MovedRedirect` (`0x31`) and boundedly retrying reads while
+    /// NEVER auto-retrying ambiguous writes after network errors.
     pub async fn query_for_key(
         &self,
         collection: &str,
@@ -221,15 +318,15 @@ impl ClusterRedWireClient {
         params: &[crate::params::Value],
         commit_policy: Option<&str>,
     ) -> Result<SerdeValue> {
-        let deadline = Instant::now() + self.failover_retry_budget;
-        let Some(mut target) = self.target_redwire_owner_for(collection, shard_key) else {
+        let is_safe_read = sql_route(sql) == SqlRoute::Replica;
+        if self.read_only && !is_safe_read {
             return Err(ClientError::new(
-                ErrorCode::InvalidUri,
-                format!(
-                    "no RedWire route cached for collection `{collection}` (call refresh_topology)"
-                ),
+                ErrorCode::ReadOnly,
+                "read-only connection rejected mutating SQL statement",
             ));
-        };
+        }
+        let deadline = Instant::now() + self.failover_retry_budget;
+        let mut target = self.target_for_query(collection, shard_key)?;
         let mut attempts = 0usize;
 
         loop {
@@ -241,6 +338,24 @@ impl ClusterRedWireClient {
                         let mut cache = self.cache.write().expect("routing cache lock");
                         normalize_redwire_addr(cache.retry_owner_after_moved(&moved))
                     };
+                    if self.read_only && !self.allow_primary_fallback {
+                        let _ = self.refresh_topology().await;
+                        if let Some(next_replica) =
+                            self.target_redwire_read_replica_for(collection, shard_key)
+                        {
+                            if next_replica != target && attempts <= 4 {
+                                target = next_replica;
+                                continue;
+                            }
+                        }
+                        return Err(ClientError::new(
+                            ErrorCode::ReadOnly,
+                            format!(
+                                "read-only route MOVED to owner {} with no healthy hot_mirror_replicas and allowPrimaryFallback=false",
+                                moved.owner_addr
+                            ),
+                        ));
+                    }
                     if retry_addr != target && (attempts <= 4 || Instant::now() < deadline) {
                         target = retry_addr;
                         continue;
@@ -253,12 +368,14 @@ impl ClusterRedWireClient {
                     }
                     tokio::time::sleep(FAILOVER_RETRY_BACKOFF).await;
                     let _ = self.refresh_topology().await;
-                    if let Some(next) = self.target_redwire_owner_for(collection, shard_key) {
+                    if let Ok(next) = self.target_for_query(collection, shard_key) {
                         target = next;
                     }
                 }
                 Err(err) => {
-                    if !is_retryable_redwire_failover_error(&err)
+                    // NEVER auto-retry ambiguous writes after a transport error.
+                    if !is_safe_read
+                        || !is_retryable_redwire_failover_error(&err)
                         || (attempts > 1 && Instant::now() >= deadline)
                     {
                         if matches!(err.code, ErrorCode::Network | ErrorCode::ClientClosed) {
@@ -269,8 +386,15 @@ impl ClusterRedWireClient {
                     self.drop_connection(&target).await;
                     let prev_target = target.clone();
                     let _ = self.refresh_topology().await;
-                    if let Some(next) = self.target_redwire_owner_for(collection, shard_key) {
+                    if let Ok(next) = self.target_for_query(collection, shard_key) {
                         target = next;
+                    } else if self.read_only && !self.allow_primary_fallback {
+                        return Err(ClientError::new(
+                            ErrorCode::ReadOnly,
+                            format!(
+                                "no healthy hot_mirror_replicas for `{collection}` after replica error and allowPrimaryFallback=false: {err}"
+                            ),
+                        ));
                     }
                     if target == prev_target {
                         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -279,7 +403,7 @@ impl ClusterRedWireClient {
                         }
                         tokio::time::sleep(FAILOVER_RETRY_BACKOFF.min(remaining)).await;
                         let _ = self.refresh_topology().await;
-                        if let Some(next) = self.target_redwire_owner_for(collection, shard_key) {
+                        if let Ok(next) = self.target_for_query(collection, shard_key) {
                             target = next;
                         }
                     }
@@ -301,6 +425,7 @@ impl ClusterRedWireClient {
             port,
             auth: self.auth.clone(),
             client_name: Some("reddb-cluster-redwire-client".to_string()),
+            read_only: self.read_only,
             #[cfg(feature = "redwire-tls")]
             tls: None,
         })

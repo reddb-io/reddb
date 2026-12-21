@@ -5,15 +5,13 @@ use std::collections::BTreeMap;
 use reddb_wire::MovedRedirect;
 
 /// Fixed production hash-slot count matching the server cluster slot map.
-pub const PRODUCTION_HASH_SLOT_COUNT: u16 = 16_384;
+pub const PRODUCTION_HASH_SLOT_COUNT: u16 = reddb_wire::routing::HASH_SLOT_COUNT;
 
 /// Hash a logical shard key into the cluster's `0..16_384` hash-slot ring
-/// using the exact same `blake3` prefix computation as `reddb-server`.
+/// using the canonical `reddb_wire::routing::hash_shard_key_to_slot`.
+#[inline]
 pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> u16 {
-    let digest = blake3::hash(shard_key);
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&digest.as_bytes()[..8]);
-    (u64::from_be_bytes(prefix) % u64::from(PRODUCTION_HASH_SLOT_COUNT)) as u16
+    reddb_wire::routing::hash_shard_key_to_slot(shard_key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +30,7 @@ pub struct ClusterRangeRoute {
     pub slot_end: u16,
     pub owner_id: String,
     pub owner_addr: String,
+    pub hot_mirror_replica_addrs: Vec<String>,
     pub ownership_epoch: u64,
     pub catalog_version: u64,
     pub shard_column: String,
@@ -237,6 +236,7 @@ mod tests {
                 slot_end: 8192,
                 owner_id: "node-1".into(),
                 owner_addr: "http://127.0.0.1:8001".into(),
+                hot_mirror_replica_addrs: Vec::new(),
                 ownership_epoch: 1,
                 catalog_version: 1,
                 shard_column: "id".into(),
@@ -248,6 +248,7 @@ mod tests {
                 slot_end: PRODUCTION_HASH_SLOT_COUNT,
                 owner_id: "node-2".into(),
                 owner_addr: "http://127.0.0.1:8002".into(),
+                hot_mirror_replica_addrs: Vec::new(),
                 ownership_epoch: 1,
                 catalog_version: 1,
                 shard_column: "id".into(),
@@ -294,6 +295,7 @@ mod tests {
                 slot_end,
                 owner_id: format!("node-{}", idx % 5),
                 owner_addr: format!("http://127.0.0.1:{}", 8000 + (idx % 5)),
+                hot_mirror_replica_addrs: Vec::new(),
                 ownership_epoch: 1,
                 catalog_version: 1,
                 shard_column: "id".into(),
@@ -336,6 +338,7 @@ mod tests {
                 slot_end: 200,
                 owner_id: "node-a".into(),
                 owner_addr: "http://127.0.0.1:9001".into(),
+                hot_mirror_replica_addrs: Vec::new(),
                 ownership_epoch: 1,
                 catalog_version: 1,
                 shard_column: "id".into(),
@@ -347,6 +350,7 @@ mod tests {
                 slot_end: 600,
                 owner_id: "node-b".into(),
                 owner_addr: "http://127.0.0.1:9002".into(),
+                hot_mirror_replica_addrs: Vec::new(),
                 ownership_epoch: 1,
                 catalog_version: 1,
                 shard_column: "id".into(),

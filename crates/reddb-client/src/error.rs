@@ -51,6 +51,9 @@ pub enum ErrorCode {
     InvalidResponse,
     /// A queue handler exceeded its configured processing budget.
     QueueHandlerTimeout,
+    /// Write or read-write operation rejected because the connection is in
+    /// read-only mode or no replica satisfies read-only routing policy.
+    ReadOnly,
 }
 
 impl ErrorCode {
@@ -75,6 +78,7 @@ impl ErrorCode {
             ErrorCode::InvalidArgument => "INVALID_ARGUMENT",
             ErrorCode::InvalidResponse => "INVALID_RESPONSE",
             ErrorCode::QueueHandlerTimeout => "QUEUE_HANDLER_TIMEOUT",
+            ErrorCode::ReadOnly => "READ_ONLY",
         }
     }
 }

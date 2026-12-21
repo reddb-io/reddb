@@ -18,7 +18,7 @@
 
 use reddb_types::encoding::base64_encode;
 use reddb_wire::auth::bearer_authorization_value;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, ClientBuilder, Method, StatusCode};
 use serde_json::Value;
 
@@ -33,6 +33,7 @@ pub struct HttpClient {
     base_url: String,
     inner: Client,
     token: Option<String>,
+    read_only: bool,
 }
 
 /// Configuration accepted by `HttpClient::connect`.
@@ -42,6 +43,8 @@ pub struct HttpOptions {
     pub token: Option<String>,
     /// Skip TLS server-cert verification (dev only).
     pub dangerous_accept_invalid_certs: bool,
+    /// Send `X-RedDB-Read-Only: true` on every HTTP request (`B-118c`).
+    pub read_only: bool,
 }
 
 impl HttpOptions {
@@ -50,6 +53,7 @@ impl HttpOptions {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: None,
             dangerous_accept_invalid_certs: false,
+            read_only: false,
         }
     }
 
@@ -60,6 +64,11 @@ impl HttpOptions {
 
     pub fn with_dangerous_accept_invalid_certs(mut self, accept: bool) -> Self {
         self.dangerous_accept_invalid_certs = accept;
+        self
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 }
@@ -103,6 +112,7 @@ impl HttpClient {
             base_url: opts.base_url,
             inner: client,
             token: opts.token,
+            read_only: opts.read_only,
         })
     }
 
@@ -144,6 +154,24 @@ impl HttpClient {
         let url = format!("{}/health", self.base_url);
         let resp = self.inner.get(&url).send().await.map_err(net_err)?;
         decode_envelope(resp).await
+    }
+
+    /// Fetch sharded cluster topology (`GET /cluster/topology`) if exposed by
+    /// this endpoint. Returns `Ok(None)` when the endpoint is not a sharded
+    /// cluster coordinator (HTTP 404).
+    pub async fn cluster_topology_json(&self) -> Result<Option<Value>> {
+        let url = format!("{}/cluster/topology", self.base_url);
+        let response = self
+            .inner
+            .get(&url)
+            .headers(self.headers())
+            .send()
+            .await
+            .map_err(net_err)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        decode_envelope(response).await.map(Some)
     }
 
     /// Send a JSON request to an HTTP endpoint and return its response body.
@@ -432,6 +460,12 @@ impl HttpClient {
                 h.insert(AUTHORIZATION, v);
             }
         }
+        if self.read_only {
+            h.insert(
+                HeaderName::from_static("x-reddb-read-only"),
+                HeaderValue::from_static("true"),
+            );
+        }
         h
     }
 }
@@ -542,8 +576,11 @@ fn http_err(status: StatusCode, body: Option<Value>) -> ClientError {
             msg.push_str(&format!("; retry after {retry_after_secs}s"));
         }
     }
+    let is_read_only = status == StatusCode::FORBIDDEN
+        && (server_code == Some("read_only") || msg.to_ascii_lowercase().contains("read-only"));
     let code = match status.as_u16() {
         _ if overloaded => ErrorCode::Overloaded,
+        _ if is_read_only => ErrorCode::ReadOnly,
         401 | 403 => ErrorCode::AuthRefused,
         404 => ErrorCode::NotFound,
         _ if status.is_server_error() => ErrorCode::Engine,

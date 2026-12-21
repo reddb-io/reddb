@@ -97,6 +97,20 @@ impl ClusterHttpClient {
                     let json: SerdeValue = serde_json::from_str(&body).map_err(|e| {
                         ClientError::new(ErrorCode::Protocol, format!("parse topology json: {e}"))
                     })?;
+                    let mut peer_http_by_id = std::collections::HashMap::new();
+                    if let Some(peers) = json.get("peers").and_then(SerdeValue::as_array) {
+                        for p in peers {
+                            if let (Some(id), Some(addr)) = (
+                                p.get("node_id").and_then(SerdeValue::as_str),
+                                p.get("http_addr")
+                                    .and_then(SerdeValue::as_str)
+                                    .map(normalize_http_base)
+                                    .filter(|s| !s.is_empty()),
+                            ) {
+                                peer_http_by_id.insert(id.to_string(), addr);
+                            }
+                        }
+                    }
                     let mut routes = Vec::new();
                     if let Some(ranges) = json.get("ranges").and_then(SerdeValue::as_array) {
                         for r in ranges {
@@ -110,6 +124,22 @@ impl ClusterHttpClient {
                             if owner_addr.is_empty() {
                                 continue;
                             }
+                            let hot_mirror_replica_addrs = r
+                                .get("hot_mirror_replicas")
+                                .and_then(SerdeValue::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(SerdeValue::as_str)
+                                        .filter_map(|rep| {
+                                            peer_http_by_id.get(rep).cloned().or_else(|| {
+                                                let norm = normalize_http_base(rep);
+                                                (rep.contains(':') && !norm.is_empty())
+                                                    .then_some(norm)
+                                            })
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
                             routes.push(ClusterRangeRoute {
                                 collection: r
                                     .get("collection")
@@ -136,6 +166,7 @@ impl ClusterHttpClient {
                                     .unwrap_or_default()
                                     .to_string(),
                                 owner_addr: normalize_http_base(&owner_addr),
+                                hot_mirror_replica_addrs,
                                 ownership_epoch: r
                                     .get("ownership_epoch")
                                     .and_then(SerdeValue::as_u64)
