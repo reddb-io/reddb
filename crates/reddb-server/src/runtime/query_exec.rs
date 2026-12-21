@@ -451,10 +451,25 @@ fn resolve_table_row_by_logical_id(
 ) -> RedDBResult<Option<UnifiedEntity>> {
     let store = db.store();
     // The resident version map does not cover rows evicted by a checkpoint.
-    let entity =
+    if let Some(entity) =
         crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::current_statement()
-            .try_resolve_logical_id(&store, table, logical_id)?;
-    Ok(entity.filter(|entity| db.entity_visible_at_read(table, entity)))
+            .try_resolve_logical_id(&store, table, logical_id)?
+    {
+        return Ok(db.entity_visible_at_read(table, &entity).then_some(entity));
+    }
+    // Non-TableRow entities (e.g. TimeSeries points, vectors, graph nodes)
+    // carry their physical EntityId as `rid` and are skipped by the
+    // TableRow-only MVCC resolver above (`B-88b`, mirroring `dml_target_scan`).
+    if let Some(entity) = store.try_get(table, logical_id, usize::MAX)? {
+        if !matches!(entity.kind, EntityKind::TableRow { .. })
+            && db.entity_visible_at_read(table, &entity)
+        {
+            return Ok(Some(
+                crate::runtime::impl_timeseries::hydrate_timeseries_entity(store.as_ref(), &entity),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) use reddb_engine::query::runtime::field_resolution::runtime_record_has_document_capability;

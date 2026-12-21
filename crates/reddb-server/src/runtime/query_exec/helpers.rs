@@ -556,7 +556,7 @@ pub(super) fn native_filter_value(data: &EntityData, column: &str) -> Option<Val
             "timestamp_ns" | "timestamp" | "time" => Some(Value::UnsignedInteger(ts.timestamp_ns)),
             "value" => Some(Value::Float(ts.value)),
             "tags" => Some(timeseries_tags_json_value(&ts.tags)),
-            _ => None,
+            _ => ts.fields.get(column).cloned(),
         },
         _ => None,
     }
@@ -690,6 +690,33 @@ pub(crate) fn resolve_entity_field<'a>(
         }
     }
 
+    // Time-series points expose native metric/timestamp/value/tags plus any
+    // extra user fields stored in `ts.fields` (`B-88b`). Business fields (such
+    // as `id`, `region`, `units`) always resolve from `ts.fields`; never fall
+    // through to the physical `logical_id` alias for `"id"` because SELECT
+    // surfaces physical identity strictly via `rid` and leaves absent `id` NULL.
+    if let EntityData::TimeSeries(ref ts) = entity.data {
+        match column {
+            "metric" => return Some(Cow::Owned(Value::text(ts.metric.as_str()))),
+            "timestamp_ns" | "timestamp" | "time" => {
+                return Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)));
+            }
+            "value" => return Some(Cow::Owned(Value::Float(ts.value))),
+            "tags" => return Some(Cow::Owned(timeseries_tags_json_value(&ts.tags))),
+            _ => {
+                if let Some(value) = ts.fields.get(column) {
+                    return Some(Cow::Borrowed(value));
+                }
+            }
+        }
+        if let Some(path) = document_path {
+            if let Some(value) = resolve_entity_document_path(entity, path) {
+                return Some(Cow::Owned(value));
+            }
+        }
+        return None;
+    }
+
     if let Some(value) = native_filter_value(&entity.data, column) {
         return Some(Cow::Owned(value));
     }
@@ -780,7 +807,7 @@ pub(crate) fn resolve_entity_document_path(
     if let EntityData::TimeSeries(ref ts) = entity.data {
         let root_value = match root.as_str() {
             "tags" => Some(timeseries_tags_json_value(&ts.tags)),
-            _ => None,
+            other => ts.fields.get(other).cloned(),
         }?;
         if tail.is_empty() {
             return Some(root_value);

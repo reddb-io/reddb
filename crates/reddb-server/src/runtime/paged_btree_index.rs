@@ -257,26 +257,38 @@ impl SecondaryIndexProjector for BtreeProjection {
         entity: &UnifiedEntity,
         output: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<Option<usize>, StoreError> {
-        if entity.xmax != 0 || !matches!(entity.kind, EntityKind::TableRow { .. }) {
+        if entity.xmax != 0 {
             return Ok(None);
         }
-        let EntityData::Row(row) = &entity.data else {
-            return Ok(None);
-        };
-        let schema = row.schema.as_ref().or(self.schema.as_ref());
         let mut length = 0;
         for column in &self.columns {
-            let value = if let Some(named) = &row.named {
-                index_field_value_from(column, |name| named.get(name))
-            } else if let Some(schema) = schema {
-                index_field_value_from(column, |name| {
-                    schema
-                        .iter()
-                        .position(|candidate| candidate == name)
-                        .and_then(|position| row.columns.get(position))
-                })
-            } else {
-                None
+            let value = match (&entity.kind, &entity.data) {
+                (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
+                    let schema = row.schema.as_ref().or(self.schema.as_ref());
+                    if let Some(named) = &row.named {
+                        index_field_value_from(column, |name| named.get(name))
+                    } else if let Some(schema) = schema {
+                        index_field_value_from(column, |name| {
+                            schema
+                                .iter()
+                                .position(|candidate| candidate == name)
+                                .and_then(|position| row.columns.get(position))
+                        })
+                    } else {
+                        None
+                    }
+                }
+                (EntityKind::TimeSeriesPoint(_), EntityData::TimeSeries(ts)) => {
+                    match column.as_str() {
+                        "metric" => Some(std::borrow::Cow::Owned(Value::text(ts.metric.as_str()))),
+                        "timestamp_ns" | "timestamp" | "time" => Some(std::borrow::Cow::Owned(
+                            Value::UnsignedInteger(ts.timestamp_ns),
+                        )),
+                        "value" => Some(std::borrow::Cow::Owned(Value::Float(ts.value))),
+                        _ => index_field_value_from(column, |name| ts.fields.get(name)),
+                    }
+                }
+                _ => return Ok(None),
             };
             let Some(value) = value else {
                 return Ok(None);
@@ -4226,7 +4238,10 @@ impl RedDBRuntime {
                     Ok(Some(length)) => overlay.insert(key[..length].to_vec(), entity.id),
                     Ok(None)
                         if entity.xmax == 0
-                            && matches!(entity.kind, EntityKind::TableRow { .. }) =>
+                            && matches!(
+                                entity.kind,
+                                EntityKind::TableRow { .. } | EntityKind::TimeSeriesPoint(_)
+                            ) =>
                     {
                         overlay.mark_omitted(entity.id);
                     }

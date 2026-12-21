@@ -13,6 +13,32 @@ impl UnifiedStore {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
     }
 
+    /// Fail closed BEFORE any in-memory or WAL mutation when persisting an
+    /// entity that requires a newer native entity codec than this store's
+    /// persisted `format_version` (`B-88a`, e.g. `TimeSeriesData.fields` on a
+    /// legacy `< V12` database).
+    pub(crate) fn ensure_entity_format_supported(
+        &self,
+        entity: &UnifiedEntity,
+    ) -> Result<(), StoreError> {
+        if self.pager.is_none() && self.config.embedded_wal_path.is_none() {
+            return Ok(());
+        }
+        let required = reddb_engine::storage::entity_codec::required_format_version(entity);
+        let current = self.format_version();
+        if current < required {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "entity requires store format version {required}, but database uses legacy \
+                     format version {current}; migrate the database before persisting time-series \
+                     extra fields"
+                ),
+            )));
+        }
+        Ok(())
+    }
+
     /// Vault versions are WAL-backed in memory until a committed checkpoint.
     /// Preparing a commit must not dirty pager pages: eviction or an auth
     /// flush could otherwise persist a version before its WAL batch exists.
@@ -81,6 +107,9 @@ impl UnifiedStore {
         if self.is_read_only() || (self.pager.is_none() && self.config.embedded_wal_path.is_none())
         {
             return Ok(());
+        }
+        for entity in entities {
+            self.ensure_entity_format_supported(entity)?;
         }
         let required_capabilities = entities.iter().fold(0, |required, entity| {
             required | reddb_engine::storage::entity_codec::required_file_capabilities(entity)
@@ -176,6 +205,9 @@ impl UnifiedStore {
             return Ok(());
         }
 
+        for entity in entities {
+            self.ensure_entity_format_supported(entity)?;
+        }
         let required_capabilities = entities.iter().fold(0, |required, entity| {
             required | reddb_engine::storage::entity_codec::required_file_capabilities(entity)
         });
@@ -1048,6 +1080,7 @@ impl UnifiedStore {
     pub fn insert(&self, collection: &str, entity: UnifiedEntity) -> Result<EntityId, StoreError> {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
+        self.ensure_entity_format_supported(&entity)?;
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
@@ -1157,6 +1190,9 @@ impl UnifiedStore {
         mut entities: Vec<UnifiedEntity>,
     ) -> Result<Vec<EntityId>, StoreError> {
         let collection = Self::canonical_collection(collection);
+        for entity in &entities {
+            self.ensure_entity_format_supported(entity)?;
+        }
         if collection.starts_with("red.") {
             for entity in &mut entities {
                 entity.canonicalize_system_collection_names();
@@ -1487,6 +1523,9 @@ impl UnifiedStore {
         entities: Vec<UnifiedEntity>,
         pre_serialized: Option<Vec<Vec<u8>>>,
     ) -> Result<(Vec<EntityId>, Option<StoreWalAction>), StoreError> {
+        for entity in &entities {
+            self.ensure_entity_format_supported(entity)?;
+        }
         let collection = Self::canonical_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
         let immutable_base = self.immutable_paged_base()?;
@@ -1540,6 +1579,9 @@ impl UnifiedStore {
         ),
         StoreError,
     > {
+        for entity in &entities {
+            self.ensure_entity_format_supported(entity)?;
+        }
         let collection = Self::canonical_collection(collection);
         let publication = self.vault_publication_lock.lock();
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
@@ -1728,6 +1770,7 @@ impl UnifiedStore {
         let metadata = metadata.filter(|m| !m.fields.is_empty());
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
+        self.ensure_entity_format_supported(&entity)?;
         // Include the WAL append in the checkpoint publication fence.
         let mut publication = Some(self.vault_publication_lock.lock());
         let manager = self.get_or_create_collection(collection);
@@ -1898,6 +1941,7 @@ impl UnifiedStore {
     ) -> Result<(EntityId, Option<StoreWalAction>, Option<Vec<u8>>), StoreError> {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
+        self.ensure_entity_format_supported(&entity)?;
         let _publication = self.vault_publication_lock.lock();
         let manager = self.get_or_create_collection(collection);
         let mut entity = entity;
