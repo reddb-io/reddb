@@ -234,9 +234,8 @@ fn nullable_keys() {
     for (suffix, expected) in [
         ("ASC NULLS FIRST", vec![1, 2, 3, 0]),
         ("ASC NULLS LAST", vec![3, 0, 2, 1]),
-        // Preserve the native direction reversal after optional-key comparison.
-        ("DESC NULLS FIRST", vec![0, 3, 2, 1]),
-        ("DESC NULLS LAST", vec![1, 2, 0, 3]),
+        ("DESC NULLS FIRST", vec![1, 2, 0, 3]),
+        ("DESC NULLS LAST", vec![0, 3, 2, 1]),
     ] {
         assert_eq!(
             ids(&ordered_records(

@@ -3638,14 +3638,16 @@ fn sort_and_trim_fast_projected_rows(
     if !clauses.is_empty() && rows.len() >= 2 {
         rows.sort_by(|left, right| {
             for clause in clauses {
-                let ord = reddb_engine::query::runtime::ordering::compare_runtime_optional_values(
-                    &Some,
-                    left.get(clause.schema_col_idx),
-                    right.get(clause.schema_col_idx),
-                    clause.nulls_first,
-                );
+                let ord =
+                    reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
+                        &Some,
+                        left.get(clause.schema_col_idx),
+                        right.get(clause.schema_col_idx),
+                        clause.ascending,
+                        clause.nulls_first,
+                    );
                 if ord != std::cmp::Ordering::Equal {
-                    return if clause.ascending { ord } else { ord.reverse() };
+                    return ord;
                 }
             }
             std::cmp::Ordering::Equal
@@ -4043,9 +4045,12 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                     nulls_first,
                                 } => {
                                     groups.sort_by(|(left, _), (right, _)| {
-                                        let ord =
-                                            compare_single_group_key(left, right, *nulls_first);
-                                        if *ascending { ord } else { ord.reverse() }
+                                        compare_single_group_key(
+                                            left,
+                                            right,
+                                            *ascending,
+                                            *nulls_first,
+                                        )
                                     });
                                     trim_vec_offset_limit(&mut groups, query.offset, query.limit);
                                     groups
@@ -4881,12 +4886,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             nulls_first,
         } => {
             groups.sort_by(|(left, _), (right, _)| {
-                let ord = compare_single_group_key(left, right, *nulls_first);
-                if *ascending {
-                    ord
-                } else {
-                    ord.reverse()
-                }
+                compare_single_group_key(left, right, *ascending, *nulls_first)
             });
             trim_vec_offset_limit(&mut groups, query.offset, query.limit);
             groups
@@ -6847,24 +6847,25 @@ fn fast_group_order_by(
 fn compare_single_group_key(
     left: &SingleGroupKey,
     right: &SingleGroupKey,
+    ascending: bool,
     nulls_first: bool,
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    match (left, right) {
-        (SingleGroupKey::Null, SingleGroupKey::Null) => Ordering::Equal,
+    let ord = match (left, right) {
+        (SingleGroupKey::Null, SingleGroupKey::Null) => return Ordering::Equal,
         (SingleGroupKey::Null, _) => {
-            if nulls_first {
+            return if nulls_first {
                 Ordering::Less
             } else {
                 Ordering::Greater
-            }
+            };
         }
         (_, SingleGroupKey::Null) => {
-            if nulls_first {
+            return if nulls_first {
                 Ordering::Greater
             } else {
                 Ordering::Less
-            }
+            };
         }
         (SingleGroupKey::Bool(a), SingleGroupKey::Bool(b)) => a.cmp(b),
         (
@@ -6875,6 +6876,11 @@ fn compare_single_group_key(
         (SingleGroupKey::Uuid(a), SingleGroupKey::Uuid(b)) => a.cmp(b),
         (SingleGroupKey::Text(a), SingleGroupKey::Text(b)) => a.cmp(b),
         (a, b) => single_group_key_rank(a).cmp(&single_group_key_rank(b)),
+    };
+    if ascending {
+        ord
+    } else {
+        ord.reverse()
     }
 }
 
@@ -7178,12 +7184,7 @@ impl FastSingleGroupTable {
                 nulls_first,
             } => {
                 groups.sort_by(|(left, _), (right, _)| {
-                    let ord = compare_single_group_key(left, right, *nulls_first);
-                    if *ascending {
-                        ord
-                    } else {
-                        ord.reverse()
-                    }
+                    compare_single_group_key(left, right, *ascending, *nulls_first)
                 });
                 trim_vec_offset_limit(&mut groups, offset, limit);
                 groups

@@ -236,8 +236,7 @@ fn compute_window_column<H: WindowHost>(
             for (dim, (asc, nulls_first)) in order_dirs.iter().enumerate() {
                 let ka = &order_keys[a][dim];
                 let kb = &order_keys[b][dim];
-                let ord = compare_with_nulls(ka, kb, *nulls_first);
-                let ord = if *asc { ord } else { ord.reverse() };
+                let ord = compare_with_nulls(ka, kb, *asc, *nulls_first);
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -623,7 +622,12 @@ fn min_over_frame(src: &[Value], indices: &[usize], pick_min: bool) -> Value {
     best.map(|(_, v)| v).unwrap_or(Value::Null)
 }
 
-fn compare_with_nulls(a: &CanonicalKey, b: &CanonicalKey, nulls_first: bool) -> Ordering {
+fn compare_with_nulls(
+    a: &CanonicalKey,
+    b: &CanonicalKey,
+    ascending: bool,
+    nulls_first: bool,
+) -> Ordering {
     let a_null = matches!(a, CanonicalKey::Null);
     let b_null = matches!(b, CanonicalKey::Null);
     match (a_null, b_null) {
@@ -642,6 +646,13 @@ fn compare_with_nulls(a: &CanonicalKey, b: &CanonicalKey, nulls_first: bool) -> 
                 Ordering::Less
             }
         }
-        (false, false) => a.cmp(b),
+        (false, false) => {
+            let ord = a.cmp(b);
+            if ascending {
+                ord
+            } else {
+                ord.reverse()
+            }
+        }
     }
 }
