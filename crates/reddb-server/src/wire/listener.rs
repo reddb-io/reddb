@@ -222,6 +222,12 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
     };
     if let Some(cluster) = runtime.cluster_coordinator() {
         if !crate::cluster::live_coordinator::in_cluster_local_exec() {
+            if let Err(error) = runtime.check_collection_privilege(
+                reddb_rql::ast::PolicyAction::Insert,
+                &decoded.collection,
+            ) {
+                return make_error(format!("bulk insert: {error}").as_bytes());
+            }
             return match cluster.execute_cluster_bulk_insert(
                 decoded.collection,
                 decoded.columns,
@@ -284,6 +290,12 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
     };
     if let Some(cluster) = runtime.cluster_coordinator() {
         if !crate::cluster::live_coordinator::in_cluster_local_exec() {
+            if let Err(error) = runtime.check_collection_privilege(
+                reddb_rql::ast::PolicyAction::Insert,
+                &decoded.collection,
+            ) {
+                return make_error(format!("prevalidated bulk insert: {error}").as_bytes());
+            }
             return match cluster.execute_cluster_bulk_insert(
                 decoded.collection,
                 decoded.columns,
