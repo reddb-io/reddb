@@ -111,7 +111,7 @@ pub fn is_sql_temporal_function(name: &str) -> bool {
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
     if matches!(
         name.to_ascii_uppercase().as_str(),
-        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" | "ILIKE"
+        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" | "ILIKE" | "TS_ADAPTIVE_WINDOW"
     ) || reddb_types::sql_array::is_array_function(name)
         || array_agg_order(name).is_some()
         || is_sql_json_function(name)
@@ -2568,6 +2568,36 @@ mod tests {
                 span: Span::synthetic(),
             };
             let projection = expr_to_projection(&expression).expect("text function projection");
+            assert_eq!(projection_to_expr(&projection), Some((expression, None)));
+        }
+    }
+
+    #[test]
+    fn b116_ts_adaptive_window_preserves_numeric_looking_text_and_integer_arguments() {
+        for series_arg in [
+            lit(Value::text("0")),
+            lit(Value::text("00")),
+            lit(Value::text("01")),
+            lit(Value::text("1")),
+            lit(Value::text("dev0")),
+            lit(Value::Integer(0)),
+            lit(Value::Integer(1)),
+        ] {
+            let expression = Expr::FunctionCall {
+                name: "TS_ADAPTIVE_WINDOW".into(),
+                args: vec![
+                    lit(Value::text("panel")),
+                    lit(Value::text("timestamp")),
+                    lit(Value::text("metric")),
+                    series_arg,
+                    lit(Value::text("value")),
+                    lit(Value::Integer(100)),
+                    lit(Value::Integer(200)),
+                ],
+                span: Span::synthetic(),
+            };
+            let projection =
+                expr_to_projection(&expression).expect("TS_ADAPTIVE_WINDOW projection");
             assert_eq!(projection_to_expr(&projection), Some((expression, None)));
         }
     }
