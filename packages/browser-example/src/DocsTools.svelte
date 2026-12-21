@@ -34,18 +34,22 @@
   })
   let contentsOpen = $state(false)
   let toolsEdge: HTMLDivElement
-  // Reserve the space the native controls actually use at the active density.
+  // Track the native panel even when switching editors replaces its keyed instance.
   $effect(() => {
+    void panelVersion
     const dock = toolsEdge.querySelector<HTMLElement>('.docs-dock')
     const panel = toolsEdge.querySelector<HTMLElement>('[data-developer-panel]')
+    const root = document.documentElement.style
     const observer = new ResizeObserver(entries => {
       for (const entry of entries) {
         const height = entry.borderBoxSize[0].blockSize
-        if (height) document.body.style.setProperty(entry.target === dock ? '--dock' : '--bar', height + 'px')
+        root.setProperty(entry.target === dock ? '--dock' : '--console-height', height + 'px')
+        // Navigation keeps its place behind the expanded or maximized console.
+        if (entry.target === panel && !consoleOpen && height) root.setProperty('--bar', height + 'px')
       }
     })
     if (dock) observer.observe(dock, { box: 'border-box' })
-    if (!consoleOpen && panel) observer.observe(panel, { box: 'border-box' })
+    if (panel) observer.observe(panel, { box: 'border-box' })
     return () => observer.disconnect()
   })
   async function toggleConsole() {

@@ -1476,6 +1476,33 @@ test('a missing remembered file requires confirmation, retries a failed download
   } finally { await page.close() }
 })
 
+test('the reader scrolls example actions and the footer above the resized console and mobile dock', async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
+  try {
+    await page.goto(url + 'guide/collection-models/airports/')
+    await page.getByRole('button', { name: /Developer Console/ }).click()
+    const panel = page.locator('[data-developer-panel]')
+    const handle = panel.getByRole('separator', { name: 'Resize developer panel' })
+    const initial = await panel.boundingBox()
+    await handle.press('ArrowUp')
+    assert.ok((await panel.boundingBox()).height > initial.height)
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 720 })
+      if (width === 390) await page.locator('[data-bottom-navigation]').waitFor()
+      await page.waitForFunction(() => {
+        const panel = document.querySelector('#docs-tools').shadowRoot.querySelector('[data-developer-panel]')
+        const padding = parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom)
+        return Math.abs(panel.getBoundingClientRect().top + padding - innerHeight) <= 1
+      })
+      for (const target of [page.locator('[data-example=airport] [data-run]'), page.locator('.reading footer')]) {
+        await target.evaluate(el => el.scrollIntoView({ block: 'end' }))
+        const box = await target.boundingBox()
+        assert.ok(box.y + box.height <= (await panel.boundingBox()).y + 1)
+      }
+    }
+  } finally { await page.close() }
+})
+
 test('canceling setup from a stored example leaves the database and the query history empty', async () => {
   const page = await browser.newPage()
   try {
