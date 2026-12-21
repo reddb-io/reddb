@@ -1858,10 +1858,31 @@ impl StoreCommitCoordinator {
         Option<u64>,
         super::checkpoint_wal::CheckpointWalBatch,
     )> {
+        self.enqueue_paged_actions_on_lane(actions, retain, None, None)
+    }
+
+    pub(super) fn enqueue_paged_actions_on_lane(
+        &self,
+        actions: &[StoreWalAction],
+        retain: bool,
+        forced_lane_id: Option<usize>,
+        forced_async_override_ms: Option<u64>,
+    ) -> io::Result<(
+        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+        usize,
+        u64,
+        u64,
+        u64,
+        Option<u64>,
+        super::checkpoint_wal::CheckpointWalBatch,
+    )> {
         self.check_write_error()?;
         debug_assert!(!matches!(self.effective_mode(), DurabilityMode::Strict));
-        let async_override_ms = self.collection_async_window_for_actions(actions);
-        let lane_id = self.select_lane_for_actions(actions);
+        let async_override_ms =
+            forced_async_override_ms.or_else(|| self.collection_async_window_for_actions(actions));
+        let lane_id = forced_lane_id
+            .filter(|&id| id < self.lanes.len())
+            .unwrap_or_else(|| self.select_lane_for_actions(actions));
         let lane = &self.lanes[lane_id];
         let epoch = Arc::clone(&lane.queue.epoch).read_arc();
         let generation = self.wal_generation.load(Ordering::Acquire);
@@ -5013,6 +5034,111 @@ impl UnifiedStore {
         actions: DeferredStoreWalActions,
     ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
         self.enqueue_deferred_store_wal_actions_with_sync_target(actions, 0)
+    }
+
+    /// Enqueue deferred WAL actions for a cluster owner range-cursor update
+    /// associated with `owner_collection`, coalescing onto the same WAL lane
+    /// and inheriting any per-collection `async_window` override so durable
+    /// owner cursor staging pays zero extra fsyncs (`B-96`).
+    pub(crate) fn enqueue_deferred_store_wal_actions_for_collection(
+        &self,
+        actions: DeferredStoreWalActions,
+        owner_collection: &str,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        if actions.actions.is_empty() {
+            return Ok(None);
+        }
+        let owner_async_ms = self.collection_async_window_ms(owner_collection);
+        let mode = self.effective_durability_mode();
+        if matches!(
+            mode,
+            DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+        ) {
+            if let Some(path) = self.config.embedded_wal_path.as_deref() {
+                if mode == DurabilityMode::Async || owner_async_ms.is_some() {
+                    let _publication = self.vault_publication_lock.lock();
+                    let mut extra_actions = Vec::new();
+                    let epoch_guard = self.append_result_cache_epoch_action_for(
+                        &actions.actions,
+                        &mut extra_actions,
+                    )?;
+                    let tx_payload = Self::encode_embedded_wal_transaction_payload(
+                        &actions.actions,
+                        &extra_actions,
+                    )?;
+                    let payloads = vec![tx_payload];
+                    let session = self.embedded_commit_session.get_or_init(|| {
+                        crate::storage::EmbeddedRdbArtifact::group_commit_session(path)
+                    });
+                    let encoded_len =
+                        crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+                            .map_err(|err| StoreError::Io(io::Error::other(err.to_string())))?;
+                    let window_override = if mode == DurabilityMode::Async {
+                        None
+                    } else {
+                        owner_async_ms
+                    };
+                    match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
+                        Ok(None) => {}
+                        Ok(Some(drained)) => {
+                            self.flush_embedded_payloads_with_overflow(path, &drained, true)?;
+                        }
+                        Err(err) => return Err(StoreError::Io(io::Error::other(err.to_string()))),
+                    }
+                    if let Some(guard) = epoch_guard {
+                        guard.commit();
+                    }
+                    return Ok(None);
+                }
+            } else if let Some(commit) = &self.commit {
+                self.ensure_pager_writeback_available()?;
+                let preferred_lane = DEFERRED_GROUPED_FSYNCS.with(|cell| {
+                    cell.borrow().as_ref().and_then(|vec| {
+                        vec.iter().rev().find_map(|item| match &item.backend {
+                            DeferredGroupedFsyncBackend::Paged { lane_id, .. } => Some(*lane_id),
+                            _ => None,
+                        })
+                    })
+                });
+                let _publication = self.vault_publication_lock.lock();
+                let mut actions_vec = actions.actions;
+                let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
+                let (
+                    epoch,
+                    lane_id,
+                    wal_generation,
+                    target_lsn,
+                    wal_bytes,
+                    async_override_ms,
+                    references,
+                ) = commit
+                    .enqueue_paged_actions_on_lane(
+                        &actions_vec,
+                        true,
+                        preferred_lane,
+                        owner_async_ms,
+                    )
+                    .map_err(StoreError::Io)?;
+                self.remember_checkpoint_rows(actions_vec, references);
+                return Ok(Some((
+                    PendingResultCacheAppend {
+                        backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
+                            commit: Arc::clone(commit),
+                            _epoch: epoch,
+                            lane_id,
+                            wal_generation,
+                            target_lsn,
+                            wal_bytes,
+                            async_override_ms,
+                            sync_coalesce_target: 0,
+                        })),
+                        epoch_guard,
+                    },
+                    Vec::new(),
+                )));
+            }
+        }
+        self.enqueue_deferred_store_wal_actions(actions)
     }
 
     pub(crate) fn enqueue_deferred_store_wal_actions_with_sync_target(
