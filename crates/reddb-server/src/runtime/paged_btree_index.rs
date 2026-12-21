@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
 // Every valid family tag is below 254. An unrepresentable key retains a
@@ -80,6 +80,80 @@ static COVERING_BTREE_AGG_COUNTERS: CoveringBtreeAggCounters = CoveringBtreeAggC
 };
 
 static COVERING_BTREE_AGG_ENV_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Environment variable enabling opt-in SQL execution of range numeric aggregates
+/// via the pure in-RAM covering BTREE adjunct subtree summary (`B-74b`).
+///
+/// Strictly **default-OFF** until explicitly opted in (`1` / `true` / `yes` / `on`).
+pub(crate) const ENABLE_BTREE_SUBTREE_SUMMARY_ENV: &str = "REDDB_BTREE_SUBTREE_SUMMARY";
+
+static BTREE_SUBTREE_SUMMARY_ENV_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Override state: `0` = follow env (default OFF), `1` = force OFF, `2` = force ON.
+static BTREE_SUBTREE_SUMMARY_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+pub(crate) fn btree_subtree_summary_enabled() -> bool {
+    match BTREE_SUBTREE_SUMMARY_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    *BTREE_SUBTREE_SUMMARY_ENV_ENABLED.get_or_init(|| {
+        std::env::var(ENABLE_BTREE_SUBTREE_SUMMARY_ENV)
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn subtree_summary_agg_override_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedSubtreeSummaryAggOverride {
+    prev: u8,
+}
+
+#[cfg(test)]
+impl ScopedSubtreeSummaryAggOverride {
+    pub(crate) fn force(enabled: bool) -> Self {
+        let prev =
+            BTREE_SUBTREE_SUMMARY_OVERRIDE.swap(if enabled { 2 } else { 1 }, Ordering::AcqRel);
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedSubtreeSummaryAggOverride {
+    fn drop(&mut self) {
+        BTREE_SUBTREE_SUMMARY_OVERRIDE.store(self.prev, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LAST_SUBTREE_AGG_TELEMETRY: std::cell::Cell<Option<subtree_summary::SubtreeAggTelemetry>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_last_subtree_agg_telemetry(telemetry: subtree_summary::SubtreeAggTelemetry) {
+    TEST_LAST_SUBTREE_AGG_TELEMETRY.with(|slot| slot.set(Some(telemetry)));
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_subtree_agg_telemetry() -> Option<subtree_summary::SubtreeAggTelemetry> {
+    TEST_LAST_SUBTREE_AGG_TELEMETRY.with(|slot| slot.replace(None))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -865,7 +939,7 @@ fn bounds_below(
     Some((lower, upper))
 }
 
-fn as_slices(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+pub(crate) fn as_slices(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     bound.as_ref().map(Vec::as_slice)
 }
 
@@ -3259,7 +3333,7 @@ impl CoveringNumericSlot {
         if self.count == 0 {
             Value::Null
         } else if self.has_float {
-            reddb_engine::query::runtime::aggregation::sum_f64_to_value(self.sum_f64)
+            Value::Float(self.sum_f64)
         } else if let Ok(n) = i64::try_from(self.sum_i128) {
             Value::Integer(n)
         } else {
@@ -4298,6 +4372,13 @@ impl IndexStore {
                 .filter(|provider| {
                     provider.collection == req.table
                         && req.index_name.is_none_or(|wanted| provider.name == wanted)
+                        && req.range_col.is_none_or(|range_col| {
+                            provider
+                                .projection
+                                .columns
+                                .first()
+                                .is_some_and(|first| first == range_col)
+                        })
                 })
                 .filter_map(|provider| {
                     if provider
@@ -4600,6 +4681,10 @@ impl IndexStore {
 pub(crate) struct SubtreeRangeAggRequest<'a> {
     pub(crate) table: &'a str,
     pub(crate) index_name: Option<&'a str>,
+    /// Optional required leading index column matching the `WHERE` range predicate.
+    /// SQL callers MUST pass `Some(range_col)` so only indexes ordered by `range_col`
+    /// can answer the range predicate.
+    pub(crate) range_col: Option<&'a str>,
     pub(crate) agg_col: &'a str,
     pub(crate) lower: Bound<&'a [u8]>,
     pub(crate) upper: Bound<&'a [u8]>,
@@ -4658,6 +4743,7 @@ impl RedDBRuntime {
         let req = SubtreeRangeAggRequest {
             table,
             index_name,
+            range_col: None,
             agg_col,
             lower: as_slices(&lower_owned),
             upper: as_slices(&upper_owned),
@@ -8018,6 +8104,7 @@ mod tests {
         let req = super::SubtreeRangeAggRequest {
             table,
             index_name: Some(index_name),
+            range_col: None,
             agg_col: "amount",
             lower: super::as_slices(&lower_owned),
             upper: super::as_slices(&upper_owned),
@@ -8699,6 +8786,7 @@ mod tests {
         let req = super::SubtreeRangeAggRequest {
             table: "b74a_life",
             index_name: Some("idx_b74a_life"),
+            range_col: None,
             agg_col: "amount",
             lower: super::as_slices(&lower_owned),
             upper: super::as_slices(&upper_owned),

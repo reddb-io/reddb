@@ -108,7 +108,11 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             if state.sum_agg_counts[idx] == 0 {
                 Value::Null
             } else {
-                sum_f64_to_value(state.sums[idx])
+                exact_sum_to_value(
+                    state.sums[idx],
+                    state.sum_ints[idx],
+                    state.sum_has_float[idx],
+                )
             }
         }
         "SUM_DISTINCT" => {
@@ -119,7 +123,12 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
             let idx = plan.slot_for(AggStorageGroup::SumCount, &slot_key)?;
             let count = state.sum_agg_counts[idx];
             if count > 0 {
-                Value::Float(state.sums[idx] / count as f64)
+                let sum = if state.sum_has_float[idx] {
+                    state.sums[idx]
+                } else {
+                    state.sum_ints[idx] as f64
+                };
+                Value::Float(sum / count as f64)
             } else {
                 Value::Null
             }
@@ -791,6 +800,8 @@ impl CompiledAggPlan {
 pub struct SlottedAggState {
     pub count: u64,
     pub sums: Vec<f64>,
+    pub sum_ints: Vec<i128>,
+    pub sum_has_float: Vec<bool>,
     pub sum_agg_counts: Vec<u64>,
     pub sum_squares: Vec<f64>,
     pub count_only: Vec<u64>,
@@ -815,6 +826,8 @@ impl SlottedAggState {
         Self {
             count: 0,
             sums: vec![0.0; plan.n_sum_count],
+            sum_ints: vec![0; plan.n_sum_count],
+            sum_has_float: vec![false; plan.n_sum_count],
             sum_agg_counts: vec![0; plan.n_sum_count],
             sum_squares: vec![0.0; plan.n_sum_count],
             count_only: vec![0; plan.n_count],
@@ -865,6 +878,109 @@ pub fn sum_f64_to_value(f: f64) -> Value {
         Value::Integer(f as i64)
     } else {
         Value::Float(f)
+    }
+}
+
+/// Accumulate a single numeric `Value` into exact integer (`i128`) + floating (`f64`)
+/// `SUM`/`AVG` state, returning the `f64` value when numeric.
+///
+/// Pure integer inputs stay exact in `sum_int` (preventing IEEE-754 `2^53` rounding),
+/// while any floating-point input (`Float`, `Decimal`, or `i128` overflow) latches
+/// `has_float = true` so `SUM(1.5 + 2.5)` remains `Value::Float(4.0)`.
+#[inline]
+pub fn add_exact_sum_value(
+    sum_f64: &mut f64,
+    sum_int: &mut i128,
+    has_float: &mut bool,
+    value: &Value,
+) -> Option<f64> {
+    match value {
+        Value::Integer(v) | Value::BigInt(v) => {
+            add_exact_sum_int(sum_f64, sum_int, has_float, i128::from(*v));
+            Some(*v as f64)
+        }
+        Value::UnsignedInteger(v) => {
+            add_exact_sum_int(sum_f64, sum_int, has_float, i128::from(*v));
+            Some(*v as f64)
+        }
+        Value::Boolean(v) => {
+            let n = i128::from(*v);
+            add_exact_sum_int(sum_f64, sum_int, has_float, n);
+            Some(n as f64)
+        }
+        Value::Float(v) => {
+            add_exact_sum_float(sum_f64, *sum_int, has_float, *v);
+            Some(*v)
+        }
+        Value::Decimal(v) => {
+            let f = reddb_types::types::decimal_to_f64(*v);
+            add_exact_sum_float(sum_f64, *sum_int, has_float, f);
+            Some(f)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn add_exact_sum_int(sum_f64: &mut f64, sum_int: &mut i128, has_float: &mut bool, value: i128) {
+    *sum_f64 += value as f64;
+    if !*has_float {
+        if let Some(next) = sum_int.checked_add(value) {
+            *sum_int = next;
+        } else {
+            *sum_f64 = (*sum_int as f64) + (value as f64);
+            *has_float = true;
+        }
+    }
+}
+
+#[inline]
+pub fn add_exact_sum_float(sum_f64: &mut f64, sum_int: i128, has_float: &mut bool, value: f64) {
+    if !*has_float {
+        *sum_f64 = (sum_int as f64) + value;
+        *has_float = true;
+    } else {
+        *sum_f64 += value;
+    }
+}
+
+#[inline]
+pub fn merge_exact_sum(
+    dst_f64: &mut f64,
+    dst_int: &mut i128,
+    dst_has_float: &mut bool,
+    src_f64: f64,
+    src_int: i128,
+    src_has_float: bool,
+) {
+    let combined_f64 = if !*dst_has_float && !src_has_float {
+        *dst_f64 + src_f64
+    } else if !*dst_has_float {
+        (*dst_int as f64) + src_f64
+    } else if !src_has_float {
+        *dst_f64 + (src_int as f64)
+    } else {
+        *dst_f64 + src_f64
+    };
+    *dst_f64 = combined_f64;
+    if *dst_has_float || src_has_float {
+        *dst_has_float = true;
+    } else if let Some(next) = dst_int.checked_add(src_int) {
+        *dst_int = next;
+    } else {
+        *dst_f64 = (*dst_int as f64) + (src_int as f64);
+        *dst_has_float = true;
+    }
+}
+
+#[inline]
+pub fn exact_sum_to_value(sum_f64: f64, sum_int: i128, has_float: bool) -> Value {
+    if has_float {
+        Value::Float(sum_f64)
+    } else if let Ok(n) = i64::try_from(sum_int) {
+        Value::Integer(n)
+    } else {
+        Value::Float(sum_int as f64)
     }
 }
 
@@ -989,7 +1105,6 @@ impl SlottedAggState {
     /// already have passed the host's secret input policy.
     pub fn accumulate<H: AggregateHost>(&mut self, host: &H, slot: &ProjSlot, val: Value) {
         let state = self;
-        let num = aggregate_value_to_f64(&val);
 
         match slot {
             ProjSlot::CountStar | ProjSlot::Shared => {}
@@ -999,14 +1114,24 @@ impl SlottedAggState {
                 }
             }
             ProjSlot::SumCount(idx) => {
-                if let Some(n) = num {
-                    state.sums[*idx] += n;
+                if add_exact_sum_value(
+                    &mut state.sums[*idx],
+                    &mut state.sum_ints[*idx],
+                    &mut state.sum_has_float[*idx],
+                    &val,
+                )
+                .is_some()
+                {
                     state.sum_agg_counts[*idx] += 1;
                 }
             }
             ProjSlot::SumCountSq(idx) => {
-                if let Some(n) = num {
-                    state.sums[*idx] += n;
+                if let Some(n) = add_exact_sum_value(
+                    &mut state.sums[*idx],
+                    &mut state.sum_ints[*idx],
+                    &mut state.sum_has_float[*idx],
+                    &val,
+                ) {
                     state.sum_agg_counts[*idx] += 1;
                     state.sum_squares[*idx] += n * n;
                 }
@@ -1028,7 +1153,7 @@ impl SlottedAggState {
                 );
             }
             ProjSlot::AllValues(idx) => {
-                if let Some(n) = num {
+                if let Some(n) = aggregate_value_to_f64(&val) {
                     state.all_values[*idx].push(n);
                 }
             }
@@ -1083,7 +1208,7 @@ impl SlottedAggState {
                 }
             }
             ProjSlot::ApproxTDigest(idx) => {
-                if let Some(n) = num {
+                if let Some(n) = aggregate_value_to_f64(&val) {
                     state.approx_tdigests[*idx]
                         .get_or_insert_with(TDigest::new)
                         .add(n);
@@ -1117,9 +1242,20 @@ impl SlottedAggState {
         let s = self;
         let o = other;
         s.count += o.count;
-        for (i, v) in o.sums.into_iter().enumerate() {
-            if i < s.sums.len() {
-                s.sums[i] += v;
+        for i in 0..s.sums.len().min(o.sums.len()) {
+            let src_int = o.sum_ints.get(i).copied().unwrap_or(0);
+            let src_has_float = o.sum_has_float.get(i).copied().unwrap_or(true);
+            if i < s.sum_ints.len() && i < s.sum_has_float.len() {
+                merge_exact_sum(
+                    &mut s.sums[i],
+                    &mut s.sum_ints[i],
+                    &mut s.sum_has_float[i],
+                    o.sums[i],
+                    src_int,
+                    src_has_float,
+                );
+            } else {
+                s.sums[i] += o.sums[i];
             }
         }
         for (i, v) in o.sum_agg_counts.into_iter().enumerate() {
