@@ -1199,6 +1199,12 @@ pub fn decode_native_collection_roots_page(content: &[u8]) -> RdbFileResult<BTre
     Ok(roots)
 }
 
+// Summary pages can salvage a complete prefix from a truncated tail. Keep that
+// behavior while never reserving more entries than the remaining bytes can hold.
+fn page_cap(count: usize, content: &[u8], pos: usize, min_entry_bytes: usize) -> usize {
+    count.min(content.len().saturating_sub(pos) / min_entry_bytes)
+}
+
 pub fn encode_native_manifest_summary_page(sequence: u64, events: &[ManifestEvent]) -> Vec<u8> {
     let sample_start = events.len().saturating_sub(NATIVE_MANIFEST_SAMPLE_LIMIT);
     let sample = &events[sample_start..];
@@ -1256,7 +1262,7 @@ pub fn decode_native_manifest_summary_page(content: &[u8]) -> RdbFileResult<Nati
         u32::from_le_bytes([content[21], content[22], content[23], content[24]]) as usize;
 
     let mut pos = 25usize;
-    let mut recent_events = Vec::with_capacity(sample_count);
+    let mut recent_events = Vec::with_capacity(page_cap(sample_count, content, pos, 38));
     for _ in 0..sample_count {
         if pos + 1 + 2 > content.len() {
             break;
@@ -1499,12 +1505,13 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
         u32::from_le_bytes([content[65], content[66], content[67], content[68]]) as usize;
 
     let mut pos = 69usize;
-    let mut collection_names = Vec::with_capacity(collection_sample_count);
+    let mut collection_names =
+        Vec::with_capacity(page_cap(collection_sample_count, content, pos, 2));
     for _ in 0..collection_sample_count {
         collection_names.push(read_native_string(content, &mut pos)?);
     }
 
-    let mut indexes = Vec::with_capacity(index_sample_count);
+    let mut indexes = Vec::with_capacity(page_cap(index_sample_count, content, pos, 25));
     for _ in 0..index_sample_count {
         let name = read_native_string(content, &mut pos)?;
         let kind = read_native_string(content, &mut pos)?;
@@ -1531,7 +1538,8 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
         });
     }
 
-    let mut graph_projections = Vec::with_capacity(projection_sample_count);
+    let mut graph_projections =
+        Vec::with_capacity(page_cap(projection_sample_count, content, pos, 43));
     for _ in 0..projection_sample_count {
         let name = read_native_string(content, &mut pos)?;
         let source = read_native_string(content, &mut pos)?;
@@ -1560,7 +1568,7 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
         });
     }
 
-    let mut analytics_jobs = Vec::with_capacity(job_sample_count);
+    let mut analytics_jobs = Vec::with_capacity(page_cap(job_sample_count, content, pos, 42));
     for _ in 0..job_sample_count {
         let id = read_native_string(content, &mut pos)?;
         let kind = read_native_string(content, &mut pos)?;
@@ -1598,7 +1606,8 @@ pub fn decode_native_registry_summary_page(content: &[u8]) -> RdbFileResult<Nati
         });
     }
 
-    let mut vector_artifacts = Vec::with_capacity(vector_artifact_sample_count);
+    let mut vector_artifacts =
+        Vec::with_capacity(page_cap(vector_artifact_sample_count, content, pos, 36));
     for _ in 0..vector_artifact_sample_count {
         let collection = read_native_string(content, &mut pos)?;
         let artifact_kind = read_native_string(content, &mut pos)?;
@@ -1704,7 +1713,7 @@ pub fn decode_native_recovery_summary_page(content: &[u8]) -> RdbFileResult<Nati
         u32::from_le_bytes([content[26], content[27], content[28], content[29]]) as usize;
 
     let mut pos = 30usize;
-    let mut snapshots = Vec::with_capacity(snapshot_sample_count);
+    let mut snapshots = Vec::with_capacity(page_cap(snapshot_sample_count, content, pos, 44));
     for _ in 0..snapshot_sample_count {
         if pos + 44 > content.len() {
             break;
@@ -1723,7 +1732,7 @@ pub fn decode_native_recovery_summary_page(content: &[u8]) -> RdbFileResult<Nati
         });
     }
 
-    let mut exports = Vec::with_capacity(export_sample_count);
+    let mut exports = Vec::with_capacity(page_cap(export_sample_count, content, pos, 39));
     for _ in 0..export_sample_count {
         let name = read_native_string(content, &mut pos)?;
         if pos + 16 > content.len() {
@@ -1793,7 +1802,7 @@ pub fn decode_native_catalog_summary_page(content: &[u8]) -> RdbFileResult<Nativ
         u32::from_le_bytes([content[21], content[22], content[23], content[24]]) as usize;
 
     let mut pos = 25usize;
-    let mut collections = Vec::with_capacity(sample_count);
+    let mut collections = Vec::with_capacity(page_cap(sample_count, content, pos, 22));
     for _ in 0..sample_count {
         let name = read_native_string(content, &mut pos)?;
         if pos + 20 > content.len() {
@@ -1931,7 +1940,7 @@ pub fn decode_native_vector_artifact_store_page(
     }
     let count = u32::from_le_bytes([content[4], content[5], content[6], content[7]]) as usize;
     let mut pos = 8usize;
-    let mut summaries = Vec::with_capacity(count);
+    let mut summaries = Vec::with_capacity(page_cap(count, content, pos, 28));
     for _ in 0..count {
         let collection = read_native_string(content, &mut pos)?;
         let artifact_kind = read_native_string(content, &mut pos)?;

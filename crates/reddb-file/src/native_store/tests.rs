@@ -940,3 +940,76 @@ fn native_summary_decoders_tolerate_partial_samples_without_panics() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn b117_vector_page_bounds_untrusted_count_and_preserves_round_trips() {
+    let empty = encode_native_vector_artifact_store_page(&[]);
+    assert!(decode_native_vector_artifact_store_page(&empty)
+        .unwrap()
+        .is_empty());
+
+    let one = NativeVectorArtifactPageSummary {
+        collection: "vectors".to_string(),
+        artifact_kind: "ivf".to_string(),
+        root_page: 4,
+        page_count: 5,
+        byte_len: 6,
+        checksum: 7,
+    };
+    let encoded = encode_native_vector_artifact_store_page(&[one.clone()]);
+    assert_eq!(
+        decode_native_vector_artifact_store_page(&encoded).unwrap(),
+        vec![one]
+    );
+
+    let mut malformed = empty;
+    malformed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_native_vector_artifact_store_page(&malformed).is_err());
+}
+
+#[test]
+fn b117_summary_pages_bound_impossible_sample_counts() {
+    let mut manifest = encode_native_manifest_summary_page(0, &[]);
+    assert!(decode_native_manifest_summary_page(&manifest)
+        .unwrap()
+        .recent_events
+        .is_empty());
+    manifest[21..25].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_native_manifest_summary_page(&manifest)
+        .unwrap()
+        .recent_events
+        .is_empty());
+
+    let mut registry = vec![0; 77];
+    registry[..4].copy_from_slice(NATIVE_REGISTRY_MAGIC);
+    for offset in [49, 53, 57, 61, 65] {
+        let mut malformed = registry.clone();
+        malformed[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        if let Ok(summary) = decode_native_registry_summary_page(&malformed) {
+            assert!(summary.collection_names.len() <= 4);
+            assert!(summary.indexes.len() <= 4);
+            assert!(summary.graph_projections.len() <= 4);
+            assert!(summary.analytics_jobs.len() <= 4);
+            assert!(summary.vector_artifacts.len() <= 4);
+        }
+    }
+    assert!(decode_native_registry_summary_page(&registry).is_ok());
+
+    let mut recovery = vec![0; 30];
+    recovery[..4].copy_from_slice(NATIVE_RECOVERY_MAGIC);
+    assert!(decode_native_recovery_summary_page(&recovery).is_ok());
+    recovery[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_native_recovery_summary_page(&recovery)
+        .unwrap()
+        .snapshots
+        .is_empty());
+    recovery[22..26].fill(0);
+    recovery[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_native_recovery_summary_page(&recovery).is_err());
+
+    let mut catalog = vec![0; 25];
+    catalog[..4].copy_from_slice(NATIVE_CATALOG_MAGIC);
+    assert!(decode_native_catalog_summary_page(&catalog).is_ok());
+    catalog[21..25].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(decode_native_catalog_summary_page(&catalog).is_err());
+}
