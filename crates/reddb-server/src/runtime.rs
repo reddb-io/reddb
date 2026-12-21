@@ -1856,7 +1856,39 @@ impl RedDBRuntime {
     ) -> crate::transport::execution_admission::ExecutionAdmission {
         let admission =
             crate::transport::execution_admission::ExecutionAdmission::new(active_max, queued_max);
-        *self.inner.execution_admission.write() = admission.clone();
+        {
+            let mut slot = self.inner.execution_admission.write();
+            let prev_policy = slot.analytics_reserve_policy();
+            if prev_policy.is_enabled() {
+                let preserved = if prev_policy.validate_for_active_max(active_max).is_ok() {
+                    prev_policy
+                } else {
+                    let clamped = prev_policy.clamped_for_active_max(active_max);
+                    tracing::warn!(
+                        target: "reddb::admission",
+                        "clamping active execution admission reserve policy {:?} to {:?} for active_max={active_max}",
+                        prev_policy,
+                        clamped
+                    );
+                    clamped
+                };
+                if preserved.is_enabled() {
+                    let _ = admission.set_analytics_reserve_policy(preserved);
+                }
+            }
+            let dedupe_coord = slot.dashboard_dedupe().unwrap_or_else(|| {
+                let store = self.inner.db.snapshot().store();
+                crate::runtime::query_exec::dashboard_dedupe::coordinator_for_store(&store)
+            });
+            admission.attach_dashboard_dedupe(dedupe_coord);
+            *slot = admission.clone();
+        }
+        // If no live reserve policy was active on the previous gate (e.g., runtime boot
+        // had a narrower auto-tuned active_max before server limits widened it), re-apply
+        // any persisted `red.config` reserve policy against the new active_max.
+        if !admission.analytics_reserve_policy().is_enabled() {
+            self.apply_execution_admission_reserve_config();
+        }
         self.inner
             .execution_queue_timeout_ms
             .store(queue_timeout_ms, AtomicOrdering::Release);

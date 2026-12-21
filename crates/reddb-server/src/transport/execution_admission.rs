@@ -129,6 +129,26 @@ impl AnalyticsReservePolicy {
         Ok(())
     }
 
+    /// Clamp an active policy so it remains valid after resizing an admission
+    /// gate down to a narrower `active_max` while preserving the opt-in posture.
+    pub fn clamped_for_active_max(self, active_max: usize) -> Self {
+        let analytics_max_concurrency = if self.analytics_max_concurrency > active_max {
+            active_max
+        } else {
+            self.analytics_max_concurrency
+        };
+        let oltp_reserved_slots =
+            if self.oltp_reserved_slots > 0 && self.oltp_reserved_slots >= active_max {
+                active_max.saturating_sub(1)
+            } else {
+                self.oltp_reserved_slots
+            };
+        Self {
+            analytics_max_concurrency,
+            oltp_reserved_slots,
+        }
+    }
+
     /// Compute the effective upper bound on concurrent analytics/bulk executions.
     #[inline]
     pub fn effective_bulk_limit(self, active_max: usize) -> usize {
@@ -1231,6 +1251,13 @@ impl ExecutionAdmission {
         coordinator: Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>,
     ) {
         *self.inner.dashboard_dedupe.write() = Some(coordinator);
+    }
+
+    /// Return the currently attached `B-84a` dashboard dedupe coordinator, if any.
+    pub(crate) fn dashboard_dedupe(
+        &self,
+    ) -> Option<Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>> {
+        self.inner.dashboard_dedupe.read().clone()
     }
 
     /// Snapshot of both transaction-grain and pre-auth admission shields.

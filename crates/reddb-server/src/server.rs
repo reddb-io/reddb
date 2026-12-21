@@ -1206,3 +1206,229 @@ impl RedDBServer {
         let _ = stream.flush();
     }
 }
+
+#[cfg(test)]
+mod b84_server_tests {
+    use super::*;
+    use crate::runtime::query_exec::dashboard_dedupe::DASHBOARD_DEDUPE_MODE_CONFIG_KEY;
+    use crate::transport::execution_admission::{
+        ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY, OLTP_RESERVED_SLOTS_CONFIG_KEY,
+    };
+
+    fn metrics_text(server: &RedDBServer) -> String {
+        let resp = server.handle_metrics();
+        assert_eq!(resp.status, 200);
+        String::from_utf8(resp.body.to_vec()).expect("utf8 metrics")
+    }
+
+    fn parse_prom_u64(metrics: &str, name: &str) -> u64 {
+        metrics
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix(name)?;
+                let val = rest.strip_prefix(' ')?;
+                val.trim().parse::<u64>().ok()
+            })
+            .unwrap_or_else(|| panic!("metric '{name}' not found in /metrics output"))
+    }
+
+    #[test]
+    fn b84_server_restart_preserves_admission_reserve_and_dashboard_dedupe_in_metrics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b84_server_restart.rdb");
+        let make_opts = || RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
+
+        // 1. Mount real RedDBServer, configure B-84b + B-84a live, verify /metrics, checkpoint & close.
+        {
+            let rt = RedDBRuntime::with_options(make_opts()).expect("open runtime");
+            let server = RedDBServer::with_options(rt, ServerOptions::default())
+                .with_http_limiter_cap(32)
+                .with_http_execution_workers(8);
+
+            server
+                .runtime
+                .execute_query(&format!(
+                    "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 2"
+                ))
+                .expect("set analytics_max_concurrency");
+            server
+                .runtime
+                .execute_query(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 1"))
+                .expect("set oltp_reserved_slots");
+            server
+                .runtime
+                .execute_query(&format!(
+                    "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
+                ))
+                .expect("set dashboard_dedupe.mode");
+
+            let body = metrics_text(&server);
+            assert_eq!(
+                parse_prom_u64(&body, "reddb_execution_admission_analytics_reserve_enabled"),
+                1
+            );
+            assert_eq!(
+                parse_prom_u64(
+                    &body,
+                    "reddb_execution_admission_analytics_max_concurrency_config"
+                ),
+                2
+            );
+            assert_eq!(
+                parse_prom_u64(
+                    &body,
+                    "reddb_execution_admission_oltp_reserved_slots_config"
+                ),
+                1
+            );
+            assert_eq!(parse_prom_u64(&body, "reddb_dashboard_dedupe_mode"), 2);
+
+            server.runtime.checkpoint().expect("checkpoint");
+        }
+
+        // 2. Reopen in a fresh RedDBRuntime + RedDBServer::with_options AND exercise every
+        //    server.rs builder that calls configure_execution_admission (:455, :525, :540, :601).
+        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen runtime");
+        let server = RedDBServer::with_options(rt, ServerOptions::default());
+        let body_after_with_options = metrics_text(&server);
+        assert_eq!(
+            parse_prom_u64(&body_after_with_options, "reddb_dashboard_dedupe_mode"),
+            2,
+            "RedDBServer::with_options must preserve persisted dashboard_dedupe mode"
+        );
+        if server.http_execution_workers() >= 2 {
+            assert_eq!(
+                parse_prom_u64(
+                    &body_after_with_options,
+                    "reddb_execution_admission_analytics_max_concurrency_config"
+                ),
+                2,
+                "RedDBServer::with_options must preserve persisted analytics_max_concurrency"
+            );
+            assert_eq!(
+                parse_prom_u64(
+                    &body_after_with_options,
+                    "reddb_execution_admission_oltp_reserved_slots_config"
+                ),
+                1,
+                "RedDBServer::with_options must preserve persisted oltp_reserved_slots"
+            );
+        }
+
+        // Exercise with_http_limits (:540), with_http_limiter_cap (:525), and
+        // with_http_execution_workers (:601) — all must preserve 2 / 1 / 2!
+        let mut limits = HttpLimitsResolved::from_tuning_plan(&server.runtime.auto_tuning_plan());
+        limits.max_handlers = 32;
+        limits.execution_workers = 8;
+        let server = server
+            .with_http_limits(limits)
+            .with_http_limiter_cap(24)
+            .with_http_execution_workers(6);
+
+        let body_after_builders = metrics_text(&server);
+        assert_eq!(
+            parse_prom_u64(
+                &body_after_builders,
+                "reddb_execution_admission_analytics_reserve_enabled"
+            ),
+            1
+        );
+        assert_eq!(
+            parse_prom_u64(
+                &body_after_builders,
+                "reddb_execution_admission_analytics_max_concurrency_config"
+            ),
+            2
+        );
+        assert_eq!(
+            parse_prom_u64(
+                &body_after_builders,
+                "reddb_execution_admission_oltp_reserved_slots_config"
+            ),
+            1
+        );
+        assert_eq!(
+            parse_prom_u64(&body_after_builders, "reddb_dashboard_dedupe_mode"),
+            2
+        );
+
+        // 3. Subsequent live SET CONFIG updates must immediately reflect in server /metrics.
+        server
+            .runtime
+            .execute_query(&format!(
+                "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 3"
+            ))
+            .expect("live update analytics_max_concurrency");
+        server
+            .runtime
+            .execute_query(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 2"))
+            .expect("live update oltp_reserved_slots");
+        server
+            .runtime
+            .execute_query(&format!(
+                "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
+            ))
+            .expect("live update dashboard_dedupe.mode");
+
+        let body_live = metrics_text(&server);
+        assert_eq!(
+            parse_prom_u64(
+                &body_live,
+                "reddb_execution_admission_analytics_max_concurrency_config"
+            ),
+            3
+        );
+        assert_eq!(
+            parse_prom_u64(
+                &body_live,
+                "reddb_execution_admission_oltp_reserved_slots_config"
+            ),
+            2
+        );
+        assert_eq!(parse_prom_u64(&body_live, "reddb_dashboard_dedupe_mode"), 1);
+    }
+
+    #[test]
+    fn b84_server_builder_clamps_policy_on_shrink_and_preserves_dedupe() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let server = RedDBServer::with_options(rt, ServerOptions::default())
+            .with_http_limiter_cap(16)
+            .with_http_execution_workers(6);
+
+        server
+            .runtime
+            .execute_query(&format!(
+                "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 4"
+            ))
+            .expect("set analytics_max_concurrency");
+        server
+            .runtime
+            .execute_query(&format!("SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = 3"))
+            .expect("set oltp_reserved_slots");
+        server
+            .runtime
+            .execute_query(&format!(
+                "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
+            ))
+            .expect("set dashboard_dedupe.mode");
+
+        // Shrinking workers to 2 clamps (4, 3) safely to (2, 1) while preserving dashboard_dedupe!
+        let server = server.with_http_execution_workers(2);
+        let body = metrics_text(&server);
+        assert_eq!(
+            parse_prom_u64(
+                &body,
+                "reddb_execution_admission_analytics_max_concurrency_config"
+            ),
+            2
+        );
+        assert_eq!(
+            parse_prom_u64(
+                &body,
+                "reddb_execution_admission_oltp_reserved_slots_config"
+            ),
+            1
+        );
+        assert_eq!(parse_prom_u64(&body, "reddb_dashboard_dedupe_mode"), 2);
+    }
+}
