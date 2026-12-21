@@ -57,6 +57,7 @@ use reddb_wire::redwire::{
 use reddb_wire::replication::{
     decode_change_batch_binary, encode_change_batch_binary, encode_change_record_fragments,
     frame_change_record_fragments, ChangeOperation, ChangeRecord, RangeAuthority,
+    CHANGE_BATCH_CODEC_RAW, CHANGE_BATCH_CODEC_ZSTD, CHANGE_BATCH_MAGIC, CHANGE_BATCH_VERSION,
     DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
 };
 use reddb_wire::MovedRedirect;
@@ -1052,7 +1053,789 @@ struct MirrorShipItem {
     /// Pre-encoded binary `ChangeRecord` fragments shared across all `RF - 1`
     /// hot-mirror replicas via `Arc` (zero per-replica cloning, zero JSON/hex).
     encoded_fragments: Arc<Vec<u8>>,
+    /// Number of hot-mirror peers receiving this exact `Arc` fragment (e.g. 2 for RF=3).
+    expected_peers: u8,
     ack_tx: Option<tokio::sync::oneshot::Sender<MirrorShipOutcome>>,
+}
+
+/// Maximum uncompressed batch length eligible for per-worker Zstd L1 context
+/// reuse, bounded gather scratch, and cross-mirror identical-batch sharing.
+/// Batches below `DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD` (4 KiB) bypass
+/// compression directly; batches above 1 MiB fall back to
+/// `frame_change_record_fragments` so rare mega-batches never bloat per-worker
+/// C or Rust memory.
+const MAX_REUSED_ZSTD_BATCH_BYTES: usize = 1024 * 1024;
+/// Upper cap on retained multi-fragment gather scratch capacity per active
+/// mirror shipper worker (256 KiB). Larger eligible batches release the
+/// oversized scratch immediately after framing.
+const MAX_RETAINED_MIRROR_SCRATCH_BYTES: usize = 256 * 1024;
+/// Upper cap on retained libzstd `ZSTD_CCtx` size per active mirror shipper
+/// worker (512 KiB). If a wide batch expands libzstd's internal tables beyond
+/// this bound, the context is dropped so the next regular batch allocates a
+/// compact context.
+const MAX_RETAINED_ZSTD_CTX_BYTES: usize = 512 * 1024;
+/// Idle interval after which an active mirror shipper drops its retained Zstd
+/// context and raw gather scratch so small-memory devices stay lean at rest.
+const MIRROR_ENCODER_IDLE_RELEASE: Duration = Duration::from_secs(30);
+
+/// Number of range-hashed buckets and ways per bucket for bounded cross-mirror
+/// identical-batch frame sharing (32 * 4 = 128 fixed slots, strictly capped by
+/// `MIRROR_SHARE_CACHE_MAX_BYTES`).
+const MIRROR_SHARE_BUCKETS: usize = 32;
+const MIRROR_SHARE_WAYS: usize = 4;
+const MIRROR_SHARE_SLOTS: usize = MIRROR_SHARE_BUCKETS * MIRROR_SHARE_WAYS;
+/// Total retained bytes (encoded output + pinned raw fragment payload bytes)
+/// allowed across all live slots in `MirrorFrameShareCache` (2 MiB).
+const MIRROR_SHARE_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound a mirror shipper may await a peer's local in-flight CPU framing
+/// of an identical ordered pinned-`Arc` batch before falling back immediately
+/// to independent local encoding (zero network I/O, zero waiting on slow peers).
+const MIRROR_SHARE_INFLIGHT_WAIT_CAP: Duration = Duration::from_millis(2);
+
+/// Snapshot of cluster hot-mirror binary framing, Zstd L1 context reuse, and
+/// identical-ordered-`Arc`-pin peer sharing telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MirrorFrameMetricsSnapshot {
+    pub frames_total: u64,
+    pub tiny_bypass_total: u64,
+    pub oversize_fallback_total: u64,
+    pub single_frag_borrowed_total: u64,
+    pub zstd_ctx_creations_total: u64,
+    pub zstd_ctx_reused_total: u64,
+    pub zstd_ctx_evictions_total: u64,
+    pub scratch_evictions_total: u64,
+    pub share_candidates_total: u64,
+    pub share_exact_overlap_hits_total: u64,
+    pub share_misses_total: u64,
+    pub share_divergent_mismatches_total: u64,
+    pub share_evictions_total: u64,
+}
+
+#[derive(Default)]
+struct MirrorFrameMetrics {
+    frames_total: AtomicU64,
+    tiny_bypass_total: AtomicU64,
+    oversize_fallback_total: AtomicU64,
+    single_frag_borrowed_total: AtomicU64,
+    zstd_ctx_creations_total: AtomicU64,
+    zstd_ctx_reused_total: AtomicU64,
+    zstd_ctx_evictions_total: AtomicU64,
+    scratch_evictions_total: AtomicU64,
+    share_candidates_total: AtomicU64,
+    share_exact_overlap_hits_total: AtomicU64,
+    share_misses_total: AtomicU64,
+    share_divergent_mismatches_total: AtomicU64,
+    share_evictions_total: AtomicU64,
+}
+
+impl MirrorFrameMetrics {
+    fn snapshot(&self) -> MirrorFrameMetricsSnapshot {
+        MirrorFrameMetricsSnapshot {
+            frames_total: self.frames_total.load(Ordering::Relaxed),
+            tiny_bypass_total: self.tiny_bypass_total.load(Ordering::Relaxed),
+            oversize_fallback_total: self.oversize_fallback_total.load(Ordering::Relaxed),
+            single_frag_borrowed_total: self.single_frag_borrowed_total.load(Ordering::Relaxed),
+            zstd_ctx_creations_total: self.zstd_ctx_creations_total.load(Ordering::Relaxed),
+            zstd_ctx_reused_total: self.zstd_ctx_reused_total.load(Ordering::Relaxed),
+            zstd_ctx_evictions_total: self.zstd_ctx_evictions_total.load(Ordering::Relaxed),
+            scratch_evictions_total: self.scratch_evictions_total.load(Ordering::Relaxed),
+            share_candidates_total: self.share_candidates_total.load(Ordering::Relaxed),
+            share_exact_overlap_hits_total: self
+                .share_exact_overlap_hits_total
+                .load(Ordering::Relaxed),
+            share_misses_total: self.share_misses_total.load(Ordering::Relaxed),
+            share_divergent_mismatches_total: self
+                .share_divergent_mismatches_total
+                .load(Ordering::Relaxed),
+            share_evictions_total: self.share_evictions_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Per-active-worker bounded binary frame encoder (`B-63`).
+///
+/// Owned exclusively by a single mirror shipper task so compression state has
+/// zero cross-peer contention and is freed immediately on idle or shutdown.
+#[derive(Default)]
+struct MirrorFrameEncoder {
+    zstd: Option<zstd::bulk::Compressor<'static>>,
+    raw_scratch: Vec<u8>,
+}
+
+impl MirrorFrameEncoder {
+    fn has_retained_state(&self) -> bool {
+        self.zstd.is_some() || self.raw_scratch.capacity() > 0
+    }
+
+    fn release_idle_buffers(&mut self) {
+        self.zstd = None;
+        self.raw_scratch = Vec::new();
+    }
+
+    fn encode_batch(
+        &mut self,
+        record_count: u32,
+        fragments: &[Arc<Vec<u8>>],
+        raw_len: usize,
+        metrics: &MirrorFrameMetrics,
+    ) -> Vec<u8> {
+        if raw_len < DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD {
+            metrics.tiny_bypass_total.fetch_add(1, Ordering::Relaxed);
+            let mut out = Vec::with_capacity(10 + raw_len);
+            out.extend_from_slice(&CHANGE_BATCH_MAGIC);
+            out.push(CHANGE_BATCH_VERSION);
+            out.push(CHANGE_BATCH_CODEC_RAW);
+            out.extend_from_slice(&record_count.to_le_bytes());
+            for frag in fragments {
+                out.extend_from_slice(frag);
+            }
+            return out;
+        }
+        if raw_len > MAX_REUSED_ZSTD_BATCH_BYTES {
+            metrics
+                .oversize_fallback_total
+                .fetch_add(1, Ordering::Relaxed);
+            let slices: Vec<&[u8]> = fragments.iter().map(|f| f.as_slice()).collect();
+            return frame_change_record_fragments(
+                record_count,
+                &slices,
+                DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+            );
+        }
+
+        let input: &[u8] = if fragments.len() == 1 {
+            metrics
+                .single_frag_borrowed_total
+                .fetch_add(1, Ordering::Relaxed);
+            fragments[0].as_slice()
+        } else {
+            self.raw_scratch.clear();
+            if self.raw_scratch.capacity() < raw_len {
+                self.raw_scratch.reserve(raw_len);
+            }
+            for frag in fragments {
+                self.raw_scratch.extend_from_slice(frag);
+            }
+            self.raw_scratch.as_slice()
+        };
+
+        if self.zstd.is_none() {
+            if let Ok(compressor) = zstd::bulk::Compressor::new(1) {
+                self.zstd = Some(compressor);
+                metrics
+                    .zstd_ctx_creations_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            metrics
+                .zstd_ctx_reused_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let compressed = self.zstd.as_mut().and_then(|c| c.compress(input).ok());
+        let out = match compressed {
+            Some(ref z) if z.len() + 4 < raw_len - (raw_len / 7) => {
+                let mut out = Vec::with_capacity(14 + z.len());
+                out.extend_from_slice(&CHANGE_BATCH_MAGIC);
+                out.push(CHANGE_BATCH_VERSION);
+                out.push(CHANGE_BATCH_CODEC_ZSTD);
+                out.extend_from_slice(&record_count.to_le_bytes());
+                out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+                out.extend_from_slice(z);
+                out
+            }
+            _ => {
+                let mut out = Vec::with_capacity(10 + raw_len);
+                out.extend_from_slice(&CHANGE_BATCH_MAGIC);
+                out.push(CHANGE_BATCH_VERSION);
+                out.push(CHANGE_BATCH_CODEC_RAW);
+                out.extend_from_slice(&record_count.to_le_bytes());
+                out.extend_from_slice(input);
+                out
+            }
+        };
+
+        // Strictly bound retained worker memory after large bursts.
+        self.raw_scratch.clear();
+        if self.raw_scratch.capacity() > MAX_RETAINED_MIRROR_SCRATCH_BYTES {
+            self.raw_scratch = Vec::new();
+            metrics
+                .scratch_evictions_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(c) = self.zstd.as_mut() {
+            if c.context_mut().sizeof() > MAX_RETAINED_ZSTD_CTX_BYTES {
+                self.zstd = None;
+                metrics
+                    .zstd_ctx_evictions_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        out
+    }
+}
+
+struct MirrorFrameShareKey<'a> {
+    collection: &'a str,
+    range_id: u64,
+    term: u64,
+    ownership_epoch: u64,
+    total_records: u32,
+    fragments: &'a [Arc<Vec<u8>>],
+}
+
+#[inline]
+fn mirror_fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+#[inline]
+fn mirror_fnv1a_u64(h: u64, v: u64) -> u64 {
+    mirror_fnv1a_bytes(h, &v.to_le_bytes())
+}
+
+fn mirror_fnv1a_str(s: &str) -> u64 {
+    mirror_fnv1a_bytes(0xcbf2_9ce4_8422_2325, s.as_bytes())
+}
+
+fn mirror_range_bucket(collection: &str, range_id: u64) -> usize {
+    let h = mirror_fnv1a_u64(mirror_fnv1a_str(collection), range_id);
+    ((h ^ (h >> 32)) as usize) % MIRROR_SHARE_BUCKETS
+}
+
+fn mirror_share_key_hash(key: &MirrorFrameShareKey<'_>) -> u64 {
+    let mut h = mirror_fnv1a_str(key.collection);
+    h = mirror_fnv1a_u64(h, key.range_id);
+    h = mirror_fnv1a_u64(h, key.term);
+    h = mirror_fnv1a_u64(h, key.ownership_epoch);
+    h = mirror_fnv1a_u64(h, key.total_records as u64);
+    h = mirror_fnv1a_u64(h, key.fragments.len() as u64);
+    for frag in key.fragments {
+        h = mirror_fnv1a_u64(h, Arc::as_ptr(frag) as usize as u64);
+    }
+    h
+}
+
+enum SharedMirrorFrameState {
+    InFlight {
+        tx: tokio::sync::watch::Sender<Option<Arc<Vec<u8>>>>,
+        claimed_waiters: u8,
+    },
+    Ready {
+        encoded: Vec<u8>,
+        remaining_uses: u8,
+    },
+}
+
+struct SharedMirrorFrameEntry {
+    key_hash: u64,
+    collection: String,
+    range_id: u64,
+    term: u64,
+    ownership_epoch: u64,
+    total_records: u32,
+    /// Pinned strong `Arc` handles guaranteeing allocator ABA-freedom while
+    /// this cache entry exists.
+    fragments: Vec<Arc<Vec<u8>>>,
+    raw_len: usize,
+    accounted_bytes: usize,
+    expected_consumers: u8,
+    publisher_peer_hash: u64,
+    inserted_seq: u64,
+    state: SharedMirrorFrameState,
+}
+
+impl SharedMirrorFrameEntry {
+    fn matches(&self, key: &MirrorFrameShareKey<'_>) -> bool {
+        self.range_id == key.range_id
+            && self.term == key.term
+            && self.ownership_epoch == key.ownership_epoch
+            && self.total_records == key.total_records
+            && self.collection == key.collection
+            && self.fragments.len() == key.fragments.len()
+            && self
+                .fragments
+                .iter()
+                .zip(key.fragments.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
+struct MirrorFrameShareCacheInner {
+    slots: Box<[Option<SharedMirrorFrameEntry>; MIRROR_SHARE_SLOTS]>,
+    total_accounted_bytes: usize,
+    next_seq: u64,
+}
+
+impl Default for MirrorFrameShareCacheInner {
+    fn default() -> Self {
+        let vec: Vec<Option<SharedMirrorFrameEntry>> =
+            (0..MIRROR_SHARE_SLOTS).map(|_| None).collect();
+        let slots: Box<[Option<SharedMirrorFrameEntry>; MIRROR_SHARE_SLOTS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("fixed mirror share cache slot count");
+        Self {
+            slots,
+            total_accounted_bytes: 0,
+            next_seq: 0,
+        }
+    }
+}
+
+struct MirrorShareClaim<'a> {
+    cache: &'a MirrorFrameShareCache,
+    slot_idx: usize,
+    claim_seq: u64,
+    completed: bool,
+}
+
+impl<'a> MirrorShareClaim<'a> {
+    fn finish(mut self, encoded: &[u8]) {
+        self.completed = true;
+        self.cache
+            .complete_claim(self.slot_idx, self.claim_seq, encoded);
+    }
+}
+
+impl Drop for MirrorShareClaim<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cache.abort_claim(self.slot_idx, self.claim_seq);
+        }
+    }
+}
+
+enum ShareProbe<'a> {
+    Hit(Vec<u8>),
+    WaitInFlight(tokio::sync::watch::Receiver<Option<Arc<Vec<u8>>>>),
+    Claimed(MirrorShareClaim<'a>),
+    Skip,
+}
+
+/// Non-blocking bounded cache for sharing framed `RDCB` payloads across
+/// hot-mirror peers ONLY when two peers drain an identical ordered batch
+/// (exact collection, range, term, ownership epoch, record count, and ordered
+/// pinned `Arc` fragments).
+///
+/// Hard invariants:
+/// - The first peer NEVER waits for slower/dead peers to arrive or drain.
+/// - Co-arriving peers on the exact same local CPU compression may subscribe
+///   for up to `MIRROR_SHARE_INFLIGHT_WAIT_CAP` (2 ms) and fall back cleanly
+///   to independent local encoding on abort, eviction, or timeout.
+/// - Never shares sequence numbers, ACKs, backpressure permits, or fences.
+/// - Evicts immediately once the final peer consumes an entry, and caps total
+///   retained bytes (`encoded + pinned raw fragments`) strictly at 2 MiB.
+struct MirrorFrameShareCache {
+    inner: Mutex<MirrorFrameShareCacheInner>,
+    metrics: MirrorFrameMetrics,
+}
+
+impl MirrorFrameShareCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MirrorFrameShareCacheInner::default()),
+            metrics: MirrorFrameMetrics::default(),
+        }
+    }
+
+    fn clear(&self) {
+        let mut inner = self.inner.lock();
+        for slot in inner.slots.iter_mut() {
+            *slot = None;
+        }
+        inner.total_accounted_bytes = 0;
+    }
+
+    fn metrics_snapshot(&self) -> MirrorFrameMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    fn evict_for_budget(
+        inner: &mut MirrorFrameShareCacheInner,
+        needed_bytes: usize,
+        protected_idx: Option<usize>,
+        metrics: &MirrorFrameMetrics,
+    ) {
+        while inner.total_accounted_bytes.saturating_add(needed_bytes)
+            > MIRROR_SHARE_CACHE_MAX_BYTES
+        {
+            // Prefer evicting oldest Ready entry before evicting any InFlight claim.
+            let oldest_ready = inner
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != protected_idx)
+                .filter_map(|(i, s)| match s.as_ref() {
+                    Some(e) if matches!(e.state, SharedMirrorFrameState::Ready { .. }) => {
+                        Some((i, e.inserted_seq))
+                    }
+                    _ => None,
+                })
+                .min_by_key(|&(_, seq)| seq)
+                .map(|(i, _)| i);
+            let victim = oldest_ready.or_else(|| {
+                inner
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| Some(*i) != protected_idx)
+                    .filter_map(|(i, s)| s.as_ref().map(|e| (i, e.inserted_seq)))
+                    .min_by_key(|&(_, seq)| seq)
+                    .map(|(i, _)| i)
+            });
+            let Some(evict_idx) = victim else {
+                break;
+            };
+            if let Some(evicted) = inner.slots[evict_idx].take() {
+                inner.total_accounted_bytes = inner
+                    .total_accounted_bytes
+                    .saturating_sub(evicted.accounted_bytes);
+                metrics
+                    .share_evictions_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn probe_or_claim<'a>(
+        &'a self,
+        key: &MirrorFrameShareKey<'_>,
+        key_hash: u64,
+        peer_hash: u64,
+        raw_len: usize,
+        expected_peers: u8,
+    ) -> ShareProbe<'a> {
+        let expected_consumers = expected_peers.saturating_sub(1);
+        if expected_consumers == 0 || raw_len > MIRROR_SHARE_CACHE_MAX_BYTES {
+            return ShareProbe::Skip;
+        }
+        let bucket = mirror_range_bucket(key.collection, key.range_id);
+        let base = bucket * MIRROR_SHARE_WAYS;
+        let mut inner = self.inner.lock();
+        let mut divergent_same_range = false;
+
+        for idx in base..base + MIRROR_SHARE_WAYS {
+            if let Some(entry) = inner.slots[idx].as_mut() {
+                if entry.key_hash == key_hash && entry.matches(key) {
+                    if entry.publisher_peer_hash == peer_hash {
+                        continue;
+                    }
+                    match &mut entry.state {
+                        SharedMirrorFrameState::Ready {
+                            encoded,
+                            remaining_uses,
+                        } => {
+                            if *remaining_uses <= 1 {
+                                let entry = inner.slots[idx].take().expect("slot present");
+                                inner.total_accounted_bytes = inner
+                                    .total_accounted_bytes
+                                    .saturating_sub(entry.accounted_bytes);
+                                self.metrics
+                                    .share_exact_overlap_hits_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let SharedMirrorFrameState::Ready { encoded, .. } = entry.state
+                                else {
+                                    unreachable!();
+                                };
+                                return ShareProbe::Hit(encoded);
+                            }
+                            *remaining_uses -= 1;
+                            let out = encoded.clone();
+                            self.metrics
+                                .share_exact_overlap_hits_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return ShareProbe::Hit(out);
+                        }
+                        SharedMirrorFrameState::InFlight {
+                            tx,
+                            claimed_waiters,
+                        } => {
+                            if *claimed_waiters < entry.expected_consumers {
+                                *claimed_waiters += 1;
+                                return ShareProbe::WaitInFlight(tx.subscribe());
+                            }
+                            return ShareProbe::Skip;
+                        }
+                    }
+                } else if entry.range_id == key.range_id && entry.collection == key.collection {
+                    divergent_same_range = true;
+                }
+            }
+        }
+
+        self.metrics
+            .share_misses_total
+            .fetch_add(1, Ordering::Relaxed);
+        if divergent_same_range {
+            self.metrics
+                .share_divergent_mismatches_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        // First peer: publish an InFlight claim immediately so any co-arriving
+        // mirror peer on the exact same batch can reuse our CPU compression.
+        Self::evict_for_budget(&mut inner, raw_len, None, &self.metrics);
+
+        let mut target_idx = None;
+        let mut oldest_ready = (usize::MAX, u64::MAX);
+        let mut oldest_any = (base, u64::MAX);
+        for idx in base..base + MIRROR_SHARE_WAYS {
+            match inner.slots[idx].as_ref() {
+                None => {
+                    target_idx = Some(idx);
+                    break;
+                }
+                Some(entry) => {
+                    if matches!(entry.state, SharedMirrorFrameState::Ready { .. })
+                        && entry.inserted_seq < oldest_ready.1
+                    {
+                        oldest_ready = (idx, entry.inserted_seq);
+                    }
+                    if entry.inserted_seq < oldest_any.1 {
+                        oldest_any = (idx, entry.inserted_seq);
+                    }
+                }
+            }
+        }
+        let target_idx = match target_idx {
+            Some(idx) => idx,
+            None => {
+                let evict_idx = if oldest_ready.0 != usize::MAX {
+                    oldest_ready.0
+                } else {
+                    oldest_any.0
+                };
+                if let Some(evicted) = inner.slots[evict_idx].take() {
+                    inner.total_accounted_bytes = inner
+                        .total_accounted_bytes
+                        .saturating_sub(evicted.accounted_bytes);
+                    self.metrics
+                        .share_evictions_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                evict_idx
+            }
+        };
+
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let claim_seq = inner.next_seq;
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        inner.total_accounted_bytes = inner.total_accounted_bytes.saturating_add(raw_len);
+        inner.slots[target_idx] = Some(SharedMirrorFrameEntry {
+            key_hash,
+            collection: key.collection.to_string(),
+            range_id: key.range_id,
+            term: key.term,
+            ownership_epoch: key.ownership_epoch,
+            total_records: key.total_records,
+            fragments: key.fragments.to_vec(),
+            raw_len,
+            accounted_bytes: raw_len,
+            expected_consumers,
+            publisher_peer_hash: peer_hash,
+            inserted_seq: claim_seq,
+            state: SharedMirrorFrameState::InFlight {
+                tx,
+                claimed_waiters: 0,
+            },
+        });
+
+        ShareProbe::Claimed(MirrorShareClaim {
+            cache: self,
+            slot_idx: target_idx,
+            claim_seq,
+            completed: false,
+        })
+    }
+
+    fn complete_claim(&self, slot_idx: usize, claim_seq: u64, encoded: &[u8]) {
+        let mut inner = self.inner.lock();
+        let Some(entry) = inner.slots[slot_idx].as_ref() else {
+            return;
+        };
+        if entry.inserted_seq != claim_seq {
+            return;
+        }
+        let Some(mut entry) = inner.slots[slot_idx].take() else {
+            return;
+        };
+        inner.total_accounted_bytes = inner
+            .total_accounted_bytes
+            .saturating_sub(entry.accounted_bytes);
+
+        let SharedMirrorFrameState::InFlight {
+            tx,
+            claimed_waiters,
+        } = entry.state
+        else {
+            return;
+        };
+
+        if claimed_waiters > 0 {
+            let _ = tx.send(Some(Arc::new(encoded.to_vec())));
+        }
+
+        let leftover = entry.expected_consumers.saturating_sub(claimed_waiters);
+        if leftover == 0 {
+            // All expected peers already subscribed; unpin Arcs immediately.
+            return;
+        }
+
+        let new_accounted = entry.raw_len.saturating_add(encoded.len());
+        if new_accounted > MIRROR_SHARE_CACHE_MAX_BYTES {
+            return;
+        }
+        Self::evict_for_budget(&mut inner, new_accounted, Some(slot_idx), &self.metrics);
+        entry.accounted_bytes = new_accounted;
+        entry.state = SharedMirrorFrameState::Ready {
+            encoded: encoded.to_vec(),
+            remaining_uses: leftover,
+        };
+        inner.total_accounted_bytes = inner.total_accounted_bytes.saturating_add(new_accounted);
+        inner.slots[slot_idx] = Some(entry);
+    }
+
+    fn abort_claim(&self, slot_idx: usize, claim_seq: u64) {
+        let mut inner = self.inner.lock();
+        let matches = inner.slots[slot_idx]
+            .as_ref()
+            .is_some_and(|e| e.inserted_seq == claim_seq);
+        if matches {
+            if let Some(evicted) = inner.slots[slot_idx].take() {
+                inner.total_accounted_bytes = inner
+                    .total_accounted_bytes
+                    .saturating_sub(evicted.accounted_bytes);
+            }
+        }
+    }
+}
+
+async fn frame_mirror_batch_parts_async(
+    key: &MirrorFrameShareKey<'_>,
+    expected_peers: u8,
+    encoder: &mut MirrorFrameEncoder,
+    share_cache: &MirrorFrameShareCache,
+    peer_hash: u64,
+) -> Vec<u8> {
+    share_cache
+        .metrics
+        .frames_total
+        .fetch_add(1, Ordering::Relaxed);
+    let raw_len: usize = key.fragments.iter().map(|f| f.len()).sum();
+    let eligible_for_share = expected_peers >= 2
+        && (DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD..=MAX_REUSED_ZSTD_BATCH_BYTES)
+            .contains(&raw_len);
+    if eligible_for_share {
+        share_cache
+            .metrics
+            .share_candidates_total
+            .fetch_add(1, Ordering::Relaxed);
+        let key_hash = mirror_share_key_hash(key);
+        match share_cache.probe_or_claim(key, key_hash, peer_hash, raw_len, expected_peers) {
+            ShareProbe::Hit(shared) => return shared,
+            ShareProbe::WaitInFlight(mut rx) => {
+                let shared = {
+                    let already = rx.borrow().clone();
+                    if let Some(bytes) = already {
+                        Some(bytes)
+                    } else {
+                        match tokio::time::timeout(MIRROR_SHARE_INFLIGHT_WAIT_CAP, rx.changed())
+                            .await
+                        {
+                            Ok(Ok(())) | Ok(Err(_)) => rx.borrow().clone(),
+                            Err(_) => None,
+                        }
+                    }
+                };
+                if let Some(bytes) = shared {
+                    share_cache
+                        .metrics
+                        .share_exact_overlap_hits_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return (*bytes).clone();
+                }
+                share_cache
+                    .metrics
+                    .share_misses_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return encoder.encode_batch(
+                    key.total_records,
+                    key.fragments,
+                    raw_len,
+                    &share_cache.metrics,
+                );
+            }
+            ShareProbe::Claimed(claim) => {
+                let binary = encoder.encode_batch(
+                    key.total_records,
+                    key.fragments,
+                    raw_len,
+                    &share_cache.metrics,
+                );
+                claim.finish(&binary);
+                return binary;
+            }
+            ShareProbe::Skip => {}
+        }
+    }
+    encoder.encode_batch(
+        key.total_records,
+        key.fragments,
+        raw_len,
+        &share_cache.metrics,
+    )
+}
+
+#[cfg(test)]
+fn frame_mirror_batch_parts(
+    key: &MirrorFrameShareKey<'_>,
+    expected_peers: u8,
+    encoder: &mut MirrorFrameEncoder,
+    share_cache: &MirrorFrameShareCache,
+    peer_hash: u64,
+) -> Vec<u8> {
+    share_cache
+        .metrics
+        .frames_total
+        .fetch_add(1, Ordering::Relaxed);
+    let raw_len: usize = key.fragments.iter().map(|f| f.len()).sum();
+    let eligible_for_share = expected_peers >= 2
+        && (DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD..=MAX_REUSED_ZSTD_BATCH_BYTES)
+            .contains(&raw_len);
+    if eligible_for_share {
+        share_cache
+            .metrics
+            .share_candidates_total
+            .fetch_add(1, Ordering::Relaxed);
+        let key_hash = mirror_share_key_hash(key);
+        match share_cache.probe_or_claim(key, key_hash, peer_hash, raw_len, expected_peers) {
+            ShareProbe::Hit(shared) => return shared,
+            ShareProbe::Claimed(claim) => {
+                let binary = encoder.encode_batch(
+                    key.total_records,
+                    key.fragments,
+                    raw_len,
+                    &share_cache.metrics,
+                );
+                claim.finish(&binary);
+                return binary;
+            }
+            ShareProbe::WaitInFlight(_) | ShareProbe::Skip => {}
+        }
+    }
+    encoder.encode_batch(
+        key.total_records,
+        key.fragments,
+        raw_len,
+        &share_cache.metrics,
+    )
 }
 
 /// Live multi-writer sharded cluster coordinator mounted on [`RedDBRuntime`] and
@@ -1188,6 +1971,9 @@ pub struct LiveClusterCoordinator {
     /// multiplexed across all `(collection, range_id)` pairs owned by this node
     /// (`M-08`), shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
     mirror_shippers: RwLock<HashMap<String, tokio::sync::mpsc::UnboundedSender<MirrorShipItem>>>,
+    /// Bounded non-blocking cross-mirror cache sharing framed `RDCB` outputs
+    /// when peers drain identical ordered pinned-`Arc` batches (`B-63`).
+    mirror_frame_share_cache: Arc<MirrorFrameShareCache>,
     /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
     /// (both as owner and as hot-mirror replica) — reported in heartbeats for
     /// zero-RPO `plan_hot_mirror_failover`.
@@ -1295,6 +2081,7 @@ impl LiveClusterCoordinator {
             mirror_base: Default::default(),
             paged_proof_scan: Default::default(),
             mirror_shippers: RwLock::new(HashMap::new()),
+            mirror_frame_share_cache: Arc::new(MirrorFrameShareCache::new()),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
             failover_in_progress: Mutex::new(BTreeSet::new()),
@@ -1724,10 +2511,17 @@ impl LiveClusterCoordinator {
         self.healed_ranges_total.load(Ordering::Relaxed)
     }
 
+    /// Snapshot of cluster hot-mirror binary framing, Zstd L1 context reuse,
+    /// and cross-mirror identical-batch overlap metrics (`B-63`).
+    pub fn mirror_frame_metrics(&self) -> MirrorFrameMetricsSnapshot {
+        self.mirror_frame_share_cache.metrics_snapshot()
+    }
+
     /// Close all background mirror shipper channels on shutdown so spawned
     /// shipper tasks exit promptly and release their `Arc<SupervisorNode>`.
     pub(crate) fn clear_mirror_shippers(&self) {
         self.mirror_shippers.write().clear();
+        self.mirror_frame_share_cache.clear();
     }
 
     fn runtime_ref(&self) -> RedDBResult<&RedDBRuntime> {
@@ -7381,8 +8175,9 @@ impl LiveClusterCoordinator {
             if !records.is_empty() && !replica_addrs.is_empty() {
                 let record_count = records.len() as u32;
                 let encoded_fragments = self.encode_for_mirrors(&records, new_records);
+                let expected_peers = replica_addrs.len().min(u8::MAX as usize) as u8;
                 for addr in &replica_addrs {
-                    if let Some(rx) = self.enqueue_mirror_batch(
+                    if let Some(rx) = self.enqueue_mirror_batch_for_peers(
                         &coll_name,
                         range_id.value(),
                         addr,
@@ -7390,6 +8185,7 @@ impl LiveClusterCoordinator {
                         epoch.value(),
                         record_count,
                         Arc::clone(&encoded_fragments),
+                        expected_peers,
                         needed_remote_acks > 0,
                     ) {
                         waiters.push(rx);
@@ -9385,9 +10181,10 @@ impl LiveClusterCoordinator {
                 }
                 let record_count = records.len() as u32;
                 let encoded_fragments = self.encode_for_mirrors(records, new_records);
+                let expected_peers = rinfo.replica_addrs.len().min(u8::MAX as usize) as u8;
                 let mut waiters = Vec::with_capacity(rinfo.replica_addrs.len());
                 for addr in &rinfo.replica_addrs {
-                    if let Some(rx) = self.enqueue_mirror_batch(
+                    if let Some(rx) = self.enqueue_mirror_batch_for_peers(
                         &coll_name,
                         rinfo.range_id.value(),
                         addr,
@@ -9395,6 +10192,7 @@ impl LiveClusterCoordinator {
                         rinfo.epoch.value(),
                         record_count,
                         Arc::clone(&encoded_fragments),
+                        expected_peers,
                         rinfo.needed_remote_acks > 0,
                     ) {
                         waiters.push(rx);
@@ -11077,6 +11875,32 @@ impl LiveClusterCoordinator {
         encoded_fragments: Arc<Vec<u8>>,
         await_ack: bool,
     ) -> Option<tokio::sync::oneshot::Receiver<MirrorShipOutcome>> {
+        self.enqueue_mirror_batch_for_peers(
+            collection,
+            range_id,
+            peer_addr,
+            term,
+            ownership_epoch,
+            record_count,
+            encoded_fragments,
+            1,
+            await_ack,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_mirror_batch_for_peers(
+        &self,
+        collection: &str,
+        range_id: u64,
+        peer_addr: &str,
+        term: u64,
+        ownership_epoch: u64,
+        record_count: u32,
+        encoded_fragments: Arc<Vec<u8>>,
+        expected_peers: u8,
+        await_ack: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<MirrorShipOutcome>> {
         let handle = self.tokio_handle.get()?;
         let (ack_tx, ack_rx) = if await_ack {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -11091,6 +11915,7 @@ impl LiveClusterCoordinator {
             ownership_epoch,
             record_count,
             encoded_fragments,
+            expected_peers,
             ack_tx,
         };
         // Fast path: shared read-lock hit without allocating `peer_addr.to_string()`
@@ -11120,6 +11945,7 @@ impl LiveClusterCoordinator {
                     Self::spawn_peer_mirror_stream_task(
                         handle,
                         Arc::clone(&self.supervisor),
+                        Arc::clone(&self.mirror_frame_share_cache),
                         key,
                         self.config.node_id.clone(),
                         rx,
@@ -11134,6 +11960,7 @@ impl LiveClusterCoordinator {
         Self::spawn_peer_mirror_stream_task(
             handle,
             Arc::clone(&self.supervisor),
+            Arc::clone(&self.mirror_frame_share_cache),
             key,
             self.config.node_id.clone(),
             rx,
@@ -11144,6 +11971,7 @@ impl LiveClusterCoordinator {
     fn spawn_peer_mirror_stream_task(
         handle: &tokio::runtime::Handle,
         sup: Arc<SupervisorNode>,
+        share_cache: Arc<MirrorFrameShareCache>,
         addr: String,
         owner_id: String,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
@@ -11156,6 +11984,7 @@ impl LiveClusterCoordinator {
             term: u64,
             ownership_epoch: u64,
             total_records: u32,
+            expected_peers: u8,
             fragments: Vec<Arc<Vec<u8>>>,
             waiters: Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>,
         }
@@ -11195,6 +12024,7 @@ impl LiveClusterCoordinator {
                         && last.total_records < 4096
                     {
                         last.total_records = last.total_records.saturating_add(item.record_count);
+                        last.expected_peers = last.expected_peers.min(item.expected_peers);
                         last.fragments.push(item.encoded_fragments);
                         if let Some(tx) = item.ack_tx {
                             last.waiters.push(tx);
@@ -11212,6 +12042,7 @@ impl LiveClusterCoordinator {
                     term: item.term,
                     ownership_epoch: item.ownership_epoch,
                     total_records: item.record_count,
+                    expected_peers: item.expected_peers,
                     fragments: vec![item.encoded_fragments],
                     waiters,
                 });
@@ -11232,18 +12063,40 @@ impl LiveClusterCoordinator {
             merged
         }
 
+        async fn frame_merged(
+            batch: &MergedFrame,
+            encoder: &mut MirrorFrameEncoder,
+            share_cache: &MirrorFrameShareCache,
+            peer_hash: u64,
+        ) -> Vec<u8> {
+            let key = MirrorFrameShareKey {
+                collection: &batch.collection,
+                range_id: batch.range_id,
+                term: batch.term,
+                ownership_epoch: batch.ownership_epoch,
+                total_records: batch.total_records,
+                fragments: &batch.fragments,
+            };
+            frame_mirror_batch_parts_async(
+                &key,
+                batch.expected_peers,
+                encoder,
+                share_cache,
+                peer_hash,
+            )
+            .await
+        }
+
         async fn flush_unary(
             sup: &Arc<SupervisorNode>,
             addr: &str,
             owner_id: &str,
             batch: MergedFrame,
+            encoder: &mut MirrorFrameEncoder,
+            share_cache: &MirrorFrameShareCache,
+            peer_hash: u64,
         ) {
-            let slices: Vec<&[u8]> = batch.fragments.iter().map(|f| f.as_slice()).collect();
-            let binary = frame_change_record_fragments(
-                batch.total_records,
-                &slices,
-                DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
-            );
+            let binary = frame_merged(&batch, encoder, share_cache, peer_hash).await;
             let req = ClusterRangeBatchRequest {
                 collection: batch.collection,
                 range_id: batch.range_id,
@@ -11275,28 +12128,64 @@ impl LiveClusterCoordinator {
             let mut next_seq: u64 = 1;
             let mut active: Option<ActivePeerStream> = None;
             let mut use_unary_fallback = false;
+            let mut encoder = MirrorFrameEncoder::default();
+            let peer_hash = mirror_fnv1a_str(&addr);
 
             loop {
-                let first = if let Some(stream) = active.as_mut() {
-                    tokio::select! {
-                        biased;
-                        dead = &mut stream.dead_rx => {
-                            let reason = dead.unwrap_or_else(|_| "mirror stream closed".to_string());
-                            let old = active.take().expect("active");
-                            old.reader_task.abort();
-                            fail_inflight(&old.inflight, &reason);
-                            continue;
-                        }
-                        item = rx.recv() => match item {
-                            Some(it) => it,
-                            None => break,
+                let first = match (active.as_mut(), encoder.has_retained_state()) {
+                    (Some(stream), true) => {
+                        tokio::select! {
+                            biased;
+                            dead = &mut stream.dead_rx => {
+                                let reason = dead.unwrap_or_else(|_| "mirror stream closed".to_string());
+                                let old = active.take().expect("active");
+                                old.reader_task.abort();
+                                fail_inflight(&old.inflight, &reason);
+                                continue;
+                            }
+                            item = rx.recv() => match item {
+                                Some(it) => it,
+                                None => break,
+                            },
+                            _ = tokio::time::sleep(MIRROR_ENCODER_IDLE_RELEASE) => {
+                                encoder.release_idle_buffers();
+                                continue;
+                            }
                         }
                     }
-                } else {
-                    match rx.recv().await {
+                    (Some(stream), false) => {
+                        tokio::select! {
+                            biased;
+                            dead = &mut stream.dead_rx => {
+                                let reason = dead.unwrap_or_else(|_| "mirror stream closed".to_string());
+                                let old = active.take().expect("active");
+                                old.reader_task.abort();
+                                fail_inflight(&old.inflight, &reason);
+                                continue;
+                            }
+                            item = rx.recv() => match item {
+                                Some(it) => it,
+                                None => break,
+                            }
+                        }
+                    }
+                    (None, true) => {
+                        tokio::select! {
+                            biased;
+                            item = rx.recv() => match item {
+                                Some(it) => it,
+                                None => break,
+                            },
+                            _ = tokio::time::sleep(MIRROR_ENCODER_IDLE_RELEASE) => {
+                                encoder.release_idle_buffers();
+                                continue;
+                            }
+                        }
+                    }
+                    (None, false) => match rx.recv().await {
                         Some(it) => it,
                         None => break,
-                    }
+                    },
                 };
 
                 if sup.is_stopped() {
@@ -11309,7 +12198,16 @@ impl LiveClusterCoordinator {
                 let batches = drain_and_merge(first, &mut rx);
                 if use_unary_fallback {
                     for batch in batches {
-                        flush_unary(&sup, &addr, &owner_id, batch).await;
+                        flush_unary(
+                            &sup,
+                            &addr,
+                            &owner_id,
+                            batch,
+                            &mut encoder,
+                            &share_cache,
+                            peer_hash,
+                        )
+                        .await;
                     }
                     continue;
                 }
@@ -11378,7 +12276,16 @@ impl LiveClusterCoordinator {
                         Err(status) if status.code() == tonic::Code::Unimplemented => {
                             use_unary_fallback = true;
                             for batch in batches {
-                                flush_unary(&sup, &addr, &owner_id, batch).await;
+                                flush_unary(
+                                    &sup,
+                                    &addr,
+                                    &owner_id,
+                                    batch,
+                                    &mut encoder,
+                                    &share_cache,
+                                    peer_hash,
+                                )
+                                .await;
                             }
                             continue;
                         }
@@ -11451,12 +12358,7 @@ impl LiveClusterCoordinator {
 
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1).max(1);
-                    let slices: Vec<&[u8]> = batch.fragments.iter().map(|f| f.as_slice()).collect();
-                    let binary = frame_change_record_fragments(
-                        batch.total_records,
-                        &slices,
-                        DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
-                    );
+                    let binary = frame_merged(&batch, &mut encoder, &share_cache, peer_hash).await;
                     let frame = ClusterRangeStreamFrame {
                         seq,
                         collection: batch.collection,
@@ -21903,6 +22805,789 @@ mod tests {
 
         for task in servers {
             task.abort();
+        }
+    }
+
+    fn b63_make_fragments(
+        seed: u64,
+        count: usize,
+        payload_size: usize,
+        incompressible: bool,
+        single_fragment: bool,
+    ) -> (u32, Vec<Arc<Vec<u8>>>) {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let records: Vec<ChangeRecord> = (0..count)
+            .map(|i| ChangeRecord {
+                term: 3,
+                lsn: 101 + i as u64,
+                timestamp: 1_700_000_000 + i as u64,
+                operation: ChangeOperation::Insert,
+                collection: "accounts".to_string(),
+                entity_id: 10_000 + i as u64,
+                entity_kind: "kv".to_string(),
+                entity_bytes: Some(
+                    (0..payload_size)
+                        .map(|j| {
+                            if incompressible || j < 8 {
+                                (next_u64() >> 24) as u8
+                            } else {
+                                b"customer-region-6-"[j % 18]
+                            }
+                        })
+                        .collect(),
+                ),
+                metadata: None,
+                old_key: None,
+                publication: None,
+                refresh_records: None,
+                range_id: Some(24),
+                ownership_epoch: Some(5),
+            })
+            .collect();
+        let frags: Vec<Arc<Vec<u8>>> = records
+            .chunks(if single_fragment { count.max(1) } else { 1 })
+            .map(|chunk| Arc::new(encode_change_record_fragments(chunk)))
+            .collect();
+        (count as u32, frags)
+    }
+
+    fn b63_reference_frame(count: u32, frags: &[Arc<Vec<u8>>]) -> Vec<u8> {
+        let slices: Vec<&[u8]> = frags.iter().map(|f| f.as_slice()).collect();
+        frame_change_record_fragments(count, &slices, DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD)
+    }
+
+    #[test]
+    fn b63_frame_mirror_batch_matches_reference_byte_for_byte_and_bypasses_tiny_and_oversize() {
+        let cache = MirrorFrameShareCache::new();
+        let mut enc = MirrorFrameEncoder::default();
+        let peer_a = mirror_fnv1a_str("http://127.0.0.1:4101");
+
+        // 1. Tiny single-fragment (< 4 KiB): bypasses Zstd & scratch cleanly.
+        let (c_tiny, f_tiny) = b63_make_fragments(1, 1, 256, false, true);
+        let tiny_raw: usize = f_tiny.iter().map(|v| v.len()).sum();
+        assert!(tiny_raw < DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD);
+        let key_tiny = MirrorFrameShareKey {
+            collection: "accounts",
+            range_id: 24,
+            term: 3,
+            ownership_epoch: 5,
+            total_records: c_tiny,
+            fragments: &f_tiny,
+        };
+        let out_tiny = frame_mirror_batch_parts(&key_tiny, 2, &mut enc, &cache, peer_a);
+        assert_eq!(out_tiny, b63_reference_frame(c_tiny, &f_tiny));
+        assert_eq!(out_tiny[5], CHANGE_BATCH_CODEC_RAW);
+        assert_eq!(decode_change_batch_binary(&out_tiny).unwrap().len(), 1);
+        assert!(decode_change_batch_binary(&out_tiny[..out_tiny.len() - 1]).is_err());
+        let mut bad_magic = out_tiny.clone();
+        bad_magic[0] = 0;
+        assert!(decode_change_batch_binary(&bad_magic).is_err());
+        assert!(!enc.has_retained_state());
+        let snap = cache.metrics_snapshot();
+        assert_eq!(snap.tiny_bypass_total, 1);
+        assert_eq!(snap.zstd_ctx_creations_total, 0);
+        assert_eq!(snap.share_candidates_total, 0);
+
+        // 2. Tiny multi-fragment (< 4 KiB) + exact 4095-byte boundary bypass.
+        let (c_short, f_short) = b63_make_fragments(2, 8, 256, true, false);
+        let key_short = MirrorFrameShareKey {
+            collection: "accounts",
+            range_id: 24,
+            term: 3,
+            ownership_epoch: 5,
+            total_records: c_short,
+            fragments: &f_short,
+        };
+        let out_short = frame_mirror_batch_parts(&key_short, 2, &mut enc, &cache, peer_a);
+        assert_eq!(out_short, b63_reference_frame(c_short, &f_short));
+        assert!(!enc.has_retained_state());
+
+        let exact_below = vec![Arc::new(vec![
+            b'a';
+            DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD - 1
+        ])];
+        let key_below = MirrorFrameShareKey {
+            collection: "accounts",
+            range_id: 24,
+            term: 3,
+            ownership_epoch: 5,
+            total_records: 1,
+            fragments: &exact_below,
+        };
+        assert_eq!(
+            frame_mirror_batch_parts(&key_below, 2, &mut enc, &cache, peer_a),
+            b63_reference_frame(1, &exact_below)
+        );
+        assert!(!enc.has_retained_state());
+
+        // 3. Single-fragment and multi-fragment compressible & incompressible (>= 4 KiB).
+        let mut saw_zstd = false;
+        let mut saw_raw = false;
+        for (seed, count, size, noise, single) in [
+            (10, 1, 8192, false, true),
+            (11, 1, 8192, true, true),
+            (12, 32, 256, false, false),
+            (13, 32, 256, true, false),
+            (14, 64, 1024, false, false),
+            (15, 64, 1024, true, false),
+        ] {
+            let (cnt, frags) = b63_make_fragments(seed, count, size, noise, single);
+            let key = MirrorFrameShareKey {
+                collection: "accounts",
+                range_id: 24,
+                term: 3,
+                ownership_epoch: 5,
+                total_records: cnt,
+                fragments: &frags,
+            };
+            let got = frame_mirror_batch_parts(&key, 1, &mut enc, &cache, peer_a);
+            let gold = b63_reference_frame(cnt, &frags);
+            assert_eq!(
+                got, gold,
+                "mismatch for seed={seed} noise={noise} single={single}"
+            );
+            assert_eq!(got[5], gold[5], "codec decision mismatch for seed={seed}");
+            if got[5] == CHANGE_BATCH_CODEC_ZSTD {
+                saw_zstd = true;
+            } else if got[5] == CHANGE_BATCH_CODEC_RAW {
+                saw_raw = true;
+            }
+            assert_eq!(decode_change_batch_binary(&got).unwrap().len(), count);
+            if single {
+                assert_eq!(
+                    enc.raw_scratch.capacity(),
+                    0,
+                    "single-fragment framing must borrow without growing raw_scratch"
+                );
+            }
+        }
+        assert!(
+            saw_zstd && saw_raw,
+            "expected test matrix to exercise both ZSTD and RAW codecs"
+        );
+        let snap = cache.metrics_snapshot();
+        assert_eq!(snap.single_frag_borrowed_total, 2);
+        assert_eq!(snap.zstd_ctx_creations_total, 1);
+        assert_eq!(snap.zstd_ctx_reused_total, 5);
+
+        // 4. Oversize (> 1 MiB) falls back directly to reference without bloating encoder state.
+        let before_cap = enc.raw_scratch.capacity();
+        let (c_over, f_over) =
+            b63_make_fragments(99, 1, MAX_REUSED_ZSTD_BATCH_BYTES + 4096, false, true);
+        let key_over = MirrorFrameShareKey {
+            collection: "accounts",
+            range_id: 24,
+            term: 3,
+            ownership_epoch: 5,
+            total_records: c_over,
+            fragments: &f_over,
+        };
+        let out_over = frame_mirror_batch_parts(&key_over, 2, &mut enc, &cache, peer_a);
+        assert_eq!(out_over, b63_reference_frame(c_over, &f_over));
+        assert_eq!(decode_change_batch_binary(&out_over).unwrap().len(), 1);
+        assert_eq!(enc.raw_scratch.capacity(), before_cap);
+        assert_eq!(cache.metrics_snapshot().oversize_fallback_total, 1);
+    }
+
+    #[test]
+    fn b63_encoder_bounds_zstd_context_scratch_ram_and_releases_on_idle() {
+        let metrics = MirrorFrameMetrics::default();
+        let mut enc = MirrorFrameEncoder::default();
+
+        // Steady-state 10.5 KiB multi-fragment batches reuse a single Zstd context
+        // and stay well within retained scratch & context caps.
+        for i in 0..20u64 {
+            let (cnt, frags) = b63_make_fragments(100 + i, 32, 256, false, false);
+            let raw_len: usize = frags.iter().map(|v| v.len()).sum();
+            let got = enc.encode_batch(cnt, &frags, raw_len, &metrics);
+            assert_eq!(got, b63_reference_frame(cnt, &frags));
+            assert!(enc.raw_scratch.capacity() <= MAX_RETAINED_MIRROR_SCRATCH_BYTES);
+            if let Some(c) = enc.zstd.as_mut() {
+                assert!(c.context_mut().sizeof() <= MAX_RETAINED_ZSTD_CTX_BYTES);
+            }
+        }
+        let snap = metrics.snapshot();
+        assert_eq!(snap.zstd_ctx_creations_total, 1);
+        assert_eq!(snap.zstd_ctx_reused_total, 19);
+        assert_eq!(snap.scratch_evictions_total, 0);
+
+        // One-off 560 KiB multi-fragment burst evicts oversized scratch immediately
+        // and enforces the Zstd context memory cap.
+        let (cnt_wide, frags_wide) = b63_make_fragments(500, 64, 8192, true, false);
+        let wide_raw: usize = frags_wide.iter().map(|v| v.len()).sum();
+        assert!(wide_raw > MAX_RETAINED_MIRROR_SCRATCH_BYTES);
+        assert!(wide_raw <= MAX_REUSED_ZSTD_BATCH_BYTES);
+        let got_wide = enc.encode_batch(cnt_wide, &frags_wide, wide_raw, &metrics);
+        assert_eq!(got_wide, b63_reference_frame(cnt_wide, &frags_wide));
+        assert_eq!(
+            enc.raw_scratch.capacity(),
+            0,
+            "oversized multi-frag scratch must be released after framing"
+        );
+        if let Some(c) = enc.zstd.as_mut() {
+            assert!(c.context_mut().sizeof() <= MAX_RETAINED_ZSTD_CTX_BYTES);
+        }
+        assert_eq!(metrics.snapshot().scratch_evictions_total, 1);
+
+        // Next regular batch re-establishes compact context; idle release frees 100%.
+        let (cnt_norm, frags_norm) = b63_make_fragments(600, 32, 256, false, false);
+        let norm_raw: usize = frags_norm.iter().map(|v| v.len()).sum();
+        let _ = enc.encode_batch(cnt_norm, &frags_norm, norm_raw, &metrics);
+        assert!(enc.has_retained_state());
+        enc.release_idle_buffers();
+        assert!(!enc.has_retained_state());
+        assert!(enc.zstd.is_none());
+        assert_eq!(enc.raw_scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn b63_identical_ordered_arc_pin_sharing_and_divergent_peer_isolation() {
+        let cache = MirrorFrameShareCache::new();
+        let mut enc_a = MirrorFrameEncoder::default();
+        let mut enc_b = MirrorFrameEncoder::default();
+        let peer_a = mirror_fnv1a_str("http://127.0.0.1:5101");
+        let peer_b = mirror_fnv1a_str("http://127.0.0.1:5102");
+
+        // 1. Identical ordered pinned-Arc batch shares across RF=3 peers with zero Zstd on Peer B
+        //    and immediately evicts + unpins Arcs when Peer B consumes it.
+        let (cnt, frags) = b63_make_fragments(42, 32, 256, false, false);
+        let frags_b: Vec<Arc<Vec<u8>>> = frags.iter().map(Arc::clone).collect();
+        let key_a = MirrorFrameShareKey {
+            collection: "orders",
+            range_id: 7,
+            term: 4,
+            ownership_epoch: 9,
+            total_records: cnt,
+            fragments: &frags,
+        };
+        let key_b = MirrorFrameShareKey {
+            collection: "orders",
+            range_id: 7,
+            term: 4,
+            ownership_epoch: 9,
+            total_records: cnt,
+            fragments: &frags_b,
+        };
+        let gold = b63_reference_frame(cnt, &frags);
+        let out_a = frame_mirror_batch_parts(&key_a, 2, &mut enc_a, &cache, peer_a);
+        assert_eq!(out_a, gold);
+        assert!(cache.inner.lock().total_accounted_bytes > 0);
+        // Strong count pinned by caller `frags`, `frags_b`, AND cache entry (= 3).
+        assert_eq!(Arc::strong_count(&frags[0]), 3);
+
+        let out_b = frame_mirror_batch_parts(&key_b, 2, &mut enc_b, &cache, peer_b);
+        assert_eq!(out_b, gold);
+        assert!(
+            enc_b.zstd.is_none(),
+            "Peer B must reuse Peer A's framed output without initializing its own Zstd context"
+        );
+        assert_eq!(
+            cache.inner.lock().total_accounted_bytes,
+            0,
+            "RF=3 slot must evict immediately after Peer B consumes it"
+        );
+        assert_eq!(Arc::strong_count(&frags[0]), 2);
+        let snap = cache.metrics_snapshot();
+        assert_eq!(snap.share_candidates_total, 2);
+        assert_eq!(snap.share_misses_total, 1);
+        assert_eq!(snap.share_exact_overlap_hits_total, 1);
+
+        // 2. Every divergence dimension MUST miss and independently encode byte-identical output.
+        let (_, extra_frag) = b63_make_fragments(43, 1, 256, false, true);
+        let mut extended = frags.clone();
+        extended.push(Arc::clone(&extra_frag[0]));
+        let mut swapped = frags.clone();
+        swapped.swap(0, 1);
+        let cloned_arc: Vec<Arc<Vec<u8>>> = frags.iter().map(|f| Arc::new((**f).clone())).collect();
+
+        let divergent_cases: Vec<(&str, &str, u64, u64, u64, u32, &[Arc<Vec<u8>>])> = vec![
+            ("collection", "orders_other", 7, 4, 9, cnt, &frags),
+            ("range_id", "orders", 8, 4, 9, cnt, &frags),
+            ("term", "orders", 7, 5, 9, cnt, &frags),
+            ("ownership_epoch", "orders", 7, 4, 10, cnt, &frags),
+            ("total_records", "orders", 7, 4, 9, cnt + 1, &frags),
+            ("fragment_len", "orders", 7, 4, 9, cnt + 1, &extended),
+            ("fragment_order", "orders", 7, 4, 9, cnt, &swapped),
+            ("distinct_arc_ptr", "orders", 7, 4, 9, cnt, &cloned_arc),
+        ];
+        for (label, coll, rid, term, epoch, rec_cnt, peer_frags) in divergent_cases {
+            cache.clear();
+            let hits_before = cache.metrics_snapshot().share_exact_overlap_hits_total;
+            let _ = frame_mirror_batch_parts(&key_a, 2, &mut enc_a, &cache, peer_a);
+            let div_key = MirrorFrameShareKey {
+                collection: coll,
+                range_id: rid,
+                term,
+                ownership_epoch: epoch,
+                total_records: rec_cnt,
+                fragments: peer_frags,
+            };
+            let out = frame_mirror_batch_parts(&div_key, 2, &mut enc_b, &cache, peer_b);
+            assert_eq!(
+                out,
+                b63_reference_frame(rec_cnt, peer_frags),
+                "divergent peer ({label}) must produce exact peer-specific output"
+            );
+            assert_eq!(
+                cache.metrics_snapshot().share_exact_overlap_hits_total,
+                hits_before,
+                "divergent peer ({label}) must NEVER reuse Peer A's cached frame"
+            );
+        }
+        assert!(
+            cache.metrics_snapshot().share_divergent_mismatches_total >= 6,
+            "same-range divergent probes must be counted"
+        );
+
+        // 3. In-flight claim cleanup on finish (all peers subscribed -> immediate eviction)
+        //    and on publisher abort (Drop frees slot & wakes waiter cleanly).
+        cache.clear();
+        let key_hash = mirror_share_key_hash(&key_a);
+        let raw_len: usize = frags.iter().map(|v| v.len()).sum();
+        let claim = match cache.probe_or_claim(&key_a, key_hash, peer_a, raw_len, 2) {
+            ShareProbe::Claimed(c) => c,
+            _ => panic!("expected first peer to claim InFlight"),
+        };
+        assert_eq!(cache.inner.lock().total_accounted_bytes, raw_len);
+        let rx = match cache.probe_or_claim(&key_b, key_hash, peer_b, raw_len, 2) {
+            ShareProbe::WaitInFlight(rx) => rx,
+            _ => panic!("expected co-arriving Peer B to subscribe to InFlight"),
+        };
+        claim.finish(&gold);
+        assert_eq!(
+            cache.inner.lock().total_accounted_bytes,
+            0,
+            "completing InFlight after all RF=3 peers subscribed must evict immediately"
+        );
+        assert_eq!(rx.borrow().as_deref(), Some(&gold));
+
+        // Publisher abort (dropping claim without finish) releases slot and wakes Peer B with None.
+        let aborted_claim = match cache.probe_or_claim(&key_a, key_hash, peer_a, raw_len, 2) {
+            ShareProbe::Claimed(c) => c,
+            _ => panic!("expected fresh InFlight claim"),
+        };
+        let aborted_rx = match cache.probe_or_claim(&key_b, key_hash, peer_b, raw_len, 2) {
+            ShareProbe::WaitInFlight(rx) => rx,
+            _ => panic!("expected Peer B subscription"),
+        };
+        drop(aborted_claim);
+        assert_eq!(
+            cache.inner.lock().total_accounted_bytes,
+            0,
+            "aborted claim must release accounted bytes and pinned Arcs immediately"
+        );
+        assert!(aborted_rx.borrow().is_none());
+
+        // 4. Slow/dead Peer B never causes unbounded cache growth: strict <= 2 MiB budget enforced.
+        cache.clear();
+        let evictions_before = cache.metrics_snapshot().share_evictions_total;
+        for i in 0..30u64 {
+            let (c_big, f_big) = b63_make_fragments(900 + i, 16, 8192, true, false);
+            let k_big = MirrorFrameShareKey {
+                collection: "orders",
+                range_id: i % 8,
+                term: 1,
+                ownership_epoch: 1,
+                total_records: c_big,
+                fragments: &f_big,
+            };
+            let _ = frame_mirror_batch_parts(&k_big, 2, &mut enc_a, &cache, peer_a);
+            assert!(
+                cache.inner.lock().total_accounted_bytes <= MIRROR_SHARE_CACHE_MAX_BYTES,
+                "share cache exceeded 2 MiB hard memory bound"
+            );
+        }
+        assert!(
+            cache.metrics_snapshot().share_evictions_total > evictions_before,
+            "unconsumed slow-peer entries must be bounded by eviction"
+        );
+
+        // 5. RF=2 (expected_peers == 1) completely skips share cache.
+        cache.clear();
+        let cand_before = cache.metrics_snapshot().share_candidates_total;
+        let out_rf2 = frame_mirror_batch_parts(&key_a, 1, &mut enc_a, &cache, peer_a);
+        assert_eq!(out_rf2, gold);
+        assert_eq!(cache.metrics_snapshot().share_candidates_total, cand_before);
+        assert_eq!(cache.inner.lock().total_accounted_bytes, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn b63_live_three_node_rf3_replication_converges_with_zstd_reuse_and_dead_peer_isolation()
+    {
+        use crate::api::DurabilityMode;
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::SupervisorMode;
+        use crate::replication::{FailoverProfile, SupervisorConfig, SupervisorPeer};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node_ids = ["n1", "n2", "n3"];
+
+        let mut listeners = Vec::new();
+        let mut addrs = Vec::new();
+        let mut urls = Vec::new();
+        for _ in 0..3 {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let a = l.local_addr().expect("addr").to_string();
+            urls.push(format!("http://{a}"));
+            addrs.push(a);
+            listeners.push(l);
+        }
+
+        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+            .collect();
+        let all_sup_peers: Vec<SupervisorPeer> = (0..3)
+            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+            .collect();
+
+        let mut runtimes = Vec::new();
+        let mut coords = Vec::new();
+        let mut sups = Vec::new();
+        let mut servers = Vec::new();
+
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let db_path = dir.path().join(format!("{}.rdb", node_ids[i]));
+            let rt = RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(db_path)
+                    .with_durability_mode(DurabilityMode::WalDurableGrouped)
+                    .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                    .expect("cluster preset"),
+            )
+            .expect("persistent runtime");
+            let sup_cfg = SupervisorConfig::from_failover_profile(
+                node_ids[i],
+                &urls[i],
+                all_sup_peers.clone(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let mut cfg = ClusterConfig::new(
+                "b63-cluster",
+                node_ids[i],
+                &urls[i],
+                "",
+                "",
+                all_cluster_peers.clone(),
+            );
+            cfg.default_commit_policy = CommitPolicy::Quorum;
+            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .expect("attach runtime");
+
+            let server = RedDBGrpcServer::with_options(
+                rt.clone(),
+                GrpcServerOptions {
+                    bind_addr: addrs[i].clone(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            )
+            .with_supervisor(Arc::clone(&sup));
+            let task = tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            });
+            runtimes.push(rt);
+            coords.push(coord);
+            sups.push(sup);
+            servers.push(task);
+        }
+
+        // Establish 3 RF=3 ranges across n1/n2/n3 deterministically.
+        let coll = CollectionId::new("b63_items").expect("collection id");
+        let slots = [
+            (
+                RangeBound::Min,
+                RangeBound::Key(5461u16.to_be_bytes().to_vec()),
+            ),
+            (
+                RangeBound::Key(5461u16.to_be_bytes().to_vec()),
+                RangeBound::Key(10922u16.to_be_bytes().to_vec()),
+            ),
+            (
+                RangeBound::Key(10922u16.to_be_bytes().to_vec()),
+                RangeBound::Max,
+            ),
+        ];
+        let owners = [
+            ("n1", ["n2", "n3"]),
+            ("n2", ["n3", "n1"]),
+            ("n3", ["n1", "n2"]),
+        ];
+        let ranges: Vec<WireRangeOwnership> = (0..3)
+            .map(|idx| {
+                let bounds = RangeBounds::new(slots[idx].0.clone(), slots[idx].1.clone())
+                    .expect("range bounds");
+                let range = RangeOwnership::establish(
+                    coll.clone(),
+                    RangeId::new((idx + 1) as u64),
+                    ShardKeyMode::Hash,
+                    bounds,
+                    node_identity_for_id(owners[idx].0),
+                    [
+                        node_identity_for_id(owners[idx].1[0]),
+                        node_identity_for_id(owners[idx].1[1]),
+                    ],
+                    PlacementMetadata::with_replication_factor(3),
+                );
+                WireRangeOwnership::from_range(&range)
+            })
+            .collect();
+        let event = ClusterCatalogEvent::EstablishCollection {
+            collection: "b63_items".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges,
+            time_bucket_ns: None,
+        };
+        for coord in &coords {
+            coord.apply_catalog_event(event.clone());
+        }
+        for rt in &runtimes {
+            let _guard = LocalExecGuard::enter();
+            rt.execute_query("CREATE TABLE b63_items (id INT PRIMARY KEY, body TEXT)")
+                .expect("create b63_items");
+        }
+
+        let leader_idx = 0usize;
+        let leader_coord = Arc::clone(&coords[leader_idx]);
+
+        let exec = |coord: Arc<LiveClusterCoordinator>, sql: String| async move {
+            tokio::task::spawn_blocking(move || coord.intercept_query(&sql, &[], None, 0, false))
+                .await
+                .expect("join")
+        };
+
+        // 1. Write tiny rows (< 4 KiB) to exercise tiny-frame bypass.
+        for id in 1..=12i64 {
+            let sql = format!("INSERT INTO b63_items (id, body) VALUES ({id}, 'tiny-{id}')");
+            exec(Arc::clone(&leader_coord), sql)
+                .await
+                .expect("tiny insert")
+                .expect("intercepted tiny");
+        }
+
+        // 2. Write 6 bulk multi-row INSERTs (36 rows each with varied ~550-byte
+        //    semi-compressible payloads so every range receives multiple >= 4 KiB
+        //    batches), exercising single-frag borrow, Zstd L1 context reuse, and
+        //    RF=3 identical-batch sharing.
+        let compressible_prefix = "reddb-replicated-zstd-block-".repeat(20);
+        for wave in 0..6i64 {
+            let mut bulk_values = Vec::with_capacity(36);
+            for slot_i in 0..36i64 {
+                let id = 200 + wave * 100 + slot_i;
+                let body = format!(
+                    "wave-{wave}-row-{id}-region-{}-{compressible_prefix}-tail-{id}",
+                    id % 7
+                );
+                bulk_values.push(format!("({id}, '{body}')"));
+            }
+            let bulk_sql = format!(
+                "INSERT INTO b63_items (id, body) VALUES {}",
+                bulk_values.join(", ")
+            );
+            exec(Arc::clone(&leader_coord), bulk_sql)
+                .await
+                .expect("bulk insert")
+                .expect("intercepted bulk");
+        }
+
+        // 3. Write 6 high-entropy incompressible payloads (~8 KiB) to exercise
+        //    raw codec preservation alongside Zstd batches.
+        let mut prng = 0x1234_5678_9abc_def0u64;
+        for id in 900..=905i64 {
+            let mut noise = String::with_capacity(8192);
+            for _ in 0..512 {
+                prng = prng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                use std::fmt::Write;
+                let _ = write!(&mut noise, "{prng:016x}");
+            }
+            let sql = format!("INSERT INTO b63_items (id, body) VALUES ({id}, '{noise}')");
+            exec(Arc::clone(&leader_coord), sql)
+                .await
+                .expect("incompressible insert")
+                .expect("intercepted noise");
+        }
+
+        let expected_total = 12 + 6 * 36 + 6; // 234 rows
+
+        // Verify ALL 3 RF=3 replicas converge to the exact same 234 rows and matching bodies!
+        for _ in 0..80 {
+            let counts: Vec<usize> = runtimes
+                .iter()
+                .map(|rt| {
+                    let _g = LocalExecGuard::enter();
+                    rt.execute_query("SELECT COUNT(*) AS c FROM b63_items")
+                        .ok()
+                        .and_then(|r| {
+                            r.result
+                                .records
+                                .first()
+                                .and_then(|rec| rec.get("c"))
+                                .cloned()
+                        })
+                        .and_then(|v| match v {
+                            Value::Integer(n) => Some(n as usize),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                })
+                .collect();
+            if counts.iter().all(|&c| c == expected_total) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let mut node_rows: Vec<Vec<(i64, String)>> = Vec::new();
+        for (i, rt) in runtimes.iter().enumerate() {
+            let _g = LocalExecGuard::enter();
+            let res = rt
+                .execute_query("SELECT id, body FROM b63_items ORDER BY id")
+                .expect("local read on replica")
+                .result;
+            assert_eq!(
+                res.records.len(),
+                expected_total,
+                "node {} did not converge to all {expected_total} rows",
+                node_ids[i]
+            );
+            let rows: Vec<(i64, String)> = res
+                .records
+                .iter()
+                .map(|rec| {
+                    let id = match rec.get("id") {
+                        Some(Value::Integer(n)) => *n,
+                        other => panic!("unexpected id: {other:?}"),
+                    };
+                    let body = match rec.get("body") {
+                        Some(Value::Text(s)) => s.to_string(),
+                        other => panic!("unexpected body: {other:?}"),
+                    };
+                    (id, body)
+                })
+                .collect();
+            node_rows.push(rows);
+        }
+        assert_eq!(node_rows[0], node_rows[1], "n1 and n2 diverged");
+        assert_eq!(node_rows[0], node_rows[2], "n1 and n3 diverged");
+
+        // Verify live framing telemetry across the cluster proves tiny bypass,
+        // Zstd L1 reuse, single-fragment borrowing, and RF=3 share candidates.
+        let agg = coords
+            .iter()
+            .fold(MirrorFrameMetricsSnapshot::default(), |mut acc, c| {
+                let s = c.mirror_frame_metrics();
+                acc.frames_total += s.frames_total;
+                acc.tiny_bypass_total += s.tiny_bypass_total;
+                acc.oversize_fallback_total += s.oversize_fallback_total;
+                acc.single_frag_borrowed_total += s.single_frag_borrowed_total;
+                acc.zstd_ctx_creations_total += s.zstd_ctx_creations_total;
+                acc.zstd_ctx_reused_total += s.zstd_ctx_reused_total;
+                acc.zstd_ctx_evictions_total += s.zstd_ctx_evictions_total;
+                acc.scratch_evictions_total += s.scratch_evictions_total;
+                acc.share_candidates_total += s.share_candidates_total;
+                acc.share_exact_overlap_hits_total += s.share_exact_overlap_hits_total;
+                acc.share_misses_total += s.share_misses_total;
+                acc.share_divergent_mismatches_total += s.share_divergent_mismatches_total;
+                acc.share_evictions_total += s.share_evictions_total;
+                acc
+            });
+        eprintln!("b63 live 3N mirror frame telemetry: {agg:?}");
+        assert!(agg.frames_total >= 48, "expected mirror frames: {agg:?}");
+        assert!(agg.tiny_bypass_total > 0, "expected tiny bypasses: {agg:?}");
+        assert!(
+            agg.single_frag_borrowed_total > 0,
+            "expected single-frag borrows: {agg:?}"
+        );
+        assert!(
+            agg.zstd_ctx_creations_total > 0
+                && (agg.zstd_ctx_reused_total > 0 || agg.share_exact_overlap_hits_total > 0),
+            "expected reused Zstd L1 contexts or shared frames across live 3N batches: {agg:?}"
+        );
+        assert!(
+            agg.share_candidates_total >= 24,
+            "expected RF=3 share candidates: {agg:?}"
+        );
+
+        // 4. Dead/stalled peer isolation: abort one non-leader peer and prove Quorum writes
+        //    (requiring 1 healthy mirror) still commit promptly with ZERO cross-peer wait!
+        let victim_idx = 2usize;
+        let survivor_idx = 1usize;
+        servers[victim_idx].abort();
+        sups[victim_idx].stop();
+        coords[victim_idx].clear_mirror_shippers();
+
+        // Find 4 keys that hash to n1's owned range 1 (slot < 5461) so writes execute
+        // locally on n1 and ship to (n2 survivor + n3 dead victim) with Quorum = 1 remote ack.
+        let mut leader_keys = Vec::new();
+        for candidate in 10_000i64..20_000 {
+            let slot =
+                hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Integer(candidate)))
+                    .value();
+            if slot < 5461 {
+                leader_keys.push(candidate);
+                if leader_keys.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(leader_keys.len(), 4);
+
+        let started = Instant::now();
+        for id in &leader_keys {
+            let sql = format!(
+                "INSERT INTO b63_items (id, body) VALUES ({id}, '{compressible_prefix}-live-{id}')"
+            );
+            exec(Arc::clone(&leader_coord), sql)
+                .await
+                .expect("quorum insert with 1 dead peer must not stall")
+                .expect("intercepted degraded insert");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "healthy mirror stalled behind dead peer: {:?}",
+            started.elapsed()
+        );
+
+        // Survivor mirror must have all 4 degraded-mode writes immediately.
+        let _g = LocalExecGuard::enter();
+        let surv_count = runtimes[survivor_idx]
+            .execute_query("SELECT COUNT(*) AS c FROM b63_items WHERE id >= 10000")
+            .expect("survivor query")
+            .result
+            .records[0]
+            .get("c")
+            .cloned();
+        assert_eq!(surv_count, Some(Value::Integer(4)));
+
+        for i in 0..3 {
+            coords[i].clear_mirror_shippers();
+            assert_eq!(
+                coords[i]
+                    .mirror_frame_share_cache
+                    .inner
+                    .lock()
+                    .total_accounted_bytes,
+                0,
+                "clear_mirror_shippers must release all cached share entries"
+            );
+            sups[i].stop();
+            servers[i].abort();
         }
     }
 }
