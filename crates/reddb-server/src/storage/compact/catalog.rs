@@ -71,7 +71,7 @@ impl Catalog {
         let header = f::decode_native_paged_metadata_header(&data)?
             .ok_or("source is not a native paged catalog")?;
         ensure(
-            matches!(header.format_version, 11 | 12),
+            (f::STORE_VERSION_V11..=f::STORE_VERSION_CURRENT).contains(&header.format_version),
             "unsupported native record format",
         )?;
         let mut position = f::METADATA_HEADER_BYTES;
@@ -261,4 +261,194 @@ impl Catalog {
 pub(super) fn write_catalog(target: &Pager, data: &[u8]) -> Result<()> {
     crate::storage::unified::UnifiedStore::publish_native_catalog(target, data)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod b99_tests {
+    use super::*;
+    use crate::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+
+    #[test]
+    fn b99_scrub_and_compact_accept_v14_and_preserve_timeseries_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("b99_src.rdb");
+        let options = RedDBOptions::persistent(&src_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open fresh V14 db");
+            assert_eq!(rt.db().store().format_version(), f::STORE_VERSION_CURRENT);
+
+            rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)")
+                .expect("create table");
+            rt.execute_query("INSERT INTO items (id, label, amount) VALUES (1, 'alpha', 42), (2, 'beta', 84)")
+                .expect("insert items");
+
+            rt.execute_query("CREATE TIMESERIES ticks")
+                .expect("create timeseries");
+            rt.execute_query(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                 VALUES ('cpu', 1.5, 1700000000000000000, 900001, 'us-east', 40)",
+            )
+            .expect("insert ts 1");
+            rt.execute_query(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                 VALUES ('cpu', 2.5, 1700000000000000001, 900002, 'eu-west', 41)",
+            )
+            .expect("insert ts 2");
+
+            rt.checkpoint().expect("checkpoint v14 db");
+            rt.graceful_shutdown(true).expect("shutdown v14 db");
+        }
+
+        // 1. Offline scrub must accept STORE_VERSION_CURRENT (V14) cleanly.
+        let scrub = scrub_paged(&src_path).expect("scrub fresh V14 db");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "scrub findings: {:?}",
+            scrub.trees.findings
+        );
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
+
+        // 2. Offline compact must succeed and produce a clean V14 output.
+        let compact_dir = dir.path().join("compacted");
+        let report = compact_paged(&src_path, &compact_dir).expect("compact fresh V14 db");
+        assert!(report.records > 0);
+        assert!(report.trees > 0);
+
+        let compacted_path = compact_dir.join("b99_src.rdb");
+        let scrub_out = scrub_paged(&compacted_path).expect("scrub compacted V14 db");
+        assert!(
+            scrub_out.trees.findings.is_empty(),
+            "compacted scrub findings: {:?}",
+            scrub_out.trees.findings
+        );
+        assert!(scrub_out.assets_verified);
+        assert_eq!(scrub_out.unclassified_pages, 0);
+
+        // 3. Reopen compacted DB and verify table rows + timeseries custom fields + V14 format.
+        let reopened_opts = RedDBOptions::persistent(&compacted_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let reopened = RedDBRuntime::with_options(reopened_opts).expect("reopen compacted V14 db");
+        assert_eq!(
+            reopened.db().store().format_version(),
+            f::STORE_VERSION_CURRENT
+        );
+
+        let item_sum = reopened
+            .execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM items")
+            .expect("query compacted items");
+        assert_eq!(item_sum.result.records[0].get("c"), Some(&Value::Integer(2)));
+        assert_eq!(
+            item_sum.result.records[0].get("s"),
+            Some(&Value::Integer(126))
+        );
+
+        let ts_rows = reopened
+            .execute_query("SELECT id, region, units, value FROM ticks ORDER BY id")
+            .expect("query compacted timeseries custom fields");
+        assert_eq!(ts_rows.result.records.len(), 2);
+        assert_eq!(
+            ts_rows.result.records[0].get("id"),
+            Some(&Value::Integer(900001))
+        );
+        assert_eq!(
+            ts_rows.result.records[0].get("region"),
+            Some(&Value::text("us-east"))
+        );
+        assert_eq!(
+            ts_rows.result.records[0].get("units"),
+            Some(&Value::Integer(40))
+        );
+        assert_eq!(
+            ts_rows.result.records[1].get("id"),
+            Some(&Value::Integer(900002))
+        );
+        assert_eq!(
+            ts_rows.result.records[1].get("region"),
+            Some(&Value::text("eu-west"))
+        );
+        assert_eq!(
+            ts_rows.result.records[1].get("units"),
+            Some(&Value::Integer(41))
+        );
+        reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    #[test]
+    fn b99_catalog_rejects_unsupported_future_and_legacy_format_versions() {
+        for bad_version in [f::STORE_VERSION_V11 - 1, f::STORE_VERSION_CURRENT + 1] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(format!("b99_bad_v{bad_version}.rdb"));
+            let options = RedDBOptions::persistent(&path)
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true);
+            {
+                let rt = RedDBRuntime::with_options(options).expect("open db");
+                rt.execute_query("CREATE TABLE t (id INT PRIMARY KEY)")
+                    .expect("create table");
+                rt.execute_query("INSERT INTO t (id) VALUES (1)")
+                    .expect("insert row");
+                rt.checkpoint().expect("checkpoint");
+                rt.graceful_shutdown(true).expect("shutdown");
+            }
+
+            // Re-encode the catalog with an unsupported format_version while
+            // preserving a valid catalog digest proof so rejection MUST come
+            // from the format_version check itself.
+            let mut catalog = {
+                let source = Source::open(&path).expect("open source");
+                Catalog::read(&source).expect("read valid v14 catalog")
+            };
+            let identity_roots: BTreeMap<u32, u32> = catalog
+                .roots
+                .iter()
+                .map(|r| (r.root_page, r.root_page))
+                .chain(
+                    catalog
+                        .resume
+                        .iter()
+                        .flat_map(|res| res.collections.values())
+                        .flat_map(|c| {
+                            std::iter::once((c.root_page, c.root_page))
+                                .chain(c.key_index_root.map(|p| (p, p)))
+                                .chain(
+                                    c.secondary_indices
+                                        .values()
+                                        .map(|i| (i.root_page, i.root_page)),
+                                )
+                        }),
+                )
+                .filter(|(k, _)| *k != 0)
+                .collect();
+            catalog.header.format_version = bad_version;
+            let patched = catalog
+                .encode(&identity_roots)
+                .expect("encode patched catalog");
+            {
+                let pager = Pager::open(
+                    &path,
+                    PagerConfig {
+                        disk_residency: true,
+                        ..PagerConfig::default()
+                    },
+                )
+                .expect("open pager");
+                write_catalog(&pager, &patched).expect("publish patched catalog");
+                pager.sync().expect("sync pager");
+            }
+
+            let err = scrub_paged(&path)
+                .expect_err("scrub_paged must reject unsupported format_version")
+                .to_string();
+            assert!(
+                err.contains("unsupported native record format"),
+                "bad_version={bad_version}: expected unsupported native record format, got: {err}"
+            );
+        }
+    }
 }
