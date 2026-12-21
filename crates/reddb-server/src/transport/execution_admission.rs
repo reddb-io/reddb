@@ -73,6 +73,127 @@ pub struct AdmissionShieldSnapshot {
     pub pre_auth: PreAuthAdmissionSnapshot,
 }
 
+/// Config key controlling the opt-in cap on concurrent analytics/bulk
+/// executions (`0` = disabled / legacy `(active_max - 1).max(1)`).
+pub const ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY: &str =
+    "runtime.execution_admission.analytics_max_concurrency";
+
+/// Config key controlling the opt-in minimum number of execution slots reserved
+/// for latency-sensitive OLTP requests (`0` = disabled / legacy 1-slot reserve).
+pub const OLTP_RESERVED_SLOTS_CONFIG_KEY: &str = "runtime.execution_admission.oltp_reserved_slots";
+
+/// Opt-in concurrency reserve policy for [`ExecutionAdmission`] (`B-84b`).
+///
+/// Strictly **default-OFF** (`0, 0`): when both fields are `0`, `ExecutionAdmission`
+/// keeps its historical `(active_max - 1).max(1)` bulk limit with zero behavior change.
+/// When enabled, analytics/bulk (`latency == false`) concurrency is bounded so OLTP
+/// writes and point reads (`latency == true`) keep dedicated immediate capacity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnalyticsReservePolicy {
+    /// Explicit cap on concurrent non-latency (analytics/bulk) executions.
+    /// `0` disables this cap.
+    pub analytics_max_concurrency: usize,
+    /// Explicit minimum slots reserved for latency-sensitive (OLTP) executions.
+    /// `0` disables this explicit reserve (retaining the legacy 1-slot reserve
+    /// when `active_max > 1`).
+    pub oltp_reserved_slots: usize,
+}
+
+impl AnalyticsReservePolicy {
+    pub const fn disabled() -> Self {
+        Self {
+            analytics_max_concurrency: 0,
+            oltp_reserved_slots: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        self.analytics_max_concurrency > 0 || self.oltp_reserved_slots > 0
+    }
+
+    /// Validate that this policy is coherent for an admission gate of width `active_max`.
+    pub fn validate_for_active_max(self, active_max: usize) -> Result<(), String> {
+        if self.analytics_max_concurrency > active_max {
+            return Err(format!(
+                "{ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} ({}) exceeds execution admission active_max ({active_max})",
+                self.analytics_max_concurrency
+            ));
+        }
+        if self.oltp_reserved_slots > 0 && self.oltp_reserved_slots >= active_max {
+            return Err(format!(
+                "{OLTP_RESERVED_SLOTS_CONFIG_KEY} ({}) must be strictly less than execution admission active_max ({active_max}) so analytics retains at least 1 slot",
+                self.oltp_reserved_slots
+            ));
+        }
+        Ok(())
+    }
+
+    /// Compute the effective upper bound on concurrent analytics/bulk executions.
+    #[inline]
+    pub fn effective_bulk_limit(self, active_max: usize) -> usize {
+        let legacy = active_max.saturating_sub(1).max(1);
+        if !self.is_enabled() {
+            return legacy;
+        }
+        let mut cap = legacy;
+        if self.oltp_reserved_slots > 0 {
+            cap = cap.min(active_max.saturating_sub(self.oltp_reserved_slots).max(1));
+        }
+        if self.analytics_max_concurrency > 0 {
+            cap = cap.min(self.analytics_max_concurrency).max(1);
+        }
+        cap
+    }
+
+    /// Parse a non-negative integer config value for admission reserve settings.
+    pub fn parse_config_value(key: &str, value: &reddb_types::Value) -> Result<usize, String> {
+        match value {
+            reddb_types::Value::Integer(n) | reddb_types::Value::BigInt(n) => usize::try_from(*n)
+                .map_err(|_| {
+                    format!(
+                        "invalid {key} '{n}': expected a non-negative integer within usize range"
+                    )
+                }),
+            reddb_types::Value::UnsignedInteger(n) => usize::try_from(*n)
+                .map_err(|_| format!("invalid {key} '{n}': value exceeds usize range")),
+            reddb_types::Value::Text(raw) => {
+                let trimmed = raw.trim();
+                trimmed.parse::<usize>().map_err(|_| {
+                    format!("invalid {key} '{trimmed}': expected a non-negative integer")
+                })
+            }
+            other => Err(format!(
+                "invalid {key} '{other}': expected a non-negative integer"
+            )),
+        }
+    }
+}
+
+/// Phase-local per-class counters for [`ExecutionAdmission`] (`B-84b`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdmissionClassMetrics {
+    pub active: usize,
+    pub queued: usize,
+    pub admitted_total: u64,
+    pub queued_total: u64,
+    pub rejected_total: u64,
+    pub cancelled_total: u64,
+    pub wait_us_total: u64,
+    pub wait_us_max: u64,
+}
+
+/// Point-in-time snapshot of [`ExecutionAdmission`] class-level telemetry (`B-84b`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecutionAdmissionMetricsSnapshot {
+    pub active_max: usize,
+    pub queued_max: usize,
+    pub effective_analytics_max: usize,
+    pub policy: AnalyticsReservePolicy,
+    pub oltp: AdmissionClassMetrics,
+    pub analytics: AdmissionClassMetrics,
+}
+
 const WAITER_BIT: u64 = 1u64 << 32;
 const ACTIVE_MASK: u64 = 0xFFFF_FFFF;
 
@@ -874,6 +995,32 @@ struct Inner {
 }
 
 #[derive(Default)]
+struct ClassCounters {
+    admitted_total: u64,
+    queued_total: u64,
+    rejected_total: u64,
+    cancelled_total: u64,
+    wait_us_total: u64,
+    wait_us_max: u64,
+}
+
+impl ClassCounters {
+    #[inline]
+    fn record_admitted(&mut self, wait: Duration) {
+        self.admitted_total = self.admitted_total.saturating_add(1);
+        let wait_us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
+        self.wait_us_total = self.wait_us_total.saturating_add(wait_us);
+        if wait_us > self.wait_us_max {
+            self.wait_us_max = wait_us;
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Default)]
 struct State {
     active: usize,
     bulk_active: usize,
@@ -882,6 +1029,9 @@ struct State {
     waiting: VecDeque<Waiter>,
     // Workers starting or returning for another job. They hold no execution permit.
     picking: usize,
+    reserve_policy: AnalyticsReservePolicy,
+    oltp_counters: ClassCounters,
+    analytics_counters: ClassCounters,
 }
 
 struct Waiter {
@@ -902,12 +1052,27 @@ pub(crate) struct ExecutionPermit {
     admission: ExecutionAdmission,
     latency: bool,
     blocking: bool,
+    scheduled_at: Instant,
     wait: Duration,
 }
 
 impl ExecutionPermit {
     pub(crate) fn wait(&self) -> Duration {
         self.wait
+    }
+
+    /// Original arrival/scheduling timestamp preserved across queue wait and wakeup.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn scheduled_at(&self) -> Instant {
+        self.scheduled_at
+    }
+
+    /// Returns `true` for latency-sensitive (OLTP) permits and `false` for analytics/bulk.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_latency(&self) -> bool {
+        self.latency
     }
 }
 
@@ -942,6 +1107,13 @@ impl Registration {
             return false;
         };
         let removed = state.remove(index);
+        if removed.latency {
+            state.oltp_counters.cancelled_total =
+                state.oltp_counters.cancelled_total.saturating_add(1);
+        } else {
+            state.analytics_counters.cancelled_total =
+                state.analytics_counters.cancelled_total.saturating_add(1);
+        }
         self.admission.progress(state);
         // Captures can own a server and its executor. Never drop them under the lock.
         drop(removed);
@@ -1132,6 +1304,209 @@ impl ExecutionAdmission {
             "reddb_admission_pre_auth_admitted_total {}",
             pre_auth.admitted_total
         );
+
+        let snap = self.metrics_snapshot();
+        let reserve_enabled = usize::from(snap.policy.is_enabled());
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_analytics_reserve_enabled 1 when opt-in analytics concurrency reserve is enabled, 0 when off (legacy default)."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_analytics_reserve_enabled gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_analytics_reserve_enabled {reserve_enabled}"
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_analytics_max_concurrency_effective Effective concurrent slot cap for analytics/bulk executions."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_analytics_max_concurrency_effective gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_analytics_max_concurrency_effective {}",
+            snap.effective_analytics_max
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_analytics_max_concurrency_config Configured opt-in analytics max concurrency (0 = off)."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_analytics_max_concurrency_config gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_analytics_max_concurrency_config {}",
+            snap.policy.analytics_max_concurrency
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_oltp_reserved_slots_config Configured opt-in OLTP reserved slots (0 = off)."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_oltp_reserved_slots_config gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_oltp_reserved_slots_config {}",
+            snap.policy.oltp_reserved_slots
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_active Active execution permits by workload class."
+        );
+        let _ = writeln!(body, "# TYPE reddb_execution_admission_class_active gauge");
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_active{{class=\"oltp\"}} {}",
+            snap.oltp.active
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_active{{class=\"analytics\"}} {}",
+            snap.analytics.active
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_queued Queued execution waiters by workload class."
+        );
+        let _ = writeln!(body, "# TYPE reddb_execution_admission_class_queued gauge");
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_queued{{class=\"oltp\"}} {}",
+            snap.oltp.queued
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_queued{{class=\"analytics\"}} {}",
+            snap.analytics.queued
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_admitted_total Cumulative admitted executions by workload class."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_class_admitted_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_admitted_total{{class=\"oltp\"}} {}",
+            snap.oltp.admitted_total
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_admitted_total{{class=\"analytics\"}} {}",
+            snap.analytics.admitted_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_queued_total Cumulative enqueued execution waiters by workload class."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_class_queued_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_queued_total{{class=\"oltp\"}} {}",
+            snap.oltp.queued_total
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_queued_total{{class=\"analytics\"}} {}",
+            snap.analytics.queued_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_rejected_total Cumulative QueueFull rejections by workload class."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_class_rejected_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_rejected_total{{class=\"oltp\"}} {}",
+            snap.oltp.rejected_total
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_rejected_total{{class=\"analytics\"}} {}",
+            snap.analytics.rejected_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_cancelled_total Cumulative cancelled queued waiters by workload class."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_class_cancelled_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_cancelled_total{{class=\"oltp\"}} {}",
+            snap.oltp.cancelled_total
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_cancelled_total{{class=\"analytics\"}} {}",
+            snap.analytics.cancelled_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_wait_us_total Cumulative admission queue wait microseconds by workload class."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_class_wait_us_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_wait_us_total{{class=\"oltp\"}} {}",
+            snap.oltp.wait_us_total
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_wait_us_total{{class=\"analytics\"}} {}",
+            snap.analytics.wait_us_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_class_wait_us_max Maximum observed admission queue wait microseconds by workload class."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_class_wait_us_max gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_wait_us_max{{class=\"oltp\"}} {}",
+            snap.oltp.wait_us_max
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_class_wait_us_max{{class=\"analytics\"}} {}",
+            snap.analytics.wait_us_max
+        );
     }
 
     pub(crate) fn active_max(&self) -> usize {
@@ -1150,26 +1525,127 @@ impl ExecutionAdmission {
         self.inner.state.lock().waiting.len().min(self.queued_max())
     }
 
-    fn bulk_limit(&self) -> usize {
-        (self.active_max() - 1).max(1)
+    /// Return the current opt-in analytics concurrency reserve policy.
+    pub(crate) fn analytics_reserve_policy(&self) -> AnalyticsReservePolicy {
+        self.inner.state.lock().reserve_policy
     }
 
-    // The only exception to FIFO is the existing last-slot reserve. A
-    // single-worker host has one queue and no reserve.
-    fn next(&self, state: &State) -> Option<usize> {
-        if state.active == self.active_max() || state.waiting.is_empty() {
+    /// Return the current effective upper bound on concurrent analytics/bulk executions.
+    #[cfg(test)]
+    pub(crate) fn effective_analytics_max(&self) -> usize {
+        let state = self.inner.state.lock();
+        self.bulk_limit_locked(&state)
+    }
+
+    /// Reconfigure the opt-in analytics reserve policy live, waking queued
+    /// waiters immediately when capacity expands (`B-84b`).
+    pub(crate) fn set_analytics_reserve_policy(
+        &self,
+        policy: AnalyticsReservePolicy,
+    ) -> Result<(), String> {
+        policy.validate_for_active_max(self.active_max())?;
+        let mut state = self.inner.state.lock();
+        state.reserve_policy = policy;
+        self.progress(state);
+        Ok(())
+    }
+
+    /// Update only `analytics_max_concurrency` (`0` = disable cap).
+    pub(crate) fn set_analytics_max_concurrency(&self, max: usize) -> Result<(), String> {
+        let mut state = self.inner.state.lock();
+        let next = AnalyticsReservePolicy {
+            analytics_max_concurrency: max,
+            ..state.reserve_policy
+        };
+        next.validate_for_active_max(self.active_max())?;
+        state.reserve_policy = next;
+        self.progress(state);
+        Ok(())
+    }
+
+    /// Update only `oltp_reserved_slots` (`0` = disable explicit reserve).
+    pub(crate) fn set_oltp_reserved_slots(&self, reserved: usize) -> Result<(), String> {
+        let mut state = self.inner.state.lock();
+        let next = AnalyticsReservePolicy {
+            oltp_reserved_slots: reserved,
+            ..state.reserve_policy
+        };
+        next.validate_for_active_max(self.active_max())?;
+        state.reserve_policy = next;
+        self.progress(state);
+        Ok(())
+    }
+
+    /// Snapshot per-class (`oltp` vs `analytics`) active, queued, and cumulative
+    /// admission telemetry (`B-84b`).
+    pub(crate) fn metrics_snapshot(&self) -> ExecutionAdmissionMetricsSnapshot {
+        let state = self.inner.state.lock();
+        let oltp_active = state.active.saturating_sub(state.bulk_active);
+        let oltp_queued = state.waiting.len().saturating_sub(state.bulk_waiting);
+        ExecutionAdmissionMetricsSnapshot {
+            active_max: self.active_max(),
+            queued_max: self.queued_max(),
+            effective_analytics_max: self.bulk_limit_locked(&state),
+            policy: state.reserve_policy,
+            oltp: AdmissionClassMetrics {
+                active: oltp_active,
+                queued: oltp_queued,
+                admitted_total: state.oltp_counters.admitted_total,
+                queued_total: state.oltp_counters.queued_total,
+                rejected_total: state.oltp_counters.rejected_total,
+                cancelled_total: state.oltp_counters.cancelled_total,
+                wait_us_total: state.oltp_counters.wait_us_total,
+                wait_us_max: state.oltp_counters.wait_us_max,
+            },
+            analytics: AdmissionClassMetrics {
+                active: state.bulk_active,
+                queued: state.bulk_waiting,
+                admitted_total: state.analytics_counters.admitted_total,
+                queued_total: state.analytics_counters.queued_total,
+                rejected_total: state.analytics_counters.rejected_total,
+                cancelled_total: state.analytics_counters.cancelled_total,
+                wait_us_total: state.analytics_counters.wait_us_total,
+                wait_us_max: state.analytics_counters.wait_us_max,
+            },
+        }
+    }
+
+    /// Reset cumulative per-class phase counters while leaving live active/queued
+    /// gauges and reserve policy untouched.
+    #[cfg(test)]
+    pub(crate) fn reset_phase_metrics(&self) {
+        let mut state = self.inner.state.lock();
+        state.oltp_counters.reset();
+        state.analytics_counters.reset();
+    }
+
+    #[inline]
+    fn bulk_limit_locked(&self, state: &State) -> usize {
+        state.reserve_policy.effective_bulk_limit(self.active_max())
+    }
+
+    // The only exception to FIFO is the OLTP slot reserve (legacy last-slot
+    // reserve when default-OFF, or the configured opt-in analytics cap / OLTP
+    // reserve). Within either class, never skip an older job.
+    fn next(&self, state: &State, bulk_limit: usize) -> Option<usize> {
+        if state.active >= self.active_max() || state.waiting.is_empty() {
             return None;
+        }
+        // When analytics/bulk is at or above its cap while total active slots
+        // remain open for OLTP, admit the oldest waiting OLTP request directly.
+        if state.bulk_active >= bulk_limit {
+            return state.waiting.iter().position(|w| w.latency);
         }
         // Keep the reserved query eligible when a bulk worker returns before
         // the extra thread wakes. Within either class, never skip an older job.
         if self.active_max() > 1
             && state.bulk_active == state.active
-            && state.bulk_active + state.bulk_waiting >= self.bulk_limit()
+            && state.bulk_active + state.bulk_waiting >= bulk_limit
             && state.bulk_waiting < state.waiting.len()
         {
             return state.waiting.iter().position(|w| w.latency);
         }
-        (state.bulk_active < self.bulk_limit()).then_some(0)
+        Some(0)
     }
 
     fn take(
@@ -1177,29 +1653,36 @@ impl ExecutionAdmission {
         state: &mut State,
         latency: bool,
         blocking: bool,
+        scheduled_at: Instant,
         wait: Duration,
     ) -> ExecutionPermit {
         state.active += 1;
-        if !latency {
+        if latency {
+            state.oltp_counters.record_admitted(wait);
+        } else {
             state.bulk_active += 1;
+            state.analytics_counters.record_admitted(wait);
         }
         ExecutionPermit {
             admission: self.clone(),
             latency,
             blocking,
+            scheduled_at,
             wait,
         }
     }
 
     pub(crate) fn try_acquire_classified(&self, latency: bool) -> Option<ExecutionPermit> {
+        let now = Instant::now();
         let mut state = self.inner.state.lock();
-        if state.active == self.active_max()
-            || (!latency && state.bulk_active == self.bulk_limit())
-            || self.next(&state).is_some()
+        let bulk_limit = self.bulk_limit_locked(&state);
+        if state.active >= self.active_max()
+            || (!latency && state.bulk_active >= bulk_limit)
+            || self.next(&state, bulk_limit).is_some()
         {
             return None;
         }
-        Some(self.take(&mut state, latency, false, Duration::ZERO))
+        Some(self.take(&mut state, latency, false, now, Duration::ZERO))
     }
 
     pub(crate) async fn acquire(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
@@ -1241,13 +1724,21 @@ impl ExecutionAdmission {
     ) -> Result<Registration, ExecutionAdmissionError> {
         let started = Instant::now();
         let mut state = self.inner.state.lock();
+        let bulk_limit = self.bulk_limit_locked(&state);
         // Include jobs whose thread has not started, even when the operator
         // has configured zero overflow slots. They are not active calls.
         if state.active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
             || (!latency
                 && state.bulk_active + state.bulk_waiting
-                    >= self.bulk_limit().saturating_add(self.queued_max()))
+                    >= bulk_limit.saturating_add(self.queued_max()))
         {
+            if latency {
+                state.oltp_counters.rejected_total =
+                    state.oltp_counters.rejected_total.saturating_add(1);
+            } else {
+                state.analytics_counters.rejected_total =
+                    state.analytics_counters.rejected_total.saturating_add(1);
+            }
             return Err(ExecutionAdmissionError::QueueFull);
         }
         let id = state.next_id;
@@ -1258,8 +1749,12 @@ impl ExecutionAdmission {
             started,
             target,
         });
-        if !latency {
+        if latency {
+            state.oltp_counters.queued_total = state.oltp_counters.queued_total.saturating_add(1);
+        } else {
             state.bulk_waiting += 1;
+            state.analytics_counters.queued_total =
+                state.analytics_counters.queued_total.saturating_add(1);
         }
         self.progress(state);
         Ok(Registration {
@@ -1271,7 +1766,11 @@ impl ExecutionAdmission {
     // Move only async permits here. A blocking head stays visible to every
     // transport until a worker is actually running and takes it under the lock.
     fn progress<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, State>) {
-        while let Some(index) = self.next(&state) {
+        loop {
+            let bulk_limit = self.bulk_limit_locked(&state);
+            let Some(index) = self.next(&state, bulk_limit) else {
+                return;
+            };
             if let Target::Blocking(pool, ..) = &state.waiting[index].target {
                 if state.picking == 0 {
                     let pool = pool.clone();
@@ -1286,7 +1785,8 @@ impl ExecutionAdmission {
             let Target::Async(tx) = waiter.target else {
                 unreachable!()
             };
-            let permit = self.take(&mut state, waiter.latency, false, waiter.started.elapsed());
+            let wait = waiter.started.elapsed();
+            let permit = self.take(&mut state, waiter.latency, false, waiter.started, wait);
             drop(state);
             let _ = tx.send(permit);
             state = self.inner.state.lock();
@@ -1297,7 +1797,8 @@ impl ExecutionAdmission {
         loop {
             let mut state = self.inner.state.lock();
             state.picking -= 1;
-            let Some(index) = self.next(&state) else {
+            let bulk_limit = self.bulk_limit_locked(&state);
+            let Some(index) = self.next(&state, bulk_limit) else {
                 return;
             };
             if !matches!(state.waiting[index].target, Target::Blocking(..)) {
@@ -1308,7 +1809,8 @@ impl ExecutionAdmission {
             let Target::Blocking(_, run) = waiter.target else {
                 unreachable!()
             };
-            let permit = self.take(&mut state, waiter.latency, true, waiter.started.elapsed());
+            let wait = waiter.started.elapsed();
+            let permit = self.take(&mut state, waiter.latency, true, waiter.started, wait);
             self.progress(state);
             // Isolate unwinding jobs as spawn_blocking does. The permit's
             // destructor makes this worker available for the next iteration.
@@ -1888,5 +2390,378 @@ mod tests {
         drop(p2);
         assert_eq!((txn.snapshot().active, txn.snapshot().queued), (0, 0));
         assert_eq!((pre.snapshot().active, pre.snapshot().queued), (0, 0));
+    }
+
+    #[test]
+    fn b84b_default_off_matches_legacy_reserve_and_metrics() {
+        let gate = ExecutionAdmission::new(4, 8);
+        assert_eq!(
+            gate.analytics_reserve_policy(),
+            AnalyticsReservePolicy::disabled()
+        );
+        assert!(!gate.analytics_reserve_policy().is_enabled());
+        assert_eq!(gate.effective_analytics_max(), 3);
+
+        // Legacy default allows (active_max - 1) = 3 analytics permits and keeps 1 OLTP slot.
+        let a1 = gate.try_acquire_classified(false).expect("a1");
+        let a2 = gate.try_acquire_classified(false).expect("a2");
+        let a3 = gate.try_acquire_classified(false).expect("a3");
+        assert!(gate.try_acquire_classified(false).is_none());
+        let o1 = gate.try_acquire_classified(true).expect("o1 reserved slot");
+        assert!(o1.is_latency());
+        assert!(!a1.is_latency());
+        assert!(gate.try_acquire_classified(true).is_none());
+
+        let snap = gate.metrics_snapshot();
+        assert_eq!(snap.active_max, 4);
+        assert_eq!(snap.effective_analytics_max, 3);
+        assert_eq!(
+            (snap.analytics.active, snap.analytics.admitted_total),
+            (3, 3)
+        );
+        assert_eq!((snap.oltp.active, snap.oltp.admitted_total), (1, 1));
+
+        let mut metrics = String::new();
+        gate.render_gate_metrics(&mut metrics);
+        assert!(metrics.contains("reddb_execution_admission_analytics_reserve_enabled 0\n"));
+        assert!(
+            metrics.contains("reddb_execution_admission_analytics_max_concurrency_effective 3\n")
+        );
+        assert!(metrics.contains("reddb_execution_admission_class_active{class=\"oltp\"} 1\n"));
+        assert!(metrics.contains("reddb_execution_admission_class_active{class=\"analytics\"} 3\n"));
+
+        drop((a1, a2, a3, o1));
+        assert_eq!(gate.active(), 0);
+        gate.reset_phase_metrics();
+        let after_reset = gate.metrics_snapshot();
+        assert_eq!(after_reset.analytics.admitted_total, 0);
+        assert_eq!(after_reset.oltp.admitted_total, 0);
+    }
+
+    #[tokio::test]
+    async fn b84b_opt_in_analytics_cap_protects_oltp_under_8_heavy_scans() {
+        for (label, policy) in [
+            (
+                "analytics_max_concurrency=2",
+                AnalyticsReservePolicy {
+                    analytics_max_concurrency: 2,
+                    oltp_reserved_slots: 0,
+                },
+            ),
+            (
+                "oltp_reserved_slots=2",
+                AnalyticsReservePolicy {
+                    analytics_max_concurrency: 0,
+                    oltp_reserved_slots: 2,
+                },
+            ),
+        ] {
+            let gate = ExecutionAdmission::new(4, 16);
+            gate.set_analytics_reserve_policy(policy)
+                .expect("valid policy");
+            assert_eq!(gate.effective_analytics_max(), 2, "{label}");
+
+            let analytics_active = Arc::new(AtomicUsize::new(0));
+            let analytics_peak = Arc::new(AtomicUsize::new(0));
+            let first_two_ready = Arc::new(Barrier::new(3));
+            let release_scans = Arc::new(tokio::sync::Notify::new());
+
+            // Launch 8 concurrent heavy analytics scans; only 2 may run concurrently,
+            // leaving 2 dedicated slots immediately open for OLTP requests!
+            let mut scan_handles = Vec::with_capacity(8);
+            for i in 0..8usize {
+                let g = gate.clone();
+                let cur = Arc::clone(&analytics_active);
+                let peak = Arc::clone(&analytics_peak);
+                let barrier = Arc::clone(&first_two_ready);
+                let notify = Arc::clone(&release_scans);
+                scan_handles.push(tokio::spawn(async move {
+                    let before = Instant::now();
+                    let permit = g.acquire_classified(false).await.expect("analytics permit");
+                    assert!(!permit.is_latency());
+                    assert!(permit.scheduled_at() >= before);
+                    let now_active = cur.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(now_active, Ordering::AcqRel);
+                    assert!(
+                        now_active <= 2,
+                        "{label}: analytics cap exceeded ({now_active})"
+                    );
+                    if i < 2 {
+                        barrier.wait().await;
+                        notify.notified().await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    cur.fetch_sub(1, Ordering::AcqRel);
+                    drop(permit);
+                }));
+            }
+
+            // Wait until 2 analytics scans are active and the other 6 are queued.
+            first_two_ready.wait().await;
+            tokio::task::yield_now().await;
+            for _ in 0..50 {
+                if gate.metrics_snapshot().analytics.queued == 6 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mid = gate.metrics_snapshot();
+            assert_eq!(mid.analytics.active, 2, "{label}");
+            assert_eq!(mid.analytics.queued, 6, "{label}");
+
+            // While all 8 heavy scans are active/queued, OLTP must acquire BOTH reserved
+            // slots immediately without waiting behind the 6 queued analytics scans!
+            let o1 = gate
+                .try_acquire_classified(true)
+                .expect("OLTP slot 1 must be immediately available");
+            let o2 = gate
+                .try_acquire_classified(true)
+                .expect("OLTP slot 2 must be immediately available");
+            assert_eq!(gate.metrics_snapshot().oltp.active, 2, "{label}");
+            // 3rd OLTP queues and wakes as soon as o1 drops — BEFORE any queued analytics!
+            let g_oltp3 = gate.clone();
+            let oltp3_task = tokio::spawn(async move {
+                let t0 = Instant::now();
+                let p = g_oltp3.acquire_latency().await.expect("oltp3");
+                assert!(p.scheduled_at() >= t0);
+                p
+            });
+            tokio::task::yield_now().await;
+            for _ in 0..50 {
+                if gate.metrics_snapshot().oltp.queued == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(o1);
+            let o3 = tokio::time::timeout(Duration::from_millis(200), oltp3_task)
+                .await
+                .expect("oltp3 must not starve behind queued analytics")
+                .expect("oltp3 join");
+            drop((o2, o3));
+
+            // Release the held analytics scans and confirm all 8 complete cleanly.
+            release_scans.notify_waiters();
+            for h in scan_handles {
+                h.await.expect("scan join");
+            }
+            assert_eq!(analytics_peak.load(Ordering::Acquire), 2, "{label}");
+
+            let end = gate.metrics_snapshot();
+            assert_eq!((end.analytics.active, end.analytics.queued), (0, 0));
+            assert_eq!((end.oltp.active, end.oltp.queued), (0, 0));
+            assert_eq!(end.analytics.admitted_total, 8, "{label}");
+            assert_eq!(end.analytics.queued_total, 6, "{label}");
+            assert_eq!(end.oltp.admitted_total, 3, "{label}");
+            assert!(end.analytics.wait_us_max > 0, "{label}");
+
+            let mut metrics = String::new();
+            gate.render_gate_metrics(&mut metrics);
+            assert!(metrics.contains("reddb_execution_admission_analytics_reserve_enabled 1\n"));
+            assert!(metrics
+                .contains("reddb_execution_admission_analytics_max_concurrency_effective 2\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn b84b_cancellation_drop_and_live_reconfigure_never_leak_permits() {
+        let gate = ExecutionAdmission::new(4, 4);
+        // Start with legacy cap (3 analytics active), then tighten live to 1!
+        let a1 = gate.try_acquire_classified(false).expect("a1");
+        let a2 = gate.try_acquire_classified(false).expect("a2");
+        let a3 = gate.try_acquire_classified(false).expect("a3");
+        gate.set_analytics_max_concurrency(1)
+            .expect("live tighten while 3 active must succeed gracefully");
+        assert_eq!(gate.effective_analytics_max(), 1);
+        assert!(gate.try_acquire_classified(false).is_none());
+
+        // Dropping 1 of 3 active still leaves 2 >= 1, so new analytics must remain blocked
+        // while OLTP still has 2 free slots!
+        drop(a3);
+        assert!(gate.try_acquire_classified(false).is_none());
+        let o1 = gate.try_acquire_classified(true).expect("o1");
+        let o2 = gate.try_acquire_classified(true).expect("o2");
+        drop((o1, o2));
+
+        // Queue an analytics waiter and drop/cancel its future before wakeup -> RAII release.
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let g = gate.clone();
+            let mut cancelled_scan = std::pin::pin!(g.acquire_classified(false));
+            assert!(cancelled_scan.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(gate.metrics_snapshot().analytics.queued, 1);
+        }
+        assert_eq!(gate.metrics_snapshot().analytics.queued, 0);
+        assert_eq!(gate.metrics_snapshot().analytics.cancelled_total, 1);
+
+        // Queue another analytics waiter, then loosen cap live from 1 -> 3: waiter wakes immediately!
+        let g2 = gate.clone();
+        let wake_task = tokio::spawn(async move { g2.acquire_classified(false).await });
+        for _ in 0..50 {
+            if gate.metrics_snapshot().analytics.queued == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        gate.set_analytics_max_concurrency(3)
+            .expect("live loosen wakes waiter");
+        let a4 = tokio::time::timeout(Duration::from_millis(200), wake_task)
+            .await
+            .expect("waiter must wake immediately on live loosen")
+            .expect("join")
+            .expect("permit");
+        drop((a1, a2, a4));
+
+        // Saturation QueueFull increments rejected_total cleanly without leaking permits.
+        let tiny = ExecutionAdmission::new(2, 0);
+        tiny.set_analytics_max_concurrency(1).expect("cap=1");
+        let hold = tiny.try_acquire_classified(false).expect("hold");
+        let err = tiny
+            .acquire_classified(false)
+            .await
+            .expect_err("queued_max=0 rejects 2nd analytics");
+        assert_eq!(err, ExecutionAdmissionError::QueueFull);
+        assert_eq!(tiny.metrics_snapshot().analytics.rejected_total, 1);
+        drop(hold);
+        assert_eq!(tiny.active(), 0);
+    }
+
+    #[test]
+    fn b84b_config_validation_rejects_invalid_and_overflow_bounds() {
+        let gate = ExecutionAdmission::new(4, 8);
+        // Valid boundaries.
+        assert!(gate.set_analytics_max_concurrency(4).is_ok());
+        assert!(gate.set_analytics_max_concurrency(0).is_ok());
+        assert!(gate.set_oltp_reserved_slots(3).is_ok());
+        assert_eq!(gate.effective_analytics_max(), 1);
+        assert!(gate.set_oltp_reserved_slots(0).is_ok());
+        assert_eq!(gate.effective_analytics_max(), 3);
+
+        // Invalid bounds must fail without mutating current policy.
+        assert!(gate.set_analytics_max_concurrency(5).is_err());
+        assert!(gate.set_oltp_reserved_slots(4).is_err());
+        assert!(gate.set_oltp_reserved_slots(99).is_err());
+        assert_eq!(
+            gate.analytics_reserve_policy(),
+            AnalyticsReservePolicy::disabled()
+        );
+
+        // Single-worker host rejects any positive oltp_reserved_slots.
+        let single = ExecutionAdmission::new(1, 4);
+        assert!(single.set_oltp_reserved_slots(1).is_err());
+        assert!(single.set_analytics_max_concurrency(2).is_err());
+        assert!(single.set_analytics_max_concurrency(1).is_ok());
+
+        // Value parser checks.
+        assert_eq!(
+            AnalyticsReservePolicy::parse_config_value(
+                ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY,
+                &reddb_types::Value::Integer(2)
+            ),
+            Ok(2)
+        );
+        assert_eq!(
+            AnalyticsReservePolicy::parse_config_value(
+                OLTP_RESERVED_SLOTS_CONFIG_KEY,
+                &reddb_types::Value::text(" 3 ")
+            ),
+            Ok(3)
+        );
+        assert!(AnalyticsReservePolicy::parse_config_value(
+            ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY,
+            &reddb_types::Value::Integer(-1)
+        )
+        .is_err());
+        assert!(AnalyticsReservePolicy::parse_config_value(
+            OLTP_RESERVED_SLOTS_CONFIG_KEY,
+            &reddb_types::Value::Boolean(true)
+        )
+        .is_err());
+        assert!(AnalyticsReservePolicy::parse_config_value(
+            OLTP_RESERVED_SLOTS_CONFIG_KEY,
+            &reddb_types::Value::text("abc")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn b84b_set_config_persists_and_reloads_analytics_reserve_on_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b84b-admission-config.rdb");
+        let opts = crate::RedDBOptions::persistent(path.clone());
+
+        {
+            let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("open 1");
+            let admission = rt.execution_admission();
+            assert_eq!(
+                admission.analytics_reserve_policy(),
+                AnalyticsReservePolicy::disabled(),
+                "B-84b reserve must be strictly OFF by default"
+            );
+            let active_max = admission.active_max();
+
+            // Enable opt-in analytics cap via live SET CONFIG.
+            rt.execute_query(&format!(
+                "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 1"
+            ))
+            .expect("set analytics_max_concurrency=1");
+            assert_eq!(
+                rt.execution_admission().analytics_reserve_policy(),
+                AnalyticsReservePolicy {
+                    analytics_max_concurrency: 1,
+                    oltp_reserved_slots: 0,
+                }
+            );
+            assert_eq!(rt.execution_admission().effective_analytics_max(), 1);
+
+            // Out-of-range / negative values must fail cleanly and leave live policy intact.
+            assert!(rt
+                .execute_query(&format!(
+                    "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = {}",
+                    active_max + 10
+                ))
+                .is_err());
+            assert!(rt
+                .execute_query(&format!(
+                    "SET CONFIG {OLTP_RESERVED_SLOTS_CONFIG_KEY} = {active_max}"
+                ))
+                .is_err());
+            assert!(rt
+                .execute_query(&format!(
+                    "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = -1"
+                ))
+                .is_err());
+            assert_eq!(
+                rt.execution_admission()
+                    .analytics_reserve_policy()
+                    .analytics_max_concurrency,
+                1
+            );
+
+            rt.flush().expect("flush");
+        }
+
+        // Reopen must restore the persisted opt-in policy cleanly, and setting 0 disables it.
+        {
+            let rt2 = crate::RedDBRuntime::with_options(opts).expect("open 2");
+            assert_eq!(
+                rt2.execution_admission().analytics_reserve_policy(),
+                AnalyticsReservePolicy {
+                    analytics_max_concurrency: 1,
+                    oltp_reserved_slots: 0,
+                }
+            );
+            assert_eq!(rt2.execution_admission().effective_analytics_max(), 1);
+
+            rt2.execute_query(&format!(
+                "SET CONFIG {ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY} = 0"
+            ))
+            .expect("disable back to 0");
+            assert_eq!(
+                rt2.execution_admission().analytics_reserve_policy(),
+                AnalyticsReservePolicy::disabled()
+            );
+        }
     }
 }
