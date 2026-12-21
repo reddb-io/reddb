@@ -376,6 +376,11 @@ pub(super) fn execute_aggregate_query(
             {
                 return Ok(result);
             }
+            if let Some(result) =
+                try_execute_btree_subtree_grouped_agg(db, query, index_store, exists)?
+            {
+                return Ok(result);
+            }
             if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
                 let groups_rows = indexed.groups_rows;
                 if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
@@ -5043,12 +5048,208 @@ fn try_execute_covering_btree_ordered_agg(
 
 #[derive(Clone, Copy)]
 enum SubtreeAggOutputKind {
+    GroupKey,
     CountStar,
     CountCol,
     Sum,
     Avg,
     Min,
     Max,
+}
+
+enum SubtreeFilterShape {
+    /// Leading-column inclusive range (`WHERE r BETWEEN lo AND hi` or `WHERE r = val`).
+    SingleRange {
+        col: String,
+        low: Value,
+        high: Value,
+    },
+    /// Compound prefix equality + inclusive range on column 1
+    /// (`WHERE k = val AND v BETWEEN lo AND hi`).
+    PrefixAndRange {
+        prefix_col: String,
+        prefix_val: Value,
+        range_col: String,
+        low: Value,
+        high: Value,
+    },
+}
+
+/// Extract either a closed inclusive single-column range (`SingleRange`) OR a
+/// compound `(prefix_col = val) AND (range_col BETWEEN lo AND hi)` predicate
+/// (`PrefixAndRange`) suitable for covering BTREE subtree range aggregation (`B-74b` / `B-74c`).
+///
+/// Fails closed (`None`) on any third column, strict inequality, `OR`/`NOT`/
+/// `LIKE`/`IS NULL`, non-comparable bounds, or mixed canonical families.
+fn extract_subtree_filter_shape(
+    filter: &Filter,
+    table_name: &str,
+    table_alias: &str,
+) -> Option<SubtreeFilterShape> {
+    use reddb_rql::ast::CompareOp;
+
+    let match_table_col = |field: &FieldRef| -> Option<String> {
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        if !table.is_empty() && table != table_name && table != table_alias {
+            return None;
+        }
+        Some(column.clone())
+    };
+
+    // Flatten AND-conjuncts into per-column `(low, high, is_eq)` bounds.
+    struct ColBound {
+        col: String,
+        low: Option<Value>,
+        high: Option<Value>,
+        exact_eq: Option<Value>,
+    }
+
+    fn merge_low(a: Option<Value>, b: Option<Value>) -> Option<Option<Value>> {
+        match (a, b) {
+            (None, other) | (other, None) => Some(other),
+            (Some(x), Some(y)) => {
+                let kx = reddb_types::value_to_canonical_key(&x)?;
+                let ky = reddb_types::value_to_canonical_key(&y)?;
+                if kx.family() != ky.family() {
+                    return None;
+                }
+                Some(Some(if kx >= ky { x } else { y }))
+            }
+        }
+    }
+
+    fn merge_high(a: Option<Value>, b: Option<Value>) -> Option<Option<Value>> {
+        match (a, b) {
+            (None, other) | (other, None) => Some(other),
+            (Some(x), Some(y)) => {
+                let kx = reddb_types::value_to_canonical_key(&x)?;
+                let ky = reddb_types::value_to_canonical_key(&y)?;
+                if kx.family() != ky.family() {
+                    return None;
+                }
+                Some(Some(if kx <= ky { x } else { y }))
+            }
+        }
+    }
+
+    fn collect_conjuncts(
+        filter: &Filter,
+        match_col: &impl Fn(&FieldRef) -> Option<String>,
+        cols: &mut Vec<ColBound>,
+    ) -> Option<()> {
+        match filter {
+            Filter::And(left, right) => {
+                collect_conjuncts(left, match_col, cols)?;
+                collect_conjuncts(right, match_col, cols)?;
+                Some(())
+            }
+            Filter::Between { field, low, high } => {
+                if matches!(low, Value::Null) || matches!(high, Value::Null) {
+                    return None;
+                }
+                let col = match_col(field)?;
+                if let Some(entry) = cols.iter_mut().find(|c| c.col == col) {
+                    entry.low = merge_low(entry.low.take(), Some(low.clone()))?;
+                    entry.high = merge_high(entry.high.take(), Some(high.clone()))?;
+                    entry.exact_eq = None;
+                } else {
+                    if cols.len() >= 2 {
+                        return None;
+                    }
+                    cols.push(ColBound {
+                        col,
+                        low: Some(low.clone()),
+                        high: Some(high.clone()),
+                        exact_eq: None,
+                    });
+                }
+                Some(())
+            }
+            Filter::Compare { field, op, value } => {
+                if matches!(value, Value::Null) {
+                    return None;
+                }
+                let col = match_col(field)?;
+                let (add_lo, add_hi, eq_val) = match op {
+                    CompareOp::Ge => (Some(value.clone()), None, None),
+                    CompareOp::Le => (None, Some(value.clone()), None),
+                    CompareOp::Eq => (
+                        Some(value.clone()),
+                        Some(value.clone()),
+                        Some(value.clone()),
+                    ),
+                    _ => return None,
+                };
+                if let Some(entry) = cols.iter_mut().find(|c| c.col == col) {
+                    entry.low = merge_low(entry.low.take(), add_lo)?;
+                    entry.high = merge_high(entry.high.take(), add_hi)?;
+                    if eq_val.is_none() || entry.exact_eq.as_ref() != eq_val.as_ref() {
+                        entry.exact_eq = None;
+                    }
+                } else {
+                    if cols.len() >= 2 {
+                        return None;
+                    }
+                    cols.push(ColBound {
+                        col,
+                        low: add_lo,
+                        high: add_hi,
+                        exact_eq: eq_val,
+                    });
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    let mut cols: Vec<ColBound> = Vec::with_capacity(2);
+    collect_conjuncts(filter, &match_table_col, &mut cols)?;
+    match cols.len() {
+        1 => {
+            let only = cols.pop()?;
+            Some(SubtreeFilterShape::SingleRange {
+                col: only.col,
+                low: only.low?,
+                high: only.high?,
+            })
+        }
+        2 => {
+            let second = cols.pop()?;
+            let first = cols.pop()?;
+            // Exactly one column must be a point equality prefix (or if both are
+            // equalities, prefer the first), and the other must have a closed
+            // inclusive `[low, high]` range (to exclude NULLs cleanly).
+            if let (Some(prefix_val), Some(low), Some(high)) = (
+                first.exact_eq.clone(),
+                second.low.clone(),
+                second.high.clone(),
+            ) {
+                Some(SubtreeFilterShape::PrefixAndRange {
+                    prefix_col: first.col,
+                    prefix_val,
+                    range_col: second.col,
+                    low,
+                    high,
+                })
+            } else if let (Some(prefix_val), Some(low), Some(high)) =
+                (second.exact_eq, first.low, first.high)
+            {
+                Some(SubtreeFilterShape::PrefixAndRange {
+                    prefix_col: second.col,
+                    prefix_val,
+                    range_col: first.col,
+                    low,
+                    high,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn declared_col_matches_bound_family(data_type: &str, value: &Value) -> bool {
@@ -5157,7 +5358,8 @@ fn extract_subtree_inclusive_range(
 /// Opt-in SQL execution of ungrouped range numeric aggregates (`COUNT(*)`,
 /// `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`) over an
 /// EXISTING covering paged BTREE index using the pure in-RAM adjunct subtree
-/// summary (`B-74b`).
+/// summary (`B-74b` / `B-74c`: supports both `WHERE r BETWEEN lo AND hi` and
+/// compound `WHERE k = ? AND v BETWEEN lo AND hi`).
 ///
 /// Strictly **default-OFF** (`REDDB_BTREE_SUBTREE_SUMMARY=1` opt-in). Never
 /// creates indexes, never writes to disk, and fails closed to stock SQL
@@ -5170,8 +5372,12 @@ fn try_execute_btree_subtree_range_agg(
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<Option<UnifiedResult>> {
     use crate::runtime::paged_btree_index::{
-        as_slices, btree_subtree_summary_enabled, encode_prefix_between_bounds,
-        subtree_summary::{NumericOrderedValue, SubtreeSummaryConfig},
+        as_slices, btree_subtree_summary_enabled, encode_compound_prefix_range_bounds,
+        encode_prefix_between_bounds,
+        subtree_summary::{
+            record_subtree_fallback, NumericOrderedValue, SubtreeFallbackReason,
+            SubtreeSummaryConfig,
+        },
         SubtreeRangeAggRequest,
     };
     use reddb_rql::ast::TableSource;
@@ -5218,32 +5424,78 @@ fn try_execute_btree_subtree_range_agg(
         return Ok(None);
     }
 
-    let Some((range_col, Some(low_val), Some(high_val))) =
-        extract_subtree_inclusive_range(&filter, table_name, table_alias)
-    else {
+    let Some(filter_shape) = extract_subtree_filter_shape(&filter, table_name, table_alias) else {
         return Ok(None);
     };
-    let Some(range_decl) = contract
-        .declared_columns
-        .iter()
-        .find(|col| col.name == range_col)
-    else {
-        return Ok(None);
+
+    let (prefix_col_opt, range_col, lower_owned, upper_owned) = match filter_shape {
+        SubtreeFilterShape::SingleRange { col, low, high } => {
+            let Some(decl) = contract.declared_columns.iter().find(|c| c.name == col) else {
+                return Ok(None);
+            };
+            if !declared_col_matches_bound_family(&decl.data_type, &low)
+                || !declared_col_matches_bound_family(&decl.data_type, &high)
+            {
+                return Ok(None);
+            }
+            let (Some(low_key), Some(high_key)) = (
+                reddb_types::value_to_canonical_key(&low),
+                reddb_types::value_to_canonical_key(&high),
+            ) else {
+                return Ok(None);
+            };
+            if low_key.family() != high_key.family() || low_key > high_key {
+                return Ok(None);
+            }
+            let Some((lo, hi)) = encode_prefix_between_bounds(Some(&low), Some(&high)) else {
+                return Ok(None);
+            };
+            (None, col, lo, hi)
+        }
+        SubtreeFilterShape::PrefixAndRange {
+            prefix_col,
+            prefix_val,
+            range_col,
+            low,
+            high,
+        } => {
+            let Some(prefix_decl) = contract
+                .declared_columns
+                .iter()
+                .find(|c| c.name == prefix_col)
+            else {
+                return Ok(None);
+            };
+            let Some(range_decl) = contract
+                .declared_columns
+                .iter()
+                .find(|c| c.name == range_col)
+            else {
+                return Ok(None);
+            };
+            if !declared_col_matches_bound_family(&prefix_decl.data_type, &prefix_val)
+                || !declared_col_matches_bound_family(&range_decl.data_type, &low)
+                || !declared_col_matches_bound_family(&range_decl.data_type, &high)
+            {
+                return Ok(None);
+            }
+            let (Some(low_key), Some(high_key)) = (
+                reddb_types::value_to_canonical_key(&low),
+                reddb_types::value_to_canonical_key(&high),
+            ) else {
+                return Ok(None);
+            };
+            if low_key.family() != high_key.family() || low_key > high_key {
+                return Ok(None);
+            }
+            let Some((lo, hi)) =
+                encode_compound_prefix_range_bounds(&prefix_val, Some(&low), Some(&high))
+            else {
+                return Ok(None);
+            };
+            (Some(prefix_col), range_col, lo, hi)
+        }
     };
-    if !declared_col_matches_bound_family(&range_decl.data_type, &low_val)
-        || !declared_col_matches_bound_family(&range_decl.data_type, &high_val)
-    {
-        return Ok(None);
-    }
-    let (Some(low_key), Some(high_key)) = (
-        reddb_types::value_to_canonical_key(&low_val),
-        reddb_types::value_to_canonical_key(&high_val),
-    ) else {
-        return Ok(None);
-    };
-    if low_key.family() != high_key.family() || low_key > high_key {
-        return Ok(None);
-    }
 
     let projections = effective_table_projections(query);
     if projections.is_empty() {
@@ -5328,15 +5580,19 @@ fn try_execute_btree_subtree_range_agg(
         return Ok(None);
     };
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    if rt.current_xid().is_some()
+        || rt.inner.transaction_state.has_active_transactions()
+        || index_store.indexed_mutation_active_for(table_name)
+    {
+        record_subtree_fallback(SubtreeFallbackReason::ActiveTransaction);
+        return Ok(None);
+    }
     if rt.is_rls_enabled(table_name)
         || rt
             .collection_moderate_policy(table_name)
             .is_some_and(|p| p.sync_gate)
         || rt.vcs_is_versioned(table_name).unwrap_or(true)
-        || rt.current_xid().is_some()
-        || rt.inner.transaction_state.has_active_transactions()
         || !super::runtime_indexes_queryable(table_name, index_store)
-        || index_store.indexed_mutation_active_for(table_name)
         || !index_store
             .await_insert_publications(table_name, snapshot.as_ref().map(|ctx| &ctx.snapshot))
         || snapshot.as_ref().is_some_and(|ctx| {
@@ -5357,15 +5613,11 @@ fn try_execute_btree_subtree_range_agg(
         return Ok(None);
     }
 
-    let Some((lower_owned, upper_owned)) =
-        encode_prefix_between_bounds(Some(&low_val), Some(&high_val))
-    else {
-        return Ok(None);
-    };
     let agg_col_name = agg_col.as_deref().unwrap_or(range_col.as_str());
     let req = SubtreeRangeAggRequest {
         table: table_name,
         index_name: None,
+        prefix_col: prefix_col_opt.as_deref(),
         range_col: Some(range_col.as_str()),
         agg_col: agg_col_name,
         lower: as_slices(&lower_owned),
@@ -5404,6 +5656,7 @@ fn try_execute_btree_subtree_range_agg(
     let mut values = vec![Value::Null; output_schema.len()];
     for ((_, kind), &slot) in outputs.iter().zip(output_slots.iter()) {
         values[slot] = match kind {
+            SubtreeAggOutputKind::GroupKey => Value::Null,
             SubtreeAggOutputKind::CountStar => Value::Integer(res.summary.count as i64),
             SubtreeAggOutputKind::CountCol => Value::Integer(res.summary.non_null_count as i64),
             SubtreeAggOutputKind::Sum => {
@@ -5428,6 +5681,375 @@ fn try_execute_btree_subtree_range_agg(
     Ok(Some(UnifiedResult {
         columns: outputs.into_iter().map(|(name, _)| name).collect(),
         records: vec![UnifiedRecord::with_schema(output_schema, values)],
+        stats: Default::default(),
+        pre_serialized_json: None,
+    }))
+}
+
+/// Opt-in SQL execution of grouped `GROUP BY k` numeric aggregates (with
+/// optional `WHERE v BETWEEN lo AND hi`, `ORDER BY k [ASC|DESC]`, `LIMIT`, and
+/// `OFFSET`) over an EXISTING covering `(k, v)` paged BTREE index using the
+/// pure in-RAM adjunct subtree summary (`B-74c`).
+///
+/// Strictly **default-OFF** (`REDDB_BTREE_SUBTREE_SUMMARY=1` opt-in). Never
+/// creates indexes, never writes to disk, skips interior leaves of large groups
+/// while cleanly bypassing `<= 2`-leaf small groups, and fails closed to stock
+/// SQL execution on any unsupported shape or safety gate.
+fn try_execute_btree_subtree_grouped_agg(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &IndexStore,
+    exists: Option<&ExistsEvaluator<'_>>,
+) -> RedDBResult<Option<UnifiedResult>> {
+    use crate::runtime::paged_btree_index::{
+        btree_subtree_summary_enabled, encode_single_bound,
+        subtree_summary::{
+            record_subtree_fallback, NumericOrderedValue, SubtreeFallbackReason,
+            SubtreeSummaryConfig,
+        },
+        SubtreeGroupedAggRequest,
+    };
+    use reddb_rql::ast::TableSource;
+
+    if !btree_subtree_summary_enabled() {
+        return Ok(None);
+    }
+    if exists.is_some()
+        || !matches!(query.source, None | Some(TableSource::Name(_)))
+        || query.as_of.is_some()
+        || query.expand.is_some()
+        || query.sessionize.is_some()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || !query.grouping_sets.is_empty()
+        || query.limit_param.is_some()
+        || query.offset_param.is_some()
+        || effective_table_having_filter(query).is_some()
+        || crate::runtime::function_budget::stored_function_active()
+    {
+        return Ok(None);
+    }
+
+    let group_exprs = effective_table_group_by_exprs(query);
+    if group_exprs.len() != 1 {
+        return Ok(None);
+    }
+    let table_name = query.table.as_str();
+    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+    let group_col = match &group_exprs[0] {
+        Expr::Column {
+            field: FieldRef::TableColumn { table, column },
+            ..
+        } if table.is_empty() || table == table_name || table == table_alias => column.clone(),
+        _ => return Ok(None),
+    };
+
+    let Some(contract) = db.collection_contract(table_name) else {
+        return Ok(None);
+    };
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || contract.declared_columns.is_empty()
+        || contract
+            .declared_columns
+            .iter()
+            .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
+        || !contract
+            .declared_columns
+            .iter()
+            .any(|col| col.name == group_col)
+    {
+        return Ok(None);
+    }
+
+    // Optional `WHERE v BETWEEN lo AND hi` on column 1 of `(k, v)`.
+    let (range_col_opt, v_range_owned): (Option<String>, Option<(Vec<u8>, Vec<u8>)>) =
+        if let Some(filter) = super::bound_table_filter(db, query) {
+            let Some((r_col, Some(low_val), Some(high_val))) =
+                extract_subtree_inclusive_range(&filter, table_name, table_alias)
+            else {
+                return Ok(None);
+            };
+            if r_col == group_col {
+                return Ok(None);
+            }
+            let Some(range_decl) = contract.declared_columns.iter().find(|c| c.name == r_col)
+            else {
+                return Ok(None);
+            };
+            if !declared_col_matches_bound_family(&range_decl.data_type, &low_val)
+                || !declared_col_matches_bound_family(&range_decl.data_type, &high_val)
+            {
+                return Ok(None);
+            }
+            let (Some(low_key), Some(high_key)) = (
+                reddb_types::value_to_canonical_key(&low_val),
+                reddb_types::value_to_canonical_key(&high_val),
+            ) else {
+                return Ok(None);
+            };
+            if low_key.family() != high_key.family() || low_key > high_key {
+                return Ok(None);
+            }
+            let (Some(lo_bytes), Some(hi_bytes)) = (
+                encode_single_bound(&low_val),
+                encode_single_bound(&high_val),
+            ) else {
+                return Ok(None);
+            };
+            (Some(r_col), Some((lo_bytes, hi_bytes)))
+        } else {
+            (None, None)
+        };
+
+    let projections = effective_table_projections(query);
+    if projections.is_empty() {
+        return Ok(None);
+    }
+    let mut outputs: Vec<(String, SubtreeAggOutputKind)> = Vec::with_capacity(projections.len());
+    let mut agg_col: Option<String> = None;
+    let mut group_aliases: Vec<String> = Vec::new();
+    let mut saw_agg = false;
+    let mut need_sum = false;
+    let mut need_extremes = false;
+
+    for projection in &projections {
+        if projection_matches_group_col(projection, &group_col) {
+            let out_name = projection_name(projection);
+            group_aliases.push(out_name.clone());
+            outputs.push((out_name, SubtreeAggOutputKind::GroupKey));
+            continue;
+        }
+        let Projection::Function(func, args) = projection else {
+            return Ok(None);
+        };
+        if aggregate_filter_projection(args).is_some() {
+            return Ok(None);
+        }
+        let func_name = base_function_name(func);
+        let Some(col_key) = aggregate_argument_key(args) else {
+            return Ok(None);
+        };
+        let output_name = aggregate_output_name(projection, func_name, &col_key);
+        let kind = match func_name {
+            "COUNT" if projection_is_count_star(args) => SubtreeAggOutputKind::CountStar,
+            "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => {
+                let Some((field, col_name)) = projection_simple_field_arg(args) else {
+                    return Ok(None);
+                };
+                if let FieldRef::TableColumn { table, .. } = &field {
+                    if !table.is_empty() && table != table_name && table != table_alias {
+                        return Ok(None);
+                    }
+                }
+                if !contract
+                    .declared_columns
+                    .iter()
+                    .any(|col| col.name == col_name)
+                {
+                    return Ok(None);
+                }
+                if let Some(existing) = agg_col.as_deref() {
+                    if existing != col_name {
+                        return Ok(None);
+                    }
+                } else {
+                    agg_col = Some(col_name);
+                }
+                match func_name {
+                    "COUNT" => SubtreeAggOutputKind::CountCol,
+                    "SUM" => {
+                        need_sum = true;
+                        SubtreeAggOutputKind::Sum
+                    }
+                    "AVG" => {
+                        need_sum = true;
+                        SubtreeAggOutputKind::Avg
+                    }
+                    "MIN" => {
+                        need_extremes = true;
+                        SubtreeAggOutputKind::Min
+                    }
+                    "MAX" => {
+                        need_extremes = true;
+                        SubtreeAggOutputKind::Max
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        saw_agg = true;
+        outputs.push((output_name, kind));
+    }
+    if !saw_agg {
+        return Ok(None);
+    }
+
+    // Validate optional `ORDER BY` (empty or single clause on `group_col` / alias).
+    let (ascending, nulls_first) = if query.order_by.is_empty() {
+        (true, true)
+    } else if query.order_by.len() == 1 {
+        let clause = &query.order_by[0];
+        let matches_group = match &clause.expr {
+            Some(Expr::Column {
+                field: FieldRef::TableColumn { table, column },
+                ..
+            }) => {
+                (table.is_empty() || table == table_name || table == table_alias)
+                    && (column == &group_col
+                        || (table.is_empty() && group_aliases.iter().any(|a| a == column)))
+            }
+            None => match &clause.field {
+                FieldRef::TableColumn { table, column } => {
+                    (table.is_empty() || table == table_name || table == table_alias)
+                        && (column == &group_col
+                            || (table.is_empty() && group_aliases.iter().any(|a| a == column)))
+                }
+                _ => false,
+            },
+            Some(_) => false,
+        };
+        if !matches_group {
+            return Ok(None);
+        }
+        (clause.ascending, clause.nulls_first)
+    } else {
+        return Ok(None);
+    };
+
+    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
+    // VCS versioning, AS OF, SSI read-set tracking, active transactions, or
+    // concurrent writers.
+    if crate::runtime::masking::active_table_has_masking(table_name)
+        || db.collection_has_timed_visibility(table_name)
+    {
+        return Ok(None);
+    }
+    let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) else {
+        return Ok(None);
+    };
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    if rt.current_xid().is_some()
+        || rt.inner.transaction_state.has_active_transactions()
+        || index_store.indexed_mutation_active_for(table_name)
+    {
+        record_subtree_fallback(SubtreeFallbackReason::ActiveTransaction);
+        return Ok(None);
+    }
+    if rt.is_rls_enabled(table_name)
+        || rt
+            .collection_moderate_policy(table_name)
+            .is_some_and(|p| p.sync_gate)
+        || rt.vcs_is_versioned(table_name).unwrap_or(true)
+        || !super::runtime_indexes_queryable(table_name, index_store)
+        || !index_store
+            .await_insert_publications(table_name, snapshot.as_ref().map(|ctx| &ctx.snapshot))
+        || snapshot.as_ref().is_some_and(|ctx| {
+            ctx.branch.is_some()
+                || ctx.serializable_reader.is_some()
+                || !ctx.own_xids.is_empty()
+                || ctx
+                    .manager
+                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
+                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
+                    ctx, table_name,
+                )
+                || ctx
+                    .manager
+                    .real_writer_of_began_after(&ctx.snapshot, table_name)
+        })
+    {
+        return Ok(None);
+    }
+
+    let max_groups = crate::runtime::materialization_limit::max_materialized_rows(db)?;
+    let offset = query.offset.map(|o| o as usize).unwrap_or(0);
+    let limit = query.limit.map(|l| l as usize);
+    let agg_col_name = agg_col
+        .as_deref()
+        .or(range_col_opt.as_deref())
+        .unwrap_or(group_col.as_str());
+    let v_range_slices = v_range_owned
+        .as_ref()
+        .map(|(lo, hi)| (lo.as_slice(), hi.as_slice()));
+
+    let req = SubtreeGroupedAggRequest {
+        table: table_name,
+        group_col: group_col.as_str(),
+        range_col: range_col_opt.as_deref(),
+        v_range: v_range_slices,
+        agg_col: agg_col_name,
+        ascending,
+        nulls_first,
+        offset,
+        limit,
+        max_groups,
+        need_extremes,
+        need_sum,
+        config: SubtreeSummaryConfig::default(),
+    };
+
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+
+    let Ok(res) = index_store.paged_btree_subtree_grouped_agg(&rt, &req, &cancel)? else {
+        return Ok(None);
+    };
+    if !res.telemetry.used_summary {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    crate::runtime::paged_btree_index::record_last_subtree_agg_telemetry(res.telemetry);
+
+    let mut schema_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(outputs.len());
+    let mut output_slots: Vec<usize> = Vec::with_capacity(outputs.len());
+    for (name, _) in &outputs {
+        if let Some(pos) = schema_names
+            .iter()
+            .position(|existing| existing.as_ref() == name.as_str())
+        {
+            output_slots.push(pos);
+        } else {
+            output_slots.push(schema_names.len());
+            schema_names.push(std::sync::Arc::from(name.as_str()));
+        }
+    }
+    let output_schema = std::sync::Arc::new(schema_names);
+    let schema_len = output_schema.len();
+
+    let records = res
+        .groups
+        .into_iter()
+        .map(|(group_val, summary)| {
+            let mut values = vec![Value::Null; schema_len];
+            for ((_, kind), &slot) in outputs.iter().zip(output_slots.iter()) {
+                values[slot] = match kind {
+                    SubtreeAggOutputKind::GroupKey => group_val.clone(),
+                    SubtreeAggOutputKind::CountStar => Value::Integer(summary.count as i64),
+                    SubtreeAggOutputKind::CountCol => Value::Integer(summary.non_null_count as i64),
+                    SubtreeAggOutputKind::Sum => {
+                        if summary.non_null_count == 0 {
+                            Value::Null
+                        } else {
+                            summary.sum.to_value()
+                        }
+                    }
+                    SubtreeAggOutputKind::Avg => summary.avg().map_or(Value::Null, Value::Float),
+                    SubtreeAggOutputKind::Min => summary
+                        .min
+                        .map_or(Value::Null, NumericOrderedValue::to_value),
+                    SubtreeAggOutputKind::Max => summary
+                        .max
+                        .map_or(Value::Null, NumericOrderedValue::to_value),
+                };
+            }
+            UnifiedRecord::with_schema(std::sync::Arc::clone(&output_schema), values)
+        })
+        .collect();
+
+    Ok(Some(UnifiedResult {
+        columns: outputs.into_iter().map(|(name, _)| name).collect(),
+        records,
         stats: Default::default(),
         pre_serialized_json: None,
     }))
@@ -11030,5 +11652,477 @@ mod b74b_subtree_range_agg_tests {
             stats_json["hits"].as_u64().unwrap_or(0) >= 6,
             "expected adaptive_moving_window_state hits >= 6, got {stats_json}"
         );
+    }
+
+    fn snapshot_all_rows(rt: &RedDBRuntime, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
+        let res = rt.execute_query(sql).expect(sql);
+        let cols: Vec<String> = res
+            .result
+            .columns
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let rows: Vec<Vec<Value>> = res
+            .result
+            .records
+            .iter()
+            .map(|rec| {
+                res.result
+                    .columns
+                    .iter()
+                    .map(|c| rec.get(c).cloned().unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect();
+        (cols, rows)
+    }
+
+    #[test]
+    fn b74c_prefix_range_and_grouped_subtree_agg_parity_and_observability() {
+        let _lock = subtree_summary_agg_override_lock();
+        if std::env::var_os("REDDB_BTREE_SUBTREE_SUMMARY").is_none() {
+            assert!(
+                !btree_subtree_summary_enabled(),
+                "B-74c subtree summary SQL wiring must remain default-OFF"
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b74c_grouped.rdb");
+
+        // Build a mixed-size grouped dataset over an existing covering `(k, v)` BTREE:
+        // - k = 10: 2,400 rows (spans ~5 leaves at span_capacity=512 -> skips interior leaves!)
+        // - k = 20: 15 rows (small group <= 2 leaves -> clean SmallGroup bypass!)
+        // - k = 30: 2,400 rows (spans ~5 leaves, includes NULL `v` rows!)
+        // - k = 40: 2,200 rows (spans ~5 leaves!)
+        // - k = NULL: 20 rows (tests NULLS FIRST / NULLS LAST parity!)
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query("CREATE TABLE grp_sales (id INTEGER, gk INTEGER, v INTEGER)")
+                .expect("create table");
+            rt.execute_query("CREATE INDEX idx_grp_kv ON grp_sales (gk, v) USING BTREE")
+                .expect("create covering btree");
+
+            let mut id = 1i64;
+            let insert_group = |rt: &RedDBRuntime, k_sql: &str, count: i64, id_ref: &mut i64| {
+                let mut batch = Vec::with_capacity(200);
+                for j in 0..count {
+                    let v_sql = if j % 23 == 0 {
+                        "NULL".to_string()
+                    } else {
+                        ((j * 17) % 1000).to_string()
+                    };
+                    batch.push(format!("({}, {k_sql}, {v_sql})", *id_ref));
+                    *id_ref += 1;
+                    if batch.len() == 200 {
+                        rt.execute_query(&format!(
+                            "INSERT INTO grp_sales (id, gk, v) VALUES {}",
+                            batch.join(",")
+                        ))
+                        .expect("batch insert");
+                        batch.clear();
+                    }
+                }
+                if !batch.is_empty() {
+                    rt.execute_query(&format!(
+                        "INSERT INTO grp_sales (id, gk, v) VALUES {}",
+                        batch.join(",")
+                    ))
+                    .expect("final batch insert");
+                }
+            };
+
+            insert_group(&rt, "10", 2_400, &mut id);
+            insert_group(&rt, "20", 15, &mut id);
+            insert_group(&rt, "30", 2_400, &mut id);
+            insert_group(&rt, "40", 2_200, &mut id);
+            insert_group(&rt, "NULL", 20, &mut id);
+            rt.checkpoint().expect("checkpoint");
+        }
+
+        let disk_before = rdb_file_fingerprint(&db_path);
+
+        let queries = [
+            // 0. Large-group prefix-range (`WHERE gk = 10 AND v BETWEEN 50 AND 950`)
+            (
+                "SELECT COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) \
+                 FROM grp_sales WHERE gk = 10 AND v BETWEEN 50 AND 950",
+                true,
+                false,
+            ),
+            // 1. Reversed predicate order (`WHERE v >= 50 AND v <= 950 AND gk = 30`)
+            (
+                "SELECT COUNT(*), SUM(v), MIN(v), MAX(v) \
+                 FROM grp_sales WHERE v >= 50 AND v <= 950 AND gk = 30",
+                true,
+                false,
+            ),
+            // 2. Small-group prefix-range (`gk = 20` has only 15 rows -> SmallGroup fallback!)
+            (
+                "SELECT COUNT(*), SUM(v), MIN(v), MAX(v) \
+                 FROM grp_sales WHERE gk = 20 AND v BETWEEN 0 AND 1000",
+                false,
+                false,
+            ),
+            // 3. Multi-group `GROUP BY gk ORDER BY gk ASC` (mixed large + small + NULL groups)
+            (
+                "SELECT gk, COUNT(*), COUNT(v), SUM(v), AVG(v), MIN(v), MAX(v) \
+                 FROM grp_sales GROUP BY gk ORDER BY gk ASC",
+                true,
+                true,
+            ),
+            // 4. Multi-group with `WHERE v BETWEEN 100 AND 900` + `ORDER BY gk ASC LIMIT 2 OFFSET 1`
+            (
+                "SELECT gk AS grp, COUNT(*), SUM(v), MIN(v), MAX(v) \
+                 FROM grp_sales WHERE v BETWEEN 100 AND 900 GROUP BY gk ORDER BY grp ASC LIMIT 2 OFFSET 1",
+                true,
+                true,
+            ),
+            // 5. Multi-group `ORDER BY gk DESC LIMIT 3 OFFSET 1`
+            (
+                "SELECT gk, COUNT(*), SUM(v), AVG(v) \
+                 FROM grp_sales GROUP BY gk ORDER BY gk DESC LIMIT 3 OFFSET 1",
+                true,
+                true,
+            ),
+            // 6. Multi-group `ORDER BY gk ASC NULLS FIRST LIMIT 2`
+            (
+                "SELECT gk, COUNT(*), SUM(v) \
+                 FROM grp_sales GROUP BY gk ORDER BY gk ASC NULLS FIRST LIMIT 2",
+                true,
+                true,
+            ),
+        ];
+
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+
+            // Default-OFF baselines: zero summary engagement.
+            let mut baselines = Vec::with_capacity(queries.len());
+            let stats_before_off = rt.paged_btree_subtree_summary_stats();
+            {
+                let _off = ScopedSubtreeSummaryAggOverride::force(false);
+                for (sql, _, _) in queries {
+                    let _ = take_last_subtree_agg_telemetry();
+                    baselines.push(snapshot_all_rows(&rt, sql));
+                    assert!(
+                        take_last_subtree_agg_telemetry().is_none(),
+                        "default-OFF must never engage subtree summary: {sql}"
+                    );
+                }
+            }
+            assert_eq!(
+                rt.paged_btree_subtree_summary_stats(),
+                stats_before_off,
+                "default-OFF must not mutate subtree summary counters"
+            );
+            assert!(
+                !rt.paged_btree_has_subtree_summary("grp_sales", "idx_grp_kv"),
+                "default-OFF must not attach in-RAM subtree summary"
+            );
+
+            // Opt-in ON: verify exact parity, interior leaf skips, SmallGroup bypass, and counters.
+            let stats_before_on = rt.paged_btree_subtree_summary_stats();
+            {
+                let _on = ScopedSubtreeSummaryAggOverride::force(true);
+                for (idx, (sql, expect_summary, _is_grouped)) in queries.iter().enumerate() {
+                    let _ = take_last_subtree_agg_telemetry();
+                    let got = snapshot_all_rows(&rt, sql);
+                    assert_eq!(
+                        got, baselines[idx],
+                        "bit-for-bit parity mismatch for: {sql}"
+                    );
+                    let telem = take_last_subtree_agg_telemetry();
+                    if *expect_summary {
+                        let t = telem.unwrap_or_else(|| {
+                            panic!("expected subtree summary telemetry for: {sql}")
+                        });
+                        assert!(t.used_summary, "summary must be used for: {sql}");
+                        assert!(
+                            t.leaves_skipped > 0,
+                            "large group must skip interior leaves: {t:?} ({sql})"
+                        );
+                    } else {
+                        assert!(
+                            telem.is_none(),
+                            "small <=2-leaf group must fall back via SmallGroup: {sql}"
+                        );
+                    }
+                }
+            }
+
+            let stats_after_on = rt.paged_btree_subtree_summary_stats();
+            assert!(
+                stats_after_on.hits - stats_before_on.hits >= 6,
+                "expected >= 6 hits, got delta={}",
+                stats_after_on.hits - stats_before_on.hits
+            );
+            assert!(
+                stats_after_on.prefix_range_hits - stats_before_on.prefix_range_hits >= 2,
+                "expected >= 2 prefix_range_hits, got delta={}",
+                stats_after_on.prefix_range_hits - stats_before_on.prefix_range_hits
+            );
+            assert!(
+                stats_after_on.grouped_hits - stats_before_on.grouped_hits >= 4,
+                "expected >= 4 grouped_hits, got delta={}",
+                stats_after_on.grouped_hits - stats_before_on.grouped_hits
+            );
+            assert!(
+                stats_after_on.interior_leaves_skipped - stats_before_on.interior_leaves_skipped
+                    >= 15,
+                "expected >= 15 interior leaves skipped, got delta={}",
+                stats_after_on.interior_leaves_skipped - stats_before_on.interior_leaves_skipped
+            );
+            assert!(
+                stats_after_on.fallback_small_group - stats_before_on.fallback_small_group >= 1,
+                "small-group query must increment fallback_small_group counter"
+            );
+            let reasons = stats_after_on.fallbacks_by_reason();
+            assert_eq!(reasons.len(), 8);
+            assert_eq!(reasons[0].0, "small_group");
+        }
+
+        // Strict 0-byte `.rdb` disk diff after clean close.
+        let disk_after = rdb_file_fingerprint(&db_path);
+        assert_eq!(
+            disk_before, disk_after,
+            "pure in-RAM grouped subtree summary must write 0 bytes to the .rdb file"
+        );
+    }
+
+    #[test]
+    fn b74c_grouped_exact_i128_and_float_parity_live_mutations_and_safety_gates() {
+        let _lock = subtree_summary_agg_override_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b74c_exact_mut.rdb");
+
+        // 1. Exact > 2^53 i128 integer sums + Float(4.0) preservation + live mutations.
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query("CREATE TABLE big_int (id INTEGER, gk INTEGER, v INTEGER)")
+                .expect("create big_int");
+            rt.execute_query("CREATE INDEX idx_big_kv ON big_int (gk, v) USING BTREE")
+                .expect("create idx_big_kv");
+            rt.execute_query("CREATE TABLE flt_tbl (id INTEGER, gk INTEGER, v FLOAT)")
+                .expect("create flt_tbl");
+            rt.execute_query("CREATE INDEX idx_flt_kv ON flt_tbl (gk, v) USING BTREE")
+                .expect("create idx_flt_kv");
+
+            // Seed > 2^53 exact integers in group gk=1 (2,201 distinct (gk, v) keys -> >= 5 leaf spans)
+            // Row 1 carries 2^53 + 1 = 9_007_199_254_740_993 (odd, > 2^53 — f64 would corrupt it!),
+            // rows 2..=2201 carry 1..=2200 (sum = 2_421_100).
+            rt.execute_query("INSERT INTO big_int (id, gk, v) VALUES (1, 1, 9007199254740993)")
+                .expect("insert 2^53+1");
+            let mut id = 2i64;
+            let mut seq = 1i64;
+            for _ in 0..11 {
+                let vals: Vec<String> = (0..200)
+                    .map(|_| {
+                        let s = format!("({id}, 1, {seq})");
+                        id += 1;
+                        seq += 1;
+                        s
+                    })
+                    .collect();
+                rt.execute_query(&format!(
+                    "INSERT INTO big_int (id, gk, v) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert distinct gk=1");
+            }
+            // Group gk=2: 2,200 distinct keys -> >= 5 leaf spans
+            let mut seq2 = 1i64;
+            for _ in 0..11 {
+                let vals: Vec<String> = (0..200)
+                    .map(|_| {
+                        let s = format!("({id}, 2, {seq2})");
+                        id += 1;
+                        seq2 += 1;
+                        s
+                    })
+                    .collect();
+                rt.execute_query(&format!(
+                    "INSERT INTO big_int (id, gk, v) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert gk=2");
+            }
+
+            // Seed Float table: 2,200 rows in gk=1 with exact dyadic rationals
+            // (pair + 0.5) and (pair + 1.5) for pair in 0..1100 (> 1,100 distinct keys -> >= 5 spans)
+            // -> exact whole-number SUM = Float(1_211_100.0).
+            let mut fid = 1i64;
+            let mut idx_flt = 0i64;
+            for _ in 0..11 {
+                let vals: Vec<String> = (0..200)
+                    .map(|_| {
+                        let pair = idx_flt / 2;
+                        let v = if idx_flt % 2 == 0 {
+                            format!("{pair}.5")
+                        } else {
+                            format!("{}.5", pair + 1)
+                        };
+                        let s = format!("({fid}, 1, {v})");
+                        fid += 1;
+                        idx_flt += 1;
+                        s
+                    })
+                    .collect();
+                rt.execute_query(&format!(
+                    "INSERT INTO flt_tbl (id, gk, v) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert floats");
+            }
+            rt.checkpoint().expect("checkpoint");
+
+            let big_sql =
+                "SELECT gk, COUNT(*), SUM(v), MIN(v), MAX(v) FROM big_int GROUP BY gk ORDER BY gk ASC";
+            let flt_sql =
+                "SELECT gk, COUNT(*), SUM(v), MIN(v), MAX(v) FROM flt_tbl GROUP BY gk ORDER BY gk ASC";
+
+            let check_parity = |rt: &RedDBRuntime, sql: &str, label: &str| {
+                let expected = {
+                    let _off = ScopedSubtreeSummaryAggOverride::force(false);
+                    snapshot_all_rows(rt, sql)
+                };
+                let got = {
+                    let _on = ScopedSubtreeSummaryAggOverride::force(true);
+                    let _ = take_last_subtree_agg_telemetry();
+                    let rows = snapshot_all_rows(rt, sql);
+                    let telem = take_last_subtree_agg_telemetry()
+                        .unwrap_or_else(|| panic!("expected summary telemetry at {label}"));
+                    assert!(
+                        telem.used_summary && telem.leaves_skipped > 0,
+                        "expected interior leaf skips at {label}: {telem:?}"
+                    );
+                    rows
+                };
+                assert_eq!(got, expected, "parity mismatch at {label}");
+                got
+            };
+
+            let seq_sum: i64 = 2_200 * 2_201 / 2;
+            let big_rows = check_parity(&rt, big_sql, "initial big_int");
+            assert_eq!(
+                big_rows.1[0][2],
+                Value::Integer(9_007_199_254_740_993 + seq_sum),
+                "exact >2^53 odd i128 integer sum must not lose precision via f64"
+            );
+            let flt_rows = check_parity(&rt, flt_sql, "initial flt_tbl");
+            assert_eq!(
+                flt_rows.1[0][2],
+                Value::Float(1_211_100.0),
+                "float sum must remain Value::Float(1_211_100.0), never Integer"
+            );
+
+            // Live overlay INSERT, UPDATE, and extreme-value DELETE (including float delete!)
+            rt.execute_query("INSERT INTO big_int (id, gk, v) VALUES (99001, 1, 1)")
+                .expect("live insert +1");
+            rt.execute_query("DELETE FROM big_int WHERE id = 1")
+                .expect("delete MAX extreme 2^53+1");
+            rt.execute_query("UPDATE big_int SET v = 9007199254740995 WHERE id = 2")
+                .expect("update id=2 (was 1) to 2^53+3");
+            rt.execute_query("DELETE FROM flt_tbl WHERE id = 1")
+                .expect("delete float row 0.5 (triggers targeted leaf sum repair)");
+            rt.execute_query("INSERT INTO flt_tbl (id, gk, v) VALUES (99001, 1, 2.5)")
+                .expect("insert float row 2.5");
+
+            let big_after = check_parity(&rt, big_sql, "post-mutation big_int");
+            assert_eq!(
+                big_after.1[0][2],
+                Value::Integer(9_007_199_254_740_995 + seq_sum),
+                "exact >2^53 odd sum after live INSERT+DELETE+UPDATE"
+            );
+            let flt_after = check_parity(&rt, flt_sql, "post-mutation flt_tbl");
+            assert_eq!(flt_after.1[0][2], Value::Float(1_211_102.0));
+
+            // Active transaction must fail closed & increment `fallback_active_transaction`.
+            let before_tx_stats = rt.paged_btree_subtree_summary_stats();
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("INSERT INTO big_int (id, gk, v) VALUES (99999, 1, 500)")
+                .expect("tx insert");
+            {
+                let _on = ScopedSubtreeSummaryAggOverride::force(true);
+                let _ = take_last_subtree_agg_telemetry();
+                let in_tx = snapshot_all_rows(&rt, big_sql);
+                assert!(
+                    take_last_subtree_agg_telemetry().is_none(),
+                    "active transaction must fail closed"
+                );
+                assert_eq!(
+                    in_tx.1[0][2],
+                    Value::Integer(9_007_199_254_740_995 + seq_sum + 500),
+                    "in-tx grouped query must observe uncommitted write"
+                );
+            }
+            let after_tx_stats = rt.paged_btree_subtree_summary_stats();
+            assert!(
+                after_tx_stats.fallback_active_transaction
+                    > before_tx_stats.fallback_active_transaction,
+                "active tx must increment fallback_active_transaction counter"
+            );
+            rt.execute_query("ROLLBACK").expect("rollback");
+            check_parity(&rt, big_sql, "post-rollback big_int");
+
+            // Timed visibility (TTL) table must fail closed cleanly.
+            rt.execute_query(
+                "CREATE TABLE ttl_grp (id INTEGER, gk INTEGER, v INTEGER) WITH TTL 3600 s",
+            )
+            .expect("create ttl_grp");
+            rt.execute_query("CREATE INDEX idx_ttl_kv ON ttl_grp (gk, v) USING BTREE")
+                .expect("create idx_ttl_kv");
+            rt.execute_query("INSERT INTO ttl_grp (id, gk, v) VALUES (1, 1, 10), (2, 1, 20)")
+                .expect("insert ttl rows");
+            rt.flush().expect("flush ttl");
+            {
+                let _on = ScopedSubtreeSummaryAggOverride::force(true);
+                let _ = take_last_subtree_agg_telemetry();
+                let res = snapshot_all_rows(
+                    &rt,
+                    "SELECT gk, COUNT(*), SUM(v) FROM ttl_grp GROUP BY gk ORDER BY gk ASC",
+                );
+                assert!(
+                    take_last_subtree_agg_telemetry().is_none(),
+                    "TTL table must fail closed to stock scan"
+                );
+                assert_eq!(res.1[0][2], Value::Integer(30));
+            }
+            rt.checkpoint().expect("checkpoint after live mutations");
+        }
+
+        // Cold reopen parity after live mutations + checkpoint.
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            for sql in [
+                "SELECT gk, COUNT(*), SUM(v), MIN(v), MAX(v) FROM big_int GROUP BY gk ORDER BY gk ASC",
+                "SELECT gk, COUNT(*), SUM(v), MIN(v), MAX(v) FROM flt_tbl GROUP BY gk ORDER BY gk ASC",
+            ] {
+                let expected = {
+                    let _off = ScopedSubtreeSummaryAggOverride::force(false);
+                    snapshot_all_rows(&rt, sql)
+                };
+                let got = {
+                    let _on = ScopedSubtreeSummaryAggOverride::force(true);
+                    let _ = take_last_subtree_agg_telemetry();
+                    let rows = snapshot_all_rows(&rt, sql);
+                    assert!(
+                        take_last_subtree_agg_telemetry()
+                            .is_some_and(|t| t.used_summary && t.leaves_skipped > 0),
+                        "expected summary hit after cold reopen: {sql}"
+                    );
+                    rows
+                };
+                assert_eq!(got, expected, "cold reopen parity mismatch: {sql}");
+            }
+        }
     }
 }

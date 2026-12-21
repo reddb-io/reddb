@@ -19,6 +19,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::storage::unified::store::secondary_index::SECONDARY_KEY_BYTES_MAX;
 use crate::storage::{EntityId, StoreError};
@@ -26,7 +27,10 @@ use reddb_engine::storage::page_store::PageStore;
 use reddb_engine::storage::secondary_index_read::SecondaryIndexRead;
 use reddb_types::Value;
 
-use super::{decode_ordered_numeric_at, encoded_prefix_len, DecodedOrderedNumeric};
+use super::{
+    admits_a_key, decode_ordered_group_key, decode_ordered_numeric_at, encoded_prefix_len,
+    successor, DecodedOrderedNumeric,
+};
 
 /// Fixed circular delta ring capacity on `OverlayBtree` (~8 KiB per active index).
 pub(crate) const OVERLAY_DELTA_RING_CAPACITY: usize = 1_024;
@@ -456,10 +460,256 @@ pub(crate) struct SubtreeAggTelemetry {
     pub(crate) fallback_reason: Option<SubtreeFallbackReason>,
 }
 
+/// Lock-free process-wide observability counters for opt-in covering BTREE
+/// subtree aggregation (`B-74c`).
+pub struct SubtreeSummaryCounters {
+    pub hits: AtomicU64,
+    pub grouped_hits: AtomicU64,
+    pub prefix_range_hits: AtomicU64,
+    pub interior_leaves_skipped: AtomicU64,
+    pub boundary_leaves_visited: AtomicU64,
+    pub repaired_rows: AtomicU64,
+    pub repaired_extreme_leaves: AtomicU64,
+    pub fallback_small_group: AtomicU64,
+    pub fallback_generation_mismatch: AtomicU64,
+    pub fallback_ring_overflow: AtomicU64,
+    pub fallback_churn_gate: AtomicU64,
+    pub fallback_missing_base_prior: AtomicU64,
+    pub fallback_incomplete_coverage: AtomicU64,
+    pub fallback_unsupported_type_or_overflow: AtomicU64,
+    pub fallback_active_transaction: AtomicU64,
+}
+
+static SUBTREE_SUMMARY_COUNTERS: SubtreeSummaryCounters = SubtreeSummaryCounters {
+    hits: AtomicU64::new(0),
+    grouped_hits: AtomicU64::new(0),
+    prefix_range_hits: AtomicU64::new(0),
+    interior_leaves_skipped: AtomicU64::new(0),
+    boundary_leaves_visited: AtomicU64::new(0),
+    repaired_rows: AtomicU64::new(0),
+    repaired_extreme_leaves: AtomicU64::new(0),
+    fallback_small_group: AtomicU64::new(0),
+    fallback_generation_mismatch: AtomicU64::new(0),
+    fallback_ring_overflow: AtomicU64::new(0),
+    fallback_churn_gate: AtomicU64::new(0),
+    fallback_missing_base_prior: AtomicU64::new(0),
+    fallback_incomplete_coverage: AtomicU64::new(0),
+    fallback_unsupported_type_or_overflow: AtomicU64::new(0),
+    fallback_active_transaction: AtomicU64::new(0),
+};
+
+/// Point-in-time snapshot of process-wide covering BTREE subtree summary
+/// observability counters (`B-74c`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubtreeSummaryStatsSnapshot {
+    pub hits: u64,
+    pub grouped_hits: u64,
+    pub prefix_range_hits: u64,
+    pub interior_leaves_skipped: u64,
+    pub boundary_leaves_visited: u64,
+    pub repaired_rows: u64,
+    pub repaired_extreme_leaves: u64,
+    pub fallback_small_group: u64,
+    pub fallback_generation_mismatch: u64,
+    pub fallback_ring_overflow: u64,
+    pub fallback_churn_gate: u64,
+    pub fallback_missing_base_prior: u64,
+    pub fallback_incomplete_coverage: u64,
+    pub fallback_unsupported_type_or_overflow: u64,
+    pub fallback_active_transaction: u64,
+}
+
+impl SubtreeSummaryStatsSnapshot {
+    /// Returns all fallback counts keyed by stable reason name.
+    pub fn fallbacks_by_reason(&self) -> [(&'static str, u64); 8] {
+        [
+            (
+                SubtreeFallbackReason::SmallGroup.as_str(),
+                self.fallback_small_group,
+            ),
+            (
+                SubtreeFallbackReason::GenerationMismatch.as_str(),
+                self.fallback_generation_mismatch,
+            ),
+            (
+                SubtreeFallbackReason::RingOverflow.as_str(),
+                self.fallback_ring_overflow,
+            ),
+            (
+                SubtreeFallbackReason::ChurnGate.as_str(),
+                self.fallback_churn_gate,
+            ),
+            (
+                SubtreeFallbackReason::MissingBasePrior.as_str(),
+                self.fallback_missing_base_prior,
+            ),
+            (
+                SubtreeFallbackReason::IncompleteCoverage.as_str(),
+                self.fallback_incomplete_coverage,
+            ),
+            (
+                SubtreeFallbackReason::UnsupportedTypeOrOverflow.as_str(),
+                self.fallback_unsupported_type_or_overflow,
+            ),
+            (
+                SubtreeFallbackReason::ActiveTransaction.as_str(),
+                self.fallback_active_transaction,
+            ),
+        ]
+    }
+
+    pub fn total_fallbacks(&self) -> u64 {
+        self.fallback_small_group
+            + self.fallback_generation_mismatch
+            + self.fallback_ring_overflow
+            + self.fallback_churn_gate
+            + self.fallback_missing_base_prior
+            + self.fallback_incomplete_coverage
+            + self.fallback_unsupported_type_or_overflow
+            + self.fallback_active_transaction
+    }
+}
+
+/// Capture a lock-free snapshot of covering BTREE subtree summary counters.
+pub fn subtree_summary_stats() -> SubtreeSummaryStatsSnapshot {
+    SubtreeSummaryStatsSnapshot {
+        hits: SUBTREE_SUMMARY_COUNTERS.hits.load(Ordering::Relaxed),
+        grouped_hits: SUBTREE_SUMMARY_COUNTERS
+            .grouped_hits
+            .load(Ordering::Relaxed),
+        prefix_range_hits: SUBTREE_SUMMARY_COUNTERS
+            .prefix_range_hits
+            .load(Ordering::Relaxed),
+        interior_leaves_skipped: SUBTREE_SUMMARY_COUNTERS
+            .interior_leaves_skipped
+            .load(Ordering::Relaxed),
+        boundary_leaves_visited: SUBTREE_SUMMARY_COUNTERS
+            .boundary_leaves_visited
+            .load(Ordering::Relaxed),
+        repaired_rows: SUBTREE_SUMMARY_COUNTERS
+            .repaired_rows
+            .load(Ordering::Relaxed),
+        repaired_extreme_leaves: SUBTREE_SUMMARY_COUNTERS
+            .repaired_extreme_leaves
+            .load(Ordering::Relaxed),
+        fallback_small_group: SUBTREE_SUMMARY_COUNTERS
+            .fallback_small_group
+            .load(Ordering::Relaxed),
+        fallback_generation_mismatch: SUBTREE_SUMMARY_COUNTERS
+            .fallback_generation_mismatch
+            .load(Ordering::Relaxed),
+        fallback_ring_overflow: SUBTREE_SUMMARY_COUNTERS
+            .fallback_ring_overflow
+            .load(Ordering::Relaxed),
+        fallback_churn_gate: SUBTREE_SUMMARY_COUNTERS
+            .fallback_churn_gate
+            .load(Ordering::Relaxed),
+        fallback_missing_base_prior: SUBTREE_SUMMARY_COUNTERS
+            .fallback_missing_base_prior
+            .load(Ordering::Relaxed),
+        fallback_incomplete_coverage: SUBTREE_SUMMARY_COUNTERS
+            .fallback_incomplete_coverage
+            .load(Ordering::Relaxed),
+        fallback_unsupported_type_or_overflow: SUBTREE_SUMMARY_COUNTERS
+            .fallback_unsupported_type_or_overflow
+            .load(Ordering::Relaxed),
+        fallback_active_transaction: SUBTREE_SUMMARY_COUNTERS
+            .fallback_active_transaction
+            .load(Ordering::Relaxed),
+    }
+}
+
+#[inline]
+pub(crate) fn record_subtree_hit(
+    is_grouped: bool,
+    is_prefix_range: bool,
+    telemetry: &SubtreeAggTelemetry,
+) {
+    SUBTREE_SUMMARY_COUNTERS
+        .hits
+        .fetch_add(1, Ordering::Relaxed);
+    if is_grouped {
+        SUBTREE_SUMMARY_COUNTERS
+            .grouped_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if is_prefix_range {
+        SUBTREE_SUMMARY_COUNTERS
+            .prefix_range_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    SUBTREE_SUMMARY_COUNTERS
+        .interior_leaves_skipped
+        .fetch_add(telemetry.leaves_skipped as u64, Ordering::Relaxed);
+    SUBTREE_SUMMARY_COUNTERS
+        .boundary_leaves_visited
+        .fetch_add(telemetry.leaves_visited as u64, Ordering::Relaxed);
+    SUBTREE_SUMMARY_COUNTERS
+        .repaired_rows
+        .fetch_add(telemetry.repaired_rows as u64, Ordering::Relaxed);
+    SUBTREE_SUMMARY_COUNTERS
+        .repaired_extreme_leaves
+        .fetch_add(telemetry.repaired_extreme_leaves as u64, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_subtree_fallback(reason: SubtreeFallbackReason) {
+    match reason {
+        SubtreeFallbackReason::SmallGroup => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_small_group
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        SubtreeFallbackReason::GenerationMismatch => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_generation_mismatch
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        SubtreeFallbackReason::RingOverflow => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_ring_overflow
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        SubtreeFallbackReason::ChurnGate => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_churn_gate
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        SubtreeFallbackReason::MissingBasePrior => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_missing_base_prior
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        SubtreeFallbackReason::IncompleteCoverage => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_incomplete_coverage
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        SubtreeFallbackReason::UnsupportedTypeOrOverflow => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_unsupported_type_or_overflow
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        SubtreeFallbackReason::ActiveTransaction => {
+            SUBTREE_SUMMARY_COUNTERS
+                .fallback_active_transaction
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Result returned by a range aggregation over an existing covering paged BTREE.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SubtreeAggResult {
     pub(crate) summary: NumericSummaryCell,
+    pub(crate) telemetry: SubtreeAggTelemetry,
+}
+
+/// Result returned by a grouped `GROUP BY k` aggregation over an existing
+/// covering paged BTREE (`B-74c`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SubtreeGroupedResult {
+    pub(crate) groups: Vec<(Value, NumericSummaryCell)>,
     pub(crate) telemetry: SubtreeAggTelemetry,
 }
 
@@ -1262,6 +1512,464 @@ impl SubtreeSummaryTree {
             }
         }
         Ok(Some(acc))
+    }
+
+    /// Locate the smallest live ordered key satisfying `seek` across the
+    /// merged `(base_index - applied_overrides) U overlay_added` view by
+    /// walking monotonically partitioned leaf spans and skipping empty spans
+    /// in O(1) (`B-74c`).
+    fn next_live_key_ge<P: PageStore>(
+        &self,
+        index: &SecondaryIndexRead<P>,
+        seek: Bound<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let total_leaves = self.leaf_spans.len();
+        if total_leaves == 0 {
+            return Ok(None);
+        }
+        let start_span = match seek {
+            Bound::Unbounded => 0,
+            Bound::Included(lo) => self
+                .leaf_spans
+                .partition_point(|s| s.eff_last_key.as_slice() < lo),
+            Bound::Excluded(lo) => self
+                .leaf_spans
+                .partition_point(|s| s.eff_last_key.as_slice() <= lo),
+        };
+        let mut scratch = [0u8; SECONDARY_KEY_BYTES_MAX];
+        for span_idx in start_span..total_leaves {
+            let span = &self.leaf_spans[span_idx];
+            if span.summary.count == 0 {
+                continue;
+            }
+            // 1. Smallest live overlay key in this span satisfying `seek`.
+            let overlay_cand: Option<&[u8]> = if span.overlay_added.is_empty() {
+                None
+            } else {
+                match seek {
+                    Bound::Unbounded => span.overlay_added.keys().next().map(|(k, _)| k.as_slice()),
+                    Bound::Included(lo) => span
+                        .overlay_added
+                        .range((lo.to_vec(), EntityId::new(0))..)
+                        .next()
+                        .map(|((k, _), _)| k.as_slice()),
+                    Bound::Excluded(lo) => span
+                        .overlay_added
+                        .range((lo.to_vec(), EntityId::new(u64::MAX))..)
+                        .find(|((k, _), _)| k.as_slice() > lo)
+                        .map(|((k, _), _)| k.as_slice()),
+                }
+            };
+
+            // 2. Smallest live base key in this span satisfying `seek`.
+            let base_lo = match seek {
+                Bound::Unbounded => Bound::Included(span.base_first_key.as_slice()),
+                Bound::Included(lo) => {
+                    if lo > span.base_first_key.as_slice() {
+                        Bound::Included(lo)
+                    } else {
+                        Bound::Included(span.base_first_key.as_slice())
+                    }
+                }
+                Bound::Excluded(lo) => {
+                    if lo >= span.base_first_key.as_slice() {
+                        Bound::Excluded(lo)
+                    } else {
+                        Bound::Included(span.base_first_key.as_slice())
+                    }
+                }
+            };
+            let base_hi = Bound::Included(span.base_last_key.as_slice());
+            let mut base_cand: Option<Vec<u8>> = None;
+            if admits_a_key(base_lo, base_hi) {
+                let mut cursor = index.ordered_range(base_lo, base_hi)?;
+                while let Some((len, eid)) = cursor.next_posting(&mut scratch)? {
+                    let key = &scratch[..len];
+                    if let Some(ov) = overlay_cand {
+                        if key >= ov {
+                            break;
+                        }
+                    }
+                    if !self.applied_overrides.contains_key(&eid) {
+                        base_cand = Some(key.to_vec());
+                        break;
+                    }
+                }
+            }
+
+            match (base_cand, overlay_cand) {
+                (Some(b), Some(o)) => {
+                    return Ok(Some(if b.as_slice() <= o { b } else { o.to_vec() }));
+                }
+                (Some(b), None) => return Ok(Some(b)),
+                (None, Some(o)) => return Ok(Some(o.to_vec())),
+                (None, None) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Evaluate grouped `GROUP BY k` numeric aggregation (with optional
+    /// column-1 inclusive `v_range = Some((lo, hi))`, `ORDER BY k ASC/DESC`,
+    /// `NULLS FIRST/LAST`, `OFFSET`, and `LIMIT`) by skipping interior leaves
+    /// of large groups in `O(log L)` while cleanly bypassing `<= 2`-leaf small
+    /// groups via direct boundary scans (`B-74c`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_grouped<P: PageStore>(
+        &mut self,
+        index: &SecondaryIndexRead<P>,
+        v_range: Option<(&[u8], &[u8])>,
+        ascending: bool,
+        nulls_first: bool,
+        offset: usize,
+        limit: Option<usize>,
+        max_groups: usize,
+        need_extremes: bool,
+        need_sum: bool,
+        repaired_rows: usize,
+        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+    ) -> crate::RedDBResult<Result<SubtreeGroupedResult, SubtreeFallbackReason>> {
+        let total_leaves = self.leaf_spans.len();
+        if total_leaves == 0 {
+            return Ok(Ok(SubtreeGroupedResult {
+                groups: Vec::new(),
+                telemetry: SubtreeAggTelemetry {
+                    leaves_total: 0,
+                    repaired_rows,
+                    used_summary: false,
+                    fallback_reason: Some(SubtreeFallbackReason::SmallGroup),
+                    ..Default::default()
+                },
+            }));
+        }
+        if limit == Some(0) {
+            return Ok(Ok(SubtreeGroupedResult {
+                groups: Vec::new(),
+                telemetry: SubtreeAggTelemetry {
+                    leaves_total: total_leaves,
+                    repaired_rows,
+                    used_summary: true,
+                    fallback_reason: None,
+                    ..Default::default()
+                },
+            }));
+        }
+
+        // Verify non-NULL group-key family homogeneity in O(log L) (2 seeks):
+        // mixed non-NULL families fail closed so SQL ordering/equality stays exact.
+        let first_non_null = self
+            .next_live_key_ge(index, Bound::Included(&[1u8]))
+            .map_err(crate::RedDBError::from)?;
+        let first_non_null_tag = match first_non_null.as_ref().and_then(|k| k.first().copied()) {
+            None => None,
+            Some(tag @ (1 | 2 | 3 | 4 | 6)) => {
+                let has_later_family = self
+                    .next_live_key_ge(index, Bound::Included(&[tag + 1]))
+                    .map_err(crate::RedDBError::from)?
+                    .is_some();
+                if has_later_family {
+                    return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                }
+                Some(tag)
+            }
+            Some(_) => return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow)),
+        };
+
+        let effective_nulls_first = if ascending { nulls_first } else { !nulls_first };
+        let mut total_leaves_skipped = 0usize;
+        let mut total_leaves_visited = 0usize;
+        let mut total_repaired_extreme = 0usize;
+
+        // Helper closure: evaluate one group prefix `[g_bytes]` with optional `v_range`.
+        let eval_group = |tree: &mut Self,
+                          g_bytes: &[u8],
+                          next_g: Option<&[u8]>,
+                          skipped: &mut usize,
+                          visited: &mut usize,
+                          repaired_ext: &mut usize|
+         -> crate::RedDBResult<Option<NumericSummaryCell>> {
+            let res_opt = if let Some((v_lo, v_hi)) = v_range {
+                let mut lo_buf = Vec::with_capacity(g_bytes.len() + v_lo.len());
+                lo_buf.extend_from_slice(g_bytes);
+                lo_buf.extend_from_slice(v_lo);
+                let mut hi_raw = Vec::with_capacity(g_bytes.len() + v_hi.len());
+                hi_raw.extend_from_slice(g_bytes);
+                hi_raw.extend_from_slice(v_hi);
+                let hi_excl = successor(hi_raw);
+                tree.query_range(
+                    index,
+                    Bound::Included(lo_buf.as_slice()),
+                    hi_excl
+                        .as_deref()
+                        .map(Bound::Excluded)
+                        .unwrap_or(Bound::Unbounded),
+                    need_extremes,
+                    need_sum,
+                    0,
+                )
+                .map_err(crate::RedDBError::from)?
+            } else {
+                tree.query_range(
+                    index,
+                    Bound::Included(g_bytes),
+                    next_g.map(Bound::Excluded).unwrap_or(Bound::Unbounded),
+                    need_extremes,
+                    need_sum,
+                    0,
+                )
+                .map_err(crate::RedDBError::from)?
+            };
+            let Some(res) = res_opt else {
+                return Ok(None);
+            };
+            *skipped += res.telemetry.leaves_skipped;
+            *visited += res.telemetry.leaves_visited;
+            *repaired_ext += res.telemetry.repaired_extreme_leaves;
+            Ok(Some(res.summary))
+        };
+
+        // Check whether a NULL group (`tag == 0`) exists before iterating non-NULL groups.
+        let has_null_key = self
+            .next_live_key_ge(index, Bound::Included(&[0u8]))
+            .map_err(crate::RedDBError::from)?
+            .is_some_and(|k| k.first() == Some(&0));
+
+        let evaluate_null_group = |tree: &mut Self,
+                                   skipped: &mut usize,
+                                   visited: &mut usize,
+                                   repaired_ext: &mut usize|
+         -> crate::RedDBResult<
+            Result<Option<(Value, NumericSummaryCell)>, SubtreeFallbackReason>,
+        > {
+            if !has_null_key {
+                return Ok(Ok(None));
+            }
+            let Some(summary) =
+                eval_group(tree, &[0u8], Some(&[1u8]), skipped, visited, repaired_ext)?
+            else {
+                return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+            };
+            if summary.count == 0 {
+                Ok(Ok(None))
+            } else {
+                Ok(Ok(Some((Value::Null, summary))))
+            }
+        };
+
+        let mut results: Vec<(Value, NumericSummaryCell)>;
+
+        if ascending {
+            let target_groups = limit.map(|lim| offset.saturating_add(lim));
+            results = Vec::with_capacity(limit.unwrap_or(64).min(1024));
+            let mut groups_seen = 0usize;
+
+            if effective_nulls_first {
+                match evaluate_null_group(
+                    self,
+                    &mut total_leaves_skipped,
+                    &mut total_leaves_visited,
+                    &mut total_repaired_extreme,
+                )? {
+                    Ok(Some(ng)) => {
+                        groups_seen += 1;
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            groups_seen,
+                            max_groups,
+                        )?;
+                        if groups_seen > offset {
+                            results.push(ng);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            }
+
+            if let Some(fam) = first_non_null_tag {
+                let mut seek_key: Option<Vec<u8>> = Some(vec![fam]);
+                while target_groups.is_none_or(|t| groups_seen < t) {
+                    if cancel.is_active() {
+                        cancel.check()?;
+                    }
+                    let Some(ref seek_slice) = seek_key else {
+                        break;
+                    };
+                    let Some(first_key) = self
+                        .next_live_key_ge(index, Bound::Included(seek_slice.as_slice()))
+                        .map_err(crate::RedDBError::from)?
+                    else {
+                        break;
+                    };
+                    if first_key.first() != Some(&fam) {
+                        break;
+                    }
+                    let Some(prefix_len) = encoded_prefix_len(&first_key, 1) else {
+                        return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                    };
+                    let g_bytes = &first_key[..prefix_len];
+                    let next_g = successor(g_bytes.to_vec());
+
+                    // Fast O(log L) OFFSET skip when no `v_range` can filter a group empty.
+                    if v_range.is_none() && groups_seen < offset {
+                        groups_seen += 1;
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            groups_seen,
+                            max_groups,
+                        )?;
+                        seek_key = next_g;
+                        continue;
+                    }
+
+                    let Some(g_val) = decode_ordered_group_key(g_bytes) else {
+                        return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                    };
+                    let Some(summary) = eval_group(
+                        self,
+                        g_bytes,
+                        next_g.as_deref(),
+                        &mut total_leaves_skipped,
+                        &mut total_leaves_visited,
+                        &mut total_repaired_extreme,
+                    )?
+                    else {
+                        return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                    };
+                    if summary.count > 0 {
+                        groups_seen += 1;
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            groups_seen,
+                            max_groups,
+                        )?;
+                        if groups_seen > offset {
+                            results.push((g_val, summary));
+                        }
+                    }
+                    seek_key = next_g;
+                }
+            }
+
+            if !effective_nulls_first && target_groups.is_none_or(|t| groups_seen < t) {
+                match evaluate_null_group(
+                    self,
+                    &mut total_leaves_skipped,
+                    &mut total_leaves_visited,
+                    &mut total_repaired_extreme,
+                )? {
+                    Ok(Some(ng)) => {
+                        groups_seen += 1;
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            groups_seen,
+                            max_groups,
+                        )?;
+                        if groups_seen > offset {
+                            results.push(ng);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            }
+        } else {
+            // Descending `ORDER BY k DESC`: fold every group in O(log L), reverse,
+            // position NULL per `effective_nulls_first`, then apply `OFFSET`/`LIMIT`.
+            let mut non_null_groups: Vec<(Value, NumericSummaryCell)> = Vec::new();
+            if let Some(fam) = first_non_null_tag {
+                let mut seek_key: Option<Vec<u8>> = Some(vec![fam]);
+                while let Some(ref seek_slice) = seek_key {
+                    if cancel.is_active() {
+                        cancel.check()?;
+                    }
+                    let Some(first_key) = self
+                        .next_live_key_ge(index, Bound::Included(seek_slice.as_slice()))
+                        .map_err(crate::RedDBError::from)?
+                    else {
+                        break;
+                    };
+                    if first_key.first() != Some(&fam) {
+                        break;
+                    }
+                    let Some(prefix_len) = encoded_prefix_len(&first_key, 1) else {
+                        return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                    };
+                    let g_bytes = &first_key[..prefix_len];
+                    let next_g = successor(g_bytes.to_vec());
+                    let Some(g_val) = decode_ordered_group_key(g_bytes) else {
+                        return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                    };
+                    let Some(summary) = eval_group(
+                        self,
+                        g_bytes,
+                        next_g.as_deref(),
+                        &mut total_leaves_skipped,
+                        &mut total_leaves_visited,
+                        &mut total_repaired_extreme,
+                    )?
+                    else {
+                        return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                    };
+                    if summary.count > 0 {
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            non_null_groups.len() + 1,
+                            max_groups,
+                        )?;
+                        non_null_groups.push((g_val, summary));
+                    }
+                    seek_key = next_g;
+                }
+            }
+
+            let null_group = match evaluate_null_group(
+                self,
+                &mut total_leaves_skipped,
+                &mut total_leaves_visited,
+                &mut total_repaired_extreme,
+            )? {
+                Ok(ng) => ng,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let total_groups = non_null_groups.len() + usize::from(null_group.is_some());
+            crate::runtime::materialization_limit::check("aggregation", total_groups, max_groups)?;
+            non_null_groups.reverse();
+            results = Vec::with_capacity(total_groups);
+            if effective_nulls_first {
+                if let Some(ng) = null_group {
+                    results.push(ng);
+                }
+                results.extend(non_null_groups);
+            } else {
+                results.extend(non_null_groups);
+                if let Some(ng) = null_group {
+                    results.push(ng);
+                }
+            }
+            let start = offset.min(results.len());
+            let remaining = results.len() - start;
+            let take = limit.unwrap_or(remaining).min(remaining);
+            results.truncate(start + take);
+            if start > 0 {
+                results.drain(0..start);
+            }
+        }
+
+        let used_summary = total_leaves_skipped > 0;
+        let fallback_reason = (!used_summary).then_some(SubtreeFallbackReason::SmallGroup);
+        Ok(Ok(SubtreeGroupedResult {
+            groups: results,
+            telemetry: SubtreeAggTelemetry {
+                leaves_total: total_leaves,
+                leaves_visited: total_leaves_visited,
+                leaves_skipped: total_leaves_skipped,
+                repaired_rows,
+                repaired_extreme_leaves: total_repaired_extreme,
+                used_summary,
+                fallback_reason,
+            },
+        }))
     }
 }
 
