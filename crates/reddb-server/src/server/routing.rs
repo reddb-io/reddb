@@ -1320,6 +1320,353 @@ mod tests {
         (server, store)
     }
 
+    fn b108_http(
+        server: &RedDBServer,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind HTTP listener");
+        let address = listener.local_addr().expect("HTTP address");
+        let server = server.clone();
+        let task =
+            std::thread::spawn(move || server.serve_one_on(listener).expect("serve request"));
+        let mut stream = std::net::TcpStream::connect(address).expect("connect HTTP");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .expect("read timeout");
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).expect("send HTTP");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read HTTP");
+        task.join().expect("HTTP server thread");
+        let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("HTTP status");
+        (status, body.to_string())
+    }
+
+    #[test]
+    fn b108_tenant_ec_routes_fail_closed_over_http() {
+        use crate::auth::{AuthConfig, AuthStore, Role};
+
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE b108_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, balance FLOAT) PARTITION BY HASH (id) TENANT BY (tenant_id)")
+            .expect("tenant table");
+        runtime
+            .execute_query("CREATE TABLE b108_masked (id INTEGER PRIMARY KEY, amount INTEGER MASKED WITH DEFAULT)")
+            .expect("masked table");
+        runtime
+            .execute_query("CREATE TABLE b108_rls (id INTEGER PRIMARY KEY, amount FLOAT)")
+            .expect("RLS table");
+        runtime
+            .execute_query(
+                "CREATE POLICY b108_low_amount ON b108_rls FOR SELECT USING (amount < 10)",
+            )
+            .expect("RLS policy");
+        runtime
+            .execute_query("ALTER TABLE b108_rls ENABLE ROW LEVEL SECURITY")
+            .expect("enable RLS");
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for (tenant, username, role) in [
+            ("A", "reader", Role::Read),
+            ("A", "writer", Role::Write),
+            ("B", "owner", Role::Write),
+        ] {
+            auth.create_user_in_tenant(Some(tenant), username, "pw", role)
+                .expect("tenant user");
+        }
+        let reader = auth
+            .create_api_key_in_tenant(Some("A"), "reader", "r", Role::Read)
+            .expect("reader key")
+            .key;
+        let writer = auth
+            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
+            .expect("writer key")
+            .key;
+        let owner = auth
+            .create_api_key_in_tenant(Some("B"), "owner", "b", Role::Write)
+            .expect("owner key")
+            .key;
+        let server = RedDBServer::new(runtime.clone()).with_auth(auth);
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&owner),
+                "POST",
+                "/collections/b108_vault/rows",
+                r#"{"fields":{"id":1005,"tenant_id":"B","balance":54321}}"#,
+            )
+            .0,
+            200
+        );
+        let mut ids = Vec::new();
+        runtime
+            .db()
+            .store()
+            .get_collection("b108_vault")
+            .expect("vault collection")
+            .for_each_entity(|entity| {
+                ids.push(entity.id.raw());
+                true
+            });
+        let id = *ids.first().expect("tenant B row");
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&reader),
+                "GET",
+                &format!("/collections/b108_vault/entities/{id}"),
+                "",
+            )
+            .0,
+            404
+        );
+        for path in [
+            format!("/ec/b108_vault/balance/status?id={id}"),
+            format!("/v1/ops/ec/b108_vault/balance/status?id={id}"),
+        ] {
+            assert_eq!(b108_http(&server, Some(&reader), "GET", &path, "").0, 403);
+        }
+        for action in ["add", "sub", "set", "consolidate"] {
+            let path = format!("/ec/b108_vault/balance/{action}");
+            let body = format!(r#"{{"id":{id},"value":999}}"#);
+            assert_eq!(
+                b108_http(&server, Some(&writer), "POST", &path, &body).0,
+                403,
+                "{action} must not bypass tenant isolation"
+            );
+        }
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&writer),
+                "POST",
+                "/v1/ops/ec/b108_vault/balance/set",
+                &format!(r#"{{"id":{id},"value":999}}"#),
+            )
+            .0,
+            403
+        );
+        for collection in ["b108_masked", "b108_rls"] {
+            assert_eq!(
+                b108_http(
+                    &server,
+                    Some(&reader),
+                    "GET",
+                    &format!("/ec/{collection}/amount/status?id=1"),
+                    "",
+                )
+                .0,
+                403,
+                "{collection} must not expose raw fields"
+            );
+            assert_eq!(
+                b108_http(
+                    &server,
+                    Some(&writer),
+                    "POST",
+                    &format!("/ec/{collection}/amount/set"),
+                    r#"{"id":1,"value":999}"#,
+                )
+                .0,
+                403,
+                "{collection} must not accept raw writes"
+            );
+        }
+        let owner_read = b108_http(
+            &server,
+            Some(&owner),
+            "GET",
+            &format!("/collections/b108_vault/entities/{id}"),
+            "",
+        );
+        assert_eq!(owner_read.0, 200);
+        assert!(owner_read.1.contains("54321"), "{owner_read:?}");
+    }
+
+    #[test]
+    fn b108_ec_iam_and_compatibility_over_http() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("admin", "pw", Role::Admin).expect("admin");
+        auth.create_user_in_tenant(Some("A"), "reader", "pw", Role::Read)
+            .expect("reader");
+        auth.create_user_in_tenant(Some("A"), "writer", "pw", Role::Write)
+            .expect("writer");
+        let admin = auth
+            .create_api_key("admin", "a", Role::Admin)
+            .expect("admin key")
+            .key;
+        let reader = auth
+            .create_api_key_in_tenant(Some("A"), "reader", "r", Role::Read)
+            .expect("reader key")
+            .key;
+        let writer = auth
+            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
+            .expect("writer key")
+            .key;
+        let server = RedDBServer::new(runtime.clone()).with_auth(std::sync::Arc::clone(&auth));
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&admin),
+                "POST",
+                "/collections/b108_secret_rows/rows",
+                r#"{"fields":{"balance":87654}}"#,
+            )
+            .0,
+            200
+        );
+        let mut ids = Vec::new();
+        runtime
+            .db()
+            .store()
+            .get_collection("b108_secret_rows")
+            .expect("secret collection")
+            .for_each_entity(|entity| {
+                ids.push(entity.id.raw());
+                true
+            });
+        let id = *ids.first().expect("secret row");
+        let status_path = format!("/ec/b108_secret_rows/balance/status?id={id}");
+        let allowed = b108_http(&server, Some(&reader), "GET", &status_path, "");
+        assert_eq!(allowed.0, 200);
+        assert!(allowed.1.contains("87654"), "{allowed:?}");
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&writer),
+                "POST",
+                "/ec/b108_secret_rows/balance/add",
+                &format!(r#"{{"id":{id},"value":1}}"#),
+            )
+            .0,
+            200
+        );
+
+        auth.put_policy(
+            Policy::from_json_str(
+                r#"{"id":"b108_deny_secret","version":1,"statements":[{"effect":"deny","actions":["select","update"],"resources":["collection:tenant/A/b108_secret_rows"]}]}"#,
+            )
+            .expect("deny policy"),
+        )
+        .expect("install policy");
+        for username in ["reader", "writer"] {
+            auth.attach_policy(
+                PrincipalRef::User(UserId::from_parts(Some("A"), username)),
+                "b108_deny_secret",
+            )
+            .expect("attach policy");
+        }
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&reader),
+                "GET",
+                "/collections/b108_secret_rows/scan",
+                "",
+            )
+            .0,
+            403
+        );
+        assert_eq!(
+            b108_http(&server, Some(&reader), "GET", &status_path, "").0,
+            403
+        );
+        for action in ["add", "sub", "set", "consolidate"] {
+            let path = format!("/ec/b108_secret_rows/balance/{action}");
+            let body = format!(r#"{{"id":{id},"value":999}}"#);
+            assert_eq!(
+                b108_http(&server, Some(&writer), "POST", &path, &body).0,
+                403,
+                "{action} must honor IAM deny"
+            );
+        }
+
+        let open_runtime = RedDBRuntime::in_memory().expect("auth-disabled runtime");
+        let open_server = RedDBServer::new(open_runtime.clone());
+        assert_eq!(
+            b108_http(
+                &open_server,
+                None,
+                "POST",
+                "/collections/b108_open_rows/rows",
+                r#"{"fields":{"balance":11}}"#,
+            )
+            .0,
+            200
+        );
+        let mut open_ids = Vec::new();
+        open_runtime
+            .db()
+            .store()
+            .get_collection("b108_open_rows")
+            .expect("open collection")
+            .for_each_entity(|entity| {
+                open_ids.push(entity.id.raw());
+                true
+            });
+        let open_id = *open_ids.first().expect("open row");
+        let open_status = b108_http(
+            &open_server,
+            None,
+            "GET",
+            &format!("/ec/b108_open_rows/balance/status?id={open_id}"),
+            "",
+        );
+        assert_eq!(open_status.0, 200);
+        assert!(open_status.1.contains("11"), "{open_status:?}");
+        assert_eq!(
+            b108_http(
+                &open_server,
+                None,
+                "POST",
+                "/ec/b108_open_rows/balance/set",
+                &format!(r#"{{"id":{open_id},"value":13}}"#),
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            b108_http(
+                &open_server,
+                None,
+                "POST",
+                "/ec/b108_open_rows/balance/consolidate",
+                "",
+            )
+            .0,
+            200
+        );
+    }
+
     #[test]
     fn tenant_bearer_is_authoritative_for_query_stream_scope() {
         let (server, store) = server_with_open_store();
