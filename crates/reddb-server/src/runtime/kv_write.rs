@@ -65,7 +65,7 @@ pub(crate) fn create_batch(
             let store = db.store();
             if store
                 .get_collection(collection)
-                .is_some_and(|m| m.count() > 0)
+                .is_some_and(|m| m.count() > 0 || m.has_backing())
             {
                 let resolver = super::kv_read::KvReadResolver::for_keyed_model(
                     runtime,
