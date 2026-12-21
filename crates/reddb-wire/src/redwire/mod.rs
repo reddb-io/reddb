@@ -60,10 +60,12 @@ pub use handshake::{
     build_auth_fail_frame, build_auth_fail_payload, build_auth_ok_frame_from_payload,
     build_auth_ok_payload, build_auth_response_anonymous_payload,
     build_auth_response_bearer_payload, build_auth_response_frame,
-    build_auth_response_oauth_jwt_payload, build_client_hello_frame, build_client_hello_payload,
-    build_hello_ack, build_hello_ack_frame, build_hello_payload, choose_hello_minor_version,
+    build_auth_response_oauth_jwt_payload, build_client_hello_frame,
+    build_client_hello_frame_with_read_only, build_client_hello_payload,
+    build_client_hello_payload_with_read_only, build_hello_ack, build_hello_ack_frame,
+    build_hello_payload, build_hello_payload_with_read_only, choose_hello_minor_version,
     expect_auth_response_payload, AuthFail, AuthOk, AuthResponseKindError, Hello, HelloAck,
-    SUPPORTED_METHODS,
+    FEATURE_READ_ONLY, SUPPORTED_METHODS,
 };
 pub use io::{
     drain_next_frame, frame_to_bytes, read_frame_async, write_frame_async, RedWireIoError,

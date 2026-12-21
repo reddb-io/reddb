@@ -11,6 +11,47 @@ pub const ROUTING_PROTOCOLS: [&str; 8] =
 pub const FEATURE_TOPOLOGY: u32 = 0x0000_0002;
 pub const TOPOLOGY_TRANSPORT_METADATA_KEY: &str = "x-reddb-topology-transport";
 
+/// Canonical number of cluster hash slots shared by the server and all client
+/// drivers (`B-118a`).
+pub const HASH_SLOT_COUNT: u16 = 16_384;
+
+/// Canonical BLAKE3 hash-slot mapping: big-endian first 8 bytes of
+/// `blake3::hash(shard_key)` modulo [`HASH_SLOT_COUNT`] (`16_384`).
+#[inline]
+pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> u16 {
+    let digest = blake3::hash(shard_key);
+    let prefix = u64::from_be_bytes(
+        digest.as_bytes()[..8]
+            .try_into()
+            .expect("blake3 digest is 32 bytes"),
+    );
+    (prefix % u64::from(HASH_SLOT_COUNT)) as u16
+}
+
+/// Big-endian 2-byte range key corresponding to [`hash_shard_key_to_slot`].
+#[inline]
+pub fn hash_shard_key_to_range_key(shard_key: &[u8]) -> [u8; 2] {
+    hash_shard_key_to_slot(shard_key).to_be_bytes()
+}
+
+/// Canonical cross-language golden vectors for [`hash_shard_key_to_slot`].
+/// Rust, Python, JS/TS, Bun, and Go drivers must produce byte-identical slots
+/// for every entry in this table.
+pub const HASH_SLOT_GOLDEN_VECTORS: &[(&[u8], u16)] = &[
+    (b"", 8614),
+    (b"a", 9299),
+    (b"tenant-1", 14328),
+    (b"tenant-2", 7800),
+    (b"user:42", 14733),
+    (b"orders:1001", 5554),
+    (b"caf\xc3\xa9", 6232),
+    (b"\x00\x01\x02\xff", 13669),
+    (
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-long",
+        7421,
+    ),
+];
+
 /// URI details needed to retain proxy paths, auth and TLS options while dialing peers.
 pub struct RoutingUri {
     pub protocol: String,
@@ -235,5 +276,21 @@ mod tests {
                 force_primary: true,
             }
         );
+    }
+
+    #[test]
+    fn b118a_hash_slot_golden_vectors_match_canonical_blake3() {
+        for &(key, expected_slot) in HASH_SLOT_GOLDEN_VECTORS {
+            let slot = hash_shard_key_to_slot(key);
+            assert!(slot < HASH_SLOT_COUNT);
+            assert_eq!(
+                slot, expected_slot,
+                "hash_shard_key_to_slot mismatch for key {key:?}: got {slot}, expected {expected_slot}"
+            );
+            assert_eq!(
+                hash_shard_key_to_range_key(key),
+                expected_slot.to_be_bytes()
+            );
+        }
     }
 }

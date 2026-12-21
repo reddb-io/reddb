@@ -562,6 +562,7 @@ impl<'a> QueryRequestExecutor<'a> {
             .collect::<Vec<_>>();
         let (statement, statement_kind) = match request.source {
             QuerySource::Sql(sql) => {
+                check_session_read_only_sql(&sql, None)?;
                 // Single-pass batch INSERT fast path (`B-114a`): parse strict
                 // literal `INSERT INTO t (...) VALUES (...), (...)` ONCE during
                 // bind instead of running full `parse_multi` here and then
@@ -619,6 +620,7 @@ impl<'a> QueryRequestExecutor<'a> {
                     }
                 };
                 let kind = commit_statement_kind(&prepared.sql, Some(&expr))?;
+                check_session_read_only_sql(&prepared.sql, Some(&expr))?;
                 if kind.0 {
                     self.runtime
                         .validated_request_commit_policy(commit_policy)?;
@@ -644,6 +646,12 @@ impl<'a> QueryRequestExecutor<'a> {
     /// data is immutable: result clones share the complete allocation and keep
     /// materialized-read admission alive until their last owner drops.
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
+        match &bound.statement {
+            BoundStatement::Sql { sql, .. } => check_session_read_only_sql(sql, None)?,
+            BoundStatement::Prepared { sql, expr, .. } => {
+                check_session_read_only_sql(sql, Some(expr.as_ref()))?
+            }
+        }
         let connection = super::execution_context::current_connection_id();
         let in_transaction = self.runtime.current_xid().is_some();
         let (is_write, is_commit) = bound.statement_kind;
@@ -830,6 +838,175 @@ fn commit_statement_kind(sql: &str, prepared: Option<&QueryExpr>) -> RedDBResult
         ))
     );
     Ok((write, commit))
+}
+
+/// Fail-closed SQL guard for per-connection read-only sessions (`B-118a`).
+///
+/// Runs before storage mutation and cluster coordinator routing so every
+/// mutating statement, DDL, write command, or read-write transaction escalation
+/// is rejected with `RedDBError::ReadOnly` without touching node-wide state.
+pub(crate) fn check_session_read_only_sql(
+    sql: &str,
+    prepared: Option<&QueryExpr>,
+) -> RedDBResult<()> {
+    if !super::execution_context::session_read_only_active() {
+        return Ok(());
+    }
+    let mut inner = sql;
+    while let Some((_, statement)) =
+        super::within_clause::try_strip_within_prefix(inner).map_err(RedDBError::Query)?
+    {
+        inner = statement;
+    }
+    if sql_requests_read_write_escalation(inner) {
+        return Err(RedDBError::ReadOnly(
+            "cannot switch to read-write mode in a read-only session".to_string(),
+        ));
+    }
+    if prepared.is_none() && is_strict_simple_pk_select(inner) {
+        return Ok(());
+    }
+    let parsed = if prepared.is_some() {
+        None
+    } else if super::impl_core::has_with_prefix(inner) {
+        reddb_rql::parser::parse(inner)
+            .ok()
+            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
+    } else {
+        parse_multi(inner).ok()
+    };
+    let expr = prepared.or(parsed.as_ref());
+    if expr.is_some_and(is_read_only_query_expr) {
+        Ok(())
+    } else {
+        Err(RedDBError::ReadOnly(
+            "session is in read-only mode; write statement rejected".to_string(),
+        ))
+    }
+}
+
+fn sql_requests_read_write_escalation(sql: &str) -> bool {
+    use reddb_rql::{Lexer, Token};
+    let Ok(tokens) = Lexer::new(sql).tokenize() else {
+        return false;
+    };
+    let (_, tokens) = match tokens.split_last() {
+        Some(split) => split,
+        None => return false,
+    };
+    let word = |tok: &Token, expected: &str| match tok {
+        Token::Ident(s) => s.eq_ignore_ascii_case(expected),
+        other => other.to_string().eq_ignore_ascii_case(expected),
+    };
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    // `BEGIN ... READ WRITE` or `START TRANSACTION ... READ WRITE`
+    if word(&first.token, "BEGIN") || word(&first.token, "START") {
+        return tokens
+            .windows(2)
+            .any(|pair| word(&pair[0].token, "READ") && word(&pair[1].token, "WRITE"));
+    }
+    // `SET [SESSION|LOCAL] TRANSACTION ... READ WRITE`,
+    // `SET SESSION CHARACTERISTICS AS TRANSACTION ... READ WRITE`, or
+    // `SET [SESSION|LOCAL] default_transaction_read_only = off|false|0|no|default`.
+    if word(&first.token, "SET") {
+        let has_read_write = tokens
+            .windows(2)
+            .any(|pair| word(&pair[0].token, "READ") && word(&pair[1].token, "WRITE"));
+        if has_read_write
+            && tokens
+                .iter()
+                .any(|tok| word(&tok.token, "TRANSACTION") || word(&tok.token, "CHARACTERISTICS"))
+        {
+            return true;
+        }
+        if let Some(pos) = tokens
+            .iter()
+            .position(|tok| word(&tok.token, "default_transaction_read_only"))
+        {
+            let rest = &tokens[pos + 1..];
+            if let [sep, val, ..] = rest {
+                if matches!(sep.token, Token::Eq | Token::To) {
+                    let is_enable = match &val.token {
+                        Token::On | Token::True | Token::Integer(1) => true,
+                        Token::Ident(s) | Token::String(s) => {
+                            s.eq_ignore_ascii_case("on")
+                                || s.eq_ignore_ascii_case("true")
+                                || s.eq_ignore_ascii_case("1")
+                                || s.eq_ignore_ascii_case("yes")
+                        }
+                        _ => false,
+                    };
+                    if !is_enable {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if word(&first.token, "RESET")
+        && tokens
+            .get(1)
+            .is_some_and(|tok| word(&tok.token, "default_transaction_read_only"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_read_only_query_expr(expr: &QueryExpr) -> bool {
+    use reddb_rql::ast::{ConfigCommand, KvCommand, QueueCommand};
+    match expr {
+        QueryExpr::Table(_)
+        | QueryExpr::Graph(_)
+        | QueryExpr::Join(_)
+        | QueryExpr::Path(_)
+        | QueryExpr::Vector(_)
+        | QueryExpr::Hybrid(_)
+        | QueryExpr::GraphCommand(_)
+        | QueryExpr::SearchCommand(_)
+        | QueryExpr::Ask(_)
+        | QueryExpr::QueueSelect(_)
+        | QueryExpr::ShowConfig { .. }
+        | QueryExpr::ShowSecrets { .. }
+        | QueryExpr::ShowTenant
+        | QueryExpr::Explain(_)
+        | QueryExpr::ExplainAlter(_)
+        | QueryExpr::ExplainMigration(_)
+        | QueryExpr::EventsBackfillStatus { .. }
+        | QueryExpr::TransactionControl(_)
+        | QueryExpr::SetTenant(_)
+        | QueryExpr::ShowPolicies { .. }
+        | QueryExpr::ShowEffectivePermissions { .. }
+        | QueryExpr::RankOf(_)
+        | QueryExpr::ApproxRankOf(_)
+        | QueryExpr::RankRange(_)
+        | QueryExpr::SimulatePolicy { .. }
+        | QueryExpr::LintPolicy { .. }
+        | QueryExpr::MigratePolicyMode { dry_run: true, .. } => true,
+        QueryExpr::KvCommand(cmd) => matches!(
+            cmd,
+            KvCommand::Get { .. }
+                | KvCommand::Reveal { .. }
+                | KvCommand::History { .. }
+                | KvCommand::List { .. }
+                | KvCommand::Watch { .. }
+        ),
+        QueryExpr::ConfigCommand(cmd) => matches!(
+            cmd,
+            ConfigCommand::Get { .. }
+                | ConfigCommand::Resolve { .. }
+                | ConfigCommand::History { .. }
+                | ConfigCommand::List { .. }
+                | ConfigCommand::Watch { .. }
+        ),
+        QueryExpr::QueueCommand(cmd) => matches!(
+            cmd,
+            QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
+        ),
+        _ => false,
+    }
 }
 
 /// Strictly restricted, zero-allocation classifier for canonical single-table
@@ -1543,6 +1720,172 @@ mod fast_classify_tests {
             ro_count.result.records[0].get("n"),
             Some(&Value::Integer(0))
         );
+    }
+
+    #[test]
+    fn b118a_session_read_only_sql_guard_and_hash_slot_parity() {
+        use super::super::execution_context::{session_read_only_active, SessionReadOnlyGuard};
+
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
+            .expect("in-memory runtime");
+        runtime
+            .execute_query("CREATE TABLE b118a_items (id INTEGER PRIMARY KEY, val TEXT)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO b118a_items (id, val) VALUES (1, 'one'), (2, 'two')")
+            .expect("seed rows");
+        runtime
+            .execute_query("CREATE KV b118a_kv")
+            .expect("create kv");
+        runtime
+            .execute_query("KV PUT b118a_kv.k1 = 'v1'")
+            .expect("seed kv");
+        runtime
+            .execute_query("CREATE QUEUE b118a_q")
+            .expect("create queue");
+        runtime
+            .execute_query("QUEUE PUSH b118a_q 'msg1'")
+            .expect("seed queue");
+
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        let prepared_select = registry
+            .prepare(&runtime, "SELECT val FROM b118a_items WHERE id = $1")
+            .expect("prepare select");
+        let prepared_insert = registry
+            .prepare(
+                &runtime,
+                "INSERT INTO b118a_items (id, val) VALUES ($1, $2)",
+            )
+            .expect("prepare insert");
+        // Pre-bind a write request before entering read-only mode so we also
+        // prove `execute_bound` enforces fail-closed independently of `bind`.
+        let prebound_write = executor
+            .bind(QueryRequest::sql(
+                "INSERT INTO b118a_items (id, val) VALUES (50, 'prebound')",
+                Vec::new(),
+            ))
+            .expect("bind while rw");
+
+        assert!(!session_read_only_active());
+        {
+            let _ro = SessionReadOnlyGuard::install(true);
+            assert!(session_read_only_active());
+
+            // 1. Read statements and read-only transaction control succeed.
+            for sql in [
+                "SELECT id, val FROM b118a_items WHERE id = 1",
+                "SELECT COUNT(*) AS n FROM b118a_items",
+                "WITH cte AS (SELECT id, val FROM b118a_items) SELECT val FROM cte WHERE id = 2",
+                "EXPLAIN SELECT id FROM b118a_items WHERE id = 1",
+                "SHOW CONFIG",
+                "KV GET b118a_kv.k1",
+                "KV LIST b118a_kv",
+                "QUEUE PEEK b118a_q",
+                "QUEUE LEN b118a_q",
+                "BEGIN READ ONLY",
+                "ROLLBACK",
+                "BEGIN",
+                "COMMIT",
+            ] {
+                executor
+                    .execute(QueryRequest::sql(sql, Vec::new()))
+                    .unwrap_or_else(|err| panic!("read-only session must allow `{sql}`: {err}"));
+            }
+            let prep_res = executor
+                .execute(QueryRequest::prepared(
+                    prepared_select.id,
+                    vec![ParamValue::Int64(1)],
+                ))
+                .expect("prepared select must succeed in read-only session");
+            assert_eq!(prep_res.result.records.len(), 1);
+
+            // 2. All writes, DDL, mutating KV/Queue commands, and read-write
+            //    escalations fail closed with `RedDBError::ReadOnly`.
+            for sql in [
+                "INSERT INTO b118a_items (id, val) VALUES (3, 'three'), (4, 'four')",
+                "UPDATE b118a_items SET val = 'mut' WHERE id = 1",
+                "DELETE FROM b118a_items WHERE id = 1",
+                "CREATE TABLE b118a_blocked (id INTEGER PRIMARY KEY)",
+                "DROP TABLE b118a_items",
+                "ALTER TABLE b118a_items ADD COLUMN extra TEXT",
+                "TRUNCATE TABLE b118a_items",
+                "KV PUT b118a_kv.k2 = 'v2'",
+                "KV DELETE b118a_kv.k1",
+                "KV INCR b118a_kv.counter BY 1",
+                "QUEUE PUSH b118a_q 'msg2'",
+                "QUEUE POP b118a_q",
+                "SET CONFIG b118a.flag = 'x'",
+                "BEGIN READ WRITE",
+                "START TRANSACTION READ WRITE",
+                "SET TRANSACTION READ WRITE",
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+                "SET default_transaction_read_only = off",
+                "RESET default_transaction_read_only",
+            ] {
+                let err = executor
+                    .execute(QueryRequest::sql(sql, Vec::new()))
+                    .expect_err(&format!("read-only session must reject `{sql}`"));
+                assert!(
+                    matches!(err, RedDBError::ReadOnly(_)),
+                    "expected RedDBError::ReadOnly for `{sql}`, got: {err:?}"
+                );
+            }
+
+            let prep_write_err = executor
+                .execute(QueryRequest::prepared(
+                    prepared_insert.id,
+                    vec![ParamValue::Int64(99), ParamValue::Text("nope".into())],
+                ))
+                .expect_err("prepared insert must be rejected");
+            assert!(matches!(prep_write_err, RedDBError::ReadOnly(_)));
+
+            let prebound_err = executor
+                .execute_bound(prebound_write)
+                .expect_err("prebound write must be rejected in execute_bound");
+            assert!(matches!(prebound_err, RedDBError::ReadOnly(_)));
+        }
+
+        // 3. Guard teardown restores read-write mode; node-wide storage was never locked.
+        assert!(!session_read_only_active());
+        executor
+            .execute(QueryRequest::sql(
+                "INSERT INTO b118a_items (id, val) VALUES (3, 'after-ro')",
+                Vec::new(),
+            ))
+            .expect("sibling/subsequent read-write insert must succeed");
+        let count = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM b118a_items")
+            .expect("count");
+        assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
+
+        // 4. Cross-crate BLAKE3 16,384-slot parity between `reddb-wire` and
+        //    `reddb-server::cluster::slot` across all golden vectors + 1,000 keys.
+        assert_eq!(
+            reddb_wire::routing::HASH_SLOT_COUNT,
+            crate::cluster::slot::PRODUCTION_HASH_SLOT_COUNT
+        );
+        for &(key, expected_slot) in reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS {
+            assert_eq!(
+                reddb_wire::routing::hash_shard_key_to_slot(key),
+                expected_slot
+            );
+            assert_eq!(
+                crate::cluster::slot::hash_shard_key_to_slot(key).value(),
+                expected_slot
+            );
+            assert_eq!(
+                reddb_wire::routing::hash_shard_key_to_range_key(key),
+                crate::cluster::slot::hash_shard_key_to_range_key(key)
+            );
+        }
+        for i in 0..1_000u32 {
+            let key = format!("tenant:{}:order:{i}", i % 17);
+            assert_eq!(
+                reddb_wire::routing::hash_shard_key_to_slot(key.as_bytes()),
+                crate::cluster::slot::hash_shard_key_to_slot(key.as_bytes()).value()
+            );
+        }
     }
 }
 

@@ -1345,6 +1345,7 @@ async fn three_node_multi_writer_quorum_scaling_and_any_node_routing() {
             auth_methods: vec!["anonymous".into()],
             features: 0,
             client_name: Some("cluster-e2e".into()),
+            read_only: false,
         };
         let hello_frame = reddb_wire::redwire::build_request_frame(
             1,
@@ -2365,6 +2366,7 @@ async fn redwire_prepared_statements_route_and_emit_moved_on_sharded_cluster() {
             auth_methods: vec!["anonymous".into()],
             features: 0,
             client_name: Some("phase-d-prep-e2e".into()),
+            read_only: false,
         };
         let hello_f = reddb_wire::redwire::build_request_frame(
             1,
@@ -2530,6 +2532,7 @@ async fn redwire_connect_anonymous(addr: std::net::SocketAddr) -> tokio::net::Tc
         auth_methods: vec!["anonymous".into()],
         features: 0,
         client_name: Some("phase-e-e2e".into()),
+        read_only: false,
     };
     let hello_frame = reddb_wire::redwire::build_request_frame(
         1,

@@ -83,6 +83,11 @@ thread_local! {
     /// `kv:read`. Materialized lazily on the first `$kv.*` access.
     static CURRENT_KV_RESOLVER: std::cell::RefCell<Option<KvResolver>> =
         const { std::cell::RefCell::new(None) };
+
+    /// Per-connection read-only session flag (`B-118a`). Scoped to the
+    /// active connection/request via `SessionReadOnlyGuard` — never touches
+    /// node-wide `WriteGate` so sibling read-write connections stay unaffected.
+    static SESSION_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) const VISITOR_GROUP: &str = "__rest_visitor__";
@@ -140,6 +145,40 @@ pub fn clear_current_connection_id() {
 /// `0` when no wrapper installed one — auto-commit path.
 pub fn current_connection_id() -> u64 {
     CURRENT_CONN_ID.with(|c| c.get())
+}
+
+/// Whether the current thread is executing inside a read-only session.
+#[inline]
+pub fn session_read_only_active() -> bool {
+    SESSION_READ_ONLY.with(std::cell::Cell::get)
+}
+
+/// Install or clear the per-connection read-only session flag on the current
+/// thread, returning the previous flag so guards can restore it safely.
+#[inline]
+pub fn set_session_read_only(read_only: bool) -> bool {
+    SESSION_READ_ONLY.with(|cell| cell.replace(read_only))
+}
+
+/// Panic-safe RAII guard that scopes `SESSION_READ_ONLY` to a single
+/// connection or request execution without modifying node-wide write state.
+pub struct SessionReadOnlyGuard {
+    previous: bool,
+}
+
+impl SessionReadOnlyGuard {
+    #[inline]
+    pub fn install(read_only: bool) -> Self {
+        Self {
+            previous: set_session_read_only(read_only),
+        }
+    }
+}
+
+impl Drop for SessionReadOnlyGuard {
+    fn drop(&mut self) {
+        set_session_read_only(self.previous);
+    }
 }
 
 /// Result cache keys include the identity but not time-dependent policy decisions

@@ -34,7 +34,9 @@ use reddb_wire::redwire::operations::{
     encode_get_result_payload,
 };
 use reddb_wire::redwire::scram::{ScramServerHandshake, ScramServerInput, ScramServerOutput};
-use reddb_wire::redwire::{decode_typed_insert, FEATURE_QUEUE_STREAM, FEATURE_TYPED_MUTATIONS};
+use reddb_wire::redwire::{
+    decode_typed_insert, FEATURE_QUEUE_STREAM, FEATURE_READ_ONLY, FEATURE_TYPED_MUTATIONS,
+};
 
 use super::auth::{build_auth_ok, pick_auth_method, validate_auth_response, AuthOutcome};
 use super::validate_minor_version;
@@ -59,7 +61,30 @@ struct AuthedSession {
     tenant: Option<String>,
     session_id: String,
     browser_login: Option<Arc<VerifiedBrowserCredential>>,
+    read_only: bool,
     _lease: Option<crate::auth::store::ConnectionLease>,
+}
+
+/// Fail-closed pre-dispatch gate for binary RedWire write opcodes on a
+/// read-only session (`B-118a`). Runs before storage or cluster routing.
+fn redwire_frame_rejected_in_read_only(frame: &Frame) -> Option<&'static str> {
+    let is_write = match frame.kind {
+        MessageKind::TypedInsert
+        | MessageKind::BulkInsert
+        | MessageKind::BulkInsertBinary
+        | MessageKind::BulkInsertPrevalidated
+        | MessageKind::BulkStreamStart
+        | MessageKind::BulkStreamRows
+        | MessageKind::BulkStreamCommit
+        | MessageKind::Delete
+        | MessageKind::QueuePush
+        | MessageKind::QueueAck
+        | MessageKind::StreamChunk => true,
+        MessageKind::OpenStream => super::input_stream::open_stream_is_input(&frame.payload),
+        _ => false,
+    };
+    is_write
+        .then_some("read-only violation: session is in read-only mode; write operation rejected")
 }
 
 fn require_live_browser_login(
@@ -287,10 +312,11 @@ struct RedWireExecutionContextGuard {
     previous_tenant: Option<String>,
     previous_identity: Option<(String, Role)>,
     previous_principal: Option<crate::auth::UserId>,
+    previous_read_only: bool,
 }
 
 impl RedWireExecutionContextGuard {
-    fn install(ctx: &OperationContext, role: Role) -> Self {
+    fn install(ctx: &OperationContext, role: Role, read_only: bool) -> Self {
         let previous_connection_id = crate::runtime::execution_context::current_connection_id();
         if let Some(connection_id) = ctx.connection_id {
             crate::runtime::execution_context::set_current_connection_id(connection_id);
@@ -298,6 +324,8 @@ impl RedWireExecutionContextGuard {
         let previous_tenant = crate::runtime::execution_context::current_tenant();
         let previous_identity = crate::runtime::execution_context::current_auth_identity();
         let previous_principal = crate::runtime::execution_context::current_auth_principal();
+        let previous_read_only =
+            crate::runtime::execution_context::set_session_read_only(read_only);
         match &ctx.tenant {
             Some(tenant) => crate::runtime::execution_context::set_current_tenant(tenant.clone()),
             None => crate::runtime::execution_context::clear_current_tenant(),
@@ -320,12 +348,14 @@ impl RedWireExecutionContextGuard {
             previous_tenant,
             previous_identity,
             previous_principal,
+            previous_read_only,
         }
     }
 }
 
 impl Drop for RedWireExecutionContextGuard {
     fn drop(&mut self) {
+        crate::runtime::execution_context::set_session_read_only(self.previous_read_only);
         crate::runtime::execution_context::set_current_connection_id(self.previous_connection_id);
         match (
             self.previous_principal.take(),
@@ -348,7 +378,16 @@ pub(super) fn execute_with_redwire_context<T>(
     role: Role,
     execute: impl FnOnce() -> T,
 ) -> T {
-    let _guard = RedWireExecutionContextGuard::install(ctx, role);
+    execute_with_redwire_session_context(ctx, role, false, execute)
+}
+
+fn execute_with_redwire_session_context<T>(
+    ctx: &OperationContext,
+    role: Role,
+    read_only: bool,
+    execute: impl FnOnce() -> T,
+) -> T {
+    let _guard = RedWireExecutionContextGuard::install(ctx, role, read_only);
     execute()
 }
 
@@ -1174,6 +1213,19 @@ where
                 .await?;
                 continue;
             }
+            if session.read_only {
+                if let Some(reason) = redwire_frame_rejected_in_read_only(&frame) {
+                    let err_frame = build_error_frame_lossy(frame.correlation_id, reason);
+                    write_frame_direct(
+                        direct_stream.get_mut(),
+                        &mut direct_send_buf,
+                        runtime.as_ref(),
+                        err_frame,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
             match frame.kind {
                 MessageKind::Bye => return Ok(()),
                 MessageKind::Ping => {
@@ -1187,13 +1239,18 @@ where
                     .await?;
                 }
                 MessageKind::Prepare => {
-                    let raw = execute_with_redwire_context(&base_op_ctx, session.role, || {
-                        crate::wire::listener::handle_prepare(
-                            &runtime,
-                            &frame.payload,
-                            &mut prepared_stmts,
-                        )
-                    });
+                    let raw = execute_with_redwire_session_context(
+                        &base_op_ctx,
+                        session.role,
+                        session.read_only,
+                        || {
+                            crate::wire::listener::handle_prepare(
+                                &runtime,
+                                &frame.payload,
+                                &mut prepared_stmts,
+                            )
+                        },
+                    );
                     let reply = rewrap_length_prefixed_handler_response(&raw, frame.correlation_id);
                     record_prepared_latency_from_reply(
                         &frame.payload,
@@ -1235,6 +1292,7 @@ where
                             }
                         };
                     let role = session.role;
+                    let read_only = session.read_only;
                     let cancellation = matches!(
                         frame.kind,
                         MessageKind::Query | MessageKind::QueryWithParams
@@ -1253,9 +1311,12 @@ where
                                     fast_watchdog.arm(runtime.execution_queue_timeout());
                                 let _cancellation_scope =
                                     cancellation.as_ref().map(|c| c.clone().install());
-                                execute_with_redwire_context(&base_op_ctx, role, || {
-                                    try_run_fast_point_select_inline(runtime.as_ref(), &frame)
-                                })
+                                execute_with_redwire_session_context(
+                                    &base_op_ctx,
+                                    role,
+                                    read_only,
+                                    || try_run_fast_point_select_inline(runtime.as_ref(), &frame),
+                                )
                             } else {
                                 None
                             };
@@ -1273,9 +1334,10 @@ where
                                     let _watchdog =
                                         watchdog_c.arm(runtime_c.execution_queue_timeout());
                                     let _cancellation_scope = cancellation.map(|c| c.install());
-                                    let resp = execute_with_redwire_context(
+                                    let resp = execute_with_redwire_session_context(
                                         &op_ctx_c,
                                         role,
+                                        read_only,
                                         || match frame.kind {
                                             MessageKind::Query => QueryResponse::Frame(run_query(
                                                 runtime_c.as_ref(),
@@ -1316,8 +1378,11 @@ where
                             match tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
                                 let _watchdog = watchdog_c.arm(runtime_c.execution_queue_timeout());
-                                let resp = execute_with_redwire_context(&op_ctx_c, role, || {
-                                    match frame.kind {
+                                let resp = execute_with_redwire_session_context(
+                                    &op_ctx_c,
+                                    role,
+                                    read_only,
+                                    || match frame.kind {
                                         MessageKind::QueryBinary => {
                                             match crate::wire::listener::handle_query_binary_or_moved(
                                                 runtime_c.as_ref(),
@@ -1354,8 +1419,8 @@ where
                                             }
                                         }
                                         _ => unreachable!(),
-                                    }
-                                });
+                                    },
+                                );
                                 (moved_stmts, resp)
                             })
                             .await
@@ -1526,6 +1591,13 @@ where
             queue_send(&out_tx, err_frame).await?;
             continue;
         }
+        if session.read_only {
+            if let Some(reason) = redwire_frame_rejected_in_read_only(&frame) {
+                let err_frame = build_error_frame_lossy(frame.correlation_id, reason);
+                queue_send(&out_tx, err_frame).await?;
+                continue;
+            }
+        }
 
         // Acquire transaction-grain admission *before* taking an execution
         // slot. Sessions already inside an explicit transaction reuse
@@ -1559,6 +1631,7 @@ where
                 }
             };
             let role = session.role;
+            let read_only = session.read_only;
             let correlation_id = frame.correlation_id;
             let cancellation = matches!(
                 frame.kind,
@@ -1579,47 +1652,53 @@ where
                     let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
                     let _cancellation_scope =
                         cancellation.map(|cancellation| cancellation.install());
-                    execute_with_redwire_context(&base_op_ctx, role, || match frame.kind {
-                        MessageKind::Query => QueryResponse::Frame(run_query(
-                            runtime.as_ref(),
-                            prepared_stmts.registry(),
-                            &frame,
-                        )),
-                        MessageKind::QueryWithParams => run_query_with_params_response(
-                            runtime.as_ref(),
-                            prepared_stmts.registry(),
-                            &frame,
-                        ),
-                        MessageKind::QueryBinary => {
-                            match crate::wire::listener::handle_query_binary_or_moved(
+                    execute_with_redwire_session_context(&base_op_ctx, role, read_only, || {
+                        match frame.kind {
+                            MessageKind::Query => QueryResponse::Frame(run_query(
                                 runtime.as_ref(),
-                                &frame.payload,
-                            ) {
-                                Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
-                                Err(moved) => {
-                                    QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(
-                                        frame.correlation_id,
-                                        &moved,
-                                    ))
+                                prepared_stmts.registry(),
+                                &frame,
+                            )),
+                            MessageKind::QueryWithParams => run_query_with_params_response(
+                                runtime.as_ref(),
+                                prepared_stmts.registry(),
+                                &frame,
+                            ),
+                            MessageKind::QueryBinary => {
+                                match crate::wire::listener::handle_query_binary_or_moved(
+                                    runtime.as_ref(),
+                                    &frame.payload,
+                                ) {
+                                    Ok(legacy) => {
+                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                                    }
+                                    Err(moved) => QueryResponse::Frame(
+                                        reddb_wire::build_moved_redirect_frame(
+                                            frame.correlation_id,
+                                            &moved,
+                                        ),
+                                    ),
                                 }
                             }
-                        }
-                        MessageKind::ExecutePrepared => {
-                            match crate::wire::listener::handle_execute_prepared_or_moved(
-                                runtime.as_ref(),
-                                &frame.payload,
-                                &prepared_stmts,
-                            ) {
-                                Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
-                                Err(moved) => {
-                                    QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(
-                                        frame.correlation_id,
-                                        &moved,
-                                    ))
+                            MessageKind::ExecutePrepared => {
+                                match crate::wire::listener::handle_execute_prepared_or_moved(
+                                    runtime.as_ref(),
+                                    &frame.payload,
+                                    &prepared_stmts,
+                                ) {
+                                    Ok(legacy) => {
+                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                                    }
+                                    Err(moved) => QueryResponse::Frame(
+                                        reddb_wire::build_moved_redirect_frame(
+                                            frame.correlation_id,
+                                            &moved,
+                                        ),
+                                    ),
                                 }
                             }
+                            _ => unreachable!("only query frames enter the dispatcher"),
                         }
-                        _ => unreachable!("only query frames enter the dispatcher"),
                     })
                 };
                 let response = if redwire_is_fast_point_select(&frame) {
@@ -1665,8 +1744,11 @@ where
                     // A started blocking task cannot be aborted. Retain the
                     // lease until execution ends, even if the session is dropped.
                     let _connection = task_connection;
-                    let response = execute_with_redwire_context(&operation_context, role, || {
-                        match frame.kind {
+                    let response = execute_with_redwire_session_context(
+                        &operation_context,
+                        role,
+                        read_only,
+                        || match frame.kind {
                             MessageKind::Query => QueryResponse::Frame(run_query(
                                 &task_runtime,
                                 statements.registry(),
@@ -1713,8 +1795,8 @@ where
                             _ => {
                                 unreachable!("only query frames enter the blocking dispatcher")
                             }
-                        }
-                    });
+                        },
+                    );
                     Ok((response, statements))
                 },
             )
@@ -2230,6 +2312,22 @@ where
                         continue;
                     }
                 };
+                if session.read_only {
+                    let _ro =
+                        crate::runtime::execution_context::SessionReadOnlyGuard::install(true);
+                    if let Err(err) =
+                        crate::runtime::query_request::check_session_read_only_sql(&req.sql, None)
+                    {
+                        let err = os::build_stream_error_frame(
+                            frame_id,
+                            sid,
+                            "read_only",
+                            &err.to_string(),
+                        )?;
+                        queue_send(&out_tx, err).await?;
+                        continue;
+                    }
+                }
                 let cancel_rx = match stream_registry.register(sid).await {
                     Ok(rx) => rx,
                     Err(e) => {
@@ -2713,7 +2811,8 @@ where
         | reddb_wire::routing::FEATURE_TOPOLOGY
         | FEATURE_TYPED_MUTATIONS
         | FEATURE_BINARY_RESULTS
-        | FEATURE_QUEUE_STREAM;
+        | FEATURE_QUEUE_STREAM
+        | FEATURE_READ_ONLY;
     let topology = build_topology_for_hello_ack(runtime);
     let ack_frame = build_hello_ack_frame(
         hello.correlation_id,
@@ -2730,8 +2829,14 @@ where
     // its own state machine before the 1-RTT bearer/anonymous
     // path runs.
     if chosen == "scram-sha-256" {
-        return perform_scram_handshake(stream, auth_store, hello.correlation_id, server_features)
-            .await;
+        return perform_scram_handshake(
+            stream,
+            auth_store,
+            hello.correlation_id,
+            server_features,
+            hello_msg.read_only,
+        )
+        .await;
     }
 
     // Step 4: AuthResponse (no challenge for the 1-RTT methods —
@@ -2825,6 +2930,7 @@ where
                     tenant: identity.tenant.clone(),
                     browser_login: Some(Arc::new(login)),
                     session_id,
+                    read_only: hello_msg.read_only,
                     _lease: lease,
                 }));
             }
@@ -2871,6 +2977,7 @@ where
                     tenant,
                     browser_login: None,
                     session_id,
+                    read_only: hello_msg.read_only,
                     _lease: lease,
                 }));
             }
@@ -2914,6 +3021,7 @@ where
                 tenant,
                 browser_login: None,
                 session_id,
+                read_only: hello_msg.read_only,
                 _lease: lease,
             }))
         }
@@ -2942,6 +3050,7 @@ async fn perform_scram_handshake<S>(
     auth_store: Option<&Arc<AuthStore>>,
     initial_correlation: u64,
     server_features: u32,
+    read_only: bool,
 ) -> io::Result<Option<AuthedSession>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -3089,6 +3198,7 @@ where
         tenant: user.and_then(|u| u.tenant_id),
         browser_login: None,
         session_id,
+        read_only,
         _lease: Some(lease),
     }))
 }
@@ -5547,6 +5657,280 @@ mod tests {
             .expect("bye");
         let _ = read_frame_async(&mut client).await;
         task.await.expect("session join").expect("session ok");
+    }
+
+    #[tokio::test]
+    async fn b118a_redwire_read_only_session_enforces_fail_closed_and_isolates_rw_sibling() {
+        let runtime =
+            Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
+        runtime
+            .execute_query("CREATE TABLE rw_b118a (id INTEGER PRIMARY KEY, note TEXT)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO rw_b118a (id, note) VALUES (1, 'seed')")
+            .expect("seed row");
+        runtime
+            .execute_query("CREATE QUEUE rw_b118a_q")
+            .expect("create queue");
+
+        // 1. Read-only RedWire session (`Hello.read_only = true`).
+        let (mut ro_client, ro_server) = tokio::io::duplex(64 * 1024);
+        let ro_rt = Arc::clone(&runtime);
+        let ro_task =
+            tokio::spawn(async move { handle_session(ro_server, ro_rt, None, None).await });
+
+        ro_client.write_all(&[1u8]).await.expect("ro minor");
+        let ro_hello = reddb_wire::redwire::build_client_hello_frame_with_read_only(
+            1,
+            ["anonymous"],
+            FEATURE_PARAMS,
+            Some("b118a-ro"),
+            true,
+        )
+        .expect("ro hello");
+        ro_client
+            .write_all(&encode_frame(&ro_hello))
+            .await
+            .expect("write ro hello");
+        let hello_ack = read_frame_async(&mut ro_client).await.expect("hello ack");
+        assert_eq!(hello_ack.kind, MessageKind::HelloAck);
+        let ack_decoded =
+            reddb_wire::redwire::HelloAck::from_payload(&hello_ack.payload).expect("decode ack");
+        assert_ne!(
+            ack_decoded.features & FEATURE_READ_ONLY,
+            0,
+            "HelloAck must advertise FEATURE_READ_ONLY"
+        );
+
+        let auth_resp =
+            reddb_wire::redwire::build_auth_response_frame(2, b"{}".to_vec()).expect("auth resp");
+        ro_client
+            .write_all(&encode_frame(&auth_resp))
+            .await
+            .expect("write auth resp");
+        let auth_ok = read_frame_async(&mut ro_client).await.expect("auth ok");
+        assert_eq!(auth_ok.kind, MessageKind::AuthOk);
+        let ok_decoded =
+            reddb_wire::redwire::AuthOk::from_payload(&auth_ok.payload).expect("decode auth ok");
+        assert_ne!(
+            ok_decoded.features & FEATURE_READ_ONLY,
+            0,
+            "AuthOk must advertise FEATURE_READ_ONLY"
+        );
+
+        let build_qwp_payload = |sql: &str| -> Vec<u8> {
+            let mut payload = Vec::with_capacity(4 + sql.len() + 4);
+            payload.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+            payload.extend_from_slice(sql.as_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload
+        };
+
+        // Read operations succeed on the read-only session.
+        ro_client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Ping,
+                10,
+                Vec::new(),
+            )))
+            .await
+            .expect("ping");
+        assert_eq!(
+            read_frame_async(&mut ro_client).await.expect("pong").kind,
+            MessageKind::Pong
+        );
+
+        ro_client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                11,
+                b"SELECT id, note FROM rw_b118a WHERE id = 1".to_vec(),
+            )))
+            .await
+            .expect("select");
+        assert_eq!(
+            read_frame_async(&mut ro_client)
+                .await
+                .expect("select reply")
+                .kind,
+            MessageKind::Result
+        );
+
+        let qwp_select = build_qwp_payload("SELECT id, note FROM rw_b118a WHERE id = 1");
+        ro_client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::QueryWithParams,
+                12,
+                qwp_select,
+            )))
+            .await
+            .expect("qwp select");
+        assert_eq!(
+            read_frame_async(&mut ro_client)
+                .await
+                .expect("qwp select reply")
+                .kind,
+            MessageKind::Result
+        );
+
+        // SQL writes, DDL, read-write transaction escalation, and binary write
+        // opcodes all fail closed with a read-only violation Error frame.
+        let typed_insert_payload =
+            reddb_wire::redwire::encode_typed_insert(&reddb_wire::redwire::TypedInsertRequest {
+                collection: "rw_b118a".into(),
+                fields: vec![
+                    reddb_wire::redwire::TypedInsertField {
+                        name: "id".into(),
+                        value: RedWireParamValue::Int(2),
+                    },
+                    reddb_wire::redwire::TypedInsertField {
+                        name: "note".into(),
+                        value: RedWireParamValue::Text("blocked".into()),
+                    },
+                ],
+            })
+            .expect("encode typed insert");
+        let bulk_insert_payload =
+            br#"{"collection":"rw_b118a","payload":{"id":3,"note":"blocked"}}"#.to_vec();
+        let delete_payload = br#"{"collection":"rw_b118a","id":"1"}"#.to_vec();
+        let queue_push_payload =
+            reddb_wire::redwire::encode_queue_push(&reddb_wire::redwire::QueuePushRequest {
+                queue: "rw_b118a_q".into(),
+                side: reddb_wire::redwire::BinaryQueueSide::Right,
+                payloads: vec![reddb_wire::redwire::BinaryQueuePayload::Text(
+                    "blocked".into(),
+                )],
+            })
+            .expect("encode queue push");
+        let queue_ack_payload =
+            reddb_wire::redwire::encode_queue_ack(&reddb_wire::redwire::QueueAckRequest {
+                queue: "rw_b118a_q".into(),
+                group: "g".into(),
+                message_ids: vec![1],
+                auto_refill_credits: false,
+            })
+            .expect("encode queue ack");
+        let input_stream_open = br#"{"direction":"in","target":"rw_b118a"}"#.to_vec();
+        let qwp_update = build_qwp_payload("UPDATE rw_b118a SET note = 'mut' WHERE id = 1");
+
+        for (cid, kind, payload) in [
+            (
+                20u64,
+                MessageKind::Query,
+                b"INSERT INTO rw_b118a (id, note) VALUES (2, 'blocked')".to_vec(),
+            ),
+            (21, MessageKind::QueryWithParams, qwp_update),
+            (
+                22,
+                MessageKind::Query,
+                b"CREATE TABLE rw_b118a_blocked (id INTEGER PRIMARY KEY)".to_vec(),
+            ),
+            (23, MessageKind::Query, b"BEGIN READ WRITE".to_vec()),
+            (24, MessageKind::TypedInsert, typed_insert_payload),
+            (25, MessageKind::BulkInsert, bulk_insert_payload),
+            (26, MessageKind::Delete, delete_payload),
+            (27, MessageKind::QueuePush, queue_push_payload),
+            (28, MessageKind::QueueAck, queue_ack_payload),
+            (29, MessageKind::OpenStream, input_stream_open),
+        ] {
+            ro_client
+                .write_all(&encode_frame(&Frame::new(kind, cid, payload)))
+                .await
+                .expect("write blocked frame");
+            let reply = read_frame_async(&mut ro_client)
+                .await
+                .expect("read blocked reply");
+            assert_eq!(
+                reply.kind,
+                MessageKind::Error,
+                "read-only RedWire session must reject frame {cid} ({kind:?}), got {:?}: {}",
+                reply.kind,
+                String::from_utf8_lossy(&reply.payload)
+            );
+            let msg = String::from_utf8_lossy(&reply.payload).to_ascii_lowercase();
+            assert!(
+                msg.contains("read-only"),
+                "expected read-only error for frame {cid} ({kind:?}), got: {msg}"
+            );
+        }
+
+        // 2. Concurrent sibling read-write RedWire session writes cleanly while
+        //    the read-only session is still open.
+        let (mut rw_client, rw_server) = tokio::io::duplex(64 * 1024);
+        let rw_rt = Arc::clone(&runtime);
+        let rw_task =
+            tokio::spawn(async move { handle_session(rw_server, rw_rt, None, None).await });
+
+        rw_client.write_all(&[1u8]).await.expect("rw minor");
+        let rw_hello = reddb_wire::redwire::build_client_hello_frame(
+            1,
+            ["anonymous"],
+            FEATURE_PARAMS,
+            Some("b118a-rw"),
+        )
+        .expect("rw hello");
+        rw_client
+            .write_all(&encode_frame(&rw_hello))
+            .await
+            .expect("write rw hello");
+        assert_eq!(
+            read_frame_async(&mut rw_client).await.unwrap().kind,
+            MessageKind::HelloAck
+        );
+        let rw_auth_resp =
+            reddb_wire::redwire::build_auth_response_frame(2, b"{}".to_vec()).expect("rw auth");
+        rw_client
+            .write_all(&encode_frame(&rw_auth_resp))
+            .await
+            .expect("rw auth");
+        assert_eq!(
+            read_frame_async(&mut rw_client).await.unwrap().kind,
+            MessageKind::AuthOk
+        );
+        rw_client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                3,
+                b"INSERT INTO rw_b118a (id, note) VALUES (2, 'from-rw-sibling')".to_vec(),
+            )))
+            .await
+            .expect("rw insert");
+        assert_eq!(
+            read_frame_async(&mut rw_client).await.unwrap().kind,
+            MessageKind::Result
+        );
+
+        // Read-only session still sees the sibling write and still blocks writes.
+        ro_client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                30,
+                b"SELECT COUNT(*) AS n FROM rw_b118a".to_vec(),
+            )))
+            .await
+            .expect("ro count");
+        assert_eq!(
+            read_frame_async(&mut ro_client).await.unwrap().kind,
+            MessageKind::Result
+        );
+
+        let rows = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM rw_b118a")
+            .expect("verify count");
+        assert_eq!(
+            rows.result.records[0].get("n"),
+            Some(&reddb_types::Value::Integer(2))
+        );
+
+        for client in [&mut ro_client, &mut rw_client] {
+            client
+                .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 99, Vec::new())))
+                .await
+                .expect("bye");
+            let _ = read_frame_async(client).await;
+        }
+        ro_task.await.expect("ro join").expect("ro ok");
+        rw_task.await.expect("rw join").expect("rw ok");
     }
 }
 
