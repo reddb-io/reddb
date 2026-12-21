@@ -103,7 +103,8 @@ pub struct OperationalBootstrapInput {
     /// Command-level override. `red replica` sets this to `replica`; it wins
     /// over all env and flag input.
     pub forced_role: Option<String>,
-    /// `red server --role <standalone|primary|replica>`.
+    /// `red server --role <role>`, only when the user passed it. It wins over
+    /// `node_role`. See [`without_role_default`].
     pub role_flag: Option<String>,
     /// Human deployment topology, normally `REDDB_TOPOLOGY`.
     pub topology: Option<String>,
@@ -128,48 +129,48 @@ pub struct OperationalBootstrapPlan {
     pub config_file_path: String,
 }
 
+/// Drop the `--role` default from a flag schema, so a parsed `role` is always
+/// one the user passed. Otherwise the default hides `REDDB_NODE_ROLE`.
+pub fn without_role_default(
+    mut flags: Vec<crate::cli::types::FlagSchema>,
+) -> Vec<crate::cli::types::FlagSchema> {
+    for flag in flags.iter_mut().filter(|flag| flag.long == "role") {
+        flag.default = None;
+    }
+    flags
+}
+
 pub fn resolve_operational_bootstrap(
     input: OperationalBootstrapInput,
 ) -> Result<OperationalBootstrapPlan, String> {
     let topology = parse_optional_topology(input.topology.as_deref())?;
     let env_node_role = parse_optional_node_role(input.node_role.as_deref())?;
-    let process_node_role =
-        parse_process_role(input.forced_role.as_deref().or(input.role_flag.as_deref()))?;
+    let topology_node_role = topology.map(default_node_role_for_topology);
 
-    let node_role = if let Some(forced) = input.forced_role.as_deref() {
-        parse_process_role(Some(forced))?.expect("forced process role is present")
+    // Precedence: command role, `--role`, node role, topology default.
+    let node_role = if let Some(forced) = parse_process_role(input.forced_role.as_deref())? {
+        forced
+    } else if let Some(role) = parse_process_role(input.role_flag.as_deref())? {
+        // Serverless nodes and cluster members also run the `standalone` process
+        // role, so `--role standalone` keeps those more specific node roles.
+        [env_node_role, topology_node_role]
+            .into_iter()
+            .flatten()
+            .find(|candidate| {
+                role == OperationalNodeRole::Standalone
+                    && candidate.process_role() == role.process_role()
+            })
+            .unwrap_or(role)
     } else {
         env_node_role
-            .or_else(|| match process_node_role {
-                Some(
-                    OperationalNodeRole::Primary
-                    | OperationalNodeRole::Replica
-                    | OperationalNodeRole::Witness
-                    | OperationalNodeRole::Router,
-                ) => process_node_role,
-                _ => topology.map(default_node_role_for_topology),
-            })
-            .or(process_node_role)
+            .or(topology_node_role)
             .unwrap_or(OperationalNodeRole::Standalone)
     };
 
     let topology = topology.unwrap_or_else(|| node_role.implied_topology());
     validate_topology_node_role(topology, node_role)?;
 
-    // The CLI schema supplies --role=standalone even when the user only
-    // selected REDDB_NODE_ROLE or --node-role. Never boot a data runtime for
-    // an explicitly selected stateless router.
-    let process_role = match (node_role, process_node_role) {
-        (
-            OperationalNodeRole::Router,
-            None | Some(OperationalNodeRole::Standalone | OperationalNodeRole::Router),
-        ) => "router",
-        (OperationalNodeRole::Router, _) | (_, Some(OperationalNodeRole::Router)) => {
-            return Err("router role conflicts with the selected node role".into())
-        }
-        _ => process_node_role.unwrap_or(node_role).process_role(),
-    }
-    .to_string();
+    let process_role = node_role.process_role().to_string();
 
     let storage_profile = resolve_storage_selection(&input, topology)?;
     let config_file_path = resolve_config_file_path(input.config_file_path.as_deref());
@@ -475,7 +476,9 @@ mod tests {
             if let Some(flag) = flag {
                 args.extend([flag.to_string(), "router".to_string()]);
             }
-            let parser = SchemaParser::new(commands::flags_for_command(Some("server")));
+            let parser = SchemaParser::new(without_role_default(commands::flags_for_command(
+                Some("server"),
+            )));
             let result = parser.parse(&token::tokenize(&args));
             assert!(result.errors.is_empty(), "{:?}", result.errors);
             let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
@@ -491,6 +494,40 @@ mod tests {
             assert_eq!(plan.topology, OperationalTopology::Cluster);
             assert_eq!(plan.process_role, "router", "{flag:?}");
         }
+    }
+
+    #[test]
+    fn b137_role_flag_overrides_node_role() {
+        let resolve = |topology: Option<&str>, role: Option<&str>, node_role: Option<&str>| {
+            resolve_operational_bootstrap(OperationalBootstrapInput {
+                topology: topology.map(str::to_string),
+                role_flag: role.map(str::to_string),
+                node_role: node_role.map(str::to_string),
+                ..Default::default()
+            })
+        };
+        let roles = ["standalone", "primary", "replica", "witness", "router"];
+        for node_role in roles {
+            let plan = resolve(None, None, Some(node_role)).unwrap();
+            assert_eq!(plan.process_role, node_role, "node role only");
+            for role in roles {
+                let plan = resolve(None, Some(role), Some(node_role)).unwrap();
+                assert_eq!(plan.process_role, role, "--role over {node_role}");
+                assert_eq!(plan.node_role.as_str(), role, "--role over {node_role}");
+            }
+        }
+        assert_eq!(resolve(None, None, None).unwrap().process_role, "standalone");
+
+        // `--role standalone` is also how cluster members and serverless nodes run.
+        for (topology, node_role) in [("cluster", "cluster-member"), ("serverless", "serverless")] {
+            for env in [Some(node_role), None] {
+                let plan = resolve(Some(topology), Some("standalone"), env).unwrap();
+                assert_eq!(plan.node_role.as_str(), node_role);
+                assert_eq!(plan.process_role, "standalone");
+            }
+        }
+        let err = resolve(Some("cluster"), Some("primary"), Some("cluster-member")).unwrap_err();
+        assert!(err.contains("not valid for topology"), "{err}");
     }
 
     #[test]
