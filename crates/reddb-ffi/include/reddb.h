@@ -20,6 +20,7 @@ extern "C" {
 
 typedef struct reddb_handle reddb_handle;
 typedef struct reddb_stmt reddb_stmt;
+typedef struct reddb_kv_slot reddb_kv_slot;
 
 #define REDDB_ABI_VERSION 1u
 
@@ -211,6 +212,122 @@ REDDB_API const uint8_t *reddb_stmt_column_blob(
 
 /* Destroy a prepared statement. NULL is safe. */
 REDDB_API void reddb_stmt_finalize(reddb_stmt *stmt);
+
+/*
+ * Open a reusable typed KV slot pinned to one non-vault KV collection.
+ * Rejects VAULT, red.config, system collections, and collections declared with
+ * non-KV models (TABLE, DOCUMENT, etc.) with REDDB_CALL_ERROR.
+ *
+ * Each reddb_kv_slot is owned by one caller thread at a time; multiple threads
+ * may hold separate slots against one shared reddb_handle and execute
+ * concurrently. Every slot must be released with reddb_kv_close before
+ * reddb_close.
+ */
+REDDB_API reddb_status reddb_kv_open(
+    reddb_handle *handle,
+    const char *collection,
+    reddb_kv_slot **out_slot,
+    char **out_error
+);
+
+/*
+ * Look up a key in slot's KV collection.
+ * Returns REDDB_ROW (100) on hit (value readable via reddb_kv_value_*),
+ * REDDB_DONE (101) on miss or TTL expiry, or a reddb_status error code (1..4).
+ * If key_len == (size_t)-1, key is treated as NUL-terminated UTF-8.
+ */
+REDDB_API int32_t reddb_kv_get(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    char **out_error
+);
+
+/* Typed value accessors for the most recent REDDB_ROW hit on slot. */
+REDDB_API reddb_value_type reddb_kv_value_type(const reddb_kv_slot *slot);
+REDDB_API int32_t reddb_kv_value_bool(const reddb_kv_slot *slot);
+REDDB_API int64_t reddb_kv_value_int64(const reddb_kv_slot *slot);
+REDDB_API uint64_t reddb_kv_value_uint64(const reddb_kv_slot *slot);
+REDDB_API double reddb_kv_value_double(const reddb_kv_slot *slot);
+
+/*
+ * Borrow UTF-8 text or raw bytes directly from the last reddb_kv_get hit
+ * without copying or allocating (NOT guaranteed NUL-terminated; exact byte
+ * length in *out_len). Valid until the next get/put/delete/close on slot.
+ */
+REDDB_API const char *reddb_kv_value_text(const reddb_kv_slot *slot, size_t *out_len);
+REDDB_API const uint8_t *reddb_kv_value_blob(const reddb_kv_slot *slot, size_t *out_len);
+
+/*
+ * Typed KV writes through the authoritative MVCC/TTL/WAL path.
+ * ttl_ms == 0 stores without expiration; ttl_ms > 0 sets an exact-ms TTL.
+ * If key_len or val_len == (size_t)-1, the corresponding UTF-8 pointer is
+ * treated as NUL-terminated.
+ */
+REDDB_API reddb_status reddb_kv_put_text(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    const char *utf8,
+    size_t val_len,
+    uint64_t ttl_ms,
+    char **out_error
+);
+REDDB_API reddb_status reddb_kv_put_blob(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    const uint8_t *bytes,
+    size_t val_len,
+    uint64_t ttl_ms,
+    char **out_error
+);
+REDDB_API reddb_status reddb_kv_put_int64(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    int64_t value,
+    uint64_t ttl_ms,
+    char **out_error
+);
+REDDB_API reddb_status reddb_kv_put_double(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    double value,
+    uint64_t ttl_ms,
+    char **out_error
+);
+REDDB_API reddb_status reddb_kv_put_bool(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    int32_t value,
+    uint64_t ttl_ms,
+    char **out_error
+);
+REDDB_API reddb_status reddb_kv_put_null(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    uint64_t ttl_ms,
+    char **out_error
+);
+
+/*
+ * Delete a key from slot's KV collection. When out_deleted is non-NULL,
+ * writes 1 if the key existed and 0 on miss.
+ */
+REDDB_API reddb_status reddb_kv_delete(
+    reddb_kv_slot *slot,
+    const char *key,
+    size_t key_len,
+    int32_t *out_deleted,
+    char **out_error
+);
+
+/* Destroy a typed KV slot. NULL is safe. */
+REDDB_API void reddb_kv_close(reddb_kv_slot *slot);
 
 /*
  * Checkpoint (when dirty), close, and release a handle. The handle is invalid

@@ -100,6 +100,18 @@ impl<'a> KvReadResolver<'a> {
         self.project(key, |entity| entity.id)
     }
 
+    pub(crate) fn value_with_manager(
+        runtime: &RedDBRuntime,
+        collection: &str,
+        versioned: bool,
+        manager: &crate::storage::SegmentManager,
+        key: &str,
+    ) -> RedDBResult<Option<Value>> {
+        project_from_manager(runtime, collection, versioned, manager, key, |entity| {
+            super::impl_kv::kv_value_from_entity(entity).unwrap_or(Value::Null)
+        })
+    }
+
     fn project<T>(
         &self,
         key: &str,
@@ -115,67 +127,85 @@ impl<'a> KvReadResolver<'a> {
         let Some(manager) = store.get_collection(self.collection) else {
             return Ok(None);
         };
-        store.read_keyed(self.collection, key, manager.has_backing(), || {
-            let now_ms = current_unix_ms();
-            let snapshot_manager = self.runtime.snapshot_manager();
-            let current_snapshot = super::impl_core::capture_current_snapshot();
-            let fast_probe_eligible = !self.versioned
-                && !self.runtime.inner.db.snapshot().is_replica_role()
-                && self.runtime.current_xid().is_none()
-                && snapshot_manager.is_idle_for_point_read()
-                && current_snapshot.as_ref().is_none_or(|ctx| {
-                    ctx.branch.is_none()
-                        && ctx.serializable_reader.is_none()
-                        && ctx.own_xids.is_empty()
-                        && !ctx.requires_index_fallback
-                });
-            if fast_probe_eligible {
-                // Fast lock-free probe for idle autocommit plain KV (`B-83`).
-                // Falls back to full MVCC snapshot-validated selection whenever
-                // an entity has a non-visible/aborted `xmin`, nonzero `xmax`,
-                // expired TTL metadata, or a concurrent transaction becomes active.
-                match manager.try_project_key_entity_with_metadata(
-                    key,
-                    None,
-                    false,
-                    usize::MAX,
-                    |entity, metadata| {
-                        if snapshot_manager.try_autocommit_point_visible(entity.xmin, entity.xmax)
-                            != Some(true)
-                            || entity_metadata_expired(entity, metadata, now_ms)
-                        {
-                            FastKeyedOutcome::NeedsVersionedFallback
-                        } else {
-                            FastKeyedOutcome::Live(projection(entity))
-                        }
-                    },
-                )? {
-                    Some(FastKeyedOutcome::Live(value)) => return Ok(Some(value)),
-                    Some(FastKeyedOutcome::NeedsVersionedFallback) => {}
-                    None => return Ok(None),
-                }
-            }
-            let (snapshot, _retention) = if let Some(snapshot) = current_snapshot {
-                (snapshot, None)
-            } else {
-                let (snapshot, retention) = self.runtime.native_read_snapshot()?;
-                (snapshot, Some(retention))
-            };
-            manager
-                .try_project_key_entity_with_metadata(
-                    key,
-                    Some(&snapshot),
-                    true,
-                    usize::MAX,
-                    |entity, metadata| {
-                        (!entity_metadata_expired(entity, metadata, now_ms))
-                            .then(|| projection(entity))
-                    },
-                )
-                .map(Option::flatten)
-                .map_err(RedDBError::from)
-        })
+        project_from_manager(
+            self.runtime,
+            self.collection,
+            self.versioned,
+            &manager,
+            key,
+            projection,
+        )
     }
+}
+
+fn project_from_manager<T>(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    versioned: bool,
+    manager: &crate::storage::SegmentManager,
+    key: &str,
+    mut projection: impl FnMut(&UnifiedEntity) -> T,
+) -> RedDBResult<Option<T>> {
+    let store = runtime.db().store();
+    store.read_keyed(collection, key, manager.has_backing(), || {
+        let now_ms = current_unix_ms();
+        let snapshot_manager = runtime.snapshot_manager();
+        let current_snapshot = super::impl_core::capture_current_snapshot();
+        let fast_probe_eligible = !versioned
+            && !runtime.inner.db.snapshot().is_replica_role()
+            && runtime.current_xid().is_none()
+            && snapshot_manager.is_idle_for_point_read()
+            && current_snapshot.as_ref().is_none_or(|ctx| {
+                ctx.branch.is_none()
+                    && ctx.serializable_reader.is_none()
+                    && ctx.own_xids.is_empty()
+                    && !ctx.requires_index_fallback
+            });
+        if fast_probe_eligible {
+            // Fast lock-free probe for idle autocommit plain KV (`B-83`).
+            // Falls back to full MVCC snapshot-validated selection whenever
+            // an entity has a non-visible/aborted `xmin`, nonzero `xmax`,
+            // expired TTL metadata, or a concurrent transaction becomes active.
+            match manager.try_project_key_entity_with_metadata(
+                key,
+                None,
+                false,
+                usize::MAX,
+                |entity, metadata| {
+                    if snapshot_manager.try_autocommit_point_visible(entity.xmin, entity.xmax)
+                        != Some(true)
+                        || entity_metadata_expired(entity, metadata, now_ms)
+                    {
+                        FastKeyedOutcome::NeedsVersionedFallback
+                    } else {
+                        FastKeyedOutcome::Live(projection(entity))
+                    }
+                },
+            )? {
+                Some(FastKeyedOutcome::Live(value)) => return Ok(Some(value)),
+                Some(FastKeyedOutcome::NeedsVersionedFallback) => {}
+                None => return Ok(None),
+            }
+        }
+        let (snapshot, _retention) = if let Some(snapshot) = current_snapshot {
+            (snapshot, None)
+        } else {
+            let (snapshot, retention) = runtime.native_read_snapshot()?;
+            (snapshot, Some(retention))
+        };
+        manager
+            .try_project_key_entity_with_metadata(
+                key,
+                Some(&snapshot),
+                true,
+                usize::MAX,
+                |entity, metadata| {
+                    (!entity_metadata_expired(entity, metadata, now_ms)).then(|| projection(entity))
+                },
+            )
+            .map(Option::flatten)
+            .map_err(RedDBError::from)
+    })
 }
 
 pub(super) fn is_versioned(

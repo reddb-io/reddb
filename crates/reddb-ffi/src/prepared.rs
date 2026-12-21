@@ -765,7 +765,7 @@ fn value_to_param_value(value: &Value) -> ParamValue {
     }
 }
 
-fn value_type_code(value: &Value) -> ReddbValueType {
+pub(crate) fn value_type_code(value: &Value) -> ReddbValueType {
     match value {
         Value::Null => ReddbValueType::Null,
         Value::Boolean(_) => ReddbValueType::Bool,
@@ -781,7 +781,7 @@ fn value_type_code(value: &Value) -> ReddbValueType {
     }
 }
 
-fn value_borrowed_str(value: &Value) -> Option<&str> {
+pub(crate) fn value_borrowed_str(value: &Value) -> Option<&str> {
     match value {
         Value::Text(s) => Some(s.as_ref()),
         Value::Email(s)
@@ -793,11 +793,56 @@ fn value_borrowed_str(value: &Value) -> Option<&str> {
     }
 }
 
-fn value_borrowed_bytes(value: &Value) -> Option<&[u8]> {
+pub(crate) fn value_borrowed_bytes(value: &Value) -> Option<&[u8]> {
     match value {
         Value::Blob(bytes) | Value::Json(bytes) => Some(bytes.as_slice()),
         Value::Uuid(bytes) => Some(bytes.as_slice()),
         _ => value_borrowed_str(value).map(str::as_bytes),
+    }
+}
+
+pub(crate) fn value_as_bool(value: &Value) -> i32 {
+    match value {
+        Value::Boolean(b) => i32::from(*b),
+        Value::Integer(n) | Value::BigInt(n) => i32::from(*n != 0),
+        Value::UnsignedInteger(n) => i32::from(*n != 0),
+        _ => 0,
+    }
+}
+
+pub(crate) fn value_as_int64(value: &Value) -> i64 {
+    match value {
+        Value::Integer(n)
+        | Value::BigInt(n)
+        | Value::Timestamp(n)
+        | Value::TimestampMs(n)
+        | Value::Duration(n) => *n,
+        Value::UnsignedInteger(n) => i64::try_from(*n).unwrap_or(i64::MAX),
+        Value::Boolean(b) => i64::from(*b),
+        #[allow(clippy::cast_possible_truncation)]
+        Value::Float(f) if f.is_finite() => *f as i64,
+        _ => 0,
+    }
+}
+
+pub(crate) fn value_as_uint64(value: &Value) -> u64 {
+    match value {
+        Value::UnsignedInteger(n) => *n,
+        Value::Integer(n) | Value::BigInt(n) => u64::try_from(*n).unwrap_or(0),
+        Value::Boolean(b) => u64::from(*b),
+        _ => 0,
+    }
+}
+
+pub(crate) fn value_as_double(value: &Value) -> f64 {
+    match value {
+        Value::Float(f) => *f,
+        #[allow(clippy::cast_precision_loss)]
+        Value::Integer(n) | Value::BigInt(n) => *n as f64,
+        #[allow(clippy::cast_precision_loss)]
+        Value::UnsignedInteger(n) => *n as f64,
+        Value::Boolean(true) => 1.0,
+        _ => 0.0,
     }
 }
 
