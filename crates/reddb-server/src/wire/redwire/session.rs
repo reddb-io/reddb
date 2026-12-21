@@ -435,7 +435,19 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let permit = redwire_execution_permit(runtime).await?;
+    redwire_spawn_blocking_classified(runtime, false, execute).await
+}
+
+async fn redwire_spawn_blocking_classified<F, R>(
+    runtime: &RedDBRuntime,
+    latency_sensitive: bool,
+    execute: F,
+) -> Result<R, RedWireExecutionError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = redwire_execution_permit(runtime, latency_sensitive).await?;
     redwire_spawn_blocking_with_ticket(runtime, permit, None, execute).await
 }
 
@@ -570,18 +582,222 @@ fn sync_redwire_txn_permit(
 
 async fn redwire_execution_permit(
     runtime: &RedDBRuntime,
+    latency_sensitive: bool,
 ) -> Result<crate::transport::execution_admission::ExecutionPermit, RedWireExecutionError> {
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
     let admission = runtime.execution_admission();
-    if let Some(permit) = admission.try_acquire_classified(false) {
+    if let Some(permit) = admission.try_acquire_classified(latency_sensitive) {
         return Ok(permit);
     }
-    match tokio::time::timeout(runtime.execution_queue_timeout(), admission.acquire()).await {
+    match tokio::time::timeout(
+        runtime.execution_queue_timeout(),
+        admission.acquire_classified(latency_sensitive),
+    )
+    .await
+    {
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(ExecutionAdmissionError::QueueFull)) => Err(RedWireExecutionError::QueueFull),
         Ok(Err(ExecutionAdmissionError::Closed)) => Err(RedWireExecutionError::Closed),
         Err(_) => Err(RedWireExecutionError::QueueTimeout),
+    }
+}
+
+#[inline]
+fn is_sql_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_keyword_ci(haystack: &[u8], keyword_upper: &[u8]) -> bool {
+    if keyword_upper.is_empty() || haystack.len() < keyword_upper.len() {
+        return false;
+    }
+    let klen = keyword_upper.len();
+    for i in 0..=haystack.len() - klen {
+        if i > 0 && is_sql_ident_byte(haystack[i - 1]) {
+            continue;
+        }
+        if i + klen < haystack.len() && is_sql_ident_byte(haystack[i + klen]) {
+            continue;
+        }
+        if haystack[i..i + klen]
+            .iter()
+            .zip(keyword_upper)
+            .all(|(a, b)| a.to_ascii_uppercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_fn_call_ci(haystack: &[u8], fn_name_upper: &[u8]) -> bool {
+    if fn_name_upper.is_empty() || haystack.len() <= fn_name_upper.len() {
+        return false;
+    }
+    let flen = fn_name_upper.len();
+    for i in 0..haystack.len() - flen {
+        if i > 0 && is_sql_ident_byte(haystack[i - 1]) {
+            continue;
+        }
+        if !haystack[i..i + flen]
+            .iter()
+            .zip(fn_name_upper)
+            .all(|(a, b)| a.to_ascii_uppercase() == *b)
+        {
+            continue;
+        }
+        let mut j = i + flen;
+        while j < haystack.len() && haystack[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if haystack.get(j) == Some(&b'(') {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_keyword_ci(bytes: &[u8], keyword_upper: &[u8]) -> bool {
+    if bytes.len() < keyword_upper.len() {
+        return false;
+    }
+    if !bytes[..keyword_upper.len()].eq_ignore_ascii_case(keyword_upper) {
+        return false;
+    }
+    match bytes.get(keyword_upper.len()) {
+        None => true,
+        Some(next) => !is_sql_ident_byte(*next),
+    }
+}
+
+/// Classify a RedWire SQL statement for execution-admission workload routing (`B-84b`):
+/// - `true` (`oltp` / latency-sensitive): `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `MERGE`,
+///   `PUT`, `SET`, transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`),
+///   `KV`, `QUEUE`, `GET`, `PING`, trivial scalar `SELECT` without `FROM`, and bounded
+///   non-aggregate single-table point `SELECT ... WHERE ... = / IN (...)`.
+/// - `false` (`analytics` / bulk): aggregate `SELECT`, `GROUP BY`, `HAVING`, `JOIN`,
+///   `ORDER BY`, `UNION`, `DISTINCT`, window functions, subqueries, multi-row scans,
+///   DDL, `VACUUM`, `BACKUP`, `RESTORE`, `EXPLAIN`, `SEARCH`, `MATCH`, `ASK`.
+fn redwire_sql_is_latency_sensitive(raw: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < raw.len() && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let bytes = &raw[start..];
+    if bytes.is_empty() {
+        return false;
+    }
+    if starts_with_keyword_ci(bytes, b"INSERT")
+        || starts_with_keyword_ci(bytes, b"UPDATE")
+        || starts_with_keyword_ci(bytes, b"DELETE")
+        || starts_with_keyword_ci(bytes, b"UPSERT")
+        || starts_with_keyword_ci(bytes, b"MERGE")
+        || starts_with_keyword_ci(bytes, b"PUT")
+        || starts_with_keyword_ci(bytes, b"SET")
+        || starts_with_keyword_ci(bytes, b"BEGIN")
+        || starts_with_keyword_ci(bytes, b"COMMIT")
+        || starts_with_keyword_ci(bytes, b"ROLLBACK")
+        || starts_with_keyword_ci(bytes, b"SAVEPOINT")
+        || starts_with_keyword_ci(bytes, b"RELEASE")
+        || starts_with_keyword_ci(bytes, b"KV")
+        || starts_with_keyword_ci(bytes, b"QUEUE")
+        || starts_with_keyword_ci(bytes, b"GET")
+        || starts_with_keyword_ci(bytes, b"PING")
+    {
+        return true;
+    }
+    if !starts_with_keyword_ci(bytes, b"SELECT") {
+        return false;
+    }
+    if !contains_keyword_ci(bytes, b"FROM") {
+        return true;
+    }
+    if bytes.len() > 512 || !contains_keyword_ci(bytes, b"WHERE") {
+        return false;
+    }
+    if !(bytes.contains(&b'=') || contains_keyword_ci(bytes, b"IN")) {
+        return false;
+    }
+    !(contains_keyword_ci(bytes, b"JOIN")
+        || contains_keyword_ci(bytes, b"GROUP")
+        || contains_keyword_ci(bytes, b"ORDER")
+        || contains_keyword_ci(bytes, b"HAVING")
+        || contains_keyword_ci(bytes, b"UNION")
+        || contains_keyword_ci(bytes, b"DISTINCT")
+        || contains_keyword_ci(bytes, b"OVER")
+        || contains_keyword_ci(bytes, b"FOR")
+        || contains_fn_call_ci(bytes, b"COUNT")
+        || contains_fn_call_ci(bytes, b"SUM")
+        || contains_fn_call_ci(bytes, b"AVG")
+        || contains_fn_call_ci(bytes, b"MIN")
+        || contains_fn_call_ci(bytes, b"MAX")
+        || contains_fn_call_ci(bytes, b"STDDEV")
+        || contains_fn_call_ci(bytes, b"PERCENTILE_CONT")
+        || contains_fn_call_ci(bytes, b"PERCENTILE_DISC")
+        || contains_fn_call_ci(bytes, b"ARRAY_AGG")
+        || contains_fn_call_ci(bytes, b"STRING_AGG")
+        || contains_fn_call_ci(bytes, b"GROUP_CONCAT")
+        || contains_ascii_ci(bytes, b"(SELECT"))
+}
+
+fn redwire_frame_is_latency_sensitive(
+    frame: &Frame,
+    prepared_latency: &std::collections::HashMap<u32, bool>,
+) -> bool {
+    match frame.kind {
+        MessageKind::Query | MessageKind::QueryBinary => {
+            redwire_sql_is_latency_sensitive(frame.payload.as_slice())
+        }
+        MessageKind::QueryWithParams => {
+            if frame.payload.len() < 4 {
+                return false;
+            }
+            let sql_len = u32::from_le_bytes([
+                frame.payload[0],
+                frame.payload[1],
+                frame.payload[2],
+                frame.payload[3],
+            ]) as usize;
+            frame
+                .payload
+                .get(4..4usize.saturating_add(sql_len))
+                .is_some_and(redwire_sql_is_latency_sensitive)
+        }
+        MessageKind::ExecutePrepared => {
+            if frame.payload.len() < 4 {
+                return false;
+            }
+            let stmt_id = u32::from_le_bytes([
+                frame.payload[0],
+                frame.payload[1],
+                frame.payload[2],
+                frame.payload[3],
+            ]);
+            prepared_latency.get(&stmt_id).copied().unwrap_or(false)
+        }
+        MessageKind::TypedInsert
+        | MessageKind::QueuePush
+        | MessageKind::QueueAck
+        | MessageKind::Get
+        | MessageKind::Delete => true,
+        _ => false,
+    }
+}
+
+fn record_prepared_latency_from_reply(
+    prepare_sql: &[u8],
+    reply: &Frame,
+    prepared_latency: &mut std::collections::HashMap<u32, bool>,
+) {
+    if reply.kind == MessageKind::PreparedOk && reply.payload.len() >= 4 {
+        let stmt_id = u32::from_le_bytes([
+            reply.payload[0],
+            reply.payload[1],
+            reply.payload[2],
+            reply.payload[3],
+        ]);
+        prepared_latency.insert(stmt_id, redwire_sql_is_latency_sensitive(prepare_sql));
     }
 }
 
@@ -894,6 +1110,8 @@ where
     // module's execution scope for this connection's queries.
     let mut stream_session: Option<crate::wire::listener::BulkStreamSession> = None;
     let mut prepared_stmts = crate::wire::listener::PreparedStatements::default();
+    let mut prepared_latency: std::collections::HashMap<u32, bool> =
+        std::collections::HashMap::new();
     let fast_watchdog = runtime.execution_watchdog().register_fast_slot("RedWire");
     let base_op_ctx = redwire_operation_context(&session, connection.id(), 0);
     let authorized_mask =
@@ -977,6 +1195,11 @@ where
                         )
                     });
                     let reply = rewrap_length_prefixed_handler_response(&raw, frame.correlation_id);
+                    record_prepared_latency_from_reply(
+                        &frame.payload,
+                        &reply,
+                        &mut prepared_latency,
+                    );
                     write_frame_direct(
                         direct_stream.get_mut(),
                         &mut direct_send_buf,
@@ -991,23 +1214,26 @@ where
                 | MessageKind::ExecutePrepared
                     if !redwire_query_may_park(&frame) =>
                 {
-                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
-                        Ok(permit) => permit,
-                        Err(error) => {
-                            let err_frame = build_error_frame_lossy(
-                                frame.correlation_id,
-                                &error.client_message(),
-                            );
-                            write_frame_direct(
-                                direct_stream.get_mut(),
-                                &mut direct_send_buf,
-                                runtime.as_ref(),
-                                err_frame,
-                            )
-                            .await?;
-                            continue;
-                        }
-                    };
+                    let latency_sensitive =
+                        redwire_frame_is_latency_sensitive(&frame, &prepared_latency);
+                    let permit =
+                        match redwire_execution_permit(runtime.as_ref(), latency_sensitive).await {
+                            Ok(permit) => permit,
+                            Err(error) => {
+                                let err_frame = build_error_frame_lossy(
+                                    frame.correlation_id,
+                                    &error.client_message(),
+                                );
+                                write_frame_direct(
+                                    direct_stream.get_mut(),
+                                    &mut direct_send_buf,
+                                    runtime.as_ref(),
+                                    err_frame,
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
                     let role = session.role;
                     let cancellation = matches!(
                         frame.kind,
@@ -1324,7 +1550,8 @@ where
                 | MessageKind::QueryBinary
                 | MessageKind::ExecutePrepared
         ) {
-            let permit = match redwire_execution_permit(runtime.as_ref()).await {
+            let latency_sensitive = redwire_frame_is_latency_sensitive(&frame, &prepared_latency);
+            let permit = match redwire_execution_permit(runtime.as_ref(), latency_sensitive).await {
                 Ok(permit) => permit,
                 Err(error) => {
                     send_execution_error(&out_tx, frame.correlation_id, error).await?;
@@ -1543,7 +1770,7 @@ where
         }) {
             let task_runtime = Arc::clone(&runtime);
             let login = Arc::clone(login);
-            match redwire_spawn_blocking(&runtime, move || {
+            match redwire_spawn_blocking_classified(&runtime, true, move || {
                 require_live_browser_login(&task_runtime, &login)
             })
             .await
@@ -1614,7 +1841,7 @@ where
                 let task_runtime = Arc::clone(&runtime);
                 let role = session.role;
                 let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
+                let result = redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
                     execute_with_redwire_context(&operation_context, role, || {
                         run_insert_dispatch(&task_runtime, &frame)
                     })
@@ -1629,7 +1856,7 @@ where
                 let role = session.role;
                 let correlation_id = frame.correlation_id;
                 if can_run_redwire_inline(runtime.as_ref()) {
-                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                    let permit = match redwire_execution_permit(runtime.as_ref(), true).await {
                         Ok(permit) => permit,
                         Err(error) => {
                             send_execution_error(&out_tx, correlation_id, error).await?;
@@ -1646,12 +1873,13 @@ where
                     queue_send(&out_tx, response).await?;
                 } else {
                     let task_runtime = Arc::clone(&runtime);
-                    let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                        execute_with_redwire_context(&operation_context, role, || {
-                            run_typed_insert(&task_runtime, &frame)
+                    let result =
+                        redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
+                            execute_with_redwire_context(&operation_context, role, || {
+                                run_typed_insert(&task_runtime, &frame)
+                            })
                         })
-                    })
-                    .await;
+                        .await;
                     match result {
                         Ok(response) => queue_send(&out_tx, response).await?,
                         Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
@@ -1662,7 +1890,7 @@ where
                 let role = session.role;
                 let correlation_id = frame.correlation_id;
                 if can_run_redwire_inline(runtime.as_ref()) {
-                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                    let permit = match redwire_execution_permit(runtime.as_ref(), true).await {
                         Ok(permit) => permit,
                         Err(error) => {
                             send_execution_error(&out_tx, correlation_id, error).await?;
@@ -1679,12 +1907,13 @@ where
                     queue_send(&out_tx, response).await?;
                 } else {
                     let task_runtime = Arc::clone(&runtime);
-                    let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                        execute_with_redwire_context(&operation_context, role, || {
-                            super::queue_stream::run_queue_push(&task_runtime, &frame)
+                    let result =
+                        redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
+                            execute_with_redwire_context(&operation_context, role, || {
+                                super::queue_stream::run_queue_push(&task_runtime, &frame)
+                            })
                         })
-                    })
-                    .await;
+                        .await;
                     match result {
                         Ok(response) => queue_send(&out_tx, response).await?,
                         Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
@@ -1696,7 +1925,7 @@ where
                 let correlation_id = frame.correlation_id;
                 let subs = Arc::clone(&queue_subs);
                 if can_run_redwire_inline(runtime.as_ref()) {
-                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                    let permit = match redwire_execution_permit(runtime.as_ref(), true).await {
                         Ok(permit) => permit,
                         Err(error) => {
                             send_execution_error(&out_tx, correlation_id, error).await?;
@@ -1713,12 +1942,13 @@ where
                     queue_send(&out_tx, response).await?;
                 } else {
                     let task_runtime = Arc::clone(&runtime);
-                    let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                        execute_with_redwire_context(&operation_context, role, || {
-                            super::queue_stream::run_queue_ack(&task_runtime, &frame, &subs)
+                    let result =
+                        redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
+                            execute_with_redwire_context(&operation_context, role, || {
+                                super::queue_stream::run_queue_ack(&task_runtime, &frame, &subs)
+                            })
                         })
-                    })
-                    .await;
+                        .await;
                     match result {
                         Ok(response) => queue_send(&out_tx, response).await?,
                         Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
@@ -1784,7 +2014,7 @@ where
                 .await?;
             }
             MessageKind::BulkStreamRows => {
-                let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                let permit = match redwire_execution_permit(runtime.as_ref(), false).await {
                     Ok(permit) => permit,
                     Err(error) => {
                         send_execution_error(&out_tx, frame.correlation_id, error).await?;
@@ -1823,7 +2053,7 @@ where
                 }
             }
             MessageKind::BulkStreamCommit => {
-                let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                let permit = match redwire_execution_permit(runtime.as_ref(), false).await {
                     Ok(permit) => permit,
                     Err(error) => {
                         send_execution_error(&out_tx, frame.correlation_id, error).await?;
@@ -1866,17 +2096,15 @@ where
                         &mut prepared_stmts,
                     )
                 });
-                queue_send(
-                    &out_tx,
-                    rewrap_length_prefixed_handler_response(&raw, frame.correlation_id),
-                )
-                .await?;
+                let reply = rewrap_length_prefixed_handler_response(&raw, frame.correlation_id);
+                record_prepared_latency_from_reply(&frame.payload, &reply, &mut prepared_latency);
+                queue_send(&out_tx, reply).await?;
             }
             MessageKind::Get => {
                 let task_runtime = Arc::clone(&runtime);
                 let role = session.role;
                 let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
+                let result = redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
                     execute_with_redwire_context(&operation_context, role, || {
                         run_get(&task_runtime, &frame)
                     })
@@ -1891,7 +2119,7 @@ where
                 let task_runtime = Arc::clone(&runtime);
                 let role = session.role;
                 let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
+                let result = redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
                     execute_with_redwire_context(&operation_context, role, || {
                         run_delete(&task_runtime, &frame)
                     })
@@ -2244,7 +2472,8 @@ where
                         continue;
                     }
                 };
-                let execution_permit = match redwire_execution_permit(runtime.as_ref()).await {
+                let execution_permit = match redwire_execution_permit(runtime.as_ref(), false).await
+                {
                     Ok(permit) => permit,
                     Err(error) => {
                         // StreamError is terminal for an input stream. Earlier
@@ -2547,7 +2776,7 @@ where
         // outside this authority can proceed to the federated OAuth validator.
         if let Some(authority) = runtime.browser_token_authority() {
             let browser_token = raw.clone();
-            let validation = redwire_spawn_blocking(runtime, move || {
+            let validation = redwire_spawn_blocking_classified(runtime, true, move || {
                 let now = (crate::auth::now_ms() / 1000) as i64;
                 authority.validate(&browser_token, TokenType::Access, now)
             })
@@ -3434,7 +3663,7 @@ mod tests {
         let admission = runtime.execution_admission();
         let active = admission.acquire().await.expect("active slot");
 
-        let error = redwire_execution_permit(&runtime).await.unwrap_err();
+        let error = redwire_execution_permit(&runtime, false).await.unwrap_err();
         assert_eq!(error.code(), "execution_queue_full");
         drop(active);
     }
@@ -3446,7 +3675,7 @@ mod tests {
         let admission = runtime.execution_admission();
         let active = admission.acquire().await.expect("active slot");
 
-        let error = redwire_execution_permit(&runtime).await.unwrap_err();
+        let error = redwire_execution_permit(&runtime, false).await.unwrap_err();
         assert_eq!(error.code(), "execution_queue_timeout");
         drop(active);
     }
@@ -5113,6 +5342,207 @@ mod tests {
         drop(held_txn);
         client
             .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 16, Vec::new())))
+            .await
+            .expect("bye");
+        let _ = read_frame_async(&mut client).await;
+        task.await.expect("session join").expect("session ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b84_redwire_classifies_oltp_writes_point_reads_and_protects_reserve_from_analytics() {
+        // 1. Direct SQL classifier coverage.
+        for oltp_sql in [
+            "INSERT INTO orders (id, region, amount) VALUES (1, 'us', 10)",
+            "UPDATE orders SET amount = 20 WHERE id = 1",
+            "DELETE FROM orders WHERE id = 1",
+            "SELECT id, amount FROM orders WHERE id = 1",
+            "SELECT id, amount FROM orders WHERE id = $1",
+            "SELECT 1",
+            "BEGIN",
+            "COMMIT",
+            "KV GET my_kv 'k1'",
+            "QUEUE PUSH jobs 'payload'",
+        ] {
+            assert!(
+                redwire_sql_is_latency_sensitive(oltp_sql.as_bytes()),
+                "expected OLTP classification for: {oltp_sql}"
+            );
+        }
+        for analytics_sql in [
+            "SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY region",
+            "SELECT COUNT(*) FROM orders WHERE id = 1",
+            "SELECT SUM(amount) FROM orders WHERE region = 'us'",
+            "SELECT * FROM orders",
+            "SELECT a.id FROM orders a JOIN items b ON a.id = b.order_id WHERE a.id = 1",
+            "SELECT id FROM orders WHERE region = 'us' ORDER BY id DESC LIMIT 10",
+            "VACUUM orders",
+        ] {
+            assert!(
+                !redwire_sql_is_latency_sensitive(analytics_sql.as_bytes()),
+                "expected analytics classification for: {analytics_sql}"
+            );
+        }
+
+        // 2. End-to-end RedWire session over duplex with active_max=3, cap=2, oltp_reserve=1.
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
+        runtime.set_execution_admission_gate_disabled(false);
+        runtime.configure_execution_admission(3, 8, 5_000);
+        runtime
+            .execute_query("CREATE TABLE rw_b84 (id INT PRIMARY KEY, region TEXT, amount INT)")
+            .expect("create table");
+        runtime
+            .execute_query("SET CONFIG runtime.execution_admission.analytics_max_concurrency = 2")
+            .expect("set cap");
+        runtime
+            .execute_query("SET CONFIG runtime.execution_admission.oltp_reserved_slots = 1")
+            .expect("set reserve");
+
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let rt_clone = Arc::clone(&runtime);
+        let task =
+            tokio::spawn(async move { handle_session(server_io, rt_clone, None, None).await });
+
+        // Handshake
+        client.write_all(&[1u8]).await.expect("minor");
+        let hello = reddb_wire::redwire::build_client_hello_frame(1, ["anonymous"], 0, Some("b84"))
+            .expect("hello");
+        client
+            .write_all(&encode_frame(&hello))
+            .await
+            .expect("write hello");
+        let _challenge = read_frame_async(&mut client).await.expect("challenge");
+        let auth_resp =
+            reddb_wire::redwire::build_auth_response_frame(2, b"{}".to_vec()).expect("auth resp");
+        client
+            .write_all(&encode_frame(&auth_resp))
+            .await
+            .expect("write auth resp");
+        let auth_ok = read_frame_async(&mut client).await.expect("auth ok");
+        assert_eq!(auth_ok.kind, MessageKind::AuthOk);
+
+        let build_qwp_payload = |sql: &str| -> Vec<u8> {
+            let mut payload = Vec::with_capacity(4 + sql.len() + 4);
+            payload.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+            payload.extend_from_slice(sql.as_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes()); // 0 bound params
+            payload
+        };
+
+        // Hold BOTH analytics slots (saturating analytics_max_concurrency = 2), leaving ONLY
+        // the 1 OLTP-reserved slot free!
+        let admission = runtime.execution_admission();
+        let held_a1 = admission
+            .try_acquire_classified(false)
+            .expect("analytics slot 1");
+        let held_a2 = admission
+            .try_acquire_classified(false)
+            .expect("analytics slot 2");
+        assert!(
+            admission.try_acquire_classified(false).is_none(),
+            "analytics cap=2 must be saturated"
+        );
+
+        let snap_before_oltp = admission.metrics_snapshot();
+
+        // Send QueryWithParams INSERT, Query INSERT, QueryWithParams point SELECT, Query point SELECT:
+        // all 4 MUST immediately succeed via the OLTP-reserved slot and increment class="oltp"!
+        for (cid, kind, payload) in [
+            (
+                10u64,
+                MessageKind::QueryWithParams,
+                build_qwp_payload("INSERT INTO rw_b84 (id, region, amount) VALUES (1, 'us', 100)"),
+            ),
+            (
+                11u64,
+                MessageKind::Query,
+                b"INSERT INTO rw_b84 (id, region, amount) VALUES (2, 'eu', 200)".to_vec(),
+            ),
+            (
+                12u64,
+                MessageKind::QueryWithParams,
+                build_qwp_payload("SELECT id, amount FROM rw_b84 WHERE id = 1"),
+            ),
+            (
+                13u64,
+                MessageKind::Query,
+                b"SELECT id, amount FROM rw_b84 WHERE id = 2".to_vec(),
+            ),
+        ] {
+            client
+                .write_all(&encode_frame(&Frame::new(kind, cid, payload)))
+                .await
+                .expect("write oltp frame");
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                read_frame_async(&mut client),
+            )
+            .await
+            .expect("OLTP frame must not block behind saturated analytics cap")
+            .expect("read oltp reply");
+            assert_eq!(
+                reply.kind,
+                MessageKind::Result,
+                "OLTP frame {cid} failed: {}",
+                String::from_utf8_lossy(&reply.payload)
+            );
+        }
+
+        let snap_after_oltp = admission.metrics_snapshot();
+        assert_eq!(
+            snap_after_oltp.oltp.admitted_total - snap_before_oltp.oltp.admitted_total,
+            4,
+            "all 4 RedWire OLTP writes & point reads must increment class=\"oltp\""
+        );
+        assert_eq!(
+            snap_after_oltp.analytics.admitted_total, snap_before_oltp.analytics.admitted_total,
+            "RedWire OLTP operations must not charge class=\"analytics\""
+        );
+
+        // Release held analytics permits and run aggregate QueryWithParams + Query:
+        // both MUST charge class="analytics"!
+        drop(held_a1);
+        drop(held_a2);
+        let snap_before_agg = admission.metrics_snapshot();
+        for (cid, kind, payload) in [
+            (
+                20u64,
+                MessageKind::QueryWithParams,
+                build_qwp_payload(
+                    "SELECT region, COUNT(*) AS n, SUM(amount) AS s FROM rw_b84 GROUP BY region",
+                ),
+            ),
+            (
+                21u64,
+                MessageKind::Query,
+                b"SELECT COUNT(*) AS n FROM rw_b84 WHERE id = 1".to_vec(),
+            ),
+        ] {
+            client
+                .write_all(&encode_frame(&Frame::new(kind, cid, payload)))
+                .await
+                .expect("write agg frame");
+            let reply = read_frame_async(&mut client).await.expect("read agg reply");
+            assert_eq!(
+                reply.kind,
+                MessageKind::Result,
+                "analytics frame {cid} failed: {}",
+                String::from_utf8_lossy(&reply.payload)
+            );
+        }
+
+        let snap_after_agg = admission.metrics_snapshot();
+        assert_eq!(
+            snap_after_agg.analytics.admitted_total - snap_before_agg.analytics.admitted_total,
+            2,
+            "RedWire aggregate queries must increment class=\"analytics\""
+        );
+        assert_eq!(
+            snap_after_agg.oltp.admitted_total, snap_before_agg.oltp.admitted_total,
+            "RedWire aggregate queries must not consume class=\"oltp\""
+        );
+
+        client
+            .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 99, Vec::new())))
             .await
             .expect("bye");
         let _ = read_frame_async(&mut client).await;
