@@ -1098,6 +1098,18 @@ pub(super) fn dispatch_ca_function_public(db: &RedDB, name: &str, args: &[Value]
     dispatch_ca_function(db, name, args)
 }
 
+fn ca_row_field<'a>(
+    row: &'a crate::storage::unified::entity::RowData,
+    schema: Option<&[String]>,
+    name: &str,
+) -> Option<&'a Value> {
+    if let Some(val) = row.get_field(name) {
+        return Some(val);
+    }
+    let idx = schema?.iter().position(|c| c == name)?;
+    row.columns.get(idx)
+}
+
 fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     use crate::storage::timeseries::continuous_aggregate::{
         ContinuousAggregateColumn, ContinuousAggregateSpec,
@@ -1162,6 +1174,9 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 &max_interval,
             )?;
             engine.register(spec);
+            if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
+                rt.invalidate_result_cache();
+            }
             Some(Value::Boolean(true))
         }
         "CA_DROP" => {
@@ -1170,19 +1185,22 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 _ => return Some(Value::Null),
             };
             engine.drop_aggregate(&ca_name);
+            if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
+                rt.invalidate_result_cache();
+            }
             Some(Value::Boolean(true))
         }
         "CA_STATE" => {
-            // Returns a JSON-ish summary — buckets count + last refreshed.
+            // Returns a JSON-ish summary — buckets count + last refreshed,
+            // reading metadata directly without cloning bucket history.
             let ca_name = match args.first()? {
                 Value::Text(s) => s.to_string(),
                 _ => return Some(Value::Null),
             };
-            match engine.state(&ca_name) {
-                Some(state) => Some(Value::text(format!(
+            match engine.summary(&ca_name) {
+                Some((last_refreshed_bucket_ns, bucket_count)) => Some(Value::text(format!(
                     "{{\"last_refreshed_bucket_ns\":{},\"bucket_count\":{}}}",
-                    state.last_refreshed_bucket_ns(),
-                    state.bucket_count()
+                    last_refreshed_bucket_ns, bucket_count
                 ))),
                 None => Some(Value::Null),
             }
@@ -1196,88 +1214,189 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
             Some(Value::Array(names))
         }
         "CA_REFRESH" => {
-            // CA_REFRESH(name [, now_ns]) — scans the source collection
-            // for row entities, extracts the timestamp column from the
-            // spec and every aggregated source_column, folds into
-            // buckets. `now_ns` defaults to wall-clock now.
+            // CA_REFRESH(name [, now_ns]) — forward watermark refresh.
+            // CA_REFRESH(name, start_ns, end_ns) — explicit late-data window
+            // recomputation that replaces overlapping buckets without
+            // double-counting.
             let ca_name = match args.first()? {
                 Value::Text(s) => s.to_string(),
                 _ => return Some(Value::Null),
             };
-            let now_ns = args
-                .get(1)
-                .and_then(|v| match v {
-                    Value::Integer(n) | Value::BigInt(n) => Some(*n as u64),
+            let parse_ts_arg = |val: &Value| -> Option<u64> {
+                match val {
+                    Value::Integer(n) | Value::BigInt(n) => u64::try_from(*n).ok(),
                     Value::UnsignedInteger(n) => Some(*n),
                     _ => None,
-                })
-                .unwrap_or_else(|| {
+                }
+            };
+            let store = db.store();
+            let read_limit = 16 * 1024 * 1024usize;
+            let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+            if cancel.check().is_err() {
+                return Some(Value::Null);
+            }
+            let scan_source = |spec: &ContinuousAggregateSpec,
+                               start: u64,
+                               end: u64|
+             -> Result<
+                Vec<crate::storage::timeseries::continuous_aggregate::RefreshPoint>,
+                (),
+            > {
+                let mut out = Vec::new();
+                let Some(mgr) = store.get_collection(&spec.source) else {
+                    return Ok(out);
+                };
+                let schema = mgr.column_schema();
+                let schema_slice = schema.as_deref().map(Vec::as_slice);
+                let mut seen = 0u64;
+                let mut cancelled = false;
+                let scan_res = mgr.try_for_each_entity(read_limit, |entity| {
+                    if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
+                        cancelled = true;
+                        return false;
+                    }
+                    seen += 1;
+                    if !crate::runtime::execution_context::entity_visible_under_current_snapshot(
+                        entity,
+                    ) {
+                        return true;
+                    }
+                    let crate::storage::unified::entity::EntityData::Row(row) = &entity.data else {
+                        return true;
+                    };
+                    let ts = match ca_row_field(row, schema_slice, "ts") {
+                        Some(Value::Integer(n) | Value::BigInt(n)) => match u64::try_from(*n) {
+                            Ok(v) => v,
+                            Err(_) => return true,
+                        },
+                        Some(Value::UnsignedInteger(n)) => *n,
+                        _ => return true,
+                    };
+                    if ts < start || ts >= end {
+                        return true;
+                    }
+                    let mut values = std::collections::HashMap::new();
+                    for col in &spec.columns {
+                        let v =
+                            ca_row_field(row, schema_slice, &col.source_column).and_then(
+                                |v| match v {
+                                    Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
+                                    Value::UnsignedInteger(n) => Some(*n as f64),
+                                    Value::Float(f) => Some(*f),
+                                    _ => None,
+                                },
+                            );
+                        if let Some(f) = v {
+                            values.insert(col.alias.clone(), f);
+                        }
+                    }
+                    out.push(
+                        crate::storage::timeseries::continuous_aggregate::RefreshPoint {
+                            ts_ns: ts,
+                            values,
+                        },
+                    );
+                    true
+                });
+                if cancelled || scan_res.is_err() {
+                    return Err(());
+                }
+                Ok(out)
+            };
+
+            if args.len() >= 3 {
+                let Some(start_ns) = args.get(1).and_then(parse_ts_arg) else {
+                    return Some(Value::Null);
+                };
+                let Some(end_ns) = args.get(2).and_then(parse_ts_arg) else {
+                    return Some(Value::Null);
+                };
+                match engine.try_refresh_window_with_spec(&ca_name, start_ns, end_ns, scan_source) {
+                    Ok(absorbed) => {
+                        if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
+                            rt.invalidate_result_cache();
+                        }
+                        Some(Value::Integer(absorbed as i64))
+                    }
+                    Err(()) => Some(Value::Null),
+                }
+            } else {
+                let now_ns = args.get(1).and_then(parse_ts_arg).unwrap_or_else(|| {
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos() as u64)
                         .unwrap_or(0)
                 });
-
-            let specs = engine.list();
-            let spec = specs.into_iter().find(|s| s.name == ca_name)?;
-            let store = db.store();
-            let time_col = "ts".to_string();
-            let columns = spec.columns.clone();
-            let source_name = spec.source.clone();
-            let source_cb: crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSource =
-                std::sync::Arc::new(move |src: &str, start: u64, end: u64| {
-                    let mut out = Vec::new();
-                    let Some(mgr) = store.get_collection(src) else {
-                        return out;
-                    };
-                    for entity in mgr.query_all(|_| true) {
+                let earliest_ts_probe =
+                    |spec: &ContinuousAggregateSpec| -> Result<Option<u64>, ()> {
+                        let Some(mgr) = store.get_collection(&spec.source) else {
+                            return Ok(None);
+                        };
+                        let schema = mgr.column_schema();
+                        let schema_slice = schema.as_deref().map(Vec::as_slice);
+                        let mut min_ts: Option<u64> = None;
+                        let mut seen = 0u64;
+                        let mut cancelled = false;
+                        let scan_res = mgr.try_for_each_entity(read_limit, |entity| {
+                        if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
+                            cancelled = true;
+                            return false;
+                        }
+                        seen += 1;
+                        if !crate::runtime::execution_context::entity_visible_under_current_snapshot(
+                            entity,
+                        ) {
+                            return true;
+                        }
                         let crate::storage::unified::entity::EntityData::Row(row) = &entity.data
                         else {
-                            continue;
+                            return true;
                         };
-                        let ts = match row.get_field(&time_col) {
-                            Some(Value::Integer(n) | Value::BigInt(n)) => *n as u64,
-                            Some(Value::UnsignedInteger(n)) => *n,
-                            _ => continue,
-                        };
-                        if ts < start || ts >= end {
-                            continue;
-                        }
-                        let mut values = std::collections::HashMap::new();
-                        for col in &columns {
-                            let v = row.get_field(&col.source_column).and_then(|v| match v {
-                                Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
-                                Value::UnsignedInteger(n) => Some(*n as f64),
-                                Value::Float(f) => Some(*f),
-                                _ => None,
-                            });
-                            if let Some(f) = v {
-                                values.insert(col.alias.clone(), f);
-                            }
-                        }
-                        out.push(
-                            crate::storage::timeseries::continuous_aggregate::RefreshPoint {
-                                ts_ns: ts,
-                                values,
+                        let ts = match ca_row_field(row, schema_slice, "ts") {
+                            Some(Value::Integer(n) | Value::BigInt(n)) => match u64::try_from(*n) {
+                                Ok(v) => v,
+                                Err(_) => return true,
                             },
-                        );
+                            Some(Value::UnsignedInteger(n)) => *n,
+                            _ => return true,
+                        };
+                        min_ts = Some(min_ts.map_or(ts, |prev| prev.min(ts)));
+                        true
+                    });
+                        if cancelled || scan_res.is_err() {
+                            return Err(());
+                        }
+                        Ok(min_ts)
+                    };
+                match engine.try_refresh_with_spec_bootstrap(
+                    &ca_name,
+                    now_ns,
+                    Some(earliest_ts_probe),
+                    scan_source,
+                ) {
+                    Ok(absorbed) => {
+                        if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
+                            rt.invalidate_result_cache();
+                        }
+                        Some(Value::Integer(absorbed as i64))
                     }
-                    out
-                });
-            let _ = source_name;
-            let absorbed = engine.refresh(&ca_name, now_ns, &source_cb);
-            Some(Value::Integer(absorbed as i64))
+                    Err(()) => Some(Value::Null),
+                }
+            }
         }
         "CA_QUERY" => {
             // CA_QUERY(name, bucket_start_ns, alias) — returns the
-            // aggregated value for a single bucket using the aggregator
-            // declared at registration time.
+            // aggregated value for a single bucket without cloning bucket
+            // history or scanning every registered spec.
             let ca_name = match args.first()? {
                 Value::Text(s) => s.to_string(),
                 _ => return Some(Value::Null),
             };
             let bucket_start = match args.get(1)? {
-                Value::Integer(n) | Value::BigInt(n) => *n as u64,
+                Value::Integer(n) | Value::BigInt(n) => match u64::try_from(*n) {
+                    Ok(v) => v,
+                    Err(_) => return Some(Value::Null),
+                },
                 Value::UnsignedInteger(n) => *n,
                 _ => return Some(Value::Null),
             };
@@ -1285,17 +1404,11 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 Value::Text(s) => s.to_string(),
                 _ => return Some(Value::Null),
             };
-            let state = engine.state(&ca_name)?;
-            let spec = engine.list().into_iter().find(|s| s.name == ca_name)?;
-            let agg = spec
-                .columns
-                .iter()
-                .find(|c| c.alias == alias)
-                .map(|c| c.agg)?;
-            state
-                .query(bucket_start, &alias, agg)
-                .map(Value::Float)
-                .or(Some(Value::Null))
+            Some(
+                engine
+                    .query_bucket(&ca_name, bucket_start, &alias)
+                    .map_or(Value::Null, Value::Float),
+            )
         }
         _ => None,
     }
@@ -1908,5 +2021,242 @@ mod tests {
         } else {
             panic!("expected Json");
         }
+    }
+
+    fn single_scalar(rt: &crate::RedDBRuntime, sql: &str) -> Value {
+        let res = rt.execute_query(sql).expect(sql).result;
+        assert_eq!(res.records.len(), 1, "expected 1 row for `{sql}`");
+        let col = &res.columns[0];
+        res.records[0].get(col).cloned().unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn b77_sql_ca_concurrent_refresh_and_query_parity() {
+        use std::sync::{Arc, Barrier};
+
+        let rt = Arc::new(
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime"),
+        );
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query(
+            "CREATE TABLE ca_metrics (id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, val DOUBLE PRECISION NOT NULL)",
+        )
+        .expect("create metrics");
+        rt.execute_query("INSERT INTO ca_metrics (id, ts, val) VALUES (1, 5000000000, 10.0)")
+            .expect("insert point");
+        assert_eq!(
+            single_scalar(
+                &rt,
+                "SELECT CA_REGISTER('ca_sum', 'ca_metrics', '1m', 'v', 'sum', 'val', '0s', '1h')"
+            ),
+            Value::Boolean(true)
+        );
+
+        let barrier = Arc::new(Barrier::new(4));
+        let absorbed_total: i64 = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let r = Arc::clone(&rt);
+                    s.spawn(move || {
+                        b.wait();
+                        match single_scalar(&r, "SELECT CA_REFRESH('ca_sum', 120000000000)") {
+                            Value::Integer(n) => n,
+                            other => panic!("expected Integer absorbed, got {other:?}"),
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+
+        assert_eq!(
+            absorbed_total, 1,
+            "concurrent SQL CA_REFRESH must absorb the point exactly once"
+        );
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_QUERY('ca_sum', 0, 'v')"),
+            Value::Float(10.0)
+        );
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_STATE('ca_sum')"),
+            Value::text("{\"last_refreshed_bucket_ns\":120000000000,\"bucket_count\":1}")
+        );
+
+        // Late data into closed bucket 0: explicit 3-arg window recompute replaces
+        // bucket 0 cleanly -> 17.0 (never 27.0).
+        rt.execute_query("INSERT INTO ca_metrics (id, ts, val) VALUES (2, 15000000000, 7.0)")
+            .expect("insert late point");
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_REFRESH('ca_sum', 0, 60000000000)"),
+            Value::Integer(2)
+        );
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_QUERY('ca_sum', 0, 'v')"),
+            Value::Float(17.0)
+        );
+
+        // Drop removes state cleanly and subsequent refresh never resurrects it.
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_DROP('ca_sum')"),
+            Value::Boolean(true)
+        );
+        assert_eq!(single_scalar(&rt, "SELECT CA_STATE('ca_sum')"), Value::Null);
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_QUERY('ca_sum', 0, 'v')"),
+            Value::Null
+        );
+        assert_eq!(
+            single_scalar(&rt, "SELECT CA_REFRESH('ca_sum', 180000000000)"),
+            Value::Integer(0)
+        );
+        assert_eq!(single_scalar(&rt, "SELECT CA_STATE('ca_sum')"), Value::Null);
+    }
+
+    #[test]
+    fn b77_unix_2026_timestamp_cold_start_does_not_waste_57_empty_refreshes() {
+        const MINUTE_NS: u64 = 60_000_000_000;
+        // 2026-12-19T23:59:00Z and 2026-12-20T00:00:00Z in Unix nanoseconds.
+        const TS_2026_12_19_2359: u64 = 1_797_724_740_000_000_000;
+        const TS_2026_12_20_0000: u64 = 1_797_724_800_000_000_000;
+        const TS_2026_12_20_0001: u64 = TS_2026_12_20_0000 + MINUTE_NS;
+
+        // 1. Deterministic event-clock test via `refresh_with_bootstrap`.
+        let engine =
+            crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine::new();
+        engine.register(
+            crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec::from_durations(
+                "evt_ca",
+                "evt_src",
+                "1m",
+                vec![
+                    crate::storage::timeseries::continuous_aggregate::ContinuousAggregateColumn {
+                        alias: "v".into(),
+                        source_column: "val".into(),
+                        agg: crate::storage::timeseries::AggregationType::Sum,
+                    },
+                ],
+                "0s",
+                "365d",
+            )
+            .unwrap(),
+        );
+        let source: crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSource =
+            std::sync::Arc::new(move |_, start, end| {
+                if start <= TS_2026_12_19_2359 + 5_000_000_000
+                    && TS_2026_12_19_2359 + 5_000_000_000 < end
+                {
+                    vec![
+                        crate::storage::timeseries::continuous_aggregate::RefreshPoint {
+                            ts_ns: TS_2026_12_19_2359 + 5_000_000_000,
+                            values: [("v".into(), 10.0)].into(),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            });
+        // Must absorb on the VERY FIRST refresh (not refresh #58!).
+        let absorbed = engine.refresh_with_bootstrap(
+            "evt_ca",
+            TS_2026_12_20_0000,
+            |_| Some(TS_2026_12_19_2359 + 5_000_000_000),
+            &source,
+        );
+        assert_eq!(absorbed, 1, "cold start must absorb on refresh #1");
+        assert_eq!(
+            engine.query_bucket("evt_ca", TS_2026_12_19_2359, "v"),
+            Some(10.0)
+        );
+        assert_eq!(engine.summary("evt_ca"), Some((TS_2026_12_20_0000, 1)));
+
+        // 2. Real SQL `CA_REGISTER` / `CA_REFRESH` with persistent checkpoint +
+        //    reopen parity AND cancellation non-mutation!
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = crate::RedDBOptions::persistent(dir.path().join("b77_unix2026.rdb"))
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = crate::RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query(
+            "CREATE TABLE ts_2026 (id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, val DOUBLE PRECISION NOT NULL)",
+        )
+        .expect("create ts_2026");
+        seed.execute_query(&format!(
+            "INSERT INTO ts_2026 (id, ts, val) VALUES (1, {}, 10.0), (2, {}, 25.0)",
+            TS_2026_12_19_2359 + 5_000_000_000,
+            TS_2026_12_20_0000 + 5_000_000_000
+        ))
+        .expect("insert 2026 rows");
+        seed.checkpoint().expect("checkpoint");
+        drop(seed);
+
+        // Reopen with cold disk residency (`has_backing == true`) and verify
+        // SQL `CA_REFRESH` reads cold paged-out rows on refresh #1!
+        let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            crate::RedDBRuntime::with_options(options.clone())
+        })
+        .expect("reopen");
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                "SELECT CA_REGISTER('ca_2026', 'ts_2026', '1m', 'v', 'sum', 'val', '0s', '365d')"
+            ),
+            Value::Boolean(true)
+        );
+
+        // Cancelled refresh must NOT advance watermark or mutate state.
+        let cancelled = reopened
+            .db()
+            .continuous_aggregates()
+            .try_refresh_with_spec_bootstrap(
+            "ca_2026",
+            TS_2026_12_20_0000,
+            Some(
+                |_: &crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec| {
+                    Err("cancelled")
+                },
+            ),
+            |_, _, _| Ok(Vec::new()),
+        );
+        assert_eq!(cancelled, Err("cancelled"));
+        assert_eq!(
+            single_scalar(&reopened, "SELECT CA_STATE('ca_2026')"),
+            Value::text("{\"last_refreshed_bucket_ns\":0,\"bucket_count\":0}")
+        );
+
+        // Refresh #1 at 2026-12-20T00:00Z absorbs row 1 immediately (NOT 57 empty refreshes!).
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_REFRESH('ca_2026', {TS_2026_12_20_0000})")
+            ),
+            Value::Integer(1)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_QUERY('ca_2026', {TS_2026_12_19_2359}, 'v')")
+            ),
+            Value::Float(10.0)
+        );
+        // Refresh #2 at 2026-12-20T00:01Z advances only the next minute bucket and absorbs row 2.
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_REFRESH('ca_2026', {TS_2026_12_20_0001})")
+            ),
+            Value::Integer(1)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_QUERY('ca_2026', {TS_2026_12_20_0000}, 'v')")
+            ),
+            Value::Float(25.0)
+        );
     }
 }
