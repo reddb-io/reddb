@@ -513,6 +513,7 @@ impl RedDB {
                 );
             }
             let store = UnifiedStore::with_config(store_config_from_options(options)?);
+            store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
             return Self::finish_open(options, store, None, false, None, None);
         }
         if options.read_only
@@ -834,12 +835,52 @@ impl RedDB {
                             "database startup phase completed"
                         );
                         let snapshot_decode_started = std::time::Instant::now();
-                        let store = match snapshot {
-                            Some(snapshot) => UnifiedStore::load_from_bytes_with_config(
-                                &snapshot,
-                                embedded_store_config.clone(),
-                            )?,
-                            None => UnifiedStore::with_config(embedded_store_config.clone()),
+                        let (store, artifact) = match snapshot {
+                            Some(snapshot) => (
+                                UnifiedStore::load_from_bytes_with_config(
+                                    &snapshot,
+                                    embedded_store_config.clone(),
+                                )?,
+                                artifact,
+                            ),
+                            None => {
+                                let store =
+                                    UnifiedStore::with_config(embedded_store_config.clone());
+                                let artifact = if !options.read_only
+                                    && embedded_writer_lock.is_some()
+                                    && artifact.manifest.snapshot_bytes == 0
+                                    && artifact.manifest.wal_live_bytes == 0
+                                {
+                                    // A brand-new empty embedded container (created under
+                                    // `embedded_writer_lock` with zero snapshot and zero live
+                                    // WAL bytes) selects the current native codec (>= V12) and
+                                    // persists an empty snapshot BEFORE accepting WAL writes so
+                                    // crash-recovery replays WAL under the same codec. Any
+                                    // existing snapshotless container with live WAL bytes is
+                                    // never blindly promoted.
+                                    store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
+                                    let empty_snapshot =
+                                        store.to_binary_dump_bytes().map_err(|err| {
+                                            format!(
+                                                "encode empty embedded snapshot {}: {err}",
+                                                path_buf.display()
+                                            )
+                                        })?;
+                                    crate::storage::EmbeddedRdbArtifact::write_snapshot(
+                                        &path_buf,
+                                        &empty_snapshot,
+                                    )
+                                    .map_err(|err| {
+                                        format!(
+                                            "initialize empty embedded rdb snapshot {}: {err}",
+                                            path_buf.display()
+                                        )
+                                    })?
+                                } else {
+                                    artifact
+                                };
+                                (store, artifact)
+                            }
                         };
                         crate::storage::unified::store::trace_startup_phase(
                             &path_buf,
@@ -894,6 +935,7 @@ impl RedDB {
                     .into());
                 }
                 let store = UnifiedStore::with_config(embedded_store_config);
+                store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                 let empty_snapshot = store.to_binary_dump_bytes().map_err(|err| {
                     format!(
                         "encode empty embedded snapshot {}: {err}",
@@ -3066,5 +3108,190 @@ mod b73_embedded_atomicity_tests {
         )
         .expect("reopen strict");
         assert_eq!(query_count(&reopened, "items"), 4_000);
+    }
+
+    #[test]
+    fn b88d_fresh_embedded_single_file_opens_v14_inserts_ts_fields_and_survives_abrupt_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b88d_embedded.rdb");
+        let options = RedDBOptions::embedded_single_file(&path).expect("embedded options");
+
+        {
+            let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open fresh");
+            assert_eq!(
+                rt.db().store().format_version(),
+                reddb_file::STORE_VERSION_CURRENT,
+                "brand-new embedded single-file database must open at STORE_VERSION_CURRENT before any checkpoint"
+            );
+            rt.execute_query("CREATE TIMESERIES ticks")
+                .expect("create timeseries");
+            rt.execute_query(
+                "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 1.0, 1700000000000000000, 'a', 40)",
+            )
+            .expect("insert extra timeseries fields before any checkpoint");
+
+            let live = rt
+                .execute_query("SELECT metric, value, region, units FROM ticks")
+                .expect("select live");
+            assert_eq!(live.result.records.len(), 1);
+            assert_eq!(
+                live.result.records[0].get("region"),
+                Some(&Value::text("a"))
+            );
+            assert_eq!(
+                live.result.records[0].get("units"),
+                Some(&Value::Integer(40))
+            );
+
+            // Simulate an abrupt process exit before any checkpoint or drop snapshot
+            // rewrite so reopen MUST replay the embedded WAL directly on top of the
+            // initialized empty V14 snapshot.
+            let before_drop = EmbeddedRdbArtifact::open(&path).expect("open artifact before drop");
+            assert!(
+                before_drop.manifest.snapshot_bytes > 0,
+                "initial empty V14 snapshot must already be persisted on open"
+            );
+            assert!(
+                before_drop.manifest.wal_live_bytes > 0,
+                "inserted timeseries row must be present in embedded WAL before drop"
+            );
+            rt.db().mark_embedded_snapshot_clean_for_close();
+        }
+
+        let reopened = crate::RedDBRuntime::with_options(options).expect("abrupt reopen");
+        assert_eq!(
+            reopened.db().store().format_version(),
+            reddb_file::STORE_VERSION_CURRENT
+        );
+        let rows = reopened
+            .execute_query("SELECT metric, value, region, units FROM ticks")
+            .expect("select after abrupt reopen");
+        assert_eq!(rows.result.records.len(), 1);
+        assert_eq!(
+            rows.result.records[0].get("metric"),
+            Some(&Value::text("cpu"))
+        );
+        assert_eq!(
+            rows.result.records[0].get("region"),
+            Some(&Value::text("a"))
+        );
+        assert_eq!(
+            rows.result.records[0].get("units"),
+            Some(&Value::Integer(40))
+        );
+    }
+
+    #[test]
+    fn b88d_fresh_persistent_non_paged_primary_opens_v14_and_inserts_ts_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b88d_primary.rdb");
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(1 << 30)
+            .with_bounded_disk_residency(false)
+            .with_replication(crate::replication::ReplicationConfig::primary());
+
+        let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open primary");
+        assert_eq!(
+            rt.db().store().format_version(),
+            reddb_file::STORE_VERSION_CURRENT
+        );
+        rt.execute_query("CREATE TIMESERIES ticks")
+            .expect("create timeseries");
+        rt.execute_query(
+            "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('mem', 2.5, 1700000000000000001, 'eu', 80)",
+        )
+        .expect("insert extra fields on fresh non-paged primary");
+
+        rt.db().mark_embedded_snapshot_clean_for_close();
+        drop(rt);
+
+        let reopened = crate::RedDBRuntime::with_options(options).expect("reopen primary");
+        assert_eq!(
+            reopened.db().store().format_version(),
+            reddb_file::STORE_VERSION_CURRENT
+        );
+        let rows = reopened
+            .execute_query("SELECT region, units FROM ticks")
+            .expect("select after reopen");
+        assert_eq!(rows.result.records.len(), 1);
+        assert_eq!(
+            rows.result.records[0].get("region"),
+            Some(&Value::text("eu"))
+        );
+        assert_eq!(
+            rows.result.records[0].get("units"),
+            Some(&Value::Integer(80))
+        );
+    }
+
+    #[test]
+    fn b88d_snapshotless_embedded_with_live_wal_is_not_blindly_promoted() {
+        use crate::storage::{EntityId, UnifiedEntity};
+        use reddb_engine::storage::store_wal::StoreWalAction;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b88d_legacy_wal_only.rdb");
+
+        // Construct a snapshotless embedded container (`snapshot_bytes == 0`) with
+        // a pre-existing legacy V11 WAL frame (`wal_live_bytes > 0`).
+        EmbeddedRdbArtifact::create_with_snapshot(&path, &[]).expect("create snapshotless");
+        let legacy_row = UnifiedEntity::table_row(
+            EntityId::new(1),
+            "legacy_items",
+            1,
+            vec![Value::Integer(42)],
+        );
+        let legacy_frame = StoreWalAction::upsert_entity(
+            "legacy_items",
+            &legacy_row,
+            None,
+            reddb_file::STORE_VERSION_V11,
+        )
+        .encode();
+        let seeded = EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy_frame])
+            .expect("append legacy wal");
+        assert_eq!(seeded.manifest.snapshot_bytes, 0);
+        assert!(seeded.manifest.wal_live_bytes > 0);
+
+        let options = RedDBOptions::embedded_single_file(&path).expect("embedded options");
+        let db = RedDB::open_with_options(&options).expect("open snapshotless with live wal");
+        assert_eq!(
+            db.store().format_version(),
+            reddb_file::STORE_VERSION_V11,
+            "snapshotless container with existing live WAL bytes must NOT be blindly promoted to V14"
+        );
+        assert!(
+            db.store().get("legacy_items", EntityId::new(1)).is_some(),
+            "legacy V11 WAL payload must replay intact"
+        );
+        db.mark_embedded_snapshot_clean_for_close();
+    }
+
+    #[test]
+    fn b88d_in_memory_opens_v14_and_accepts_timeseries_extra_fields() {
+        let rt = crate::RedDBRuntime::with_options(RedDBOptions::memory_only())
+            .expect("open memory_only");
+        assert_eq!(
+            rt.db().store().format_version(),
+            reddb_file::STORE_VERSION_CURRENT
+        );
+        rt.execute_query("CREATE TIMESERIES ticks")
+            .expect("create timeseries");
+        rt.execute_query(
+            "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('io', 3.0, 1700000000000000002, 'us', 12)",
+        )
+        .expect("insert extra fields in memory_only");
+        let rows = rt
+            .execute_query("SELECT region, units FROM ticks")
+            .expect("select in memory_only");
+        assert_eq!(rows.result.records.len(), 1);
+        assert_eq!(
+            rows.result.records[0].get("region"),
+            Some(&Value::text("us"))
+        );
+        assert_eq!(
+            rows.result.records[0].get("units"),
+            Some(&Value::Integer(12))
+        );
     }
 }

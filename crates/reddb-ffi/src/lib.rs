@@ -3262,4 +3262,54 @@ mod tests {
             close(h2);
         }
     }
+
+    #[test]
+    fn b88d_ffi_fresh_embedded_timeseries_fields_without_close() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("b88d-ffi-fresh.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: this test observes every ownership rule of the C ABI.
+        unsafe {
+            let handle = open(Some(&path_text));
+            // 1. Direct reddb_exec immediately after reddb_open (before any checkpoint/close).
+            let _ = exec_sql(handle, "CREATE TIMESERIES ticks");
+            let affected = exec_sql(
+                handle,
+                "INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 1.0, 1700000000000000000, 'a', 40)",
+            );
+            assert_eq!(affected, 1);
+
+            // 2. JSON-RPC reddb_call insert + select before any close.
+            let inserted = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"INSERT INTO ticks (metric, value, timestamp, region, units) VALUES ('cpu', 2.0, 1700000000000000001, 'b', 80)"}}"#,
+            );
+            assert!(inserted.contains(r#""id":1"#), "{inserted}");
+            assert!(!inserted.contains(r#""error""#), "{inserted}");
+
+            let selected = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"SELECT region, units FROM ticks ORDER BY units"}}"#,
+            );
+            assert!(selected.contains(r#""region":"a""#), "{selected}");
+            assert!(selected.contains(r#""units":40"#), "{selected}");
+            assert!(selected.contains(r#""region":"b""#), "{selected}");
+            assert!(selected.contains(r#""units":80"#), "{selected}");
+
+            close(handle);
+
+            // 3. Reopen retains all timeseries fields cleanly.
+            let reopened = open(Some(&path_text));
+            let after = call(
+                reopened,
+                r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT region, units FROM ticks ORDER BY units"}}"#,
+            );
+            assert!(after.contains(r#""region":"a""#), "{after}");
+            assert!(after.contains(r#""units":40"#), "{after}");
+            assert!(after.contains(r#""region":"b""#), "{after}");
+            assert!(after.contains(r#""units":80"#), "{after}");
+            close(reopened);
+        }
+    }
 }
