@@ -1534,6 +1534,12 @@ impl RedDBRuntime {
                     return Ok(fanout_group);
                 }
                 if !queue_group_exists(store, queue, &fanout_group)? {
+                    if self.current_xid().is_some() {
+                        return Err(RedDBError::InvalidOperation(
+                            "QUEUE READ implicit consumer-group creation is autocommit-only: create the consumer group outside an explicit BEGIN/ROLLBACK transaction"
+                                .to_string(),
+                        ));
+                    }
                     let group_id = save_queue_group(store, queue, &fanout_group)?;
                     self.cdc_emit(
                         crate::replication::cdc::ChangeOperation::Insert,
@@ -2170,6 +2176,12 @@ impl RedDBRuntime {
             QueueCommand::GroupCreate { queue, group } => {
                 let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
+                if self.current_xid().is_some() {
+                    return Err(RedDBError::InvalidOperation(
+                        "QUEUE GROUP CREATE is autocommit-only: explicit BEGIN/ROLLBACK transactions are not supported for consumer-group metadata"
+                            .to_string(),
+                    ));
+                }
                 if queue_group_exists(store.as_ref(), queue, group)? {
                     return Ok(RuntimeQueryResult::ok_message(
                         raw_query.to_string(),
@@ -2295,6 +2307,12 @@ impl RedDBRuntime {
                 // sees the same auto-created `_work_default` / fanout
                 // group the legacy `read_messages` would have minted.
                 let config = self.cached_queue_config(store.as_ref(), queue);
+                if self.current_xid().is_some() && config.mode == QueueMode::Fanout {
+                    return Err(RedDBError::InvalidOperation(
+                        "QUEUE READ on a FANOUT queue is autocommit-only: explicit BEGIN/COMMIT/ROLLBACK transactions are not supported for FANOUT consumer-group delivery"
+                            .to_string(),
+                    ));
+                }
                 let group_owned = self.cached_resolve_read_group(
                     store.as_ref(),
                     queue,
@@ -5869,5 +5887,176 @@ mod redwire_wait_async_tests {
         ))
         .unwrap();
         assert!(pending_counts_by_group(store.as_ref()).is_empty());
+    }
+
+    #[test]
+    fn b86d_queue_group_create_and_fanout_read_fail_closed_in_explicit_tx() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b86d_queue_tx.rdb");
+        let open_primary = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .expect("open primary")
+        };
+
+        let assert_tx_fails_closed = |rt: &RedDBRuntime,
+                                      conn_id: u64,
+                                      sql: &str,
+                                      commit_tx: bool| {
+            let head_before = rt.primary_logical_head_lsn();
+            set_current_connection_id(conn_id);
+            rt.execute_query("BEGIN").expect("begin");
+            let outcome = rt.execute_query(sql);
+            let head_during = rt.primary_logical_head_lsn();
+            let finish_sql = if commit_tx { "COMMIT" } else { "ROLLBACK" };
+            let _ = rt.execute_query(finish_sql);
+            clear_current_connection_id();
+            assert!(
+                    matches!(outcome, Err(RedDBError::InvalidOperation(_))),
+                    "{sql}: expected InvalidOperation inside explicit tx ({finish_sql}), got {outcome:?}"
+                );
+            assert_eq!(
+                head_during, head_before,
+                "{sql}: must not advance replication head inside BEGIN"
+            );
+            assert_eq!(
+                rt.primary_logical_head_lsn(),
+                head_before,
+                "{sql}: must not advance replication head after {finish_sql}"
+            );
+        };
+
+        {
+            let rt = open_primary();
+            // Seed DURABLE FANOUT, VOLATILE FANOUT, and WORK queues.
+            rt.execute_query("CREATE QUEUE q_dur_fan FANOUT").unwrap();
+            rt.execute_query("QUEUE GROUP CREATE q_dur_fan existing_dur")
+                .unwrap();
+            rt.execute_query("QUEUE PUSH q_dur_fan 'f1'").unwrap();
+
+            rt.execute_query("CREATE QUEUE q_vol_fan FANOUT LEASE_DURABILITY VOLATILE")
+                .unwrap();
+            rt.execute_query("QUEUE GROUP CREATE q_vol_fan existing_vol")
+                .unwrap();
+            rt.execute_query("QUEUE PUSH q_vol_fan 'vf1'").unwrap();
+
+            rt.execute_query("CREATE QUEUE q_work").unwrap();
+            rt.execute_query("QUEUE PUSH q_work 'w1'").unwrap();
+
+            // A) QUEUE GROUP CREATE inside explicit BEGIN must fail closed on DURABLE, VOLATILE, and WORK.
+            assert_tx_fails_closed(&rt, 86_401, "QUEUE GROUP CREATE q_dur_fan third", false);
+            assert_tx_fails_closed(&rt, 86_402, "QUEUE GROUP CREATE q_vol_fan third", false);
+            assert_tx_fails_closed(&rt, 86_403, "QUEUE GROUP CREATE q_work third", false);
+
+            // B) ALL FANOUT QUEUE READs inside explicit BEGIN must fail closed (ROLLBACK and COMMIT):
+            //    both DURABLE and VOLATILE, both existing groups and implicit `_fanout_*` consumers.
+            assert_tx_fails_closed(
+                &rt,
+                86_404,
+                "QUEUE READ q_dur_fan GROUP existing_dur CONSUMER c1 COUNT 1",
+                false,
+            );
+            assert_tx_fails_closed(
+                &rt,
+                86_405,
+                "QUEUE READ q_dur_fan GROUP existing_dur CONSUMER c1 COUNT 1",
+                true,
+            );
+            assert_tx_fails_closed(
+                &rt,
+                86_406,
+                "QUEUE READ q_dur_fan CONSUMER auto_dur COUNT 1",
+                false,
+            );
+            assert_tx_fails_closed(
+                &rt,
+                86_407,
+                "QUEUE READ q_vol_fan GROUP existing_vol CONSUMER c1 COUNT 1",
+                false,
+            );
+            assert_tx_fails_closed(
+                &rt,
+                86_408,
+                "QUEUE READ q_vol_fan GROUP existing_vol CONSUMER c1 COUNT 1",
+                true,
+            );
+            assert_tx_fails_closed(
+                &rt,
+                86_409,
+                "QUEUE READ q_vol_fan CONSUMER auto_vol COUNT 1",
+                false,
+            );
+
+            // C) Read-only queue inspection (`PEEK`, `LEN`, `PENDING`) & `WORK` queues stay untouched inside BEGIN.
+            set_current_connection_id(86_410);
+            rt.execute_query("BEGIN").expect("begin inspect");
+            assert_eq!(
+                rt.execute_query("QUEUE PEEK q_dur_fan COUNT 1")
+                    .expect("peek inside tx")
+                    .result
+                    .records
+                    .len(),
+                1
+            );
+            rt.execute_query("QUEUE LEN q_dur_fan")
+                .expect("len inside tx");
+            rt.execute_query("QUEUE PENDING q_dur_fan GROUP existing_dur")
+                .expect("pending inside tx");
+            let work_in_tx = rt
+                .execute_query("QUEUE READ q_work CONSUMER wc1 COUNT 1")
+                .expect("WORK queue read remains allowed inside tx");
+            assert_eq!(work_in_tx.result.records.len(), 1);
+            rt.execute_query("ROLLBACK").expect("rollback inspect");
+            clear_current_connection_id();
+
+            rt.checkpoint().expect("checkpoint");
+        }
+
+        // Cold reopen: ZERO aborted groups or FANOUT pending leases leaked!
+        let rt = open_primary();
+        let store = rt.db().store();
+        for (q, grp) in [
+            ("q_dur_fan", "third".to_string()),
+            ("q_vol_fan", "third".to_string()),
+            ("q_work", "third".to_string()),
+            ("q_dur_fan", format!("{FANOUT_GROUP_PREFIX}auto_dur")),
+            ("q_vol_fan", format!("{FANOUT_GROUP_PREFIX}auto_vol")),
+        ] {
+            assert!(
+                !queue_group_exists(store.as_ref(), q, &grp).unwrap(),
+                "aborted group '{grp}' on '{q}' must not persist across reopen"
+            );
+        }
+        assert!(
+            pending_counts_by_group(store.as_ref())
+                .keys()
+                .all(|(q, _)| q != "q_dur_fan" && q != "q_vol_fan"),
+            "zero FANOUT pending leases may leak across aborted BEGIN/ROLLBACK/COMMIT"
+        );
+
+        // Positive autocommit controls: GROUP CREATE, DURABLE FANOUT READ, VOLATILE FANOUT READ,
+        // and implicit `_fanout_*` READ all succeed cleanly!
+        rt.execute_query("QUEUE GROUP CREATE q_dur_fan third")
+            .expect("autocommit group create");
+        assert!(queue_group_exists(store.as_ref(), "q_dur_fan", "third").unwrap());
+
+        let dur_read = rt
+            .execute_query("QUEUE READ q_dur_fan GROUP existing_dur CONSUMER c1 COUNT 1")
+            .expect("autocommit durable fanout read");
+        assert_eq!(dur_read.result.records.len(), 1);
+
+        let dur_auto_read = rt
+            .execute_query("QUEUE READ q_dur_fan CONSUMER auto_dur COUNT 1")
+            .expect("autocommit implicit fanout read");
+        assert_eq!(dur_auto_read.result.records.len(), 1);
+
+        let vol_read = rt
+            .execute_query("QUEUE READ q_vol_fan GROUP existing_vol CONSUMER c1 COUNT 1")
+            .expect("autocommit volatile fanout read");
+        assert_eq!(vol_read.result.records.len(), 1);
     }
 }
