@@ -1768,6 +1768,13 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     execute_runtime_canonical_table_query_inner(db, query, Some(index_store))
 }
 
+const UNIVERSAL_SCAN_ONCE_ENV: &str = "REDDB_EXPERIMENTAL_UNIVERSAL_SCAN_ONCE";
+
+fn universal_scan_once_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(UNIVERSAL_SCAN_ONCE_ENV).as_deref() == Ok("1"))
+}
+
 // The optimistic path may repeat a read when a writer races it. Never repeat
 // arbitrary expressions, subqueries, graph expansion, or metered work.
 fn indexed_query_can_retry(
@@ -1798,6 +1805,18 @@ fn indexed_query_can_retry(
         )
     });
     let filter = super::bound_table_filter(db, query);
+    // A filtered universal scan reads the statement's MVCC snapshot directly.
+    // Retrying it after an unscoped write just discards a complete scan.
+    // Keep point probes and any possible secondary index on the fenced path.
+    if universal_scan_once_enabled()
+        && plain_source
+        && is_universal_query_source(&query.table)
+        && filter.is_some()
+        && extract_point_entity_id(&filter).is_none()
+        && !store.has_any_index_for_collection(&query.table)
+    {
+        return false;
+    }
     // Pure trailing expression conjuncts are applied to index candidates (#3074).
     let expression_residual = filter.as_ref().is_some_and(|filter| {
         runtime_filter_contains_compare_expr(filter)
@@ -3083,6 +3102,8 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(candidate_collections.as_slice()),
                 None,
             )?;
+            #[cfg(test)]
+            tests::after_universal_scan();
             records.retain(|record| {
                 super::super::join_filter::evaluate_runtime_filter_with_db(
                     Some(db),
@@ -6434,6 +6455,120 @@ mod tests {
         exec(&rt, "VACUUM b127_items");
         check_b127_rid_reads(&rt, 17, original, 170);
         clear_current_connection_id();
+    }
+
+    thread_local! {
+        static SCAN_RACE: std::cell::Cell<Option<(RedDBRuntime, usize, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn insert_document(runtime: &RedDBRuntime, seq: usize) {
+        exec(
+            runtime,
+            &format!(r#"INSERT INTO race_docs DOCUMENT VALUES ({{"seq":{seq},"marker":"match"}})"#),
+        );
+    }
+
+    // Commit after the first physical scan but before optimistic validation.
+    // A DOCUMENT insert advances the unscoped writer watermark.
+    pub(super) fn after_universal_scan() {
+        let Some((runtime, next, passes)) = SCAN_RACE.take() else {
+            return;
+        };
+        if passes == 0 {
+            std::thread::scope(|scope| {
+                scope.spawn(|| insert_document(&runtime, next));
+            });
+        }
+        SCAN_RACE.set(Some((runtime, next, passes + 1)));
+    }
+
+    #[test]
+    fn b131_universal_scan_during_document_writes() {
+        // Isolate the process-wide OnceLock and environment from parallel tests.
+        const CHILD: &str = "REDDB_B131_TEST_MODE";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["default", "opt-in"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .arg("b131_universal_scan_during_document_writes")
+                    .env(CHILD, mode)
+                    .env_remove(super::UNIVERSAL_SCAN_ONCE_ENV);
+                if mode == "opt-in" {
+                    child.env(super::UNIVERSAL_SCAN_ONCE_ENV, "1");
+                }
+                let output = child.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{mode}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let enabled = mode == "opt-in";
+        assert_eq!(super::universal_scan_once_enabled(), enabled);
+        check_indexed_read_retries_after_publication();
+
+        let runtime = rt();
+        exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        exec(&runtime, "CREATE DOCUMENT race_docs");
+        insert_document(&runtime, 1);
+        let sql = "SELECT * WHERE marker = 'match'";
+        for next in 2..=5 {
+            SCAN_RACE.set(Some((runtime.clone(), next, 0)));
+            let result = runtime.execute_query(sql);
+            let (_, _, passes) = SCAN_RACE.take().unwrap();
+            assert_eq!(
+                passes,
+                if enabled { 1 } else { 2 },
+                "inserting document {next}"
+            );
+            let mut seen = result
+                .unwrap()
+                .result
+                .records
+                .iter()
+                .map(|row| match row.get("seq") {
+                    Some(Value::Integer(seq)) => *seq,
+                    other => panic!("expected document sequence, got {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            seen.sort_unstable();
+            // Only the default retry may advance to a newer statement snapshot.
+            assert!(seen.len() == next - 1 || (!enabled && seen.len() == next));
+            assert_eq!(seen, (1..=seen.len() as i64).collect::<Vec<_>>());
+        }
+        assert_eq!(runtime.execute_query(sql).unwrap().result.records.len(), 5);
+    }
+
+    fn check_indexed_read_retries_after_publication() {
+        let runtime = rt();
+        exec(&runtime, "CREATE TABLE race_items (id INT, marker TEXT)");
+        exec(
+            &runtime,
+            "INSERT INTO race_items (id, marker) VALUES (1, 'match')",
+        );
+        exec(
+            &runtime,
+            "CREATE INDEX race_marker ON race_items (marker) USING HASH",
+        );
+        let sql = "SELECT * FROM race_items WHERE marker = 'match'";
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let (mut snapshot, _retention) = runtime.native_read_snapshot().unwrap();
+        snapshot.requires_index_fallback = false;
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let attempt = || super::try_indexed_table_query(&db, &query, store, snapshot.clone());
+        let publication = store.begin_indexed_mutation("race_items");
+        assert!(attempt().is_none());
+        drop(publication);
+        let rows = attempt().expect("retry should use the index").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
     }
 
     #[test]
