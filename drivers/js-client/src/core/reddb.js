@@ -160,6 +160,16 @@ export class RedDB {
     return this.query(sql, ...params)
   }
 
+  /** Configured connection mode (`'read-write' | 'read-only'`). */
+  get connectionMode() {
+    return this.client?.connectionMode ?? 'read-write'
+  }
+
+  /** Active routing mode (`'direct' | 'single-endpoint'`). */
+  get effectiveRoutingMode() {
+    return this.client?.effectiveRoutingMode ?? 'direct'
+  }
+
   /** Explicit read routing. Generic query/execute always use the primary. */
   queryWithOptions(sql, options, ...params) {
     if (typeof this.client.queryWithOptions !== 'function') {
@@ -167,6 +177,15 @@ export class RedDB {
     }
     const wireParams = normalizeQueryParams(params, this.client.binaryQueryParams === true)
     return this.client.queryWithOptions(sql, options, wireParams).then(normalizeExactNumbers)
+  }
+
+  /** Single-key sharded query routed by 16,384-slot BLAKE3 hash of `(collection, shardKey)`. */
+  queryForKey(collection, shardKey, sql, ...params) {
+    const wireParams = normalizeQueryParams(params, this.client.binaryQueryParams === true)
+    if (typeof this.client.queryForKey === 'function') {
+      return this.client.queryForKey(collection, shardKey, sql, wireParams).then(normalizeExactNumbers)
+    }
+    return this.query(sql, ...params)
   }
 
   /** Insert one row. Returns `{ affected, rid, id }`; `id` is a legacy alias for `rid`. */

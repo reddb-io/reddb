@@ -31,6 +31,8 @@ type Options struct {
 	InsecureSkipVerify bool
 	// UserAgent override. Defaults to "reddb-go/0.1".
 	UserAgent string
+	// ReadOnly sends `X-RedDB-Read-Only: true` on every HTTP request.
+	ReadOnly bool
 }
 
 // Client is the HTTP transport.
@@ -39,6 +41,7 @@ type Client struct {
 	token     string
 	httpc     *http.Client
 	userAgent string
+	readOnly  bool
 }
 
 // ResponseError preserves the server's machine-readable refusal contract.
@@ -87,6 +90,7 @@ func NewClient(opts Options) (*Client, error) {
 		token:     opts.Token,
 		httpc:     &http.Client{Transport: transport, Timeout: timeout},
 		userAgent: ua,
+		readOnly:  opts.ReadOnly,
 	}, nil
 }
 
@@ -260,6 +264,25 @@ func (c *Client) Topology(ctx context.Context, protocol string) (any, error) {
 	return parseEnvelope(response)
 }
 
+// ClusterTopology fetches sharded cluster topology from GET /cluster/topology.
+// Returns (nil, nil) when the endpoint responds 404.
+func (c *Client) ClusterTopology(ctx context.Context) (map[string]any, error) {
+	response, err := c.do(ctx, http.MethodGet, "/cluster/topology", nil)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode == http.StatusNotFound {
+		_ = response.Body.Close()
+		return nil, nil
+	}
+	parsed, err := parseEnvelope(response)
+	if err != nil {
+		return nil, err
+	}
+	obj, _ := parsed.(map[string]any)
+	return obj, nil
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
 	url := c.base + path
 	var reader io.Reader
@@ -276,6 +299,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) (*htt
 	req.Header.Set("user-agent", c.userAgent)
 	if c.token != "" {
 		req.Header.Set("authorization", "Bearer "+c.token)
+	}
+	if c.readOnly {
+		req.Header.Set("x-reddb-read-only", "true")
 	}
 	resp, err := c.httpc.Do(req)
 	if err != nil {

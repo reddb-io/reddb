@@ -1,12 +1,331 @@
 import { RedDBError } from './errors.js'
+import { hashShardKeyToSlot, HASH_SLOT_COUNT, hashShardKeyToRangeKey, HASH_SLOT_GOLDEN_VECTORS, blake3 } from './blake3.js'
 import { isReplicaQuery, isSessionQuery, topologyAddress, transactionCommand } from './topology.js'
 import { parseUri } from './url.js'
 import { mergeAuthFromUri } from './auth.js'
 import { rejectEmbeddedUri } from './embedded-rejection.js'
 import { CREDENTIALS, CredentialPool, credentialsOf, fullJitterBackoff, isAuthFailure, LOGIN_RATE_LIMITED } from './credentials.js'
 
+export {
+  blake3,
+  HASH_SLOT_COUNT,
+  hashShardKeyToSlot,
+  hashShardKeyToRangeKey,
+  HASH_SLOT_GOLDEN_VECTORS,
+}
+
+const TLS_PROTOCOLS = new Set(['reds', 'https', 'grpcs', 'wss'])
+const READ_METHODS = new Set(['get', 'cache.get', 'cache.exists', 'health', 'version', 'auth.whoami'])
+const WRITE_METHODS = new Set([
+  'insert',
+  'bulk_insert',
+  'bulkInsert',
+  'delete',
+  'cache.put',
+  'cache.mput',
+  'cache.expiry',
+  'cache.invalidate',
+  'cache.invalidate_prefix',
+  'cache.invalidate_tags',
+  'cache.flush_namespace',
+])
+
+const connectionError = (error) => /^(?:NETWORK|IO|CLOSED|CONNECTION_CLOSED|WS_TRANSPORT|GRPC_14|HTTP_503|ECONN|EPIPE|ETIMEDOUT|ERR_HTTP2)/.test(error?.code ?? '')
+  || error instanceof TypeError && /fetch failed|network/i.test(error.message)
+
+const REFRESH_INTERVAL_MS = 30_000
+const MAX_MOVED_RETRIES = 4
+const settled = (client) => Object.assign(Promise.resolve(client), { resolved: client })
+
+export function parseConnectionMode(raw) {
+  if (raw == null || raw === '') return 'read-write'
+  const norm = String(raw).trim().toLowerCase()
+  if (['read-write', 'read_write', 'readwrite', 'rw'].includes(norm)) return 'read-write'
+  if (['read-only', 'read_only', 'readonly', 'ro'].includes(norm)) return 'read-only'
+  throw new RedDBError(
+    'INVALID_ROUTING_OPTION',
+    `invalid connection mode '${raw}' (expected 'read-only' or 'read-write')`,
+  )
+}
+
+export function parseRoutingMode(raw) {
+  if (raw == null || raw === '') return 'auto'
+  const norm = String(raw).trim().toLowerCase()
+  if (norm === 'auto') return 'auto'
+  if (norm === 'direct') return 'direct'
+  if (['single-endpoint', 'single_endpoint', 'single'].includes(norm)) return 'single-endpoint'
+  throw new RedDBError(
+    'INVALID_ROUTING_OPTION',
+    `invalid routing mode '${raw}' (expected 'auto', 'direct', or 'single-endpoint')`,
+  )
+}
+
+function parseBoolOption(key, raw) {
+  if (typeof raw === 'boolean') return raw
+  const norm = String(raw).trim().toLowerCase()
+  if (['true', '1', 'on', 'yes'].includes(norm)) return true
+  if (['false', '0', 'off', 'no'].includes(norm)) return false
+  throw new RedDBError('INVALID_ROUTING_OPTION', `invalid boolean value '${raw}' for '${key}'`)
+}
+
+function parseMaxLagMs(raw) {
+  if (raw == null || raw === '') return null
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim())
+  if (!Number.isFinite(num) || num < 0 || !Number.isInteger(num)) {
+    throw new RedDBError(
+      'INVALID_ROUTING_OPTION',
+      `invalid maxLagMs '${raw}' (expected non-negative integer)`,
+    )
+  }
+  return num
+}
+
 /**
- * `hooks` ({ now, random, login }) are test seams; `connect()` passes none.
+ * Resolve unified `B-118d` connection & routing options from programmatic
+ * `options` (highest precedence) and URI query parameters.
+ */
+export function resolveRoutingOptions(params, options = {}, protocol = 'red') {
+  const getParam = (a, b) => {
+    if (!params || typeof params.get !== 'function') return undefined
+    const v = params.get(a)
+    if (v != null && v !== '') return v
+    if (b) {
+      const alt = params.get(b)
+      if (alt != null && alt !== '') return alt
+    }
+    return undefined
+  }
+
+  const rawMode = options.mode !== undefined ? options.mode : getParam('mode')
+  const mode = parseConnectionMode(rawMode)
+
+  const rawRouting = options.routing !== undefined ? options.routing : getParam('routing')
+  const routing = parseRoutingMode(rawRouting)
+
+  const rawMaxLag = options.maxLagMs !== undefined
+    ? options.maxLagMs
+    : getParam('maxLagMs', 'max_lag_ms')
+  const maxLagMs = parseMaxLagMs(rawMaxLag)
+
+  const rawFallback = options.allowPrimaryFallback !== undefined
+    ? options.allowPrimaryFallback
+    : getParam('allowPrimaryFallback', 'allow_primary_fallback')
+  const allowPrimaryFallback = rawFallback !== undefined
+    ? parseBoolOption('allowPrimaryFallback', rawFallback)
+    : mode !== 'read-only'
+
+  const rawSeed = options.clusterHttpSeed !== undefined
+    ? options.clusterHttpSeed
+    : getParam('clusterHttpSeed', 'cluster_http_seed')
+  let clusterHttpSeed = null
+  if (rawSeed != null && String(rawSeed).trim() !== '') {
+    const trimmed = String(rawSeed).trim().replace(/\/$/, '')
+    let parsedSeed
+    try {
+      parsedSeed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`)
+    } catch {
+      throw new RedDBError('INVALID_ROUTING_OPTION', `invalid clusterHttpSeed '${rawSeed}'`)
+    }
+    if (parsedSeed.protocol !== 'http:' && parsedSeed.protocol !== 'https:') {
+      throw new RedDBError(
+        'INVALID_ROUTING_OPTION',
+        `clusterHttpSeed must use http:// or https://, got '${rawSeed}'`,
+      )
+    }
+    if (TLS_PROTOCOLS.has(protocol) && parsedSeed.protocol !== 'https:') {
+      throw new RedDBError(
+        'INVALID_ROUTING_OPTION',
+        `TLS connection ('${protocol}') refuses plaintext clusterHttpSeed '${rawSeed}'`,
+      )
+    }
+    clusterHttpSeed = parsedSeed.href.replace(/\/$/, '')
+  }
+
+  const forcePrimary = options.forcePrimary === true || getParam('route') === 'primary'
+
+  return {
+    mode,
+    routing,
+    maxLagMs,
+    allowPrimaryFallback,
+    clusterHttpSeed,
+    forcePrimary,
+  }
+}
+
+function isReadOnlyAllowedSql(sql) {
+  if (typeof sql !== 'string') return false
+  if (isReplicaQuery(sql)) return true
+  const trimmed = sql.trim().replace(/;+\s*$/, '')
+  if (!trimmed) return false
+  const upper = trimmed.toUpperCase().replace(/\s+/g, ' ')
+  if (upper.includes(';')) return false
+  if (/^BEGIN\s+READ\s+ONLY$/.test(upper) || /^START TRANSACTION\s+READ\s+ONLY$/.test(upper)) {
+    return true
+  }
+  if (/^(?:COMMIT|ROLLBACK|SHOW\b|EXPLAIN\b|DESCRIBE\b|DESC\b)/.test(upper)) {
+    return !/\b(?:INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|COPY|QUEUE)\b/.test(upper)
+  }
+  return false
+}
+
+function normalizeEndpointForProtocol(raw, protocol) {
+  if (typeof raw !== 'string' || raw.trim() === '') return null
+  const trimmed = raw.trim()
+  if (trimmed.includes('://')) {
+    try {
+      const parsed = new URL(trimmed)
+      // Enforce strict TLS no-downgrade: a TLS connection NEVER dials a plaintext peer.
+      if (TLS_PROTOCOLS.has(protocol) && !TLS_PROTOCOLS.has(parsed.protocol.slice(0, -1))) {
+        return null
+      }
+      // Rewrite compatible scheme when peer advertises host/port via http vs red only if same security tier?
+      // `topologyAddress` enforces exact protocol match; for bare `host:port` below we attach `protocol://`.
+      return topologyAddress(trimmed, protocol)
+    } catch {
+      return null
+    }
+  }
+  return topologyAddress(`${protocol}://${trimmed}`, protocol)
+}
+
+/**
+ * Pure-JS 16,384-slot routing cache for sharded `/cluster/topology` snapshots
+ * and `0x31` `MovedRedirect` frames (`B-118d`).
+ */
+export class ClusterRoutingCache {
+  constructor() {
+    /** @type {Map<string, Array<{ collection: string, rangeId: number, slotStart: number, slotEnd: number, ownerId: string, ownerAddr: string, hotMirrorReplicaAddrs: string[], ownershipEpoch: number, catalogVersion: number, shardColumn: string }>>} */
+    this.slotRanges = new Map()
+    this.hasUnsafePeer = false
+  }
+
+  get size() {
+    let total = 0
+    for (const ranges of this.slotRanges.values()) total += ranges.length
+    return total
+  }
+
+  applyTopology(json, protocol) {
+    if (!json || typeof json !== 'object') return 0
+    const isHttp = protocol === 'http' || protocol === 'https'
+    const peerAddrById = new Map()
+    let sawUnsafe = false
+
+    if (Array.isArray(json.peers)) {
+      for (const peer of json.peers) {
+        const nodeId = typeof peer?.node_id === 'string' ? peer.node_id : null
+        if (!nodeId) continue
+        const raw = isHttp
+          ? (peer.http_addr ?? peer.addr)
+          : (peer.redwire_addr ?? peer.addr)
+        if (typeof raw === 'string' && raw.trim() !== '') {
+          const normalized = normalizeEndpointForProtocol(raw, protocol)
+          if (normalized) peerAddrById.set(nodeId, normalized)
+          else sawUnsafe = true
+        }
+      }
+    }
+
+    const byCollection = new Map()
+    let count = 0
+    if (Array.isArray(json.ranges)) {
+      for (const r of json.ranges) {
+        const collection = typeof r?.collection === 'string' ? r.collection : ''
+        if (!collection) continue
+        const ownerId = typeof r.owner_id === 'string' ? r.owner_id : ''
+        const rawOwner = isHttp
+          ? (r.owner_http_addr ?? r.owner_addr ?? peerAddrById.get(ownerId))
+          : (r.owner_redwire_addr ?? peerAddrById.get(ownerId) ?? r.owner_addr)
+        if (!rawOwner) continue
+        const ownerAddr = normalizeEndpointForProtocol(rawOwner, protocol)
+        if (!ownerAddr) {
+          sawUnsafe = true
+          continue
+        }
+
+        const hotMirrorReplicaAddrs = []
+        if (Array.isArray(r.hot_mirror_replicas)) {
+          for (const rep of r.hot_mirror_replicas) {
+            if (typeof rep !== 'string' || rep.trim() === '') continue
+            const fromPeer = peerAddrById.get(rep)
+            const addr = fromPeer ?? (rep.includes(':') ? normalizeEndpointForProtocol(rep, protocol) : null)
+            if (addr) {
+              if (!hotMirrorReplicaAddrs.includes(addr)) hotMirrorReplicaAddrs.push(addr)
+            } else if (rep.includes('://')) {
+              sawUnsafe = true
+            }
+          }
+        }
+
+        const route = {
+          collection,
+          rangeId: Number(r.range_id ?? 0),
+          slotStart: Number(r.slot_start ?? 0),
+          slotEnd: Number(r.slot_end ?? HASH_SLOT_COUNT),
+          ownerId,
+          ownerAddr,
+          hotMirrorReplicaAddrs,
+          ownershipEpoch: Number(r.ownership_epoch ?? 1),
+          catalogVersion: Number(r.catalog_version ?? 1),
+          shardColumn: typeof r.shard_column === 'string' ? r.shard_column : 'id',
+        }
+        if (!byCollection.has(collection)) byCollection.set(collection, [])
+        byCollection.get(collection).push(route)
+        count++
+      }
+    }
+
+    for (const [coll, ranges] of byCollection) {
+      ranges.sort((a, b) => (a.slotStart - b.slotStart) || (a.rangeId - b.rangeId))
+      this.slotRanges.set(coll, ranges)
+    }
+    this.hasUnsafePeer = sawUnsafe
+    return count
+  }
+
+  applyMoved(moved, protocol) {
+    if (!moved || typeof moved !== 'object') return false
+    const collection = moved.collection
+    const rangeId = Number(moved.range_id)
+    const rawOwner = moved.owner_addr ?? moved.owner_redwire_addr
+    const ownerAddr = normalizeEndpointForProtocol(rawOwner, protocol)
+    if (!collection || !ownerAddr) return false
+    const epoch = Number(moved.ownership_epoch ?? 0)
+    const catalogVersion = Number(moved.catalog_version ?? 0)
+    const ranges = this.slotRanges.get(collection)
+    if (!ranges) return false
+    let updated = false
+    for (const route of ranges) {
+      if (
+        route.rangeId === rangeId
+        && route.ownershipEpoch <= epoch
+        && route.catalogVersion <= catalogVersion
+      ) {
+        route.ownerAddr = ownerAddr
+        route.ownershipEpoch = epoch
+        route.catalogVersion = catalogVersion
+        updated = true
+      }
+    }
+    return updated
+  }
+
+  routeKey(collection, shardKey) {
+    const ranges = this.slotRanges.get(collection)
+    if (!ranges || ranges.length === 0) return null
+    const slot = hashShardKeyToSlot(shardKey)
+    for (const route of ranges) {
+      if (slot >= route.slotStart && slot < route.slotEnd) {
+        return route
+      }
+    }
+    return null
+  }
+}
+
+/**
+ * `hooks` ({ now, random, login, fetch }) are test seams; `connect()` passes none.
  * Every transport of the connection authenticates through one credential
  * pool: the password is exchanged for a session token once and that token
  * is reused by discovery, endpoints, replicas and streams until near expiry.
@@ -14,11 +333,17 @@ import { CREDENTIALS, CredentialPool, credentialsOf, fullJitterBackoff, isAuthFa
 export async function connectRouted(uri, options, connectDirect, hooks = {}) {
   rejectEmbeddedUri(uri)
   const parsed = parseUri(uri)
-  const credentials = new CredentialPool(mergeAuthFromUri(parsed, options.auth), hooks)
-  const direct = { ...options, [CREDENTIALS]: credentials }
-  const db = await connectDirect(uri, direct)
   let protocol = { redws: 'ws', redwss: 'wss' }[parsed.kind] ?? parsed.kind
   if (protocol === 'red' && (options.tls || ['true', '1'].includes(parsed.params?.get('tls')))) protocol = 'reds'
+  const resolved = resolveRoutingOptions(parsed.params, options, protocol)
+
+  const credentials = new CredentialPool(mergeAuthFromUri(parsed, options.auth), hooks)
+  const direct = {
+    ...options,
+    readOnly: resolved.mode === 'read-only',
+    [CREDENTIALS]: credentials,
+  }
+  const db = await connectDirect(uri, direct)
   const seed = topologyAddress(`${protocol}://${parsed.host}:${parsed.port}${parsed.path ?? ''}`, protocol)
   const dial = async (address, signal) => {
     const target = new URL(address)
@@ -26,7 +351,13 @@ export async function connectRouted(uri, options, connectDirect, hooks = {}) {
     return (await connectDirect(target.href, { ...direct, signal }, true)).client
   }
   const router = new RoutingClient(seed, db.client, dial, protocol, {
-    forcePrimary: parsed.params?.get('route') === 'primary',
+    forcePrimary: resolved.forcePrimary,
+    mode: resolved.mode,
+    routing: resolved.routing,
+    maxLagMs: resolved.maxLagMs,
+    allowPrimaryFallback: resolved.allowPrimaryFallback,
+    clusterHttpSeed: resolved.clusterHttpSeed,
+    clusterHttpFetch: hooks.fetch ?? options.fetch,
     now: hooks.now,
     random: hooks.random,
   })
@@ -41,23 +372,32 @@ export async function connectRouted(uri, options, connectDirect, hooks = {}) {
   }
 }
 
-const READ_METHODS = new Set(['get', 'cache.get', 'cache.exists'])
-const connectionError = (error) => /^(?:NETWORK|IO|CLOSED|CONNECTION_CLOSED|WS_TRANSPORT|GRPC_14|HTTP_503|ECONN|EPIPE|ETIMEDOUT|ERR_HTTP2)/.test(error?.code ?? '')
-  || error instanceof TypeError && /fetch failed|network/i.test(error.message)
-
-const REFRESH_INTERVAL_MS = 30_000
-const settled = (client) => Object.assign(Promise.resolve(client), { resolved: client })
-
 /** Same routing lifecycle for TCP/TLS, HTTP(S), gRPC(S), and WS(S).
  * Refresh runs before the next operation after 30 seconds or an I/O error.
  * A failed refresh backs off exponentially (full jitter, 1 s doubling to a
  * 30 s cap) before the next attempt; a successful one resets the backoff.
  * Discovery asks the already-open client for an address when there is one
  * and only dials when there is no live connection.
- * Writes are never replayed, including after a primary change.
+ * Writes are never replayed after transport errors, including after a primary change.
  */
 export class RoutingClient {
-  constructor(seed, client, dial, protocol, { forcePrimary = false, now = Date.now, random = Math.random } = {}) {
+  constructor(
+    seed,
+    client,
+    dial,
+    protocol,
+    {
+      forcePrimary = false,
+      mode = 'read-write',
+      routing = 'auto',
+      maxLagMs = null,
+      allowPrimaryFallback = undefined,
+      clusterHttpSeed = null,
+      clusterHttpFetch = undefined,
+      now = Date.now,
+      random = Math.random,
+    } = {},
+  ) {
     this.seed = seed
     this.primary = seed
     this.protocol = protocol
@@ -75,6 +415,17 @@ export class RoutingClient {
     this.now = now ?? Date.now
     this.random = random ?? Math.random
     this.forcePrimary = forcePrimary
+    this.mode = parseConnectionMode(mode)
+    this.requestedRouting = parseRoutingMode(routing)
+    this.effectiveRouting = this.requestedRouting === 'single-endpoint' ? 'single-endpoint' : 'direct'
+    this.maxLagMs = parseMaxLagMs(maxLagMs)
+    this.allowPrimaryFallback = allowPrimaryFallback !== undefined
+      ? parseBoolOption('allowPrimaryFallback', allowPrimaryFallback)
+      : this.mode !== 'read-only'
+    this.clusterHttpSeed = clusterHttpSeed
+    this.clusterHttpFetch = clusterHttpFetch ?? (typeof fetch === 'function' ? fetch : null)
+    this.clusterCache = new ClusterRoutingCache()
+    this.clusterRefreshedAt = 0
     this.transactionEndpoint = null
     this.sessionEndpoint = null
     this.sessionError = null
@@ -84,13 +435,31 @@ export class RoutingClient {
     this.nativeQueueWait = client.nativeQueueWait === true
   }
 
+  get connectionMode() {
+    return this.mode
+  }
+
+  get effectiveRoutingMode() {
+    return this.effectiveRouting
+  }
+
   async initialize() {
+    if (this.requestedRouting === 'single-endpoint') {
+      this.effectiveRouting = 'single-endpoint'
+      return this
+    }
     await this.refresh()
+    if (this.clusterHttpSeed && this.effectiveRouting === 'direct') {
+      await this.refreshClusterTopology({ probeReachability: this.requestedRouting === 'auto' })
+    }
     return this
   }
 
   async endpoint(address) {
     if (this.closed) throw new RedDBError('CLOSED', 'connection is closed')
+    if (this.effectiveRouting === 'single-endpoint' && address !== this.seed) {
+      throw new RedDBError('ROUTING_PINNED', `single-endpoint mode refuses to dial peer '${address}'`)
+    }
     if (!this.clients.has(address)) {
       const pending = this.connectEndpoint(address).then((client) => {
         pending.resolved = client
@@ -189,6 +558,7 @@ export class RoutingClient {
   }
 
   async refresh() {
+    if (this.effectiveRouting === 'single-endpoint') return
     if (this.transactionEndpoint || this.sessionEndpoint || this.closed) return
     if (this.refreshing) return this.refreshing
     this.refreshing = this.refreshMembership().finally(() => { this.refreshing = null })
@@ -217,20 +587,34 @@ export class RoutingClient {
   /** True when some node answered (including "no discovery RPC"). */
   async discoverMembership() {
     let answered = false
+    let sawUnreachableOrUnsafePrimary = false
     const candidates = [...new Set([this.primary, this.seed, ...this.replicas])]
     for (let index = 0; index < Math.min(candidates.length, 258); index++) {
       const address = candidates[index]
       try {
         const topology = await this.discover(address)
         if (!topology || topology.version !== 1) { answered = true; continue }
-        const primary = topologyAddress(topology.primary?.addr, this.protocol)
-        if (!primary) { answered = true; continue }
+        const rawPrimary = topology.primary?.addr
+        const primary = topologyAddress(rawPrimary, this.protocol)
+        if (!primary) {
+          answered = true
+          if (rawPrimary) sawUnreachableOrUnsafePrimary = true
+          continue
+        }
         // A replica bootstrap tells us where the primary is. Ask that primary
         // for its full authenticated advertisement in the same refresh.
         if (primary !== address && !candidates.includes(primary)) candidates.push(primary)
-        await this.endpoint(primary)
-        const replicaCandidates = (Array.isArray(topology.replicas) ? topology.replicas.slice(0, 256) : [])
-          .filter((replica) => replica.healthy === true && replica.rebootstrapping !== true)
+        try {
+          await this.endpoint(primary)
+        } catch (err) {
+          if (primary !== this.seed) sawUnreachableOrUnsafePrimary = true
+          throw err
+        }
+        const rawReplicas = Array.isArray(topology.replicas) ? topology.replicas.slice(0, 256) : []
+        const healthyReplicas = rawReplicas.filter(
+          (replica) => replica.healthy === true && replica.rebootstrapping !== true,
+        )
+        const replicaCandidates = healthyReplicas
           .map((replica) => ({ ...replica, addr: topologyAddress(replica.addr, this.protocol) }))
           .filter((replica) => replica.addr && replica.addr !== primary)
         const ready = await Promise.allSettled(replicaCandidates.map(async (replica) => {
@@ -255,7 +639,97 @@ export class RoutingClient {
           && error?.status !== 429) answered = true
       }
     }
+    if (this.requestedRouting === 'auto' && sawUnreachableOrUnsafePrimary) {
+      // Seed advertised a primary peer that is unreachable or TLS-downgraded
+      // (e.g. private pod IP behind an LB). Degrade cleanly to single-endpoint
+      // with zero dial storms.
+      this.primary = this.seed
+      this.replicas = []
+      this.replicaLagMs = new Map()
+      this.effectiveRouting = 'single-endpoint'
+      return true
+    }
     return answered
+  }
+
+  async fetchClusterTopologyPayload() {
+    if (this.clusterHttpSeed) {
+      if (!this.clusterHttpFetch) return null
+      const seedClient = this.clients.get(this.seed)?.resolved
+      const credentials = seedClient ? credentialsOf(seedClient) : null
+      const headers = {}
+      const token = credentials ? await credentials.token().catch(() => null) : seedClient?.token
+      if (token) headers.authorization = `Bearer ${token}`
+      if (this.mode === 'read-only') headers['x-reddb-read-only'] = 'true'
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 5000)
+      try {
+        const resp = await this.clusterHttpFetch(`${this.clusterHttpSeed}/cluster/topology`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        })
+        if (!resp || resp.status === 404 || !resp.ok) return null
+        return await resp.json()
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    if (this.protocol === 'http' || this.protocol === 'https') {
+      try {
+        const client = await this.endpoint(this.seed)
+        return await this.authed(client, () => client.call('cluster_topology', {}))
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+
+  async refreshClusterTopology({ probeReachability = false } = {}) {
+    if (this.effectiveRouting === 'single-endpoint') return 0
+    const json = await this.fetchClusterTopologyPayload()
+    this.clusterRefreshedAt = this.now()
+    if (!json) return 0
+    const count = this.clusterCache.applyTopology(json, this.protocol)
+    if (this.requestedRouting === 'auto') {
+      if (count === 0 && this.clusterCache.hasUnsafePeer) {
+        this.effectiveRouting = 'single-endpoint'
+        return 0
+      }
+      if (probeReachability && count > 0) {
+        const addrs = new Set()
+        for (const ranges of this.clusterCache.slotRanges.values()) {
+          for (const r of ranges) {
+            if (this.mode === 'read-only') {
+              for (const rep of r.hotMirrorReplicaAddrs) addrs.add(rep)
+              if (this.allowPrimaryFallback) addrs.add(r.ownerAddr)
+            } else {
+              addrs.add(r.ownerAddr)
+            }
+          }
+        }
+        if (addrs.size > 0) {
+          let reachable = 0
+          for (const addr of addrs) {
+            try {
+              await this.endpoint(addr)
+              reachable++
+              break
+            } catch {
+              // continue probing remaining advertised cluster peers
+            }
+          }
+          if (reachable === 0) {
+            this.effectiveRouting = 'single-endpoint'
+            return 0
+          }
+        }
+      }
+    }
+    return count
   }
 
   async discover(address) {
@@ -356,14 +830,157 @@ export class RoutingClient {
     }
   }
 
+  enforceReadOnly(method, params) {
+    if (this.mode !== 'read-only') return
+    if (WRITE_METHODS.has(method)) {
+      throw new RedDBError('READ_ONLY', `write method '${method}' is rejected on a read-only connection`)
+    }
+    if (method === 'query' && !isReadOnlyAllowedSql(params?.sql ?? '')) {
+      throw new RedDBError('READ_ONLY', 'write or read-write statement rejected on a read-only connection')
+    }
+  }
+
+  selectEligibleReplicas(options) {
+    if (options?.consistency === 'strong') return []
+    const effectiveMaxLag = options?.consistency === 'bounded_staleness'
+      ? options.maxLagMs
+      : this.maxLagMs
+    if (effectiveMaxLag != null) {
+      return this.replicas.filter((replica) => {
+        const lag = this.replicaLagMs.get(replica)
+        return lag !== undefined && lag <= effectiveMaxLag
+      })
+    }
+    return this.replicas
+  }
+
   queryWithOptions(sql, options, params) {
     return this.call('query', { sql, params, readOptions: options ?? { consistency: 'strong' } })
+  }
+
+  /**
+   * Execute a single-key sharded query routed by 16,384-slot BLAKE3 hash of
+   * `(collection, shardKey)`:
+   * - `single-endpoint`: pins strictly to seed endpoint (zero peer dials).
+   * - `direct`: routes directly to range owner (or `hot_mirror_replicas` when
+   *   `mode === 'read-only'`), handles `0x31` `MovedRedirect` / HTTP `421` with
+   *   cache update + bounded retry, and NEVER auto-retries ambiguous writes
+   *   after transport errors.
+   */
+  async queryForKey(collection, shardKey, sql, params) {
+    if (this.closed) throw new RedDBError('CLOSED', 'connection is closed')
+    if (this.sessionError) throw this.sessionError
+    this.enforceReadOnly('query', { sql })
+    const queryParams = params != null ? { sql, params } : { sql }
+
+    if (this.effectiveRouting === 'single-endpoint' || this.transactionEndpoint || this.sessionEndpoint) {
+      const target = this.transactionEndpoint ?? this.sessionEndpoint ?? this.seed
+      return this.invoke(target, 'query', queryParams)
+    }
+
+    if (this.clusterCache.size === 0 || this.now() - this.clusterRefreshedAt >= REFRESH_INTERVAL_MS) {
+      await this.refreshClusterTopology()
+    }
+    if (this.effectiveRouting === 'single-endpoint') {
+      return this.invoke(this.seed, 'query', queryParams)
+    }
+
+    const isRead = isReplicaQuery(sql)
+    let route = this.clusterCache.routeKey(collection, shardKey)
+    if (!route) {
+      await this.refreshClusterTopology()
+      route = this.clusterCache.routeKey(collection, shardKey)
+    }
+    if (!route) {
+      if (this.mode === 'read-only' && !this.allowPrimaryFallback) {
+        throw new RedDBError(
+          'READ_ONLY',
+          `no sharded route cached for collection '${collection}' and allowPrimaryFallback is false`,
+        )
+      }
+      return this.call('query', queryParams)
+    }
+
+    const pickTarget = (currentRoute) => {
+      if (this.mode === 'read-only') {
+        if (currentRoute.hotMirrorReplicaAddrs.length > 0) {
+          const idx = this.nextReplica++ % currentRoute.hotMirrorReplicaAddrs.length
+          return { addr: currentRoute.hotMirrorReplicaAddrs[idx], isReplica: true }
+        }
+        if (!this.allowPrimaryFallback) {
+          throw new RedDBError(
+            'READ_ONLY',
+            `no hot_mirror_replicas available for collection '${collection}' and allowPrimaryFallback is false`,
+          )
+        }
+      }
+      return { addr: currentRoute.ownerAddr, isReplica: false }
+    }
+
+    let attempt = 0
+    for (;;) {
+      const { addr, isReplica } = pickTarget(route)
+      try {
+        return await this.invoke(addr, 'query', queryParams)
+      } catch (error) {
+        if (error?.code === 'MOVED' && attempt < MAX_MOVED_RETRIES) {
+          // NEVER auto-retry a MOVED redirect whose reason is "transaction":
+          // replaying a transactional query on another node outside its active
+          // transaction would violate atomicity. Treat as terminal!
+          const movedReason = String(error.data?.reason ?? error.message ?? '').trim().toLowerCase()
+          if (movedReason === 'transaction') {
+            throw error
+          }
+          attempt++
+          const updated = this.clusterCache.applyMoved(error.data, this.protocol)
+          if (!updated) {
+            await this.refreshClusterTopology()
+          }
+          const nextRoute = this.clusterCache.routeKey(collection, shardKey)
+          if (nextRoute) {
+            route = nextRoute
+            continue
+          }
+          const fallbackAddr = normalizeEndpointForProtocol(
+            error.data?.owner_addr ?? error.data?.owner_redwire_addr,
+            this.protocol,
+          )
+          if (fallbackAddr && (this.mode !== 'read-only' || this.allowPrimaryFallback)) {
+            route = { ...route, ownerAddr: fallbackAddr, hotMirrorReplicaAddrs: [] }
+            continue
+          }
+          throw error
+        }
+        if (!connectionError(error)) throw error
+        if (!this.active.get(addr)) {
+          const failed = this.clients.get(addr)
+          this.clients.delete(addr)
+          this.queues.delete(addr)
+          await failed?.then((client) => client.close()).catch(() => {})
+        }
+        // NEVER auto-retry ambiguous writes after transport errors!
+        if (!isRead || attempt >= 1) throw error
+        attempt++
+        if (isReplica && route.hotMirrorReplicaAddrs.length > 1) {
+          route = {
+            ...route,
+            hotMirrorReplicaAddrs: route.hotMirrorReplicaAddrs.filter((a) => a !== addr),
+          }
+          continue
+        }
+        await this.refreshClusterTopology()
+        const refreshed = this.clusterCache.routeKey(collection, shardKey)
+        if (!refreshed) throw error
+        route = refreshed
+      }
+    }
   }
 
   async call(method, params = {}) {
     if (this.closed) throw new RedDBError('CLOSED', 'connection is closed')
     if (this.sessionError) throw this.sessionError
-    if (!this.transactionEndpoint && !this.sessionEndpoint && this.now() >= this.refreshAt) await this.refresh()
+    this.enforceReadOnly(method, params)
+
     const command = method === 'query' ? transactionCommand(params.sql ?? '') : null
     const options = params.readOptions
     if (options != null && (typeof options !== 'object' || !['strong', 'local', 'bounded_staleness'].includes(options.consistency)
@@ -371,15 +988,38 @@ export class RoutingClient {
         && (!Number.isFinite(options.maxLagMs) || options.maxLagMs < 0))) {
       throw new RedDBError('CONSISTENCY_UNSUPPORTED', 'unsupported read consistency')
     }
-    const read = READ_METHODS.has(method) || method === 'query' && options != null && isReplicaQuery(params.sql)
-    const replicas = options?.consistency === 'strong' ? []
-      : options?.consistency === 'bounded_staleness'
-        ? this.replicas.filter((replica) => this.replicaLagMs.get(replica) <= options.maxLagMs)
-        : this.replicas
-    const address = this.transactionEndpoint ?? this.sessionEndpoint ?? (
-      read && !this.forcePrimary && replicas.length
-        ? replicas[this.nextReplica++ % replicas.length] : this.primary
-    )
+
+    if (this.effectiveRouting === 'single-endpoint') {
+      return this.invoke(this.seed, method, params)
+    }
+
+    if (!this.transactionEndpoint && !this.sessionEndpoint && this.now() >= this.refreshAt) await this.refresh()
+    if (this.effectiveRouting === 'single-endpoint') {
+      return this.invoke(this.seed, method, params)
+    }
+
+    const isReadSql = method === 'query' && isReplicaQuery(params.sql)
+    const read = READ_METHODS.has(method)
+      || (isReadSql && (options != null || this.mode === 'read-only'))
+    const replicas = this.selectEligibleReplicas(options)
+
+    let address
+    if (this.transactionEndpoint ?? this.sessionEndpoint) {
+      address = this.transactionEndpoint ?? this.sessionEndpoint
+    } else if (read && !this.forcePrimary && replicas.length > 0) {
+      address = replicas[this.nextReplica++ % replicas.length]
+    } else if (this.mode === 'read-only' && !this.allowPrimaryFallback) {
+      if (this.replicas.length === 0 && this.primary === this.seed && this.forcePrimary === false && options?.consistency === 'strong') {
+        throw new RedDBError('READ_ONLY', 'strong read requires primary, which is forbidden when allowPrimaryFallback is false')
+      }
+      throw new RedDBError(
+        'READ_ONLY',
+        'no healthy lag-eligible replica available and allowPrimaryFallback is false',
+      )
+    } else {
+      address = this.primary
+    }
+
     if (command === 'BEGIN' || command === 'START TRANSACTION') this.transactionEndpoint = address
     if (method === 'query' && isSessionQuery(params.sql)) this.sessionEndpoint = address
     try {
@@ -400,6 +1040,16 @@ export class RoutingClient {
       if (!read) throw error
       this.replicas = this.replicas.filter((replica) => replica !== address)
       if (this.now() >= this.refreshAt) await this.refresh()
+      const remaining = this.selectEligibleReplicas(options).filter((replica) => replica !== address)
+      if (remaining.length > 0 && !this.forcePrimary) {
+        return this.invoke(remaining[this.nextReplica++ % remaining.length], method, params)
+      }
+      if (this.mode === 'read-only' && !this.allowPrimaryFallback) {
+        throw new RedDBError(
+          'READ_ONLY',
+          'replica failed and allowPrimaryFallback is false',
+        )
+      }
       return this.invoke(this.primary, method, params)
     }
   }
@@ -431,6 +1081,9 @@ export class RoutingClient {
   }
 
   async streamInput(options) {
+    if (this.mode === 'read-only') {
+      throw new RedDBError('READ_ONLY', 'inputStream is rejected on a read-only connection')
+    }
     const { session, finish } = await this.openStream('streamInput', options)
     return {
       async write(row) {
@@ -453,9 +1106,31 @@ export class RoutingClient {
   async openStream(method, options) {
     if (this.closed) throw new RedDBError('CLOSED', 'connection is closed')
     if (this.sessionError) throw this.sessionError
-    if (this.now() >= this.refreshAt) await this.refresh()
+    if (method === 'streamInput' && this.mode === 'read-only') {
+      throw new RedDBError('READ_ONLY', 'inputStream is rejected on a read-only connection')
+    }
+    if (this.effectiveRouting !== 'single-endpoint' && this.now() >= this.refreshAt) await this.refresh()
     const pinned = this.transactionEndpoint ?? this.sessionEndpoint
-    const address = pinned ?? this.primary
+    let address
+    if (this.effectiveRouting === 'single-endpoint') {
+      address = pinned ?? this.seed
+    } else if (pinned) {
+      address = pinned
+    } else if (method === 'streamSelect' && this.mode === 'read-only') {
+      const replicas = this.selectEligibleReplicas(null)
+      if (replicas.length > 0 && !this.forcePrimary) {
+        address = replicas[this.nextReplica++ % replicas.length]
+      } else if (!this.allowPrimaryFallback) {
+        throw new RedDBError(
+          'READ_ONLY',
+          'no healthy lag-eligible replica available for streamSelect and allowPrimaryFallback is false',
+        )
+      } else {
+        address = this.primary
+      }
+    } else {
+      address = this.primary
+    }
     // Independent streams own a connection until completion. Session streams
     // must share their pinned connection and hold its binary request queue.
     let client

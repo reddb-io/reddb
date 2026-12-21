@@ -61,6 +61,13 @@ export { VaultClient } from './vault.js'
 export { TypedQueryBuilder } from './db-helpers.js'
 export { parseUri, deriveLoginUrl } from './url.js'
 export { login }
+export {
+  blake3,
+  HASH_SLOT_COUNT,
+  hashShardKeyToSlot,
+  hashShardKeyToRangeKey,
+  HASH_SLOT_GOLDEN_VECTORS,
+} from './core/blake3.js'
 
 // The `node:stream`-based streaming implementation, injected into the core
 // `RedDB` so its `stream()` / `inputStream()` return Node streams. The core
@@ -112,6 +119,7 @@ async function connectDirect(uri, options = {}, discovery = false) {
         auth: token ? { kind: 'bearer', token } : { kind: 'anonymous' },
         WebSocketImpl: options.WebSocketImpl,
         signal: options.signal,
+        readOnly: options.readOnly === true,
       })
       return new RedDB(bindCredentials(client, session))
     })
@@ -121,7 +129,10 @@ async function connectDirect(uri, options = {}, discovery = false) {
     const baseUrl = `${parsed.kind}://${parsed.host}:${parsed.port}${parsed.path ?? ''}`
     const session = credentials.session(() => `${baseUrl}/auth/login`)
     return withSessionToken(session, async (token) => {
-      const client = bindCredentials(new HttpRpcClient({ baseUrl, token }), session)
+      const client = bindCredentials(
+        new HttpRpcClient({ baseUrl, token, readOnly: options.readOnly === true }),
+        session,
+      )
       if (!discovery) await client.call('query', { sql: 'SELECT 1', signal: options.signal })
       return new RedDB(client)
     })
@@ -149,6 +160,7 @@ async function connectDirect(uri, options = {}, discovery = false) {
         port: parsed.port,
         auth: token ? { kind: 'bearer', token } : { kind: 'anonymous' },
         signal: options.signal,
+        readOnly: options.readOnly === true,
         ...(tls ? { tls } : {}),
       })
       return new RedDB(bindCredentials(client, session))

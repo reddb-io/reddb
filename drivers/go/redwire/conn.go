@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,70 @@ type ConnOptions struct {
 	ClientName  string
 	TLS         *TLSConfig
 	DialTimeout time.Duration
+	// ReadOnly requests strict per-connection read-only enforcement in Hello
+	// (`features |= FeatureReadOnly`, `"read_only": true`).
+	ReadOnly bool
+}
+
+// MovedRedirectError is returned when the server replies with KindMovedRedirect (0x31).
+type MovedRedirectError struct {
+	Collection     string  `json:"collection"`
+	RangeID        uint64  `json:"range_id"`
+	Slot           *uint64 `json:"slot,omitempty"`
+	OwnerAddr      string  `json:"owner_addr"`
+	OwnershipEpoch uint64  `json:"ownership_epoch"`
+	CatalogVersion uint64  `json:"catalog_version"`
+	Reason         string  `json:"reason"`
+}
+
+func (e *MovedRedirectError) Error() string {
+	if e.Reason != "" {
+		return "redwire: moved: " + e.Reason
+	}
+	return fmt.Sprintf("redwire: moved: collection=%s range=%d owner=%s", e.Collection, e.RangeID, e.OwnerAddr)
+}
+
+// ReadOnlyError is returned when the server rejects a write on a read-only session.
+type ReadOnlyError struct {
+	Message string
+}
+
+func (e *ReadOnlyError) Error() string { return "redwire: read-only: " + e.Message }
+
+func parseMovedRedirect(payload []byte) *MovedRedirectError {
+	moved := &MovedRedirectError{}
+	if err := json.Unmarshal(payload, moved); err != nil {
+		moved.Reason = string(payload)
+	}
+	if moved.Reason == "" {
+		moved.Reason = "range moved"
+	}
+	return moved
+}
+
+func parseEngineError(op string, payload []byte) error {
+	raw := string(payload)
+	msg := raw
+	var obj map[string]any
+	if err := json.Unmarshal(payload, &obj); err == nil {
+		if m, ok := obj["message"].(string); ok && m != "" {
+			msg = m
+		} else if m, ok := obj["error"].(string); ok && m != "" {
+			msg = m
+		}
+		code, _ := obj["code"].(string)
+		if code == "" {
+			code, _ = obj["error_code"].(string)
+		}
+		if strings.EqualFold(code, "READ_ONLY") || strings.EqualFold(code, "read_only") {
+			return &ReadOnlyError{Message: msg}
+		}
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "read-only") || strings.Contains(lower, "read only") || strings.Contains(lower, "read_only") {
+		return &ReadOnlyError{Message: msg}
+	}
+	return fmt.Errorf("redwire: %s: %s", op, msg)
 }
 
 // Conn is a single, sequential RedWire connection. Reads and writes are
@@ -241,12 +306,17 @@ func (c *Conn) handshake(opts ConnOptions) error {
 	if clientName == "" {
 		clientName = "reddb-go/0.1"
 	}
-	helloPayload, err := json.Marshal(map[string]any{
+	helloMap := map[string]any{
 		"versions":     []int{1},
 		"auth_methods": methods,
-		"features":     0,
+		"features":     uint32(0),
 		"client_name":  clientName,
-	})
+	}
+	if opts.ReadOnly {
+		helloMap["features"] = FeatureReadOnly
+		helloMap["read_only"] = true
+	}
+	helloPayload, err := json.Marshal(helloMap)
 	if err != nil {
 		return fmt.Errorf("redwire: encode hello: %w", err)
 	}
@@ -594,8 +664,10 @@ func (c *Conn) Query(ctx context.Context, sql string, params ...any) ([]byte, er
 	switch resp.Kind {
 	case KindResult:
 		return resp.Payload, nil
+	case KindMovedRedirect:
+		return nil, parseMovedRedirect(resp.Payload)
 	case KindError:
-		return nil, fmt.Errorf("redwire: query: %s", string(resp.Payload))
+		return nil, parseEngineError("query", resp.Payload)
 	}
 	return nil, fmt.Errorf("redwire: query: unexpected kind 0x%02x", resp.Kind)
 }
@@ -662,8 +734,10 @@ func (c *Conn) TypedInsert(
 			return nil, errors.New("redwire: typed insert: invalid BulkOk response")
 		}
 		return result, nil
+	case KindMovedRedirect:
+		return nil, parseMovedRedirect(resp.Payload)
 	case KindError:
-		return nil, fmt.Errorf("redwire: typed insert: %s", string(resp.Payload))
+		return nil, parseEngineError("typed insert", resp.Payload)
 	default:
 		return nil, fmt.Errorf("redwire: typed insert: unexpected kind 0x%02x", resp.Kind)
 	}
@@ -703,8 +777,10 @@ func (c *Conn) bulkInsertJSON(ctx context.Context, body []byte) (*BulkInsertResu
 			return nil, fmt.Errorf("redwire: decode bulk_ok: %w", err)
 		}
 		return result, nil
+	case KindMovedRedirect:
+		return nil, parseMovedRedirect(resp.Payload)
 	case KindError:
-		return nil, fmt.Errorf("redwire: bulk_insert: %s", string(resp.Payload))
+		return nil, parseEngineError("bulk_insert", resp.Payload)
 	}
 	return nil, fmt.Errorf("redwire: bulk_insert: unexpected kind 0x%02x", resp.Kind)
 }
@@ -764,8 +840,10 @@ func (c *Conn) Get(ctx context.Context, collection, id string) ([]byte, error) {
 	switch resp.Kind {
 	case KindResult:
 		return resp.Payload, nil
+	case KindMovedRedirect:
+		return nil, parseMovedRedirect(resp.Payload)
 	case KindError:
-		return nil, fmt.Errorf("redwire: get: %s", string(resp.Payload))
+		return nil, parseEngineError("get", resp.Payload)
 	}
 	return nil, fmt.Errorf("redwire: get: unexpected kind 0x%02x", resp.Kind)
 }
@@ -793,8 +871,10 @@ func (c *Conn) Delete(ctx context.Context, collection, id string) error {
 	switch resp.Kind {
 	case KindDeleteOk:
 		return nil
+	case KindMovedRedirect:
+		return parseMovedRedirect(resp.Payload)
 	case KindError:
-		return fmt.Errorf("redwire: delete: %s", string(resp.Payload))
+		return parseEngineError("delete", resp.Payload)
 	}
 	return fmt.Errorf("redwire: delete: unexpected kind 0x%02x", resp.Kind)
 }

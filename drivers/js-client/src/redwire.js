@@ -93,6 +93,7 @@ export async function connectRedwire(opts) {
     auth: opts.auth,
     clientName: opts.clientName,
     signal: opts.signal,
+    readOnly: opts.readOnly === true,
   })
 }
 
