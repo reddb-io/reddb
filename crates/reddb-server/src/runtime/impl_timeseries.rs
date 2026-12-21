@@ -15,6 +15,22 @@ const TIMESERIES_TAG_INDEX_COLLECTION: &str = "red.timeseries.tag_index";
 const TIMESERIES_MAX_SERIES_GLOBAL_CONFIG: &str = "storage.time_series.max_series_per_collection";
 const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
 
+#[cfg(test)]
+thread_local! {
+    static REVALIDATE_SEALED_PROJECTIONS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static VERIFIED_PROJECTION_FULL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn revalidate_sealed_projections_calls_for_test() -> u64 {
+    REVALIDATE_SEALED_PROJECTIONS_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn verified_projection_full_scans_for_test() -> u64 {
+    VERIFIED_PROJECTION_FULL_SCANS.with(std::cell::Cell::get)
+}
+
 /// Sorting a block can reorder additions. Prove that every subset sum is
 /// exact by bounding the absolute sum in common power-of-two units.
 struct ExactSumBound {
@@ -482,6 +498,8 @@ impl RedDBRuntime {
     /// backing. At boot the WAL can have changed rows since the block was
     /// written. Neither page locations nor row counts alone prove equivalence.
     pub(super) fn revalidate_sealed_projections(&self) -> bool {
+        #[cfg(test)]
+        REVALIDATE_SEALED_PROJECTIONS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         let mut changed = false;
         let db = self.db();
         let registry = db.hypertables();
@@ -1766,6 +1784,8 @@ fn verified_projection(
         proof.sum_exact = true;
     }
     // Only a miss needs scratch for the source pairs, chunk and codec buffers.
+    #[cfg(test)]
+    VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
     let mut sum = ExactSumBound {
         scale: 1.0,

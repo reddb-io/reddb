@@ -182,17 +182,41 @@ impl RedDBRuntime {
         self.checkpoint_local_with(Default::default(), None)
     }
 
-    /// `deferral`: see `checkpoint_deferring_read_collections`.
     pub(super) fn checkpoint_local_with(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
     ) -> RedDBResult<()> {
+        self.checkpoint_local_with_options(deferral, repack_collection, false, || {})
+    }
+
+    /// `deferral`: see `checkpoint_deferring_read_collections`.
+    ///
+    /// When `is_volume_delta` is `true` (a background or inline volume-only
+    /// delta checkpoint), skip eager hypertable columnar chunk sealing and
+    /// whole-table sealed-projection revalidation: unsealed chunks remain exact
+    /// via the row store, and `SqlProjection` already fails closed whenever
+    /// `backing_revision` / `checkpoint_revisions` advance (`B-78d`).
+    ///
+    /// `on_cut_complete` runs immediately inside `finish_cut()` right after the
+    /// paged snapshot cut commits and `vault_publication_lock` is released —
+    /// BEFORE post-cut cleanup (`drop(retired_btrees)`, revalidation, memory
+    /// accounting refresh, allocator trim) — so writers waiting on an in-flight
+    /// volume-delta handoff unblock without stalling behind post-cut work.
+    pub(super) fn checkpoint_local_with_options(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+        repack_collection: Option<&str>,
+        is_volume_delta: bool,
+        on_cut_complete: impl FnOnce(),
+    ) -> RedDBResult<()> {
         let started = std::time::Instant::now();
-        checkpoint_phase(started, "seal_hypertable_chunks");
-        self.seal_hypertable_chunks_for_checkpoint(
-            self.inner.checkpoint_columnar_emission_budget_chunks,
-        )?;
+        if !is_volume_delta {
+            checkpoint_phase(started, "seal_hypertable_chunks");
+            self.seal_hypertable_chunks_for_checkpoint(
+                self.inner.checkpoint_columnar_emission_budget_chunks,
+            )?;
+        }
         let store = self.inner.db.snapshot().store();
         let accounting = self.memory_accounting();
         let staging_budget = accounting
@@ -268,6 +292,7 @@ impl RedDBRuntime {
         self.persist_probabilistic_snapshots()?;
         let checkpoint_lsn = self.replication_commit_lsn();
         checkpoint_phase(started, "persist_data");
+        let mut on_cut_complete = Some(on_cut_complete);
         self.inner
             .db
             .snapshot()
@@ -288,6 +313,9 @@ impl RedDBRuntime {
                             lock_wait_us,
                             lock_hold_started.elapsed().as_micros() as u64,
                         );
+                    }
+                    if let Some(callback) = on_cut_complete.take() {
+                        callback();
                     }
                     drop(retired_btrees);
                     checkpoint_phase(started, "publish_catalog");
@@ -332,8 +360,11 @@ impl RedDBRuntime {
             }
         }
         // The primary digest is available only after the data cut. Publish
-        // newly verified seals once, never during open or on a cache hit.
-        if self.revalidate_sealed_projections() {
+        // newly verified seals once on explicit/periodic/pressure checkpoints,
+        // never during open, on a cache hit, or on a hot-path volume delta
+        // (where `SqlProjection` already fails closed on `backing_revision`
+        // drift, avoiding O(N^2) whole-table scans under streaming writes).
+        if !is_volume_delta && self.revalidate_sealed_projections() {
             self.db()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Engine(err.to_string()))?;
@@ -916,7 +947,7 @@ mod security_boundary_tests {
 }
 
 #[cfg(test)]
-mod checkpoint_cut_test {
+pub(super) mod checkpoint_cut_test {
     use crate::{api::DurabilityMode, RedDBOptions, RedDBRuntime};
     use std::{cell::RefCell, path::Path, sync::mpsc, sync::Arc, thread, time::Duration};
 
@@ -931,6 +962,13 @@ mod checkpoint_cut_test {
                 .recv_timeout(Duration::from_secs(30))
                 .expect("resume metadata publication");
         }
+    }
+
+    pub(in crate::runtime) fn install_cut_barrier(
+        ready: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    ) {
+        CUT.with(|slot| *slot.borrow_mut() = Some((ready, resume)));
     }
 
     fn open(path: &Path) -> RedDBRuntime {

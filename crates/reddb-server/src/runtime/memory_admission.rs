@@ -853,7 +853,12 @@ impl crate::RedDBRuntime {
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
         let by_volume = outgrowing.is_some();
-        let result = self.checkpoint_for_pressure(by_volume);
+        let is_volume_delta = outgrowing.as_ref().is_some_and(|t| !t.first_publication);
+        let result = if is_volume_delta {
+            self.checkpoint_for_volume_delta(|| {})
+        } else {
+            self.checkpoint_for_pressure(by_volume)
+        };
         drop(_publication);
         drop(_outer_timing);
         if result.is_ok() && (!by_volume || tight_memory_headroom) {
@@ -882,6 +887,17 @@ impl crate::RedDBRuntime {
             crate::storage::unified::store::ReaderDeferral::Never
         };
         self.checkpoint_local_with(deferral, None)
+    }
+
+    fn checkpoint_for_volume_delta(&self, on_cut_complete: impl FnOnce()) -> RedDBResult<()> {
+        let deferral = if self.reader_deferral_available()
+            && crate::storage::unified::store::volume_checkpoint_deferral_enabled()
+        {
+            crate::storage::unified::store::ReaderDeferral::Allowed
+        } else {
+            crate::storage::unified::store::ReaderDeferral::Never
+        };
+        self.checkpoint_local_with_options(deferral, None, true, on_cut_complete)
     }
 
     /// Execute coalesced volume-only first publication on the background worker
@@ -981,7 +997,7 @@ impl crate::RedDBRuntime {
     /// pre-verify WAL images and pre-sort/probe index postings off-lock (`M-14` `c3`).
     pub(super) fn execute_off_lock_volume_delta(
         &self,
-        mut handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
+        handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
         stopped: &std::sync::atomic::AtomicBool,
     ) {
         use std::sync::atomic::Ordering;
@@ -999,6 +1015,7 @@ impl crate::RedDBRuntime {
         {
             return;
         }
+        let collections_count = handoffs.len();
         for handoff in &handoffs {
             if let Some(seconds_apart) = store.note_volume_checkpoint() {
                 tracing::warn!(
@@ -1009,8 +1026,21 @@ impl crate::RedDBRuntime {
                 );
             }
         }
+        // Release the `VolumeDeltaHandoff` leases inside `finish_cut()` as soon
+        // as the paged snapshot commits and `vault_publication_lock` unlocks —
+        // BEFORE post-cut cleanup, memory accounting refresh, or allocator trim
+        // (`B-78d`). If the checkpoint fails before the cut, the `Option` still
+        // holds the handoffs and drops them cleanly with `completed = false`.
+        let mut active_handoffs = Some(handoffs);
         let started = std::time::Instant::now();
-        if let Err(error) = self.checkpoint_for_pressure(true) {
+        if let Err(error) = self.checkpoint_for_volume_delta(|| {
+            if let Some(mut handoffs) = active_handoffs.take() {
+                for handoff in &mut handoffs {
+                    handoff.mark_completed();
+                }
+                drop(handoffs);
+            }
+        }) {
             tracing::warn!(
                 target: "reddb::checkpoint",
                 %error,
@@ -1018,8 +1048,11 @@ impl crate::RedDBRuntime {
                 "off-lock volume delta checkpoint failed"
             );
         } else {
-            for handoff in &mut handoffs {
-                handoff.mark_completed();
+            if let Some(mut handoffs) = active_handoffs.take() {
+                for handoff in &mut handoffs {
+                    handoff.mark_completed();
+                }
+                drop(handoffs);
             }
             self.refresh_memory_accounting();
             let accounting = self.memory_accounting();
@@ -1036,7 +1069,7 @@ impl crate::RedDBRuntime {
             tracing::info!(
                 target: "reddb::checkpoint",
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                collections = handoffs.len(),
+                collections = collections_count,
                 off_lock_prepared = vd.off_lock_prepared,
                 off_lock_consumed = vd.off_lock_consumed,
                 off_lock_catchup_passes = vd.off_lock_catchup_passes,
@@ -3678,5 +3711,384 @@ mod tests {
             Some(&Value::Integer(expected_sum))
         );
         reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    #[test]
+    fn b78d_volume_delta_releases_handoff_inside_finish_cut_before_post_cut_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b78d_handoff.rdb");
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(2 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = std::sync::Arc::new(
+            RedDBRuntime::with_options(options).expect("open b78d handoff runtime"),
+        );
+
+        runtime
+            .execute_query("CREATE TABLE b78d_t (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO b78d_t (id, v) VALUES (1, 10), (2, 20)")
+            .expect("seed rows");
+        runtime.checkpoint().expect("initial publish");
+        runtime
+            .execute_query("INSERT INTO b78d_t (id, v) VALUES (3, 30), (4, 40)")
+            .expect("delta rows");
+
+        let store = runtime.db().store();
+        let handoff = store
+            .claim_volume_delta_handoff_for_test("b78d_t")
+            .expect("claim volume delta handoff");
+        assert!(store.is_volume_delta_in_flight("b78d_t"));
+        let completed_before = store.volume_delta_telemetry().completed;
+
+        let (cut_ready_tx, cut_ready_rx) = std::sync::mpsc::channel();
+        let (cut_resume_tx, cut_resume_rx) = std::sync::mpsc::channel();
+        let rt_worker = std::sync::Arc::clone(&runtime);
+        let worker = std::thread::spawn(move || {
+            crate::runtime::impl_catalog_accessors::checkpoint_cut_test::install_cut_barrier(
+                cut_ready_tx,
+                cut_resume_rx,
+            );
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            rt_worker.execute_off_lock_volume_delta(vec![handoff], &stopped);
+        });
+
+        // Wait until the volume delta worker reaches `after_data_cut()` inside
+        // `finish_cut()` — BEFORE post-cut memory refresh / allocator trim.
+        cut_ready_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("worker reached after_data_cut");
+
+        // The handoff MUST already be released and marked completed before
+        // `after_data_cut()` and all post-cut work!
+        assert!(
+            !store.is_volume_delta_in_flight("b78d_t"),
+            "VolumeDeltaHandoff must release inside finish_cut before post-cut work"
+        );
+        assert_eq!(
+            store.volume_delta_telemetry().completed,
+            completed_before + 1
+        );
+
+        // Any foreground writer calling wait_for_in_flight_volume_delta must
+        // return immediately without blocking on the paused post-cut worker.
+        let wait_started = std::time::Instant::now();
+        store.wait_for_in_flight_volume_delta("b78d_t", std::time::Duration::from_secs(5));
+        assert!(
+            wait_started.elapsed() < std::time::Duration::from_millis(200),
+            "writer wait must return immediately once finish_cut completes"
+        );
+
+        cut_resume_tx.send(()).expect("resume worker");
+        worker.join().expect("join volume delta worker");
+
+        let check = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(v) AS s FROM b78d_t")
+            .expect("verify rows after volume delta");
+        assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(4)));
+        assert_eq!(check.result.records[0].get("s"), Some(&Value::Integer(100)));
+        runtime.graceful_shutdown(true).expect("shutdown");
+    }
+
+    #[test]
+    fn b78d_volume_delta_skips_hypertable_revalidation_and_preserves_sql_exactness() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b78d_hypertable.rdb");
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(2 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime =
+            RedDBRuntime::with_options(options).expect("open b78d hypertable runtime");
+
+        runtime
+            .execute_query("CREATE HYPERTABLE b78d_metrics TIME_COLUMN ts CHUNK_INTERVAL '1m'")
+            .expect("create columnar hypertable");
+
+        let minute_ns: i64 = 60_000_000_000;
+        let t0: i64 = 1_797_721_200_000_000_000;
+        let mut expected_sum: i64 = 0;
+        let mut expected_count: i64 = 0;
+
+        // Seed 3 one-minute chunks and seal closed chunks via explicit checkpoint.
+        for chunk_idx in 0..3i64 {
+            let mut vals = Vec::new();
+            for j in 0..20i64 {
+                let ts = t0 + chunk_idx * minute_ns + j * 1_000_000_000;
+                let v = (chunk_idx + 1) * 10 + j;
+                expected_sum += v;
+                expected_count += 1;
+                vals.push(format!("({ts}, {v})"));
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b78d_metrics (ts, value) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("seed hypertable chunk");
+        }
+        let reval_before_explicit =
+            crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
+        runtime.checkpoint().expect("explicit checkpoint seals chunks");
+        let reval_after_explicit =
+            crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
+        assert!(
+            reval_after_explicit > reval_before_explicit,
+            "explicit checkpoint must still run revalidate_sealed_projections"
+        );
+        let sealed_before = runtime.columnar_chunk_count("b78d_metrics");
+        assert!(
+            sealed_before >= 2,
+            "explicit checkpoint should seal closed chunks, got {sealed_before}"
+        );
+
+        // Append 2 more minutes (creating new closed chunks) and run an off-lock
+        // volume delta checkpoint. Volume delta MUST NOT seal chunks or run
+        // revalidate_sealed_projections / verified_projection full scans.
+        for chunk_idx in 3..5i64 {
+            let mut vals = Vec::new();
+            for j in 0..20i64 {
+                let ts = t0 + chunk_idx * minute_ns + j * 1_000_000_000;
+                let v = (chunk_idx + 1) * 10 + j;
+                expected_sum += v;
+                expected_count += 1;
+                vals.push(format!("({ts}, {v})"));
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b78d_metrics (ts, value) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("append streaming hypertable chunk");
+        }
+
+        let store = runtime.db().store();
+        let handoff = store
+            .claim_volume_delta_handoff_for_test("b78d_metrics")
+            .expect("claim hypertable volume delta");
+        let reval_before_vd =
+            crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
+        let scans_before_vd =
+            crate::runtime::impl_timeseries::verified_projection_full_scans_for_test();
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        runtime.execute_off_lock_volume_delta(vec![handoff], &stopped);
+        let reval_after_vd =
+            crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
+        let scans_after_vd =
+            crate::runtime::impl_timeseries::verified_projection_full_scans_for_test();
+
+        assert_eq!(
+            reval_after_vd, reval_before_vd,
+            "volume delta must skip revalidate_sealed_projections"
+        );
+        assert_eq!(
+            scans_after_vd, scans_before_vd,
+            "volume delta must perform zero verified_projection full scans"
+        );
+        assert_eq!(
+            runtime.columnar_chunk_count("b78d_metrics"),
+            sealed_before,
+            "volume delta must skip seal_hypertable_chunks_for_checkpoint"
+        );
+
+        // SQL aggregation MUST remain 100% exact (SqlProjection fails closed on
+        // backing_revision drift and scans the authoritative row store).
+        let agg = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
+            .expect("exact SQL agg after volume delta");
+        assert_eq!(
+            agg.result.records[0].get("c"),
+            Some(&Value::Integer(expected_count))
+        );
+        assert_eq!(
+            agg.result.records[0].get("s"),
+            Some(&Value::Integer(expected_sum))
+        );
+
+        // Negative control: insert a late-arriving row into chunk 0 (already
+        // sealed earlier) AND an unsealed tail row, then verify SQL exactness
+        // both before and after explicit checkpoint re-validation.
+        let late_ts = t0 + 500_000_000;
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO b78d_metrics (ts, value) VALUES ({late_ts}, 777)"
+            ))
+            .expect("insert late row into previously sealed window");
+        expected_count += 1;
+        expected_sum += 777;
+
+        let agg_late = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
+            .expect("exact SQL agg with late row");
+        assert_eq!(
+            agg_late.result.records[0].get("c"),
+            Some(&Value::Integer(expected_count))
+        );
+        assert_eq!(
+            agg_late.result.records[0].get("s"),
+            Some(&Value::Integer(expected_sum))
+        );
+
+        // Explicit checkpoint re-seals newly closed chunks and preserves exactness.
+        runtime.checkpoint().expect("explicit checkpoint after stream");
+        assert!(
+            runtime.columnar_chunk_count("b78d_metrics") > sealed_before,
+            "explicit checkpoint must resume sealing newly closed chunks"
+        );
+        let agg_final = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(value) AS s FROM b78d_metrics")
+            .expect("exact SQL agg after explicit re-seal");
+        assert_eq!(
+            agg_final.result.records[0].get("c"),
+            Some(&Value::Integer(expected_count))
+        );
+        assert_eq!(
+            agg_final.result.records[0].get("s"),
+            Some(&Value::Integer(expected_sum))
+        );
+
+        runtime.graceful_shutdown(true).expect("shutdown");
+    }
+
+    #[test]
+    fn b78d_heavy_sorted_delta_cooldown_and_tight_ram_safety() {
+        // 1. Server budget (> 512 MiB) with ample RAM/WAL headroom:
+        //    - Recent first publication on <= SHORT_COPY_ROWS (65,536) defers
+        //      redundant post-first-pub volume delta.
+        //    - Heavy non-tail sorted index delta (sorted_trees > 0 && postings_ms >= 200)
+        //      suppresses redundant volume-only deltas during cooldown.
+        //    - Pure bulk_trees (sorted_trees == 0) does NOT activate cooldown.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_srv = dir.path().join("b78d_srv.rdb");
+        let rt_srv = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path_srv)
+                .with_memory_budget(2 * 1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("open server runtime");
+
+        rt_srv
+            .execute_query("CREATE TABLE b78d_pace (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+        // Seed 35,000 rows (> MAINTENANCE_PACED_FROM_ROWS = 32,768, <= SHORT_COPY_ROWS = 65,536).
+        let mut next_id = 1i64;
+        for _ in 0..175 {
+            let values = (0..200)
+                .map(|_| {
+                    let id = next_id;
+                    next_id += 1;
+                    format!("({id}, {})", id % 100)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt_srv
+                .execute_query(&format!(
+                    "INSERT INTO b78d_pace (id, v) VALUES {values}"
+                ))
+                .expect("seed batch");
+        }
+        rt_srv.checkpoint().expect("publish base");
+
+        // Append 13,000 rows (> DELTA_CHECKPOINT_ROWS = 12,288, < CHECKPOINT_MUTATIONS_MAX = 16,384).
+        let store_srv = rt_srv.db().store();
+        // Record pure bulk_trees delta first -> must NOT activate cooldown.
+        store_srv.record_sparse_delta_phases_for_test(5, 10, 250, 2, 0);
+        assert!(
+            !store_srv.heavy_sorted_cooldown_active_for_test(),
+            "pure bulk_trees delta must never activate heavy sorted cooldown"
+        );
+        // Mark recent first publication so the <= SHORT_COPY_ROWS grace window
+        // suppresses redundant post-first-pub volume deltas under ample headroom.
+        store_srv.record_recent_first_publication_for_test("b78d_pace");
+
+        for _ in 0..65 {
+            let values = (0..200)
+                .map(|_| {
+                    let id = next_id;
+                    next_id += 1;
+                    format!("({id}, {})", id % 100)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt_srv
+                .execute_query(&format!(
+                    "INSERT INTO b78d_pace (id, v) VALUES {values}"
+                ))
+                .expect("delta batch");
+        }
+        store_srv.reset_delta_sample_clock_for_test();
+        assert!(
+            store_srv.collection_outgrowing_its_delta().is_none(),
+            "recent first publication on <= SHORT_COPY_ROWS must suppress redundant volume delta under ample headroom"
+        );
+        // Check cooldown suppression on heavy sorted delta (`sorted_trees = 1, postings_ms = 940`).
+        store_srv.record_sparse_delta_phases_for_test(10, 40, 940, 0, 1);
+        assert!(store_srv.heavy_sorted_cooldown_active_for_test());
+        store_srv.reset_delta_sample_clock_for_test();
+        assert!(
+            store_srv.collection_outgrowing_its_delta().is_none(),
+            "heavy sorted delta cooldown must suppress redundant volume-only triggers under ample headroom"
+        );
+
+        // 2. Tight-RAM negative control (<= 512 MiB cap, e.g. 256 MiB):
+        //    heavy sorted cooldown MUST NOT suppress volume checkpoints under tight RAM!
+        let path_tight = dir.path().join("b78d_tight.rdb");
+        let rt_tight = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path_tight)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("open tight runtime");
+        rt_tight
+            .execute_query("CREATE TABLE b78d_tight_t (id INT PRIMARY KEY, v INT)")
+            .expect("create tight table");
+        let mut tid = 1i64;
+        for _ in 0..175 {
+            let values = (0..200)
+                .map(|_| {
+                    let id = tid;
+                    tid += 1;
+                    format!("({id}, {})", id % 100)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt_tight
+                .execute_query(&format!(
+                    "INSERT INTO b78d_tight_t (id, v) VALUES {values}"
+                ))
+                .expect("seed tight batch");
+        }
+        rt_tight.checkpoint().expect("publish tight base");
+        let store_tight = rt_tight.db().store();
+        store_tight.record_sparse_delta_phases_for_test(10, 40, 940, 0, 1);
+        store_tight.record_recent_first_publication_for_test("b78d_tight_t");
+        assert!(store_tight.heavy_sorted_cooldown_active_for_test());
+        for _ in 0..65 {
+            let values = (0..200)
+                .map(|_| {
+                    let id = tid;
+                    tid += 1;
+                    format!("({id}, {})", id % 100)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt_tight
+                .execute_query(&format!(
+                    "INSERT INTO b78d_tight_t (id, v) VALUES {values}"
+                ))
+                .expect("delta tight batch");
+        }
+        // Under <= 512 MiB, volume delta trigger must STILL fire (either already
+        // flushed inline during the 13k inserts or due right now).
+        store_tight.reset_delta_sample_clock_for_test();
+        let tight_due_or_flushed = store_tight.collection_outgrowing_its_delta().is_some()
+            || store_tight.volume_delta_telemetry().checkpoints_total > 1;
+        assert!(
+            tight_due_or_flushed,
+            "tight <= 512 MiB budget must never defer volume checkpoints behind heavy-sorted cooldown"
+        );
+
+        rt_srv.graceful_shutdown(true).expect("shutdown srv");
+        rt_tight.graceful_shutdown(true).expect("shutdown tight");
     }
 }
