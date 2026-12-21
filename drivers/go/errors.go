@@ -49,6 +49,11 @@ const (
 	CodeInvalidResponse ErrorCode = "INVALID_RESPONSE"
 	// CodeQueueHandlerTimeout — a queue handler exceeded its cooperative deadline.
 	CodeQueueHandlerTimeout ErrorCode = "QUEUE_HANDLER_TIMEOUT"
+	// CodeReadOnly — a write operation or primary fallback was rejected by a
+	// read-only connection or server session.
+	CodeReadOnly ErrorCode = "READ_ONLY"
+	// CodeMoved — a sharded node redirected the request to another range owner.
+	CodeMoved ErrorCode = "MOVED"
 )
 
 // Error is the typed error returned across the driver surface.

@@ -49,3 +49,10 @@ export {
   parseLegacyUrl,
   deriveLoginUrl,
 } from './url.js'
+export {
+  blake3,
+  HASH_SLOT_COUNT,
+  hashShardKeyToSlot,
+  hashShardKeyToRangeKey,
+  HASH_SLOT_GOLDEN_VECTORS,
+} from './blake3.js'

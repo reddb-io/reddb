@@ -9,11 +9,50 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/reddb-io/reddb-go/grpcx"
 	"github.com/reddb-io/reddb-go/httpx"
+	contract "github.com/reddb-io/reddb-go/internal/routing"
 	"github.com/reddb-io/reddb-go/redwire"
+)
+
+// HashSlotCount is the canonical cluster hash-slot ring size (16,384).
+const HashSlotCount = contract.HashSlotCount
+
+// HashSlotGoldenVector pairs a shard key with its canonical 16,384-slot index.
+type HashSlotGoldenVector = contract.HashSlotGoldenVector
+
+// HashSlotGoldenVectors matches reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS.
+var HashSlotGoldenVectors = contract.HashSlotGoldenVectors
+
+// HashShardKeyToSlot maps shardKey into 0..16383 identically to
+// reddb_wire::routing::hash_shard_key_to_slot.
+func HashShardKeyToSlot(shardKey []byte) uint16 {
+	return contract.HashShardKeyToSlot(shardKey)
+}
+
+// HashShardKeyToRangeKey returns the big-endian 2-byte range key for shardKey.
+func HashShardKeyToRangeKey(shardKey []byte) [2]byte {
+	return contract.HashShardKeyToRangeKey(shardKey)
+}
+
+// ConnectionMode selects per-connection read-write or strict read-only mode.
+type ConnectionMode string
+
+const (
+	ModeReadWrite ConnectionMode = "read-write"
+	ModeReadOnly  ConnectionMode = "read-only"
+)
+
+// RoutingMode selects topology discovery and endpoint routing behaviour.
+type RoutingMode string
+
+const (
+	RoutingAuto           RoutingMode = "auto"
+	RoutingDirect         RoutingMode = "direct"
+	RoutingSingleEndpoint RoutingMode = "single-endpoint"
 )
 
 // Conn is the transport-agnostic connection interface every Connect call
@@ -103,6 +142,20 @@ type Options struct {
 	Password string
 	// JWT is forwarded as oauth-jwt over RedWire when set.
 	JWT string
+	// Mode configures read-write (default) or strict read-only mode.
+	Mode ConnectionMode
+	// Routing selects auto (default), direct, or single-endpoint routing.
+	Routing RoutingMode
+	// MaxLag bounds replica staleness for read routing when HasMaxLag is true.
+	MaxLag    time.Duration
+	HasMaxLag bool
+	// AllowPrimaryFallback overrides whether read-only connections may fall
+	// back to the primary when no eligible replica is available. Nil defaults
+	// to false for ModeReadOnly and true for ModeReadWrite.
+	AllowPrimaryFallback *bool
+	// ClusterHTTPSeed specifies an HTTP(S) base URL for GET /cluster/topology
+	// when connecting over RedWire.
+	ClusterHTTPSeed string
 }
 
 // Option is the functional-option form callers can pass to Connect.
@@ -149,6 +202,39 @@ func WithTLSConfig(rootCAs *x509.CertPool, certs []tls.Certificate, serverName s
 		o.TLSServerName = serverName
 		o.TLSInsecureSkipVerify = insecure
 	}
+}
+
+// WithMode sets the connection access mode (ModeReadWrite or ModeReadOnly).
+func WithMode(mode ConnectionMode) Option {
+	return func(o *Options) { o.Mode = mode }
+}
+
+// WithRouting sets the topology routing mode (RoutingAuto, RoutingDirect, or RoutingSingleEndpoint).
+func WithRouting(routing RoutingMode) Option {
+	return func(o *Options) { o.Routing = routing }
+}
+
+// WithMaxLag bounds acceptable replica lag for routed reads.
+func WithMaxLag(d time.Duration) Option {
+	return func(o *Options) {
+		o.MaxLag = d
+		o.HasMaxLag = true
+	}
+}
+
+// WithAllowPrimaryFallback controls whether read-only connections may fall back
+// to the primary when no healthy lag-eligible replica is available.
+func WithAllowPrimaryFallback(allow bool) Option {
+	return func(o *Options) {
+		v := allow
+		o.AllowPrimaryFallback = &v
+	}
+}
+
+// WithClusterHTTPSeed configures an explicit HTTP(S) seed URL for sharded
+// /cluster/topology discovery.
+func WithClusterHTTPSeed(seed string) Option {
+	return func(o *Options) { o.ClusterHTTPSeed = seed }
 }
 
 // Connect parses the URI, dials the appropriate transport, and returns a Conn.
@@ -230,6 +316,7 @@ func connectRedWire(ctx context.Context, p *ParsedURI, o *Options) (Conn, error)
 		Auth:        auth,
 		ClientName:  o.ClientName,
 		DialTimeout: o.DialTimeout,
+		ReadOnly:    o.Mode == ModeReadOnly,
 	}
 	if p.Kind == KindRedWires {
 		connOpts.TLS = &redwire.TLSConfig{
@@ -250,13 +337,28 @@ type redwireFacade struct {
 	conn *redwire.Conn
 }
 
+func mapRedwireError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, redwire.ErrParamsUnsupported) {
+		return NewError(CodeParamsUnsupported, err.Error())
+	}
+	var roErr *redwire.ReadOnlyError
+	if errors.As(err, &roErr) {
+		return WrapError(CodeReadOnly, roErr.Message, err)
+	}
+	var moved *redwire.MovedRedirectError
+	if errors.As(err, &moved) {
+		return WrapError(CodeMoved, moved.Reason, err)
+	}
+	return err
+}
+
 func (r *redwireFacade) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	body, err := r.conn.Query(ctx, sql, params...)
 	if err != nil {
-		if errors.Is(err, redwire.ErrParamsUnsupported) {
-			return nil, NewError(CodeParamsUnsupported, err.Error())
-		}
-		return nil, err
+		return nil, mapRedwireError(err)
 	}
 	return body, nil
 }
@@ -268,20 +370,24 @@ func (r *redwireFacade) Exec(ctx context.Context, sql string, params ...any) (Re
 	return execResultFromJSON(body)
 }
 func (r *redwireFacade) Insert(ctx context.Context, collection string, payload any) error {
-	return r.conn.Insert(ctx, collection, payload)
+	return mapRedwireError(r.conn.Insert(ctx, collection, payload))
 }
 func (r *redwireFacade) BulkInsert(ctx context.Context, collection string, rows []any) (*BulkInsertResult, error) {
 	result, err := r.conn.BulkInsert(ctx, collection, rows)
 	if err != nil {
-		return nil, err
+		return nil, mapRedwireError(err)
 	}
 	return &BulkInsertResult{Affected: result.Affected, IDs: result.IDs}, nil
 }
 func (r *redwireFacade) Get(ctx context.Context, collection, id string) ([]byte, error) {
-	return r.conn.Get(ctx, collection, id)
+	body, err := r.conn.Get(ctx, collection, id)
+	if err != nil {
+		return nil, mapRedwireError(err)
+	}
+	return body, nil
 }
 func (r *redwireFacade) Delete(ctx context.Context, collection, id string) error {
-	return r.conn.Delete(ctx, collection, id)
+	return mapRedwireError(r.conn.Delete(ctx, collection, id))
 }
 func (r *redwireFacade) Ping(ctx context.Context) error { return r.conn.Ping(ctx) }
 func (r *redwireFacade) Close() error                   { return r.conn.Close() }
@@ -297,6 +403,7 @@ func connectHTTP(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 		Certificates:       o.TLSCertificates,
 		InsecureSkipVerify: o.TLSInsecureSkipVerify,
 		UserAgent:          o.ClientName,
+		ReadOnly:           o.Mode == ModeReadOnly,
 	})
 	if err != nil {
 		return nil, WrapError(CodeNetwork, "http client", err)
@@ -311,6 +418,34 @@ func connectHTTP(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 
 type httpFacade struct{ c *httpx.Client }
 
+func mapHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var respErr *httpx.ResponseError
+	if errors.As(err, &respErr) {
+		if respErr.Status == 421 {
+			moved := &redwire.MovedRedirectError{Reason: respErr.Message}
+			if obj, ok := respErr.Body.(map[string]any); ok {
+				if bs, merr := json.Marshal(obj); merr == nil {
+					_ = json.Unmarshal(bs, moved)
+				}
+			}
+			return WrapError(CodeMoved, moved.Reason, moved)
+		}
+		if respErr.Status == 403 {
+			lower := strings.ToLower(respErr.Message)
+			if strings.EqualFold(respErr.Code, "read_only") ||
+				strings.EqualFold(respErr.Code, "READ_ONLY") ||
+				strings.Contains(lower, "read-only") ||
+				strings.Contains(lower, "read only") {
+				return WrapError(CodeReadOnly, respErr.Message, err)
+			}
+		}
+	}
+	return err
+}
+
 func (h *httpFacade) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	httpParams, err := convertParamsForHTTP(params)
 	if err != nil {
@@ -318,7 +453,7 @@ func (h *httpFacade) Query(ctx context.Context, sql string, params ...any) ([]by
 	}
 	out, err := h.c.Query(ctx, sql, httpParams...)
 	if err != nil {
-		return nil, err
+		return nil, mapHTTPError(err)
 	}
 	return jsonBytes(out)
 }
@@ -350,25 +485,25 @@ func convertParamsForHTTP(params []any) ([]any, error) {
 }
 func (h *httpFacade) Insert(ctx context.Context, collection string, payload any) error {
 	_, err := h.c.Insert(ctx, collection, payload)
-	return err
+	return mapHTTPError(err)
 }
 func (h *httpFacade) BulkInsert(ctx context.Context, collection string, rows []any) (*BulkInsertResult, error) {
 	out, err := h.c.BulkInsert(ctx, collection, rows)
 	if err != nil {
-		return nil, err
+		return nil, mapHTTPError(err)
 	}
 	return parseBulkInsertResult(out)
 }
 func (h *httpFacade) Get(ctx context.Context, collection, id string) ([]byte, error) {
 	out, err := h.c.Get(ctx, collection, id)
 	if err != nil {
-		return nil, err
+		return nil, mapHTTPError(err)
 	}
 	return jsonBytes(out)
 }
 func (h *httpFacade) Delete(ctx context.Context, collection, id string) error {
 	_, err := h.c.Delete(ctx, collection, id)
-	return err
+	return mapHTTPError(err)
 }
 func (h *httpFacade) Ping(ctx context.Context) error {
 	_, err := h.c.Health(ctx)

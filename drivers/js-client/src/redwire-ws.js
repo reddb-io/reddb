@@ -143,7 +143,11 @@ export async function connectRedwireWs(opts = {}) {
 
   // Test seam: a caller-supplied duplex skips the live WebSocket open.
   if (opts.socket) {
-    return await connectRedwireOverSocket(opts.socket, { auth, clientName })
+    return await connectRedwireOverSocket(opts.socket, {
+      auth,
+      clientName,
+      readOnly: opts.readOnly === true,
+    })
   }
 
   const WS = opts.WebSocketImpl ?? globalThis.WebSocket
@@ -169,5 +173,10 @@ export async function connectRedwireWs(opts = {}) {
   finally { opts.signal?.removeEventListener('abort', abort) }
 
   const duplex = new WebSocketDuplex(ws)
-  return await connectRedwireOverSocket(duplex, { auth, clientName, signal: opts.signal })
+  return await connectRedwireOverSocket(duplex, {
+    auth,
+    clientName,
+    signal: opts.signal,
+    readOnly: opts.readOnly === true,
+  })
 }

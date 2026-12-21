@@ -27,6 +27,7 @@ const MAX_FRAME_SIZE = 16 * 1024 * 1024
 const KNOWN_FLAGS = 0b00000011
 
 export const MessageKind = Object.freeze({
+  MovedRedirect: 0x31,
   Topology: 0x32,
   Query: 0x01,
   Result: 0x02,
@@ -64,7 +65,11 @@ export const MessageKind = Object.freeze({
   QueueWaitTimeout: 0x30,
 })
 
-export const Features = Object.freeze({ PARAMS: 0x0000_0001, TOPOLOGY: 0x0000_0002 })
+export const Features = Object.freeze({
+  PARAMS: 0x0000_0001,
+  TOPOLOGY: 0x0000_0002,
+  READ_ONLY: 0x0000_0020,
+})
 
 export const ValueTag = Object.freeze({
   Null: 0x00, Bool: 0x01, Int: 0x02, Float: 0x03, Text: 0x04,
@@ -155,12 +160,15 @@ async function handshakeOverSocket(socket, opts) {
 
   // Hello.
   const methods = auth.kind === 'bearer' ? ['bearer'] : ['anonymous', 'bearer']
-  const helloPayload = jsonBytes({
+  const readOnly = opts.readOnly === true
+  const helloObj = {
     versions: [SUPPORTED_VERSION],
     auth_methods: methods,
-    features: 0,
+    features: readOnly ? Features.READ_ONLY : 0,
     client_name: opts.clientName ?? `reddb-js/0.2`,
-  })
+  }
+  if (readOnly) helloObj.read_only = true
+  const helloPayload = jsonBytes(helloObj)
   await writeFrame(socket, MessageKind.Hello, 1n, helloPayload)
 
   const ack = await reader.next()
@@ -318,8 +326,11 @@ export class RedWireClient {
       )
       return Number(view.getBigUint64(0, true))
     }
+    if (resp.kind === MessageKind.MovedRedirect) {
+      throw movedRedirectError(resp.payload)
+    }
     if (resp.kind === MessageKind.Error) {
-      throw new RedDBError('ENGINE', new TextDecoder().decode(resp.payload))
+      throw engineErrorFromPayload(resp.payload)
     }
     throw new RedDBError(
       'PROTOCOL',
@@ -333,8 +344,11 @@ export class RedWireClient {
     await writeFrame(this.socket, reqKind, corr, payload)
     const resp = await this.reader.next()
     if (resp.kind === okKind) return jsonOf(resp.payload) ?? {}
+    if (resp.kind === MessageKind.MovedRedirect) {
+      throw movedRedirectError(resp.payload)
+    }
     if (resp.kind === MessageKind.Error) {
-      throw new RedDBError('ENGINE', new TextDecoder().decode(resp.payload))
+      throw engineErrorFromPayload(resp.payload)
     }
     throw new RedDBError(
       'PROTOCOL',
@@ -350,8 +364,11 @@ export class RedWireClient {
     if (resp.kind === MessageKind.BulkOk) {
       return jsonOf(resp.payload) ?? { affected: 0 }
     }
+    if (resp.kind === MessageKind.MovedRedirect) {
+      throw movedRedirectError(resp.payload)
+    }
     if (resp.kind === MessageKind.Error) {
-      throw new RedDBError('ENGINE', new TextDecoder().decode(resp.payload))
+      throw engineErrorFromPayload(resp.payload)
     }
     throw new RedDBError(
       'PROTOCOL',
@@ -393,11 +410,11 @@ export class RedWireClient {
     if (resp.kind === MessageKind.Result) {
       return normalizeQueryResult(decodeResultPayload(resp.payload))
     }
+    if (resp.kind === MessageKind.MovedRedirect) {
+      throw movedRedirectError(resp.payload)
+    }
     if (resp.kind === MessageKind.Error) {
-      throw new RedDBError(
-        'ENGINE',
-        new TextDecoder().decode(resp.payload),
-      )
+      throw engineErrorFromPayload(resp.payload)
     }
     throw new RedDBError(
       'PROTOCOL',
@@ -1285,4 +1302,25 @@ function jsonReason(bytes) {
     return v.reason
   }
   return null
+}
+
+function engineErrorFromPayload(payload) {
+  const raw = new TextDecoder().decode(payload)
+  const parsed = jsonOf(payload)
+  const code = parsed?.code || parsed?.error_code
+  const message = parsed?.message || parsed?.error || raw
+  if (
+    code === 'READ_ONLY'
+    || code === 'read_only'
+    || /read[- ]only/i.test(String(message))
+  ) {
+    return new RedDBError('READ_ONLY', String(message), parsed ?? undefined)
+  }
+  return new RedDBError(typeof code === 'string' && code ? code : 'ENGINE', String(message), parsed ?? undefined)
+}
+
+function movedRedirectError(payload) {
+  const parsed = jsonOf(payload)
+  const reason = parsed?.reason || new TextDecoder().decode(payload) || 'range moved'
+  return new RedDBError('MOVED', String(reason), parsed ?? undefined)
 }

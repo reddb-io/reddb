@@ -56,6 +56,8 @@ const (
 	KindDelete                 MessageKind = 0x1A
 	KindDeleteOk               MessageKind = 0x1B
 	KindQueryWithParams        MessageKind = 0x28
+	KindMovedRedirect          MessageKind = 0x31
+	KindTopology               MessageKind = 0x32
 	KindTypedInsert            MessageKind = 0x33
 )
 
@@ -68,6 +70,9 @@ const (
 	// FeatureTypedMutations gates the TypedInsert frame. Clients must not
 	// send kind 0x33 to a server that did not advertise this bit.
 	FeatureTypedMutations uint32 = 0x0000_0004
+	// FeatureReadOnly signals strict per-connection read-only enforcement in
+	// RedWire Hello / HelloAck (`B-118a`).
+	FeatureReadOnly uint32 = 0x0000_0020
 )
 
 // FrameHeader captures the parsed 16-byte header.
@@ -202,7 +207,7 @@ func isKnownKind(k MessageKind) bool {
 		KindAuthRequest, KindAuthResponse, KindAuthOk, KindAuthFail,
 		KindBye, KindPing, KindPong,
 		KindGet, KindDelete, KindDeleteOk,
-		KindQueryWithParams, KindTypedInsert:
+		KindQueryWithParams, KindMovedRedirect, KindTopology, KindTypedInsert:
 		return true
 	}
 	// Accept the control-plane numeric range that the engine reserves so we

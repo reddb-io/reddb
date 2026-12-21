@@ -49,13 +49,15 @@ export class HttpRpcClient {
    * @param {object} opts
    * @param {string} opts.baseUrl   Server origin, e.g. 'https://reddb.example.com:55555'
    * @param {string} [opts.token]   Bearer token / API key
+   * @param {boolean} [opts.readOnly] Enforce per-request `X-RedDB-Read-Only: true`
    */
-  constructor({ baseUrl, token }) {
+  constructor({ baseUrl, token, readOnly = false }) {
     if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
       throw new TypeError('HttpRpcClient: baseUrl required')
     }
     this.baseUrl = baseUrl.replace(/\/$/, '')
     this.token = token ?? null
+    this.readOnly = readOnly === true
   }
 
   setToken(token) {
@@ -80,6 +82,9 @@ export class HttpRpcClient {
     }
     const { url, init } = route(this.baseUrl, params)
     const response = await fetch(url, this.attachAuth({ ...init, signal: params.signal ?? init.signal }))
+    if (method === 'cluster_topology' && response.status === 404) {
+      return null
+    }
     if (method === 'query') {
       // Keep the whole envelope: `statement` and `affected_rows` sit next to
       // `result`, which is all the generic unwrap below would return.
@@ -93,6 +98,9 @@ export class HttpRpcClient {
     if (this.token && !headers.has('authorization')) {
       headers.set('authorization', `Bearer ${this.token}`)
     }
+    if (this.readOnly && !headers.has('x-reddb-read-only')) {
+      headers.set('x-reddb-read-only', 'true')
+    }
     if (init.body && !headers.has('content-type')) {
       headers.set('content-type', 'application/json')
     }
@@ -103,6 +111,9 @@ export class HttpRpcClient {
     const headers = new Headers(extra)
     if (this.token && !headers.has('authorization')) {
       headers.set('authorization', `Bearer ${this.token}`)
+    }
+    if (this.readOnly && !headers.has('x-reddb-read-only')) {
+      headers.set('x-reddb-read-only', 'true')
     }
     return headers
   }
@@ -301,8 +312,16 @@ async function parseResponse(response, { envelope = false } = {}) {
     }
   }
   if (!response.ok) {
-    const code = body?.error_code || `HTTP_${response.status}`
     const message = body?.error || body?.message || `request failed with status ${response.status}`
+    let code = body?.error_code || body?.code || `HTTP_${response.status}`
+    if (response.status === 421) {
+      code = 'MOVED'
+    } else if (
+      response.status === 403
+      && (code === 'read_only' || code === 'READ_ONLY' || /read[- ]only/i.test(String(message)))
+    ) {
+      code = 'READ_ONLY'
+    }
     throw new RedDBError(code, message, body)
   }
   // RedDB envelope is `{ ok, result, error? }` for some endpoints
@@ -324,6 +343,10 @@ async function parseResponse(response, { envelope = false } = {}) {
 const ROUTES = {
   topology: (base, { transport = new URL(base).protocol.slice(0, -1) }) => ({
     url: `${base}/v1/topology?transport=${encodeURIComponent(transport)}`,
+    init: { method: 'GET' },
+  }),
+  cluster_topology: (base) => ({
+    url: `${base}/cluster/topology`,
     init: { method: 'GET' },
   }),
   health: (base) => ({ url: `${base}/health`, init: { method: 'GET' } }),

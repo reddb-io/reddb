@@ -4,17 +4,46 @@
  * Uses Bun's native TCP socket and speaks the RedWire v1 frame protocol.
  */
 
-import { RoutingClient } from '@reddb-io/client/routing'
+import {
+  RoutingClient,
+  resolveRoutingOptions,
+  HASH_SLOT_COUNT,
+  HASH_SLOT_GOLDEN_VECTORS,
+  hashShardKeyToSlot,
+  hashShardKeyToRangeKey,
+  type ConnectionMode,
+  type RoutingMode,
+} from '@reddb-io/client/routing'
 import { decodeTopology } from '@reddb-io/client/topology'
 import { QueueClient, type ScopedQueueClient } from '@reddb-io/client/bun'
 
+export {
+  HASH_SLOT_COUNT,
+  HASH_SLOT_GOLDEN_VECTORS,
+  hashShardKeyToSlot,
+  hashShardKeyToRangeKey,
+}
+export type { ConnectionMode, RoutingMode }
 export type ReadOptions = { consistency: 'local' | 'strong' | 'bounded_staleness'; maxLagMs?: number }
+export interface ConnectOptions {
+  token?: string
+  mode?: ConnectionMode
+  routing?: RoutingMode
+  maxLagMs?: number
+  allowPrimaryFallback?: boolean
+  clusterHttpSeed?: string
+}
+export interface ConnectTlsOptions extends ConnectOptions {
+  ca?: string
+  rejectUnauthorized?: boolean
+}
 
 const MAGIC = 0xfe
 const SUPPORTED_VERSION = 0x01
 const FRAME_HEADER_SIZE = 16
 const MAX_FRAME_SIZE = 16 * 1024 * 1024
 const FEATURE_PARAMS = 0x0000_0001
+const FEATURE_READ_ONLY = 0x0000_0020
 
 const MSG_QUERY = 0x01
 const MSG_RESULT = 0x02
@@ -28,6 +57,7 @@ const MSG_AUTH_OK = 0x14
 const MSG_AUTH_FAIL = 0x15
 const MSG_BYE = 0x16
 const MSG_QUERY_WITH_PARAMS = 0x28
+const MSG_MOVED_REDIRECT = 0x31
 
 const VALUE_NULL = 0x00
 const VALUE_BOOL = 0x01
@@ -59,11 +89,13 @@ interface PendingRequest {
 
 export class RedDBError extends Error {
   code: string
+  data?: unknown
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, data?: unknown) {
     super(message)
     this.name = 'RedDBError'
     this.code = code
+    this.data = data
   }
 }
 
@@ -118,8 +150,24 @@ export class RedDBConnection {
         return
       }
       const { resolve, reject } = this.pending.shift()!
-      if (msgType === MSG_ERROR || msgType === MSG_AUTH_FAIL) {
-        reject(new RedDBError('ENGINE', payload.toString('utf8')))
+      if (msgType === MSG_MOVED_REDIRECT) {
+        const parsed = jsonOf(payload)
+        const reason = parsed?.reason ?? (payload.toString('utf8') || 'range moved')
+        reject(new RedDBError('MOVED', String(reason), parsed))
+      } else if (msgType === MSG_ERROR || msgType === MSG_AUTH_FAIL) {
+        const raw = payload.toString('utf8')
+        const parsed = jsonOf(payload)
+        const errCode = parsed?.code ?? parsed?.error_code
+        const message = parsed?.message ?? parsed?.error ?? raw
+        if (
+          errCode === 'READ_ONLY'
+          || errCode === 'read_only'
+          || /read[- ]only/i.test(String(message))
+        ) {
+          reject(new RedDBError('READ_ONLY', String(message), parsed))
+        } else {
+          reject(new RedDBError(typeof errCode === 'string' && errCode ? errCode : 'ENGINE', String(message), parsed))
+        }
       } else {
         resolve({ type: msgType, payload })
       }
@@ -195,14 +243,16 @@ export class RedDBConnection {
     })
   }
 
-  async _handshake(token?: string) {
+  async _handshake(token?: string, readOnly = false) {
     this.socket.write(Buffer.from([MAGIC, SUPPORTED_VERSION]))
-    const hello = jsonBytes({
+    const helloObj: Record<string, unknown> = {
       versions: [SUPPORTED_VERSION],
       auth_methods: token ? ['bearer'] : ['anonymous'],
-      features: 0,
+      features: readOnly ? FEATURE_READ_ONLY : 0,
       client_name: 'reddb-bun/1.0',
-    })
+    }
+    if (readOnly) helloObj.read_only = true
+    const hello = jsonBytes(helloObj)
     const ack = await this._send(MSG_HELLO, hello)
     if (ack.type !== MSG_HELLO_ACK) {
       throw new RedDBError('PROTOCOL', `expected HelloAck, got ${ack.type}`)
@@ -246,14 +296,39 @@ export class RedDBConnection {
     return name === undefined ? this.queueClient : this.queueClient.scope(name)
   }
 
+  get connectionMode(): ConnectionMode {
+    return this.routing?.connectionMode ?? 'read-write'
+  }
+
+  get effectiveRoutingMode(): 'direct' | 'single-endpoint' {
+    return this.routing?.effectiveRoutingMode ?? 'direct'
+  }
+
   async queryWithOptions(sql: string, options: ReadOptions, ...params: QueryParam[]): Promise<string> {
     if (!this.routing) throw new RedDBError('CONSISTENCY_UNSUPPORTED', 'use connect() for routed reads')
     return this.routing.queryWithOptions(sql, options, normalizeQueryParams(params))
   }
 
-  static async routed(address: string, initial: RedDBConnection, tls?: { ca?: string; rejectUnauthorized: boolean }, token?: string) {
+  async queryForKey(
+    collection: string,
+    shardKey: string | Uint8Array,
+    sql: string,
+    ...params: QueryParam[]
+  ): Promise<string> {
+    if (!this.routing) return this.query(sql, ...params)
+    return this.routing.queryForKey(collection, shardKey, sql, normalizeQueryParams(params))
+  }
+
+  static async routed(
+    hostPort: string,
+    initial: RedDBConnection,
+    tls?: { ca?: string; rejectUnauthorized: boolean },
+    token?: string,
+    routingOpts?: ReturnType<typeof resolveRoutingOptions>,
+  ) {
     const protocol = tls ? 'reds' : 'red'
-    const seed = new URL(`${protocol}://${address}`).href.replace(/\/$/, '')
+    const readOnly = routingOpts?.mode === 'read-only'
+    const seed = new URL(`${protocol}://${hostPort}`).href.replace(/\/$/, '')
     const adapt = (raw: RedDBConnection) => ({
       binaryQueryParams: true,
       async call(method: string, params: any = {}) {
@@ -267,11 +342,18 @@ export class RedDBConnection {
     })
     const router = new RoutingClient(seed, adapt(initial), async (endpoint: string, signal: AbortSignal) => {
       const uri = new URL(endpoint)
-      const pending = connectDirect(`${uri.hostname}:${uri.port}`, tls, token, signal)
+      const pending = connectDirect(`${uri.hostname}:${uri.port}`, tls, token, signal, readOnly)
       const raw = await pending
       if (signal.aborted) { raw.close(); throw new RedDBError('CLOSED', 'connection canceled') }
       return adapt(raw)
-    }, protocol)
+    }, protocol, routingOpts ? {
+      forcePrimary: routingOpts.forcePrimary,
+      mode: routingOpts.mode,
+      routing: routingOpts.routing,
+      maxLagMs: routingOpts.maxLagMs,
+      allowPrimaryFallback: routingOpts.allowPrimaryFallback,
+      clusterHttpSeed: routingOpts.clusterHttpSeed,
+    } : undefined)
     try {
       await router.initialize()
       const facade = new RedDBConnection(null)
@@ -362,27 +444,50 @@ export class RedDBConnection {
   }
 }
 
-export async function connect(addr: string, opts: { token?: string } = {}): Promise<RedDBConnection> {
-  return RedDBConnection.routed(addr, await connectDirect(addr, undefined, opts.token), undefined, opts.token)
+function parseBunTarget(addr: string, defaultProtocol: 'red' | 'reds') {
+  const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(addr) ? addr : `${defaultProtocol}://${addr}`
+  const uri = new URL(normalized)
+  const port = uri.port || '5050'
+  const hostPort = `${uri.hostname}:${port}`
+  const token = uri.searchParams.get('token') ?? uri.searchParams.get('apiKey') ?? undefined
+  return { hostPort, params: uri.searchParams, token }
+}
+
+export async function connect(addr: string, opts: ConnectOptions = {}): Promise<RedDBConnection> {
+  const { hostPort, params, token } = parseBunTarget(addr, 'red')
+  const resolved = resolveRoutingOptions(params, opts, 'red')
+  const effectiveToken = opts.token ?? token
+  const initial = await connectDirect(hostPort, undefined, effectiveToken, undefined, resolved.mode === 'read-only')
+  return RedDBConnection.routed(hostPort, initial, undefined, effectiveToken, resolved)
 }
 
 /**
  * Connect via TLS-encrypted wire protocol.
  * @param addr - Host:port (e.g. "127.0.0.1:55555")
- * @param opts - TLS options
+ * @param opts - TLS and routing options
  */
 export async function connectTls(
   addr: string,
-  opts: { ca?: string; rejectUnauthorized?: boolean; token?: string } = {},
+  opts: ConnectTlsOptions = {},
 ): Promise<RedDBConnection> {
+  const { hostPort, params, token } = parseBunTarget(addr, 'reds')
+  const resolved = resolveRoutingOptions(params, opts, 'reds')
+  const effectiveToken = opts.token ?? token
   const tls = {
     ca: opts.ca,
     rejectUnauthorized: opts.rejectUnauthorized ?? true,
   }
-  return RedDBConnection.routed(addr, await connectDirect(addr, tls, opts.token), tls, opts.token)
+  const initial = await connectDirect(hostPort, tls, effectiveToken, undefined, resolved.mode === 'read-only')
+  return RedDBConnection.routed(hostPort, initial, tls, effectiveToken, resolved)
 }
 
-async function connectDirect(addr: string, tls?: { ca?: string; rejectUnauthorized: boolean }, token?: string, signal?: AbortSignal) {
+async function connectDirect(
+  addr: string,
+  tls?: { ca?: string; rejectUnauthorized: boolean },
+  token?: string,
+  signal?: AbortSignal,
+  readOnly = false,
+) {
   if (signal?.aborted) throw new RedDBError('CLOSED', 'connection canceled')
   const uri = new URL(`red://${addr}`)
   const host = uri.hostname.replace(/^\[|\]$/g, '')
@@ -417,7 +522,7 @@ async function connectDirect(addr: string, tls?: { ca?: string; rejectUnauthoriz
   const abort = () => connRef?._onError(new RedDBError('CLOSED', 'connection canceled'))
   signal?.addEventListener('abort', abort, { once: true })
   if (signal?.aborted) abort()
-  try { await connRef._handshake(token) }
+  try { await connRef._handshake(token, readOnly) }
   catch (error) { connRef._onError(error as Error); throw error }
   finally { signal?.removeEventListener('abort', abort) }
   return connRef

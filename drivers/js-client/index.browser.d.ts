@@ -25,11 +25,24 @@ export type AuthOptions =
   | { apiKey: string }
   | { username: string; password: string; loginUrl?: string }
 
+export type ConnectionMode = 'read-write' | 'read-only'
+export type RoutingMode = 'auto' | 'direct' | 'single-endpoint'
+
 export interface ConnectOptions {
   /** Optional WebSocket constructor override. */
   WebSocketImpl?: typeof globalThis.WebSocket
   /** Authentication credentials for the HTTP transport. */
   auth?: AuthOptions
+  /** Connection access mode (`'read-only'` defaults `allowPrimaryFallback` to `false`). */
+  mode?: ConnectionMode
+  /** Topology routing mode (`'auto'`, `'direct'`, or `'single-endpoint'`). */
+  routing?: RoutingMode
+  /** Maximum acceptable replica lag in milliseconds for bounded-staleness reads. */
+  maxLagMs?: number
+  /** Allow read-only connections to fall back to the primary when no replica is eligible. */
+  allowPrimaryFallback?: boolean
+  /** Optional HTTP(S) seed URL for sharded `/cluster/topology` discovery. */
+  clusterHttpSeed?: string
 }
 
 export interface QueryResult {
@@ -526,8 +539,12 @@ export type ReadOptions = { consistency: 'strong' | 'local' }
   | { consistency: 'bounded_staleness'; maxLagMs: number }
 
 export class RedDB {
+  readonly connectionMode: ConnectionMode
+  readonly effectiveRoutingMode: 'direct' | 'single-endpoint'
   queryWithOptions(sql: string, options: ReadOptions, params: QueryParam[]): Promise<QueryResult>
   queryWithOptions(sql: string, options: ReadOptions, ...params: QueryParam[]): Promise<QueryResult>
+  queryForKey(collection: string, shardKey: string | Uint8Array, sql: string, params: QueryParam[]): Promise<QueryResult>
+  queryForKey(collection: string, shardKey: string | Uint8Array, sql: string, ...params: QueryParam[]): Promise<QueryResult>
   readonly cache: CacheClient & ((namespace: string) => ScopedCacheClient)
   readonly queue: QueueClient & ((queue: string) => ScopedQueueClient)
   readonly queues: QueueClient & ((queue: string) => ScopedQueueClient)
@@ -622,3 +639,9 @@ export interface ParsedUri {
 
 export function parseUri(uri: string): ParsedUri
 export function deriveLoginUrl(parsed: ParsedUri): string
+
+export const HASH_SLOT_COUNT: 16384
+export const HASH_SLOT_GOLDEN_VECTORS: ReadonlyArray<readonly [Uint8Array, number]>
+export function blake3(input: Uint8Array | string): Uint8Array
+export function hashShardKeyToSlot(shardKey: Uint8Array | string): number
+export function hashShardKeyToRangeKey(shardKey: Uint8Array | string): Uint8Array

@@ -60,6 +60,13 @@ export { VaultClient } from './vault.js'
 export { TypedQueryBuilder } from './db-helpers.js'
 export { parseUri, deriveLoginUrl } from './url.js'
 export { login }
+export {
+  blake3,
+  HASH_SLOT_COUNT,
+  hashShardKeyToSlot,
+  hashShardKeyToRangeKey,
+  HASH_SLOT_GOLDEN_VECTORS,
+} from './core/blake3.js'
 
 // The Web-streams streaming implementation, injected into the core `RedDB` so
 // its `stream()` / `inputStream()` return Web-streams-backed row wrappers. The
@@ -120,7 +127,10 @@ async function connectDirect(uri, options = {}, discovery = false) {
     const baseUrl = `${parsed.kind}://${parsed.host}:${parsed.port}${parsed.path ?? ''}`
     const session = credentialsFor(parsed, options).session(() => `${baseUrl}/auth/login`)
     return withSessionToken(session, async (token) => {
-      const client = bindCredentials(new HttpRpcClient({ baseUrl, token }), session)
+      const client = bindCredentials(
+        new HttpRpcClient({ baseUrl, token, readOnly: options.readOnly === true }),
+        session,
+      )
       if (!discovery) await client.call('query', { sql: 'SELECT 1', signal: options.signal })
       return new RedDB(client)
     })
@@ -138,7 +148,13 @@ async function connectDirect(uri, options = {}, discovery = false) {
     const url = `${wsScheme}://${parsed.host}:${parsed.port}${parsed.path ?? REDWIRE_WS_PATH}`
     return withSessionToken(session, async (token) => {
       const auth = token ? { kind: 'bearer', token } : { kind: 'anonymous' }
-      const client = await connectRedwireWs({ url, auth, signal: options.signal, WebSocketImpl: options.WebSocketImpl })
+      const client = await connectRedwireWs({
+        url,
+        auth,
+        signal: options.signal,
+        WebSocketImpl: options.WebSocketImpl,
+        readOnly: options.readOnly === true,
+      })
       return new RedDB(bindCredentials(client, session))
     })
   }
