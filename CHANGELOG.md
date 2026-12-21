@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.62.22
+
+### Patch Changes
+
+- [#3741](https://github.com/reddb-io/reddb/pull/3741) [`fe9d8aa`](https://github.com/reddb-io/reddb/commit/fe9d8aa720e7e3f2e644f273e58925f9697728e0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Start background checkpoints earlier during bulk imports and limit checkpoint pacing to writers that touch the busy collection. Add diagnostic counters for checkpoint triggers and skipped waits.
+
+- [#3732](https://github.com/reddb-io/reddb/pull/3732) [`cf5e583`](https://github.com/reddb-io/reddb/commit/cf5e583cd82302887240656f743ffd84c8bc58e4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Ensure `RedDBRuntime::checkpoint()` flushes post-cut `project_sql_tables()` metadata updates and revalidated sealed projections cleanly so `checkpoint()` leaves zero pending WAL records before offline `scrub_paged` (`B-120`).
+
+- [#3744](https://github.com/reddb-io/reddb/pull/3744) [`de9d25c`](https://github.com/reddb-io/reddb/commit/de9d25c5c0877a8392a93ad9dbac887d818ae036) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse verified, unchanged collection and index trees when shutting down a reopened database with bounded memory. Log slow checkpoint phases to help diagnose shutdown delays.
+
+- [#3728](https://github.com/reddb-io/reddb/pull/3728) [`163d758`](https://github.com/reddb-io/reddb/commit/163d758628b6c3409b91c4c9fc6ac9e3ab781402) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allocate a proper commit-boundary MVCC XID (`xmin > 0`) for autocommit `DOCUMENT` inserts (preserving legacy `xmin = 0` entity readability) so concurrent `REPEATABLE READ` snapshots stay isolated, and fail closed pre-execution on distributed cluster `REPEATABLE READ` / `SERIALIZABLE` reads across remote/sharded owners instead of silently downgrading to fresh peer snapshots.
+
+- [#3733](https://github.com/reddb-io/reddb/pull/3733) [`5b4dc65`](https://github.com/reddb-io/reddb/commit/5b4dc65ecd026af3b760333970f40364c1a9a3c6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add first-class per-connection read-only session enforcement across RedWire (`Hello.read_only` + `FEATURE_READ_ONLY`), PGWire (`default_transaction_read_only=on` with SQLSTATE `25006`), HTTP (`X-RedDB-Read-Only: true` returning `403`), and the SQL query executor, plus canonical 16,384-slot BLAKE3 hash-slot helpers and cross-language golden vectors in `reddb-wire`.
+
+- [#3736](https://github.com/reddb-io/reddb/pull/3736) [`5411bd9`](https://github.com/reddb-io/reddb/commit/5411bd99df7ad128bae6fd95df81edfbcd21c859) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add per-mirror readiness metadata (`hot_mirror_states` and `owner_applied_lsn`) to cluster topology, hot-mirror `MirrorOnly`/`MirrorBounded` local and scatter read routing with zero owner hops, and channel-authenticated (`REDDB_SUPERVISOR_SHARED_SECRET`/mTLS) verified client identity propagation for `ForwardQuery` preserving RLS, tenant isolation, and column masking (`B-118b`).
+
+- [#3734](https://github.com/reddb-io/reddb/pull/3734) [`e7cc396`](https://github.com/reddb-io/reddb/commit/e7cc3962018aa8727caa8c5d1e2a0b7a85582c83) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add unified smart routing (`auto`, `direct`, `single-endpoint`) and strict per-connection `read-only` mode (`mode=read-only|read-write`, `routing=auto|direct|single-endpoint`, `maxLagMs`, `allowPrimaryFallback`) across Rust `reddb-client` and the Python PyO3 driver, eliminating silent primary fallback on read-only connections and unifying 16,384-slot BLAKE3 owner / `hot_mirror_replicas` routing and `0x31` `MOVED` handling into `connect(uri)`.
+
+- [#3735](https://github.com/reddb-io/reddb/pull/3735) [`9b5077a`](https://github.com/reddb-io/reddb/commit/9b5077a9708307990b3f04db1826382ee8235535) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add unified smart cluster routing (`auto`, `direct`, `single-endpoint`), strict per-connection `read-only` mode (with `allowPrimaryFallback=false` default, `Hello.read_only` + `FEATURE_READ_ONLY`, and `X-RedDB-Read-Only: true`), 16,384-slot BLAKE3 hash-slot parity, `hot_mirror_replicas` read preference, and non-transactional `0x31` `MovedRedirect` handling across the JS/TS, Bun, and Go drivers.
+
+- [#3743](https://github.com/reddb-io/reddb/pull/3743) [`f74153c`](https://github.com/reddb-io/reddb/commit/f74153cd6f9f8bdbf76ae21c19193ca749225c6d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add a stateless HTTP and RedWire router for sharded clusters with an optional Helm Deployment and autoscaler. Stop the Rust client from replaying queries after a transaction redirect.
+
+- [#3738](https://github.com/reddb-io/reddb/pull/3738) [`44d94a5`](https://github.com/reddb-io/reddb/commit/44d94a5ae050959a43bd832efd9dea999aecd3ec) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reject RedWire queue wait and subscribe requests before dispatch on read-only sessions, preventing queue lease claims and WAL mutations (B-121).
+
+- [#3740](https://github.com/reddb-io/reddb/pull/3740) [`7c4fae5`](https://github.com/reddb-io/reddb/commit/7c4fae59bb63a1b1c1c4f75aef4aa5e7d40530aa) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce network traffic for distributed queries with ORDER BY and LIMIT. Owners and hot mirrors now send only the rows needed for the requested page when the coordinator can verify the sort order.
+
+- [#3739](https://github.com/reddb-io/reddb/pull/3739) [`ed58b7e`](https://github.com/reddb-io/reddb/commit/ed58b7ec5743a6a33a4c57fd8b0d4ade50a2f025) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reject PostgreSQL logical replication slot drops in read-only sessions and transactions before persistent slot metadata can change (B-126).
+
+- [#3745](https://github.com/reddb-io/reddb/pull/3745) [`c2b44c6`](https://github.com/reddb-io/reddb/commit/c2b44c6359938ac164e35a35a52cb4ac68e57838) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix missing rows when queries combine `rid` with other filters after updates, checkpoints, or `VACUUM`. Searches without `FROM` now find dynamic fields in documents, graph nodes, flexible tables, and time series, including rows stored on disk.
+
+- [#3746](https://github.com/reddb-io/reddb/pull/3746) [`7de2e2c`](https://github.com/reddb-io/reddb/commit/7de2e2ca80d3a81a1a5e2ce60fa39c959208722f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Apply caller-specific column masking to direct collection scan and entity reads over HTTP and gRPC (B-128).
+
+- [#3737](https://github.com/reddb-io/reddb/pull/3737) [`2bd6edf`](https://github.com/reddb-io/reddb/commit/2bd6edf181f0ddd972a349286745857774f426ef) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reclaim unpacked npm platform package size headroom under the 95 MiB release budget by enabling fat LTO (`codegen-units = 1`, `opt-level = "z"`) on the `reddb-io-node` embedded cdylib, adding safe `mold` section GC/ICF (`--gc-sections`, `--icf=safe`) on Linux release builds, and stripping non-allocatable `.comment`/`.note*` sections on Linux native binaries and Node addons without altering the `red` server's `opt-level = 3` / PGO / fat LTO release profile (`B-76b`).
+
 ## 1.62.21
 
 ### Patch Changes

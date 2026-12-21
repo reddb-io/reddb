@@ -1,6 +1,6 @@
 {
   "name": "@reddb-io/browser",
-  "version": "1.62.21",
+  "version": "1.62.22",
   "private": false,
   "type": "module",
   "description": "The RedDB embedded Rust engine for browser applications, with local SQL, multimodel queries and offline OPFS persistence.",
