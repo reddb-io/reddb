@@ -1,0 +1,31 @@
+<h1>Statistical sketches</h1>
+<p class="lead">A sketch summarizes many observations in bounded memory. Use one when an estimate is sufficient or you can check a possible match against the original record.</p>
+
+<h2 id="estimate">Estimate from existing records</h2>
+<p>Use approximate aggregates for distinct counts, percentiles and frequent values. Across shards, merge the underlying states. Adding distinct counts can count the same ID twice. Averaging local percentiles loses the shape of the distribution.</p>
+<p>For rollups, use <code>HLL_STATE</code>, <code>HLL_MERGE</code> and <code>HLL_COUNT</code> for distinct counts or <code>TDIGEST_STATE</code>, <code>TDIGEST_MERGE</code> and <code>TDIGEST_QUANTILE</code> for percentiles.</p>
+<aside data-note="info" title="Measure traffic"><p>Three visits come from two visitors. The query estimates unique visitors, p99 latency and the most popular paths.</p></aside>
+<pre><code class="language-sql">CREATE TABLE visits (visitor TEXT, ms INT, page_url TEXT);
+INSERT INTO visits (visitor, ms, page_url) VALUES
+  ('a', 16, '/'), ('b', 95, '/docs'), ('a', 98, '/docs');
+SELECT APPROX_COUNT_DISTINCT(visitor) AS visitors,
+       APPROX_PERCENTILE(ms, 0.99) AS p99_ms,
+       APPROX_TOP_K(page_url, 5) AS popular
+FROM visits;</code></pre>
+
+<h2 id="standalone">Maintain a standalone sketch</h2>
+<p>Inspect standalone sketches in <code>red.sketches</code>. Choose the structure by the question you need to answer.</p>
+<ul>
+<li><strong>HyperLogLog</strong> estimates the number of distinct values.</li>
+<li><strong>Count-Min Sketch</strong> estimates frequencies. Collisions can inflate a count.</li>
+<li>A <strong>Cuckoo filter</strong> tests membership and supports deletion. Confirm possible matches against the source before acting.</li>
+</ul>
+<pre><code class="language-sql">CREATE HLL visitors;
+HLL ADD visitors 'a' 'a';
+HLL COUNT visitors;
+CREATE SKETCH hits;
+SKETCH ADD hits '/docs' 2;
+CREATE FILTER seen;
+FILTER ADD seen 'evt-42';
+SELECT name, kind, estimate, memory_bytes
+FROM red.sketches ORDER BY name;</code></pre>

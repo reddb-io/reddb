@@ -1,0 +1,16 @@
+<h1>Vectors</h1>
+<p class="lead">A vector is a fixed number of coordinates. Choose a vector collection to rank items by similarity when the query and the best match may use different words.</p>
+
+<h2 id="similarity">Define what counts as similar</h2>
+<p>Generate stored and query embeddings with the <strong data-emphasis="underline">same model and dimension</strong>. Choose a distance metric that fits the model. Cosine compares direction, so doubling a vector’s length preserves its rank.</p>
+<aside data-note="info" title="Rank support articles"><p>These two-dimensional vectors illustrate ranking. The query points along the first axis, so “Account recovery” ranks ahead of “Billing”.</p></aside>
+<pre><code class="language-sql">CREATE VECTOR articles DIM 2 METRIC cosine;
+INSERT INTO articles VECTOR (dense, content)
+VALUES ([0.8,0.2], 'Account recovery'),
+       ([0.1,0.9], 'Billing');
+VECTOR SEARCH articles SIMILAR TO [1,0]
+MODE EXACT LIMIT 1;</code></pre>
+
+<h2 id="quality">Check retrieval quality</h2>
+<p>Start with exact search and review the results for representative queries. As the collection grows, measure how often an approximate index such as <a href="{{page:algorithms/vectors/hnsw}}">HNSW</a> returns the same top matches.</p>
+<p>If “nearest” means distance in kilometres, use a <a href="{{page:collections/maps}}">spatial query</a> on geographic coordinates.</p>

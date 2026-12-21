@@ -1,0 +1,18 @@
+<h1>Streams</h1>
+<p class="lead">A stream records a sequence of events. Each write appends an entry, and readers can revisit the retained history without consuming it.</p>
+
+<h2 id="application-logs">Store application logs</h2>
+<p>Choose a stream collection for logs when you need to reconstruct a request across services. Record the trace ID, severity and message on each entry. If events can arrive late, keep the time they occurred separately from the time they were written.</p>
+<aside data-note="info" title="Trace a failed API request"><p>Use <code>NOW()</code> for the log timestamp. Filter by the trace ID to follow one request across services. Use <a href="{{page:collections/api-metrics}}">metrics</a> to see how often requests fail.</p></aside>
+<pre><code class="language-sql">CREATE COLLECTION app_events KIND stream;
+ALTER COLLECTION app_events SET RETENTION 7 d;
+INSERT INTO app_events (created_at, severity, trace_id, message)
+VALUES (NOW(), 'warn', 't17', 'request timed out');
+SELECT rid, created_at, message FROM app_events
+WHERE trace_id = 't17' ORDER BY rid;</code></pre>
+
+<h2 id="retention">Set the replay window</h2>
+<p>A stream rejects updates and deletes. Retention limits how much history is available for replay. Set <code>created_at</code> explicitly in Unix milliseconds with <code>NOW()</code> when using retention. The example keeps seven days of events. A sweep can remove older entries permanently.</p>
+
+<h2 id="delivery">When to use a queue</h2>
+<p>Reading a stream leaves the record available to the next reader. If the application needs to claim work, retry failures or acknowledge delivery, choose a <a href="{{page:queues}}">queue</a>.</p>

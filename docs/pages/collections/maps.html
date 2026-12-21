@@ -1,0 +1,21 @@
+<h1>Maps and spatial search</h1>
+<p class="lead">A location is a field on a record. Store the point with the place it describes, then use a spatial query to find places by distance or area.</p>
+
+<h2 id="coordinates">Store map points</h2>
+<p>Use a <a href="{{page:types/geo}}#geopoint">GEOPOINT</a> column on a table or a <a href="{{page:types/geo}}#recognized-point-shapes">point field inside a document</a>. <code>GEOPOINT</code> takes latitude first. A GeoJSON Point takes longitude first. Reversing two valid numbers can silently put a marker in the wrong place.</p>
+<pre><code class="language-sql">CREATE TABLE pickup (name TEXT, position GEOPOINT);
+INSERT INTO pickup (name, position)
+VALUES ('Museum', '48.8606,2.3376');
+CREATE INDEX pickup_geo ON pickup (position) USING H3;</code></pre>
+
+<h2 id="nearby">Find nearby places</h2>
+<p>An H3 index groups nearby candidates into cells. Choose the query by what limits the result.</p>
+<ul>
+<li><code>RADIUS</code> finds points within a distance in kilometres.</li>
+<li><code>NEAREST</code> returns the closest <em>k</em> points.</li>
+<li><code>BBOX</code> finds points in the visible map rectangle.</li>
+</ul>
+<p>Radius and nearest searches return the entity ID and distance. For travel along connected roads, use a <a href="{{page:collections/graphs}}">graph</a> to model the available routes.</p>
+<aside data-note="info" title="Find pickup points within 3 km"><p>The centre and stored position both use latitude, longitude. The query returns the pickup point about 1.16 km away. See the <a href="{{page:flight-fares}}#airport-map">interactive map</a> to inspect a point.</p></aside>
+<pre><code class="language-sql">SEARCH SPATIAL RADIUS 48.8566 2.3522 3.0
+COLLECTION pickup COLUMN position;</code></pre>

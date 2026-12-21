@@ -1,0 +1,22 @@
+<h1>Inspect the catalog</h1>
+<p class="lead">Query <code>red.collections</code> to see how a collection stores records and which rules apply to its writes.</p>
+
+<h2 id="fields">Read a catalog entry</h2>
+<ul>
+<li><strong>Model</strong> identifies one of the <a href="{{page:collection-models}}">eight collection models</a>.</li>
+<li><strong>Profile</strong> specializes that model for a particular use.</li>
+<li><strong>Traits</strong> list active behaviors such as retention or append-only writes.</li>
+</ul>
+<p>Use <code>DESCRIBE</code> on a table to inspect the <a href="{{page:types}}">types of individual columns</a>.</p>
+<aside data-note="info" title="Check the metrics collection"><p>After completing the <a href="{{page:collections/api-metrics}}#ingestion">API metrics guide</a>, look for <code>sre</code>. Its model is <code>time_series</code>, its profile is <code>metrics</code> and its traits include <code>retention</code>.</p></aside>
+<pre><code class="language-sql">SELECT name, model, profile, traits
+FROM red.collections
+WHERE internal = false ORDER BY name;</code></pre>
+
+<h2 id="expiration">Expiration and audit history</h2>
+<p>A default time to live (TTL) sets a lifetime for each record. A write can override it. In a cluster, the range owner runs expiration sweeps. Expiring a graph node removes its incident edges. Time series can drop whole expired chunks.</p>
+<p>For a hash-chained audit history, use the <strong>ledger</strong> profile. It rejects updates, deletes, TTL and retention to preserve the chain.</p>
+<aside data-note="neutral" title="Different lifetimes"><p>The tokens table defaults to one hour. A single token expires after 15 minutes. The separate ledger preserves its audit history.</p></aside>
+<pre><code class="language-sql">CREATE TABLE tokens (token_id TEXT) WITH TTL 60m;
+INSERT INTO tokens (token_id) VALUES ('a7') WITH TTL 15m;
+CREATE COLLECTION audit_history KIND ledger;</code></pre>

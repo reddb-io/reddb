@@ -2,7 +2,7 @@ import { parseFragment, serializeOuter } from 'parse5'
 
 // Keep an example with the prose that introduces it. The DOM stays in reading
 // order when the two tracks collapse, including without JavaScript.
-export function readerColumns(article, editorial) {
+export function readerColumns(article, editorial, { inlineNotes = false } = {}) {
   const pairs = []
   let prose = [], examples = []
   function finish() {
@@ -16,7 +16,8 @@ export function readerColumns(article, editorial) {
   for (const node of parseFragment(article).childNodes) {
     if (node.nodeName === '#comment') continue
     if (node.nodeName === '#text' && !node.value.trim()) continue
-    const companion = ['figure', 'pre', 'aside', 'form', 'details'].includes(node.tagName)
+    const companion = ['figure', 'pre', 'form', 'details'].includes(node.tagName)
+      || (node.tagName === 'aside' && !inlineNotes)
       || node.attrs?.some(attr => attr.name === 'data-native-values')
     if (!companion && (examples.length || /^h[1-6]$/.test(node.tagName))) finish()
     const target = companion ? examples : prose

@@ -1,0 +1,17 @@
+<h1>Documents</h1>
+<p class="lead">A document stores a nested JSON record as a unit. Each record can have its own fields, arrays and child objects.</p>
+
+<h2 id="boundaries">Decide what belongs together</h2>
+<p>Embed a child when it belongs to one parent and the application usually reads both at once. Give it its own <a href="{{page:collections/tables}}">table</a> when several parents share it or it changes independently.</p>
+
+<h2 id="nested-fields">Read one nested field</h2>
+<p>A dotted path selects a value without returning its siblings. The query can filter on a top-level field and project a different field from inside an object.</p>
+<aside data-note="info" title="Incoming webhooks"><p>Keep each provider’s JSON payload and extract the customer ID for a lookup. Other providers can send different fields.</p></aside>
+<pre><code class="language-sql">CREATE DOCUMENT webhooks;
+INSERT INTO webhooks DOCUMENT VALUES
+  ({"kind":"signup","customer":{"id":"c7"}});
+SELECT customer.id AS customer_id
+FROM webhooks WHERE kind = 'signup';</code></pre>
+
+<h2 id="json">How JSON values are stored</h2>
+<p>RedDB sorts decoded object keys by UTF-8 at each level and preserves array order. For example, <code>{"b":[2,1],"a":0}</code> becomes <code>{"a":0,"b":[2,1]}</code>. The encoding preserves Unicode spelling without normalizing it.</p>
