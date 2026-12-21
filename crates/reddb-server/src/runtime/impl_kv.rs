@@ -455,6 +455,14 @@ impl<'a> KvAtomicOps<'a> {
                         version_xid,
                         previous_xmax,
                     );
+                    if !versioned {
+                        self.runtime.stage_kv_predecessor_delete_before_insert(
+                            collection,
+                            old_id,
+                            output_id,
+                            version_xid,
+                        )?;
+                    }
                 }
             }
         }
@@ -589,16 +597,29 @@ impl<'a> KvAtomicOps<'a> {
             });
             let epoch = self.runtime.vcs_writer_epoch(collection)?;
             let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
-            self.tombstone_version(collection, entity, xid)?;
-            if in_txn {
-                self.runtime.record_pending_tombstone(
-                    crate::runtime::impl_core::current_connection_id(),
+            if !in_txn
+                && self.runtime.primary_replication().is_some()
+                && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+            {
+                self.runtime.tombstone_kv_entity_autocommit_atomic(
                     collection,
                     id,
                     xid,
                     previous_xmax,
                     epoch,
-                );
+                )?;
+            } else {
+                self.tombstone_version(collection, entity, xid)?;
+                if in_txn {
+                    self.runtime.record_pending_tombstone(
+                        crate::runtime::impl_core::current_connection_id(),
+                        collection,
+                        id,
+                        xid,
+                        previous_xmax,
+                        epoch,
+                    );
+                }
             }
             self.runtime.inner.kv_tag_index.remove(collection, key);
             self.runtime.record_kv_watch_event(
@@ -616,9 +637,10 @@ impl<'a> KvAtomicOps<'a> {
         let found = self.get_entry(model, collection, key)?;
         if let Some((value, id)) = found {
             let store = self.runtime.inner.db.snapshot().store();
-            let deleted = store
-                .delete(collection, id)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let deleted = !self
+                .runtime
+                .delete_kv_entities_autocommit_atomic(collection, &[id])?
+                .is_empty();
             if deleted {
                 store.context_index().remove_entity(id);
                 if model == crate::catalog::CollectionModel::KV {
@@ -646,9 +668,10 @@ impl<'a> KvAtomicOps<'a> {
         id: crate::storage::EntityId,
     ) -> RedDBResult<()> {
         let store = self.runtime.inner.db.snapshot().store();
-        let deleted = store
-            .delete(collection, id)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let deleted = !self
+            .runtime
+            .delete_kv_entities_autocommit_atomic(collection, &[id])?
+            .is_empty();
         if deleted {
             store.context_index().remove_entity(id);
         }
@@ -1285,14 +1308,33 @@ impl<'a> KvAtomicOps<'a> {
 
         let mut removed = 0usize;
         let in_txn = self.runtime.current_xid().is_some();
-        for (key, id) in entries {
-            if versioned || in_txn {
+        if versioned || in_txn {
+            let mut seen_keys = std::collections::HashSet::with_capacity(entries.len());
+            for (key, _) in entries {
+                if !seen_keys.insert(key.clone()) {
+                    continue;
+                }
                 if self.delete(CollectionModel::KV, collection, &key)? {
                     removed += 1;
                 }
+            }
+            if removed > 0 {
+                self.runtime.inner.kv_stats.incr_deletes();
+            }
+            return Ok(removed);
+        }
+
+        let mut seen_ids = std::collections::HashSet::with_capacity(entries.len());
+        let mut eligible: Vec<(String, crate::storage::EntityId, Option<reddb_types::Value>)> =
+            Vec::with_capacity(entries.len());
+        for (key, id) in entries {
+            if !seen_ids.insert(id) {
                 continue;
             }
-            let Some(entity) = store.get(collection, id) else {
+            let Some(entity) = store
+                .try_get(collection, id, usize::MAX)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?
+            else {
                 continue;
             };
             if !crate::runtime::rls_injection::entity_passes_rls_action(
@@ -1304,10 +1346,19 @@ impl<'a> KvAtomicOps<'a> {
                 continue;
             }
             let before = kv_value_from_entity(&entity);
-            let deleted = store
-                .delete(collection, id)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if deleted {
+            eligible.push((key, id, before));
+        }
+        if eligible.is_empty() {
+            return Ok(0);
+        }
+        let ids_to_delete: Vec<_> = eligible.iter().map(|(_, id, _)| *id).collect();
+        let deleted_ids: std::collections::HashSet<_> = self
+            .runtime
+            .delete_kv_entities_autocommit_atomic(collection, &ids_to_delete)?
+            .into_iter()
+            .collect();
+        for (key, id, before) in eligible {
+            if deleted_ids.contains(&id) {
                 store.context_index().remove_entity(id);
                 self.runtime.inner.kv_tag_index.remove(collection, &key);
                 self.runtime.record_kv_watch_event(

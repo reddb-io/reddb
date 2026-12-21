@@ -235,6 +235,35 @@ impl PendingLogicalChanges {
         Ok(())
     }
 
+    fn insert_before_matching_insert(
+        &mut self,
+        xid: u64,
+        collection: &str,
+        new_entity_id: EntityId,
+        record: ChangeRecord,
+    ) -> RedDBResult<()> {
+        let bytes = record.encode_compact().len();
+        if self.rejected
+            || self.records.len() >= MAX_PENDING_RECORDS
+            || self.encoded_bytes.saturating_add(bytes) > MAX_PENDING_BYTES
+        {
+            self.rejected = true;
+            return Err(Self::limit_error());
+        }
+        self.encoded_bytes += bytes;
+        if let Some(pos) = self.records.iter().rposition(|(entry_xid, entry)| {
+            *entry_xid == xid
+                && entry.operation == ChangeOperation::Insert
+                && entry.collection == collection
+                && entry.entity_id == new_entity_id.raw()
+        }) {
+            self.records.insert(pos, (xid, record));
+        } else {
+            self.records.push((xid, record));
+        }
+        Ok(())
+    }
+
     fn limit_error() -> RedDBError {
         RedDBError::InvalidOperation(
             "transaction replication buffer limit exceeded; ROLLBACK is required".into(),
@@ -443,6 +472,299 @@ impl RedDBRuntime {
             .entry(current_connection_id())
             .or_default()
             .push(xid, record)
+    }
+
+    /// Stage a predecessor `Delete(old_id)` immediately before the matching
+    /// `Insert(new_id)` in the active transaction's logical replication buffer.
+    ///
+    /// Used by non-versioned KV overwrites inside `BEGIN ... COMMIT` (`PUT`,
+    /// `INCR`, `DECR`, `CAS`, and batch `INSERT KV`) so replicas apply
+    /// `[Delete(old_id), Insert(new_id)]` in original statement order within
+    /// the same committed `Transaction` envelope without leaving duplicate live
+    /// rows. Savepoint rollbacks truncate both records cleanly because both are
+    /// stamped with the same sub-transaction `xid`.
+    pub(super) fn stage_kv_predecessor_delete_before_insert(
+        &self,
+        collection: &str,
+        old_id: EntityId,
+        new_id: EntityId,
+        xid: u64,
+    ) -> RedDBResult<()> {
+        if self.primary_replication().is_none()
+            || !UnifiedStore::deferred_store_wal_capture_active()
+        {
+            return Ok(());
+        }
+        let mut record = ChangeRecord {
+            term: self.current_replication_term(),
+            lsn: 0,
+            timestamp: crate::utils::now_unix_millis(),
+            operation: ChangeOperation::Delete,
+            collection: collection.to_string(),
+            entity_id: old_id.raw(),
+            entity_kind: "kv".into(),
+            entity_bytes: None,
+            metadata: None,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        self.capture_publication(&mut record);
+        self.inner
+            .pending_logical_records
+            .lock()
+            .entry(current_connection_id())
+            .or_default()
+            .insert_before_matching_insert(xid, collection, new_id, record)
+    }
+
+    /// Atomically delete one or more non-versioned KV entities in autocommit
+    /// mode so the physical `DeleteEntityRecord` store WAL actions and their
+    /// `RBO1` logical replication outbox row land in ONE durable `.rdb` WAL
+    /// commit decision before returning ACK.
+    ///
+    /// On WAL failure, every in-memory deletion is restored before releasing
+    /// `vault_publication_lock`, preventing local/replica divergence.
+    pub(super) fn delete_kv_entities_autocommit_atomic(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+    ) -> RedDBResult<Vec<EntityId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self.inner.db.snapshot().store();
+        if self.primary_replication().is_none()
+            || self.current_xid().is_some()
+            || UnifiedStore::deferred_store_wal_capture_active()
+        {
+            let mut deleted = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if store
+                    .delete(collection, id)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                {
+                    deleted.push(id);
+                }
+            }
+            return Ok(deleted);
+        }
+
+        let deleted_ids = {
+            let _storage = store.vault_publication_lock.lock();
+            let mut targets = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if let Some((entity, metadata)) = store
+                    .try_get_with_metadata(collection, id, usize::MAX)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                {
+                    targets.push((id, entity, metadata));
+                }
+            }
+            if targets.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut deleted_preimages = Vec::with_capacity(targets.len());
+            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+            for (id, entity, metadata) in targets {
+                match store.delete(collection, id) {
+                    Ok(true) => deleted_preimages.push((id, entity, metadata)),
+                    Ok(false) => {}
+                    Err(err) => {
+                        drop(capture);
+                        for (_, prev_entity, prev_meta) in &deleted_preimages {
+                            let _ = store.apply_replayed_action(
+                                &StoreWalAction::upsert_entity(
+                                    collection,
+                                    prev_entity,
+                                    prev_meta.as_ref(),
+                                    store.format_version(),
+                                ),
+                                true,
+                            );
+                        }
+                        return Err(RedDBError::Internal(err.to_string()));
+                    }
+                }
+            }
+            let actions = capture.finish();
+            if deleted_preimages.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let term = self.current_replication_term();
+            let timestamp = crate::utils::now_unix_millis();
+            let mut records = Vec::with_capacity(deleted_preimages.len());
+            for (id, _, _) in &deleted_preimages {
+                let cdc_lsn =
+                    self.inner
+                        .cdc
+                        .emit(ChangeOperation::Delete, collection, id.raw(), "kv");
+                let mut record = ChangeRecord {
+                    term,
+                    lsn: cdc_lsn,
+                    timestamp,
+                    operation: ChangeOperation::Delete,
+                    collection: collection.to_string(),
+                    entity_id: id.raw(),
+                    entity_kind: "kv".into(),
+                    entity_bytes: None,
+                    metadata: None,
+                    publication: None,
+                    old_key: None,
+                    refresh_records: None,
+                    range_id: None,
+                    ownership_epoch: None,
+                };
+                self.capture_publication(&mut record);
+                records.push(record);
+            }
+
+            let outbox_records = if records.len() > 1
+                && records.len() <= MAX_PENDING_RECORDS
+                && records
+                    .iter()
+                    .map(|record| record.encode().len())
+                    .sum::<usize>()
+                    <= MAX_PENDING_BYTES
+            {
+                vec![ChangeRecord::for_transaction(0, timestamp, records).with_term(term)]
+            } else {
+                records
+            };
+
+            if let Err(err) = self.persist_logical_outbox(outbox_records, 0, actions) {
+                for (_, prev_entity, prev_meta) in &deleted_preimages {
+                    let _ = store.apply_replayed_action(
+                        &StoreWalAction::upsert_entity(
+                            collection,
+                            prev_entity,
+                            prev_meta.as_ref(),
+                            store.format_version(),
+                        ),
+                        true,
+                    );
+                }
+                return Err(err);
+            }
+
+            deleted_preimages
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>()
+        };
+
+        self.invalidate_result_cache_for_table(collection);
+        let defer = COMMIT_RECEIPTS.with(|frames| {
+            frames.borrow().last().is_some_and(|(owner, _, defer)| {
+                *defer && *owner == Arc::as_ptr(&self.inner) as usize
+            })
+        });
+        if !defer {
+            self.recover_transactional_replication().map_err(|error| {
+                RedDBError::Internal(format!(
+                    "commit is locally durable; replication publication is pending: {error}"
+                ))
+            })?;
+        }
+        Ok(deleted_ids)
+    }
+
+    /// Atomically persist an autocommit MVCC tombstone on a versioned KV
+    /// entity together with its `RBO1` logical `Delete` outbox in ONE `.rdb`
+    /// WAL commit decision before returning ACK.
+    ///
+    /// On WAL failure, restores the entity's prior `xmax` before releasing
+    /// `vault_publication_lock`.
+    pub(super) fn tombstone_kv_entity_autocommit_atomic(
+        &self,
+        collection: &str,
+        id: EntityId,
+        xid: u64,
+        previous_xmax: u64,
+        epoch: Option<u64>,
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        {
+            let _storage = store.vault_publication_lock.lock();
+            let Some(manager) = store.get_collection(collection) else {
+                return Ok(());
+            };
+            let mut entity = manager
+                .try_get(id, usize::MAX)?
+                .ok_or_else(|| RedDBError::NotFound(id.to_string()))?;
+            let restore_entity = entity.clone();
+            if let Some(epoch) = epoch {
+                entity.set_branch_xmax(epoch, xid);
+            } else {
+                entity.set_xmax(xid);
+            }
+
+            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+            manager
+                .update(entity.clone())
+                .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+            if let Err(err) =
+                store.persist_entities_to_pager(collection, std::slice::from_ref(&entity))
+            {
+                drop(capture);
+                let _ = manager.update(restore_entity);
+                return Err(RedDBError::Internal(err.to_string()));
+            }
+            let actions = capture.finish();
+
+            let cdc_lsn = self
+                .inner
+                .cdc
+                .emit(ChangeOperation::Delete, collection, id.raw(), "kv");
+            let mut record = ChangeRecord {
+                term: self.current_replication_term(),
+                lsn: cdc_lsn,
+                timestamp: crate::utils::now_unix_millis(),
+                operation: ChangeOperation::Delete,
+                collection: collection.to_string(),
+                entity_id: id.raw(),
+                entity_kind: "kv".into(),
+                entity_bytes: None,
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            };
+            self.capture_publication(&mut record);
+
+            if let Err(err) = self.persist_logical_outbox(vec![record], 0, actions) {
+                let mut restored = restore_entity;
+                if let Some(epoch) = epoch {
+                    restored.set_branch_xmax(epoch, previous_xmax);
+                } else {
+                    restored.set_xmax(previous_xmax);
+                }
+                let _ = manager.update(restored);
+                return Err(err);
+            }
+            store.context_index().remove_entity(id);
+        }
+
+        self.invalidate_result_cache_for_table(collection);
+        let defer = COMMIT_RECEIPTS.with(|frames| {
+            frames.borrow().last().is_some_and(|(owner, _, defer)| {
+                *defer && *owner == Arc::as_ptr(&self.inner) as usize
+            })
+        });
+        if !defer {
+            self.recover_transactional_replication().map_err(|error| {
+                RedDBError::Internal(format!(
+                    "commit is locally durable; replication publication is pending: {error}"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) fn commit_transactional_replication(
@@ -2834,6 +3156,749 @@ mod receipt_tests {
         assert_eq!(
             all.result.records[0].get("cnt"),
             Some(&reddb_types::Value::Integer((1 + total_rows) as i64))
+        );
+    }
+
+    fn b91_open_primary(path: &std::path::Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(path)
+                .with_storage_profile(
+                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                )
+                .unwrap()
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .unwrap()
+    }
+
+    fn b91_open_replica(path: &std::path::Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(path)
+                .with_storage_profile(
+                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                )
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn b91_apply_spool_to_replica(
+        primary_rt: &RedDBRuntime,
+        replica_rt: &RedDBRuntime,
+        since_lsn: u64,
+    ) -> (u64, Vec<ChangeRecord>) {
+        let primary = primary_rt.primary_replication().expect("primary");
+        primary.sync_durable_projections().expect("sync spool");
+        let spool = primary.logical_wal_spool.as_ref().expect("spool");
+        let entries = spool.read_since(since_lsn, 1000).expect("read spool");
+        let mut applied_lsn = since_lsn;
+        let mut decoded = Vec::with_capacity(entries.len());
+        for (lsn, bytes) in entries {
+            let record = ChangeRecord::decode(&bytes).expect("decode change record");
+            crate::replication::logical::LogicalChangeApplier::apply_record(
+                &replica_rt.db(),
+                &record,
+                crate::replication::logical::ApplyMode::Replica,
+            )
+            .expect("apply record to replica");
+            applied_lsn = lsn;
+            decoded.push(record);
+        }
+        (applied_lsn, decoded)
+    }
+
+    fn b91_assert_kv_state_parity(
+        rt: &RedDBRuntime,
+        collection: &str,
+        expected: &[(&str, reddb_types::Value)],
+        absent: &[&str],
+        label: &str,
+    ) {
+        let mut expected_pairs: Vec<(String, reddb_types::Value)> = expected
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        expected_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (k, v) in &expected_pairs {
+            let got = rt
+                .execute_query(&format!("KV GET {collection}.{k}"))
+                .expect("kv get");
+            let actual = got
+                .result
+                .records
+                .first()
+                .and_then(|r| r.get("value"))
+                .cloned();
+            assert_eq!(
+                actual.as_ref(),
+                Some(v),
+                "{label}: KV GET {collection}.{k} mismatch"
+            );
+        }
+        for k in absent {
+            let got = rt
+                .execute_query(&format!("KV GET {collection}.{k}"))
+                .expect("kv get absent");
+            let actual = got
+                .result
+                .records
+                .first()
+                .and_then(|r| r.get("value"))
+                .cloned();
+            assert!(
+                matches!(actual, None | Some(reddb_types::Value::Null)),
+                "{label}: expected absent KV GET {collection}.{k}, got {actual:?}"
+            );
+        }
+
+        let list = rt
+            .execute_query(&format!("KV LIST {collection}"))
+            .expect("kv list");
+        let mut list_pairs: Vec<(String, reddb_types::Value)> = list
+            .result
+            .records
+            .iter()
+            .map(|r| {
+                let k = r
+                    .get("key")
+                    .and_then(|v| v.as_text())
+                    .unwrap_or_default()
+                    .to_string();
+                let v = r.get("value").cloned().unwrap_or(reddb_types::Value::Null);
+                (k, v)
+            })
+            .collect();
+        list_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(list_pairs, expected_pairs, "{label}: KV LIST mismatch");
+
+        let sql = rt
+            .execute_query(&format!("SELECT key, value FROM {collection} ORDER BY key"))
+            .expect("sql select");
+        let sql_pairs: Vec<(String, reddb_types::Value)> = sql
+            .result
+            .records
+            .iter()
+            .map(|r| {
+                let k = r
+                    .get("key")
+                    .and_then(|v| v.as_text())
+                    .unwrap_or_default()
+                    .to_string();
+                let v = r.get("value").cloned().unwrap_or(reddb_types::Value::Null);
+                (k, v)
+            })
+            .collect();
+        assert_eq!(sql_pairs, expected_pairs, "{label}: SQL SELECT mismatch");
+    }
+
+    #[test]
+    fn b91_tx_kv_incr_single_and_double_replicate_predecessor_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+
+        {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+
+            primary.execute_query("CREATE KV sample").unwrap();
+            primary.execute_query("KV PUT sample.counter = 10").unwrap();
+            let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("counter", reddb_types::Value::Integer(10))],
+                &[],
+                "seed replica",
+            );
+
+            // Single transactional INCR: 10 -> 13.
+            primary.execute_query("BEGIN").unwrap();
+            primary
+                .execute_query("KV INCR sample.counter BY 3")
+                .unwrap();
+            primary.execute_query("COMMIT").unwrap();
+            let (next_cursor, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            cursor = next_cursor;
+            assert_eq!(records.len(), 1, "single tx must emit 1 logical envelope");
+            assert_eq!(records[0].operation, ChangeOperation::Transaction);
+            let nested: Vec<ChangeRecord> = records[0]
+                .refresh_records
+                .as_ref()
+                .expect("tx members")
+                .iter()
+                .map(|raw| ChangeRecord::decode(raw).unwrap())
+                .collect();
+            assert_eq!(
+                nested.len(),
+                2,
+                "single transactional KV overwrite must emit [Delete(old), Insert(new)]"
+            );
+            assert_eq!(nested[0].operation, ChangeOperation::Delete);
+            assert_eq!(nested[1].operation, ChangeOperation::Insert);
+            assert_ne!(nested[0].entity_id, nested[1].entity_id);
+            b91_assert_kv_state_parity(
+                &primary,
+                "sample",
+                &[("counter", reddb_types::Value::Integer(13))],
+                &[],
+                "after single tx incr primary",
+            );
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("counter", reddb_types::Value::Integer(13))],
+                &[],
+                "after single tx incr replica",
+            );
+
+            // Double transactional INCR in one tx: 13 -> 16 -> 20.
+            primary.execute_query("BEGIN").unwrap();
+            primary
+                .execute_query("KV INCR sample.counter BY 3")
+                .unwrap();
+            primary
+                .execute_query("KV INCR sample.counter BY 4")
+                .unwrap();
+            primary.execute_query("COMMIT").unwrap();
+            let (_, double_records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            assert_eq!(double_records.len(), 1);
+            let double_nested: Vec<ChangeRecord> = double_records[0]
+                .refresh_records
+                .as_ref()
+                .expect("tx members")
+                .iter()
+                .map(|raw| ChangeRecord::decode(raw).unwrap())
+                .collect();
+            assert_eq!(
+                double_nested
+                    .iter()
+                    .map(|r| r.operation)
+                    .collect::<Vec<_>>(),
+                vec![
+                    ChangeOperation::Delete,
+                    ChangeOperation::Insert,
+                    ChangeOperation::Delete,
+                    ChangeOperation::Insert,
+                ],
+                "double INCR must preserve exact [Delete, Insert, Delete, Insert] order"
+            );
+            assert_eq!(double_nested[1].entity_id, double_nested[2].entity_id);
+
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("counter", reddb_types::Value::Integer(20))],
+                &[],
+                "after double tx incr replica live",
+            );
+
+            primary.checkpoint().unwrap();
+            replica.checkpoint().unwrap();
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("counter", reddb_types::Value::Integer(20))],
+                &[],
+                "after double tx incr replica post-checkpoint",
+            );
+        }
+
+        // Cold reopen of both primary and replica.
+        let primary_cold = b91_open_primary(&primary_path);
+        let replica_cold = b91_open_replica(&replica_path);
+        b91_assert_kv_state_parity(
+            &primary_cold,
+            "sample",
+            &[("counter", reddb_types::Value::Integer(20))],
+            &[],
+            "primary cold reopen",
+        );
+        b91_assert_kv_state_parity(
+            &replica_cold,
+            "sample",
+            &[("counter", reddb_types::Value::Integer(20))],
+            &[],
+            "replica cold reopen",
+        );
+    }
+
+    #[test]
+    fn b91_tx_kv_put_overwrite_cas_and_batch_replicate_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+
+        let cursor = {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+
+            primary.execute_query("CREATE KV sample").unwrap();
+            primary.execute_query("KV PUT sample.a = 'v1'").unwrap();
+            primary.execute_query("KV PUT sample.b = 100").unwrap();
+            primary.execute_query("KV PUT sample.c = 'orig'").unwrap();
+            let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
+
+            primary.execute_query("BEGIN").unwrap();
+            primary.execute_query("KV PUT sample.a = 'v2'").unwrap();
+            primary.execute_query("KV DECR sample.b BY 25").unwrap();
+            primary
+                .execute_query("KV CAS sample.c EXPECT 'orig' SET 'swapped'")
+                .unwrap();
+            primary
+                .execute_query(
+                    "INSERT INTO sample KV (key, value) VALUES ('a', 'v3'), ('d', 'fresh')",
+                )
+                .unwrap();
+            primary.execute_query("COMMIT").unwrap();
+
+            let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            cursor = next_cursor;
+            let expected = [
+                ("a", reddb_types::Value::text("v3")),
+                ("b", reddb_types::Value::Integer(75)),
+                ("c", reddb_types::Value::text("swapped")),
+                ("d", reddb_types::Value::text("fresh")),
+            ];
+            b91_assert_kv_state_parity(&primary, "sample", &expected, &[], "primary live");
+            b91_assert_kv_state_parity(&replica, "sample", &expected, &[], "replica live");
+
+            primary.checkpoint().unwrap();
+            replica.checkpoint().unwrap();
+            cursor
+        };
+
+        // Reopen cold and run a batch INSERT KV overwrite against paged backing.
+        {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+            primary.execute_query("BEGIN").unwrap();
+            primary
+                .execute_query(
+                    "INSERT INTO sample KV (key, value) VALUES ('c', 'post_reopen'), ('e', 'added')",
+                )
+                .unwrap();
+            primary.execute_query("COMMIT").unwrap();
+            let _ = b91_apply_spool_to_replica(&primary, &replica, cursor);
+
+            let expected = [
+                ("a", reddb_types::Value::text("v3")),
+                ("b", reddb_types::Value::Integer(75)),
+                ("c", reddb_types::Value::text("post_reopen")),
+                ("d", reddb_types::Value::text("fresh")),
+                ("e", reddb_types::Value::text("added")),
+            ];
+            b91_assert_kv_state_parity(&primary, "sample", &expected, &[], "primary post-reopen");
+            b91_assert_kv_state_parity(&replica, "sample", &expected, &[], "replica post-reopen");
+        }
+    }
+
+    #[test]
+    fn b91_tx_savepoint_rollback_and_versioned_kv_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+
+        {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+
+            primary.execute_query("CREATE KV sample").unwrap();
+            primary
+                .execute_query("KV PUT sample.item = 'init'")
+                .unwrap();
+            let (mut cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
+
+            // Savepoint rollback after pre-savepoint overwrite: only 'keep' must replicate.
+            primary.execute_query("BEGIN").unwrap();
+            primary
+                .execute_query("KV PUT sample.item = 'keep'")
+                .unwrap();
+            primary.execute_query("SAVEPOINT sp1").unwrap();
+            primary
+                .execute_query("KV PUT sample.item = 'discard'")
+                .unwrap();
+            primary.execute_query("ROLLBACK TO SAVEPOINT sp1").unwrap();
+            primary.execute_query("COMMIT").unwrap();
+            let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            cursor = next_cursor;
+            b91_assert_kv_state_parity(
+                &primary,
+                "sample",
+                &[("item", reddb_types::Value::text("keep"))],
+                &[],
+                "savepoint sp1 primary",
+            );
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("item", reddb_types::Value::text("keep"))],
+                &[],
+                "savepoint sp1 replica",
+            );
+
+            // Savepoint rollback before replacement write: only 'final' must replicate.
+            primary.execute_query("BEGIN").unwrap();
+            primary.execute_query("SAVEPOINT sp2").unwrap();
+            primary
+                .execute_query("KV PUT sample.item = 'aborted'")
+                .unwrap();
+            primary.execute_query("ROLLBACK TO SAVEPOINT sp2").unwrap();
+            primary
+                .execute_query("KV PUT sample.item = 'final'")
+                .unwrap();
+            primary.execute_query("COMMIT").unwrap();
+            let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            cursor = next_cursor;
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("item", reddb_types::Value::text("final"))],
+                &[],
+                "savepoint sp2 replica",
+            );
+
+            // Full ROLLBACK must not advance replication head or affect replica.
+            let head_before_rb = primary.primary_replication().unwrap().current_logical_lsn();
+            primary.execute_query("BEGIN").unwrap();
+            primary
+                .execute_query("KV PUT sample.item = 'rolled_back'")
+                .unwrap();
+            primary.execute_query("KV DELETE sample.item").unwrap();
+            primary.execute_query("ROLLBACK").unwrap();
+            assert_eq!(
+                primary.primary_replication().unwrap().current_logical_lsn(),
+                head_before_rb,
+                "ROLLBACK must not advance replication head"
+            );
+            b91_assert_kv_state_parity(
+                &primary,
+                "sample",
+                &[("item", reddb_types::Value::text("final"))],
+                &[],
+                "after full rollback primary",
+            );
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("item", reddb_types::Value::text("final"))],
+                &[],
+                "after full rollback replica",
+            );
+
+            // VERSIONED = true negative control: transactional overwrite must NOT emit Delete(old_id)
+            // so historical physical versions remain preserved.
+            primary.execute_query("CREATE KV vkv").unwrap();
+            primary
+                .execute_query("ALTER TABLE vkv SET VERSIONED = true")
+                .unwrap();
+            primary.execute_query("KV PUT vkv.vk = 'v1'").unwrap();
+            let (next_cursor, _) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            cursor = next_cursor;
+
+            primary.execute_query("BEGIN").unwrap();
+            primary.execute_query("KV PUT vkv.vk = 'v2'").unwrap();
+            primary.execute_query("COMMIT").unwrap();
+            let (next_cursor, versioned_records) =
+                b91_apply_spool_to_replica(&primary, &replica, cursor);
+            cursor = next_cursor;
+            assert_eq!(versioned_records.len(), 1);
+            let versioned_nested: Vec<ChangeRecord> = versioned_records[0]
+                .refresh_records
+                .as_ref()
+                .expect("versioned tx members")
+                .iter()
+                .map(|raw| ChangeRecord::decode(raw).unwrap())
+                .collect();
+            assert!(
+                versioned_nested
+                    .iter()
+                    .all(|r| r.operation != ChangeOperation::Delete),
+                "VERSIONED = true KV overwrite must NOT emit predecessor Delete records"
+            );
+
+            // Autocommit KV DELETE on VERSIONED = true still advances head and tombstones on replica.
+            let head_before_vdel = primary.primary_replication().unwrap().current_logical_lsn();
+            primary.execute_query("KV DELETE vkv.vk").unwrap();
+            assert_eq!(
+                primary.primary_replication().unwrap().current_logical_lsn(),
+                head_before_vdel + 1,
+                "autocommit VERSIONED KV DELETE must advance replication head"
+            );
+            let _ = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            let vdel_get = primary.execute_query("KV GET vkv.vk").unwrap();
+            assert!(matches!(
+                vdel_get.result.records.first().and_then(|r| r.get("value")),
+                None | Some(reddb_types::Value::Null)
+            ));
+        }
+
+        // Cold reopen confirms final state persists cleanly.
+        let primary_cold = b91_open_primary(&primary_path);
+        let replica_cold = b91_open_replica(&replica_path);
+        b91_assert_kv_state_parity(
+            &primary_cold,
+            "sample",
+            &[("item", reddb_types::Value::text("final"))],
+            &[],
+            "savepoint/rollback primary cold",
+        );
+        b91_assert_kv_state_parity(
+            &replica_cold,
+            "sample",
+            &[("item", reddb_types::Value::text("final"))],
+            &[],
+            "savepoint/rollback replica cold",
+        );
+    }
+
+    #[test]
+    fn b91b_autocommit_kv_delete_replicates_head_and_survives_cold_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+
+        {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+
+            primary.execute_query("CREATE KV sample").unwrap();
+            primary
+                .execute_query("KV PUT sample.oldkey = 'old'")
+                .unwrap();
+            primary
+                .execute_query("KV PUT sample.keep = 'stay'")
+                .unwrap();
+            let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[
+                    ("keep", reddb_types::Value::text("stay")),
+                    ("oldkey", reddb_types::Value::text("old")),
+                ],
+                &[],
+                "seed replica",
+            );
+
+            let head_before = primary.primary_replication().unwrap().current_logical_lsn();
+            let del_res = primary.execute_query("KV DELETE sample.oldkey").unwrap();
+            let head_after = primary.primary_replication().unwrap().current_logical_lsn();
+            assert_eq!(
+                head_after,
+                head_before + 1,
+                "autocommit KV DELETE must advance primary replication head before ACK"
+            );
+            let bookmark_lsn = del_res
+                .bookmark
+                .as_deref()
+                .map(|bm| {
+                    crate::replication::CausalBookmark::decode(bm)
+                        .expect("bookmark")
+                        .commit_lsn()
+                })
+                .expect("KV DELETE must return causal commit bookmark");
+            assert_eq!(bookmark_lsn, head_after);
+
+            // Follow with witness writes to verify strict causal ordering.
+            primary.execute_query("KV PUT sample.w1 = 'one'").unwrap();
+            primary.execute_query("KV PUT sample.w2 = 'two'").unwrap();
+            let (_, applied) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            assert_eq!(applied.len(), 3);
+            assert_eq!(applied[0].operation, ChangeOperation::Delete);
+            assert_eq!(applied[0].collection, "sample");
+
+            let expected = [
+                ("keep", reddb_types::Value::text("stay")),
+                ("w1", reddb_types::Value::text("one")),
+                ("w2", reddb_types::Value::text("two")),
+            ];
+            b91_assert_kv_state_parity(
+                &primary,
+                "sample",
+                &expected,
+                &["oldkey"],
+                "primary after delete",
+            );
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &expected,
+                &["oldkey"],
+                "replica live after delete",
+            );
+
+            primary.checkpoint().unwrap();
+            replica.checkpoint().unwrap();
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &expected,
+                &["oldkey"],
+                "replica post-checkpoint after delete",
+            );
+        }
+
+        let primary_cold = b91_open_primary(&primary_path);
+        let replica_cold = b91_open_replica(&replica_path);
+        let expected = [
+            ("keep", reddb_types::Value::text("stay")),
+            ("w1", reddb_types::Value::text("one")),
+            ("w2", reddb_types::Value::text("two")),
+        ];
+        b91_assert_kv_state_parity(
+            &primary_cold,
+            "sample",
+            &expected,
+            &["oldkey"],
+            "primary cold reopen after delete",
+        );
+        b91_assert_kv_state_parity(
+            &replica_cold,
+            "sample",
+            &expected,
+            &["oldkey"],
+            "replica cold reopen after delete",
+        );
+    }
+
+    #[test]
+    fn b91b_autocommit_kv_invalidate_tags_and_wal_failure_rollback_atomicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+
+        {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+
+            primary.execute_query("CREATE KV sample").unwrap();
+            primary
+                .execute_query("KV PUT sample.t1 = 'v1' TAGS [grp, shared]")
+                .unwrap();
+            primary
+                .execute_query("KV PUT sample.t2 = 'v2' TAGS [grp]")
+                .unwrap();
+            primary
+                .execute_query("KV PUT sample.t3 = 'v3' TAGS [other]")
+                .unwrap();
+            let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
+
+            // Inject a WAL write failure during autocommit KV DELETE:
+            // must return Err, NOT advance replication head, and restore t3 in memory.
+            let head_before = primary.primary_replication().unwrap().current_logical_lsn();
+            primary
+                .db()
+                .store()
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::Release);
+            let err = primary.execute_query("KV DELETE sample.t3");
+            assert!(err.is_err(), "injected WAL error must fail KV DELETE");
+            assert_eq!(
+                primary.primary_replication().unwrap().current_logical_lsn(),
+                head_before,
+                "failed KV DELETE must not advance replication head"
+            );
+            b91_assert_kv_state_parity(
+                &primary,
+                "sample",
+                &[
+                    ("t1", reddb_types::Value::text("v1")),
+                    ("t2", reddb_types::Value::text("v2")),
+                    ("t3", reddb_types::Value::text("v3")),
+                ],
+                &[],
+                "primary restored after failed KV DELETE",
+            );
+
+            // Inject a WAL write failure during autocommit INVALIDATE TAGS:
+            // must return Err, NOT advance head, and keep t1 & t2 intact.
+            primary
+                .db()
+                .store()
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::Release);
+            let err_tags = primary.execute_query("INVALIDATE TAGS [grp] FROM sample");
+            assert!(
+                err_tags.is_err(),
+                "injected WAL error must fail INVALIDATE TAGS"
+            );
+            assert_eq!(
+                primary.primary_replication().unwrap().current_logical_lsn(),
+                head_before,
+                "failed INVALIDATE TAGS must not advance replication head"
+            );
+            b91_assert_kv_state_parity(
+                &primary,
+                "sample",
+                &[
+                    ("t1", reddb_types::Value::text("v1")),
+                    ("t2", reddb_types::Value::text("v2")),
+                    ("t3", reddb_types::Value::text("v3")),
+                ],
+                &[],
+                "primary restored after failed INVALIDATE TAGS",
+            );
+
+            // Now run INVALIDATE TAGS cleanly: deletes both t1 & t2 under one LSN.
+            primary
+                .execute_query("INVALIDATE TAGS [grp] FROM sample")
+                .unwrap();
+            assert_eq!(
+                primary.primary_replication().unwrap().current_logical_lsn(),
+                head_before + 1,
+                "KV INVALIDATE TAGS must replicate atomically under one LSN"
+            );
+            let (_, applied) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            assert_eq!(applied.len(), 1);
+            assert_eq!(applied[0].operation, ChangeOperation::Transaction);
+            let members: Vec<ChangeRecord> = applied[0]
+                .refresh_records
+                .as_ref()
+                .expect("invalidate tags tx members")
+                .iter()
+                .map(|raw| ChangeRecord::decode(raw).unwrap())
+                .collect();
+            assert_eq!(members.len(), 2);
+            assert!(members
+                .iter()
+                .all(|m| m.operation == ChangeOperation::Delete));
+
+            b91_assert_kv_state_parity(
+                &primary,
+                "sample",
+                &[("t3", reddb_types::Value::text("v3"))],
+                &["t1", "t2"],
+                "primary after invalidate tags",
+            );
+            b91_assert_kv_state_parity(
+                &replica,
+                "sample",
+                &[("t3", reddb_types::Value::text("v3"))],
+                &["t1", "t2"],
+                "replica after invalidate tags",
+            );
+
+            primary.checkpoint().unwrap();
+            replica.checkpoint().unwrap();
+        }
+
+        let primary_cold = b91_open_primary(&primary_path);
+        let replica_cold = b91_open_replica(&replica_path);
+        b91_assert_kv_state_parity(
+            &primary_cold,
+            "sample",
+            &[("t3", reddb_types::Value::text("v3"))],
+            &["t1", "t2"],
+            "primary cold reopen after invalidate tags",
+        );
+        b91_assert_kv_state_parity(
+            &replica_cold,
+            "sample",
+            &[("t3", reddb_types::Value::text("v3"))],
+            &["t1", "t2"],
+            "replica cold reopen after invalidate tags",
         );
     }
 }
