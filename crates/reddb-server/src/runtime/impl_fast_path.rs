@@ -112,6 +112,7 @@ pub(crate) struct FastParamUpdatePlan {
 }
 
 pub(crate) struct FastParamInsertPlan {
+    pub(crate) runtime_id: u64,
     pub(crate) table: String,
     pub(crate) table_arc: Arc<str>,
     pub(crate) ddl_epoch: u64,
@@ -268,6 +269,23 @@ thread_local! {
         std::cell::RefCell::new(TlsPlanCache::default());
     static TLS_PARAM_UPDATE_PLANS: std::cell::RefCell<TlsPlanCache<FastParamUpdatePlan>> =
         std::cell::RefCell::new(TlsPlanCache::default());
+    #[cfg(test)]
+    static FAST_PARAM_INSERT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static FAST_PARAM_INSERT_TX_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_fast_param_insert_test_counters() {
+    FAST_PARAM_INSERT_HITS.with(|c| c.set(0));
+    FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn fast_param_insert_test_counters() -> (u64, u64) {
+    let total = FAST_PARAM_INSERT_HITS.with(std::cell::Cell::get);
+    let in_tx = FAST_PARAM_INSERT_TX_HITS.with(std::cell::Cell::get);
+    (total, in_tx)
 }
 
 pub(super) enum StackHashKey<'a> {
@@ -1198,7 +1216,7 @@ impl RedDBRuntime {
     }
 
     #[inline]
-    fn fast_point_lookup_context_eligible(&self) -> bool {
+    fn fast_path_base_context_eligible(&self, conn_id: u64) -> bool {
         if has_scope_override_active()
             || self.inner.query_audit.has_rules()
             || self.resource_limits().read_execution_limits_enabled()
@@ -1207,11 +1225,6 @@ impl RedDBRuntime {
             || current_auth_identity().is_some()
             || super::execution_context::anonymous_request_active()
             || self.graph_insert_xid().is_some()
-        {
-            return false;
-        }
-        let conn_id = current_connection_id();
-        if self.inner.transaction_state.in_transaction(conn_id)
             || self.inner.transaction_state.local_tenant(conn_id).is_some()
         {
             return false;
@@ -1226,6 +1239,35 @@ impl RedDBRuntime {
                 .read()
                 .as_ref()
                 .is_some_and(|auth| auth.iam_authorization_enabled())
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn fast_point_lookup_context_eligible(&self) -> bool {
+        let conn_id = current_connection_id();
+        !self.inner.transaction_state.in_transaction(conn_id)
+            && self.fast_path_base_context_eligible(conn_id)
+    }
+
+    #[inline]
+    fn fast_param_insert_context_eligible(&self) -> bool {
+        let conn_id = current_connection_id();
+        if !self.fast_path_base_context_eligible(conn_id)
+            || super::execution_context::VisitorInsert::active()
+            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+        {
+            return false;
+        }
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
         {
             return false;
         }
@@ -3939,14 +3981,17 @@ impl RedDBRuntime {
         )))
     }
 
-    /// Compiled zero-parse fast path for parameterized single-row relational
-    /// `INSERT INTO <table> (<c1>, ..., <ck>) VALUES ($1, ..., $k)`.
+    /// Compiled zero-parse fast path for parameterized relational
+    /// `INSERT INTO <table> (<c1>, ..., <ck>) VALUES ($1, ..., $k)` in both
+    /// autocommit and explicit read-write `BEGIN ... COMMIT` transactions.
     ///
     /// Validated once per `(sql, ddl_epoch)` by the real RQL parser and routed
-    /// directly onto `create_rows_batch_columnar_count`, preserving 100% of
-    /// write-gate, collection-contract, RBAC/privilege, uniqueness, secondary
-    /// index, CDC, and durable WAL invariants while skipping per-statement SQL
-    /// lexing, AST parsing, parameter-tree cloning, and named-row conversion.
+    /// directly onto the typed columnar insert path, preserving 100% of
+    /// transaction read-only / write-gate, collection-contract, RBAC/privilege,
+    /// MVCC `xmin` stamping, uniqueness, secondary index, savepoint/rollback,
+    /// deferred transactional WAL capture, CDC, and durable WAL invariants
+    /// while skipping per-statement SQL lexing, AST cloning, `StatementExecutionFrame`
+    /// setup, and named-row conversion.
     pub(crate) fn try_fast_param_insert(
         &self,
         query: &str,
@@ -3959,19 +4004,70 @@ impl RedDBRuntime {
         if trimmed.len() < 12 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible()
-            || super::execution_context::VisitorInsert::active()
-        {
+        if !self.fast_param_insert_context_eligible() {
             return None;
         }
-        #[cfg(test)]
-        if self.index_store_ref().mutation_hook.lock().is_some() {
+        let plan = self.resolve_fast_param_insert_plan(query)?;
+        match self.execute_fast_param_insert_plan_count(&plan, params)? {
+            Ok(inserted) => Some(Ok(RuntimeQueryResult::dml_result(
+                query.to_string(),
+                inserted,
+                "insert",
+                "runtime-dml-fast",
+            ))),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    /// Resolve and cache a DDL-epoch-pinned opaque fast-insert token for a
+    /// prepared SQL statement. Returns `Some((ddl_epoch, token))` when the SQL
+    /// statement is eligible for the typed columnar fast path; returns `None`
+    /// when execution must use the full SQL pipeline.
+    pub fn resolve_prepared_fast_insert_token(
+        &self,
+        sql: &str,
+    ) -> Option<(u64, Arc<dyn std::any::Any + Send + Sync>)> {
+        let trimmed = sql.trim_start();
+        if trimmed.len() < 12 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
             return None;
         }
-        #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        let plan = self.resolve_fast_param_insert_plan(sql)?;
+        let epoch = plan.ddl_epoch;
+        let token: Arc<dyn std::any::Any + Send + Sync> = plan;
+        Some((epoch, token))
+    }
+
+    /// Execute a prepared fast-insert token returned by
+    /// [`Self::resolve_prepared_fast_insert_token`] directly on the typed
+    /// columnar fast path (in both autocommit and explicit read-write
+    /// transactions), returning `Some(Ok(inserted_rows))` without allocating a
+    /// [`RuntimeQueryResult`] or cloning the SQL string.
+    ///
+    /// Returns `None` if the token is stale (`ddl_epoch` or runtime mismatch),
+    /// parameter count mismatches, or the active execution context requires the
+    /// general SQL executor.
+    pub fn try_execute_prepared_fast_insert_token(
+        &self,
+        token: &(dyn std::any::Any + Send + Sync),
+        params: &[Value],
+    ) -> Option<RedDBResult<u64>> {
+        if params.is_empty() || !self.fast_param_insert_context_eligible() {
+            return None;
+        }
+        let plan = token.downcast_ref::<FastParamInsertPlan>()?;
+        self.execute_fast_param_insert_plan_count(plan, params)
+    }
+
+    fn execute_fast_param_insert_plan_count(
+        &self,
+        plan: &FastParamInsertPlan,
+        params: &[Value],
+    ) -> Option<RedDBResult<u64>> {
+        if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
+            return None;
+        }
+        if params.len() != plan.expected_param_count {
+            // Fall back to standard binder so canonical INVALID_PARAMS error fires.
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
@@ -3979,10 +4075,11 @@ impl RedDBRuntime {
                 "duration:query_cancelled:request_deadline".to_string(),
             )));
         }
-        let plan = self.resolve_fast_param_insert_plan(query)?;
-        if params.len() != plan.expected_param_count {
-            // Fall back to standard binder so canonical INVALID_PARAMS error fires.
-            return None;
+        if let Err(err) = self.check_transaction_write() {
+            return Some(Err(err));
+        }
+        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+            return Some(Err(err));
         }
         if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
             self,
@@ -3992,8 +4089,14 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
-        if let Err(err) = self.checkpoint_before_statement() {
-            return Some(Err(err));
+        let in_tx = self
+            .inner
+            .transaction_state
+            .in_transaction(current_connection_id());
+        if !in_tx {
+            if let Err(err) = self.checkpoint_before_statement() {
+                return Some(Err(err));
+            }
         }
 
         let inserted_res = if plan.row_count == 1 {
@@ -4009,7 +4112,13 @@ impl RedDBRuntime {
                     FastInsertCell::Literal(val) => row.push(val.clone()),
                 }
             }
-            self.create_single_row_columnar_fast(&plan, row)
+            if in_tx {
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.create_single_row_columnar_fast(plan, row)
+                })
+            } else {
+                self.create_single_row_columnar_fast(plan, row)
+            }
         } else {
             let col_count = plan.column_names.len();
             let mut rows = Vec::with_capacity(plan.row_count);
@@ -4028,24 +4137,39 @@ impl RedDBRuntime {
                 }
                 rows.push(row);
             }
-            self.create_rows_batch_columnar_count(
-                plan.table.clone(),
-                Arc::clone(&plan.column_names),
-                rows,
-                plan.suppress_events,
-            )
+            if in_tx {
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.create_rows_batch_columnar_count(
+                        plan.table.clone(),
+                        Arc::clone(&plan.column_names),
+                        rows,
+                        plan.suppress_events,
+                    )
+                })
+            } else {
+                self.create_rows_batch_columnar_count(
+                    plan.table.clone(),
+                    Arc::clone(&plan.column_names),
+                    rows,
+                    plan.suppress_events,
+                )
+            }
         };
+
+        #[cfg(test)]
+        {
+            FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
+            if in_tx {
+                FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
+            }
+        }
+
         match inserted_res {
             Ok(inserted) => {
                 if inserted > 0 {
                     self.note_table_write(&plan.table);
                 }
-                Some(Ok(RuntimeQueryResult::dml_result(
-                    query.to_string(),
-                    inserted as u64,
-                    "insert",
-                    "runtime-dml-fast",
-                )))
+                Some(Ok(inserted as u64))
             }
             Err(err) => Some(Err(err)),
         }
@@ -4218,6 +4342,9 @@ impl RedDBRuntime {
                         plan: Some(Arc::clone(&plan)),
                     },
                 );
+                drop(cache);
+                TLS_PARAM_INSERT_PLANS
+                    .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, Some(&plan)));
                 Some(plan)
             }
             CompileOutcome::Ineligible => {
@@ -4229,6 +4356,8 @@ impl RedDBRuntime {
                     sql.to_string(),
                     FastParamInsertCacheEntry { epoch, plan: None },
                 );
+                drop(cache);
+                TLS_PARAM_INSERT_PLANS.with(|c| c.borrow_mut().insert(rt_id, epoch, sql, None));
                 None
             }
         }
@@ -4402,6 +4531,7 @@ impl RedDBRuntime {
         }
         let table_arc: Arc<str> = Arc::from(insert.table.as_str());
         Some(Ok(Arc::new(FastParamInsertPlan {
+            runtime_id: self.runtime_cache_id(),
             table: insert.table,
             table_arc,
             ddl_epoch,
@@ -8382,5 +8512,376 @@ mod tests {
         for h in handles {
             h.join().expect("reader join");
         }
+    }
+
+    #[test]
+    fn b72a_txn_prepared_insert_hits_fast_path_persists_and_enforces_mvcc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b72a_txn_fast_insert.rdb");
+
+        let rt = RedDBRuntime::with_options(
+            crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options"),
+        )
+        .expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, val TEXT, n INTEGER NOT NULL)",
+        )
+        .expect("create table");
+
+        let insert_sql = "INSERT INTO items (id, tag, val, n) VALUES ($1, $2, $3, $4)";
+
+        // 1. BEGIN + 100x prepared INSERT ($1..$4) + read-your-writes + COMMIT
+        //    must hit the compiled typed fast path on every single step (100/100).
+        reset_fast_param_insert_test_counters();
+        rt.execute_query("BEGIN").expect("begin tx 1");
+        for i in 1..=100i64 {
+            let res = rt
+                .execute_query_with_params(
+                    insert_sql,
+                    &[
+                        Value::Integer(i),
+                        Value::text(format!("key-{i:03}")),
+                        Value::text(format!("val-{i:03}")),
+                        Value::Integer(i * 10),
+                    ],
+                )
+                .expect("fast insert in tx");
+            assert_eq!(res.affected_rows, 1);
+            assert_eq!(res.engine, "runtime-dml-fast");
+        }
+        let (total_hits, tx_hits) = fast_param_insert_test_counters();
+        assert_eq!(total_hits, 100, "all 100 rows must hit typed fast path");
+        assert_eq!(tx_hits, 100, "all 100 rows must execute in tx fast path");
+
+        // Read-your-writes BEFORE COMMIT: open transaction sees all 100 rows.
+        let ryw_cnt = rt
+            .execute_query("SELECT COUNT(*) AS n FROM items")
+            .expect("ryw count");
+        assert_eq!(
+            ryw_cnt.result.records[0].get("n"),
+            Some(&Value::Integer(100))
+        );
+        let ryw_row = rt
+            .execute_query("SELECT tag, val, n FROM items WHERE id = 57")
+            .expect("ryw point lookup");
+        assert_eq!(ryw_row.result.records.len(), 1);
+        assert_eq!(
+            ryw_row.result.records[0].get("tag"),
+            Some(&Value::text("key-057"))
+        );
+        assert_eq!(
+            ryw_row.result.records[0].get("n"),
+            Some(&Value::Integer(570))
+        );
+
+        // Concurrent connection snapshot MUST NOT see uncommitted rows before COMMIT.
+        let prev_conn = super::mvcc::current_connection_id();
+        super::mvcc::set_current_connection_id(prev_conn.wrapping_add(777));
+        let other_cnt = rt
+            .execute_query("SELECT COUNT(*) AS n FROM items")
+            .expect("concurrent reader before commit");
+        assert_eq!(
+            other_cnt.result.records[0].get("n"),
+            Some(&Value::Integer(0)),
+            "uncommitted transactional fast inserts must stay invisible to other connections"
+        );
+        super::mvcc::set_current_connection_id(prev_conn);
+
+        rt.execute_query("COMMIT").expect("commit tx 1");
+
+        // Verify persistence across close & reopen (exercises cold-backed `has_backing() == true`).
+        rt.checkpoint().expect("checkpoint after tx 1");
+        drop(rt);
+
+        let rt2 = RedDBRuntime::with_options(
+            crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
+        )
+        .expect("reopen runtime");
+        let after_reopen = rt2
+            .execute_query("SELECT COUNT(*) AS n, SUM(n) AS total FROM items")
+            .expect("count after reopen");
+        assert_eq!(
+            after_reopen.result.records[0].get("n"),
+            Some(&Value::Integer(100))
+        );
+        assert_eq!(
+            after_reopen.result.records[0].get("total"),
+            Some(&Value::Integer(50_500))
+        );
+
+        // 2. Post-reopen (cold-backed `has_backing() == true`) BEGIN + 100x prepared INSERT + COMMIT,
+        //    plus PK collision against persisted row 10 from before reopen!
+        reset_fast_param_insert_test_counters();
+        rt2.execute_query("BEGIN").expect("begin tx 2");
+        for i in 101..=200i64 {
+            let res = rt2
+                .execute_query_with_params(
+                    insert_sql,
+                    &[
+                        Value::Integer(i),
+                        Value::text(format!("key-{i:03}")),
+                        Value::text(format!("val-{i:03}")),
+                        Value::Integer(i * 10),
+                    ],
+                )
+                .expect("post-reopen fast insert in tx");
+            assert_eq!(res.affected_rows, 1);
+            assert_eq!(res.engine, "runtime-dml-fast");
+        }
+        // Duplicate against pre-reopen committed row id=10 must fail cleanly.
+        let dup_cold = rt2.execute_query_with_params(
+            insert_sql,
+            &[
+                Value::Integer(10),
+                Value::text("dup-cold"),
+                Value::text("dup-cold"),
+                Value::Integer(0),
+            ],
+        );
+        assert!(
+            dup_cold.is_err(),
+            "duplicate against cold-backed PK must fail"
+        );
+        let (total2, tx2) = fast_param_insert_test_counters();
+        assert_eq!(total2, 101);
+        assert_eq!(tx2, 101);
+        rt2.execute_query("COMMIT").expect("commit tx 2");
+
+        let final_cnt = rt2
+            .execute_query("SELECT COUNT(*) AS n FROM items")
+            .expect("final count");
+        assert_eq!(
+            final_cnt.result.records[0].get("n"),
+            Some(&Value::Integer(200))
+        );
+    }
+
+    #[test]
+    fn b72a_txn_prepared_insert_pk_conflict_rollback_savepoint_and_readonly() {
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE entries (id INTEGER PRIMARY KEY, code TEXT NOT NULL, val INTEGER NOT NULL)",
+        )
+        .expect("create table");
+        let insert_sql = "INSERT INTO entries (id, code, val) VALUES ($1, $2, $3)";
+
+        // 1. Mid-transaction PK violation at row 50 (duplicating uncommitted row 10)
+        //    must fail at exact row 50 without corrupting rows 1..=49; ROLLBACK leaves 0 rows.
+        reset_fast_param_insert_test_counters();
+        rt.execute_query("BEGIN").expect("begin conflict tx");
+        for i in 1..=49i64 {
+            let res = rt
+                .execute_query_with_params(
+                    insert_sql,
+                    &[
+                        Value::Integer(i),
+                        Value::text(format!("c-{i}")),
+                        Value::Integer(i),
+                    ],
+                )
+                .expect("insert 1..=49");
+            assert_eq!(res.engine, "runtime-dml-fast");
+        }
+        let err = rt
+            .execute_query_with_params(
+                insert_sql,
+                &[
+                    Value::Integer(10),
+                    Value::text("dup-10"),
+                    Value::Integer(999),
+                ],
+            )
+            .expect_err("row 50 duplicating uncommitted row 10 must fail");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("unique")
+                || err.to_string().to_ascii_lowercase().contains("primary")
+                || err.to_string().to_ascii_lowercase().contains("duplicate"),
+            "unexpected constraint error: {err}"
+        );
+        // Prior 49 rows remain intact and uncorrupted inside the open transaction.
+        let mid_cnt = rt
+            .execute_query("SELECT COUNT(*) AS n FROM entries")
+            .expect("mid count");
+        assert_eq!(
+            mid_cnt.result.records[0].get("n"),
+            Some(&Value::Integer(49))
+        );
+        let row10 = rt
+            .execute_query("SELECT code, val FROM entries WHERE id = 10")
+            .expect("row 10 intact");
+        assert_eq!(
+            row10.result.records[0].get("code"),
+            Some(&Value::text("c-10"))
+        );
+        assert_eq!(
+            row10.result.records[0].get("val"),
+            Some(&Value::Integer(10))
+        );
+        let (hits, tx_hits) = fast_param_insert_test_counters();
+        assert_eq!(hits, 50);
+        assert_eq!(tx_hits, 50);
+
+        rt.execute_query("ROLLBACK").expect("rollback conflict tx");
+        let after_rb = rt
+            .execute_query("SELECT COUNT(*) AS n FROM entries")
+            .expect("count after rollback");
+        assert_eq!(
+            after_rb.result.records[0].get("n"),
+            Some(&Value::Integer(0)),
+            "ROLLBACK must leave 0 rows"
+        );
+
+        // 2. Follow-up transaction can cleanly re-insert rolled-back PKs + SAVEPOINT rollback works.
+        rt.execute_query("BEGIN").expect("begin savepoint tx");
+        rt.execute_query_with_params(
+            insert_sql,
+            &[
+                Value::Integer(10),
+                Value::text("kept-10"),
+                Value::Integer(100),
+            ],
+        )
+        .expect("re-insert rolled-back PK 10");
+        rt.execute_query("SAVEPOINT sp_a").expect("savepoint");
+        rt.execute_query_with_params(
+            insert_sql,
+            &[
+                Value::Integer(20),
+                Value::text("discarded-20"),
+                Value::Integer(200),
+            ],
+        )
+        .expect("insert under savepoint");
+        rt.execute_query("ROLLBACK TO SAVEPOINT sp_a")
+            .expect("rollback to savepoint");
+        rt.execute_query_with_params(
+            insert_sql,
+            &[
+                Value::Integer(20),
+                Value::text("kept-20"),
+                Value::Integer(202),
+            ],
+        )
+        .expect("re-insert after savepoint rollback");
+        rt.execute_query("COMMIT").expect("commit savepoint tx");
+
+        let rows = rt
+            .execute_query("SELECT id, code, val FROM entries ORDER BY id")
+            .expect("select after savepoint commit");
+        assert_eq!(rows.result.records.len(), 2);
+        assert_eq!(
+            rows.result.records[0].get("code"),
+            Some(&Value::text("kept-10"))
+        );
+        assert_eq!(
+            rows.result.records[1].get("code"),
+            Some(&Value::text("kept-20"))
+        );
+        assert_eq!(
+            rows.result.records[1].get("val"),
+            Some(&Value::Integer(202))
+        );
+
+        // 3. BEGIN READ ONLY negative control: fast insert path MUST reject writes!
+        rt.execute_query("BEGIN READ ONLY")
+            .expect("begin read only");
+        let ro_err = rt
+            .execute_query_with_params(
+                insert_sql,
+                &[Value::Integer(30), Value::text("ro"), Value::Integer(30)],
+            )
+            .expect_err("READ ONLY transaction must reject fast insert");
+        assert!(
+            matches!(ro_err, RedDBError::ReadOnly(_))
+                || ro_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("read-only"),
+            "expected ReadOnly error, got: {ro_err}"
+        );
+        rt.execute_query("ROLLBACK").expect("end read only tx");
+    }
+
+    #[test]
+    fn b72a_txn_prepared_insert_schema_change_invalidation_negative_control() {
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query("CREATE TABLE drift (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+            .expect("create drift");
+        let insert_sql = "INSERT INTO drift (id, val) VALUES ($1, $2)";
+
+        // Warm fast plan at initial ddl_epoch.
+        reset_fast_param_insert_test_counters();
+        rt.execute_query("BEGIN").expect("begin 1");
+        let r1 = rt
+            .execute_query_with_params(insert_sql, &[Value::Integer(1), Value::text("ok")])
+            .expect("initial insert");
+        assert_eq!(r1.engine, "runtime-dml-fast");
+        rt.execute_query("COMMIT").expect("commit 1");
+        assert_eq!(fast_param_insert_test_counters(), (1, 1));
+
+        // 1. ALTER TABLE adds a column with DEFAULT 77: 2-column INSERT must invalidate
+        //    stale fast plan and route through standard SQL insert (populating DEFAULT 77).
+        rt.execute_query("ALTER TABLE drift ADD COLUMN extra INTEGER DEFAULT 77")
+            .expect("alter table");
+        reset_fast_param_insert_test_counters();
+        rt.execute_query("BEGIN").expect("begin 2");
+        let r2 = rt
+            .execute_query_with_params(insert_sql, &[Value::Integer(2), Value::text("after-alter")])
+            .expect("insert after alter");
+        assert_ne!(
+            r2.engine, "runtime-dml-fast",
+            "subset-column insert after ALTER TABLE must not reuse stale 2-column fast plan"
+        );
+        rt.execute_query("COMMIT").expect("commit 2");
+        assert_eq!(fast_param_insert_test_counters(), (0, 0));
+
+        let check = rt
+            .execute_query("SELECT id, val, extra FROM drift WHERE id = 2")
+            .expect("select after alter");
+        assert_eq!(check.result.records.len(), 1);
+        assert_eq!(
+            check.result.records[0].get("val"),
+            Some(&Value::text("after-alter"))
+        );
+        assert_eq!(
+            check.result.records[0].get("extra"),
+            Some(&Value::Integer(77))
+        );
+
+        // 2. DROP + CREATE with stricter INTEGER column type and UNIQUE index:
+        //    cached token/plan MUST recompile and enforce both new type and new unique rule!
+        rt.execute_query("DROP TABLE drift").expect("drop drift");
+        rt.execute_query(
+            "CREATE TABLE drift (id INTEGER PRIMARY KEY, val INTEGER NOT NULL UNIQUE)",
+        )
+        .expect("recreate drift");
+
+        rt.execute_query("BEGIN").expect("begin 3");
+        let type_err = rt.execute_query_with_params(
+            insert_sql,
+            &[Value::Integer(1), Value::text("not-an-integer")],
+        );
+        assert!(
+            type_err.is_err(),
+            "recreated table with INTEGER column must reject text"
+        );
+        rt.execute_query_with_params(insert_sql, &[Value::Integer(1), Value::Integer(42)])
+            .expect("valid insert into recreated table");
+        let uniq_err =
+            rt.execute_query_with_params(insert_sql, &[Value::Integer(2), Value::Integer(42)]);
+        assert!(
+            uniq_err.is_err(),
+            "recreated table UNIQUE(val) must reject duplicate val"
+        );
+        rt.execute_query("COMMIT").expect("commit 3");
+
+        let recreated = rt
+            .execute_query("SELECT id, val FROM drift")
+            .expect("select recreated");
+        assert_eq!(recreated.result.records.len(), 1);
+        assert_eq!(
+            recreated.result.records[0].get("val"),
+            Some(&Value::Integer(42))
+        );
     }
 }
