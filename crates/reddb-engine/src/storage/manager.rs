@@ -3405,6 +3405,29 @@ impl SegmentManager {
             .collect()
     }
 
+    /// Conservative foreground pacing estimate, with no row scans. An ID in
+    /// multiple segments or in the removal set can only inflate this bound.
+    #[doc(hidden)]
+    pub fn checkpoint_row_bound(&self, before: &[(u64, u64)]) -> Option<usize> {
+        let backing = self.backing.try_read()?;
+        let mut rows = backing.as_ref().map_or(0, |base| base.removed.len());
+        drop(backing);
+        if self.consolidation.try_read()?.is_some() {
+            return None;
+        }
+        let previous: HashMap<_, _> = before.iter().copied().collect();
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        let mut retained = 0;
+        for segment in growing.iter().chain(sealed.iter()) {
+            let segment = segment.read();
+            let revision = previous.get(&segment.id()).copied();
+            retained += usize::from(revision.is_some());
+            rows = rows.saturating_add(segment.checkpoint_row_bound(revision.unwrap_or(0))?);
+        }
+        (retained == before.len() && previous.len() == before.len()).then_some(rows)
+    }
+
     #[doc(hidden)]
     pub fn checkpoint_mutations_since(&self, before: &[(u64, u64)]) -> Option<Vec<EntityId>> {
         let growing = self.growing.read();

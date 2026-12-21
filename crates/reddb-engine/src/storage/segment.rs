@@ -1087,6 +1087,16 @@ impl GrowingSegment {
             .push_back((self.checkpoint_revision, id));
     }
 
+    /// Constant-time bound for pacing. Only a fully covered suffix can use
+    /// the journal cardinality. Entries predating the cut can overcount it.
+    pub(crate) fn checkpoint_row_bound(&self, revision: u64) -> Option<usize> {
+        if revision < self.checkpoint_mutation_floor || revision > self.checkpoint_revision {
+            return None;
+        }
+        let changes = usize::try_from(self.checkpoint_revision - revision).unwrap_or(usize::MAX);
+        Some(changes.min(self.checkpoint_latest_mutations.len()))
+    }
+
     pub fn checkpoint_mutations_since(&self, revision: u64) -> Option<Vec<EntityId>> {
         if revision == self.checkpoint_revision {
             return Some(Vec::new());
@@ -4077,6 +4087,34 @@ mod tests {
     }
 
     #[test]
+    fn b129_checkpoint_bound_rejects_incomplete_history() {
+        let mut segment = GrowingSegment::new(1, "rows");
+        let id = EntityId::new(1);
+        for _ in 0..(2 * CHECKPOINT_MUTATIONS_MAX) {
+            segment.mark_checkpoint_entity_dirty(id);
+        }
+        assert_eq!(segment.checkpoint_row_bound(0), Some(1));
+        let previous = segment.checkpoint_revision();
+        assert_eq!(segment.checkpoint_row_bound(previous), Some(0));
+        assert_eq!(segment.checkpoint_row_bound(previous + 1), None);
+        for id in 2..=CHECKPOINT_MUTATIONS_MAX as u64 {
+            segment.mark_checkpoint_entity_dirty(EntityId::new(id));
+        }
+        assert_eq!(
+            segment.checkpoint_row_bound(0),
+            Some(CHECKPOINT_MUTATIONS_MAX)
+        );
+        segment.mark_checkpoint_entity_dirty(EntityId::new(CHECKPOINT_MUTATIONS_MAX as u64 + 1));
+        assert_eq!(segment.checkpoint_row_bound(0), None);
+        assert_eq!(
+            segment.checkpoint_row_bound(previous),
+            Some(CHECKPOINT_MUTATIONS_MAX)
+        );
+        segment.set_track_checkpoint_mutations(false);
+        assert_eq!(segment.checkpoint_row_bound(previous), None);
+    }
+
+    #[test]
     fn checkpoint_journal_preserves_cold_changes_during_hot_row_churn() {
         let mut segment = GrowingSegment::new(1, "keys");
         segment
@@ -4133,6 +4171,7 @@ mod tests {
                 let expected: std::collections::BTreeSet<_> =
                     history[baseline as usize..].iter().copied().collect();
                 assert_eq!(actual, expected, "baseline {baseline}");
+                assert!(segment.checkpoint_row_bound(baseline).unwrap() >= actual.len());
                 complete += 1;
             }
         }

@@ -1638,10 +1638,23 @@ impl UnifiedStore {
             if mutations < due as u64 {
                 return None;
             }
-            if self.volume_deltas.is_in_flight(&name)
-                && mutations < DELTA_HANDOFF_HEADROOM_LIMIT as u64
+            // Metadata can double the revision count. Avoid reconstructing the
+            // whole journal on every sample while its bound is below the next
+            // decision point. An unknown bound still takes the exact path.
+            let in_flight = self.volume_deltas.is_in_flight(&name);
+            let threshold = if in_flight && !references_critical {
+                DELTA_HANDOFF_HEADROOM_LIMIT
+            } else {
+                due
+            };
+            if (in_flight && mutations < DELTA_HANDOFF_HEADROOM_LIMIT as u64)
+                || self
+                    .checkpoint_row_bound(&name, &manager)
+                    .is_some_and(|rows| rows < threshold)
             {
-                self.volume_deltas.note_coalesced();
+                if in_flight {
+                    self.volume_deltas.note_coalesced();
+                }
                 return None;
             }
             // A checkpoint by volume can be taken at a later statement.
@@ -1915,6 +1928,15 @@ impl UnifiedStore {
                     continue;
                 };
                 if self.checkpoint_mutations(&name, &manager) >= DELTA_HANDOFF_HEADROOM_LIMIT as u64
+                    && (self
+                        .checkpoint_durable_rows
+                        .read()
+                        .references
+                        .memory_bytes()
+                        >= (self.row_references_limit() / 4) * 3
+                        || self
+                            .checkpoint_row_bound(&name, &manager)
+                            .is_none_or(|rows| rows >= DELTA_HANDOFF_HEADROOM_LIMIT))
                 {
                     self.volume_deltas.wait_while_in_flight(&name, max_wait);
                 }
@@ -1932,6 +1954,27 @@ impl UnifiedStore {
         self.first_publications
             .lock()
             .record_lock_timings(wait_us, hold_us);
+    }
+
+    /// An insert and its metadata advance two revisions but need one journal
+    /// slot. Release the version lock before sampling the backing and segments.
+    fn checkpoint_row_bound(&self, name: &str, manager: &Arc<SegmentManager>) -> Option<usize> {
+        let (segments, deferred) = {
+            let versions = self.checkpoint_versions.read();
+            let previous = versions.get(name)?;
+            if !previous.manager.ptr_eq(&Arc::downgrade(manager)) {
+                return None;
+            }
+            (
+                previous.segments.clone(),
+                previous.deferred_rows.as_ref()?.len(),
+            )
+        };
+        Some(
+            manager
+                .checkpoint_row_bound(&segments)?
+                .saturating_add(deferred),
+        )
     }
 
     /// Mutations a collection's segments recorded since its last checkpoint.
@@ -3227,6 +3270,124 @@ mod reader_deferral_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b129_vector_metadata_paces_at_distinct_row_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "pacing_vectors";
+        // Make the published base large enough for normal volume handoff.
+        const BASE: usize = 80_000 - DELTA_HANDOFF_HEADROOM_LIMIT;
+        for metadata in [false, true] {
+            let path = dir.path().join(format!("vectors-{metadata}.rdb"));
+            let options = crate::RedDBOptions::persistent(&path)
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(2 * 1024 * 1024 * 1024)
+                .with_auto_checkpoint(0);
+            let mut rt = crate::RedDBRuntime::with_options(options.clone()).unwrap();
+            rt.stop_background_tasks_for_test();
+            let store = rt.db().store();
+            store.create_collection(name).unwrap();
+            for start in (0..BASE).step_by(512) {
+                let rows = (start..(start + 512).min(BASE))
+                    .map(|n| {
+                        UnifiedEntity::vector(store.next_entity_id(), name, vec![n as f32, 1.0])
+                    })
+                    .collect();
+                store.bulk_insert(name, rows).unwrap();
+            }
+            rt.checkpoint().unwrap();
+            let manager = store.get_collection(name).unwrap();
+            let mut added = 0;
+            let mut last = None;
+            for pending in [
+                OFF_LOCK_DELTA_TRIGGER_ROWS,
+                DELTA_HANDOFF_HEADROOM_LIMIT - 1,
+                DELTA_HANDOFF_HEADROOM_LIMIT,
+            ] {
+                // Group WAL syncs but exercise the real vector and metadata writes.
+                while added < pending {
+                    let _publication = store.vault_publication_lock.lock();
+                    UnifiedStore::begin_deferred_store_wal_capture();
+                    for _ in added..(added + 256).min(pending) {
+                        let row = rt.db().vector(name).dense(vec![added as f32, 1.0]);
+                        let row = if metadata {
+                            row.metadata("kind", "sample")
+                        } else {
+                            row
+                        };
+                        last = Some(row.save().unwrap());
+                        added += 1;
+                    }
+                    store
+                        .append_deferred_store_wal_actions(
+                            UnifiedStore::take_deferred_store_wal_capture(),
+                        )
+                        .unwrap();
+                }
+                let revisions = pending as u64 * if metadata { 2 } else { 1 };
+                assert_eq!(store.checkpoint_mutations(name, &manager), revisions);
+                store.reset_delta_sample_clock_for_test();
+                let trigger = store
+                    .collection_outgrowing_its_delta()
+                    .expect("volume trigger");
+                let critical = pending == DELTA_HANDOFF_HEADROOM_LIMIT;
+                assert_eq!(trigger.pending_rows, pending);
+                assert_eq!(trigger.headroom_critical, critical);
+                let handoff = trigger
+                    .try_into_volume_delta_handoff(store.clone())
+                    .ok()
+                    .unwrap();
+                let waits = || store.volume_delta_telemetry().handoff_headroom_waits;
+                let before = waits();
+                // A zero timeout records entry into the real wait without relying on a clock.
+                store.pace_in_flight_volume_deltas(|n| n == "unrelated", std::time::Duration::ZERO);
+                assert_eq!(waits(), before);
+                store.pace_in_flight_volume_deltas(|n| n == name, std::time::Duration::ZERO);
+                assert_eq!(
+                    waits() - before,
+                    u64::from(critical),
+                    "metadata={metadata}, pending={pending}"
+                );
+                if metadata && pending == OFF_LOCK_DELTA_TRIGGER_ROWS {
+                    // Missing deferred-row coverage must retain the raw-revision wait.
+                    let saved = store
+                        .checkpoint_versions
+                        .write()
+                        .get_mut(name)
+                        .unwrap()
+                        .deferred_rows
+                        .take();
+                    store.pace_in_flight_volume_deltas(|n| n == name, std::time::Duration::ZERO);
+                    assert_eq!(waits() - before, 1);
+                    store
+                        .checkpoint_versions
+                        .write()
+                        .get_mut(name)
+                        .unwrap()
+                        .deferred_rows = saved;
+                }
+                drop(handoff);
+            }
+            assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+            drop(manager);
+            drop(store);
+            drop(rt);
+            let mut rt = crate::RedDBRuntime::with_options(options).unwrap();
+            rt.stop_background_tasks_for_test();
+            let store = rt.db().store();
+            assert_eq!(store.get_collection(name).unwrap().count(), 80_000);
+            assert_eq!(
+                store
+                    .get_metadata(name, last.unwrap())
+                    .is_some_and(|m| m.get("kind").is_some()),
+                metadata
+            );
+            assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+            drop(store);
+            drop(rt);
+            b114b2_assert_scrub_clean(&path);
+        }
+    }
 
     #[test]
     fn physical_changes_only_shift_groups_from_first_insert_or_removal() {
