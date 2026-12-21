@@ -212,6 +212,154 @@ pub fn encode<P: PageStore>(pager: &P, value: &[u8]) -> Result<Vec<u8>, ValueLay
     ))
 }
 
+/// Output of [`prewrite_overflow_batch`]: pre-encoded B-tree leaf cells (either
+/// inline or 13-byte overflow pointers) paired with the `(page_id, digest)`
+/// entries of all overflow pages written directly to storage (`B-114b`).
+#[derive(Debug)]
+pub struct PrewrittenOverflowBatch {
+    /// One encoded cell per non-oversize input value, paired with its original
+    /// index in the input slice.
+    pub cells: Vec<(usize, Vec<u8>)>,
+    /// `(page_id, image_digest)` for every overflow page allocated and written
+    /// by this batch, ready to register via `BTree::attach_prewritten_page_proofs`
+    /// or free on abort.
+    pub overflow_proofs: Vec<(u32, [u8; 32])>,
+    /// First `MAX_VALUE_SIZE` violation encountered, if any.
+    pub first_oversize: Option<usize>,
+}
+
+impl PrewrittenOverflowBatch {
+    /// All overflow page IDs allocated by this batch (for clean reclamation if
+    /// an off-lock checkpoint aborts before publishing).
+    pub fn overflow_page_ids(&self) -> Vec<u32> {
+        self.overflow_proofs.iter().map(|&(id, _)| id).collect()
+    }
+}
+
+enum PreparedCodecItem {
+    Inline(Vec<u8>),
+    Overflow { bytes: Vec<u8>, is_compressed: bool },
+    Oversize(usize),
+}
+
+fn prepare_value_codec(value: &[u8]) -> PreparedCodecItem {
+    if value.len() > MAX_VALUE_SIZE {
+        return PreparedCodecItem::Oversize(value.len());
+    }
+    if !try_compression(value) {
+        return PreparedCodecItem::Inline(reddb_file::encode_btree_inline_raw(value));
+    }
+    let (codec_flag, codec_bytes) = value_codec::encode(value);
+    if codec_bytes.len() <= OVERFLOW_THRESHOLD {
+        let cell = match codec_flag {
+            value_codec::ValueFlag::Raw => reddb_file::encode_btree_inline_raw(&codec_bytes),
+            value_codec::ValueFlag::Lz4 => reddb_file::encode_btree_inline_compressed(&codec_bytes),
+        };
+        return PreparedCodecItem::Inline(cell);
+    }
+    PreparedCodecItem::Overflow {
+        bytes: codec_bytes,
+        is_compressed: codec_flag == value_codec::ValueFlag::Lz4,
+    }
+}
+
+/// Encode a batch of values through the spill ladder using parallel LZ4 trial
+/// (`feature = "full"`, non-WASM, `>= 64` items) and batched direct-stream
+/// overflow page allocation (`B-114b`).
+pub fn encode_batch<P: PageStore>(
+    pager: &P,
+    values: &[&[u8]],
+) -> Result<(Vec<(usize, Vec<u8>)>, Option<usize>), ValueLayoutError> {
+    let batch = encode_batch_inner(pager, values, false)?;
+    Ok((batch.cells, batch.first_oversize))
+}
+
+/// Like [`encode_batch`], additionally collecting every written overflow page's
+/// `(page_id, image_digest)` so off-lock pre-writers (`B-114b-2`) can stream
+/// overflow chains directly to disk before attaching proofs to a live `BTree`.
+pub fn prewrite_overflow_batch<P: PageStore>(
+    pager: &P,
+    values: &[&[u8]],
+) -> Result<PrewrittenOverflowBatch, ValueLayoutError> {
+    encode_batch_inner(pager, values, true)
+}
+
+fn encode_batch_inner<P: PageStore>(
+    pager: &P,
+    values: &[&[u8]],
+    collect_digests: bool,
+) -> Result<PrewrittenOverflowBatch, ValueLayoutError> {
+    let prepared: Vec<PreparedCodecItem> = {
+        #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+        {
+            if values.len() >= 64 {
+                use rayon::prelude::*;
+                values.par_iter().map(|v| prepare_value_codec(v)).collect()
+            } else {
+                values.iter().map(|v| prepare_value_codec(v)).collect()
+            }
+        }
+        #[cfg(not(all(feature = "full", not(target_arch = "wasm32"))))]
+        {
+            values.iter().map(|v| prepare_value_codec(v)).collect()
+        }
+    };
+
+    let mut first_oversize: Option<usize> = None;
+    let mut overflow_indices: Vec<(usize, bool)> = Vec::new();
+    let mut overflow_payloads: Vec<&[u8]> = Vec::new();
+    for (idx, item) in prepared.iter().enumerate() {
+        match item {
+            PreparedCodecItem::Inline(_) => {}
+            PreparedCodecItem::Overflow {
+                bytes,
+                is_compressed,
+            } => {
+                overflow_indices.push((idx, *is_compressed));
+                overflow_payloads.push(bytes.as_slice());
+            }
+            PreparedCodecItem::Oversize(n) => {
+                if first_oversize.is_none() {
+                    first_oversize = Some(*n);
+                }
+            }
+        }
+    }
+
+    let (overflow_heads, overflow_proofs) = if overflow_payloads.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let chain = OverflowChain::new(pager);
+        chain.store_batch_with_digests(&overflow_payloads, collect_digests)?
+    };
+
+    let mut cells: Vec<(usize, Vec<u8>)> = Vec::with_capacity(values.len());
+    let mut ov_iter = overflow_indices.into_iter().zip(overflow_heads);
+    let mut next_ov = ov_iter.next();
+    for (idx, item) in prepared.into_iter().enumerate() {
+        match item {
+            PreparedCodecItem::Inline(cell) => cells.push((idx, cell)),
+            PreparedCodecItem::Overflow { .. } => {
+                let ((ov_idx, is_compressed), (head, total_len)) =
+                    next_ov.expect("overflow result aligned with prepared item");
+                debug_assert_eq!(ov_idx, idx);
+                cells.push((
+                    idx,
+                    reddb_file::encode_btree_pointer(head, total_len, is_compressed),
+                ));
+                next_ov = ov_iter.next();
+            }
+            PreparedCodecItem::Oversize(_) => {}
+        }
+    }
+
+    Ok(PrewrittenOverflowBatch {
+        cells,
+        overflow_proofs,
+        first_oversize,
+    })
+}
+
 /// Inspect leaf-cell flags, follow the pointer if any, concatenate the
 /// chain, decode if compressed, return the materialised value.
 pub fn decode<P: PageStore>(pager: &P, stored: &[u8]) -> Result<Vec<u8>, ValueLayoutError> {

@@ -36,6 +36,76 @@ pub trait PageStore {
         self.write_page(page_id, page)
     }
     fn allocate_page(&self, page_type: PageType) -> Result<Page, PagerError>;
+    /// Allocate `count` pages of `page_type`, invoke `fill(&ids, &mut pages)`
+    /// once on the freshly allocated pages, checksum them once, and persist
+    /// them in a single batched operation (`B-114b`).
+    ///
+    /// When `bypass_cache` is `true` and the underlying store has an active
+    /// unpublished ownership epoch, pages are streamed directly to storage
+    /// without polluting the page cache or paying redundant blank-page
+    /// clone/checksum/digest passes.
+    fn allocate_initialized_pages(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        mut fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<u32>, PagerError>
+    where
+        Self: Sized,
+    {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let _ = bypass_cache;
+        let mut pages = Vec::with_capacity(count);
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let page = self.allocate_page(page_type)?;
+            ids.push(page.page_id());
+            pages.push(page);
+        }
+        fill(&ids, &mut pages);
+        for (id, page) in ids.iter().copied().zip(pages.into_iter()) {
+            self.write_page(id, page)?;
+        }
+        Ok(ids)
+    }
+    /// Like [`Self::allocate_initialized_pages`], additionally returning each
+    /// page's post-checksum BLAKE3 image digest so callers (`TreePageStore` or
+    /// off-lock pre-writers) avoid re-reading or re-hashing freshly written
+    /// pages (`B-114b`).
+    fn allocate_initialized_pages_with_digests(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        mut fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<(u32, [u8; 32])>, PagerError>
+    where
+        Self: Sized,
+    {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let _ = bypass_cache;
+        let mut pages = Vec::with_capacity(count);
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let page = self.allocate_page(page_type)?;
+            ids.push(page.page_id());
+            pages.push(page);
+        }
+        fill(&ids, &mut pages);
+        let mut out = Vec::with_capacity(count);
+        for (id, mut page) in ids.into_iter().zip(pages.into_iter()) {
+            page.update_checksum();
+            let digest = page.image_digest();
+            self.write_page(id, page)?;
+            out.push((id, digest));
+        }
+        Ok(out)
+    }
     fn free_page(&self, page_id: u32) -> Result<(), PagerError>;
     fn page_count(&self) -> Result<u32, PagerError>;
     /// A generation proof retains old paths until its new root is published.
@@ -112,6 +182,24 @@ impl<F: VfsFile, W: WalBarrier> PageStore for Pager<F, W> {
     }
     fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
         self.allocate_page(kind)
+    }
+    fn allocate_initialized_pages(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<u32>, PagerError> {
+        self.allocate_initialized_pages(page_type, count, bypass_cache, fill)
+    }
+    fn allocate_initialized_pages_with_digests(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<(u32, [u8; 32])>, PagerError> {
+        self.allocate_initialized_pages_with_digests(page_type, count, bypass_cache, fill)
     }
     fn free_page(&self, id: u32) -> Result<(), PagerError> {
         self.free_page(id)

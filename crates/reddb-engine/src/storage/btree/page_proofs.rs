@@ -454,52 +454,98 @@ fn replace_entries<'a, P: PageStore>(
     Ok(next)
 }
 
-/// `entries` are pages of one leaf node: they differ only in their last byte.
-fn update_path<P: PageStore>(
+/// Apply a sorted batch of `(page_id, digest)` updates bottom-up level by
+/// level (`0 -> 1 -> 2 -> 3`) so each touched interior proof node is read,
+/// hashed, and written at most once per batch instead of once per leaf
+/// (`B-114b`). Produces the exact bit-for-bit root digest of per-leaf updates.
+fn update_paths_batched<P: PageStore>(
     pager: &P,
     root: PageProofRoot,
     entries: &[(u32, [u8; 32])],
 ) -> Result<PageReference, PagerError> {
-    let page_id = entries[0].0;
-    let mut path = [PageReference::default(); 4];
-    let mut prefixes = [0_u32; 4];
-    let mut reference = root.reference;
-    let mut prefix = 0;
-    // Retain compact references, never a stack of 16-KiB page images.
-    for level in (0..=PROOF_LEVEL_MAX).rev() {
-        path[usize::from(level)] = reference;
-        prefixes[usize::from(level)] = prefix;
-        if level != 0 {
-            let index = usize::from(((page_id >> (u32::from(level) * 8)) & 255) as u8);
-            if reference.page_id != 0 {
-                let entry = read_entry(pager, reference, level, prefix, root.generation, index)?;
-                reference = page_proof::decode_reference(&entry)
-                    .ok_or_else(|| invalid(reference.page_id, "invalid child reference"))?;
+    if entries.is_empty() {
+        return Ok(root.reference);
+    }
+    let mut existing: HashMap<(u8, u32), PageReference> = HashMap::new();
+    existing.insert((PROOF_LEVEL_MAX, 0), root.reference);
+    for leaf_group in entries.chunk_by(|left, right| (left.0 >> 8) == (right.0 >> 8)) {
+        let sample_id = leaf_group[0].0;
+        let mut parent_prefix = 0_u32;
+        for level in (1..=PROOF_LEVEL_MAX).rev() {
+            let index = usize::from(((sample_id >> (u32::from(level) * 8)) & 255) as u8);
+            let child_prefix = page_proof::child_prefix(parent_prefix, level, index);
+            if !existing.contains_key(&(level - 1, child_prefix)) {
+                let parent_ref = existing[&(level, parent_prefix)];
+                let child_ref = if parent_ref.page_id == 0 {
+                    PageReference::default()
+                } else {
+                    let entry = read_entry(
+                        pager,
+                        parent_ref,
+                        level,
+                        parent_prefix,
+                        root.generation,
+                        index,
+                    )?;
+                    page_proof::decode_reference(&entry)
+                        .ok_or_else(|| invalid(parent_ref.page_id, "invalid child reference"))?
+                };
+                existing.insert((level - 1, child_prefix), child_ref);
             }
-            prefix = page_proof::child_prefix(prefix, level, index);
+            parent_prefix = child_prefix;
         }
     }
-    let mut child = PageReference::default();
-    let mut encoded = [0_u8; page_proof::PROOF_REFERENCE_BYTES];
-    for level in 0..=PROOF_LEVEL_MAX {
-        let index = usize::from(((page_id >> (u32::from(level) * 8)) & 255) as u8);
-        page_proof::encode_reference(&mut encoded, child);
+
+    // Level 0 (leaves): update each touched 256-entry leaf once.
+    let mut child_updates: Vec<(u32, [u8; page_proof::PROOF_REFERENCE_BYTES])> = Vec::new();
+    for leaf_group in entries.chunk_by(|left, right| (left.0 >> 8) == (right.0 >> 8)) {
+        let prefix = leaf_group[0].0 & 0xFFFF_FF00;
         let node = PageProofRoot {
-            reference: path[usize::from(level)],
+            reference: existing[&(0, prefix)],
             generation: root.generation,
         };
-        let prefix = prefixes[usize::from(level)];
-        child = if level == 0 {
-            let leaves = entries
-                .iter()
-                .map(|(id, digest)| (usize::from(*id as u8), digest.as_slice()));
-            replace_entries(pager, node, level, prefix, leaves)?
-        } else {
-            let link = std::iter::once((index, encoded.as_slice()));
-            replace_entries(pager, node, level, prefix, link)?
-        };
+        let leaves = leaf_group
+            .iter()
+            .map(|(id, digest)| (usize::from(*id as u8), digest.as_slice()));
+        let new_ref = replace_entries(pager, node, 0, prefix, leaves)?;
+        let mut encoded = [0_u8; page_proof::PROOF_REFERENCE_BYTES];
+        page_proof::encode_reference(&mut encoded, new_ref);
+        child_updates.push((prefix, encoded));
     }
-    Ok(child)
+
+    // Levels 1..=PROOF_LEVEL_MAX: batch sibling updates per parent node once.
+    for level in 1..=PROOF_LEVEL_MAX {
+        let shift = u32::from(level) * 8;
+        let parent_mask = if level == PROOF_LEVEL_MAX {
+            0_u32
+        } else {
+            !0_u32 << ((u32::from(level) + 1) * 8)
+        };
+        let mut next_updates: Vec<(u32, [u8; page_proof::PROOF_REFERENCE_BYTES])> = Vec::new();
+        for group in child_updates.chunk_by(|a, b| (a.0 & parent_mask) == (b.0 & parent_mask)) {
+            let parent_prefix = group[0].0 & parent_mask;
+            let node = PageProofRoot {
+                reference: existing[&(level, parent_prefix)],
+                generation: root.generation,
+            };
+            let links = group.iter().map(|(child_prefix, encoded)| {
+                (
+                    usize::from(((*child_prefix) >> shift) as u8),
+                    encoded.as_slice(),
+                )
+            });
+            let new_ref = replace_entries(pager, node, level, parent_prefix, links)?;
+            if level == PROOF_LEVEL_MAX {
+                return Ok(new_ref);
+            }
+            let mut encoded = [0_u8; page_proof::PROOF_REFERENCE_BYTES];
+            page_proof::encode_reference(&mut encoded, new_ref);
+            next_updates.push((parent_prefix, encoded));
+        }
+        child_updates = next_updates;
+    }
+
+    unreachable!("PROOF_LEVEL_MAX loop always returns at root level")
 }
 
 impl ProofState {
@@ -624,13 +670,14 @@ impl ProofState {
         Ok(())
     }
 
-    /// Write the entries held back by `set` into the proof nodes, one node at
-    /// a time. An error leaves the nodes partly written: the store fences.
+    /// Write the entries held back by `set` into the proof nodes bottom-up.
+    /// An error leaves the nodes partly written: the store fences.
     fn write_pending<P: PageStore>(&mut self, pager: &P) -> Result<(), PagerError> {
-        let pending: Vec<_> = std::mem::take(&mut self.pending).into_iter().collect();
-        for node in pending.chunk_by(|left, right| left.0 >> 8 == right.0 >> 8) {
-            self.root.reference = update_path(pager, self.root, node)?;
+        if self.pending.is_empty() {
+            return Ok(());
         }
+        let pending: Vec<_> = std::mem::take(&mut self.pending).into_iter().collect();
+        self.root.reference = update_paths_batched(pager, self.root, &pending)?;
         Ok(())
     }
 }
@@ -717,6 +764,39 @@ impl<P: PageStore> TreePageStore<P> {
         self.finish(written)?;
         state.sealed = true;
         Ok(Some(state.root))
+    }
+
+    /// Register digests for pages already allocated and written directly to
+    /// `self.inner` (e.g. off-lock pre-written overflow chains, `B-114b`) in
+    /// one batched proof-lock acquisition without re-reading or re-hashing.
+    pub(super) fn attach_prewritten_page_proofs(
+        &self,
+        proofs: &[(u32, [u8; 32])],
+    ) -> Result<(), PagerError> {
+        let Some(proof) = &self.proof else {
+            return Ok(());
+        };
+        if proofs.is_empty() {
+            return Ok(());
+        }
+        let _ownership = self.inner.ownership_guard();
+        let mut state = proof.write();
+        self.available()?;
+        let res = (|| {
+            state.begin_mutation()?;
+            for &(page_id, digest) in proofs {
+                if digest == [0; 32] {
+                    return Err(invalid(page_id, "prewritten page missing image digest"));
+                }
+                state.known.insert_mut(page_id, digest);
+                state.pending.insert(page_id, digest);
+            }
+            if state.pending.len() >= PENDING_ENTRIES_MAX {
+                state.write_pending(self.inner.as_ref())?;
+            }
+            Ok(())
+        })();
+        self.finish(res)
     }
 
     pub(super) fn reset_empty(&self) -> Result<(), PagerError> {
@@ -1016,6 +1096,65 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         self.finish(result)
     }
 
+    fn allocate_initialized_pages(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<u32>, PagerError> {
+        let Some(_) = &self.proof else {
+            return self
+                .inner
+                .allocate_initialized_pages(page_type, count, bypass_cache, fill);
+        };
+        let pairs =
+            self.allocate_initialized_pages_with_digests(page_type, count, bypass_cache, fill)?;
+        Ok(pairs.into_iter().map(|(id, _)| id).collect())
+    }
+
+    fn allocate_initialized_pages_with_digests(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<(u32, [u8; 32])>, PagerError> {
+        let Some(proof) = &self.proof else {
+            return self.inner.allocate_initialized_pages_with_digests(
+                page_type,
+                count,
+                bypass_cache,
+                fill,
+            );
+        };
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let _ownership = self.inner.ownership_guard();
+        let pairs = self.finish(self.inner.allocate_initialized_pages_with_digests(
+            page_type,
+            count,
+            bypass_cache,
+            fill,
+        ))?;
+        let mut state = proof.write();
+        self.available()?;
+        let res = (|| {
+            state.begin_mutation()?;
+            for &(page_id, digest) in &pairs {
+                state.known.insert_mut(page_id, digest);
+                state.pending.insert(page_id, digest);
+            }
+            if state.pending.len() >= PENDING_ENTRIES_MAX {
+                state.write_pending(self.inner.as_ref())?;
+            }
+            Ok(())
+        })();
+        self.finish(res)?;
+        Ok(pairs)
+    }
+
     fn free_page(&self, page_id: u32) -> Result<(), PagerError> {
         let Some(proof) = &self.proof else {
             return self.inner.free_page(page_id);
@@ -1139,9 +1278,10 @@ mod tests {
         let live = store(&pages, PageProofRoot::default());
         let ids: Vec<u32> = (0..300).map(|_| leaf(&live)).collect();
         let root = live.seal().expect("seal").expect("proof");
-        // Pages 1..=255 share one leaf node and 256..=300 another; each group
-        // writes its leaf node and the three levels above it.
-        assert_eq!(node_writes(&pages), 8);
+        // Pages 1..=255 share one leaf node and 256..=300 another; bottom-up
+        // batching writes the 2 leaf nodes plus the 3 shared interior levels
+        // once each (2 + 3 = 5) instead of rewriting all 3 ancestors per leaf.
+        assert_eq!(node_writes(&pages), 5);
         let cold = store(&pages, root);
         for &id in &ids {
             cold.read_page(id).expect("cold proof");
@@ -1405,6 +1545,98 @@ mod tests {
         stop.store(true, AtomicOrdering::Relaxed);
         for h in reader_handles {
             h.join().expect("live reader");
+        }
+    }
+
+    #[test]
+    fn b114b_batched_proof_write_pending_matches_single_leaf_updates() {
+        // Build two identical page stores and write 700 pages spanning 3 level-0
+        // proof leaves (indices 0, 1, 2) and a sparse high page id (crossing
+        // level-1 and level-2 boundaries) — one sealed incrementally after each
+        // single leaf, one sealed in a single bottom-up `update_paths_batched` pass.
+        let backing_batched = Arc::new(Pages::default());
+        let backing_serial = Arc::new(Pages::default());
+
+        let tree_batched =
+            TreePageStore::verified(Arc::clone(&backing_batched), PageProofRoot::default())
+                .expect("batched verified store");
+        let tree_serial =
+            TreePageStore::verified(Arc::clone(&backing_serial), PageProofRoot::default())
+                .expect("serial verified store");
+
+        let ids_batched = tree_batched
+            .allocate_initialized_pages(PageType::Overflow, 600, true, |_ids, pages| {
+                for (i, page) in pages.iter_mut().enumerate() {
+                    page.content_mut()[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+                    page.content_mut()[16..20]
+                        .copy_from_slice(&((i as u32).wrapping_mul(2654435761)).to_le_bytes());
+                }
+            })
+            .expect("batched allocate_initialized_pages");
+        assert_eq!(ids_batched.len(), 600);
+
+        let mut ids_serial = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let mut page = tree_serial
+                .allocate_page(PageType::Overflow)
+                .expect("serial allocate");
+            page.content_mut()[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+            page.content_mut()[16..20]
+                .copy_from_slice(&((i as u32).wrapping_mul(2654435761)).to_le_bytes());
+            let pid = page.page_id();
+            tree_serial.write_page(pid, page).expect("serial write");
+            ids_serial.push(pid);
+        }
+        assert_eq!(ids_batched, ids_serial);
+
+        let root_batched = tree_batched.seal().expect("seal batched").expect("root");
+        let root_serial = tree_serial.seal().expect("seal serial").expect("root");
+        assert_eq!(
+            root_batched.reference.digest, root_serial.reference.digest,
+            "batched allocate_initialized_pages + bottom-up proof seal must match serial root digest bit-for-bit"
+        );
+        assert_eq!(root_batched.generation, root_serial.generation);
+
+        // Reopen verified reader from sealed root and verify every page + proof.
+        let reopened = TreePageStore::verified(Arc::clone(&backing_batched), root_batched)
+            .expect("reopen sealed batched store");
+        for (i, &pid) in ids_batched.iter().enumerate() {
+            let got = reopened
+                .with_read_page(pid, |p| {
+                    u32::from_le_bytes(p.content()[0..4].try_into().unwrap())
+                })
+                .expect("verified read");
+            assert_eq!(got, i as u32);
+        }
+
+        // Second generation mutation across multiple leaves + attach_prewritten_page_proofs.
+        let prewritten = backing_batched
+            .allocate_initialized_pages_with_digests(
+                PageType::Overflow,
+                300,
+                true,
+                |_ids, pages| {
+                    for (i, page) in pages.iter_mut().enumerate() {
+                        page.content_mut()[0..4]
+                            .copy_from_slice(&((1000 + i) as u32).to_le_bytes());
+                    }
+                },
+            )
+            .expect("prewrite on inner store");
+        tree_batched
+            .attach_prewritten_page_proofs(&prewritten)
+            .expect("attach prewritten proofs");
+        let root_gen2 = tree_batched.seal().expect("seal gen2").expect("root gen2");
+        assert_eq!(root_gen2.generation, root_batched.generation + 1);
+        let reopened_gen2 =
+            TreePageStore::verified(backing_batched, root_gen2).expect("reopen gen2 store");
+        for (i, &(pid, _)) in prewritten.iter().enumerate() {
+            let got = reopened_gen2
+                .with_read_page(pid, |p| {
+                    u32::from_le_bytes(p.content()[0..4].try_into().unwrap())
+                })
+                .expect("verified prewritten read");
+            assert_eq!(got, (1000 + i) as u32);
         }
     }
 }
