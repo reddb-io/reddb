@@ -36,7 +36,7 @@ spec:
     matchLabels:
       {{- include "reddb.cluster.selectorLabels" . | nindent 6 }}
 {{- end }}
-{{- if and .Values.pdb.enabled .Values.router.enabled (or (gt (int .Values.router.replicaCount) 1) .Values.router.autoscaling.enabled) -}}
+{{- if and .Values.pdb.enabled .Values.router.enabled (or (gt (int .Values.router.replicaCount) 1) .Values.router.autoscaling.enabled) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

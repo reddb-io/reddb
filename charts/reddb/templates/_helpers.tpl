@@ -250,6 +250,17 @@ Validate the deployment mode and fail-closed security contracts.
 {{- if not $hasSupervisorSecret -}}
 {{- fail "router.enabled=true requires REDDB_SUPERVISOR_SHARED_SECRET: set supervisor.sharedSecret.existingSecret, supervisor.sharedSecret.value, or supervisor.sharedSecret.autoGenerate=true" -}}
 {{- end -}}
+{{- if eq (int .Values.router.service.wirePort) (int .Values.router.service.httpPort) -}}
+{{- fail "router HTTP and RedWire ports must be distinct" -}}
+{{- end -}}
+{{- if .Values.router.autoscaling.enabled -}}
+{{- if gt (int .Values.router.autoscaling.minReplicas) (int .Values.router.autoscaling.maxReplicas) -}}
+{{- fail "router.autoscaling.minReplicas must not exceed maxReplicas" -}}
+{{- end -}}
+{{- if not (or .Values.router.autoscaling.targetCPUUtilizationPercentage .Values.router.autoscaling.targetMemoryUtilizationPercentage) -}}
+{{- fail "router autoscaling requires a CPU or memory utilization target" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.auth.vault.bootstrapJob.enabled -}}
 {{- fail "auth.vault.bootstrapJob.enabled is disabled: the legacy hook bootstraps an emptyDir DB, not the StatefulSet PVC. Run red bootstrap against the real volume or use HTTP bootstrap after the writer starts." -}}

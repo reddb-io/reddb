@@ -8,6 +8,12 @@ Namespace: {{ .Release.Namespace }}
 Client Endpoints (sessionAffinity: None — HTTP / RedWire / optional PGWire)
 ────────────────────────────────────────────────────────────────────────────
 {{- if eq .Values.mode "cluster" }}
+{{- if .Values.router.enabled }}
+
+Stateless Router Client Service (zero-PVC Deployment — data pods stay strictly private):
+  Wire: red://{{ include "reddb.router.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.router.service.wirePort }}
+  HTTP: http://{{ include "reddb.router.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.router.service.httpPort }}
+{{- else }}
 Cluster client Service ({{ .Values.cluster.replicaCount }} pod(s), RF={{ .Values.cluster.replicationFactor }}):
   Wire: red://{{ include "reddb.cluster.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.cluster.service.wirePort }}
   HTTP: http://{{ include "reddb.cluster.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.cluster.service.httpPort }}
@@ -20,11 +26,6 @@ Cluster client Service ({{ .Values.cluster.replicaCount }} pod(s), RF={{ .Values
 
 Private internal cluster gRPC (headless Service, NEVER exposed to clients):
   {{ include "reddb.cluster.headless" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.cluster.service.grpcPort }}
-{{- if .Values.router.enabled }}
-
-Stateless Router Client Service (zero-PVC Deployment — data pods stay strictly private):
-  Wire: red://{{ include "reddb.router.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.router.service.wirePort }}
-  HTTP: http://{{ include "reddb.router.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.router.service.httpPort }}
 {{- end }}
 {{- else }}
 Primary (writer) client Service:
@@ -64,7 +65,11 @@ Ingress hosts (Client HTTP only):
 Quick checks
 ────────────────────────────────────────────────────────────────────────────
   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+{{- if .Values.router.enabled }}
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "reddb.router.fullname" . }}
+{{- else }}
   kubectl -n {{ .Release.Namespace }} exec -it {{ include "reddb.activeHttpServiceName" . }}-0 -- red status
+{{- end }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "reddb.activeHttpServiceName" . }} 5000:{{ include "reddb.activeHttpServicePort" . }}
 
 {{- if include "reddb.supervisorSecretEnabled" . }}

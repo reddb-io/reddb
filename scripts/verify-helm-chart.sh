@@ -167,6 +167,11 @@ assert_grep 'kind: HorizontalPodAutoscaler' "${TMP}/cluster-router.yaml"
 assert_grep 'name: smoke-reddb-router' "${TMP}/cluster-router.yaml"
 assert_grep 'value: "router"' "${TMP}/cluster-router.yaml"
 assert_grep '--role' "${TMP}/cluster-router.yaml"
+assert_template_fails 'router.autoscaling.minReplicas must not exceed maxReplicas' \
+  -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true \
+  --set router.autoscaling.enabled=true --set router.autoscaling.maxReplicas=1
+assert_template_fails 'router HTTP and RedWire ports must be distinct' \
+  -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.service.httpPort=5050
 # Fail-closed gates: router rejected on standalone and without REDDB_SUPERVISOR_SHARED_SECRET
 assert_template_fails 'router.enabled=true is only supported in mode=cluster' \
   --set mode=standalone \
@@ -343,6 +348,9 @@ data_svc = [d for d in router_docs if d.get("kind") == "Service" and d.get("meta
 assert data_svc and data_svc[0]["spec"]["type"] == "ClusterIP", f"data cluster Service must be forced ClusterIP when router.enabled=true: {data_svc}"
 router_dep = [d for d in router_docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "smoke-reddb-router"]
 assert router_dep, "missing Deployment/smoke-reddb-router"
+pdb_components = {d["spec"]["selector"]["matchLabels"]["app.kubernetes.io/component"]
+                  for d in router_docs if d["kind"] == "PodDisruptionBudget"}
+assert pdb_components == {"cluster", "router"}, f"expected separate disruption budgets: {pdb_components}"
 router_pod = router_dep[0]["spec"]["template"]["spec"]
 assert not any("persistentVolumeClaim" in v for v in router_pod.get("volumes", [])), "router must have zero PVCs"
 ingress_backends = [
