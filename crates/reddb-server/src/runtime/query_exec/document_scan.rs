@@ -446,6 +446,7 @@ impl DocRootRegistry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DocFieldFallback {
     None,
+    LogicalId,
     CreatedAt,
     UpdatedAt,
     Collection,
@@ -564,6 +565,7 @@ fn classify_doc_field(
     }
 
     let fallback = match column.as_str() {
+        "id" => DocFieldFallback::LogicalId,
         "created_at" => DocFieldFallback::CreatedAt,
         "updated_at" => DocFieldFallback::UpdatedAt,
         "collection" => DocFieldFallback::Collection,
@@ -738,6 +740,9 @@ fn resolve_doc_field<'a>(
             }
             match fallback {
                 DocFieldFallback::None => Ok(ResolvedDocValue::Absent),
+                DocFieldFallback::LogicalId => Ok(ResolvedDocValue::Borrowed(
+                    BorrowedDocValue::UnsignedInteger(doc.logical_id.raw()),
+                )),
                 DocFieldFallback::CreatedAt => Ok(ResolvedDocValue::Borrowed(
                     BorrowedDocValue::UnsignedInteger(doc.created_at),
                 )),
@@ -4678,5 +4683,222 @@ mod tests {
             nested_timings[2].1,
             nested_timings[3].1,
         );
+    }
+
+    #[test]
+    fn b90b_document_id_fallback_to_logical_id_only_when_body_lacks_id() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let _bitmap_lock = doc_bitmap_override_lock();
+        let _bitmap_off = ScopedDocBitmapCacheOverride::force(false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b90b_doc_id.rdb");
+        let open = || {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_storage_profile(
+                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .unwrap();
+            rt
+        };
+
+        let (alpha_rid, first_rid, null_id_rid) = {
+            let rt = open();
+            // Collection 1: documents without an explicit JSON `id` field.
+            rt.execute_query("CREATE DOCUMENT docs_no_id").unwrap();
+            rt.execute_query(
+                r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"alpha","score":10})"#,
+            )
+            .unwrap();
+            rt.execute_query(
+                r#"INSERT INTO docs_no_id DOCUMENT VALUES ({"name":"beta","score":20})"#,
+            )
+            .unwrap();
+            let alpha_row = rt
+                .execute_query("SELECT rid FROM docs_no_id WHERE name = 'alpha'")
+                .unwrap();
+            let alpha_rid = match alpha_row.result.records[0].get("rid") {
+                Some(Value::UnsignedInteger(n)) => *n,
+                Some(Value::Integer(n)) => *n as u64,
+                other => panic!("expected alpha rid, got {other:?}"),
+            };
+
+            // Collection 2: documents WITH an explicit JSON `id` field, including
+            // a deliberate collision with the first document's physical `rid`
+            // and an explicit `"id": null`.
+            rt.execute_query("CREATE DOCUMENT docs_with_id").unwrap();
+            rt.execute_query(
+                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":50,"name":"first"})"#,
+            )
+            .unwrap();
+            let first_row = rt
+                .execute_query("SELECT rid FROM docs_with_id WHERE name = 'first'")
+                .unwrap();
+            let first_rid = match first_row.result.records[0].get("rid") {
+                Some(Value::UnsignedInteger(n)) => *n,
+                Some(Value::Integer(n)) => *n as u64,
+                other => panic!("expected first rid, got {other:?}"),
+            };
+            rt.execute_query(&format!(
+                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({{"id":{first_rid},"name":"second"}})"#
+            ))
+            .unwrap();
+            rt.execute_query(
+                r#"INSERT INTO docs_with_id DOCUMENT VALUES ({"id":null,"name":"null_id"})"#,
+            )
+            .unwrap();
+            let null_row = rt
+                .execute_query("SELECT rid FROM docs_with_id WHERE name = 'null_id'")
+                .unwrap();
+            let null_id_rid = match null_row.result.records[0].get("rid") {
+                Some(Value::UnsignedInteger(n)) => *n,
+                Some(Value::Integer(n)) => *n as u64,
+                other => panic!("expected null_id rid, got {other:?}"),
+            };
+
+            let verify = |rt: &RedDBRuntime, phase: &str| {
+                // 1a. Plain `WHERE id = <rid>` resolves via logical_id fallback.
+                let hit_plain = rt
+                    .execute_query(&format!(
+                        "SELECT name FROM docs_no_id WHERE id = {alpha_rid}"
+                    ))
+                    .unwrap();
+                assert_eq!(hit_plain.result.records.len(), 1, "{phase}: plain id hit");
+                assert_eq!(
+                    hit_plain.result.records[0].get("name"),
+                    Some(&Value::text("alpha")),
+                    "{phase}: plain id name"
+                );
+
+                // 1b. Range filter forces borrowed document scan directly and proves
+                //     `DocFieldFallback::LogicalId` executes inside `document_scan.rs`.
+                let _ = take_last_borrowed_doc_scan_metrics();
+                let hit_borrowed = rt
+                    .execute_query(&format!(
+                        "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    hit_borrowed.result.records.len(),
+                    1,
+                    "{phase}: borrowed id hit"
+                );
+                assert_eq!(
+                    hit_borrowed.result.records[0].get("name"),
+                    Some(&Value::text("alpha")),
+                    "{phase}: borrowed id name"
+                );
+                let m = take_last_borrowed_doc_scan_metrics().expect("borrowed metrics");
+                assert!(
+                    m.borrowed_rows >= 2,
+                    "{phase}: expected borrowed scan, got {m:?}"
+                );
+
+                // 2. Explicit `body.id` must NOT fall back to logical_id.
+                let body_miss = rt
+                    .execute_query(&format!(
+                        "SELECT name FROM docs_no_id WHERE body.id BETWEEN {alpha_rid} AND {alpha_rid}"
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    body_miss.result.records.len(),
+                    0,
+                    "{phase}: body.id must not fall back to logical_id"
+                );
+
+                // 3. Explicit JSON `"id": 50` wins over logical_id.
+                let by_50 = rt
+                    .execute_query("SELECT name FROM docs_with_id WHERE id BETWEEN 50 AND 50")
+                    .unwrap();
+                assert_eq!(by_50.result.records.len(), 1, "{phase}: explicit id=50");
+                assert_eq!(
+                    by_50.result.records[0].get("name"),
+                    Some(&Value::text("first"))
+                );
+
+                // 4. Collision check on BOTH plain & borrowed scan: `WHERE id = <first_rid>`
+                //    matches ONLY `"second"` (explicit body `"id": <first_rid>`), NEVER `"first"`!
+                for sql in [
+                    format!("SELECT name FROM docs_with_id WHERE id = {first_rid}"),
+                    format!(
+                        "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
+                    ),
+                ] {
+                    let by_collision = rt.execute_query(&sql).unwrap();
+                    assert_eq!(
+                        by_collision.result.records.len(),
+                        1,
+                        "{phase} ({sql}): collision must match only explicit body id"
+                    );
+                    assert_eq!(
+                        by_collision.result.records[0].get("name"),
+                        Some(&Value::text("second"))
+                    );
+                }
+
+                // 5. Explicit JSON `"id": null` must NOT fall back to logical_id.
+                for sql in [
+                    format!("SELECT name FROM docs_with_id WHERE id = {null_id_rid}"),
+                    format!(
+                        "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
+                    ),
+                ] {
+                    let by_null_rid = rt.execute_query(&sql).unwrap();
+                    assert_eq!(
+                        by_null_rid.result.records.len(),
+                        0,
+                        "{phase} ({sql}): explicit body id=null must not fall back to logical_id"
+                    );
+                }
+            };
+
+            verify(&rt, "resident_live");
+            rt.checkpoint().unwrap();
+            verify(&rt, "post_checkpoint");
+            (alpha_rid, first_rid, null_id_rid)
+        };
+
+        // Cold reopen (paged backing active).
+        let reopened = open();
+        let _ = take_last_borrowed_doc_scan_metrics();
+        let hit = reopened
+            .execute_query(&format!(
+                "SELECT name FROM docs_no_id WHERE id BETWEEN {alpha_rid} AND {alpha_rid}"
+            ))
+            .unwrap();
+        assert_eq!(hit.result.records.len(), 1, "cold_reopen: id fallback hit");
+        assert_eq!(
+            hit.result.records[0].get("name"),
+            Some(&Value::text("alpha"))
+        );
+        let m = take_last_borrowed_doc_scan_metrics().expect("cold borrowed metrics");
+        assert!(
+            m.borrowed_rows >= 2,
+            "cold_reopen: expected borrowed scan, got {m:?}"
+        );
+
+        let by_collision = reopened
+            .execute_query(&format!(
+                "SELECT name FROM docs_with_id WHERE id BETWEEN {first_rid} AND {first_rid}"
+            ))
+            .unwrap();
+        assert_eq!(by_collision.result.records.len(), 1);
+        assert_eq!(
+            by_collision.result.records[0].get("name"),
+            Some(&Value::text("second"))
+        );
+
+        let by_null_rid = reopened
+            .execute_query(&format!(
+                "SELECT name FROM docs_with_id WHERE id BETWEEN {null_id_rid} AND {null_id_rid}"
+            ))
+            .unwrap();
+        assert_eq!(by_null_rid.result.records.len(), 0);
     }
 }

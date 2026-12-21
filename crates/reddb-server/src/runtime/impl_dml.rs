@@ -2009,6 +2009,96 @@ impl RedDBRuntime {
                 )?;
                 inserted_count += outputs.len() as u64;
                 entity_outputs.extend(outputs);
+            } else if matches!(query.entity_type, InsertEntityType::Vector) {
+                let mut seen_dense = false;
+                let mut seen_content = false;
+                let mut seen_metadata = false;
+                for col in &query.columns {
+                    if resolve_sql_ttl_metadata_key(col).is_some() {
+                        continue;
+                    }
+                    match col.to_ascii_lowercase().as_str() {
+                        "dense" | "embedding" => {
+                            if seen_dense {
+                                return Err(RedDBError::InvalidOperation(format!(
+                                    "INSERT INTO {} VECTOR specifies duplicate embedding column '{}'",
+                                    query.table, col
+                                )));
+                            }
+                            seen_dense = true;
+                        }
+                        "content" => {
+                            if seen_content {
+                                return Err(RedDBError::InvalidOperation(format!(
+                                    "INSERT INTO {} VECTOR specifies duplicate column '{}'",
+                                    query.table, col
+                                )));
+                            }
+                            seen_content = true;
+                        }
+                        "metadata" => {
+                            if seen_metadata {
+                                return Err(RedDBError::InvalidOperation(format!(
+                                    "INSERT INTO {} VECTOR specifies duplicate column '{}'",
+                                    query.table, col
+                                )));
+                            }
+                            seen_metadata = true;
+                        }
+                        _ => {
+                            return Err(RedDBError::InvalidOperation(format!(
+                                "INSERT INTO {} VECTOR does not persist column '{}'; supported vector columns are dense/embedding, content, and metadata",
+                                query.table, col
+                            )));
+                        }
+                    }
+                }
+                let mut prepared_vectors: Vec<(CreateVectorInput, Vec<(String, Value)>)> =
+                    Vec::with_capacity(effective_rows.len());
+                for row_values in &effective_rows {
+                    if row_values.len() != query.columns.len() {
+                        return Err(RedDBError::Query(format!(
+                            "INSERT column count ({}) does not match value count ({})",
+                            query.columns.len(),
+                            row_values.len()
+                        )));
+                    }
+                    let (vector_values, mut metadata) =
+                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    merge_with_clauses(
+                        &mut metadata,
+                        query.ttl_ms,
+                        query.expires_at_ms,
+                        &query.with_metadata,
+                    );
+                    let (columns, values) = pairwise_columns_values(&vector_values);
+                    let dense =
+                        find_column_value_vec_f32_any(&columns, &values, &["dense", "embedding"])?;
+                    merge_vector_metadata_column(&mut metadata, &columns, &values)?;
+                    let content = find_column_value_opt_string(&columns, &values, "content");
+                    let input = CreateVectorInput {
+                        collection: query.table.clone(),
+                        dense,
+                        content,
+                        metadata,
+                        link_row: None,
+                        link_node: None,
+                    };
+                    let snap = if query.returning.is_some() {
+                        vector_values
+                    } else {
+                        Vec::new()
+                    };
+                    prepared_vectors.push((input, snap));
+                }
+                for (input, snap) in prepared_vectors {
+                    let output = self.create_vector(input)?;
+                    if query.returning.is_some() {
+                        returning_field_snaps.push(snap);
+                    }
+                    entity_outputs.push(output);
+                    inserted_count += 1;
+                }
             } else {
                 for row_values in &effective_rows {
                     if row_values.len() != query.columns.len() {
@@ -2045,39 +2135,7 @@ impl RedDBRuntime {
                             unreachable!("NODE and EDGE are handled by the prepared graph path")
                         }
                         InsertEntityType::Vector => {
-                            let (vector_values, mut metadata) = split_insert_metadata(
-                                self,
-                                &secret_columns,
-                                &query.columns,
-                                row_values,
-                            )?;
-                            merge_with_clauses(
-                                &mut metadata,
-                                query.ttl_ms,
-                                query.expires_at_ms,
-                                &query.with_metadata,
-                            );
-                            let (columns, values) = pairwise_columns_values(&vector_values);
-                            let dense = find_column_value_vec_f32_any(
-                                &columns,
-                                &values,
-                                &["dense", "embedding"],
-                            )?;
-                            merge_vector_metadata_column(&mut metadata, &columns, &values)?;
-                            let content =
-                                find_column_value_opt_string(&columns, &values, "content");
-                            if query.returning.is_some() {
-                                returning_field_snaps.push(vector_values.clone());
-                            }
-                            let input = CreateVectorInput {
-                                collection: query.table.clone(),
-                                dense,
-                                content,
-                                metadata,
-                                link_row: None,
-                                link_node: None,
-                            };
-                            entity_outputs.push(self.create_vector(input)?);
+                            unreachable!("VECTOR is handled by the prepared vector path")
                         }
                         InsertEntityType::Document => {
                             let (document_values, mut metadata) = split_insert_metadata(
@@ -6502,5 +6560,160 @@ mod tests {
                 "{label}: vector row must survive aborted DELETE"
             );
         }
+    }
+
+    #[test]
+    fn b89_vector_insert_rejects_unpersisted_columns_before_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b89_reject.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_storage_profile(
+                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        {
+            let rt = open();
+            rt.execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
+                .unwrap();
+
+            for bad_sql in [
+                "INSERT INTO v VECTOR (embedding, content, id) VALUES ([1, 0], 'alpha', 900001) RETURNING *",
+                "INSERT INTO v VECTOR (embedding, content, region) VALUES ([1, 0], 'alpha', 'west')",
+                "INSERT INTO v VECTOR (embedding, content, id) VALUES ([1, 0], 'alpha', 900001), ([0, 1], 'beta', 1030)",
+                "INSERT INTO v VECTOR (dense, embedding, content) VALUES ([1, 0], [0, 1], 'dup')",
+                "INSERT INTO v VECTOR (embedding, content, content) VALUES ([1, 0], 'a', 'b')",
+            ] {
+                let err = rt.execute_query(bad_sql).unwrap_err();
+                assert!(
+                    matches!(err, crate::RedDBError::InvalidOperation(_)),
+                    "expected InvalidOperation for `{bad_sql}`, got {err:?}"
+                );
+            }
+
+            let count_live = rt.execute_query("SELECT rid FROM v").unwrap();
+            assert_eq!(
+                count_live.result.records.len(),
+                0,
+                "rejected vector inserts must leave 0 rows before reopen"
+            );
+            rt.checkpoint().unwrap();
+        }
+
+        let reopened = open();
+        let count_reopened = reopened.execute_query("SELECT rid FROM v").unwrap();
+        assert_eq!(
+            count_reopened.result.records.len(),
+            0,
+            "rejected vector inserts must leave 0 rows after checkpoint + reopen"
+        );
+    }
+
+    #[test]
+    fn b89_vector_insert_returning_persisted_fields_and_rid_consistency_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b89_valid.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_storage_profile(
+                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let (rid1, rid2) = {
+            let rt = open();
+            rt.execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
+                .unwrap();
+
+            let r1 = rt
+                .execute_query(
+                    r#"INSERT INTO v VECTOR (embedding, content, metadata) VALUES ([1, 0], 'alpha', '{"region":"west"}') RETURNING *"#,
+                )
+                .unwrap();
+            assert_eq!(r1.result.records.len(), 1);
+            let rec1 = &r1.result.records[0];
+            assert_eq!(rec1.get("content"), Some(&Value::text("alpha")));
+            assert!(
+                rec1.get("id").is_none(),
+                "RETURNING * must not fabricate unpersisted id"
+            );
+            assert!(
+                rec1.get("region").is_none(),
+                "RETURNING * must not fabricate unpersisted top-level region"
+            );
+            let rid1 = match rec1.get("rid") {
+                Some(Value::UnsignedInteger(n)) => *n,
+                Some(Value::Integer(n)) => *n as u64,
+                other => panic!("expected rid, got {other:?}"),
+            };
+
+            let r2 = rt
+                .execute_query(
+                    r#"INSERT INTO v VECTOR (embedding, content, metadata) VALUES ([0, 1], 'beta', '{"region":"east"}') RETURNING *"#,
+                )
+                .unwrap();
+            assert_eq!(r2.result.records.len(), 1);
+            let rec2 = &r2.result.records[0];
+            assert_eq!(rec2.get("content"), Some(&Value::text("beta")));
+            let rid2 = match rec2.get("rid") {
+                Some(Value::UnsignedInteger(n)) => *n,
+                Some(Value::Integer(n)) => *n as u64,
+                other => panic!("expected rid, got {other:?}"),
+            };
+            assert_ne!(rid1, rid2);
+
+            rt.checkpoint().unwrap();
+            (rid1, rid2)
+        };
+
+        {
+            let rt = open();
+            let q1 = rt
+                .execute_query(&format!("SELECT rid, content FROM v WHERE rid = {rid1}"))
+                .unwrap();
+            assert_eq!(q1.result.records.len(), 1);
+            assert_eq!(
+                q1.result.records[0].get("content"),
+                Some(&Value::text("alpha"))
+            );
+
+            let q2 = rt
+                .execute_query(&format!("SELECT rid, content FROM v WHERE rid = {rid2}"))
+                .unwrap();
+            assert_eq!(q2.result.records.len(), 1);
+            assert_eq!(
+                q2.result.records[0].get("content"),
+                Some(&Value::text("beta"))
+            );
+
+            let del = rt
+                .execute_query(&format!("DELETE FROM v WHERE rid = {rid1}"))
+                .unwrap();
+            assert_eq!(del.affected_rows, 1);
+            rt.checkpoint().unwrap();
+        }
+
+        let rt = open();
+        let remaining = rt
+            .execute_query("SELECT rid, content FROM v ORDER BY content")
+            .unwrap();
+        assert_eq!(remaining.result.records.len(), 1);
+        assert_eq!(
+            remaining.result.records[0].get("content"),
+            Some(&Value::text("beta"))
+        );
+        assert_eq!(
+            remaining.result.records[0].get("rid"),
+            Some(&Value::UnsignedInteger(rid2))
+        );
     }
 }
