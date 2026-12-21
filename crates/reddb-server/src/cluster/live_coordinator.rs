@@ -10764,7 +10764,8 @@ impl LiveClusterCoordinator {
                 return Err(err);
             }
             let _guard = LocalExecGuard::enter();
-            let result = if is_count_star {
+            let mut leg_plan = None;
+            let mut result = if is_count_star {
                 let count = if has_filter
                     || Self::collection_requires_client_identity(runtime, coll_name)
                 {
@@ -10816,7 +10817,7 @@ impl LiveClusterCoordinator {
                             .as_ref()
                             .expect("can_use_private_scatter_scope implies parsed_tq")
                             .clone();
-                        let _ = plan_and_inject_scatter_sort_keys(&mut local_tq, true)?;
+                        leg_plan = plan_and_inject_scatter_sort_keys(&mut local_tq, true)?;
                         // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
                         // rows so surviving owned rows are never prematurely truncated.
                         local_tq.limit = None;
@@ -10877,11 +10878,13 @@ impl LiveClusterCoordinator {
                     let hidden = local
                         .as_mut()
                         .and_then(|tq| project_shard_field(tq, source));
-                    let injected_sort = local
+                    leg_plan = local
                         .as_mut()
                         .map(|tq| plan_and_inject_scatter_sort_keys(tq, true))
                         .transpose()?
-                        .flatten()
+                        .flatten();
+                    let injected_sort = leg_plan
+                        .as_ref()
                         .is_some_and(|p| !p.hidden_columns.is_empty());
                     let key = hidden.as_deref().unwrap_or(source);
                     let mut raw = if let Some(mut tq) = local.filter(|q| {
@@ -10945,6 +10948,9 @@ impl LiveClusterCoordinator {
                     !result.result.records.is_empty()
                 };
                 self.record_bloom_shadow_leg_outcome(coll_name, eq_col, proposal, has_hit);
+            }
+            if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
+                truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), limit);
             }
             Ok(result)
         };
@@ -12940,7 +12946,8 @@ impl LiveClusterCoordinator {
         let _guard = LocalExecGuard::enter();
         let source = scatter_shard_field(&shard_col);
 
-        let result = if is_count_star {
+        let mut leg_plan = None;
+        let mut result = if is_count_star {
             if !has_filter && !Self::collection_requires_client_identity(runtime, coll_name) {
                 let mut local_tq = TableQuery::new(coll_name);
                 local_tq.select_items = vec![SelectItem::Expr {
@@ -13041,11 +13048,13 @@ impl LiveClusterCoordinator {
             let hidden = local
                 .as_mut()
                 .and_then(|tq| project_shard_field(tq, source));
-            let injected_sort = local
+            leg_plan = local
                 .as_mut()
                 .map(|tq| plan_and_inject_scatter_sort_keys(tq, true))
                 .transpose()?
-                .flatten()
+                .flatten();
+            let injected_sort = leg_plan
+                .as_ref()
                 .is_some_and(|p| !p.hidden_columns.is_empty());
             let key = hidden.as_deref().unwrap_or(source);
             let mut raw = if let Some(mut tq) = local.filter(|q| {
@@ -13078,6 +13087,9 @@ impl LiveClusterCoordinator {
             return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         self.check_read_generation(coll_name, generation)?;
+        if let (Some(tq), Some(plan)) = (&parsed_tq, &leg_plan) {
+            truncate_scatter_leg_to_topk(&mut result, tq, Some(plan), tq.limit);
+        }
         Ok(result)
     }
 
@@ -21835,6 +21847,82 @@ fn record_get_ci<'a>(rec: &'a UnifiedRecord, col: &str) -> Option<&'a Value> {
         }
     }
     None
+}
+
+/// Only plain, fully planned ORDER BY reads can discard candidates locally.
+/// The coordinator still applies OFFSET once, after merging all legs.
+fn scatter_leg_topk_budget(
+    tq: &TableQuery,
+    sort_plan: Option<&ScatterSortPlan>,
+    limit: Option<u64>,
+) -> Option<usize> {
+    let keep = tq.offset.unwrap_or(0).checked_add(limit?)?;
+    if tq.order_by.is_empty()
+        || sort_plan?.keys.len() != tq.order_by.len()
+        || tq.limit_param.is_some()
+        || tq.offset_param.is_some()
+        || tq.distinct
+        || !tq.distinct_on.is_empty()
+        || tq.sessionize.is_some()
+        || tq.expand.is_some()
+        || !matches!(tq.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+        || query_has_aggregation(tq)
+    {
+        return None;
+    }
+
+    // The visitor does not descend into subqueries, so decline those too.
+    let unsupported = |expr: &Expr| {
+        let mut found = false;
+        reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
+            found |= matches!(
+                part,
+                Expr::WindowFunctionCall { .. } | Expr::Subquery { .. }
+            );
+        });
+        found
+    };
+    if tq
+        .select_items
+        .iter()
+        .any(|item| matches!(item, SelectItem::Expr { expr, .. } if unsupported(expr)))
+        || tq
+            .order_by
+            .iter()
+            .any(|c| c.expr.as_ref().is_some_and(unsupported))
+        || tq.where_expr.as_ref().is_some_and(unsupported)
+        || tq
+            .columns
+            .iter()
+            .any(|p| matches!(p, Projection::Window { .. }))
+    {
+        return None;
+    }
+    usize::try_from(keep).ok()
+}
+
+/// Run after ownership filtering. Use the coordinator's stable ordering,
+/// including private sort columns, so ties at the cutoff keep their order.
+fn truncate_scatter_leg_to_topk(
+    result: &mut RuntimeQueryResult,
+    tq: &TableQuery,
+    sort_plan: Option<&ScatterSortPlan>,
+    limit: Option<u64>,
+) {
+    let Some(keep) = scatter_leg_topk_budget(tq, sort_plan, limit) else {
+        return;
+    };
+    if result.result.records.len() <= keep {
+        return;
+    }
+    apply_scatter_order_offset_limit_planned(
+        &mut result.result.records,
+        sort_plan,
+        &tq.order_by,
+        None,
+        Some(keep as u64),
+    );
+    result.result.pre_serialized_json = None;
 }
 
 fn apply_scatter_order_offset_limit_planned(
@@ -37308,15 +37396,18 @@ mod tests {
         cluster_rt_2.shutdown_timeout(Duration::from_secs(2));
     }
 
-    #[test]
-    fn b104b_distributed_order_by_hidden_sort_keys_and_desc_nulls_parity() {
+    fn with_scatter_order_cluster(
+        run: impl FnOnce(
+            Vec<RedDBRuntime>,
+            Vec<Arc<LiveClusterCoordinator>>,
+        ) -> tokio::task::JoinHandle<()>,
+    ) {
         use crate::auth::{AuthConfig, AuthStore};
         use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
         use crate::replication::supervisor::{
             SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
         };
         use crate::replication::FailoverProfile;
-        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n0", "n1", "n2"];
@@ -37470,7 +37561,34 @@ mod tests {
                 ddl.insert("bench_tbl".into(), (create_tbl_sql.into(), "id".into()));
             }
 
-            let rts_bg = rts.clone();
+            run(rts.clone(), coords.clone())
+                .await
+                .expect("scatter test");
+
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn b104b_distributed_order_by_hidden_sort_keys_and_desc_nulls_parity() {
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        with_scatter_order_cluster(|rts_bg, _| {
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 // Seed 36 rows with scrambled scores (and explicit NULLs on ids 34..=36)
@@ -37610,7 +37728,11 @@ mod tests {
                             other => panic!("unexpected id {other:?}"),
                         })
                         .collect();
-                    assert_eq!(&nl_ids[33..36], &[34, 35, 36], "DESC NULLS LAST must place NULLs last");
+                    assert_eq!(
+                        &nl_ids[33..36],
+                        &[34, 35, 36],
+                        "DESC NULLS LAST must place NULLs last"
+                    );
 
                     let nulls_first = QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(
@@ -37627,7 +37749,11 @@ mod tests {
                             other => panic!("unexpected id {other:?}"),
                         })
                         .collect();
-                    assert_eq!(&nf_ids[0..3], &[34, 35, 36], "DESC NULLS FIRST must place NULLs first");
+                    assert_eq!(
+                        &nf_ids[0..3],
+                        &[34, 35, 36],
+                        "DESC NULLS FIRST must place NULLs first"
+                    );
 
                     // 4. Distributed GROUP BY ... ORDER BY SUM(score) DESC NULLS LAST / FIRST!
                     let gb_last = QueryRequestExecutor::new(&rts_bg[node], &reg)
@@ -37640,7 +37766,13 @@ mod tests {
                         .result
                         .records
                         .iter()
-                        .map(|r| r.get("grp").unwrap().display_string().trim_matches('\'').to_string())
+                        .map(|r| {
+                            r.get("grp")
+                                .unwrap()
+                                .display_string()
+                                .trim_matches('\'')
+                                .to_string()
+                        })
                         .collect();
                     assert_eq!(gb_last_grps.len(), 3);
                     assert_eq!(
@@ -37659,7 +37791,13 @@ mod tests {
                         .result
                         .records
                         .iter()
-                        .map(|r| r.get("grp").unwrap().display_string().trim_matches('\'').to_string())
+                        .map(|r| {
+                            r.get("grp")
+                                .unwrap()
+                                .display_string()
+                                .trim_matches('\'')
+                                .to_string()
+                        })
                         .collect();
                     assert_eq!(gb_first_grps.len(), 3);
                     assert_eq!(
@@ -37669,26 +37807,7 @@ mod tests {
                     );
                 }
             })
-            .await
-            .expect("join b104b");
-
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
         });
-        cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
 
     #[test]
@@ -38659,6 +38778,14 @@ mod tests {
                         })
                         .expect("mirror scatter select");
                     assert_eq!(sel.result.records.len(), 18);
+                    let page = coords_bg[0]
+                        .execute_with_read_preference(pref, true, || {
+                            exec(0, "SELECT id FROM b118b_items ORDER BY amount DESC LIMIT 3 OFFSET 2")
+                        })
+                        .expect("mirror scatter page with hidden sort key");
+                    assert_eq!(page.result.columns, ["id"]);
+                    let ids = page.result.records.iter().map(|r| r.get("id").cloned()).collect::<Vec<_>>();
+                    assert_eq!(ids, [16, 15, 14].map(|id| Some(Value::Integer(id))));
 
                     let cnt = coords_bg[0]
                         .execute_with_read_preference(pref, true, || {
@@ -39271,5 +39398,209 @@ mod tests {
             drop(rts);
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn b122_topk_budget_fail_closed_controls() {
+        let parse_tq = |sql: &str| -> TableQuery {
+            match parse_multi(sql).expect("parse sql") {
+                QueryExpr::Table(tq) => tq,
+                other => panic!("expected TableQuery for `{sql}`, got {other:?}"),
+            }
+        };
+
+        // 1. Certified ORDER BY + LIMIT / OFFSET.
+        let mut tq = parse_tq("SELECT id, score FROM t ORDER BY score DESC, id ASC LIMIT 10");
+        let plan = plan_and_inject_scatter_sort_keys(&mut tq, false)
+            .expect("plan")
+            .expect("some plan");
+        assert_eq!(
+            scatter_leg_topk_budget(&tq, Some(&plan), tq.limit),
+            Some(10)
+        );
+
+        let mut tq_off =
+            parse_tq("SELECT id, score FROM t ORDER BY score DESC, id ASC LIMIT 10 OFFSET 40");
+        let plan_off = plan_and_inject_scatter_sort_keys(&mut tq_off, false)
+            .expect("plan")
+            .expect("some plan");
+        assert_eq!(
+            scatter_leg_topk_budget(&tq_off, Some(&plan_off), tq_off.limit),
+            Some(50)
+        );
+
+        // 2. Checked overflow fails closed.
+        let mut tq_ovf = tq.clone();
+        tq_ovf.offset = Some(u64::MAX - 5);
+        assert_eq!(
+            scatter_leg_topk_budget(&tq_ovf, Some(&plan), Some(10)),
+            None
+        );
+
+        // 3. Uncertified sort plan (`None` with non-empty ORDER BY) fails closed.
+        assert_eq!(scatter_leg_topk_budget(&tq, None, tq.limit), None);
+
+        // The parser currently only supports FETCH ... ONLY.
+        assert!(parse_multi("SELECT id FROM t ORDER BY id FETCH FIRST 5 ROWS WITH TIES").is_err());
+
+        // Set operations and windowed or grouped queries cannot be truncated locally.
+        for bad_sql in [
+            "SELECT id FROM t LIMIT 5",
+            "SELECT DISTINCT score FROM t ORDER BY score DESC LIMIT 5",
+            "SELECT DISTINCT ON (score) score FROM t ORDER BY score LIMIT 5",
+            "SELECT grp, COUNT(*) FROM t GROUP BY grp HAVING COUNT(*) > 1 ORDER BY grp LIMIT 5",
+            "SELECT grp, COUNT(*) FROM t GROUP BY grp ORDER BY grp LIMIT 5",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY score DESC) AS rn FROM t ORDER BY score DESC LIMIT 5",
+            "SELECT id, score FROM t ORDER BY score DESC",
+        ] {
+            let mut bad_tq = parse_tq(bad_sql);
+            let bad_plan = plan_and_inject_scatter_sort_keys(&mut bad_tq, false).expect("plan");
+            assert_eq!(
+                scatter_leg_topk_budget(&bad_tq, bad_plan.as_ref(), bad_tq.limit),
+                None,
+                "must fail closed for `{bad_sql}`"
+            );
+        }
+    }
+
+    #[test]
+    fn b122_3n_rf3_scatter_topk_pushdown_parity_and_leg_row_cap() {
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        with_scatter_order_cluster(|rts, coords| {
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let exec = |node: usize, sql: &str| {
+                    QueryRequestExecutor::new(&rts[node], &reg)
+                        .execute(QueryRequest::sql(sql, vec![]))
+                        .unwrap_or_else(|e| panic!("ingress {node}: {sql}: {e}"))
+                };
+
+                // Populate all three owners with repeated scores and explicit NULLs.
+                const ROWS: usize = 240;
+                for id in 1..=ROWS {
+                    let score = if id % 15 == 0 {
+                        "null".into()
+                    } else {
+                        (id % 25).to_string()
+                    };
+                    exec(
+                        id % 3,
+                        &format!(
+                            "INSERT INTO bench_tbl (id, grp, score) VALUES ({id}, 'grp', {score})"
+                        ),
+                    );
+                    exec(
+                        id % 3,
+                        &format!(
+                            r#"INSERT INTO bench_docs DOCUMENT VALUES ({{"id":"d{id}","doc_id":{id},"score":{score}}})"#
+                        ),
+                    );
+                }
+
+                for (coll, id) in [("bench_tbl", "id"), ("bench_docs", "doc_id")] {
+                    let cid = CollectionId::new(coll).expect("collection");
+                    let pairs = |result: &UnifiedResult| {
+                        result
+                            .records
+                            .iter()
+                            .map(|row| {
+                                (
+                                    row.get(id).expect("projected ID").clone(),
+                                    row.get("score").cloned(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let order = format!("ORDER BY score DESC NULLS LAST, {id} ASC");
+                    let query = format!("SELECT {id}, score FROM {coll} {order}");
+                    let hidden = format!("SELECT {id} FROM {coll} {order}");
+                    for sql in [
+                        format!("SELECT {id}, score FROM {coll} ORDER BY score DESC, {id} ASC"),
+                        format!("SELECT {id}, score FROM {coll} ORDER BY score DESC NULLS FIRST, {id} ASC"),
+                        format!("SELECT {id}, score FROM {coll} ORDER BY score ASC NULLS LAST, {id} DESC"),
+                        query.clone(),
+                        hidden.clone(),
+                    ] {
+                        let full = exec(0, &sql);
+                        assert_eq!(full.result.records.len(), ROWS);
+                        let expected = pairs(&full.result);
+                        for (limit, offset) in [(10, 0), (10, 40), (0, 0)] {
+                            let paged = format!("{sql} LIMIT {limit} OFFSET {offset}");
+                            for node in 0..3 {
+                                let page = exec(node, &paged);
+                                assert_eq!(page.result.columns, full.result.columns);
+                                assert_eq!(pairs(&page.result), &expected[offset..offset + limit],
+                                    "node {node}: {paged}");
+                            }
+                        }
+                    }
+
+                    // Check the actual serialized replies before coordinator pagination.
+                    let mut total = 0;
+                    for coord in &coords {
+                        let cuts = coord.owned_range_cuts_now(&cid);
+                        let leg = |sql: &str| {
+                            let reply = coord.handle_forward_query(ClusterForwardRequest {
+                                sql: sql.into(),
+                                collection: coll.into(),
+                                commit_policy: encode_leg_cut_v1("", coll, coord.node_id(), &cuts),
+                                local_only: true,
+                                hop: 1,
+                                ..Default::default()
+                            });
+                            assert!(reply.ok, "{sql}: {}", reply.error);
+                            let (_, _, served, _) =
+                                decode_leg_served_v1(&reply.bookmark).expect("served cut");
+                            assert_eq!(served, cuts);
+                            decode_forward_reply_to_runtime_result(sql, reply)
+                                .expect("decode leg")
+                                .result
+                        };
+                        let owned = leg(&query);
+                        let n = owned.records.len();
+                        total += n;
+                        assert!(
+                            n > 50,
+                            "need more than K owned rows on {} ({coll}): {n}",
+                            coord.node_id()
+                        );
+                        for (offset, k) in [(0, 10), (40, 50)] {
+                            let page = leg(&format!("{query} LIMIT 10 OFFSET {offset}"));
+                            assert_eq!(page.records.len(), k);
+                            assert_eq!(page.columns, owned.columns);
+                            assert_eq!(pairs(&page), &pairs(&owned)[..k]);
+                        }
+                        let private = leg(&format!("{hidden} LIMIT 10"));
+                        assert_eq!(private.records.len(), 10);
+                        assert!(private
+                            .columns
+                            .iter()
+                            .any(|c| c.starts_with("__reddb_sort_key_")));
+
+                        // No secondary key: preserve exact leg order even for ties at K.
+                        let tied = format!("SELECT {id}, score FROM {coll} ORDER BY score DESC");
+                        let all_ties = leg(&tied);
+                        let top_ties = leg(&format!("{tied} LIMIT 10"));
+                        assert_eq!(pairs(&top_ties), &pairs(&all_ties)[..10]);
+
+                        // DISTINCT must retain the original ownership key and every candidate.
+                        if coll == "bench_tbl" {
+                            let distinct =
+                                "SELECT DISTINCT id, score FROM bench_tbl ORDER BY score DESC, id";
+                            assert_eq!(leg(&format!("{distinct} LIMIT 5")).records.len(), n);
+                        }
+                    }
+                    assert_eq!(total, ROWS);
+                    if coll == "bench_tbl" {
+                        let distinct =
+                            "SELECT DISTINCT id, score FROM bench_tbl ORDER BY score DESC, id";
+                        let full = exec(0, distinct);
+                        let page = exec(1, &format!("{distinct} LIMIT 5"));
+                        assert_eq!(pairs(&page.result), &pairs(&full.result)[..5]);
+                    }
+                }
+            })
+        });
     }
 }
