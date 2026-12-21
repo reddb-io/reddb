@@ -44,6 +44,136 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
     LAST_SEGMENT_SCAN_STATS.with(|slot| slot.set(stats));
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn cluster_scatter_read_scoped(table: &str) -> bool {
+    crate::cluster::live_coordinator::is_cluster_scatter_read_scoped(table)
+}
+#[cfg(target_family = "wasm")]
+#[inline]
+fn cluster_scatter_read_scoped(_table: &str) -> bool {
+    false
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn cluster_scatter_read_reset(table: &str) {
+    crate::cluster::live_coordinator::reset_cluster_scatter_read_attempt(table);
+}
+#[cfg(target_family = "wasm")]
+#[inline]
+fn cluster_scatter_read_reset(_table: &str) {}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn cluster_scatter_read_accepts(
+    table: &str,
+    entity: &UnifiedEntity,
+    fallback_schema: Option<&[String]>,
+) -> bool {
+    crate::cluster::live_coordinator::cluster_scatter_read_accepts_entity(
+        table,
+        entity,
+        fallback_schema,
+    )
+}
+#[cfg(target_family = "wasm")]
+#[inline]
+fn cluster_scatter_read_accepts(
+    _table: &str,
+    _entity: &UnifiedEntity,
+    _fallback_schema: Option<&[String]>,
+) -> bool {
+    true
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn cluster_scatter_read_mark_enforced(table: &str) {
+    crate::cluster::live_coordinator::mark_cluster_scatter_read_enforced(table);
+}
+#[cfg(target_family = "wasm")]
+#[inline]
+fn cluster_scatter_read_mark_enforced(_table: &str) {}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn cluster_scatter_read_record_hash_probe(table: &str) {
+    crate::cluster::live_coordinator::record_cluster_scatter_read_hash_probe(table);
+}
+#[cfg(target_family = "wasm")]
+#[inline]
+fn cluster_scatter_read_record_hash_probe(_table: &str) {}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn cluster_scatter_read_record_sorted_probe(table: &str) {
+    crate::cluster::live_coordinator::record_cluster_scatter_read_sorted_probe(table);
+}
+#[cfg(target_family = "wasm")]
+#[inline]
+fn cluster_scatter_read_record_sorted_probe(_table: &str) {}
+
+fn scan_cluster_scatter_owned_records(
+    db: &RedDB,
+    table: &str,
+    offset: usize,
+    limit: usize,
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    let store = db.store();
+    let manager = store
+        .get_collection(table)
+        .ok_or_else(|| RedDBError::NotFound(table.to_string()))?;
+    let mut records =
+        Vec::with_capacity(limit.min(crate::runtime::query_exec::DEFAULT_HIGH_WATER_MARK));
+    if limit == 0 {
+        cluster_scatter_read_mark_enforced(table);
+        return Ok(records);
+    }
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let schema = manager.column_schema();
+    let mut remaining_offset = offset;
+    crate::runtime::function_budget::try_scan_result(
+        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+        |entity| {
+            if !db.entity_visible_at_read(table, entity) {
+                return Ok(true);
+            }
+            let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                store.as_ref(),
+                entity,
+            );
+            if !cluster_scatter_read_accepts(
+                table,
+                hydrated.as_ref(),
+                schema.as_deref().map(Vec::as_slice),
+            ) {
+                return Ok(true);
+            }
+            if let Some(mut record) =
+                super::super::record_search::runtime_table_record_from_entity_ref_with_schema(
+                    &hydrated,
+                    schema.as_ref(),
+                )
+            {
+                crate::runtime::masking::mask_record_in_place(table, &mut record);
+                super::super::record_search::set_source_collection(&mut record, table);
+                if remaining_offset > 0 {
+                    remaining_offset -= 1;
+                    return Ok(true);
+                }
+                records.push(record);
+                if records.len() >= limit {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+    )?;
+    cluster_scatter_read_mark_enforced(table);
+    Ok(records)
+}
+
 #[inline]
 fn cmp_streaming_top_k_key(
     left_val: Option<&Value>,
@@ -220,6 +350,13 @@ fn try_scan_unfiltered_top_k_records(
                     store.as_ref(),
                     entity,
                 );
+                if !cluster_scatter_read_accepts(
+                    table_name,
+                    hydrated.as_ref(),
+                    schema_arc.as_deref().map(Vec::as_slice),
+                ) {
+                    return Ok(true);
+                }
                 let val_cow = super::filter_compiled::resolve_kind(&sort_kind, hydrated.as_ref());
                 if matches!(val_cow.as_deref(), Some(Value::Secret(_))) {
                     saw_secret = true;
@@ -435,13 +572,27 @@ pub(super) fn indexed_table_records(
     mut matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     if limit == 0 {
+        cluster_scatter_read_mark_enforced(table);
         return Ok(Some(Vec::new()));
     }
     let store = db.store();
     let Some(manager) = store.get_collection(table) else {
+        cluster_scatter_read_mark_enforced(table);
         return Ok(Some(Vec::new()));
     };
     let schema = manager.column_schema();
+    let sorted_doc_cols: Option<Vec<String>> = if !columns.is_empty()
+        && !columns
+            .iter()
+            .any(|col| col.eq_ignore_ascii_case("body") || col.contains('.'))
+    {
+        let mut sorted = columns.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        Some(sorted)
+    } else {
+        None
+    };
     let resolver = TableRowMvccReadResolver::current_statement();
     let mut records = Vec::with_capacity(entity_ids.len().min(limit));
     let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
@@ -452,9 +603,18 @@ pub(super) fn indexed_table_records(
         if !db.entity_visible_at_read(table, entity) {
             return Ok(true);
         }
-        let masked_entity = crate::runtime::masking::mask_entity_ref(
+        let hydrated =
+            super::super::impl_timeseries::hydrate_timeseries_entity_ref(store.as_ref(), entity);
+        if !cluster_scatter_read_accepts(
             table,
-            entity,
+            hydrated.as_ref(),
+            schema.as_deref().map(Vec::as_slice),
+        ) {
+            return Ok(true);
+        }
+        let masked_entity = crate::runtime::masking::mask_entity_cow(
+            table,
+            hydrated,
             schema.as_deref().map(Vec::as_slice),
         );
         let entity = masked_entity.as_ref();
@@ -471,9 +631,18 @@ pub(super) fn indexed_table_records(
             }
             (_, true) => super::super::record_search::runtime_table_record_lean_ref(entity),
             (EntityData::Row(row), false) if row.named.is_some() || row.schema.is_some() => {
-                super::super::record_search::runtime_table_record_from_entity_ref_projected(
-                    entity, columns,
-                )
+                sorted_doc_cols
+                    .as_deref()
+                    .and_then(|cols| {
+                        reddb_engine::query::records::runtime_document_record_from_entity_ref_projected(
+                            entity, cols,
+                        )
+                    })
+                    .or_else(|| {
+                        super::super::record_search::runtime_table_record_from_entity_ref_projected(
+                            entity, columns,
+                        )
+                    })
             }
             (_, false) => {
                 // Keep the owned materializer's model-specific behavior.
@@ -598,6 +767,7 @@ pub(super) fn indexed_table_records(
     }
     records.sort_unstable_by_key(|(position, _)| *position);
     records.truncate(limit);
+    cluster_scatter_read_mark_enforced(table);
     Ok(Some(
         records.into_iter().map(|(_, record)| record).collect(),
     ))
@@ -744,6 +914,7 @@ fn execute_geo_candidate_scan(
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hydrate_store = db.store();
+    let schema = manager.column_schema();
     let mut records = Vec::new();
     crate::runtime::function_budget::try_scan(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
@@ -758,10 +929,17 @@ fn execute_geo_candidate_scan(
                 hydrate_store.as_ref(),
                 entity,
             );
+            if !cluster_scatter_read_accepts(
+                table_name,
+                hydrated.as_ref(),
+                schema.as_deref().map(Vec::as_slice),
+            ) {
+                return true;
+            }
             let hydrated = crate::runtime::masking::mask_entity_cow(
                 table_name,
                 hydrated,
-                manager.column_schema().as_deref().map(Vec::as_slice),
+                schema.as_deref().map(Vec::as_slice),
             );
             let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
                 return true;
@@ -824,6 +1002,7 @@ fn execute_geo_candidate_scan(
         records.truncate(limit as usize);
     }
 
+    cluster_scatter_read_mark_enforced(table_name);
     Ok(records)
 }
 
@@ -1335,6 +1514,10 @@ fn execute_runtime_canonical_table_query_inner(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    let scatter_scoped = cluster_scatter_read_scoped(&query.table);
+    if scatter_scoped {
+        cluster_scatter_read_reset(&query.table);
+    }
     let effective_projections = effective_table_projections(query);
     let effective_filter = super::bound_table_filter(db, query);
     let effective_group_by = effective_table_group_by_exprs(query);
@@ -1430,6 +1613,7 @@ fn execute_runtime_canonical_table_query_inner(
                 effective_filter.as_ref(),
             );
             if kept.is_empty() {
+                cluster_scatter_read_mark_enforced(&query.table);
                 return Ok(Vec::new());
             }
         }
@@ -1550,6 +1734,7 @@ fn execute_runtime_canonical_table_query_inner(
     if !requires_runtime_projection {
         if let Some(entity_id) = extract_point_entity_id(&effective_filter) {
             if query.limit == Some(0) || query.offset.unwrap_or(0) > 0 {
+                cluster_scatter_read_mark_enforced(&query.table);
                 return Ok(Vec::new());
             }
             let entity =
@@ -1559,11 +1744,20 @@ fn execute_runtime_canonical_table_query_inner(
                     .store()
                     .get_collection(&query.table)
                     .and_then(|m| m.column_schema());
+                if !cluster_scatter_read_accepts(
+                    &query.table,
+                    &entity,
+                    fallback_schema.as_deref().map(Vec::as_slice),
+                ) {
+                    cluster_scatter_read_mark_enforced(&query.table);
+                    return Ok(Vec::new());
+                }
                 let entity = crate::runtime::masking::mask_entity_owned(
                     &query.table,
                     entity,
                     fallback_schema.as_deref().map(Vec::as_slice),
                 );
+                cluster_scatter_read_mark_enforced(&query.table);
                 return Ok(
                     super::super::record_search::runtime_table_record_lean_in_collection(
                         entity,
@@ -1573,6 +1767,7 @@ fn execute_runtime_canonical_table_query_inner(
                     .collect(),
                 );
             }
+            cluster_scatter_read_mark_enforced(&query.table);
             return Ok(Vec::new());
         }
     }
@@ -1583,6 +1778,7 @@ fn execute_runtime_canonical_table_query_inner(
             super::helpers::extract_entity_ids_in_from_filter(&effective_filter)
         {
             if candidate_ids.is_empty() {
+                cluster_scatter_read_mark_enforced(&query.table);
                 return Ok(Vec::new());
             }
             return execute_table_plan_with_candidates(db, query, Some(&candidate_ids));
@@ -1715,11 +1911,12 @@ fn execute_runtime_canonical_table_query_inner(
         static INDEX_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace = *INDEX_TRACE
             .get_or_init(|| std::env::var("REDDB_INDEX_TRACE").ok().as_deref() == Some("1"));
-        let sorted_lookup_limit = if query.order_by.is_empty() && query.offset.is_none() {
-            query.limit.map(|l| l as usize)
-        } else {
-            None
-        };
+        let sorted_lookup_limit =
+            if query.order_by.is_empty() && query.offset.is_none() && !scatter_scoped {
+                query.limit.map(|l| l as usize)
+            } else {
+                None
+            };
         let (paged_result, paged_order_satisfied) =
             idx_store.paged_btree_lookup_for_query(&query.table, filter, &query.order_by)?;
         let uses_paged_range = paged_result.is_some();
@@ -1736,6 +1933,7 @@ fn execute_runtime_canonical_table_query_inner(
             );
         }
         if let Some(entity_ids) = sorted_res {
+            cluster_scatter_read_record_sorted_probe(&query.table);
             // Even covered projections must fetch the candidate row so MVCC
             // can reject stale or tombstoned index IDs before materialization.
             let mut explicit_cols = extract_select_column_names(&effective_projections);
@@ -1885,6 +2083,7 @@ fn execute_runtime_canonical_table_query_inner(
                             &hash_set,
                             limit,
                         )? {
+                            cluster_scatter_read_record_hash_probe(&query.table);
                             let table_name = query.table.as_str();
                             let table_alias = query.alias.as_deref().unwrap_or(table_name);
                             let schema_arc = db
@@ -2015,9 +2214,11 @@ fn execute_runtime_canonical_table_query_inner(
 
             // Only use multi-index AND when we have ≥2 resident lists (otherwise single-index path below)
             if candidate_lists.len() >= 2 {
+                cluster_scatter_read_record_hash_probe(&query.table);
                 let intersected = idx_store.intersect_candidates(candidate_lists)?;
                 drop(_candidate_metadata);
                 if intersected.is_empty() {
+                    cluster_scatter_read_mark_enforced(&query.table);
                     return Ok(Vec::new());
                 }
 
@@ -2129,6 +2330,7 @@ fn execute_runtime_canonical_table_query_inner(
     ) {
         if let Some((column, value_bytes)) = extract_index_candidate(filter) {
             if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, &column) {
+                cluster_scatter_read_record_hash_probe(&query.table);
                 let generation = idx_store.indexed_mutation_generation_for(&query.table);
                 let entity_ids = idx_store
                     .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
@@ -2143,10 +2345,12 @@ fn execute_runtime_canonical_table_query_inner(
                     && !idx_store.indexed_mutation_active_for(&query.table)
                     && generation == idx_store.indexed_mutation_generation_for(&query.table)
                 {
+                    cluster_scatter_read_mark_enforced(&query.table);
                     return Ok(Vec::new());
                 }
                 if !entity_ids.is_empty() {
                     if query.limit == Some(0) {
+                        cluster_scatter_read_mark_enforced(&query.table);
                         return Ok(Vec::new());
                     }
                     let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
@@ -2313,10 +2517,14 @@ fn execute_runtime_canonical_table_query_inner(
                                 && generation
                                     == idx_store.indexed_mutation_generation_for(&query.table)
                             {
+                                cluster_scatter_read_record_hash_probe(&query.table);
+                                cluster_scatter_read_mark_enforced(&query.table);
                                 return Ok(Vec::new());
                             }
                             if !entity_ids.is_empty() {
+                                cluster_scatter_read_record_hash_probe(&query.table);
                                 if query.limit == Some(0) {
+                                    cluster_scatter_read_mark_enforced(&query.table);
                                     return Ok(Vec::new());
                                 }
                                 let limit =
@@ -2484,6 +2692,7 @@ fn execute_runtime_canonical_table_query_inner(
         && query.expand.is_none()
         && query.sessionize.is_none()
         && !requires_runtime_projection
+        && !scatter_scoped
         && !is_universal_query_source(&query.table)
         && (uses_document_projection
             || effective_filter
@@ -2549,6 +2758,7 @@ fn execute_runtime_canonical_table_query_inner(
             .as_ref()
             .is_some_and(std::collections::HashSet::is_empty)
         {
+            cluster_scatter_read_mark_enforced(&query.table);
             return Ok(Vec::new());
         }
         let table_name = query.table.as_str();
@@ -2574,6 +2784,7 @@ fn execute_runtime_canonical_table_query_inner(
             let bloom_key = extract_bloom_key_for_pk(filter);
             if let Some(ref key) = bloom_key {
                 if !manager.bloom_may_contain_key(key) {
+                    cluster_scatter_read_mark_enforced(&query.table);
                     return Ok(Vec::new());
                 }
             }
@@ -2694,6 +2905,7 @@ fn execute_runtime_canonical_table_query_inner(
             .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
         let use_parallel = !manager.has_backing()
             && !is_document_collection
+            && !scatter_scoped
             && !crate::runtime::function_budget::stored_function_active()
             && !crate::runtime::masking::active_table_has_masking(table_name)
             && !filter_requires_statement_context
@@ -2835,6 +3047,13 @@ fn execute_runtime_canonical_table_query_inner(
                                     hydrate_store.as_ref(),
                                     entity,
                                 );
+                            if !cluster_scatter_read_accepts(
+                                table_name,
+                                hydrated.as_ref(),
+                                schema_arc.as_deref().map(Vec::as_slice),
+                            ) {
+                                return Ok(true);
+                            }
                             let hydrated = crate::runtime::masking::mask_entity_cow(
                                 table_name,
                                 hydrated,
@@ -2896,6 +3115,7 @@ fn execute_runtime_canonical_table_query_inner(
                     segments_pruned: 0,
                 });
             } else if !filter_touches_masked
+                && !scatter_scoped
                 && time_filter.is_none()
                 && tag_series_candidates.is_none()
             {
@@ -2950,6 +3170,13 @@ fn execute_runtime_canonical_table_query_inner(
                             hydrate_store.as_ref(),
                             entity,
                         );
+                        if !cluster_scatter_read_accepts(
+                            table_name,
+                            hydrated.as_ref(),
+                            schema_arc.as_deref().map(Vec::as_slice),
+                        ) {
+                            return Ok(true);
+                        }
                         let hydrated = crate::runtime::masking::mask_entity_cow(
                             table_name,
                             hydrated,
@@ -3040,6 +3267,7 @@ fn execute_runtime_canonical_table_query_inner(
             records.truncate(limit as usize);
         }
 
+        cluster_scatter_read_mark_enforced(table_name);
         return project_added_order_by_columns(
             db,
             records,
@@ -3070,9 +3298,11 @@ fn execute_runtime_canonical_table_query_inner(
         let mut streaming_top_k_ordered = false;
         if pushed_window.is_none() && query.sessionize.is_none() {
             if let Some(manager) = db.store().get_collection(table_name) {
-                if super::document_scan::can_use_borrowed_document_scan(
-                    db, &manager, query, table_name,
-                ) {
+                if !scatter_scoped
+                    && super::document_scan::can_use_borrowed_document_scan(
+                        db, &manager, query, table_name,
+                    )
+                {
                     let mut select_cols = extract_select_column_names(&effective_projections);
                     let _ = append_order_by_columns(&mut select_cols, query);
                     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
@@ -3104,7 +3334,19 @@ fn execute_runtime_canonical_table_query_inner(
             }
         }
         let mut records = match borrowed_doc_records {
-            Some(records) => records,
+            Some(records) => {
+                cluster_scatter_read_mark_enforced(table_name);
+                records
+            }
+            None if scatter_scoped => match pushed_window {
+                Some(limit) => scan_cluster_scatter_owned_records(
+                    db,
+                    table_name,
+                    usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX),
+                    usize::try_from(limit).unwrap_or(usize::MAX),
+                )?,
+                None => scan_cluster_scatter_owned_records(db, table_name, 0, usize::MAX)?,
+            },
             None => match pushed_window {
                 Some(limit) => scan_runtime_table_source_records_window(
                     db,
@@ -3475,6 +3717,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 return Ok(rows);
             }
             // A dangling posting cannot prove coverage. Use the authoritative snapshot.
+            if cluster_scatter_read_scoped(context.table_name) {
+                return scan_cluster_scatter_owned_records(db, context.table_name, 0, usize::MAX);
+            }
             return scan_runtime_table_source_records_limited(db, context.table_name, None);
         }
         // ── FAST PATH 1: Direct entity_id lookup ──
@@ -3492,11 +3737,20 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         .store()
                         .get_collection(&context.query.table)
                         .and_then(|m| m.column_schema());
+                    if !cluster_scatter_read_accepts(
+                        &context.query.table,
+                        &entity,
+                        fallback_schema.as_deref().map(Vec::as_slice),
+                    ) {
+                        cluster_scatter_read_mark_enforced(&context.query.table);
+                        return Ok(Vec::new());
+                    }
                     let entity = crate::runtime::masking::mask_entity_owned(
                         &context.query.table,
                         entity,
                         fallback_schema.as_deref().map(Vec::as_slice),
                     );
+                    cluster_scatter_read_mark_enforced(&context.query.table);
                     return Ok(
                         super::super::record_search::runtime_table_record_lean_in_collection(
                             entity,
@@ -3506,6 +3760,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         .collect(),
                     );
                 }
+                cluster_scatter_read_mark_enforced(&context.query.table);
                 return Ok(Vec::new());
             }
         }
@@ -3587,6 +3842,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 };
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
+                let hydrate_store = db.store();
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
                 let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
@@ -3628,9 +3884,20 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     if !db.entity_visible_at_read(&context.query.table, entity) {
                         return Ok(true);
                     }
-                    let masked_entity = crate::runtime::masking::mask_entity_ref(
-                        table_name,
+                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                        hydrate_store.as_ref(),
                         entity,
+                    );
+                    if !cluster_scatter_read_accepts(
+                        table_name,
+                        hydrated.as_ref(),
+                        schema_arc.as_deref().map(Vec::as_slice),
+                    ) {
+                        return Ok(true);
+                    }
+                    let masked_entity = crate::runtime::masking::mask_entity_cow(
+                        table_name,
+                        hydrated,
                         schema_arc.as_deref().map(Vec::as_slice),
                     );
                     let entity = masked_entity.as_ref();
@@ -3679,6 +3946,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     }
                     Ok(true)
                 })?;
+                cluster_scatter_read_mark_enforced(table_name);
                 return Ok(records);
             }
 
@@ -3690,6 +3958,14 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         } else {
             None
         };
+        if cluster_scatter_read_scoped(context.query.table.as_str()) {
+            return scan_cluster_scatter_owned_records(
+                db,
+                context.query.table.as_str(),
+                0,
+                scan_cap.unwrap_or(usize::MAX),
+            );
+        }
         scan_runtime_table_source_records_limited(db, context.query.table.as_str(), scan_cap)
     }
     fn try_filter_lookup(&self) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
@@ -3717,11 +3993,20 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         .store()
                         .get_collection(&context.query.table)
                         .and_then(|m| m.column_schema());
+                    if !cluster_scatter_read_accepts(
+                        &context.query.table,
+                        &entity,
+                        fallback_schema.as_deref().map(Vec::as_slice),
+                    ) {
+                        cluster_scatter_read_mark_enforced(&context.query.table);
+                        return Ok(Some(Vec::new()));
+                    }
                     let entity = crate::runtime::masking::mask_entity_owned(
                         &context.query.table,
                         entity,
                         fallback_schema.as_deref().map(Vec::as_slice),
                     );
+                    cluster_scatter_read_mark_enforced(&context.query.table);
                     return Ok(Some(
                         super::super::record_search::runtime_table_record_lean_in_collection(
                             entity,
@@ -3731,6 +4016,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         .collect(),
                     ));
                 }
+                cluster_scatter_read_mark_enforced(&context.query.table);
                 return Ok(Some(Vec::new()));
             }
         }
