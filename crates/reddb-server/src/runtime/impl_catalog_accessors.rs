@@ -92,8 +92,24 @@ impl RedDBRuntime {
         // A pressure flush may run synchronously inside INSERT. Never
         // rescan the growing table on every such flush.
         checkpoint_phase(started, "project_sql_tables");
+        let store = self.inner.db.snapshot().store();
+        let metadata_rev_before = store
+            .get_collection("red.storage.metadata")
+            .map(|manager| manager.checkpoint_revisions());
         self.project_sql_tables();
         checkpoint_phase(started, "sql_tables_complete");
+        // `project_sql_tables()` persists disposable RDCC manifests into
+        // `red.storage.metadata` after the data cut so it can bind the newly
+        // sealed primary image. Flush that tiny metadata delta immediately so
+        // `checkpoint()` returns with a clean, truncated WAL and catalog-owned
+        // projection extents (`B-120`).
+        let metadata_rev_after = store
+            .get_collection("red.storage.metadata")
+            .map(|manager| manager.checkpoint_revisions());
+        if metadata_rev_after != metadata_rev_before {
+            checkpoint_phase(started, "publish_sql_table_projections");
+            self.checkpoint_local_metadata_cut(Default::default())?;
+        }
         Ok(())
     }
 
@@ -182,12 +198,21 @@ impl RedDBRuntime {
         self.checkpoint_local_with(Default::default(), None)
     }
 
+    fn checkpoint_local_metadata_cut(
+        &self,
+        deferral: crate::storage::unified::store::ReaderDeferral,
+    ) -> RedDBResult<()> {
+        fn noop() {}
+        self.checkpoint_local_with_options(deferral, None, true, noop as fn())
+    }
+
     pub(super) fn checkpoint_local_with(
         &self,
         deferral: crate::storage::unified::store::ReaderDeferral,
         repack_collection: Option<&str>,
     ) -> RedDBResult<()> {
-        self.checkpoint_local_with_options(deferral, repack_collection, false, || {})
+        fn noop() {}
+        self.checkpoint_local_with_options(deferral, repack_collection, false, noop as fn())
     }
 
     /// `deferral`: see `checkpoint_deferring_read_collections`.
@@ -365,9 +390,18 @@ impl RedDBRuntime {
         // (where `SqlProjection` already fails closed on `backing_revision`
         // drift, avoiding O(N^2) whole-table scans under streaming writes).
         if !is_volume_delta && self.revalidate_sealed_projections() {
-            self.db()
-                .persist_metadata()
-                .map_err(|err| RedDBError::Engine(err.to_string()))?;
+            if self.inner.db.snapshot().is_paged()
+                && store.checkpoint_deferred_collections().is_empty()
+            {
+                // Flush the updated physical metadata in one clean paged cut
+                // so `checkpoint()` never leaves a trailing metadata WAL record
+                // behind after truncating the WAL (`B-120`).
+                self.checkpoint_local_metadata_cut(deferral)?;
+            } else {
+                self.db()
+                    .persist_metadata()
+                    .map_err(|err| RedDBError::Engine(err.to_string()))?;
+            }
         }
         checkpoint_phase(started, "complete");
         Ok(())
@@ -1181,5 +1215,178 @@ pub(super) mod checkpoint_cut_test {
                 "7"
             );
         }
+    }
+
+    #[test]
+    fn b120_checkpoint_after_sql_table_projection_leaves_clean_wal_for_scrub() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b120_projected.rdb");
+        let open = |p: &std::path::Path| {
+            let mut rt = RedDBRuntime::with_options(
+                RedDBOptions::persistent(p.to_owned())
+                    .with_bounded_disk_residency(true)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_durability_mode(crate::api::DurabilityMode::Strict)
+                    .with_auto_checkpoint(0),
+            )
+            .expect("open runtime");
+            rt.stop_background_tasks_for_test();
+            rt
+        };
+        let query =
+            "SELECT COUNT(*) AS n, SUM(total) AS s FROM b120_sales WHERE grp BETWEEN 1 AND 5";
+        let explain = format!("EXPLAIN ANALYZE {query}");
+        let expected_n = (0i64..5_000)
+            .filter(|i| (1..=5).contains(&(i % 16)))
+            .count() as i64;
+        let expected_s: i64 = (0i64..5_000)
+            .filter(|i| (1..=5).contains(&(i % 16)))
+            .map(|i| i % 1009)
+            .sum();
+
+        {
+            let rt = open(&path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt.execute_query(
+                "CREATE TABLE b120_sales (id BIGINT PRIMARY KEY, grp INTEGER, total BIGINT, val TEXT)",
+            )
+            .expect("create table");
+            for base in (0i64..5_000).step_by(500) {
+                let values = (base..(base + 500).min(5_000))
+                    .map(|i| format!("({i}, {}, {}, 'row-{i}')", i % 16, i % 1009))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO b120_sales (id, grp, total, val) VALUES {values}"
+                ))
+                .expect("insert rows");
+            }
+            // Single `checkpoint()` (no `graceful_shutdown`!) must build the
+            // RDCC projection AND flush `red.storage.metadata` so the WAL is
+            // completely clean immediately on return.
+            rt.checkpoint().expect("checkpoint projected table");
+            // A consecutive unchanged `checkpoint()` in the same session must
+            // NOT trigger a redundant follow-up metadata cut.
+            let before_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
+            rt.checkpoint().expect("unchanged follow-up checkpoint");
+            let after_noop = rt.db().store().volume_delta_telemetry().checkpoints_total;
+            assert_eq!(
+                after_noop,
+                before_noop + 1,
+                "already-projected table must not run a redundant follow-up cut"
+            );
+
+            let plan_row = rt
+                .execute_query(&explain)
+                .expect("explain before drop")
+                .result;
+            assert_eq!(
+                plan_row.records[0].get("table_scan"),
+                Some(&reddb_types::Value::text("columnar")),
+                "expected columnar projection to remain active after checkpoint"
+            );
+            let agg = rt.execute_query(query).expect("agg before drop").result;
+            assert_eq!(
+                agg.records[0].get("n"),
+                Some(&reddb_types::Value::Integer(expected_n))
+            );
+            assert_eq!(
+                agg.records[0].get("s"),
+                Some(&reddb_types::Value::Integer(expected_s))
+            );
+        }
+
+        // Immediate offline scrub right after `checkpoint(); drop(rt);` must
+        // pass with 0 pending WAL records and 0 unclassified pages.
+        let scrub = crate::storage::compact::scrub_paged(&path)
+            .expect("scrub_paged immediately after checkpoint()");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "unexpected scrub findings: {:?}",
+            scrub.trees.findings
+        );
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
+
+        // Cold reopen must preserve the columnar projection and exact results,
+        // and a post-reopen `checkpoint()` must likewise leave a clean WAL for
+        // immediate offline `scrub_paged`.
+        {
+            let rt = open(&path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let plan_row = rt
+                .execute_query(&explain)
+                .expect("explain after reopen")
+                .result;
+            assert_eq!(
+                plan_row.records[0].get("table_scan"),
+                Some(&reddb_types::Value::text("columnar")),
+                "expected columnar projection to survive reopen"
+            );
+            let agg = rt.execute_query(query).expect("agg after reopen").result;
+            assert_eq!(
+                agg.records[0].get("n"),
+                Some(&reddb_types::Value::Integer(expected_n))
+            );
+            assert_eq!(
+                agg.records[0].get("s"),
+                Some(&reddb_types::Value::Integer(expected_s))
+            );
+            rt.checkpoint().expect("post-reopen checkpoint");
+            let before_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
+            rt.checkpoint()
+                .expect("second post-reopen no-op checkpoint");
+            let after_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
+            assert_eq!(
+                after_cp,
+                before_cp + 1,
+                "unchanged post-reopen table must not run a redundant follow-up cut"
+            );
+        }
+
+        let scrub_after =
+            crate::storage::compact::scrub_paged(&path).expect("scrub after reopen checkpoint");
+        assert!(scrub_after.trees.findings.is_empty());
+        assert!(scrub_after.assets_verified);
+        assert_eq!(scrub_after.unclassified_pages, 0);
+    }
+
+    #[test]
+    fn b120_small_table_checkpoint_skips_extra_projection_cut_and_scrubs_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b120_small.rdb");
+        {
+            let mut rt = RedDBRuntime::with_options(
+                RedDBOptions::persistent(path.clone())
+                    .with_bounded_disk_residency(true)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_durability_mode(crate::api::DurabilityMode::Strict)
+                    .with_auto_checkpoint(0),
+            )
+            .expect("open runtime");
+            rt.stop_background_tasks_for_test();
+            rt.execute_query("CREATE TABLE b120_tiny (id BIGINT PRIMARY KEY, val INTEGER)")
+                .expect("create tiny table");
+            for i in 0..100 {
+                rt.execute_query(&format!(
+                    "INSERT INTO b120_tiny (id, val) VALUES ({i}, {i})"
+                ))
+                .expect("insert tiny");
+            }
+            let before_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
+            rt.checkpoint().expect("checkpoint tiny table");
+            let after_cp = rt.db().store().volume_delta_telemetry().checkpoints_total;
+            assert_eq!(
+                after_cp,
+                before_cp + 1,
+                "unprojected <4096-row table must perform exactly one checkpoint cut"
+            );
+        }
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub tiny table");
+        assert!(scrub.trees.findings.is_empty());
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
     }
 }
