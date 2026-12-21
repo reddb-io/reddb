@@ -228,6 +228,390 @@ impl Ord for StreamingTopKEntry {
     }
 }
 
+/// Lazy 256-row physical-block Top-K acceleration for filtered `ORDER BY <time_column> DESC LIMIT K`
+/// queries on backed Hypertables (`B-79b`).
+///
+/// - Inspects all dirty overlay rows first so recent/uncheckpointed writes are never missed.
+/// - Walks physical 256-row blocks newest-to-oldest, skipping blocks only on strict `max_ts < kth_ts`
+///   and stopping early only on strict `prefix_max_ts < kth_ts` (ties `==` are always examined).
+/// - Retains every matching candidate with `ts >= kth_ts` in ascending physical `EntityId` order
+///   so the caller's canonical `ORDER BY` + `OFFSET` + `LIMIT` delivers bit-exact SQL tie-breaking.
+#[allow(clippy::too_many_arguments)]
+fn try_scan_hypertable_filtered_top_k_records(
+    db: &RedDB,
+    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    spec: &crate::storage::timeseries::HypertableSpec,
+    query: &TableQuery,
+    table_name: &str,
+    table_alias: &str,
+    effective_projections: &[Projection],
+    select_cols: &[String],
+    schema_col_indices: Option<&[(usize, usize)]>,
+    lean_select_star: bool,
+    compiled: Option<&super::filter_compiled::CompiledEntityFilter>,
+    residual_filter: Option<&Filter>,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    explicit_limit: Option<u64>,
+    scatter_scoped: bool,
+    filter_touches_masked: bool,
+    has_tag_series_candidates: bool,
+    entity_count: usize,
+) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashSet};
+
+    if query.order_by.is_empty()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || query.sessionize.is_some()
+        || scatter_scoped
+        || filter_touches_masked
+        || has_tag_series_candidates
+        || crate::runtime::function_budget::stored_function_active()
+        || crate::runtime::masking::active_table_has_masking(table_name)
+        || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
+    {
+        return Ok(None);
+    }
+    let Some(limit) = explicit_limit else {
+        return Ok(None);
+    };
+    let offset = query.offset.unwrap_or(0);
+    let Some(top_k) = offset
+        .checked_add(limit)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
+    if top_k == 0 || top_k > 4096 || entity_count <= top_k.saturating_mul(4) {
+        return Ok(None);
+    }
+    if snapshot.is_some_and(|ctx| ctx.branch.is_some() || ctx.serializable_reader.is_some()) {
+        return Ok(None);
+    }
+    if let Some(contract) = db.collection_contract(table_name) {
+        if contract.retention_duration_ms.is_some()
+            || contract.declared_model == crate::catalog::CollectionModel::Document
+        {
+            return Ok(None);
+        }
+    }
+
+    let first_clause = &query.order_by[0];
+    // In `ordering.rs`, `nulls_first` is applied before reversing for DESC:
+    // NULLs sort first in the final output iff `ascending == nulls_first`.
+    let effective_nulls_first = first_clause.ascending == first_clause.nulls_first;
+    if first_clause.expr.is_some() || first_clause.ascending || effective_nulls_first {
+        return Ok(None);
+    }
+    let order_col = match &first_clause.field {
+        FieldRef::TableColumn { table, column }
+            if (table.is_empty() || table == table_name || table == table_alias)
+                && column == &spec.time_column =>
+        {
+            column.as_str()
+        }
+        _ => return Ok(None),
+    };
+    let aliases_order_col = effective_projections.iter().any(|proj| match proj {
+        Projection::Alias(_, alias) => alias == order_col,
+        Projection::Field(_, Some(alias)) => alias == order_col,
+        _ => false,
+    });
+    if aliases_order_col {
+        return Ok(None);
+    }
+
+    crate::runtime::materialization_limit::guard(db, "sort", top_k)?;
+    let window_opt = residual_filter
+        .and_then(|f| ht_cache::necessary_i64_time_window(f, &spec.time_column, table_alias));
+    let hydrate_store = db.store();
+
+    let materialize = |entity: &crate::storage::UnifiedEntity| -> Option<UnifiedRecord> {
+        let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+            hydrate_store.as_ref(),
+            entity,
+        );
+        if !select_cols.is_empty() {
+            if let Some(idx_map) = schema_col_indices {
+                super::super::record_search::runtime_table_record_with_col_indices(
+                    &hydrated,
+                    select_cols,
+                    idx_map,
+                )
+                .or_else(|| {
+                    super::super::record_search::runtime_table_record_from_entity_ref_projected(
+                        &hydrated,
+                        select_cols,
+                    )
+                })
+                .or_else(|| {
+                    runtime_table_record_from_entity_projected(
+                        hydrated.as_ref().clone(),
+                        select_cols,
+                    )
+                })
+            } else {
+                super::super::record_search::runtime_table_record_from_entity_ref_projected(
+                    &hydrated,
+                    select_cols,
+                )
+                .or_else(|| {
+                    runtime_table_record_from_entity_projected(
+                        hydrated.as_ref().clone(),
+                        select_cols,
+                    )
+                })
+            }
+        } else if lean_select_star {
+            super::super::record_search::runtime_table_record_lean_in_collection(
+                hydrated.as_ref().clone(),
+                &query.table,
+            )
+        } else {
+            runtime_table_record_from_entity(hydrated.as_ref().clone())
+        }
+    };
+
+    let mut cb_err: Option<RedDBError> = None;
+    let outcome = manager.try_with_pinned_backing(|view| {
+        let Some(fence) =
+            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?
+        else {
+            return Ok(None);
+        };
+        if fence.is_top_k_auto_disabled() || fence.blocks.len() < 4 {
+            return Ok(None);
+        }
+
+        let mut top_ts: BinaryHeap<Reverse<i64>> = BinaryHeap::with_capacity(top_k + 1);
+        let mut candidates: Vec<(i64, crate::storage::EntityId, UnifiedRecord)> =
+            Vec::with_capacity(top_k.saturating_mul(2));
+        fn push_match(
+            top_ts: &mut BinaryHeap<Reverse<i64>>,
+            candidates: &mut Vec<(i64, crate::storage::EntityId, UnifiedRecord)>,
+            top_k: usize,
+            ts: i64,
+            id: crate::storage::EntityId,
+            rec: UnifiedRecord,
+        ) {
+            if top_ts.len() < top_k {
+                top_ts.push(Reverse(ts));
+                candidates.push((ts, id, rec));
+            } else if let Some(&Reverse(kth)) = top_ts.peek() {
+                if ts > kth {
+                    top_ts.pop();
+                    top_ts.push(Reverse(ts));
+                    candidates.push((ts, id, rec));
+                    if candidates.len() > top_k.saturating_mul(8) {
+                        if let Some(&Reverse(new_kth)) = top_ts.peek() {
+                            candidates.retain(|(c_ts, _, _)| *c_ts >= new_kth);
+                        }
+                    }
+                } else if ts == kth {
+                    // Retain every tie at the k-th timestamp for exact canonical tie-breaking.
+                    candidates.push((ts, id, rec));
+                }
+            }
+        }
+
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        let mut seen = 0u32;
+
+        // 1. Always inspect dirty resident overlay rows FIRST so uncheckpointed writes
+        //    and shadowed rows are 100% reflected before any base-block occlusion.
+        let resident_ids = view.resident_identities();
+        let mut resident_set: HashSet<crate::storage::EntityId> =
+            HashSet::with_capacity(resident_ids.len());
+        let mut aborted_to_canonical = false;
+        for &rid in &resident_ids {
+            resident_set.insert(rid);
+            let mut resident_ok = true;
+            view.visit_resident(rid, usize::MAX, |entity| {
+                seen = seen.wrapping_add(1);
+                if cancel.is_active() && (seen & 255) == 0 {
+                    if let Err(err) = cancel.check() {
+                        cb_err = Some(err);
+                        resident_ok = false;
+                        return false;
+                    }
+                }
+                if let Err(err) = crate::runtime::query_budget::charge(1) {
+                    cb_err = Some(err);
+                    resident_ok = false;
+                    return false;
+                }
+                if !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
+                    || !db.entity_visible_at_read(&query.table, entity)
+                {
+                    return true;
+                }
+                let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                    hydrate_store.as_ref(),
+                    entity,
+                );
+                let matched = match optional_compiled_entity_filter_matches(
+                    db,
+                    compiled,
+                    &hydrated,
+                    residual_filter,
+                    table_name,
+                    table_alias,
+                ) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        cb_err = Some(err);
+                        resident_ok = false;
+                        return false;
+                    }
+                };
+                if !matched {
+                    return true;
+                }
+                let Some(ts) = ht_cache::extract_exact_i64_timestamp(&hydrated, &spec.time_column)
+                else {
+                    aborted_to_canonical = true;
+                    resident_ok = false;
+                    return false;
+                };
+                if let Some(rec) = materialize(entity) {
+                    push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
+                }
+                true
+            })?;
+            if !resident_ok {
+                return Ok(None);
+            }
+        }
+
+        // 2. Walk physical blocks newest-to-oldest with strict `<` occlusion & prefix early-stop.
+        let total_blocks = fence.blocks.len();
+        let mut blocks_skipped = 0usize;
+        let mut early_stopped = false;
+        if window_opt == Some(None) {
+            blocks_skipped = total_blocks;
+            early_stopped = true;
+        } else {
+            for (idx, block) in fence.blocks.iter().enumerate().rev() {
+                if let Some(Some((wlo, whi))) = window_opt {
+                    if block.max_ts < wlo || block.min_ts > whi {
+                        blocks_skipped += 1;
+                        continue;
+                    }
+                }
+                if top_ts.len() == top_k {
+                    if let Some(&Reverse(kth)) = top_ts.peek() {
+                        if block.max_ts < kth && block.prefix_max_ts < kth {
+                            blocks_skipped += idx + 1;
+                            early_stopped = true;
+                            break;
+                        }
+                        if block.max_ts < kth {
+                            blocks_skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+                let Some(mut cursor) = view.source().cursor_from_id(block.first_id.raw()) else {
+                    return Ok(None);
+                };
+                while let Some(id) = cursor.peek_id()? {
+                    if id > block.last_id {
+                        break;
+                    }
+                    if view.is_removed(id) || resident_set.contains(&id) {
+                        cursor.skip_record()?;
+                        continue;
+                    }
+                    let Some(record) = cursor.next_record(usize::MAX)? else {
+                        break;
+                    };
+                    seen = seen.wrapping_add(1);
+                    if cancel.is_active() && (seen & 255) == 0 {
+                        if let Err(err) = cancel.check() {
+                            cb_err = Some(err);
+                            return Ok(None);
+                        }
+                    }
+                    if let Err(err) = crate::runtime::query_budget::charge(1) {
+                        cb_err = Some(err);
+                        return Ok(None);
+                    }
+                    let entity = view.decode_base_record(&record, usize::MAX)?;
+                    if !crate::storage::unified::SegmentManager::scan_entity_visible(
+                        snapshot, &entity,
+                    ) || !db.entity_visible_at_read(&query.table, &entity)
+                    {
+                        continue;
+                    }
+                    let Some(ts) =
+                        ht_cache::extract_exact_i64_timestamp(&entity, &spec.time_column)
+                    else {
+                        aborted_to_canonical = true;
+                        break;
+                    };
+                    if top_ts.len() == top_k {
+                        if let Some(&Reverse(kth)) = top_ts.peek() {
+                            if ts < kth {
+                                continue;
+                            }
+                        }
+                    }
+                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                        hydrate_store.as_ref(),
+                        &entity,
+                    );
+                    let matched = match optional_compiled_entity_filter_matches(
+                        db,
+                        compiled,
+                        &hydrated,
+                        residual_filter,
+                        table_name,
+                        table_alias,
+                    ) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            cb_err = Some(err);
+                            return Ok(None);
+                        }
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    if let Some(rec) = materialize(&entity) {
+                        push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
+                    }
+                }
+                if aborted_to_canonical {
+                    return Ok(None);
+                }
+            }
+        }
+
+        if top_ts.len() == top_k {
+            fence.record_top_k_selectivity(blocks_skipped);
+        }
+        ht_cache::note_topk_run(total_blocks, blocks_skipped, early_stopped);
+
+        if top_ts.len() == top_k {
+            if let Some(&Reverse(kth)) = top_ts.peek() {
+                candidates.retain(|(c_ts, _, _)| *c_ts >= kth);
+            }
+        }
+        // Sort surviving candidates by physical EntityId ascending so ties without a
+        // secondary ORDER BY key match the canonical forward scan order identically.
+        candidates.sort_by_key(|(_, id, _)| *id);
+        let result: Vec<UnifiedRecord> = candidates.into_iter().map(|(_, _, rec)| rec).collect();
+        Ok(Some(result))
+    });
+
+    if let Some(err) = cb_err {
+        return Err(err);
+    }
+    Ok(outcome?.flatten())
+}
+
 /// Streaming bounded-heap Top-K for unfiltered single-column `ORDER BY col ASC|DESC LIMIT k`
 /// queries (`B-51`), avoiding materializing the entire collection into `Vec<UnifiedRecord>`.
 ///
@@ -2924,10 +3308,42 @@ fn execute_runtime_canonical_table_query_inner(
             .has_backing()
             .then(|| db.hypertables().get(table_name))
             .flatten();
-        let time_filter = hypertable
-            .as_ref()
-            .and_then(|spec| super::helpers::sealed_time_filter(spec, query, filter));
-        if use_parallel {
+        let time_filter = hypertable.as_ref().and_then(|spec| {
+            super::super::impl_timeseries::hypertable_block_cache::pruning_time_filter_for_query(
+                spec, query, filter,
+            )
+        });
+        let mut hypertable_topk_handled = false;
+        if let Some(spec) = hypertable.as_ref() {
+            if let Some(topk_records) = try_scan_hypertable_filtered_top_k_records(
+                db,
+                &manager,
+                spec,
+                query,
+                table_name,
+                table_alias,
+                &effective_projections,
+                &select_cols,
+                schema_col_indices.as_deref(),
+                lean_select_star,
+                compiled.as_ref(),
+                residual_filter.as_ref(),
+                snapshot.as_ref(),
+                explicit_limit,
+                scatter_scoped,
+                filter_touches_masked,
+                tag_series_candidates.is_some(),
+                entity_count,
+            )? {
+                records = topk_records;
+                hypertable_topk_handled = true;
+            }
+        }
+        if hypertable_topk_handled {
+            // `records` already contains all exact Top-K candidates (including all ties
+            // at the k-th timestamp) in ascending physical EntityId order; lines below
+            // apply canonical ORDER BY + OFFSET + LIMIT.
+        } else if use_parallel {
             let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
             cancel.check()?;
             let cancel_counter = std::sync::atomic::AtomicU64::new(0);
@@ -3848,7 +4264,11 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     .then(|| db.hypertables().get(table_name))
                     .flatten();
                 let time_filter = hypertable.as_ref().and_then(|spec| {
-                    super::helpers::sealed_time_filter(spec, context.query, filter)
+                    super::super::impl_timeseries::hypertable_block_cache::pruning_time_filter_for_query(
+                        spec,
+                        context.query,
+                        filter,
+                    )
                 });
                 let filter_touches_masked =
                     crate::runtime::masking::filter_references_masked_column(
