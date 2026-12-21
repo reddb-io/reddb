@@ -834,3 +834,73 @@ podAntiAffinity:
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/*
+Composable affinity renderer (`B-110b`):
+Combines nodeAffinity (from `placement.allowedHostnames`, `<role>.allowedHostnames`,
+`<role>.nodeAffinity`, and/or `<role>.affinity.nodeAffinity`) WITH the role's
+default required `podAntiAffinity` unless the caller explicitly specifies
+`<role>.affinity.podAntiAffinity` or sets `podAntiAffinityPreset: none`.
+
+Usage:
+  {{ include "reddb.composeAffinity" (dict "root" . "roleValues" .Values.cluster "defaultAntiAffinity" (include "reddb.cluster.defaultAffinity" .)) }}
+*/}}
+{{- define "reddb.composeAffinity" -}}
+{{- $root := .root -}}
+{{- $roleValues := .roleValues -}}
+{{- $defaultAntiYaml := trim (default "" .defaultAntiAffinity) -}}
+{{- $userAffinity := default (dict) $roleValues.affinity -}}
+{{- $globalHosts := list -}}
+{{- if and $root.Values.placement $root.Values.placement.allowedHostnames -}}
+{{- $globalHosts = $root.Values.placement.allowedHostnames -}}
+{{- end -}}
+{{- $roleHosts := default (list) $roleValues.allowedHostnames -}}
+{{- $effectiveHosts := ternary $roleHosts $globalHosts (gt (len $roleHosts) 0) -}}
+{{- $explicitNodeAffinity := dict -}}
+{{- if and $roleValues.nodeAffinity (gt (len $roleValues.nodeAffinity) 0) -}}
+{{- $explicitNodeAffinity = deepCopy $roleValues.nodeAffinity -}}
+{{- else if hasKey $userAffinity "nodeAffinity" -}}
+{{- $explicitNodeAffinity = deepCopy $userAffinity.nodeAffinity -}}
+{{- end -}}
+{{- $composedNodeAffinity := dict -}}
+{{- if gt (len $effectiveHosts) 0 -}}
+{{- $hostExpr := dict "key" "kubernetes.io/hostname" "operator" "In" "values" $effectiveHosts -}}
+{{- $composedNodeAffinity = deepCopy $explicitNodeAffinity -}}
+{{- $req := default (dict) (index $composedNodeAffinity "requiredDuringSchedulingIgnoredDuringExecution") -}}
+{{- $terms := default (list) (index $req "nodeSelectorTerms") -}}
+{{- if gt (len $terms) 0 -}}
+{{- $mergedTerms := list -}}
+{{- range $t := $terms -}}
+{{- $termCopy := deepCopy $t -}}
+{{- $exprs := default (list) (index $termCopy "matchExpressions") -}}
+{{- $exprs = append $exprs $hostExpr -}}
+{{- $_ := set $termCopy "matchExpressions" $exprs -}}
+{{- $mergedTerms = append $mergedTerms $termCopy -}}
+{{- end -}}
+{{- $_ := set $req "nodeSelectorTerms" $mergedTerms -}}
+{{- else -}}
+{{- $_ := set $req "nodeSelectorTerms" (list (dict "matchExpressions" (list $hostExpr))) -}}
+{{- end -}}
+{{- $_ := set $composedNodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" $req -}}
+{{- else if gt (len $explicitNodeAffinity) 0 -}}
+{{- $composedNodeAffinity = $explicitNodeAffinity -}}
+{{- end -}}
+{{- $result := dict -}}
+{{- if gt (len $composedNodeAffinity) 0 -}}
+{{- $_ := set $result "nodeAffinity" $composedNodeAffinity -}}
+{{- end -}}
+{{- if hasKey $userAffinity "podAffinity" -}}
+{{- $_ := set $result "podAffinity" $userAffinity.podAffinity -}}
+{{- end -}}
+{{- if hasKey $userAffinity "podAntiAffinity" -}}
+{{- $_ := set $result "podAntiAffinity" $userAffinity.podAntiAffinity -}}
+{{- else if $defaultAntiYaml -}}
+{{- $parsedAnti := fromYaml $defaultAntiYaml -}}
+{{- if and $parsedAnti (hasKey $parsedAnti "podAntiAffinity") -}}
+{{- $_ := set $result "podAntiAffinity" $parsedAnti.podAntiAffinity -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (len $result) 0 -}}
+{{ toYaml $result }}
+{{- end -}}
+{{- end -}}

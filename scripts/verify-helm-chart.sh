@@ -72,6 +72,15 @@ helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set pgWire.enabled=true \
   --set storage.memoryBudget=1536MiB >"${TMP}/cluster-pgwire.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set 'placement.allowedHostnames={worker-03,worker-06,worker-07}' >"${TMP}/cluster-pinned.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/primary-replica-values.yaml" \
+  --set 'primary.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=reddb.io/pool' \
+  --set 'primary.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=In' \
+  --set 'primary.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]=db' \
+  --set 'replica.allowedHostnames={worker-03,worker-06,worker-07}' >"${TMP}/primary-replica-pinned.yaml"
 
 # --- Core topology assertions -------------------------------------------------
 assert_grep 'value: "embedded"' "${TMP}/standalone.yaml"
@@ -295,6 +304,45 @@ check_k8s_docs("helm:standalone", tmp_dir / "standalone.yaml")
 check_k8s_docs("helm:serverless", tmp_dir / "serverless.yaml")
 check_k8s_docs("helm:primary-replica", tmp_dir / "primary-replica.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
 check_k8s_docs("helm:cluster", tmp_dir / "cluster.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
+
+# Validate composable placement.allowedHostnames / affinity.nodeAffinity + required podAntiAffinity (`B-110b`)
+def check_composable_affinity(label: str, path: pathlib.Path, expected_exprs_by_component: dict[str, tuple[str, list[str]]]):
+    docs = [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+    seen = set()
+    for doc in docs:
+        if doc.get("kind") != "StatefulSet":
+            continue
+        comp = (doc.get("metadata", {}).get("labels") or {}).get("app.kubernetes.io/component")
+        if comp not in expected_exprs_by_component:
+            continue
+        seen.add(comp)
+        affinity = ((doc.get("spec") or {}).get("template", {}).get("spec") or {}).get("affinity") or {}
+        anti_req = (affinity.get("podAntiAffinity") or {}).get("requiredDuringSchedulingIgnoredDuringExecution") or []
+        assert anti_req, f"{label} ({comp}): required podAntiAffinity was dropped when nodeAffinity/allowedHostnames was set!"
+        node_terms = ((affinity.get("nodeAffinity") or {}).get("requiredDuringSchedulingIgnoredDuringExecution") or {}).get("nodeSelectorTerms") or []
+        assert node_terms, f"{label} ({comp}): missing required nodeAffinity terms"
+        exp_key, exp_vals = expected_exprs_by_component[comp]
+        matched = False
+        for term in node_terms:
+            for expr in term.get("matchExpressions") or []:
+                if expr.get("key") == exp_key and expr.get("operator") == "In" and expr.get("values") == exp_vals:
+                    matched = True
+        assert matched, f"{label} ({comp}): expected nodeAffinity {exp_key} In {exp_vals}, got {node_terms}"
+    assert seen == set(expected_exprs_by_component.keys()), f"{label}: missing StatefulSet components {set(expected_exprs_by_component) - seen}"
+
+check_composable_affinity(
+    "helm:cluster-pinned",
+    tmp_dir / "cluster-pinned.yaml",
+    {"cluster": ("kubernetes.io/hostname", ["worker-03", "worker-06", "worker-07"])},
+)
+check_composable_affinity(
+    "helm:primary-replica-pinned",
+    tmp_dir / "primary-replica-pinned.yaml",
+    {
+        "primary": ("reddb.io/pool", ["db"]),
+        "replica": ("kubernetes.io/hostname", ["worker-03", "worker-06", "worker-07"]),
+    },
+)
 
 # Validate curated plain Kubernetes examples for all 4 modes + legacy reference
 check_k8s_docs("examples:standalone", examples_dir / "standalone" / "manifest.yaml", expect_kind="StatefulSet")

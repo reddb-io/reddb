@@ -287,6 +287,16 @@ securityContext:
     drop: ["ALL"]
 
 # -----------------------------------------------------------------------------
+# Placement & scheduling (composable with required podAntiAffinity)
+# -----------------------------------------------------------------------------
+placement:
+  # Optional node hostname allowlist applied across all RedDB pods in this
+  # release (e.g. ["worker-03", "worker-06", "worker-07"]). Renders a required
+  # kubernetes.io/hostname In nodeAffinity term and composes WITH the default
+  # required podAntiAffinity instead of replacing it.
+  allowedHostnames: []
+
+# -----------------------------------------------------------------------------
 # Primary node
 #   - In `standalone` / `serverless` mode this is the only StatefulSet rendered.
 #   - In `primary-replica` mode this is the single writer.
@@ -334,9 +344,15 @@ primary:
 
   nodeSelector: {}
   tolerations: []
+  # Optional per-role hostname allowlist (overrides placement.allowedHostnames when non-empty).
+  allowedHostnames: []
+  # Optional explicit nodeAffinity block — composes with default required podAntiAffinity.
+  nodeAffinity: {}
   # In primary-replica mode, defaults to required 1-pod-per-node anti-affinity
   # against all RedDB pods in this release ("hard" | "soft" | "none").
   podAntiAffinityPreset: hard
+  # Custom affinity block. Setting affinity.nodeAffinity without podAntiAffinity
+  # automatically preserves the default podAntiAffinity preset.
   affinity: {}
   topologySpreadConstraints: []
   priorityClassName: ""
@@ -382,6 +398,10 @@ replica:
 
   nodeSelector: {}
   tolerations: []
+  # Optional per-role hostname allowlist (overrides placement.allowedHostnames when non-empty).
+  allowedHostnames: []
+  # Optional explicit nodeAffinity block — composes with default required podAntiAffinity.
+  nodeAffinity: {}
   # Required 1-pod-per-node anti-affinity by default ("hard" | "soft" | "none").
   # Set to "soft" or "none" for single-node local dev clusters (e.g. kind/minikube).
   podAntiAffinityPreset: hard
@@ -443,6 +463,10 @@ cluster:
 
   nodeSelector: {}
   tolerations: []
+  # Optional per-role hostname allowlist (overrides placement.allowedHostnames when non-empty).
+  allowedHostnames: []
+  # Optional explicit nodeAffinity block — composes with default required podAntiAffinity.
+  nodeAffinity: {}
   # Required 1-pod-per-node anti-affinity by default ("hard" | "soft" | "none").
   # Set to "soft" or "none" for single-node local dev clusters (e.g. kind/minikube).
   podAntiAffinityPreset: hard
