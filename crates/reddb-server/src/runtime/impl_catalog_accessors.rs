@@ -534,6 +534,7 @@ impl RedDBRuntime {
         use reddb_rql::ast::PolicyAction;
 
         self.check_collection_privilege(PolicyAction::Select, collection)?;
+        let _masking_guard = super::masking::ActiveMaskingGuard::enter(self);
         let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(collection)
@@ -562,6 +563,17 @@ impl RedDBRuntime {
         )?;
         let end = total.min(offset.saturating_add(limit));
         let next = (end < total).then_some(ScanCursor { offset: end });
+        let schema = manager.column_schema();
+        let items = items
+            .into_iter()
+            .map(|entity| {
+                super::masking::mask_entity_owned(
+                    collection,
+                    entity,
+                    schema.as_deref().map(Vec::as_slice),
+                )
+            })
+            .collect();
 
         Ok(ScanPage {
             collection: collection.to_string(),
@@ -586,6 +598,8 @@ impl RedDBRuntime {
         action: reddb_rql::ast::PolicyAction,
     ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
         self.check_collection_privilege(action, collection)?;
+        let mask_output = action == reddb_rql::ast::PolicyAction::Select;
+        let _masking_guard = mask_output.then(|| super::masking::ActiveMaskingGuard::enter(self));
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(None);
@@ -615,10 +629,22 @@ impl RedDBRuntime {
             })?;
         }
         manager.restore_owned_row_schemas(entity.iter_mut());
-        Ok(entity.filter(|entity| {
+        let entity = entity.filter(|entity| {
             crate::runtime::rls_injection::entity_passes_rls_action(
                 self, collection, action, entity,
             )
+        });
+        let schema = manager.column_schema();
+        Ok(entity.map(|entity| {
+            if mask_output {
+                super::masking::mask_entity_owned(
+                    collection,
+                    entity,
+                    schema.as_deref().map(Vec::as_slice),
+                )
+            } else {
+                entity
+            }
         }))
     }
 
@@ -977,6 +1003,129 @@ mod security_boundary_tests {
             assert_eq!(documents.total, 1);
             assert_eq!(documents.items.len(), 1);
         });
+    }
+
+    #[test]
+    fn b128_http_collection_reads_mask_fields_and_honor_unmask() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::server::RedDBServer;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        fn request(server: &RedDBServer, token: &str, path: &str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP test listener");
+            let address = listener.local_addr().expect("HTTP test address");
+            let server = server.clone();
+            let task = std::thread::spawn(move || server.serve_one_on(listener));
+            let mut client = TcpStream::connect(address).expect("connect to HTTP test listener");
+            let wire = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            client
+                .write_all(wire.as_bytes())
+                .expect("send HTTP request");
+            let mut response = String::new();
+            client
+                .read_to_string(&mut response)
+                .expect("read HTTP response");
+            task.join()
+                .expect("HTTP server join")
+                .expect("serve HTTP request");
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "collection read should succeed: {response}"
+            );
+            response
+                .split_once("\r\n\r\n")
+                .expect("HTTP response body")
+                .1
+                .to_string()
+        }
+
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = RedDBRuntime::in_memory().expect("runtime");
+                runtime
+                    .execute_query(
+                        "CREATE TABLE b128_masked (id INTEGER PRIMARY KEY, secret TEXT MASKED WITH DEFAULT)",
+                    )
+                    .expect("masked table");
+                runtime
+                    .execute_query(
+                        "INSERT INTO b128_masked (id, secret) VALUES (1, 'b128_secret_canary')",
+                    )
+                    .expect("seed secret");
+                let id = runtime
+                    .scan_collection("b128_masked", None, 1)
+                    .expect("seeded row")
+                    .items[0]
+                    .id
+                    .raw();
+                let auth = Arc::new(AuthStore::new(AuthConfig {
+                    enabled: true,
+                    require_auth: true,
+                    ..AuthConfig::default()
+                }));
+                let tokens: Vec<String> = [
+                    ("b128_reader", Role::Read),
+                    ("b128_writer", Role::Write),
+                    ("b128_admin", Role::Admin),
+                ]
+                .into_iter()
+                .map(|(name, role)| {
+                    auth.create_user(name, "pw", role).expect("create user");
+                    auth.create_api_key(name, "b128", role)
+                        .expect("create API key")
+                        .key
+                })
+                .collect();
+                let server = RedDBServer::new(runtime.clone()).with_auth(auth);
+                let paths = [
+                    "/collections/b128_masked/scan".to_string(),
+                    format!("/collections/b128_masked/entities/{id}"),
+                ];
+
+                for path in &paths {
+                    for token in &tokens[..2] {
+                        let body = request(&server, token, path);
+                        assert!(!body.contains("b128_secret_canary"), "masked value leaked from {path}: {body}");
+                        assert!(body.contains("****"), "masked value missing from {path}: {body}");
+                    }
+                    let admin = request(&server, &tokens[2], path);
+                    assert!(admin.contains("b128_secret_canary"), "admin should see unmasked value: {admin}");
+                }
+
+                let admin_scope = SnapshotBundle {
+                    anonymous: false,
+                    snapshot: None,
+                    auth: Some(("b128_admin".to_string(), Role::Admin)),
+                    auth_principal: Some(crate::auth::UserId::platform("b128_admin")),
+                    tenant: None,
+                };
+                with_snapshot_bundle(&admin_scope, || {
+                    runtime
+                        .execute_query("GRANT UNMASK ON TABLE b128_masked TO b128_reader")
+                        .expect("grant unmask");
+                });
+                for path in &paths {
+                    let body = request(&server, &tokens[0], path);
+                    assert!(body.contains("b128_secret_canary"), "UNMASK grant should expose original value: {body}");
+                }
+                with_snapshot_bundle(&admin_scope, || {
+                    runtime
+                        .execute_query("REVOKE UNMASK ON TABLE b128_masked FROM b128_reader")
+                        .expect("revoke unmask");
+                });
+                for path in &paths {
+                    let body = request(&server, &tokens[0], path);
+                    assert!(!body.contains("b128_secret_canary"), "revoked UNMASK should restore masking: {body}");
+                }
+            })
+            .expect("spawn B-128 test")
+            .join()
+            .expect("B-128 test thread");
     }
 }
 
