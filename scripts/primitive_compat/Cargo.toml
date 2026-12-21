@@ -38,7 +38,7 @@ name = "json_probe"
 path = "json_probe.rs"
 
 [dev-dependencies]
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 hex = "=0.4.3"
-itoa = "=1.0.18"
+itoa = "=1.0.19"
 strsim = "=0.11.1"
