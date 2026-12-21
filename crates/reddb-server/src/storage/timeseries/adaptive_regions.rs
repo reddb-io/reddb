@@ -510,6 +510,51 @@ struct EdgePoint {
 }
 
 #[derive(Debug, Clone)]
+struct EdgeMinute {
+    points: Vec<EdgePoint>,
+    min_eid: u64,
+    max_eid: u64,
+    extra_eids: Vec<u64>,
+}
+
+impl EdgeMinute {
+    fn new() -> Self {
+        Self {
+            points: Vec::new(),
+            min_eid: u64::MAX,
+            max_eid: 0,
+            extra_eids: Vec::new(),
+        }
+    }
+
+    fn push_build(&mut self, eid: u64, pt: EdgePoint) {
+        if eid < self.min_eid {
+            self.min_eid = eid;
+        }
+        if eid > self.max_eid {
+            self.max_eid = eid;
+        }
+        self.points.push(pt);
+    }
+
+    fn push_append(&mut self, eid: u64, pt: EdgePoint) {
+        if self.min_eid == u64::MAX {
+            self.min_eid = eid;
+            self.max_eid = eid;
+        } else if eid < self.min_eid || eid > self.max_eid {
+            self.extra_eids.push(eid);
+        }
+        self.points.push(pt);
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.points.len() * std::mem::size_of::<EdgePoint>()
+            + self.extra_eids.len() * std::mem::size_of::<u64>()
+    }
+}
+
+#[derive(Debug, Clone)]
 struct CachedRegion {
     manager_weak: Weak<SegmentManager>,
     kind: AdaptiveWindowKind,
@@ -518,11 +563,18 @@ struct CachedRegion {
     source_count: usize,
     next_eid_watermark: u64,
     max_entity_id: u64,
+    /// Highest minute index observed across all committed visible rows
+    /// matching this region's series filter. Any minute strictly greater than
+    /// `max_seen_minute` is proven empty in the source up to the region's
+    /// revision watermark, enabling O(Δ) forward minute creation without
+    /// rescanning the collection.
+    max_seen_minute: Option<u64>,
     last_used_tick: u64,
     ring: Vec<RingSlot>,
-    /// Exact points cached ONLY for the active partial boundary minutes
-    /// (at most 2 entries: current left edge and current right edge).
-    edge_minutes: BTreeMap<u64, Vec<EdgePoint>>,
+    /// Exact points cached ONLY for active boundary minutes (current left edge,
+    /// current right edge, and at most one upcoming tail minute receiving
+    /// concurrent appends).
+    edge_minutes: BTreeMap<u64, EdgeMinute>,
 }
 
 impl CachedRegion {
@@ -547,10 +599,18 @@ impl CachedRegion {
             source_count,
             next_eid_watermark,
             max_entity_id: 0,
+            max_seen_minute: None,
             last_used_tick,
             ring,
             edge_minutes: BTreeMap::new(),
         }
+    }
+
+    fn record_seen_minute(&mut self, minute_idx: u64) {
+        self.max_seen_minute = Some(
+            self.max_seen_minute
+                .map_or(minute_idx, |cur| cur.max(minute_idx)),
+        );
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -558,7 +618,7 @@ impl CachedRegion {
         let edge_bytes: usize = self
             .edge_minutes
             .values()
-            .map(|pts| pts.len() * std::mem::size_of::<EdgePoint>())
+            .map(EdgeMinute::estimated_bytes)
             .sum();
         std::mem::size_of::<Self>()
             + self.checkpoint_revisions.len() * std::mem::size_of::<(u64, u64)>()
@@ -574,9 +634,17 @@ impl CachedRegion {
         &self.ring[(minute_idx as usize) % ADAPTIVE_RING_SLOTS]
     }
 
-    fn retain_active_edges(&mut self, left_edge: Option<u64>, right_edge: Option<u64>) {
-        self.edge_minutes
-            .retain(|&m, _| Some(m) == left_edge || Some(m) == right_edge);
+    fn retain_active_edges(
+        &mut self,
+        left_edge: Option<u64>,
+        right_edge: Option<u64>,
+        upcoming_tail: u64,
+    ) {
+        self.edge_minutes.retain(|&m, edge| {
+            Some(m) == left_edge
+                || Some(m) == right_edge
+                || (m == upcoming_tail && !edge.points.is_empty())
+        });
     }
 }
 
@@ -1427,6 +1495,10 @@ fn build_region_from_source(
     let hi_min = decomp
         .right_edge_min
         .unwrap_or_else(|| decomp.last_full_min.saturating_sub(1));
+    let upcoming_tail_min = decomp
+        .right_edge_min
+        .map(|m| m.saturating_add(1))
+        .unwrap_or(decomp.last_full_min);
 
     // Pre-initialize ring slots for the full minutes in this window so even
     // empty minutes are marked valid for this minute_idx.
@@ -1434,11 +1506,15 @@ fn build_region_from_source(
         region.slot_mut(m).reset_for_minute(m);
     }
     if let Some(m) = decomp.left_edge_min {
-        region.edge_minutes.insert(m, Vec::new());
+        region.edge_minutes.insert(m, EdgeMinute::new());
     }
     if let Some(m) = decomp.right_edge_min {
-        region.edge_minutes.insert(m, Vec::new());
+        region.edge_minutes.insert(m, EdgeMinute::new());
     }
+    region
+        .edge_minutes
+        .entry(upcoming_tail_min)
+        .or_insert_with(EdgeMinute::new);
 
     let schema = manager.column_schema();
     let cols = resolve_columns(
@@ -1492,7 +1568,8 @@ fn build_region_from_source(
                 }
             };
             let m = ts / ADAPTIVE_SEGMENT_NS;
-            if m < lo_min || m > hi_min {
+            region.record_seen_minute(m);
+            if m < lo_min || (m > hi_min && m != upcoming_tail_min) {
                 return true;
             }
 
@@ -1521,7 +1598,7 @@ fn build_region_from_source(
                 }
                 full_minute_rows += 1;
             }
-            if let Some(edge_vec) = region.edge_minutes.get_mut(&m) {
+            if let Some(edge) = region.edge_minutes.get_mut(&m) {
                 let Some((n, value_kind)) = (match req.kind {
                     AdaptiveWindowKind::Numeric => extract_entity_numeric_i64(entity, req, cols),
                     AdaptiveWindowKind::DenseHll { .. } => {
@@ -1532,11 +1609,14 @@ fn build_region_from_source(
                     abort_build = true;
                     return false;
                 };
-                edge_vec.push(EdgePoint {
-                    ts_ns: ts,
-                    value: n,
-                    value_kind,
-                });
+                edge.push_build(
+                    raw_id,
+                    EdgePoint {
+                        ts_ns: ts,
+                        value: n,
+                        value_kind,
+                    },
+                );
             }
             true
         })
@@ -1548,6 +1628,13 @@ fn build_region_from_source(
     if abort_build {
         return Ok(None);
     }
+    // Drop the speculative upcoming-tail entry if no rows landed in it yet so
+    // bytes accounting matches active edge minutes cleanly.
+    region.retain_active_edges(
+        decomp.left_edge_min,
+        decomp.right_edge_min,
+        upcoming_tail_min,
+    );
     // Confirm source revision did not undergo an unseen pre-cutoff change
     // during our scan. If concurrent post-cutoff appends happened, verify all
     // new entities are strictly >= end_ns or leave checkpoint_revisions at
@@ -1603,13 +1690,46 @@ fn segment_revision_delta(before: &[(u64, u64)], after: &[(u64, u64)]) -> Option
     (retained == prev.len()).then_some(delta)
 }
 
+/// Promote a complete cached `EdgeMinute` directly into its ring slot in
+/// O(points in minute) without rescanning the source collection (`B-78c`).
+fn promote_edge_to_ring_slot(slot: &mut RingSlot, minute_idx: u64, edge: &EdgeMinute) -> bool {
+    slot.reset_for_minute(minute_idx);
+    slot.min_eid = edge.min_eid;
+    slot.max_eid = edge.max_eid;
+    slot.extra_eids = edge.extra_eids.clone();
+    match &mut slot.payload {
+        RingPayload::Numeric(num) => {
+            for pt in &edge.points {
+                if !num.push(pt.value, pt.value_kind) {
+                    slot.invalidate();
+                    return false;
+                }
+            }
+        }
+        RingPayload::Hll { rows, hll } => {
+            for pt in &edge.points {
+                if let Ok(u) = u64::try_from(pt.value) {
+                    hll.add_u64_decimal(u);
+                } else {
+                    hll.add(pt.value.to_string().as_bytes());
+                }
+                *rows += 1;
+            }
+        }
+    }
+    true
+}
+
 /// Synchronize an existing `CachedRegion` against `manager` using
 /// `checkpoint_mutations_since` (or proven append-only `EntityId` watermark
-/// delta probing when segment mutation journals are disabled), applying O(Δ)
-/// suffix-appends for new rows and targeted per-minute invalidation/rebuild
-/// for destructive mutations. Runs with ZERO lock held on `EngineState`.
+/// delta probing when segment mutation journals are off or after an
+/// append-only checkpoint advances `backing_revision`), applying O(Δ)
+/// suffix-appends for new rows, O(minute_points) edge-to-ring promotion on
+/// minute rollover, and targeted per-minute invalidation/rebuild for
+/// destructive mutations. Runs with ZERO lock held on `EngineState`.
 #[allow(clippy::too_many_arguments)]
 fn sync_and_evaluate_region(
+    db: &RedDB,
     store: &UnifiedStore,
     region: &mut CachedRegion,
     manager: &Arc<SegmentManager>,
@@ -1620,9 +1740,7 @@ fn sync_and_evaluate_region(
     counters: &EngineCounters,
 ) -> RedDBResult<Option<AdaptiveWindowValue>> {
     let backing_rev = manager.backing_revision();
-    if backing_rev != region.backing_revision {
-        return Ok(None);
-    }
+    let backing_changed = backing_rev != region.backing_revision;
     let current_ckpts = manager.checkpoint_revisions();
     let current_count = manager.count();
     let current_next_eid = store.next_entity_id_snapshot();
@@ -1634,63 +1752,128 @@ fn sync_and_evaluate_region(
         &req.value_column,
     );
 
+    let tail_edge_start = decomp.right_edge_min.unwrap_or(decomp.last_full_min);
+    let upcoming_tail_min = decomp
+        .right_edge_min
+        .map(|m| m.saturating_add(1))
+        .unwrap_or(decomp.last_full_min);
+
     let mut advance_checkpoint_revs = true;
     let mut new_max_eid = region.max_entity_id;
 
-    if current_ckpts != region.checkpoint_revisions {
-        let changed_ids = if let Some(ids) =
-            manager.checkpoint_mutations_since(&region.checkpoint_revisions)
-        {
-            ids
+    if backing_changed || current_ckpts != region.checkpoint_revisions {
+        let mut prefetched_entities: Option<Vec<(EntityId, Option<UnifiedEntity>)>> = None;
+        let changed_ids = if !backing_changed {
+            if let Some(ids) = manager.checkpoint_mutations_since(&region.checkpoint_revisions) {
+                ids
+            } else {
+                // Segment mutation journals are off (e.g. in-memory or
+                // pre-checkpoint standalone segments). Prove strictly whether
+                // every mutation since `region.checkpoint_revisions` was a
+                // pure append (`rev_delta == count_delta > 0`): any UPDATE or
+                // DELETE strictly forces `rev_delta > count_delta`.
+                let rev_delta =
+                    segment_revision_delta(&region.checkpoint_revisions, &current_ckpts);
+                let count_delta = current_count as isize - region.source_count as isize;
+                let append_only_proven = rev_delta
+                    .is_some_and(|d| d > 0 && count_delta == d as isize)
+                    && current_next_eid > region.next_eid_watermark
+                    && (current_next_eid - region.next_eid_watermark) <= MAX_DIRECT_EID_SPAN;
+                if !append_only_proven {
+                    // Destructive UPDATE/DELETE or large span: record rebuild
+                    // and fall back cleanly to `build_region_from_source`.
+                    inc(
+                        &counters.destructive_rebuilds,
+                        &GLOBAL_COUNTERS.destructive_rebuilds,
+                    );
+                    return Ok(None);
+                }
+                let expected_new = count_delta as usize;
+                let mut found = Vec::with_capacity(expected_new);
+                let mut fetched = Vec::with_capacity(expected_new);
+                for raw_id in region.next_eid_watermark..current_next_eid {
+                    let eid = EntityId::new(raw_id);
+                    if let Some(entity) = manager
+                        .try_get(eid, SCAN_READ_LIMIT_BYTES)
+                        .map_err(RedDBError::from)?
+                    {
+                        found.push(eid);
+                        fetched.push((eid, Some(entity)));
+                    }
+                }
+                if found.len() != expected_new {
+                    // An EntityId was allocated before the watermark or a
+                    // concurrent race occurred; fail closed to clean rebuild.
+                    inc(
+                        &counters.destructive_rebuilds,
+                        &GLOBAL_COUNTERS.destructive_rebuilds,
+                    );
+                    return Ok(None);
+                }
+                prefetched_entities = Some(fetched);
+                found
+            }
         } else {
-            // Segment mutation journals are off (e.g. in-memory or
-            // pre-checkpoint standalone segments). Prove strictly whether
-            // every mutation since `region.checkpoint_revisions` was a
-            // pure append (`rev_delta == count_delta > 0`): any UPDATE or
-            // DELETE strictly forces `rev_delta > count_delta`.
-            let rev_delta = segment_revision_delta(&region.checkpoint_revisions, &current_ckpts);
-            let count_delta = current_count as isize - region.source_count as isize;
-            let append_only_proven = rev_delta.is_some_and(|d| d > 0 && count_delta == d as isize)
-                && current_next_eid > region.next_eid_watermark
+            // `backing_revision()` bumped (e.g. volume-delta checkpoint moved
+            // resident segments to paged B-tree storage). On strictly
+            // append-only collections (`CREATE HYPERTABLE` / `CREATE TIMESERIES`)
+            // with zero backing removals and non-shrinking count, prove via
+            // bounded EntityId watermark probing that EVERY delta entity is a
+            // newly appended row above `next_eid_watermark` (pigeonhole check:
+            // `found.len() == current_count - region.source_count`). Fail closed
+            // to a clean rebuild on mutable tables, deletes, chunk drops, or
+            // concurrent revision races (`B-78c`).
+            let append_only_contract = db
+                .collection_contract(&req.table)
+                .is_some_and(|c| c.append_only);
+            let append_only_ckpt_proven = append_only_contract
+                && manager.backing_removed_rows().is_empty()
+                && current_count >= region.source_count
+                && current_next_eid >= region.next_eid_watermark
                 && (current_next_eid - region.next_eid_watermark) <= MAX_DIRECT_EID_SPAN;
-            if !append_only_proven {
-                // Destructive UPDATE/DELETE or large span: record rebuild
-                // and fall back cleanly to `build_region_from_source`.
-                inc(
-                    &counters.destructive_rebuilds,
-                    &GLOBAL_COUNTERS.destructive_rebuilds,
-                );
+            if !append_only_ckpt_proven {
                 return Ok(None);
             }
-            let expected_new = count_delta as usize;
+            let expected_new = current_count - region.source_count;
             let mut found = Vec::with_capacity(expected_new);
+            let mut fetched = Vec::with_capacity(expected_new);
             for raw_id in region.next_eid_watermark..current_next_eid {
                 let eid = EntityId::new(raw_id);
-                if manager
+                if let Some(entity) = manager
                     .try_get(eid, SCAN_READ_LIMIT_BYTES)
                     .map_err(RedDBError::from)?
-                    .is_some()
                 {
                     found.push(eid);
+                    fetched.push((eid, Some(entity)));
                 }
             }
-            if found.len() != expected_new {
-                // An EntityId was allocated before the watermark or a
-                // concurrent race occurred; fail closed to clean rebuild.
-                inc(
-                    &counters.destructive_rebuilds,
-                    &GLOBAL_COUNTERS.destructive_rebuilds,
-                );
+            if found.len() != expected_new
+                || manager.backing_revision() != backing_rev
+                || !manager.backing_removed_rows().is_empty()
+            {
                 return Ok(None);
             }
+            prefetched_entities = Some(fetched);
             found
         };
+
         let mut suffix_applied = false;
-        for eid in changed_ids {
+        let items: Vec<(EntityId, Option<UnifiedEntity>)> = match prefetched_entities {
+            Some(fetched) => fetched,
+            None => {
+                let mut out = Vec::with_capacity(changed_ids.len());
+                for eid in changed_ids {
+                    let ent_opt = manager
+                        .try_get(eid, SCAN_READ_LIMIT_BYTES)
+                        .map_err(RedDBError::from)?;
+                    out.push((eid, ent_opt));
+                }
+                out
+            }
+        };
+
+        for (eid, ent_opt) in items {
             let raw_id = eid.raw();
-            let ent_opt = manager
-                .try_get(eid, SCAN_READ_LIMIT_BYTES)
-                .map_err(RedDBError::from)?;
             let Some(entity) = ent_opt else {
                 // Entity physically gone: invalidate any ring slot or edge
                 // that might have contained it (conservative).
@@ -1716,13 +1899,14 @@ fn sync_and_evaluate_region(
             let m = ts / ADAPTIVE_SEGMENT_NS;
 
             if active_xmin || active_xmax {
-                if ts >= req.end_ns && raw_id > region.max_entity_id && !active_xmax {
+                if !backing_changed && ts >= req.end_ns && raw_id > region.max_entity_id && !active_xmax {
                     // Concurrent post-cutoff writer: do not advance checkpoint
                     // cursor past this active entity so the next tick folds it.
                     advance_checkpoint_revs = false;
                     continue;
                 }
-                // Active uncommitted write inside our window: fail closed!
+                // Active uncommitted write inside our window (or across a
+                // backing revision cut): fail closed!
                 return Ok(None);
             }
 
@@ -1762,7 +1946,18 @@ fn sync_and_evaluate_region(
                     // rebuild still sees this new version.
                     slot.record_eid_extra(raw_id);
                 }
-                if let Some(edge_vec) = region.edge_minutes.get_mut(&m) {
+
+                // Fold into active edge minute, OR create a proven-empty new
+                // forward edge minute when `m` is strictly beyond every
+                // previously observed minute (`B-78c`).
+                let can_create_forward_edge = !region.edge_minutes.contains_key(&m)
+                    && m >= tail_edge_start
+                    && m <= upcoming_tail_min
+                    && region.max_seen_minute.is_none_or(|seen| m > seen);
+                if can_create_forward_edge {
+                    region.edge_minutes.insert(m, EdgeMinute::new());
+                }
+                if let Some(edge) = region.edge_minutes.get_mut(&m) {
                     let Some((n, value_kind)) = (match req.kind {
                         AdaptiveWindowKind::Numeric => {
                             extract_entity_numeric_i64(&entity, req, cols)
@@ -1774,15 +1969,23 @@ fn sync_and_evaluate_region(
                     }) else {
                         return Ok(None);
                     };
-                    edge_vec.push(EdgePoint {
-                        ts_ns: ts,
-                        value: n,
-                        value_kind,
-                    });
+                    edge.push_append(
+                        raw_id,
+                        EdgePoint {
+                            ts_ns: ts,
+                            value: n,
+                            value_kind,
+                        },
+                    );
+                    suffix_applied = true;
                 }
+                region.record_seen_minute(m);
             } else {
                 // Destructive mutation (`UPDATE` / `DELETE` / tombstone) or
                 // modified existing entity: invalidate ONLY minute `m`!
+                if backing_changed {
+                    return Ok(None);
+                }
                 if raw_id > new_max_eid {
                     new_max_eid = raw_id;
                 }
@@ -1792,12 +1995,14 @@ fn sync_and_evaluate_region(
                     slot.record_eid_extra(raw_id);
                 }
                 region.edge_minutes.remove(&m);
+                region.record_seen_minute(m);
             }
         }
         if suffix_applied {
             inc(&counters.suffix_updates, &GLOBAL_COUNTERS.suffix_updates);
         }
         if advance_checkpoint_revs {
+            region.backing_revision = backing_rev;
             region.checkpoint_revisions = current_ckpts;
             region.source_count = current_count;
             region.next_eid_watermark = current_next_eid;
@@ -1806,23 +2011,41 @@ fn sync_and_evaluate_region(
     }
 
     // Determine which full minutes in `[first_full_min, last_full_min)` are
-    // missing or invalidated, and which partial edge minutes need loading.
+    // missing or invalidated, promoting completed `edge_minutes` directly into
+    // ring slots in O(minute_points) instead of full-scanning (`B-78c`).
     let mut missing_full: HashSet<u64> = HashSet::new();
     for m in decomp.first_full_min..decomp.last_full_min {
         let slot = region.slot(m);
         if !slot.valid || slot.minute_idx != m {
-            missing_full.insert(m);
+            if let Some(edge) = region.edge_minutes.get(&m).cloned() {
+                if !promote_edge_to_ring_slot(region.slot_mut(m), m, &edge) {
+                    return Ok(None);
+                }
+            } else if region.max_seen_minute.is_none_or(|seen| m > seen) {
+                // Proven empty minute strictly past all observed data.
+                region.slot_mut(m).reset_for_minute(m);
+            } else {
+                missing_full.insert(m);
+            }
         }
     }
     let mut missing_edges: HashSet<u64> = HashSet::new();
     if let Some(m) = decomp.left_edge_min {
         if !region.edge_minutes.contains_key(&m) {
-            missing_edges.insert(m);
+            if region.max_seen_minute.is_none_or(|seen| m > seen) {
+                region.edge_minutes.insert(m, EdgeMinute::new());
+            } else {
+                missing_edges.insert(m);
+            }
         }
     }
     if let Some(m) = decomp.right_edge_min {
         if !region.edge_minutes.contains_key(&m) {
-            missing_edges.insert(m);
+            if region.max_seen_minute.is_none_or(|seen| m > seen) {
+                region.edge_minutes.insert(m, EdgeMinute::new());
+            } else {
+                missing_edges.insert(m);
+            }
         }
     }
 
@@ -1840,10 +2063,10 @@ fn sync_and_evaluate_region(
             if slot.valid && slot.minute_idx == m {
                 if slot.min_eid == u64::MAX {
                     // Proven empty minute!
-                    region.edge_minutes.insert(m, Vec::new());
+                    region.edge_minutes.insert(m, EdgeMinute::new());
                     probed_edges.insert(m);
                 } else if slot.max_eid.saturating_sub(slot.min_eid) <= MAX_DIRECT_EID_SPAN {
-                    if let Some(pts) = probe_minute_edge_by_eids(
+                    if let Some(edge) = probe_minute_edge_by_eids(
                         manager,
                         req,
                         cols,
@@ -1853,7 +2076,7 @@ fn sync_and_evaluate_region(
                         &slot.extra_eids,
                         snapshot,
                     )? {
-                        region.edge_minutes.insert(m, pts);
+                        region.edge_minutes.insert(m, edge);
                         probed_edges.insert(m);
                     }
                 }
@@ -1887,7 +2110,11 @@ fn sync_and_evaluate_region(
         }
     }
 
-    region.retain_active_edges(decomp.left_edge_min, decomp.right_edge_min);
+    region.retain_active_edges(
+        decomp.left_edge_min,
+        decomp.right_edge_min,
+        upcoming_tail_min,
+    );
 
     // Combine full minutes from the ring + filtered boundary points from
     // `edge_minutes`.
@@ -1904,8 +2131,8 @@ fn probe_minute_edge_by_eids(
     max_eid: u64,
     extra_eids: &[u64],
     snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
-) -> RedDBResult<Option<Vec<EdgePoint>>> {
-    let mut pts = Vec::new();
+) -> RedDBResult<Option<EdgeMinute>> {
+    let mut edge = EdgeMinute::new();
     let mut visit = |raw_id: u64| -> RedDBResult<bool> {
         let Some(entity) = manager
             .try_get(EntityId::new(raw_id), SCAN_READ_LIMIT_BYTES)
@@ -1931,11 +2158,14 @@ fn probe_minute_edge_by_eids(
         }) else {
             return Ok(false);
         };
-        pts.push(EdgePoint {
-            ts_ns: ts,
-            value: n,
-            value_kind,
-        });
+        edge.push_build(
+            raw_id,
+            EdgePoint {
+                ts_ns: ts,
+                value: n,
+                value_kind,
+            },
+        );
         Ok(true)
     };
     for raw_id in min_eid..=max_eid {
@@ -1951,7 +2181,7 @@ fn probe_minute_edge_by_eids(
             return Ok(None);
         }
     }
-    Ok(Some(pts))
+    Ok(Some(edge))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1968,7 +2198,7 @@ fn refill_minutes_from_source(
         region.slot_mut(m).reset_for_minute(m);
     }
     for &m in missing_edges {
-        region.edge_minutes.insert(m, Vec::new());
+        region.edge_minutes.insert(m, EdgeMinute::new());
     }
     let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
     cancel.check()?;
@@ -1995,6 +2225,7 @@ fn refill_minutes_from_source(
                 }
             };
             let m = ts / ADAPTIVE_SEGMENT_NS;
+            region.record_seen_minute(m);
             let want_full = missing_full.contains(&m);
             let want_edge = missing_edges.contains(&m);
             if !want_full && !want_edge {
@@ -2035,12 +2266,15 @@ fn refill_minutes_from_source(
                     abort = true;
                     return false;
                 };
-                if let Some(vec) = region.edge_minutes.get_mut(&m) {
-                    vec.push(EdgePoint {
-                        ts_ns: ts,
-                        value: n,
-                        value_kind,
-                    });
+                if let Some(edge) = region.edge_minutes.get_mut(&m) {
+                    edge.push_build(
+                        entity.id.raw(),
+                        EdgePoint {
+                            ts_ns: ts,
+                            value: n,
+                            value_kind,
+                        },
+                    );
                 }
             }
             true
@@ -2077,10 +2311,10 @@ fn combine_window(
                 .into_iter()
                 .flatten()
             {
-                let Some(pts) = region.edge_minutes.get(&edge_min) else {
+                let Some(edge) = region.edge_minutes.get(&edge_min) else {
                     return Ok(None);
                 };
-                for pt in pts {
+                for pt in &edge.points {
                     if pt.ts_ns >= req.start_ns
                         && pt.ts_ns < req.end_ns
                         && !acc.push(pt.value, pt.value_kind)
@@ -2108,10 +2342,10 @@ fn combine_window(
                 .into_iter()
                 .flatten()
             {
-                let Some(pts) = region.edge_minutes.get(&edge_min) else {
+                let Some(edge) = region.edge_minutes.get(&edge_min) else {
                     return Ok(None);
                 };
-                for pt in pts {
+                for pt in &edge.points {
                     if pt.ts_ns >= req.start_ns && pt.ts_ns < req.end_ns {
                         if let Ok(u) = u64::try_from(pt.value) {
                             merged.add_u64_decimal(u);
@@ -2252,6 +2486,7 @@ pub fn evaluate_window(
     if let Some(mut region) = existing_slot {
         region.last_used_tick = tick;
         match sync_and_evaluate_region(
+            db,
             &store,
             &mut region,
             &manager,
@@ -2445,4 +2680,449 @@ pub fn evaluate_hll_merge_probe(
         "digest": digest,
         "registers_hex": registers_hex,
     }))
+}
+
+#[cfg(test)]
+mod b78c_tests {
+    use super::*;
+    use crate::api::RedDBOptions;
+    use crate::RedDBRuntime;
+
+    fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
+        rt.execute_query(sql)
+            .unwrap_or_else(|e| panic!("SQL failed: {sql}\nerr: {e}"))
+    }
+
+    fn canonical_json(v: crate::serde_json::Value) -> crate::serde_json::Value {
+        let s = crate::serde_json::to_string(&v).expect("serialize canonical json");
+        crate::serde_json::from_str(&s).expect("parse canonical json")
+    }
+
+    fn query_adaptive_json(rt: &RedDBRuntime, sql: &str) -> crate::serde_json::Value {
+        let res = exec(rt, sql);
+        let text = match res.result.records.first().and_then(|r| r.get("j")) {
+            Some(Value::Text(s)) => s.to_string(),
+            other => panic!("unexpected adaptive cell: {other:?} for {sql}"),
+        };
+        crate::serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("invalid JSON from {sql}: {e}\n{text}"))
+    }
+
+    fn configure_adaptive(rt: &RedDBRuntime, mode: &str, hll_enabled: bool, hll_min_rows: u64) {
+        exec(rt, &format!("SET CONFIG {CONFIG_MODE_KEY} = '{mode}'"));
+        exec(rt, &format!("SET CONFIG {CONFIG_SLOTS_KEY} = 2"));
+        exec(rt, &format!("SET CONFIG {CONFIG_BYTES_CAP_KEY} = 4194304"));
+        exec(
+            rt,
+            &format!("SET CONFIG {CONFIG_HLL_ENABLED_KEY} = {hll_enabled}"),
+        );
+        exec(
+            rt,
+            &format!("SET CONFIG {CONFIG_HLL_MIN_ROWS_KEY} = {hll_min_rows}"),
+        );
+        exec(rt, "SELECT TS_ADAPTIVE_RESET() AS j");
+    }
+
+    #[test]
+    fn b78c_minute_rollover_zero_destructive_rebuilds_numeric_and_hll() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b78c_rollover.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        exec(
+            &rt,
+            "CREATE HYPERTABLE panel TIME_COLUMN ts CHUNK_INTERVAL '1m'",
+        );
+
+        let t0: u64 = 1_797_721_200_000_000_000; // aligned to 60s
+        let step_ns: u64 = 15_000_000_000;
+        let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
+
+        // Seed 60 minutes (1 point every 5s per series = 720 pts/series, 12 pts/min).
+        let mut id = 1i64;
+        for series in 0..2i64 {
+            let mut batch = Vec::new();
+            for i in 0..720u64 {
+                let ts = t0 + i * 5_000_000_000;
+                let val = ((i * 7 + (series as u64) * 13) % 97 + 1) as i64;
+                let user_id = ((i * 17 + (series as u64) * 19) % 30011) as i64;
+                batch.push(format!("({id},{series},{ts},{val},{user_id})"));
+                id += 1;
+                if batch.len() == 120 {
+                    exec(
+                        &rt,
+                        &format!(
+                            "INSERT INTO panel (id,series,ts,val,user_id) VALUES {}",
+                            batch.join(",")
+                        ),
+                    );
+                    batch.clear();
+                }
+            }
+        }
+
+        let db = rt.db();
+        let manager = db.store().get_collection("panel").unwrap();
+
+        // Test BOTH Numeric and DenseHll across 12 x 15s steps (3 full minute rollovers).
+        for (kind_str, col, hll_on, hll_min) in [
+            ("numeric", "val", false, 8192u64),
+            ("hll", "user_id", true, 128u64),
+        ] {
+            configure_adaptive(&rt, "opt_in", hll_on, hll_min);
+            let mut next_ts_offset = 3600u64; // seconds after t0
+
+            for step in 0..12u64 {
+                let hi = t0 + window_ns + step * step_ns;
+                let lo = hi - window_ns;
+
+                // Alternate inserting before vs after the step read to exercise
+                // both upcoming-tail capture and just-in-time forward-edge creation.
+                if step % 2 == 1 {
+                    let mut vals = Vec::new();
+                    for series in 0..2i64 {
+                        for k in 0..3u64 {
+                            let ts = t0 + (next_ts_offset + k * 5) * 1_000_000_000;
+                            let val = ((id as u64 * 7 + series as u64 * 13) % 97 + 1) as i64;
+                            let uid = ((id as u64 * 17 + series as u64 * 19) % 30011) as i64;
+                            vals.push(format!("({id},{series},{ts},{val},{uid})"));
+                            id += 1;
+                        }
+                    }
+                    next_ts_offset += 15;
+                    exec(
+                        &rt,
+                        &format!(
+                            "INSERT INTO panel (id,series,ts,val,user_id) VALUES {}",
+                            vals.join(",")
+                        ),
+                    );
+                }
+
+                for series in 0..2i64 {
+                    let sql = format!(
+                        "SELECT TS_ADAPTIVE_WINDOW('panel', 'ts', 'series', {series}, '{col}', {lo}, {hi}, '{kind_str}', 14) AS j"
+                    );
+                    let out = query_adaptive_json(&rt, &sql);
+                    if step >= 2 {
+                        assert_eq!(out["served"].as_str(), Some("candidate"), "step={step} kind={kind_str}");
+                    }
+                    // Compare directly against raw oracle scan.
+                    let req = AdaptiveWindowQuery {
+                        table: "panel".into(),
+                        tenant: None,
+                        ts_column: "ts".into(),
+                        series_column: Some("series".into()),
+                        series_value: Some(SeriesFilterValue::Integer(series)),
+                        value_column: col.into(),
+                        start_ns: lo,
+                        end_ns: hi,
+                        kind: if hll_on {
+                            AdaptiveWindowKind::DenseHll { precision: 14 }
+                        } else {
+                            AdaptiveWindowKind::Numeric
+                        },
+                    };
+                    let raw = canonical_json(
+                        raw_window_scan(&manager, &req, None)
+                            .unwrap()
+                            .unwrap()
+                            .to_json_value(),
+                    );
+                    assert_eq!(
+                        out["value"], raw,
+                        "parity mismatch at step={step} series={series} kind={kind_str}"
+                    );
+                }
+
+                if step % 2 == 0 {
+                    let mut vals = Vec::new();
+                    for series in 0..2i64 {
+                        for k in 0..3u64 {
+                            let ts = t0 + (next_ts_offset + k * 5) * 1_000_000_000;
+                            let val = ((id as u64 * 7 + series as u64 * 13) % 97 + 1) as i64;
+                            let uid = ((id as u64 * 17 + series as u64 * 19) % 30011) as i64;
+                            vals.push(format!("({id},{series},{ts},{val},{uid})"));
+                            id += 1;
+                        }
+                    }
+                    next_ts_offset += 15;
+                    exec(
+                        &rt,
+                        &format!(
+                            "INSERT INTO panel (id,series,ts,val,user_id) VALUES {}",
+                            vals.join(",")
+                        ),
+                    );
+                }
+            }
+
+            let stats = stats_snapshot_for_db(&db);
+            assert_eq!(
+                stats.destructive_rebuilds, 0,
+                "kind={kind_str}: minute rollover must NOT trigger destructive_rebuilds"
+            );
+            assert!(
+                stats.suffix_updates > 0,
+                "kind={kind_str}: expected O(delta) suffix_updates > 0, got 0"
+            );
+            assert_eq!(stats.fallbacks, 0, "kind={kind_str}: unexpected fallback");
+            assert_eq!(stats.hits, 20, "kind={kind_str}: expected 10 steps x 2 series hits");
+            if hll_on {
+                assert_eq!(stats.hll_hits, 20);
+            }
+        }
+    }
+
+    #[test]
+    fn b78c_append_only_checkpoint_survives_backing_revision_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b78c_ckpt.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        exec(
+            &rt,
+            "CREATE HYPERTABLE panel TIME_COLUMN ts CHUNK_INTERVAL '1m'",
+        );
+
+        let t0: u64 = 1_797_721_200_000_000_000;
+        let step_ns: u64 = 15_000_000_000;
+        let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
+
+        let mut id = 1i64;
+        let mut batch = Vec::new();
+        for i in 0..360u64 {
+            let ts = t0 + i * 10_000_000_000;
+            let val = ((i * 11) % 97 + 1) as i64;
+            let uid = ((i * 23) % 10007) as i64;
+            batch.push(format!("({id},0,{ts},{val},{uid})"));
+            id += 1;
+        }
+        exec(
+            &rt,
+            &format!(
+                "INSERT INTO panel (id,series,ts,val,user_id) VALUES {}",
+                batch.join(",")
+            ),
+        );
+        // Initial checkpoint to establish paged backing.
+        rt.checkpoint().unwrap();
+
+        let db = rt.db();
+        let manager = db.store().get_collection("panel").unwrap();
+        assert!(manager.has_backing(), "expected paged backing after checkpoint");
+
+        configure_adaptive(&rt, "opt_in", true, 100);
+
+        // Admit BOTH numeric and HLL slots over steps 0..3.
+        for step in 0..3u64 {
+            let hi = t0 + window_ns + step * step_ns;
+            let lo = hi - window_ns;
+            let out_num = query_adaptive_json(
+                &rt,
+                &format!("SELECT TS_ADAPTIVE_WINDOW('panel','ts','series',0,'val',{lo},{hi},'numeric',14) AS j"),
+            );
+            let out_hll = query_adaptive_json(
+                &rt,
+                &format!("SELECT TS_ADAPTIVE_WINDOW('panel','ts','series',0,'user_id',{lo},{hi},'hll',14) AS j"),
+            );
+            if step == 2 {
+                assert_eq!(out_num["served"].as_str(), Some("candidate"));
+                assert_eq!(out_hll["served"].as_str(), Some("candidate"));
+            }
+        }
+
+        let backing_rev_before = manager.backing_revision();
+        let admissions_before = stats_snapshot_for_db(&db).admissions;
+
+        // Append rows across the next minute AND force a checkpoint that bumps `backing_revision`.
+        for step in 3..8u64 {
+            let mut vals = Vec::new();
+            for k in 0..3u64 {
+                let ts = t0 + window_ns + (step - 3) * step_ns + k * 5_000_000_000;
+                let val = ((id as u64 * 13) % 97 + 1) as i64;
+                let uid = ((id as u64 * 29) % 10007) as i64;
+                vals.push(format!("({id},0,{ts},{val},{uid})"));
+                id += 1;
+            }
+            exec(
+                &rt,
+                &format!(
+                    "INSERT INTO panel (id,series,ts,val,user_id) VALUES {}",
+                    vals.join(",")
+                ),
+            );
+            if step == 4 || step == 6 {
+                rt.checkpoint().unwrap();
+            }
+
+            let hi = t0 + window_ns + step * step_ns;
+            let lo = hi - window_ns;
+            for (kind_str, col, kind) in [
+                ("numeric", "val", AdaptiveWindowKind::Numeric),
+                ("hll", "user_id", AdaptiveWindowKind::DenseHll { precision: 14 }),
+            ] {
+                let out = query_adaptive_json(
+                    &rt,
+                    &format!("SELECT TS_ADAPTIVE_WINDOW('panel','ts','series',0,'{col}',{lo},{hi},'{kind_str}',14) AS j"),
+                );
+                assert_eq!(out["served"].as_str(), Some("candidate"), "step={step} kind={kind_str}");
+                let req = AdaptiveWindowQuery {
+                    table: "panel".into(),
+                    tenant: None,
+                    ts_column: "ts".into(),
+                    series_column: Some("series".into()),
+                    series_value: Some(SeriesFilterValue::Integer(0)),
+                    value_column: col.into(),
+                    start_ns: lo,
+                    end_ns: hi,
+                    kind,
+                };
+                let raw = canonical_json(
+                    raw_window_scan(&manager, &req, None)
+                        .unwrap()
+                        .unwrap()
+                        .to_json_value(),
+                );
+                assert_eq!(out["value"], raw, "parity mismatch post-checkpoint step={step}");
+            }
+        }
+
+        assert!(
+            manager.backing_revision() > backing_rev_before,
+            "checkpoint must advance backing_revision"
+        );
+        let stats = stats_snapshot_for_db(&db);
+        assert_eq!(stats.admissions, admissions_before);
+        assert_eq!(stats.destructive_rebuilds, 0);
+        assert_eq!(stats.fallbacks, 0);
+        assert!(stats.suffix_updates > 0);
+        assert!(stats.hits >= 12);
+    }
+
+    #[test]
+    fn b78c_negative_controls_late_arrival_dml_and_open_tx_zero_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b78c_neg.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        exec(
+            &rt,
+            "CREATE TABLE mutable_ts (id INT PRIMARY KEY, series INT, ts BIGINT, val INT)",
+        );
+
+        let t0: u64 = 1_797_721_200_000_000_000;
+        let step_ns: u64 = 15_000_000_000;
+        let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
+
+        let mut id = 1i64;
+        let mut batch = Vec::new();
+        for i in 0..360u64 {
+            let ts = t0 + i * 10_000_000_000;
+            let val = ((i * 5) % 89 + 1) as i64;
+            batch.push(format!("({id},0,{ts},{val})"));
+            id += 1;
+        }
+        exec(
+            &rt,
+            &format!(
+                "INSERT INTO mutable_ts (id,series,ts,val) VALUES {}",
+                batch.join(",")
+            ),
+        );
+        rt.checkpoint().unwrap();
+
+        configure_adaptive(&rt, "opt_in", false, 8192);
+
+        let assert_exact = |lo: u64, hi: u64, label: &str| {
+            let out = query_adaptive_json(
+                &rt,
+                &format!("SELECT TS_ADAPTIVE_WINDOW('mutable_ts','ts','series',0,'val',{lo},{hi},'numeric',14) AS j"),
+            );
+            let sql_res = exec(
+                &rt,
+                &format!(
+                    "SELECT val FROM mutable_ts WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
+                ),
+            );
+            let mut n = 0i64;
+            let mut total = 0i64;
+            let mut min_v = i64::MAX;
+            let mut max_v = i64::MIN;
+            for rec in &sql_res.result.records {
+                let v = match rec.get("val") {
+                    Some(Value::Integer(v)) | Some(Value::BigInt(v)) => *v,
+                    other => panic!("unexpected val={other:?} during {label}"),
+                };
+                n += 1;
+                total += v;
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            assert_eq!(out["value"]["n"].as_i64(), Some(n), "n divergence during {label}");
+            assert_eq!(out["value"]["total"].as_i64(), Some(total), "total divergence during {label}");
+            assert_eq!(out["value"]["minimum"].as_i64(), Some(min_v), "min divergence during {label}");
+            assert_eq!(out["value"]["maximum"].as_i64(), Some(max_v), "max divergence during {label}");
+            out
+        };
+
+        // Admit slot over 3 steps.
+        for step in 0..3u64 {
+            let hi = t0 + window_ns + step * step_ns;
+            let out = assert_exact(hi - window_ns, hi, "admission");
+            if step == 2 {
+                assert_eq!(out["served"].as_str(), Some("candidate"));
+            }
+        }
+
+        // (a) Late arrival into a historical full minute + into left edge minute.
+        let late_ts_full = t0 + 10 * ADAPTIVE_SEGMENT_NS + 5_000_000_000;
+        let late_ts_edge = t0 + 35_000_000_000;
+        exec(
+            &rt,
+            &format!(
+                "INSERT INTO mutable_ts (id,series,ts,val) VALUES ({id},0,{late_ts_full},777),({},0,{late_ts_edge},888)",
+                id + 1
+            ),
+        );
+        id += 2;
+        let hi3 = t0 + window_ns + 3 * step_ns;
+        assert_exact(hi3 - window_ns, hi3, "late_arrival_before_rollover");
+
+        // (b) Destructive UPDATE + DELETE on mutable table, then checkpoint (backing_revision bump).
+        exec(&rt, "UPDATE mutable_ts SET val = 999 WHERE id = 150");
+        exec(&rt, "DELETE FROM mutable_ts WHERE id = 151");
+        let hi4 = t0 + window_ns + 4 * step_ns;
+        assert_exact(hi4 - window_ns, hi4, "after_update_delete");
+
+        // Checkpoint on mutable table MUST NOT assume append-only survival; exact parity required.
+        rt.checkpoint().unwrap();
+        exec(&rt, "UPDATE mutable_ts SET val = 555 WHERE id = 160");
+        rt.checkpoint().unwrap();
+        let hi5 = t0 + window_ns + 5 * step_ns;
+        assert_exact(hi5 - window_ns, hi5, "after_mutable_checkpoint_update");
+
+        // (c) Open explicit transaction with uncommitted INSERT + ROLLBACK.
+        exec(&rt, "BEGIN");
+        let tx_ts = t0 + 20 * ADAPTIVE_SEGMENT_NS + 1_000_000_000;
+        exec(
+            &rt,
+            &format!("INSERT INTO mutable_ts (id,series,ts,val) VALUES ({id},0,{tx_ts},12345)"),
+        );
+        // Inside open tx, eligibility_check fails closed to raw (seeing own tx write).
+        let hi6 = t0 + window_ns + 6 * step_ns;
+        let in_tx_out = query_adaptive_json(
+            &rt,
+            &format!("SELECT TS_ADAPTIVE_WINDOW('mutable_ts','ts','series',0,'val',{}, {hi6}, 'numeric', 14) AS j", hi6 - window_ns),
+        );
+        assert_eq!(in_tx_out["served"].as_str(), Some("raw"));
+        assert_eq!(in_tx_out["fallback"].as_bool(), Some(true));
+        exec(&rt, "ROLLBACK");
+
+        // After ROLLBACK, cached region must NOT contain the rolled-back row.
+        assert_exact(hi6 - window_ns, hi6, "after_rollback");
+    }
 }
