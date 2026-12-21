@@ -167,6 +167,7 @@ pub(super) struct FastRangeLimitPlan {
 #[derive(Clone, Copy)]
 enum FastDocFallback {
     None,
+    LogicalId,
     CreatedAt,
     UpdatedAt,
     Collection,
@@ -963,6 +964,7 @@ fn classify_fast_doc_field(
     }
 
     let fallback = match column.as_str() {
+        "id" => FastDocFallback::LogicalId,
         "created_at" => FastDocFallback::CreatedAt,
         "updated_at" => FastDocFallback::UpdatedAt,
         "collection" => FastDocFallback::Collection,
@@ -1085,6 +1087,7 @@ fn fast_doc_fallback_value(
 ) -> Option<Value> {
     match fallback {
         FastDocFallback::None => None,
+        FastDocFallback::LogicalId => Some(Value::UnsignedInteger(entity.logical_id().raw())),
         FastDocFallback::CreatedAt => Some(Value::UnsignedInteger(entity.created_at)),
         FastDocFallback::UpdatedAt => Some(Value::UnsignedInteger(entity.updated_at)),
         FastDocFallback::Collection => Some(Value::text(table_name)),

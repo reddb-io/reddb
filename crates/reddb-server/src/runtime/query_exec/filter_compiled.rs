@@ -998,6 +998,7 @@ fn json_value_contains(value: &crate::serde_json::Value, needle: &str) -> bool {
 /// those predicates true under the runtime filter semantics.
 fn collect_required_bloom(filter: &Filter) -> u64 {
     const SYSTEM_FIELDS: &[&str] = &[
+        "id",
         "rid",
         "entity_id",
         "rcreated_at",

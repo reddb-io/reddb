@@ -4,7 +4,8 @@
 pub(crate) mod subtree_summary;
 
 use super::index_store::{
-    index_field_value, index_field_value_from, IndexMethodKind, IndexStore, RegisteredIndex,
+    index_field_value_for_entity, index_field_value_from, index_field_value_from_entity,
+    IndexMethodKind, IndexStore, RegisteredIndex,
 };
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::HashCandidates;
@@ -301,14 +302,21 @@ struct BtreeProjection {
     uuid_columns: Arc<[String]>,
     columns: Vec<String>,
     schema: Option<Arc<Vec<String>>>,
+    is_document: bool,
 }
 
 impl BtreeProjection {
-    fn project_fields(&self, fields: &[(String, Value)]) -> Result<Option<Vec<u8>>, StoreError> {
+    fn project_fields(
+        &self,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         let mut output = [0; SECONDARY_KEY_BYTES_MAX];
         let mut length = 0;
         for column in &self.columns {
-            let Some(value) = index_field_value(fields, column) else {
+            let Some(value) =
+                index_field_value_for_entity(fields, column, self.is_document, entity_id)
+            else {
                 return Ok(None);
             };
             let uuid =
@@ -343,14 +351,24 @@ impl SecondaryIndexProjector for BtreeProjection {
                 (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
                     let schema = row.schema.as_ref().or(self.schema.as_ref());
                     if let Some(named) = &row.named {
-                        index_field_value_from(column, |name| named.get(name))
+                        index_field_value_from_entity(
+                            column,
+                            self.is_document,
+                            entity.logical_id(),
+                            |name| named.get(name),
+                        )
                     } else if let Some(schema) = schema {
-                        index_field_value_from(column, |name| {
-                            schema
-                                .iter()
-                                .position(|candidate| candidate == name)
-                                .and_then(|position| row.columns.get(position))
-                        })
+                        index_field_value_from_entity(
+                            column,
+                            self.is_document,
+                            entity.logical_id(),
+                            |name| {
+                                schema
+                                    .iter()
+                                    .position(|candidate| candidate == name)
+                                    .and_then(|position| row.columns.get(position))
+                            },
+                        )
                     } else {
                         None
                     }
@@ -395,6 +413,7 @@ fn ordered_identity(
     index: &RegisteredIndex,
     schema: Option<&[String]>,
     uuid_columns: &[String],
+    is_document: bool,
 ) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
@@ -403,6 +422,10 @@ fn ordered_identity(
         2 => b"runtime-btree-current-ordered-v2".as_slice(),
         _ => b"runtime-btree-current-ordered-v3".as_slice(),
     });
+    if is_document && index.columns.iter().any(|name| name == "id") {
+        // Older persisted Document(id) trees omitted documents without a JSON `"id"` key.
+        digest.update(b"doc-logical-id-v1");
+    }
     // Legacy ordered roots distinguished TEXT from UUID. Bind the indexed UUID positions.
     for (position, name) in index.columns.iter().enumerate() {
         if uuid_columns.contains(name) {
@@ -1597,7 +1620,7 @@ impl RuntimeBtreeIndex {
     ) -> Result<(), String> {
         let Some(key) = self
             .projection
-            .project_fields(fields)
+            .project_fields(entity_id, fields)
             .map_err(|error| error.to_string())?
         else {
             self.overlay.write().mark_omitted(entity_id);
@@ -1620,7 +1643,7 @@ impl RuntimeBtreeIndex {
         if ids.is_empty() || rows.is_empty() {
             return Ok(true);
         }
-        if self.projection.columns.iter().any(|c| c.contains('.')) {
+        if self.projection.is_document || self.projection.columns.iter().any(|c| c.contains('.')) {
             return Ok(false);
         }
         let mut slots = Vec::with_capacity(self.projection.columns.len());
@@ -1694,7 +1717,7 @@ impl RuntimeBtreeIndex {
     ) -> Result<(), String> {
         let Some(old_key) = self
             .projection
-            .project_fields(fields)
+            .project_fields(entity_id, fields)
             .map_err(|error| error.to_string())?
         else {
             // Update hooks also publish one changed column at a time. A
@@ -1716,11 +1739,11 @@ impl RuntimeBtreeIndex {
     ) -> Result<(), String> {
         let old_key = self
             .projection
-            .project_fields(old_fields)
+            .project_fields(entity_id, old_fields)
             .map_err(|error| error.to_string())?;
         let new_key = self
             .projection
-            .project_fields(new_fields)
+            .project_fields(entity_id, new_fields)
             .map_err(|error| error.to_string())?;
         if old_key == new_key {
             return Ok(());
@@ -4816,18 +4839,23 @@ impl RedDBRuntime {
             .store()
             .get_collection(&index.collection)
             .and_then(|manager| manager.column_schema());
+        let is_document = self
+            .db()
+            .collection_contract_arc(&index.collection)
+            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
         let projection = Arc::new(BtreeProjection {
             uuid_columns: super::index_store::declared_uuid_columns(&self.db(), &index.collection),
             columns: index.columns.clone(),
             schema,
+            is_document,
         });
         let schema = projection.schema.as_deref().map(Vec::as_slice);
-        let identity = ordered_identity(index, schema, &projection.uuid_columns);
+        let identity = ordered_identity(index, schema, &projection.uuid_columns, is_document);
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key.
         let predecessors = super::paged_hash_index::earlier_schemas(schema)
             .into_iter()
-            .map(|earlier| ordered_identity(index, earlier, &projection.uuid_columns))
+            .map(|earlier| ordered_identity(index, earlier, &projection.uuid_columns, is_document))
             .collect();
         self.db().store().register_optional_secondary_index_after(
             &index.collection,
@@ -6758,13 +6786,16 @@ mod tests {
             .expect("jobs provider");
         let inserted_key = provider
             .projection
-            .project_fields(&[
-                ("park_id".into(), Value::Integer(7)),
-                ("environment".into(), Value::text("prod")),
-                ("completed_at".into(), Value::Integer(105)),
-                ("id".into(), Value::Integer(1050)),
-                ("window_end".into(), Value::Integer(2050)),
-            ])
+            .project_fields(
+                EntityId::new(0),
+                &[
+                    ("park_id".into(), Value::Integer(7)),
+                    ("environment".into(), Value::text("prod")),
+                    ("completed_at".into(), Value::Integer(105)),
+                    ("id".into(), Value::Integer(1050)),
+                    ("window_end".into(), Value::Integer(2050)),
+                ],
+            )
             .expect("insert projection")
             .expect("insert key");
         {
@@ -8594,10 +8625,13 @@ mod tests {
         let new_eid = EntityId::new(999_999);
         let new_key = provider
             .projection
-            .project_fields(&[
-                ("bucket".to_string(), Value::Integer(30)),
-                ("amount".to_string(), Value::Integer(7777)),
-            ])
+            .project_fields(
+                new_eid,
+                &[
+                    ("bucket".to_string(), Value::Integer(30)),
+                    ("amount".to_string(), Value::Integer(7777)),
+                ],
+            )
             .expect("project")
             .expect("key");
         overlay.insert_with_prior(new_key.clone(), new_eid, BasePriorKey::Absent);

@@ -5,7 +5,8 @@
 //! are rechecked, so a digest collision cannot create a match. No posting map is
 //! hydrated on reopen. Missing generations use a fallible bounded physical scan.
 use super::index_store::{
-    bounded_hash_index_key, bounded_hash_index_key_from, index_field_value_from, RegisteredIndex,
+    bounded_hash_index_key, bounded_hash_index_key_from, index_field_value_from_entity,
+    RegisteredIndex,
 };
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::{
@@ -930,6 +931,7 @@ pub(super) struct HashProjection {
     columns: Vec<String>,
     key_bytes_max: usize,
     schema: Option<Arc<Vec<String>>>,
+    pub(super) is_document: bool,
     #[cfg(test)]
     forced_digest: Option<[u8; 32]>,
 }
@@ -945,9 +947,10 @@ impl HashProjection {
     fn field<'a>(
         &self,
         column: &str,
-        get: impl Fn(&str) -> Option<&'a reddb_types::Value>,
+        entity_id: EntityId,
+        get: impl FnMut(&str) -> Option<&'a reddb_types::Value>,
     ) -> Option<std::borrow::Cow<'a, reddb_types::Value>> {
-        let value = index_field_value_from(column, get)?;
+        let value = index_field_value_from_entity(column, self.is_document, entity_id, get)?;
         Some(
             super::index_store::legacy_index_uuid(&self.uuid_columns, column, value.as_ref())
                 .map(std::borrow::Cow::Owned)
@@ -968,14 +971,14 @@ impl HashProjection {
                     bounded_hash_index_key_from(
                         &self.columns,
                         bytes_max.min(self.key_bytes_max),
-                        |column| self.field(column, |name| named.get(name)),
+                        |column| self.field(column, entity.logical_id(), |name| named.get(name)),
                     )
                 } else if let Some(schema) = row.schema.as_ref().or(self.schema.as_ref()) {
                     bounded_hash_index_key_from(
                         &self.columns,
                         bytes_max.min(self.key_bytes_max),
                         |column| {
-                            self.field(column, |name| {
+                            self.field(column, entity.logical_id(), |name| {
                                 schema
                                     .iter()
                                     .position(|candidate| candidate == name)
@@ -1001,7 +1004,7 @@ impl HashProjection {
                         "value" => {
                             Some(std::borrow::Cow::Owned(reddb_types::Value::Float(ts.value)))
                         }
-                        _ => self.field(column, |name| ts.fields.get(name)),
+                        _ => self.field(column, entity.logical_id(), |name| ts.fields.get(name)),
                     },
                 )
             }
@@ -1013,10 +1016,11 @@ impl HashProjection {
     /// snapshot does not carry the whole key (partial update hooks).
     fn raw_key_from_fields(
         &self,
+        entity_id: EntityId,
         fields: &[(String, reddb_types::Value)],
     ) -> Result<Option<Vec<u8>>, StoreError> {
         bounded_hash_index_key_from(&self.columns, self.key_bytes_max, |column| {
-            self.field(column, |name| {
+            self.field(column, entity_id, |name| {
                 fields
                     .iter()
                     .find(|(candidate, _)| candidate == name)
@@ -1074,6 +1078,7 @@ fn projection_identity(
     uuid_keys: bool,
     uuid_columns: &[String],
     bigint_columns: &[String],
+    is_document: bool,
 ) -> SecondaryIndexIdentity {
     let codec_version =
         crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version();
@@ -1085,6 +1090,10 @@ fn projection_identity(
         // contain debug strings and cannot answer a miss under this identity.
         _ => b"runtime-current-hash-sha256-v4".as_slice(),
     });
+    if is_document && columns.iter().any(|name| name == "id") {
+        // Older persisted Document(id) trees omitted documents without a JSON `"id"` key.
+        digest.update(b"doc-logical-id-v1");
+    }
     for (position, name) in columns.iter().enumerate() {
         if uuid_columns.contains(name) {
             digest.update(b"uuid-16");
@@ -1214,7 +1223,7 @@ impl PagedHashIndex for RuntimeHashIndex {
     }
 
     fn overlay_insert(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
-        match self.projection.raw_key_from_fields(fields) {
+        match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(key)) => self.overlay.insert(key, entity_id),
             // A partial snapshot says nothing about the whole key.
             Ok(None) => {}
@@ -1223,7 +1232,7 @@ impl PagedHashIndex for RuntimeHashIndex {
     }
 
     fn overlay_delete(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
-        match self.projection.raw_key_from_fields(fields) {
+        match self.projection.raw_key_from_fields(entity_id, fields) {
             Ok(Some(_)) => self.overlay.remove(entity_id),
             // Update hooks also publish one changed column at a time; a partial
             // key must not erase the full-row projection `overlay_update` set.
@@ -1238,8 +1247,8 @@ impl PagedHashIndex for RuntimeHashIndex {
         old_fields: &[(String, reddb_types::Value)],
         new_fields: &[(String, reddb_types::Value)],
     ) {
-        let old_key = self.projection.raw_key_from_fields(old_fields);
-        let new_key = self.projection.raw_key_from_fields(new_fields);
+        let old_key = self.projection.raw_key_from_fields(entity_id, old_fields);
+        let new_key = self.projection.raw_key_from_fields(entity_id, new_fields);
         match (old_key, new_key) {
             (Ok(old), Ok(new)) if old == new => {}
             (_, Ok(Some(key))) => self.overlay.insert(key, entity_id),
@@ -1418,7 +1427,8 @@ impl PagedHashIndex for RuntimeHashIndex {
         if ids.is_empty() || rows.is_empty() {
             return true;
         }
-        if self.projection.columns.is_empty()
+        if self.projection.is_document
+            || self.projection.columns.is_empty()
             || self.projection.columns.iter().any(|c| c.contains('.'))
         {
             return false;
@@ -2331,6 +2341,9 @@ impl RedDBRuntime {
         // Only projections that may contain physical UUIDs need a new identity.
         // Schemaless collections can store a UUID under any field name.
         let contract = self.db().collection_contract_arc(&index.collection);
+        let is_document = contract
+            .as_ref()
+            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
         let uuid_keys = index.columns.iter().any(|name| {
             let ty = contract
                 .as_ref()
@@ -2372,6 +2385,7 @@ impl RedDBRuntime {
             uuid_keys,
             &uuid_columns,
             &bigint_columns,
+            is_document,
         );
         // Declaring a column changes the schema and with it the identity; the
         // tree published before still holds every row's key. Before an indexed
@@ -2407,6 +2421,7 @@ impl RedDBRuntime {
                     earlier_uuid_keys,
                     &earlier_uuid_cols,
                     &earlier_bigint_cols,
+                    is_document,
                 )
             })
             .collect();
@@ -2417,6 +2432,7 @@ impl RedDBRuntime {
                 .unwrap_or(usize::MAX)
                 .max(1),
             schema,
+            is_document,
             #[cfg(test)]
             forced_digest: None,
         });
@@ -3841,6 +3857,7 @@ mod tests {
                 .get_collection("hash_rows")
                 .expect("hash_rows")
                 .column_schema(),
+            is_document: false,
             forced_digest: Some([7; 32]),
         });
         let identity = SecondaryIndexIdentity {
@@ -3894,6 +3911,7 @@ mod tests {
             false,
             &[],
             &[],
+            false,
         );
         let native = store
             .secondary_index("hash_rows", "by_email", &identity)
@@ -4101,6 +4119,423 @@ mod tests {
         assert_eq!(
             updated.result.records[0].get("grp"),
             Some(&Value::Integer(888))
+        );
+    }
+
+    fn b90c_sorted_names(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
+        let mut names: Vec<String> = runtime
+            .execute_query(sql)
+            .expect(sql)
+            .result
+            .records
+            .into_iter()
+            .filter_map(|rec| match rec.get("name") {
+                Some(Value::Text(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn b90c_rid_for_name(runtime: &RedDBRuntime, table: &str, name: &str) -> i64 {
+        let sql = format!("SELECT rid FROM {table} WHERE name = '{name}'");
+        let res = runtime.execute_query(&sql).expect(&sql);
+        assert_eq!(
+            res.result.records.len(),
+            1,
+            "expected exactly 1 row for {name} in {table}, got {:?}",
+            res.result.records
+        );
+        match res.result.records[0].get("rid") {
+            Some(Value::Integer(v)) => *v,
+            Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect("rid fits i64"),
+            other => panic!("unexpected rid for {name}: {other:?}"),
+        }
+    }
+
+    fn b90c_open_runtime(path: std::path::PathBuf, paged: bool) -> (RedDBOptions, RedDBRuntime) {
+        let options = if paged {
+            RedDBOptions::persistent(path)
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_storage_profile(
+                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                )
+                .expect("profile")
+        } else {
+            RedDBOptions::persistent(path)
+        };
+        let runtime = if paged {
+            crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+                RedDBRuntime::with_options(options.clone())
+            })
+            .expect("paged runtime")
+        } else {
+            RedDBRuntime::with_options(options.clone()).expect("resident runtime")
+        };
+        (options, runtime)
+    }
+
+    #[test]
+    fn b90c_document_hash_and_btree_id_coexistence_before_after_checkpoint_reopen() {
+        for method in ["HASH", "BTREE"] {
+            for insert_before_index in [true, false] {
+                for paged in [false, true] {
+                    let dir = tempfile::tempdir().expect("b90c tempdir");
+                    let path = dir.path().join("b90c.rdb");
+                    let (options, runtime) = b90c_open_runtime(path, paged);
+
+                    runtime
+                        .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
+                        .expect("create docs");
+
+                    let create_idx_sql =
+                        format!("CREATE INDEX idx_docs_id ON docs (id) USING {method}");
+                    if !insert_before_index {
+                        runtime.execute_query(&create_idx_sql).expect("create idx");
+                    }
+
+                    // 1. Solo id-less doc.
+                    runtime
+                        .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"solo"})"#)
+                        .expect("insert solo");
+                    let r_solo = b90c_rid_for_name(&runtime, "docs", "solo");
+
+                    // 2. Coexistence pair: id-less `absent` (rid=R) + explicit `{"id": R, "name":"also"}`.
+                    runtime
+                        .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#)
+                        .expect("insert absent");
+                    let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
+                    runtime
+                        .execute_query(&format!(
+                            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"also"}})"#
+                        ))
+                        .expect("insert also");
+
+                    // 3. Explicit `"id": null` must never fall back to LogicalId.
+                    runtime
+                        .execute_query(
+                            r#"INSERT INTO docs DOCUMENT VALUES ({"id":null,"name":"null_id"})"#,
+                        )
+                        .expect("insert null_id");
+                    let r_null = b90c_rid_for_name(&runtime, "docs", "null_id");
+
+                    // 4. Explicit `"id": 50` (rid=R_other) + another doc with explicit `"id": R_other`.
+                    runtime
+                        .execute_query(
+                            r#"INSERT INTO docs DOCUMENT VALUES ({"id":50,"name":"other"})"#,
+                        )
+                        .expect("insert other");
+                    let r_other = b90c_rid_for_name(&runtime, "docs", "other");
+                    runtime
+                        .execute_query(&format!(
+                            r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_other},"name":"collision"}})"#
+                        ))
+                        .expect("insert collision");
+
+                    if insert_before_index {
+                        runtime.execute_query(&create_idx_sql).expect("create idx");
+                    }
+
+                    let verify = |rt: &RedDBRuntime, phase: &str| {
+                        let ctx = format!(
+                            "method={method} insert_before={insert_before_index} paged={paged} phase={phase}"
+                        );
+                        assert_eq!(
+                            b90c_sorted_names(
+                                rt,
+                                &format!("SELECT name FROM docs WHERE id = {r_solo}")
+                            ),
+                            vec!["solo".to_string()],
+                            "solo id-less lookup failed ({ctx})"
+                        );
+                        assert_eq!(
+                            b90c_sorted_names(
+                                rt,
+                                &format!("SELECT name FROM docs WHERE id = {r_absent}")
+                            ),
+                            vec!["absent".to_string(), "also".to_string()],
+                            "coexistence equality lookup failed ({ctx})"
+                        );
+                        assert_eq!(
+                            b90c_sorted_names(
+                                rt,
+                                &format!(
+                                    "SELECT name FROM docs WHERE id BETWEEN {r_absent} AND {r_absent}"
+                                )
+                            ),
+                            vec!["absent".to_string(), "also".to_string()],
+                            "coexistence range lookup failed ({ctx})"
+                        );
+                        assert!(
+                            b90c_sorted_names(
+                                rt,
+                                &format!("SELECT name FROM docs WHERE id = {r_null}")
+                            )
+                            .is_empty(),
+                            "explicit id:null must not match LogicalId ({ctx})"
+                        );
+                        assert_eq!(
+                            b90c_sorted_names(
+                                rt,
+                                &format!("SELECT name FROM docs WHERE id = {r_other}")
+                            ),
+                            vec!["collision".to_string()],
+                            "explicit id:50 doc must not match its LogicalId ({ctx})"
+                        );
+                        assert_eq!(
+                            b90c_sorted_names(rt, "SELECT name FROM docs WHERE id = 50"),
+                            vec!["other".to_string()],
+                            "explicit id:50 lookup failed ({ctx})"
+                        );
+                    };
+
+                    // Phase 1: live RAM / overlay.
+                    verify(&runtime, "live");
+
+                    // Phase 2: post-checkpoint.
+                    runtime.flush().expect("flush checkpoint");
+                    verify(&runtime, "post_checkpoint");
+                    drop(runtime);
+
+                    // Phase 3: cold reopen.
+                    let reopened = if paged {
+                        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+                            RedDBRuntime::with_options(options.clone())
+                        })
+                        .expect("reopen paged")
+                    } else {
+                        RedDBRuntime::with_options(options.clone()).expect("reopen resident")
+                    };
+                    if paged && method == "HASH" {
+                        assert!(
+                            reopened
+                                .index_store_ref()
+                                .hash
+                                .is_paged("docs", "idx_docs_id"),
+                            "expected paged HASH provider after reopen"
+                        );
+                    }
+                    verify(&reopened, "cold_reopen");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b90c_document_id_index_live_update_and_delete_maintenance() {
+        for method in ["HASH", "BTREE"] {
+            for paged in [false, true] {
+                let dir = tempfile::tempdir().expect("b90c dml tempdir");
+                let path = dir.path().join("b90c_dml.rdb");
+                let (options, runtime) = b90c_open_runtime(path, paged);
+
+                runtime
+                    .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
+                    .expect("create docs");
+                runtime
+                    .execute_query(&format!(
+                        "CREATE INDEX idx_docs_id ON docs (id) USING {method}"
+                    ))
+                    .expect("create idx");
+
+                for doc in [
+                    r#"{"name":"upd_add"}"#,
+                    r#"{"name":"upd_null"}"#,
+                    r#"{"name":"upd_rename"}"#,
+                    r#"{"name":"del_me"}"#,
+                    r#"{"id":77,"name":"keep"}"#,
+                ] {
+                    runtime
+                        .execute_query(&format!("INSERT INTO docs DOCUMENT VALUES ({doc})"))
+                        .expect("insert doc");
+                }
+
+                let r_add = b90c_rid_for_name(&runtime, "docs", "upd_add");
+                let r_null = b90c_rid_for_name(&runtime, "docs", "upd_null");
+                let r_rename = b90c_rid_for_name(&runtime, "docs", "upd_rename");
+                let r_del = b90c_rid_for_name(&runtime, "docs", "del_me");
+
+                assert_eq!(
+                    b90c_sorted_names(
+                        &runtime,
+                        &format!("SELECT name FROM docs WHERE id = {r_add}")
+                    ),
+                    vec!["upd_add".to_string()]
+                );
+                assert_eq!(
+                    b90c_sorted_names(
+                        &runtime,
+                        &format!("SELECT name FROM docs WHERE id = {r_null}")
+                    ),
+                    vec!["upd_null".to_string()]
+                );
+                assert_eq!(
+                    b90c_sorted_names(
+                        &runtime,
+                        &format!("SELECT name FROM docs WHERE id = {r_rename}")
+                    ),
+                    vec!["upd_rename".to_string()]
+                );
+                assert_eq!(
+                    b90c_sorted_names(
+                        &runtime,
+                        &format!("SELECT name FROM docs WHERE id = {r_del}")
+                    ),
+                    vec!["del_me".to_string()]
+                );
+
+                // Promote id-less doc to explicit id = 9999.
+                runtime
+                    .execute_query(&format!("UPDATE docs SET id = 9999 WHERE id = {r_add}"))
+                    .expect("update add explicit id");
+                // Set id-less doc to explicit id = NULL.
+                runtime
+                    .execute_query(&format!("UPDATE docs SET id = NULL WHERE id = {r_null}"))
+                    .expect("update set id null");
+                // Update non-id field on id-less doc (MVCC new physical version, same logical_id).
+                runtime
+                    .execute_query(&format!(
+                        "UPDATE docs SET name = 'renamed' WHERE id = {r_rename}"
+                    ))
+                    .expect("update non-id field on id-less doc");
+                // Delete id-less doc by its fallback LogicalId.
+                runtime
+                    .execute_query(&format!("DELETE FROM docs WHERE id = {r_del}"))
+                    .expect("delete id-less doc");
+
+                let verify = |rt: &RedDBRuntime, phase: &str| {
+                    let ctx = format!("method={method} paged={paged} phase={phase}");
+                    assert!(
+                        b90c_sorted_names(rt, &format!("SELECT name FROM docs WHERE id = {r_add}"))
+                            .is_empty(),
+                        "old LogicalId must be retired after adding explicit id ({ctx})"
+                    );
+                    assert_eq!(
+                        b90c_sorted_names(rt, "SELECT name FROM docs WHERE id = 9999"),
+                        vec!["upd_add".to_string()],
+                        "new explicit id=9999 must be indexed ({ctx})"
+                    );
+                    assert!(
+                        b90c_sorted_names(
+                            rt,
+                            &format!("SELECT name FROM docs WHERE id = {r_null}")
+                        )
+                        .is_empty(),
+                        "old LogicalId must be retired after setting id=NULL ({ctx})"
+                    );
+                    assert_eq!(
+                        b90c_sorted_names(
+                            rt,
+                            &format!("SELECT name FROM docs WHERE id = {r_rename}")
+                        ),
+                        vec!["renamed".to_string()],
+                        "MVCC-updated id-less doc must remain indexed under stable logical_id ({ctx})"
+                    );
+                    assert!(
+                        b90c_sorted_names(rt, &format!("SELECT name FROM docs WHERE id = {r_del}"))
+                            .is_empty(),
+                        "deleted id-less doc must not remain indexed ({ctx})"
+                    );
+                    assert_eq!(
+                        b90c_sorted_names(rt, "SELECT name FROM docs WHERE id = 77"),
+                        vec!["keep".to_string()],
+                        "unrelated doc must remain indexed ({ctx})"
+                    );
+                };
+
+                verify(&runtime, "live");
+                runtime.flush().expect("flush");
+                verify(&runtime, "post_checkpoint");
+                drop(runtime);
+
+                let reopened = if paged {
+                    crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+                        RedDBRuntime::with_options(options.clone())
+                    })
+                    .expect("reopen paged")
+                } else {
+                    RedDBRuntime::with_options(options.clone()).expect("reopen resident")
+                };
+                verify(&reopened, "cold_reopen");
+                // Also verify deleting the MVCC-updated id-less doc after reopen cleans up cleanly.
+                reopened
+                    .execute_query(&format!("DELETE FROM docs WHERE id = {r_rename}"))
+                    .expect("delete renamed id-less doc");
+                assert!(
+                    b90c_sorted_names(
+                        &reopened,
+                        &format!("SELECT name FROM docs WHERE id = {r_rename}")
+                    )
+                    .is_empty(),
+                    "deleted MVCC-updated id-less doc must not remain indexed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b90c_document_body_dot_id_and_table_no_spurious_logical_id_fallback() {
+        // 1. Identity salting only affects `is_document && columns.contains("id")`.
+        let non_doc_id = projection_identity(&["id".into()], None, false, &[], &[], false);
+        let doc_id = projection_identity(&["id".into()], None, false, &[], &[], true);
+        assert_ne!(
+            non_doc_id, doc_id,
+            "Document(id) identity must salt so older incomplete disk trees rebuild"
+        );
+        let non_doc_name = projection_identity(&["name".into()], None, false, &[], &[], false);
+        let doc_name = projection_identity(&["name".into()], None, false, &[], &[], true);
+        assert_eq!(
+            non_doc_name, doc_name,
+            "Non-id Document indexes must keep byte-identical identity"
+        );
+
+        let dir = tempfile::tempdir().expect("b90c negative tempdir");
+        let (_, runtime) = b90c_open_runtime(dir.path().join("b90c_neg.rdb"), false);
+
+        // 2. Regular TABLE with nullable `id` and JSON `body` must NEVER fall back to LogicalId.
+        runtime
+            .execute_query("CREATE TABLE tbl (id INTEGER, body JSON, name TEXT)")
+            .expect("create tbl");
+        runtime
+            .execute_query("CREATE INDEX idx_tbl_id ON tbl (id) USING BTREE")
+            .expect("create idx_tbl_id");
+        runtime
+            .execute_query(r#"INSERT INTO tbl (id, body, name) VALUES (NULL, {"x":1}, 'row1')"#)
+            .expect("insert tbl");
+        let tbl_rid = b90c_rid_for_name(&runtime, "tbl", "row1");
+        assert!(
+            b90c_sorted_names(
+                &runtime,
+                &format!("SELECT name FROM tbl WHERE id = {tbl_rid}")
+            )
+            .is_empty(),
+            "regular TABLE rows with id=NULL must never match LogicalId"
+        );
+
+        // 3. Explicit `body.id` index on DOCUMENT must NOT fabricate LogicalId for id-less docs.
+        runtime
+            .execute_query("CREATE COLLECTION docs KIND DOCUMENT")
+            .expect("create docs");
+        runtime
+            .execute_query("CREATE INDEX idx_docs_body_id ON docs (body.id) USING HASH")
+            .expect("create body.id idx");
+        runtime
+            .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"name":"absent"})"#)
+            .expect("insert absent");
+        let r_absent = b90c_rid_for_name(&runtime, "docs", "absent");
+        runtime
+            .execute_query(&format!(
+                r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{r_absent},"name":"explicit"}})"#
+            ))
+            .expect("insert explicit");
+        assert_eq!(
+            b90c_sorted_names(
+                &runtime,
+                &format!("SELECT name FROM docs WHERE body.id = {r_absent}")
+            ),
+            vec!["explicit".to_string()],
+            "body.id must only match explicit body.id, never LogicalId"
         );
     }
 }

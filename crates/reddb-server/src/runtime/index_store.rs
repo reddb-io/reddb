@@ -940,27 +940,30 @@ impl SortedCompositeIndex {
         columns: &[String],
         fields: &[(String, Value)],
     ) -> Option<CompositeKey> {
+        Self::extract_composite_key_for_entity(columns, fields, false, EntityId::new(0))
+    }
+
+    fn extract_composite_key_for_entity(
+        columns: &[String],
+        fields: &[(String, Value)],
+        is_document: bool,
+        entity_id: EntityId,
+    ) -> Option<CompositeKey> {
         if columns.len() == 2 {
-            let v0 = fields
-                .iter()
-                .find(|(name, _)| name == &columns[0])
-                .map(|(_, v)| v)?;
-            let CanonicalizedValue::Exact(k0) = classify_sorted_value(v0) else {
+            let v0 = index_field_value_for_entity(fields, &columns[0], is_document, entity_id)?;
+            let CanonicalizedValue::Exact(k0) = classify_sorted_value(v0.as_ref()) else {
                 return None;
             };
-            let v1 = fields
-                .iter()
-                .find(|(name, _)| name == &columns[1])
-                .map(|(_, v)| v)?;
-            let CanonicalizedValue::Exact(k1) = classify_sorted_value(v1) else {
+            let v1 = index_field_value_for_entity(fields, &columns[1], is_document, entity_id)?;
+            let CanonicalizedValue::Exact(k1) = classify_sorted_value(v1.as_ref()) else {
                 return None;
             };
             return Some(CompositeKey::Pair([k0, k1]));
         }
         let mut tuple = Vec::with_capacity(columns.len());
         for column in columns {
-            let (_, value) = fields.iter().find(|(name, _)| name == column)?;
-            let CanonicalizedValue::Exact(key) = classify_sorted_value(value) else {
+            let value = index_field_value_for_entity(fields, column, is_document, entity_id)?;
+            let CanonicalizedValue::Exact(key) = classify_sorted_value(value.as_ref()) else {
                 return None;
             };
             tuple.push(key);
@@ -974,7 +977,19 @@ impl SortedCompositeIndex {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) {
-        if let Some(key) = Self::extract_composite_key(columns, fields) {
+        self.insert_fields_with_model(columns, entity_id, fields, false);
+    }
+
+    fn insert_fields_with_model(
+        &mut self,
+        columns: &[String],
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        is_document: bool,
+    ) {
+        if let Some(key) =
+            Self::extract_composite_key_for_entity(columns, fields, is_document, entity_id)
+        {
             self.insert_key(key, entity_id);
         } else {
             self.unindexed_rows = self.unindexed_rows.saturating_add(1);
@@ -1875,10 +1890,25 @@ impl SortedIndexManager {
         columns: &[String],
         entities: &[(EntityId, Vec<(String, Value)>)],
     ) -> usize {
+        self.build_composite_with_model(collection, columns, entities, false)
+    }
+
+    pub(crate) fn build_composite_with_model(
+        &self,
+        collection: &str,
+        columns: &[String],
+        entities: &[(EntityId, Vec<(String, Value)>)],
+        is_document: bool,
+    ) -> usize {
         let mut index = SortedCompositeIndex::new();
         let mut count = 0;
         for (eid, fields) in entities {
-            if let Some(key) = SortedCompositeIndex::extract_composite_key(columns, fields) {
+            if let Some(key) = SortedCompositeIndex::extract_composite_key_for_entity(
+                columns,
+                fields,
+                is_document,
+                *eid,
+            ) {
                 index.insert_key(key, *eid);
                 count += 1;
             } else {
@@ -2071,8 +2101,32 @@ impl SortedIndexManager {
         old_fields: &[(String, Value)],
         new_fields: &[(String, Value)],
     ) {
-        let old_tuple = SortedCompositeIndex::extract_composite_key(columns, old_fields);
-        let new_tuple = SortedCompositeIndex::extract_composite_key(columns, new_fields);
+        self.composite_entity_update_with_model(
+            collection, columns, entity_id, old_fields, new_fields, false,
+        );
+    }
+
+    pub(crate) fn composite_entity_update_with_model(
+        &self,
+        collection: &str,
+        columns: &[String],
+        entity_id: EntityId,
+        old_fields: &[(String, Value)],
+        new_fields: &[(String, Value)],
+        is_document: bool,
+    ) {
+        let old_tuple = SortedCompositeIndex::extract_composite_key_for_entity(
+            columns,
+            old_fields,
+            is_document,
+            entity_id,
+        );
+        let new_tuple = SortedCompositeIndex::extract_composite_key_for_entity(
+            columns,
+            new_fields,
+            is_document,
+            entity_id,
+        );
         if old_tuple == new_tuple {
             return;
         }
@@ -2124,6 +2178,7 @@ impl SortedIndexManager {
         columns: &[String],
         entity_id: EntityId,
         fields: &[(String, Value)],
+        is_document: bool,
     ) {
         let mut guard = self.composite.write();
         // Borrow the existing key; do not allocate collection/column copies
@@ -2132,7 +2187,7 @@ impl SortedIndexManager {
             .iter_mut()
             .find(|((name, indexed_columns), _)| name == collection && indexed_columns == columns)
         {
-            index.insert_fields(columns, entity_id, fields);
+            index.insert_fields_with_model(columns, entity_id, fields, is_document);
         }
     }
 
@@ -2145,13 +2200,23 @@ impl SortedIndexManager {
         columns: &[String],
         rows: &[(EntityId, Vec<(String, Value)>)],
     ) {
+        self.composite_insert_batch_with_model(collection, columns, rows, false);
+    }
+
+    pub(crate) fn composite_insert_batch_with_model(
+        &self,
+        collection: &str,
+        columns: &[String],
+        rows: &[(EntityId, Vec<(String, Value)>)],
+        is_document: bool,
+    ) {
         let mut guard = write_unpoisoned(&self.composite);
         let Some(idx) = guard.get_mut(&(collection.to_string(), columns.to_vec())) else {
             return;
         };
 
         for (entity_id, fields) in rows {
-            idx.insert_fields(columns, *entity_id, fields);
+            idx.insert_fields_with_model(columns, *entity_id, fields, is_document);
         }
     }
 
@@ -2581,6 +2646,13 @@ type PagedBtreeProviders =
 /// Unified index store aggregating all secondary index managers.
 pub struct IndexStore {
     uuid_columns: RwLock<HashMap<String, std::sync::Arc<[String]>>>,
+    /// Collections declared as `CollectionModel::Document`. Indexed `"id"`
+    /// extracts `document_logical_id_value(entity_id)` when `"id"` is absent
+    /// from the document JSON body (`B-90c`).
+    document_collections: RwLock<HashSet<String>>,
+    /// Lock-free count of `document_collections` so non-document tables skip
+    /// the `RwLock::read()` entirely on hot write/index paths.
+    document_collections_count: AtomicUsize,
     pub hash: HashIndexManager,
     pub bitmap: BitmapIndexManager,
     cron: RwLock<HashMap<(String, String), CronIndex>>,
@@ -2817,6 +2889,8 @@ impl IndexStore {
     pub fn new() -> Self {
         Self {
             uuid_columns: RwLock::default(),
+            document_collections: RwLock::new(HashSet::new()),
+            document_collections_count: AtomicUsize::new(0),
             hash: HashIndexManager::new(),
             bitmap: BitmapIndexManager::new(),
             cron: RwLock::default(),
@@ -2842,6 +2916,8 @@ impl IndexStore {
     pub(crate) fn clear_all(&self) {
         let _guard = self.lifecycle_transition.lock();
         self.uuid_columns.write().clear();
+        self.document_collections.write().clear();
+        self.document_collections_count.store(0, Ordering::Release);
         self.hash.clear();
         self.bitmap.clear();
         self.cron.write().clear();
@@ -2863,6 +2939,26 @@ impl IndexStore {
         } else {
             columns.insert(collection.to_owned(), names);
         }
+        drop(columns);
+        let is_document = db
+            .collection_contract(collection)
+            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+        let mut docs = self.document_collections.write();
+        if is_document {
+            docs.insert(collection.to_owned());
+        } else {
+            docs.remove(collection);
+        }
+        self.document_collections_count
+            .store(docs.len(), Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_document_collection(&self, collection: &str) -> bool {
+        if self.document_collections_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.document_collections.read().contains(collection)
     }
 
     pub(super) fn bound_fields<'a>(
@@ -3097,6 +3193,12 @@ impl IndexStore {
     pub(super) fn publish_concurrent_btree(&self, table: &str, prepared: Self) {
         let _publication = self.begin_indexed_mutation(table);
         let mut registry = self.registry.write();
+        {
+            let mut docs = self.document_collections.write();
+            docs.extend(prepared.document_collections.into_inner());
+            self.document_collections_count
+                .store(docs.len(), Ordering::Release);
+        }
         self.hash.merge_prepared_indexes(prepared.hash);
         self.sorted
             .indices
@@ -3118,6 +3220,13 @@ impl IndexStore {
             let mut columns = self.uuid_columns.write();
             columns.remove(collection);
             columns.extend(prepared.uuid_columns.into_inner());
+        }
+        {
+            let mut docs = self.document_collections.write();
+            docs.remove(collection);
+            docs.extend(prepared.document_collections.into_inner());
+            self.document_collections_count
+                .store(docs.len(), Ordering::Release);
         }
         self.hash.replace_collection_from(collection, prepared.hash);
         #[cfg(test)]
@@ -3329,6 +3438,7 @@ impl IndexStore {
             })
             .collect();
 
+        let is_document = self.is_document_collection(collection);
         let canonical_bytes = std::mem::size_of::<CanonicalKey>() as u64;
         let check_row_bytes =
             manager.has_backing() || manager.resident_bytes() > read_bytes_max as u64;
@@ -3386,12 +3496,15 @@ impl IndexStore {
                     continue;
                 };
                 let slot = slots.first().copied().flatten();
-                let resolved: Option<Cow<'_, Value>> = if row_has_json_body || col.contains('.') {
-                    index_field_value_from(col, |name| row.get_field(name))
-                } else {
-                    resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
-                        .map(Cow::Borrowed)
-                };
+                let resolved: Option<Cow<'_, Value>> =
+                    if row_has_json_body || col.contains('.') || is_document {
+                        index_field_value_from_entity(col, is_document, entity.logical_id(), |name| {
+                            row.get_field(name)
+                        })
+                    } else {
+                        resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
+                            .map(Cow::Borrowed)
+                    };
                 let Some(val) = resolved.as_deref() else {
                     continue;
                 };
@@ -3463,9 +3576,10 @@ impl IndexStore {
         // Single-source document collections store indexed fields inside a JSON
         // `body` column rather than top-level slots; route them to the generic
         // fallback so `index_field_value` handles body extraction identically.
-        if primary_schema
-            .as_ref()
-            .is_some_and(|s| s.iter().any(|c| c == "body"))
+        if self.is_document_collection(collection)
+            || primary_schema
+                .as_ref()
+                .is_some_and(|s| s.iter().any(|c| c == "body"))
             || manager.has_observed_row_field("body")
         {
             return Ok(false);
@@ -3885,6 +3999,7 @@ impl IndexStore {
         if let Some(hook) = self.before_build.lock().clone() {
             hook();
         }
+        let is_document = self.is_document_collection(collection);
         let col = columns.first().map(|s| s.as_str()).unwrap_or("");
         if columns.len() > 1 && columns.iter().any(|column| column.contains('.')) {
             return Err(
@@ -3899,7 +4014,8 @@ impl IndexStore {
                 }
                 let mut index = CronIndex::default();
                 for (id, fields) in entities {
-                    if let Some(value) = index_field_value(fields, col) {
+                    if let Some(value) = index_field_value_for_entity(fields, col, is_document, *id)
+                    {
                         index.update(*id, value.as_ref(), true);
                     }
                 }
@@ -3921,9 +4037,9 @@ impl IndexStore {
                 let mut count = 0;
                 for (entity_id, fields) in entities {
                     let key = if unique {
-                        unique_index_key(columns, fields)
+                        unique_index_key_for_entity(columns, fields, is_document, *entity_id)
                     } else {
-                        hash_index_key(columns, fields)
+                        hash_index_key_for_entity(columns, fields, is_document, *entity_id)
                     };
                     if let Some(key) = key {
                         self.hash
@@ -3939,7 +4055,9 @@ impl IndexStore {
 
                 let mut count = 0;
                 for (entity_id, fields) in entities {
-                    if let Some(value) = index_field_value(fields, col) {
+                    if let Some(value) =
+                        index_field_value_for_entity(fields, col, is_document, *entity_id)
+                    {
                         let key = value_to_bytes(value.as_ref());
                         self.bitmap
                             .insert(collection, col, *entity_id, &key)
@@ -3966,7 +4084,12 @@ impl IndexStore {
                 // `WHERE city='NYC' AND age>30` can seek prefix + range
                 // instead of intersecting two single-col results.
                 if columns.len() > 1 {
-                    let count = self.sorted.build_composite(collection, columns, entities);
+                    let count = self.sorted.build_composite_with_model(
+                        collection,
+                        columns,
+                        entities,
+                        is_document,
+                    );
                     if unique {
                         // Admission probes the byte key, not the sorted tuple
                         // index; keep a multi-valued pocket beside it.
@@ -3980,7 +4103,9 @@ impl IndexStore {
                             })
                             .map_err(|err| err.to_string())?;
                         for (entity_id, fields) in entities {
-                            if let Some(key) = hash_index_key(columns, fields) {
+                            if let Some(key) =
+                                hash_index_key_for_entity(columns, fields, is_document, *entity_id)
+                            {
                                 self.hash
                                     .insert(collection, &pocket, key, *entity_id)
                                     .map_err(|err| err.to_string())?;
@@ -3990,14 +4115,12 @@ impl IndexStore {
                     return Ok(count);
                 }
                 // Build sorted in-memory index for range scans (single col).
-                // Derive the indexed value for every row via `index_field_value`,
+                // Derive the indexed value for every row via `index_field_value_for_entity`,
                 // which resolves a bare promoted field (or a dotted path) from
                 // the document body when it is no longer a materialised column
-                // (single source of truth). For an ordinary stored column it
-                // returns the value directly, so this is a no-op there — but it
-                // ensures the sorted index is actually populated for a document
-                // field, instead of silently building an empty index.
-                let derived_entities = derive_index_entities_for_column(entities, col);
+                // (single source of truth), and falls back to the document
+                // logical ID when `"id"` is absent from a Document body.
+                let derived_entities = derive_index_entities_for_column(entities, col, is_document);
                 let count = self.sorted.build_index(collection, col, &derived_entities);
                 // Also build hash index for equality lookups on same column
                 self.hash
@@ -4009,7 +4132,9 @@ impl IndexStore {
                     })
                     .map_err(|err| err.to_string())?;
                 for (entity_id, fields) in entities {
-                    if let Some(value) = index_field_value(fields, col) {
+                    if let Some(value) =
+                        index_field_value_for_entity(fields, col, is_document, *entity_id)
+                    {
                         let key = value_to_bytes(value.as_ref());
                         self.hash
                             .insert(collection, &format!("{name}_hash"), key, *entity_id)
@@ -4493,6 +4618,7 @@ impl IndexStore {
             return Ok(());
         }
 
+        let is_document = self.is_document_collection(collection);
         for idx in &relevant {
             if self.index_is_paged(idx) {
                 continue;
@@ -4500,8 +4626,12 @@ impl IndexStore {
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
-                self.sorted
-                    .composite_insert_batch(collection, &idx.columns, rows);
+                self.sorted.composite_insert_batch_with_model(
+                    collection,
+                    &idx.columns,
+                    rows,
+                    is_document,
+                );
             }
 
             // Composite HASH / UNIQUE BTREE keys span several columns.
@@ -4510,7 +4640,12 @@ impl IndexStore {
                     .with_index_mut(collection, &pocket, |hash_index| {
                         hash_index.reserve(rows.len());
                         for (entity_id, fields) in rows {
-                            if let Some(key) = hash_index_key(&idx.columns, fields) {
+                            if let Some(key) = hash_index_key_for_entity(
+                                &idx.columns,
+                                fields,
+                                is_document,
+                                *entity_id,
+                            ) {
                                 hash_index.insert(key, *entity_id)?;
                             }
                         }
@@ -4531,7 +4666,12 @@ impl IndexStore {
                             hash_index.reserve(rows.len());
                             let mut stack = [0u8; 16];
                             for (entity_id, fields) in rows {
-                                if let Some(value) = index_field_value(fields, col) {
+                                if let Some(value) = index_field_value_for_entity(
+                                    fields,
+                                    col,
+                                    is_document,
+                                    *entity_id,
+                                ) {
                                     if idx.unique && matches!(value.as_ref(), Value::Null) {
                                         continue;
                                     }
@@ -4546,7 +4686,9 @@ impl IndexStore {
                 IndexMethodKind::BTree => {
                     let found = self.sorted.with_index_mut(collection, col, |sorted_index| {
                         for (entity_id, fields) in rows {
-                            if let Some(value) = index_field_value(fields, col) {
+                            if let Some(value) =
+                                index_field_value_for_entity(fields, col, is_document, *entity_id)
+                            {
                                 SortedIndexManager::insert_into_index(
                                     sorted_index,
                                     value.as_ref(),
@@ -4557,10 +4699,10 @@ impl IndexStore {
                     });
                     if !found {
                         // Match previous behavior: only fail if at least one row carries the column.
-                        if rows
-                            .iter()
-                            .any(|(_, fields)| index_field_value(fields, col).is_some())
-                        {
+                        if rows.iter().any(|(entity_id, fields)| {
+                            index_field_value_for_entity(fields, col, is_document, *entity_id)
+                                .is_some()
+                        }) {
                             return Err(format!(
                                 "sorted index for collection '{collection}' column '{col}' was not found"
                             ));
@@ -4573,7 +4715,12 @@ impl IndexStore {
                             hash_index.reserve(rows.len());
                             let mut stack = [0u8; 16];
                             for (entity_id, fields) in rows {
-                                if let Some(value) = index_field_value(fields, col) {
+                                if let Some(value) = index_field_value_for_entity(
+                                    fields,
+                                    col,
+                                    is_document,
+                                    *entity_id,
+                                ) {
                                     let key = value_to_bytes_cow(value.as_ref(), &mut stack);
                                     hash_index.insert_slice(&key, *entity_id)?;
                                 }
@@ -4584,7 +4731,9 @@ impl IndexStore {
                 }
                 IndexMethodKind::Cron => {
                     for (entity_id, fields) in rows {
-                        if let Some(value) = index_field_value(fields, col) {
+                        if let Some(value) =
+                            index_field_value_for_entity(fields, col, is_document, *entity_id)
+                        {
                             self.update_cron_postings(idx, *entity_id, value.as_ref(), true)?;
                         }
                     }
@@ -4592,7 +4741,9 @@ impl IndexStore {
                 IndexMethodKind::Bitmap => {
                     let mut stack = [0u8; 16];
                     for (entity_id, fields) in rows {
-                        if let Some(value) = index_field_value(fields, col) {
+                        if let Some(value) =
+                            index_field_value_for_entity(fields, col, is_document, *entity_id)
+                        {
                             let key = value_to_bytes_cow(value.as_ref(), &mut stack);
                             self.bitmap
                                 .insert(collection, col, *entity_id, &key)
@@ -4603,7 +4754,9 @@ impl IndexStore {
                 IndexMethodKind::H3 { resolution } => {
                     self.sorted.with_index_mut(collection, col, |sorted_index| {
                         for (entity_id, fields) in rows {
-                            if let Some(value) = index_field_value(fields, col) {
+                            if let Some(value) =
+                                index_field_value_for_entity(fields, col, is_document, *entity_id)
+                            {
                                 if let Some(cell) = h3_cell_value(value.as_ref(), resolution) {
                                     SortedIndexManager::insert_into_index(
                                         sorted_index,
@@ -4656,7 +4809,7 @@ impl IndexStore {
             });
         let has_paged =
             self.has_paged_btrees.load(Ordering::Acquire) || self.hash.has_paged_providers();
-        if has_legacy_uuid {
+        if has_legacy_uuid || self.is_document_collection(collection) {
             let materialized: Vec<(EntityId, Vec<(String, Value)>)> = ids
                 .iter()
                 .zip(rows.iter())
@@ -4870,10 +5023,15 @@ impl IndexStore {
             return Ok(());
         }
         let has_uuid = self.uuid_columns.read().contains_key(collection);
-        if has_uuid {
+        if has_uuid || self.is_document_collection(collection) {
             for entity in entities {
                 let fields = crate::application::ports::entity_row_fields_snapshot(entity);
-                self.index_entity_delete(collection, entity.id, &fields)?;
+                self.index_entity_delete_with_logical_id(
+                    collection,
+                    entity.id,
+                    entity.logical_id(),
+                    &fields,
+                )?;
             }
             return Ok(());
         }
@@ -5081,7 +5239,7 @@ impl IndexStore {
             return Ok(());
         }
         let has_uuid = self.uuid_columns.read().contains_key(collection);
-        if has_uuid {
+        if has_uuid || self.is_document_collection(collection) {
             let entities: Vec<crate::storage::UnifiedEntity> =
                 ids.iter().filter_map(|&id| manager.get(id)).collect();
             return self.index_entity_delete_batch(collection, &entities);
@@ -5311,6 +5469,7 @@ impl IndexStore {
         self.paged_btree_overlay_insert(collection, entity_id, fields)?;
         self.hash
             .paged_overlay_insert(collection, entity_id, fields);
+        let is_document = self.is_document_collection(collection);
         let registry = self.registry.read();
         for idx in registry.values() {
             if idx.collection != collection || self.index_is_paged(idx) {
@@ -5321,13 +5480,20 @@ impl IndexStore {
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
-                self.sorted
-                    .composite_insert_one(collection, &idx.columns, entity_id, fields);
+                self.sorted.composite_insert_one(
+                    collection,
+                    &idx.columns,
+                    entity_id,
+                    fields,
+                    is_document,
+                );
             }
 
             // Composite HASH / UNIQUE BTREE keys span several columns.
             if let Some(pocket) = idx.composite_key_pocket() {
-                if let Some(key) = hash_index_key(&idx.columns, fields) {
+                if let Some(key) =
+                    hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
+                {
                     self.hash
                         .insert(collection, &pocket, key, entity_id)
                         .map_err(|err| err.to_string())?;
@@ -5339,7 +5505,7 @@ impl IndexStore {
             }
 
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
-            if let Some(value) = index_field_value(fields, col) {
+            if let Some(value) = index_field_value_for_entity(fields, col, is_document, entity_id) {
                 let mut stack = [0u8; 16];
                 match idx.method {
                     IndexMethodKind::Cron => {
@@ -5402,8 +5568,34 @@ impl IndexStore {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
+        self.index_entity_delete_with_logical_id(collection, entity_id, entity_id, fields)
+    }
+
+    pub(crate) fn index_entity_delete_with_logical_id(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        logical_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
         let fields = self.bound_fields(collection, fields);
         let fields = fields.as_ref();
+        let is_document = self.is_document_collection(collection);
+        let delete_fields: Cow<'_, [(String, Value)]> = if is_document
+            && logical_id != entity_id
+            && !fields.iter().any(|(name, _)| name == "id")
+            && index_field_value(fields, "id").is_none()
+            && fields
+                .iter()
+                .any(|(name, val)| name == "body" && matches!(val, Value::Json(_)))
+        {
+            let mut augmented = fields.to_vec();
+            augmented.push(("id".to_string(), document_logical_id_value(logical_id)));
+            Cow::Owned(augmented)
+        } else {
+            Cow::Borrowed(fields)
+        };
+        let fields = delete_fields.as_ref();
         self.paged_btree_overlay_delete(collection, entity_id, fields)?;
         self.hash
             .paged_overlay_delete(collection, entity_id, fields);
@@ -5420,19 +5612,22 @@ impl IndexStore {
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
-                self.sorted.composite_entity_update(
+                self.sorted.composite_entity_update_with_model(
                     collection,
                     &idx.columns,
                     entity_id,
                     fields,
                     &[],
+                    is_document,
                 );
             }
 
             // Composite HASH / UNIQUE BTREE: drop the entry under the full
             // tuple key. Missing index on delete is non-fatal.
             if let Some(pocket) = idx.composite_key_pocket() {
-                if let Some(key) = hash_index_key(&idx.columns, fields) {
+                if let Some(key) =
+                    hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
+                {
                     let _ = self.hash.remove(collection, &pocket, &key, entity_id);
                 }
                 continue;
@@ -5442,7 +5637,7 @@ impl IndexStore {
             }
 
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
-            if let Some(value) = index_field_value(fields, col) {
+            if let Some(value) = index_field_value_for_entity(fields, col, is_document, entity_id) {
                 let mut stack = [0u8; 16];
                 match idx.method {
                     IndexMethodKind::Cron => {
@@ -5508,6 +5703,7 @@ impl IndexStore {
                 .paged_overlay_insert(collection, new_id, new_fields);
         }
 
+        let is_document = self.is_document_collection(collection);
         let registry = self.registry.read();
         for idx in registry.values() {
             if idx.collection != collection || self.index_is_paged(idx) {
@@ -5517,20 +5713,28 @@ impl IndexStore {
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
-                self.sorted.composite_entity_update(
+                self.sorted.composite_entity_update_with_model(
                     collection,
                     &idx.columns,
                     old_id,
                     old_fields,
                     &[],
+                    is_document,
                 );
-                self.sorted
-                    .composite_insert_one(collection, &idx.columns, new_id, new_fields);
+                self.sorted.composite_insert_one(
+                    collection,
+                    &idx.columns,
+                    new_id,
+                    new_fields,
+                    is_document,
+                );
             }
 
             if let Some(pocket) = idx.composite_key_pocket() {
-                let old_key = hash_index_key(&idx.columns, old_fields);
-                let new_key = hash_index_key(&idx.columns, new_fields);
+                let old_key =
+                    hash_index_key_for_entity(&idx.columns, old_fields, is_document, old_id);
+                let new_key =
+                    hash_index_key_for_entity(&idx.columns, new_fields, is_document, new_id);
                 match (old_key, new_key) {
                     (Some(ok), Some(nk)) if ok == nk => {
                         if !self
@@ -5561,8 +5765,8 @@ impl IndexStore {
             }
 
             let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
-            let old_val = index_field_value(old_fields, col);
-            let new_val = index_field_value(new_fields, col);
+            let old_val = index_field_value_for_entity(old_fields, col, is_document, old_id);
+            let new_val = index_field_value_for_entity(new_fields, col, is_document, new_id);
             let mut old_stack = [0u8; 16];
             let mut new_stack = [0u8; 16];
             match idx.method {
@@ -5700,6 +5904,7 @@ impl IndexStore {
         }
         self.paged_btree_overlay_insert(collection, new_id, fields)?;
         self.hash.paged_overlay_insert(collection, new_id, fields);
+        let is_document = self.is_document_collection(collection);
         let registry = self.registry.read();
         let mut stack = [0u8; 16];
         let mut name_buf = [0u8; 128];
@@ -5712,7 +5917,7 @@ impl IndexStore {
                 continue;
             }
             let col = idx.columns[0].as_str();
-            let Some(val) = index_field_value(fields, col) else {
+            let Some(val) = index_field_value_for_entity(fields, col, is_document, new_id) else {
                 continue;
             };
             match idx.method {
@@ -5755,6 +5960,7 @@ impl IndexStore {
         self.paged_btree_overlay_delete(collection, old_id, fields)?;
         self.hash.paged_overlay_delete(collection, old_id, fields);
         self.hash.note_paged_retired(collection, old_id);
+        let is_document = self.is_document_collection(collection);
         let registry = self.registry.read();
         let mut stack = [0u8; 16];
         let mut name_buf = [0u8; 128];
@@ -5767,7 +5973,7 @@ impl IndexStore {
                 continue;
             }
             let col = idx.columns[0].as_str();
-            let Some(val) = index_field_value(fields, col) else {
+            let Some(val) = index_field_value_for_entity(fields, col, is_document, old_id) else {
                 continue;
             };
             match idx.method {
@@ -5850,9 +6056,12 @@ impl IndexStore {
                 Some((idx.clone(), pocket))
             })
             .collect();
+        let is_document = self.is_document_collection(collection);
         for (idx, pocket) in &composite_pockets {
-            let old_key = hash_index_key(&idx.columns, old_fields);
-            let new_key = hash_index_key(&idx.columns, new_fields);
+            let old_key =
+                hash_index_key_for_entity(&idx.columns, old_fields, is_document, entity_id);
+            let new_key =
+                hash_index_key_for_entity(&idx.columns, new_fields, is_document, entity_id);
             if old_key == new_key {
                 continue;
             }
@@ -5903,8 +6112,8 @@ impl IndexStore {
                 // A real stored column — already handled by the damage loop.
                 continue;
             }
-            let old_value = index_field_value(old_fields, col);
-            let new_value = index_field_value(new_fields, col);
+            let old_value = index_field_value_for_entity(old_fields, col, is_document, entity_id);
+            let new_value = index_field_value_for_entity(new_fields, col, is_document, entity_id);
             match (old_value, new_value) {
                 (Some(old), Some(new)) => {
                     if old.as_ref() != new.as_ref() {
@@ -5986,6 +6195,72 @@ impl IndexStore {
         }
         out
     }
+
+    /// Entity-aware counterpart of [`Self::augment_body_derived_index_fields`]
+    /// that also surfaces the fallback logical `id` for `CollectionModel::Document`
+    /// rows whose JSON `body` omits `"id"` (`B-90c`).
+    pub fn augment_body_derived_index_fields_for_entity(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        fields: &[(String, Value)],
+        indexed_cols: &std::collections::HashSet<String>,
+    ) -> Vec<(String, Value)> {
+        let is_document = self.is_document_collection(collection);
+        let mut out = fields.to_vec();
+        for col in indexed_cols {
+            if out.iter().any(|(existing, _)| existing == col) {
+                continue;
+            }
+            if let Some(value) = index_field_value_for_entity(fields, col, is_document, entity_id) {
+                out.push((col.clone(), value.into_owned()));
+            }
+        }
+        out
+    }
+}
+
+/// Canonical SQL value for a Document's fallback logical `id` when `"id"` is
+/// absent from the document JSON body (`B-90b` / `B-90c`).
+///
+/// Uses `Value::Integer` whenever the raw entity ID fits in `i64` so both
+/// `HASH` and `BTREE` canonical key families match SQL integer literals and
+/// JSON integer `"id"` values 1:1.
+#[inline]
+pub(crate) fn document_logical_id_value(entity_id: EntityId) -> Value {
+    match i64::try_from(entity_id.raw()) {
+        Ok(id) => Value::Integer(id),
+        Err(_) => Value::UnsignedInteger(entity_id.raw()),
+    }
+}
+
+pub(crate) fn index_field_value_for_entity<'a>(
+    fields: &'a [(String, Value)],
+    column: &str,
+    is_document: bool,
+    entity_id: EntityId,
+) -> Option<Cow<'a, Value>> {
+    index_field_value_from_entity(column, is_document, entity_id, |name| {
+        fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value)
+    })
+}
+
+pub(crate) fn index_field_value_from_entity<'a>(
+    column: &str,
+    is_document: bool,
+    entity_id: EntityId,
+    mut field_value: impl FnMut(&str) -> Option<&'a Value>,
+) -> Option<Cow<'a, Value>> {
+    if let Some(value) = index_field_value_from(column, &mut field_value) {
+        return Some(value);
+    }
+    if is_document && column == "id" && matches!(field_value("body"), Some(Value::Json(_))) {
+        return Some(Cow::Owned(document_logical_id_value(entity_id)));
+    }
+    None
 }
 
 pub(crate) fn index_field_value<'a>(
@@ -6053,11 +6328,12 @@ pub(crate) fn index_field_value_from<'a>(
 fn derive_index_entities_for_column(
     entities: &[(EntityId, Vec<(String, Value)>)],
     column: &str,
+    is_document: bool,
 ) -> Vec<(EntityId, Vec<(String, Value)>)> {
     entities
         .iter()
         .filter_map(|(entity_id, fields)| {
-            index_field_value(fields, column)
+            index_field_value_for_entity(fields, column, is_document, *entity_id)
                 .map(|value| (*entity_id, vec![(column.to_string(), value.into_owned())]))
         })
         .collect()
@@ -6214,13 +6490,23 @@ fn value_to_bytes_len(value: &Value) -> u64 {
 /// (`('ab','c')` vs `('a','bc')`), and a row with an absent or NULL column has
 /// no key, because a NULL never equals anything and so cannot conflict.
 pub(crate) fn hash_index_key(columns: &[String], fields: &[(String, Value)]) -> Option<Vec<u8>> {
+    hash_index_key_for_entity(columns, fields, false, EntityId::new(0))
+}
+
+pub(crate) fn hash_index_key_for_entity(
+    columns: &[String],
+    fields: &[(String, Value)],
+    is_document: bool,
+    entity_id: EntityId,
+) -> Option<Vec<u8>> {
     match columns {
         [] => None,
-        [column] => index_field_value(fields, column).map(|value| value_to_bytes(value.as_ref())),
+        [column] => index_field_value_for_entity(fields, column, is_document, entity_id)
+            .map(|value| value_to_bytes(value.as_ref())),
         _ => {
             let mut key = Vec::new();
             for column in columns {
-                let value = index_field_value(fields, column)?;
+                let value = index_field_value_for_entity(fields, column, is_document, entity_id)?;
                 if matches!(value.as_ref(), Value::Null) {
                     return None;
                 }
@@ -6292,15 +6578,24 @@ pub(crate) fn bounded_hash_index_key_from<'a>(
 /// single column reserves no key either: a NULL never equals another NULL, as
 /// in a composite key and in a declared UNIQUE constraint.
 pub(crate) fn unique_index_key(columns: &[String], fields: &[(String, Value)]) -> Option<Vec<u8>> {
+    unique_index_key_for_entity(columns, fields, false, EntityId::new(0))
+}
+
+pub(crate) fn unique_index_key_for_entity(
+    columns: &[String],
+    fields: &[(String, Value)],
+    is_document: bool,
+    entity_id: EntityId,
+) -> Option<Vec<u8>> {
     if let [column] = columns {
         if matches!(
-            index_field_value(fields, column).as_deref(),
+            index_field_value_for_entity(fields, column, is_document, entity_id).as_deref(),
             Some(Value::Null)
         ) {
             return None;
         }
     }
-    hash_index_key(columns, fields)
+    hash_index_key_for_entity(columns, fields, is_document, entity_id)
 }
 
 /// The first row among `rows` that reserves the same unique key as an earlier

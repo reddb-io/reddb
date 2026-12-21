@@ -99,8 +99,14 @@ impl JoinProjection {
         Ok(if fields.contains(column) {
             let value = crate::document_body::read_body_field(body, column).ok_or(())?;
             join_hash_key(&value)
+        } else if let Some(value) = field(column) {
+            join_hash_key(value)
+        } else if self.0.is_document && column == "id" {
+            let fallback =
+                crate::runtime::index_store::document_logical_id_value(entity.logical_id());
+            join_hash_key(&fallback)
         } else {
-            field(column).and_then(join_hash_key)
+            None
         })
     }
 }

@@ -2370,6 +2370,13 @@ impl RedDBRuntime {
         // `body` (both bare like `score` and dotted like `body.score` /
         // `service.tier`) and nested JSON columns are projected faithfully.
         let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
+        let is_document = self
+            .db()
+            .collection_contract(&query.table)
+            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+        self.inner
+            .index_store
+            .bind_uuid_columns(&query.table, &self.db());
         let project_index_fields = |e: &crate::storage::UnifiedEntity| -> Vec<(String, Value)> {
             let mut out = Vec::with_capacity(query.columns.len());
             let mut push_field = |name: &str, value: &Value| {
@@ -2384,11 +2391,12 @@ impl RedDBRuntime {
             match &e.data {
                 crate::storage::EntityData::Row(row) => {
                     for col in &query.columns {
-                        if let Some(value) =
-                            super::index_store::index_field_value_from(col, |name| {
-                                row.get_field(name)
-                            })
-                        {
+                        if let Some(value) = super::index_store::index_field_value_from_entity(
+                            col,
+                            is_document,
+                            e.logical_id(),
+                            |name| row.get_field(name),
+                        ) {
                             push_field(col, value.as_ref());
                         }
                     }
@@ -2451,10 +2459,16 @@ impl RedDBRuntime {
                 e: &'a crate::storage::UnifiedEntity,
                 col: &str,
                 uuid_columns: &[String],
+                is_document: bool,
             ) -> Option<std::borrow::Cow<'a, Value>> {
                 let raw = match &e.data {
                     crate::storage::EntityData::Row(row) => {
-                        super::index_store::index_field_value_from(col, |name| row.get_field(name))
+                        super::index_store::index_field_value_from_entity(
+                            col,
+                            is_document,
+                            e.logical_id(),
+                            |name| row.get_field(name),
+                        )
                     }
                     crate::storage::EntityData::Node(node) => {
                         super::index_store::index_field_value_from(col, |name| {
@@ -2480,8 +2494,8 @@ impl RedDBRuntime {
             let mut growth_bytes = 0u64;
             manager.for_each_entity(|e| {
                 total_count += 1;
-                let v0 = resolve_entity_col(e, col0, &uuid_columns);
-                let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns));
+                let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
+                let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns, is_document));
                 let vals = [v0.as_deref(), v1.as_deref()];
                 growth_bytes = growth_bytes.saturating_add(
                     crate::runtime::memory_admission::estimate_index_entry_growth_values(
@@ -2506,8 +2520,9 @@ impl RedDBRuntime {
                     total_count,
                     |visit| {
                         manager.for_each_entity(|e| {
-                            let v0 = resolve_entity_col(e, col0, &uuid_columns);
-                            let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns));
+                            let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
+                            let v1 = col1
+                                .and_then(|c| resolve_entity_col(e, c, &uuid_columns, is_document));
                             visit(e.id, v0.as_deref(), v1.as_deref());
                             true
                         });
