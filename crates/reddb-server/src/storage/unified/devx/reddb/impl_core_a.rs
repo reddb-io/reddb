@@ -1153,7 +1153,23 @@ impl RedDB {
         if self.options.read_only {
             return Ok(());
         }
+        let waiting = std::time::Instant::now();
+        tracing::debug!(phase = "local_flush_lock", "waiting for publication lock");
         let _publication = self.store.vault_publication_lock.lock();
+        let wait_ms = waiting.elapsed().as_millis() as u64;
+        if wait_ms >= 200 {
+            tracing::info!(
+                phase = "local_flush_lock",
+                wait_ms,
+                "acquired publication lock"
+            );
+        } else {
+            tracing::debug!(
+                phase = "local_flush_lock",
+                wait_ms,
+                "acquired publication lock"
+            );
+        }
         self.flush_local_data(false, None, Default::default(), None)?;
         self.finish_local_flush()
     }

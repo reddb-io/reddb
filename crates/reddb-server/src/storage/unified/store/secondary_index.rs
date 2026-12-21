@@ -606,11 +606,7 @@ impl UnifiedStore {
         collection: &str,
         name: &str,
         identity: &SecondaryIndexIdentity,
-    ) -> Option<(
-        Arc<BTree>,
-        std::sync::Weak<BTree>,
-        std::sync::Weak<BTree>,
-    )> {
+    ) -> Option<(Arc<BTree>, std::sync::Weak<BTree>, std::sync::Weak<BTree>)> {
         let collection = Self::canonical_collection(collection);
         let trees = self.btree_indices.read();
         let data = trees.get(collection)?;
@@ -661,6 +657,7 @@ impl UnifiedStore {
         limit_bytes: usize,
     ) -> Result<BTreeMap<String, PublishedSecondaryIndex>, StoreError> {
         use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
+        let _timing = super::impl_pages::CheckpointPhase::start("secondary_indices", collection);
         let same_generation = previous.filter(|index| weak_matches_arc(&index.source, data));
         let mut next = same_generation
             .map(|index| index.secondary.clone())
@@ -702,11 +699,20 @@ impl UnifiedStore {
                     continue;
                 }
             }
+            tracing::debug!(collection, index = %name, "secondary index build started");
             builds.push((name, spec, Self::new_derived_btree(pager)?));
         }
         if builds.is_empty() {
             return Ok(next);
         }
+        #[cfg(test)]
+        super::impl_pages::REOPEN_WORK.with(|work| {
+            if let Some((target, rows, count)) =
+                work.get().filter(|(target, _, _)| *target == collection)
+            {
+                work.set(Some((target, rows, count + builds.len())));
+            }
+        });
         let source = PagedCollection::new(Arc::clone(data));
         let mut cursor = source.scan()?;
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
@@ -740,6 +746,7 @@ impl UnifiedStore {
             run.finish(self, pager, tree)?;
         }
         for (name, spec, tree) in builds {
+            tracing::debug!(collection, index = %name, "secondary index build ended");
             next.insert(
                 name.clone(),
                 PublishedSecondaryIndex {

@@ -363,20 +363,38 @@ impl RedDBRuntime {
         // Periodic maintenance can checkpoint too. Drain it before the final
         // flush so no worker can append a fresh ownership epoch after this
         // method has reported a closed, checkpointed source to its caller.
+        let stop_started = std::time::Instant::now();
+        tracing::info!(target: "reddb::lifecycle", phase = "stop_workers", "shutdown phase started");
         self.stop_replica_loop();
         if let Some(background_tasks) = &self.background_tasks {
             background_tasks.shutdown();
         }
+
+        tracing::info!(
+            target: "reddb::lifecycle",
+            phase = "stop_workers",
+            elapsed_ms = stop_started.elapsed().as_millis() as u64,
+            "shutdown phase ended"
+        );
 
         // Flush WAL + run any pending checkpoint. Local fsync is
         // unconditional — even a lease-lost replica needs its WAL on
         // disk before exit so a future restore has the latest tail.
         // The remote upload is gated separately so a lost-lease writer
         // doesn't clobber the new holder's state on its way out.
+        let flush_started = std::time::Instant::now();
+        tracing::info!(target: "reddb::lifecycle", phase = "local_flush", "shutdown phase started");
         if let Some(repl) = self.primary_replication() {
             repl.flush_dirty_slots();
         }
         let flush_res = self.db().flush_local_only();
+        tracing::info!(
+            target: "reddb::lifecycle",
+            phase = "local_flush",
+            elapsed_ms = flush_started.elapsed().as_millis() as u64,
+            success = flush_res.is_ok(),
+            "shutdown phase ended"
+        );
         report.flushed_wal = flush_res.is_ok();
         report.final_checkpoint = flush_res.is_ok();
         if let Err(err) = &flush_res {
