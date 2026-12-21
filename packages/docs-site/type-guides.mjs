@@ -26,8 +26,8 @@ export const typeGuides = {
     try: 'The port <code>00443</code> becomes <mark>443</mark>. Change it to <code>65536</code> to see a range error. Use IPADDR when a column needs to accept both IPv4 and IPv6.',
   },
   geo: {
-    task: 'Put an airport on the map',
-    why: 'Keep latitude and longitude together in one <strong>GEOPOINT</strong>. The pair uses eight bytes of coordinate data, half the payload of two 64-bit floats. The tradeoff is a grid of one millionth of a degree. Record size also includes storage overhead.',
+    task: 'Store a location for map queries',
+    why: 'Keep latitude and longitude together in one <strong>GEOPOINT</strong>. The pair uses eight bytes for coordinates, with a resolution of one millionth of a degree. Use <code>SEARCH SPATIAL</code> for a map rectangle, a radius or the nearest points.',
     try: 'Load the airport map and select Lisbon. Inspect the two values in the drawer, then select Madrid. The first coordinate is <mark>latitude</mark> and the second is longitude. Both airports lie west of Greenwich.',
   },
   locale: {

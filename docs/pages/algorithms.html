@@ -1,5 +1,6 @@
 <h1>Algorithms</h1>
-<p class="lead">Plan a flight between cities, trace a path between airports, or rank nearby points.</p>
+<p class="lead">Graph algorithms follow relationships. Vector search ranks similar items. Spatial search finds locations by distance or area.</p>
+<p>Start with <a href="{{page:collection-models}}#graph-algorithms">choosing a graph algorithm</a>, <a href="{{page:collection-models}}#vectors">vector similarity</a> or <a href="{{page:collection-models}}#maps">map queries</a>. The examples below use the same dataset so you can compare the results.</p>
 <h2 id="lisbon-to-rome">Flight itineraries · Lisbon to Rome and beyond</h2>
 <p><a href="{{page:directed-path-edges}}#signature">Directed path query signature</a> · <a href="{{page:route-selection}}#experiment">Experiment with a four-airport graph</a></p>
 <p>Choose cities across Europe, North America, Central America, the Caribbean and South America. Search by city, country or airport code, then compare the fewest connections with the lowest fare. A direct flight from Lisbon reaches Rome Fiumicino (FCO) for €160. Flying via Madrid reaches Rome Ciampino (CIA) for €95. Try São Paulo (GRU) to Madrid (MAD) for a transatlantic comparison.</p>
@@ -14,7 +15,7 @@
 <p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the airport codes in the data explorer to trace another route, such as LIS to JFK.</p>
 {{example:bfs}}
 <h2 id="rank-nearest-neighbors">Rank nearest neighbors</h2>
-<p>Treat latitude and longitude as a two-dimensional vector. Subtract Lisbon airport’s coordinates from each European airport’s coordinates, then sum the squares and sort. Lisbon ranks first with a distance of <mark>0</mark>. The score is in squared degrees and illustrates vector ranking.</p>
+<p>Treat latitude and longitude as a two-dimensional vector. Subtract Lisbon airport’s coordinates from each European airport’s coordinates, then sum the squares and sort. Lisbon ranks first with a distance of <mark>0</mark>. This score in squared degrees illustrates vector ranking. For distance in kilometres, use <a href="{{page:collection-models}}#maps">spatial search</a>.</p>
 {{example:nearest}}
 <h2 id="graph-reference">Graph reference</h2>
 {{list:graph}}

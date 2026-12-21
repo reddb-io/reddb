@@ -5,7 +5,7 @@ export const sections = [
   { id: 'introduction', label: 'Introduction', entry: 'getting-started',
     description: 'Learn how collections work and run your first query.', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
   { id: 'collections', label: 'Collections', entry: 'collection-models',
-    description: 'Compare tables, documents, graphs and key–value collections.', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
+    description: 'Choose how to store records, measurements, relationships and jobs.', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
   { id: 'types', label: 'Types', entry: 'types',
     description: 'Find SQL declarations and accepted column values.', icon: 'M3 5h12 M9 5v14 M14 10h8 M18 10v9' },
   { id: 'queries', label: 'Queries', entry: 'reference',

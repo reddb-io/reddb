@@ -1,91 +1,209 @@
 <h1>Collection models</h1>
-<p class="lead">Start with the question your application needs to answer. A <strong>collection model</strong> determines how RedDB organizes the records and what you can do with them.</p>
-<p>For a trip to Rome, keep the airport names in a <a href="#records">table</a>, connect airports with a <a href="#graph">graph</a> and track changing fares in a <a href="#time">time series</a>. Each model answers a different question about the same trip.</p>
-<p>Use an empty tutorial database on the RedDB server for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
+<p class="lead">A collection groups records that you read and write in the same way. Choose its model by the question you need to answer most often.</p>
+<ul>
+<li><strong>What is true now?</strong> Filter and join <a href="#records">tables</a>, read a nested <a href="#documents">document</a> or look up a <a href="#keys">value by key</a>.</li>
+<li><strong>What happened?</strong> Keep individual <a href="#streams">log events</a> in a stream. Track numeric trends with a <a href="#time">time series</a> or <a href="#metrics">API metrics</a>.</li>
+<li><strong>What is connected, nearby or similar?</strong> Follow a <a href="#graph">graph</a>, search a <a href="#maps">map</a> by distance or rank <a href="#vectors">vectors</a> by similarity.</li>
+<li><strong>What still needs doing?</strong> Put work in a <a href="#delivery">queue</a> and track acknowledgement.</li>
+</ul>
+<p>Run the SQL statements in order on one fresh RedDB server. The <a href="#browser-examples">interactive examples</a> use a separate database in your browser.</p>
 <aside data-model-tour aria-label="Collection examples"></aside>
-<h2 id="catalog">Inspect the catalog</h2>
-<p>The <code>model</code> column identifies one of RedDB’s 8 core collection models (<code>table</code>, <code>document</code>, <code>kv</code>, <code>graph</code>, <code>vector</code>, <code>time_series</code>, <code>queue</code>, <code>stream</code>), <code>profile</code> identifies any model-scoped specialization (<code>standard</code>, <code>ledger</code>, <code>config</code>, <code>vault</code>, <code>tree</code>, <code>metrics</code>), and <code>traits</code> lists active orthogonal contract traits (<code>append_only</code>, <code>hypertable</code>, <code>columnar</code>, <code>ttl</code>, <code>retention</code>, <code>events</code>, <code>ai</code>, <code>turbo</code>). For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="{{page:types}}">column type reference</a> for the values each type accepts.</p>
-<pre><code class="language-sql">SELECT name, model, profile, traits FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
-<h2 id="records">Tables and documents</h2>
-<p>A <strong>table</strong> gives each airport the same columns. A <strong>document</strong> can carry a nested arrival guide whose fields vary by airport. To see the difference, <a href="#airport-tables">read a Lisbon airport row</a>, then <a href="#airport-documents">inspect its arrival document</a>.</p>
-<pre><code class="language-sql">CREATE TABLE airports (code TEXT, city TEXT);
-INSERT INTO airports (code, city) VALUES ('LIS', 'Lisbon');
-SELECT city FROM airports WHERE code = 'LIS';</code></pre>
-<p>For an immutable audit history, declare a table <code>APPEND ONLY</code> (for example, <code>CREATE TABLE fare_audit (fare_cents INT) APPEND ONLY</code>), or use the hash-chained <strong>ledger</strong> profile (<code>CREATE COLLECTION fare_ledger KIND ledger</code>), which rejects updates, deletes, and TTL/retention to protect hash-chain continuity.</p>
-<pre><code class="language-sql">CREATE DOCUMENT guides;
-INSERT INTO guides DOCUMENT VALUES ({"airport":"LIS","arrival":{"meeting_point":"Blue desk"}});
-SELECT * FROM guides;</code></pre>
-<p>RedDB JSON v1 sorts decoded object keys by UTF-8 at each level and preserves array order. For example, <code>{"b":[2,1],"a":0}</code> becomes <code>{"a":0,"b":[2,1]}</code>. The encoding preserves Unicode spelling without normalizing it.</p>
-<h3 id="expiration">Expire short-lived records</h3>
-<p>Set a default lifetime for a table and override it for an individual row. This quote expires after 15 minutes. Rows without an override use the one-hour default.</p>
-<pre><code class="language-sql">CREATE TABLE short_quotes (route TEXT, cents INT) WITH TTL 60m;
-INSERT INTO short_quotes (route, cents) VALUES ('LIS-FCO', 16000) WITH TTL 15m;</code></pre>
-<p>In a cluster, the range owner runs expiration sweeps. Expiring a graph node also removes its incident edges. Time series can drop entire expired chunks. Ledger collections reject expiration to preserve the chain.</p>
-<h2 id="keys">Key–value, config and vault</h2>
-<p>A <strong>KV</strong> collection maps a key to a value, such as an ISO code to a country name. <strong>Config</strong> gives application settings named keys and dedicated get/put operations. A <strong>vault</strong> holds secrets such as a provider credential. The vault example requires a server started with an enabled, unsealed auth vault and a principal authorized to manage secrets. Use a disposable value when trying it. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/deployment/first-boot.md">Vault first boot</a>.</p>
-<pre><code class="language-sql">CREATE KV countries;
-INSERT INTO countries KV (key, value) VALUES ('PT', 'Portugal');
-SELECT value FROM countries WHERE key = 'PT';</code></pre>
-<pre><code class="language-sql">CREATE CONFIG planner_settings;
-PUT CONFIG planner_settings currency = 'EUR';
-GET CONFIG planner_settings currency;</code></pre>
-<pre><code class="language-sql">CREATE VAULT planner_secrets;
-VAULT PUT planner_secrets.provider_token = 'example-only';</code></pre>
-<h2 id="graph">Graphs</h2>
-<p>In a <strong>graph</strong>, nodes have identities and edges have direction. Here the edge goes from LIS to FCO and carries a fare of 16,000 euro cents. The <a href="{{page:route-selection}}">route lab</a> adds a competing route so you can compare edge count with total weight.</p>
+
+<h2 id="records">Tables</h2>
+<p>A <strong>table</strong> stores rows with named, typed columns. Choose it when you need to compare many records by the same fields, enforce a key or join related facts. Keep one row per entity when an update should replace its previous state.</p>
+<p>Use a <a href="#streams">stream</a> when every change matters. For a fixed set of fields with an immutable history, a table can also be <code>APPEND ONLY</code>.</p>
+<aside data-note="info" title="Service endpoints"><p>Store an address and port separately to find every service on a host. <a href="{{page:types/network}}">IPADDR and PORT</a> validate each part on write.</p></aside>
+<pre><code class="language-sql">CREATE TABLE services (
+  name TEXT PRIMARY KEY, host IPADDR, port PORT
+);
+INSERT INTO services (name, host, port)
+VALUES ('billing', '192.0.2.15', 443);
+SELECT name, port FROM services
+WHERE host = CAST('192.0.2.15' AS IPADDR);</code></pre>
+
+<h2 id="documents">Documents</h2>
+<p>A <strong>document</strong> keeps a nested JSON record together. Choose it when fields vary between records or a parent owns a list of children that you usually read together. A dotted path selects one nested field. Give a child its own table when other records need to reference or update it independently.</p>
+<aside data-note="info" title="Incoming webhooks"><p>Keep each provider’s JSON payload and extract the customer ID for a lookup. Other providers can send different fields.</p></aside>
+<pre><code class="language-sql">CREATE DOCUMENT webhooks;
+INSERT INTO webhooks DOCUMENT VALUES
+  ({"kind":"signup","customer":{"id":"c7"}});
+SELECT customer.id AS customer_id
+FROM webhooks WHERE kind = 'signup';</code></pre>
+<details><summary>How JSON values are stored</summary>
+<p>RedDB sorts decoded object keys by UTF-8 at each level and preserves array order. For example, <code>{"b":[2,1],"a":0}</code> becomes <code>{"a":0,"b":[2,1]}</code>. The encoding preserves Unicode spelling without normalizing it.</p>
+</details>
+
+<h2 id="keys">Key–value</h2>
+<p>A <strong>key–value collection</strong> maps one exact key to one value. Choose it when the caller already knows the key and needs the whole value. If the caller searches by several properties of that value, a table or document exposes those fields directly.</p>
+<aside data-note="info" title="Short links"><p>Resolve an alias in one lookup. The same pattern works for a session by ID or a locale by account key.</p></aside>
+<pre><code class="language-sql">CREATE KV links;
+INSERT INTO links KV (key, value)
+VALUES ('start', '/guide/getting-started/');
+SELECT value FROM links WHERE key = 'start';</code></pre>
+<h3 id="settings">Config and vault</h3>
+<p>The <strong>config</strong> profile gives named settings dedicated read and write commands. The <strong>vault</strong> profile protects secrets. Vault operations require an enabled, unsealed vault and a principal with permission to manage secrets. See <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/deployment/first-boot.md">vault setup</a>.</p>
+<details><summary>Set a retry limit and store a disposable token</summary>
+<pre><code class="language-sql">CREATE CONFIG mail_settings;
+PUT CONFIG mail_settings retry_limit = 3;
+GET CONFIG mail_settings retry_limit;</code></pre>
+<pre><code class="language-sql">CREATE VAULT mail_secrets;
+VAULT PUT mail_secrets.provider_token = 'example-only';</code></pre>
+</details>
+
+<h2 id="streams">Streams for application logs</h2>
+<p>A <strong>stream</strong> is an append-only history of events. Use this collection to store application logs, inspect individual failures or replay a sequence. Each insert records when the event was written. A read leaves the history intact. Updates and deletes are rejected.</p>
+<p>Keep a trace ID, severity and message on each log entry. Include a separate event time if records can arrive late. Set <code>created_at</code> explicitly in Unix milliseconds when using retention. Once a sweep removes an entry, replay cannot recover it.</p>
+<aside data-note="info" title="Trace a failed API request"><p>Use <code>NOW()</code> for the log timestamp. Filter by the trace ID to follow one request across services. Use <a href="#metrics">metrics</a> to see how often requests fail.</p></aside>
+<pre><code class="language-sql">CREATE COLLECTION app_events KIND stream;
+ALTER COLLECTION app_events SET RETENTION 7 d;
+INSERT INTO app_events (created_at, severity, trace_id, message)
+VALUES (NOW(), 'warn', 't17', 'request timed out');
+SELECT rid, created_at, message FROM app_events
+WHERE trace_id = 't17' ORDER BY rid;</code></pre>
+
+<h2 id="time">Time series</h2>
+<p>A <strong>time series</strong> records a numeric value at successive instants. A metric name identifies the measurement and tags distinguish its sources. Use it to plot trends, compare time windows or find peaks. Keep units consistent within a series.</p>
+<aside data-note="info" title="Sensor readings"><p>Record one sample per observation. The tag identifies the sensor and the timestamp is Unix time in nanoseconds.</p></aside>
+<pre><code class="language-sql">CREATE TIMESERIES readings;
+INSERT INTO readings (metric, value, tags, timestamp)
+VALUES ('temperature_c', 18, {"sensor":"s1"}, 1704067200000000000);
+SELECT timestamp, value FROM readings
+WHERE metric = 'temperature_c' ORDER BY timestamp;</code></pre>
+
+<h2 id="metrics">API metrics</h2>
+<p>The <strong>metrics</strong> profile of a time series accepts Prometheus samples. Use counters, gauges and histograms to power dashboards and alerts. Within a tenant and namespace, a metric name and its labels identify a series. See <a href="#chunks">how to partition metrics</a>.</p>
+<ul>
+<li>A <strong>counter</strong> accumulates events and can reset on restart. Use <code>rate</code> for requests per second or <code>increase</code> for a window total.</li>
+<li>A <strong>gauge</strong> measures a level that can rise or fall. Read it directly for active requests or queue depth.</li>
+<li>A classic <strong>histogram</strong> counts observations in buckets. Use the rate of cumulative bucket counts to estimate latency percentiles.</li>
+</ul>
+<p>Choose bounded labels such as method, route template and status class. Each distinct label combination creates another series. Keep request IDs and full URLs in <a href="#streams">logs</a>.</p>
+<aside data-note="info" title="Monitor an HTTP API"><p>Create a collection, then point a Prometheus remote write client at <code>POST /api/v1/write?collection=sre</code>. Send samples for the names below. Use <code>GET /api/v1/query</code> for an instant or <code>GET /api/v1/query_range</code> for a chart.</p></aside>
+<pre><code class="language-sql">CREATE METRICS sre RETENTION 30 d;</code></pre>
+<details><summary>PromQL for throughput, active requests and p95 latency</summary>
+<p>Pass each expression as the <code>query</code> parameter. For a range, also supply <code>start</code>, <code>end</code> and <code>step</code>. The third expression expects classic histogram buckets with an <code>le</code> label.</p>
+<pre><code class="language-promql">rate(http_requests_total[5m])
+
+http_requests_in_flight
+
+histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))</code></pre>
+</details>
+<h3 id="chunks">Shards for metrics</h3>
+<p>A <strong>chunk</strong> groups records from a time interval so queries can skip unrelated periods. A <strong>shard key</strong> determines which <a href="{{page:deploy-cluster}}#ownership">range owner</a> handles a write. In a cluster, the tenant and namespace route a Prometheus remote write batch together. Varying a label can create more series without changing that routing key.</p>
+<p>Choose a <strong>hypertable</strong> for timestamped rows with several fields when you need explicit time chunks and a separate partition key. Pick a key with enough distinct values to spread concurrent writes.</p>
+<aside data-note="info" title="Per-host measurements"><p>Group rows into hourly chunks and partition by host. Writes from different hosts can reach different ranges. A time filter still narrows the chunks to read.</p></aside>
+<pre><code class="language-sql">CREATE HYPERTABLE host_samples TIME_COLUMN ts
+CHUNK_INTERVAL '1h' PARTITION BY HASH (host);</code></pre>
+
+<h2 id="graph">How graphs work</h2>
+<p>A <strong>graph</strong> stores entities as nodes and relationships as edges. Each directed edge connects two endpoints, <code>from</code> and <code>to</code>. A label describes the relationship and an optional weight gives the cost of following it.</p>
+<p>Use a graph to follow a chain of unknown length. If edges point from callers to services, follow outgoing edges to find dependencies and incoming edges to find dependents. One hop crosses one edge. The fewest hops and the lowest total cost can lead to different paths.</p>
+<aside data-note="info" title="Compare two paths"><p>Create the nodes and edges on the same running server. A direct link costs 12. Going through a relay costs 3 + 4. Run the query with <code>dijkstra</code> for the cheaper path, then with <code>bfs</code> for the direct link.</p></aside>
 <pre><code class="language-sql">CREATE GRAPH routes;
-INSERT INTO routes NODE (label) VALUES ('LIS'), ('FCO');
-INSERT INTO routes EDGE (label, from, to, weight) VALUES ('flight', 'LIS', 'FCO', 16000);</code></pre>
+INSERT INTO routes NODE (label, node_type)
+VALUES ('app', 'Service'), ('relay', 'Service'),
+       ('store', 'Service');
+INSERT INTO routes EDGE (label, from, to, weight)
+VALUES ('link', 'app', 'store', 12),
+       ('link', 'app', 'relay', 3),
+       ('link', 'relay', 'store', 4);
+GRAPH SHORTEST_PATH FROM 'app' TO 'store'
+ALGORITHM dijkstra;</code></pre>
+<h3 id="graph-algorithms">Graph algorithms</h3>
+<ul>
+<li><a href="{{page:algorithms/graph/pathfinding}}">Find a path</a> with breadth-first search (BFS) for the fewest hops. Bidirectional BFS starts at both endpoints. Dijkstra minimizes the sum of nonnegative weights. The generic A* implementation uses a neutral heuristic, so it can explore as much of the graph as Dijkstra. Bellman–Ford handles negative weights and flags reachable negative cycles.</li>
+<li><a href="{{page:algorithms/graph/topology}}">Order dependencies</a> with a topological sort. In an acyclic graph each edge’s source comes before its target. Use <a href="{{page:algorithms/graph/cycles}}">cycle detection</a> to find circular dependencies.</li>
+<li><a href="{{page:algorithms/graph/centrality}}">Measure importance</a> with degree for direct connections, PageRank for influence or betweenness for nodes that lie on many shortest paths.</li>
+<li><a href="{{page:algorithms/graph/community}}">Identify groups</a> with connected components for separate networks. Louvain and label propagation identify communities within them.</li>
+</ul>
+<aside data-note="neutral" title="Try it in the browser"><p>Change an edge weight in the <a href="{{page:route-selection}}#experiment">route lab</a>. Watch which path changes. To return the actual edges, see <a href="{{page:directed-path-edges}}#signature">directed_path_edges</a>.</p></aside>
+
+<h2 id="maps">Maps and spatial search</h2>
+<p>Use a <a href="{{page:types/geo}}#geopoint">GEOPOINT</a> column on a table for a map pin, or a <a href="{{page:types/geo}}#recognized-point-shapes">point field in a document</a> for nested locations. Geography is a property of the record. Use a graph as well when travel depends on which locations are connected.</p>
+<p>Choose <code>RADIUS</code> for a distance limit in kilometres, <code>NEAREST</code> for the closest <em>k</em> points or <code>BBOX</code> for the visible map rectangle. An H3 index groups nearby candidates into cells. Radius and nearest searches return the entity ID and distance.</p>
+<p><code>GEOPOINT</code> takes latitude first. A GeoJSON Point takes longitude first. Reversing two valid numbers can silently put a marker in the wrong place.</p>
+<aside data-note="info" title="Find pickup points within 3 km"><p>The centre and stored position both use latitude, longitude. The query returns the pickup point about 1.16 km away. See the <a href="{{page:flight-fares}}#airport-map">interactive map</a> to inspect a point.</p></aside>
+<pre><code class="language-sql">CREATE TABLE pickup (name TEXT, position GEOPOINT);
+INSERT INTO pickup (name, position)
+VALUES ('Museum', '48.8606,2.3376');
+CREATE INDEX pickup_geo ON pickup (position) USING H3;
+SEARCH SPATIAL RADIUS 48.8566 2.3522 3.0
+COLLECTION pickup COLUMN position;</code></pre>
+
 <h2 id="vectors">Vectors</h2>
-<p>A <strong>vector</strong> represents an item as a fixed number of coordinates. Here a guide has two illustrative coordinates and text to return with the match. For semantic retrieval, generate the query vector and stored embeddings with the <strong data-emphasis="underline">same model and dimension</strong>. The <a href="{{page:algorithms/vectors/hnsw}}">HNSW reference</a> describes approximate nearest-neighbor lookup.</p>
-<pre><code class="language-sql">CREATE VECTOR guide_embeddings DIM 2 METRIC cosine;
-INSERT INTO guide_embeddings VECTOR (dense, content) VALUES ([0.8,0.2], 'Lisbon arrivals');
-VECTOR SEARCH guide_embeddings SIMILAR TO [1,0] MODE EXACT LIMIT 1;</code></pre>
-<h2 id="time">Time series and metrics</h2>
-<p>A <strong>time series</strong> records a numeric observation at a time. Here the value is a fare in cents, with a route tag and a Unix timestamp in nanoseconds. The <a href="{{page:flight-fares}}">fare lab</a> queries these observations in time order.</p>
-<pre><code class="language-sql">CREATE TIMESERIES fares;
-INSERT INTO fares (metric, value, tags, timestamp)
-VALUES ('fare_cents', 16000, {"route":"LIS-FCO"}, 1704067200000000000);</code></pre>
-<p>A <strong>metrics collection</strong> stores operational measurements, such as the number of route searches per service. A <strong>hypertable</strong> partitions a logical table by time. For a daily flight movement log, each day’s timestamps belong to a separate chunk. A time-range filter can skip chunks outside its interval.</p>
-<pre><code class="language-sql">CREATE METRICS planner_metrics;</code></pre>
-<pre><code class="language-sql">CREATE HYPERTABLE flight_movements TIME_COLUMN ts CHUNK_INTERVAL '1d';
-SELECT LIST_HYPERTABLES();</code></pre>
-<h2 id="delivery">Queues, streams, and event delivery</h2>
-<p>A <strong>work queue</strong> hands a job to a consumer, which acknowledges it after processing. Here the job asks a worker to refresh a route’s fare. A fanout queue distributes a message to independent consumer groups. Table event subscriptions can feed changes into a queue. For replayable, append-only event logs with automatic timestamps and ordered retention sweeps, use the first-class <strong>stream</strong> collection model (<code>CREATE COLLECTION ... KIND stream</code>); an ephemeral notification is suitable for a live UI hint such as “fare refreshed”.</p>
-<pre><code class="language-sql">CREATE QUEUE fare_jobs WORK;
-QUEUE PUSH fare_jobs '{"route":"LIS-FCO"}';</code></pre>
-<pre><code class="language-sql">CREATE COLLECTION fare_stream KIND stream;
-INSERT INTO fare_stream (route, fare_cents) VALUES ('LIS-FCO', 16000);</code></pre>
-<p>The queue’s deque operations can place an urgent job at the front. A table can also publish an event envelope when a row changes, for example each time a gate assignment is inserted.</p>
-<pre><code class="language-sql">QUEUE LPUSH fare_jobs '{"route":"LIS-MAD","urgent":true}';
-CREATE TABLE gate_assignments (flight TEXT, gate TEXT) WITH EVENTS;
-INSERT INTO gate_assignments (flight, gate) VALUES ('LIS-FCO', 'A3');</code></pre>
-<p><a href="{{page:queues}}">Try batch delivery and replay</a> with two independent consumer groups and learn when to keep leases in memory.</p>
-<h2 id="estimates">Statistical analytics and sketches (<code>red.sketches</code>)</h2>
-<p>RedDB supports statistical sketches in two ways: inline SQL approximate aggregates over any table, time series, or stream (<code>APPROX_COUNT_DISTINCT</code>, <code>APPROX_PERCENTILE</code>, <code>APPROX_TOP_K</code>, plus mergeable <code>HLL_STATE</code>/<code>HLL_MERGE</code>/<code>HLL_COUNT</code> and <code>TDIGEST_STATE</code>/<code>TDIGEST_MERGE</code>/<code>TDIGEST_QUANTILE</code> for multi-tier rollups), and standalone live synopses registered in <code>red.sketches</code> rather than <code>red.collections</code>. <strong>HyperLogLog</strong> estimates distinct count, a <strong>Count-Min Sketch</strong> estimates frequency, and a <strong>Cuckoo filter</strong> checks membership with deletion. A positive filter check can be a false positive, so consult the source record before taking action.</p>
-<p>Try three bookings by two travelers. Across shards, RedDB merges partial sketches. Adding local distinct counts could count the same traveler twice, and averaging local percentiles would lose the distribution.</p>
-<pre><code class="language-sql">CREATE TABLE booking_events (traveler_id TEXT, fare_cents INT, route TEXT);
-INSERT INTO booking_events (traveler_id, fare_cents, route) VALUES
-  ('a', 16000, 'LIS-FCO'), ('b', 9500, 'LIS-MAD'), ('a', 9800, 'LIS-MAD');
-SELECT
-  APPROX_COUNT_DISTINCT(traveler_id) AS unique_travelers,
-  APPROX_PERCENTILE(fare_cents, 0.99) AS p99_fare_cents,
-  APPROX_TOP_K(route, 5) AS busiest_routes
-FROM booking_events;</code></pre>
-<pre><code class="language-sql">CREATE HLL travelers;
-HLL ADD travelers 'traveler-1' 'traveler-1';
-HLL COUNT travelers;
-SELECT name, kind, estimate, memory_bytes FROM red.sketches ORDER BY name;</code></pre>
-<pre><code class="language-sql">CREATE SKETCH searches;
-SKETCH ADD searches 'LIS-FCO' 2;</code></pre>
-<pre><code class="language-sql">CREATE FILTER seen_bookings;
-FILTER ADD seen_bookings 'booking-1';</code></pre>
+<p>A <strong>vector</strong> represents an item as a fixed number of coordinates. Use a vector collection to rank similar items when an exact name or key is unavailable. The distance metric defines what “near” means. Cosine compares direction, so doubling a vector’s length preserves its rank.</p>
+<p>Generate stored and query embeddings with the <strong data-emphasis="underline">same model and dimension</strong>. Start with exact search to check relevance. For larger collections, measure how often an approximate index such as <a href="{{page:algorithms/vectors/hnsw}}">HNSW</a> returns the same top results.</p>
+<aside data-note="info" title="Rank support articles"><p>These two-dimensional vectors illustrate ranking. The query points along the first axis, so “Account recovery” ranks ahead of “Billing”.</p></aside>
+<pre><code class="language-sql">CREATE VECTOR articles DIM 2 METRIC cosine;
+INSERT INTO articles VECTOR (dense, content)
+VALUES ([0.8,0.2], 'Account recovery'),
+       ([0.1,0.9], 'Billing');
+VECTOR SEARCH articles SIMILAR TO [1,0]
+MODE EXACT LIMIT 1;</code></pre>
+
+<h2 id="delivery">Queues</h2>
+<p>A <strong>queue</strong> tracks delivery of work. A worker claims a message for a limited time, performs the action and acknowledges success. If the lease expires first, another attempt can run. Make the action safe to repeat.</p>
+<p>Choose <code>WORK</code> when workers share a backlog. Choose <code>FANOUT</code> when each consumer group needs its own progress and replay position. Use a <a href="#streams">stream</a> for a history you can inspect without taking a lease.</p>
+<aside data-note="info" title="Send a receipt"><p>Queue the order ID. A worker can use that ID to prevent duplicate emails. Continue with <a href="{{page:queues}}#work">batch reads and acknowledgements</a> or <a href="{{page:queues}}#replay">replay one fanout group</a>.</p></aside>
+<pre><code class="language-sql">CREATE QUEUE receipts WORK;
+QUEUE GROUP CREATE receipts mailers;
+QUEUE PUSH receipts 'order-42';
+QUEUE READ receipts GROUP mailers CONSUMER w1 COUNT 1;</code></pre>
+<details><summary>Prioritize a job or publish row changes</summary>
+<p><code>LPUSH</code> puts urgent work at the front. A table with <code>WITH EVENTS</code> publishes changes that a subscription can deliver to a queue.</p>
+<pre><code class="language-sql">QUEUE LPUSH receipts 'order-43';
+CREATE TABLE orders (id TEXT, state TEXT) WITH EVENTS;
+INSERT INTO orders (id, state) VALUES ('order-44', 'paid');</code></pre>
+</details>
+
+<h2 id="catalog">Inspect the catalog</h2>
+<p>In <code>red.collections</code>, <code>model</code> identifies one of eight ways to organize data. A <code>profile</code> specializes a model. The <code>traits</code> column lists behaviors such as expiration or append-only writes. Use <code>DESCRIBE</code> to inspect a table’s <a href="{{page:types}}">column types</a>.</p>
+<aside data-note="neutral" title="Check the metrics collection"><p>Look for <code>sre</code>. Its model is <code>time_series</code>, its profile is <code>metrics</code> and its traits include <code>retention</code>.</p></aside>
+<pre><code class="language-sql">SELECT name, model, profile, traits
+FROM red.collections
+WHERE internal = false ORDER BY name;</code></pre>
+<h3 id="expiration">Expiration and audit history</h3>
+<p>A default time to live (TTL) sets a lifetime for each record. A write can override it. In a cluster, the range owner runs expiration sweeps. Expiring a graph node removes its incident edges. Time series can drop whole expired chunks.</p>
+<p>For a hash-chained audit history, use the <strong>ledger</strong> profile. It rejects updates, deletes, TTL and retention to preserve the chain.</p>
+<details><summary>Expire one token early and create a separate ledger</summary>
+<pre><code class="language-sql">CREATE TABLE tokens (token_id TEXT) WITH TTL 60m;
+INSERT INTO tokens (token_id) VALUES ('a7') WITH TTL 15m;
+CREATE COLLECTION audit_history KIND ledger;</code></pre>
+</details>
+
+<h2 id="estimates">Statistical sketches</h2>
+<p>Use a sketch when you can trade exact answers for bounded memory. HyperLogLog estimates distinct counts. Count-Min Sketch estimates frequencies. A Cuckoo filter tests membership and supports deletion. Verify a possible match against the source before acting.</p>
+<p>Query existing rows with approximate aggregates, or maintain a standalone sketch in <code>red.sketches</code>. Across shards, merge the underlying HLL or t-digest states. Adding local distinct counts can count an ID twice. Averaging local percentiles loses the shape of the distribution.</p>
+<details><summary>Estimate visitors, latency and popular paths</summary>
+<pre><code class="language-sql">CREATE TABLE visits (visitor TEXT, ms INT, page_url TEXT);
+INSERT INTO visits (visitor, ms, page_url) VALUES
+  ('a', 16, '/'), ('b', 95, '/docs'), ('a', 98, '/docs');
+SELECT APPROX_COUNT_DISTINCT(visitor) AS visitors,
+       APPROX_PERCENTILE(ms, 0.99) AS p99_ms,
+       APPROX_TOP_K(page_url, 5) AS popular
+FROM visits;</code></pre>
+<p>For rollups, use <code>HLL_STATE</code>, <code>HLL_MERGE</code> and <code>HLL_COUNT</code> for distinct counts or <code>TDIGEST_STATE</code>, <code>TDIGEST_MERGE</code> and <code>TDIGEST_QUANTILE</code> for percentiles.</p>
+</details>
+<details><summary>Maintain standalone sketches</summary>
+<pre><code class="language-sql">CREATE HLL visitors;
+HLL ADD visitors 'a' 'a';
+HLL COUNT visitors;
+CREATE SKETCH hits;
+SKETCH ADD hits '/docs' 2;
+CREATE FILTER seen;
+FILTER ADD seen 'evt-42';
+SELECT name, kind, estimate, memory_bytes
+FROM red.sketches ORDER BY name;</code></pre>
+</details>
+
 <h2 id="cache">Blob Cache</h2>
-<p>The native <strong>Blob Cache</strong> is a Layer 4 auxiliary engine service (not a collection model in <code>red.collections</code>) that addresses bytes by namespace and key with optional expiry and zero MVCC or Raft overhead. Open the <a href="{{page:flight-fares}}">fare lab</a> and request the latest quote twice. On a miss the lab queries the time series and caches the response for 30 seconds. A hit serves the saved bytes. The time series still holds the underlying history after the cached response expires.</p>
+<p>The <strong>Blob Cache</strong> stores reusable bytes by namespace and key, with optional expiry. Use it for responses you can regenerate. Keep the source records in a collection so a cache miss only costs another query. The cache is a service outside <code>red.collections</code>.</p>
+<aside data-note="info" title="Reuse a response for 30 seconds"><p>Request the same quote twice in the <a href="{{page:flight-fares}}">fare lab</a>. The second request can read the cached response while the full history stays in the time series.</p></aside>
 <pre><code>// JavaScript, using the lab’s open browser database
 const cache = db.cache('flight-fares')
 await cache.put('LIS-FCO', JSON.stringify({ fare_cents: 16000 }), { ttl_ms: 30000 })
 const bytes = await cache.get('LIS-FCO')</code></pre>
+
 <h2 id="browser-examples">Airport examples</h2>
 <p>In the Data Explorer, select a collection by name. The model beside its name comes from <code>red.collections.model</code>. Choose <code>flight_network</code> to follow graph edges, <code>airport_guides</code> to read a document, or <code>country_names</code> to look up a country by key.</p>
 <p>Opening an older airport database copies its current routes, guides and countries into these collections once. Your saved SQL can still read the original tables. Make subsequent edits in the native collections to update the examples.</p>

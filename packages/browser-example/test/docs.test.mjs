@@ -587,6 +587,24 @@ test('editorial hints, citations and warnings are readable before JavaScript loa
   } finally { await page.close() }
 })
 
+test('collection definitions precede their examples without requiring JavaScript', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 375, height: 780 } })
+  try {
+    await page.goto(url + 'guide/collection-models/')
+    const sections = ['records', 'documents', 'keys', 'streams', 'time', 'metrics', 'graph', 'maps', 'vectors', 'delivery']
+    for (const id of sections) {
+      const pair = page.locator('.reader-pair').filter({ has: page.locator('h2#' + id) })
+      const definition = pair.locator('.reader-prose')
+      const example = pair.locator('.reader-examples > [data-callout]')
+      assert.ok(await definition.locator('p').count(), id)
+      assert.equal(await definition.locator('pre, [data-callout]').count(), 0, id)
+      const text = await definition.boundingBox()
+      assert.ok((await example.boundingBox()).y >= text.y + text.height - 1, id)
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  } finally { await page.close() }
+})
+
 test('collection tour and type index lead to the corresponding examples', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {
@@ -596,7 +614,7 @@ test('collection tour and type index lead to the corresponding examples', async 
     await tour.getByRole('link', { name: 'Explore Table', exact: true }).waitFor()
     const seen = new Set()
     const glyphs = new Set()
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 16; i++) {
       const link = tour.getByRole('link')
       seen.add(await link.innerText())
       glyphs.add(await tour.locator('[role=group] svg').first().innerHTML())
@@ -605,8 +623,9 @@ test('collection tour and type index lead to the corresponding examples', async 
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       await next.press('Enter')
     }
-    assert.equal(seen.size, 15)
-    assert.equal(glyphs.size, 15)
+    assert.equal(seen.size, 16)
+    assert.ok(seen.has('Explore Stream'))
+    assert.equal(glyphs.size, 16)
     await tour.getByRole('button', { name: 'Previous slide' }).click()
     await tour.getByRole('link', { name: 'Explore Blob Cache' }).click()
     await page.waitForURL(url + 'guide/collection-models/#cache')
@@ -1571,8 +1590,7 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
     await page.goto(url + 'guide/collection-models/')
-    const blocks = page.locator('article pre code')
-    const sql = blocks.filter({ hasNotText: 'JavaScript' })
+    const sql = page.locator('article pre code.language-sql')
     assert.ok(await sql.count() > 0)
     for (const block of await sql.all()) assert.ok(await block.locator('.sql-keyword').count() > 0)
     const graph = sql.filter({ hasText: 'CREATE GRAPH' })
@@ -1582,7 +1600,7 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
       colors.push(await span.evaluate(el => getComputedStyle(el).color))
     }
     assert.equal(new Set(colors).size, 3)
-    assert.equal(await blocks.filter({ hasText: 'JavaScript' }).locator('[class^="sql-"]').count(), 0)
+    assert.equal(await page.locator('article pre code:not(.language-sql) [class^="sql-"]').count(), 0)
     await page.goto(url + 'types/geo/')
     assert.ok(await page.locator('article .reader-examples > pre code.language-sql .sql-keyword').count() > 0)
     assert.ok(await page.locator('figure[data-example] code .sql-keyword').count() > 0)
