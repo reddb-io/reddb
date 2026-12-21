@@ -2865,4 +2865,189 @@ mod b73_embedded_atomicity_tests {
         assert_eq!(query_count(&rt, "items"), 5);
         verify_baseline_rows(&rt, "items", 5);
     }
+
+    #[test]
+    fn b72b_embedded_200_multi_row_txns_amortize_wal_growth_and_preserve_b73_atomicity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b72b_200tx.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_bounded_disk_residency(false)
+                .with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .expect("open runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE TABLE accounts (id INT PRIMARY KEY, grp INT, val INT, body TEXT)")
+            .expect("create table");
+
+        // Seed 6,000 baseline rows in one bulk-style seed + checkpoint to model
+        // an existing embedded table with a compact ZSTD-compressed snapshot.
+        let mut seed_sql = String::from("INSERT INTO accounts (id, grp, val, body) VALUES ");
+        for id in 1..=6_000_i64 {
+            if id > 1 {
+                seed_sql.push(',');
+            }
+            use std::fmt::Write;
+            let _ = write!(
+                seed_sql,
+                "({id},{},{},'seed-{id:05}-0123456789abcdef0123456789abcdef')",
+                id % 64,
+                id * 3
+            );
+        }
+        rt.execute_query(&seed_sql).expect("seed 6000 rows");
+        rt.checkpoint().expect("checkpoint baseline");
+
+        let overflows_before = rt.db().store().embedded_wal_overflow_checkpoint_count();
+        // Run 200 explicit multi-statement transactions (100 single-row INSERTs each = 20,000 rows).
+        for batch in 0..200_i64 {
+            rt.execute_query("BEGIN").expect("begin batch");
+            for slot in 0..100_i64 {
+                let id = 6_001 + batch * 100 + slot;
+                rt.execute_query_with_params(
+                    "INSERT INTO accounts (id, grp, val, body) VALUES ($1, $2, $3, $4)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(id % 64),
+                        Value::Integer(id * 3),
+                        Value::text(format!(
+                            "batch-{batch:03}-slot-{slot:02}-payload-{id:06}-abcdef0123456789"
+                        )),
+                    ],
+                )
+                .expect("insert row");
+            }
+            rt.execute_query("COMMIT").expect("commit batch");
+        }
+        let overflows = rt
+            .db()
+            .store()
+            .embedded_wal_overflow_checkpoint_count()
+            .saturating_sub(overflows_before);
+        let open_after_200 = EmbeddedRdbArtifact::open(&path).expect("open after 200 txns");
+        assert!(
+            overflows <= 3,
+            "200 x 100-row embedded transactions must amortize to <= 3 overflow checkpoints (got {overflows}, wal_region_bytes={})",
+            open_after_200.manifest.wal_region_bytes
+        );
+        assert!(
+            open_after_200.manifest.wal_region_bytes >= 2 * 1024 * 1024
+                && open_after_200.manifest.wal_region_bytes <= 8 * 1024 * 1024,
+            "dynamic embedded WAL region must grow within [2 MiB, 8 MiB] (got {})",
+            open_after_200.manifest.wal_region_bytes
+        );
+
+        // Verify B-73 atomicity stays 100% intact on the dynamically expanded WAL ring.
+        let before = std::fs::read(&path).expect("read before 201st txn");
+        rt.execute_query("BEGIN").expect("begin 201st txn");
+        for slot in 0..100_i64 {
+            let id = 26_001 + slot;
+            rt.execute_query_with_params(
+                "INSERT INTO accounts (id, grp, val, body) VALUES ($1, $2, $3, $4)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id % 64),
+                    Value::Integer(id * 3),
+                    Value::text(format!("final-atomic-check-{id:06}-abcdef0123456789")),
+                ],
+            )
+            .expect("insert 201st row");
+        }
+        rt.execute_query("COMMIT").expect("commit 201st txn");
+        let after = std::fs::read(&path).expect("read after 201st txn");
+        drop(rt);
+
+        assert_eq!(before.len(), after.len());
+        let diff_positions: Vec<usize> = before
+            .iter()
+            .zip(after.iter())
+            .enumerate()
+            .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
+            .collect();
+        let diff_start = *diff_positions.first().unwrap();
+        let diff_end = *diff_positions.last().unwrap() + 1;
+        for (label, cut) in [
+            ("plus_512b", diff_start + 512),
+            ("plus_4096b", diff_start + 4096),
+            ("midpoint", diff_start + (diff_end - diff_start) / 2),
+            ("len_minus_1", diff_end - 1),
+        ] {
+            if cut <= diff_start || cut >= diff_end {
+                continue;
+            }
+            let torn_path = dir.path().join(format!("b72b_torn_{label}.rdb"));
+            let mut torn = before.clone();
+            torn[..cut].copy_from_slice(&after[..cut]);
+            std::fs::write(&torn_path, &torn).expect("write torn");
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&torn_path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen torn");
+            assert_eq!(
+                query_count(&reopened, "accounts"),
+                26_000,
+                "expanded WAL torn {label} must recover strictly 26,000 + 0 rows"
+            );
+        }
+        let intact_path = dir.path().join("b72b_intact.rdb");
+        std::fs::write(&intact_path, &after).expect("write intact");
+        let reopened = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&intact_path).with_bounded_disk_residency(false),
+        )
+        .expect("reopen intact");
+        assert_eq!(query_count(&reopened, "accounts"), 26_100);
+    }
+
+    #[test]
+    fn b72b_embedded_strict_mode_multi_row_burst_amortizes_wal_growth() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b72b_strict.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_bounded_disk_residency(false)
+                .with_durability_mode(DurabilityMode::Strict),
+        )
+        .expect("open strict runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)")
+            .expect("create table");
+        rt.checkpoint().expect("checkpoint empty");
+
+        let overflows_before = rt.db().store().embedded_wal_overflow_checkpoint_count();
+        for batch in 0..40_i64 {
+            rt.execute_query("BEGIN").expect("begin strict batch");
+            for slot in 0..100_i64 {
+                let id = 1 + batch * 100 + slot;
+                rt.execute_query_with_params(
+                    "INSERT INTO items (id, body) VALUES ($1, $2)",
+                    &[
+                        Value::Integer(id),
+                        Value::text(format!(
+                            "strict-batch-{batch:03}-slot-{slot:02}-payload-{id:05}-0123456789abcdef"
+                        )),
+                    ],
+                )
+                .expect("insert strict row");
+            }
+            rt.execute_query("COMMIT").expect("commit strict batch");
+        }
+        let overflows = rt
+            .db()
+            .store()
+            .embedded_wal_overflow_checkpoint_count()
+            .saturating_sub(overflows_before);
+        drop(rt);
+
+        assert!(
+            overflows <= 2,
+            "40 x 100-row Strict embedded batches must amortize to <= 2 overflow checkpoints (got {overflows})"
+        );
+        let reopened = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("reopen strict");
+        assert_eq!(query_count(&reopened, "items"), 4_000);
+    }
 }
