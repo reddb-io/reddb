@@ -35,22 +35,36 @@ export interface CelebrationOptions {
   motion?: MotionLevel;
   reducedMotion?: boolean;
   seed?: number;
+  /**
+   * The level's spark budget, `--reddb-motion-celebration-particles` where the
+   * burst fires; the level's own `CELEBRATION_BUDGET` when absent.
+   */
+  budget?: number;
 }
 
-const INTENSITY_BASE_COUNT: Record<CelebrationIntensity, number> = {
-  subtle: 0,
-  spark: 10,
-  celebrate: 24,
+/**
+ * Each level's spark budget, the tokens' `celebration_particles`: the most
+ * sparks one burst may draw. A few at tactile, a burst at expressive, a shower
+ * at playful; calm emits none.
+ */
+export const CELEBRATION_BUDGET: Readonly<Record<MotionLevel, number>> = {
+  calm: 0,
+  tactile: 14,
+  expressive: 36,
+  playful: 90,
 };
 
-// The budget grows at each level: a few sparks at tactile, a burst at expressive,
-// a shower at playful. Calm emits none.
-const MOTION_SCALE: Record<MotionLevel, number> = {
-  calm: 0,
-  tactile: 0.5,
-  expressive: 1,
-  playful: 1.45,
+/** The share of the budget each intensity spends: a milestone spends it all. */
+const INTENSITY_SHARE: Record<CelebrationIntensity, number> = {
+  subtle: 0,
+  spark: 0.4,
+  celebrate: 1,
 };
+
+/** How many sparks a burst of `intensity` draws from `budget`: GPUI's `compute_sparks_with_budget` count. */
+export function sparkCount(intensity: CelebrationIntensity, budget: number): number {
+  return Math.max(0, Math.round(budget * INTENSITY_SHARE[intensity]));
+}
 
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 
@@ -67,8 +81,7 @@ export function computeSparks(options: CelebrationOptions = {}): SparkParticle[]
     return [];
   }
 
-  const baseCount = INTENSITY_BASE_COUNT[intensity];
-  const count = Math.max(0, Math.round(baseCount * MOTION_SCALE[motion]));
+  const count = sparkCount(intensity, options.budget ?? CELEBRATION_BUDGET[motion]);
   const radiusBase = intensity === "celebrate" ? 76 : 46;
   const durationBase = intensity === "celebrate" ? 680 : 500;
   const seed = options.seed ?? 1;

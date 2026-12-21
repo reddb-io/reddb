@@ -10,7 +10,7 @@
   none shadows its name or behavior with a local implementation.
 -->
 <script lang="ts">
-  import { getContext, type Snippet } from "svelte";
+  import { getContext, untrack, type Snippet } from "svelte";
   import type { HTMLAnchorAttributes, HTMLButtonAttributes } from "svelte/elements";
   import {
     button,
@@ -28,6 +28,7 @@
   import { safeRel } from "./core/link";
   import { getQuietDefaults } from "./quiet-defaults";
   import { isQuiet, buttonDefaultVariant } from "./core/quiet-defaults";
+  import { releaseFlourish, successBurst } from "./core/flourish";
 
   interface Common {
     /** Emphasis. Defaults to `secondary`, or `text` at `xs` and below inside an `AppearanceRegion` at Tiny in the Application Theme; choose `primary` for the leading action. */
@@ -87,6 +88,16 @@
   let element = $state<HTMLElement>();
   $effect(() => {
     checkButtonName("Button", element);
+  });
+
+  // Flourishes (expressive and playful only): a released press springs past
+  // its size, and turning `done` after mount fires the success burst.
+  $effect(() => (element ? releaseFlourish(element) : undefined));
+  let wasDone = untrack(() => done && !loading);
+  $effect(() => {
+    const finished = done && !loading;
+    if (finished && !wasDone && element) successBurst(element);
+    wasDone = finished;
   });
 
   const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);

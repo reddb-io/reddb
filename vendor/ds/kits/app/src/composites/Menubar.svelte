@@ -72,7 +72,7 @@
         <Bits.Menu value={menu.id}>
           <Bits.Trigger disabled={menu.disabled}>
             {#snippet child({ props: triggerProps })}
-              <Button {...triggerProps} data-menubar-trigger data-menubar-menu={menu.id} variant="ghost" size={buttonStep(size)}>
+              <Button {...triggerProps} data-menubar-trigger data-menubar-menu={menu.id} variant="ghost" size={buttonStep(size)} class={slots.trigger()}>
                 {menu.label}
               </Button>
             {/snippet}

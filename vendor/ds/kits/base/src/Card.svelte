@@ -6,6 +6,7 @@
   import Icon, { type IconGlyph } from "./Icon.svelte";
   import Image, { type ImageAsset } from "./Image.svelte";
   import LoadingSpinner from "./internal/LoadingSpinner.svelte";
+  import { releaseFlourish } from "./core/flourish";
   import {
     card,
     CARD_RATIO_VALUES,
@@ -114,6 +115,10 @@
   // The media region's ratio as a number, so an `image` reserves the same box.
   const hasMedia = $derived(Boolean(media ?? image));
   const hasHeader = $derived(Boolean(header ?? headerActions ?? icon ?? title ?? description));
+  // A raised Card is one to pick: released, it springs a little past its size
+  // at expressive and playful (a press on a control inside it is the control's).
+  let element = $state<HTMLDivElement>();
+  $effect(() => (raised && element ? releaseFlourish(element) : undefined));
 </script>
 
 {#snippet sections()}
@@ -200,6 +205,7 @@
 {/snippet}
 
 <div
+  bind:this={element}
   {...(rest as Record<string, unknown>)}
   data-card
   data-raised={raised || undefined}

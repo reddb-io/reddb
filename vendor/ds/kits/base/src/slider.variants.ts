@@ -39,16 +39,18 @@ export const slider = tv({
     // none, exactly as in GPUI; focused from the keyboard it wears the focus ring.
     thumb: [
       "pointer-events-none col-start-1 row-start-1 justify-self-start ms-[calc(var(--reddb-slider-fraction,0)*(100%-var(--reddb-spatial-icon-size-md)))]",
-      "transition-[transform,box-shadow] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)]",
+      // It grows in place, on the pop spring.
+      "transition-[transform,box-shadow] duration-[calc(var(--reddb-motion-pop-duration)*var(--reddb-motion-tempo,1))] ease-[var(--reddb-motion-pop)]",
       "peer-[:enabled:hover]:[transform:var(--reddb-motion-range-hover)] peer-[:enabled:active]:[transform:var(--reddb-motion-range-active)]",
       "peer-[:enabled:hover]:shadow-[0_0_0_2px_color-mix(in_srgb,var(--reddb-color-primary)_min(calc(var(--reddb-motion-glow-opacity,0)*140%),60%),transparent)]",
       "peer-[:enabled:active]:shadow-[0_0_0_3px_color-mix(in_srgb,var(--reddb-color-primary)_min(calc(var(--reddb-motion-glow-opacity,0)*140%),60%),transparent)]",
       "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
       "peer-disabled:opacity-50 forced-colors:hidden",
     ].join(" "),
-    // Grabbed or focused from the keyboard, a bubble rises over the thumb and
-    // follows it on the settle spring, lagging and catching up like a
-    // weight on a string. It repeats the readout, so assistive tech skips it.
+    // Grabbed or focused from the keyboard, a bubble rises 4px over the thumb
+    // and follows it on the settle spring (the travel spring), lagging and
+    // catching up like a weight on a string, while it scales in from its foot
+    // on the pop spring. It repeats the readout, so assistive tech skips it.
     bubble: [
       "pointer-events-none absolute inset-x-0 bottom-full z-[var(--reddb-layer-raised)] flex",
       "translate-x-[calc(var(--reddb-slider-fraction,0)*(100%-var(--reddb-spatial-icon-size-md)))] translate-y-1 opacity-0",
@@ -57,7 +59,11 @@ export const slider = tv({
       "peer-disabled:hidden forced-colors:hidden",
     ].join(" "),
     // A thumb-wide anchor: the pill centres on it and may overflow both sides.
-    anchor: "flex w-[var(--reddb-spatial-icon-size-md)] justify-center",
+    anchor: [
+      "flex w-[var(--reddb-spatial-icon-size-md)] justify-center origin-bottom scale-90",
+      "[.peer:active~*_&]:scale-100 [.peer:focus-visible~*_&]:scale-100",
+      "transition-[scale] duration-[calc(var(--reddb-motion-pop-duration)*var(--reddb-motion-tempo,1))] ease-[var(--reddb-motion-pop)]",
+    ].join(" "),
     pill: [
       "mb-[var(--reddb-spatial-gap-sm)] whitespace-nowrap rounded-md px-[var(--reddb-spatial-inset-sm)]",
       "border border-elevation-overlay-border bg-elevation-overlay-surface text-caption numeric text-foreground shadow-elevation-overlay",

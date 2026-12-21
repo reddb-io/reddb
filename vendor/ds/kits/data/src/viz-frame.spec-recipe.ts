@@ -19,7 +19,7 @@ export const vizFrameSpec = tv(
     variants: {
       surface: {
         card: {
-          root: "p-[var(--reddb-spatial-inset-md)] bg-elevation-raised-surface border border-muted transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)]",
+          root: "p-[var(--reddb-spatial-inset-md)] bg-elevation-raised-surface border border-muted transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] reddb-lift-reach",
         },
         bare: {
           root: "p-0 rounded-none bg-transparent border-0 [--reddb-composition-inset:0px]",

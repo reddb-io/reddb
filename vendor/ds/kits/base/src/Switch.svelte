@@ -1,6 +1,7 @@
 <!-- A visibly named native binary input exposed with switch semantics. -->
 <script lang="ts">
   import { afterFormReset } from "./core/native-controls";
+  import { wiggleChoice } from "./core/flourish";
   import { untrack } from "svelte";
   import type { HTMLInputAttributes } from "svelte/elements";
   import Field from "./Field.svelte";
@@ -54,6 +55,8 @@
 
   function handleChange(event: Event & { currentTarget: EventTarget & HTMLInputElement }): void {
     const next = event.currentTarget.checked;
+    // The user changed it: the mark wiggles at playful.
+    wiggleChoice(event.currentTarget);
     checked = next;
     onchange?.(event);
     oncheckedchange?.(next);

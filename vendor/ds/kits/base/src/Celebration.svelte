@@ -29,6 +29,13 @@
   let clickBurst = $state(0);
   let sampledMotion = $state<MotionLevel | undefined>(undefined);
 
+  /** The level's spark budget where the burst fires (`--reddb-motion-celebration-particles`); the level's default when unstyled. */
+  function readBudget(): number | undefined {
+    if (!rootEl || typeof getComputedStyle !== "function") return undefined;
+    const budget = Number.parseFloat(getComputedStyle(rootEl).getPropertyValue("--reddb-motion-celebration-particles"));
+    return Number.isFinite(budget) ? budget : undefined;
+  }
+
   function readNearestMotion(): MotionLevel | undefined {
     const raw = rootEl?.closest("[data-motion]")?.getAttribute("data-motion");
     return raw && (MOTION_LEVELS as readonly string[]).includes(raw) ? (raw as MotionLevel) : undefined;
@@ -45,6 +52,7 @@
       ? computeSparks({
           intensity,
           motion: effectiveMotion,
+          budget: readBudget(),
           seed: typeof triggerKey === "number" ? triggerKey + clickBurst + 1 : clickBurst + 1,
         })
       : [],

@@ -9,7 +9,7 @@
   import { prose, type ProseElement, type ProseMeasure } from "./prose.variants";
 
   interface Props extends Omit<HTMLAttributes<HTMLElement>, "class"> {
-    /** The reading width, on DS-named widths: `prose` (65ch of the body size, the default), `content` or `full`. */
+    /** The reading width, on DS-named widths: `prose` (the Theme's measure: 65ch of the body size, 68ch under Article; the default), `content` or `full`. */
     measure?: ProseMeasure;
     /** Tint every other body row of the document's tables, for long tables read across. */
     striped?: boolean;

@@ -72,7 +72,7 @@ const quietBase = [
   // made a Color Scheme switch repaint every control through intermediate
   // colours that fail AA for 150ms.
   "bg-transparent",
-  "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
+  "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach",
   QUIET_HOVER,
   QUIET_PRESSED,
   QUIET_OPEN,

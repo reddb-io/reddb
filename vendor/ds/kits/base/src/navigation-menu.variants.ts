@@ -1,3 +1,4 @@
+import { BUTTON_STILL } from "./button.variants";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
@@ -10,6 +11,8 @@ export const navigationMenu = tv({
       // Rest, hover, pressed and focus: the quiet-control contract (wave 6A),
       // through the ghost Button for a trigger and quietControl() for a link.
       "data-[state=open]:bg-state-selected",
+      // A nav item squashes when pressed but never lifts (BUTTON_STILL).
+      BUTTON_STILL,
       // The current destination wears the shared selection language: neutral
       // surface, full-weight ink, and a 2px ink edge — on the bottom of a
       // horizontal menu, the start of a vertical one (see `orientation`).
@@ -18,7 +21,7 @@ export const navigationMenu = tv({
     ].join(" "),
     content: "min-w-64",
     links: "grid list-none gap-[var(--reddb-spatial-gap-sm)]",
-    link: "block rounded-md p-[var(--reddb-spatial-inset-sm)] text-foreground transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
+    link: "block rounded-md p-[var(--reddb-spatial-inset-sm)] text-foreground transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach",
     description: "mt-1 block text-body text-ink-muted",
   },
   variants: {

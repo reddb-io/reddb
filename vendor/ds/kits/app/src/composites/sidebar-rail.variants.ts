@@ -1,5 +1,5 @@
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
-import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
+import { BUTTON_STILL, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { sidebarRailSpec } from "./sidebar-rail.spec-recipe";
 
 // The Spec (packages/catalogue/specs/app/sidebar-rail.spec.json) owns the
@@ -37,6 +37,8 @@ export const sidebarRail = tv({
     item: [
       "relative overflow-visible border-0 border-s-2 border-e-2 border-transparent p-0",
       "hover:bg-state-hover hover:text-foreground",
+      // A rail tile squashes when pressed but never lifts (BUTTON_STILL).
+      BUTTON_STILL,
       // Focus is the ink focus outline every DS control draws,
       // drawn inside the item: the middle region scrolls, and the rail's
       // content box is exactly one item wide, so an outline outside the item

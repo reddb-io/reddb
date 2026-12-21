@@ -14,7 +14,7 @@ export const rating = tv({
     mark: [
       "inline-flex h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-control-height-sm)]",
       "items-center justify-center text-foreground peer-aria-invalid:text-feedback-danger-foreground",
-      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:scale-[calc(1+(1-var(--reddb-motion-press-scale))*4)] active:scale-[var(--reddb-motion-press-scale)]",
+      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:scale-[calc(1+(1-var(--reddb-motion-press-scale))*4)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach",
       "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
       "peer-disabled:cursor-not-allowed peer-disabled:opacity-50",
     ].join(" "),

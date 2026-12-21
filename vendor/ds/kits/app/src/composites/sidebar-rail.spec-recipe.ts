@@ -8,7 +8,7 @@ export const sidebarRailSpec = tv(
       root: "flex flex-col items-center gap-[var(--reddb-spatial-gap-sm)] px-[var(--reddb-spatial-gap-sm)] py-[var(--reddb-spatial-inset-sm)] h-full shrink-0 bg-elevation-sunken-surface text-foreground",
       region: "flex flex-col items-center gap-[var(--reddb-spatial-gap-md)] w-full shrink-0",
       list: "flex flex-col items-center gap-[var(--reddb-spatial-gap-md)] w-full",
-      item: "inline-flex items-center justify-center shrink-0 rounded-md text-ink-muted text-label transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
+      item: "inline-flex items-center justify-center shrink-0 rounded-md text-ink-muted text-label transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach",
       current: "bg-state-selected text-foreground",
       glyph: "size-[var(--reddb-spatial-icon-size-xl)]",
       currentGlyph: "",

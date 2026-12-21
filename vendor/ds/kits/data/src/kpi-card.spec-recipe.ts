@@ -5,7 +5,7 @@ import { tv, typeRoleMerge, type VariantProps } from "@reddb-io/design-system/ba
 export const kpiCardSpec = tv(
   {
     slots: {
-      root: "grid gap-[var(--reddb-spatial-gap-md)] p-[var(--reddb-spatial-inset-md)] min-w-0 w-full rounded-lg bg-elevation-raised-surface border border-muted text-foreground transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)]",
+      root: "grid gap-[var(--reddb-spatial-gap-md)] p-[var(--reddb-spatial-inset-md)] min-w-0 w-full rounded-lg bg-elevation-raised-surface border border-muted text-foreground transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] reddb-lift-reach",
       label: "text-caption",
       value: "text-title numeric",
       sparkline: "min-w-0 [--reddb-composition-inset:0px]",

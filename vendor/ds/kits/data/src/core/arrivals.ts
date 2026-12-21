@@ -7,12 +7,12 @@
 export const ARRIVAL_STEPS = 8;
 
 /**
- * How long an arrival is remembered, in ms: the longest settle spring (1410ms)
- * plus every stagger step at the slowest level (80ms × 7), rounded up. A row
- * that mounts later than this (a virtualized row scrolled into view) does not
- * animate.
+ * How long an arrival is remembered, in ms: the longest settle (travel)
+ * spring (springy, 590ms) plus every stagger step at the slowest level
+ * (56ms × 7), rounded up. A row that mounts later than this (a virtualized row
+ * scrolled into view) does not animate.
  */
-export const ARRIVAL_MEMORY_MS = 2000;
+export const ARRIVAL_MEMORY_MS = 1000;
 
 /**
  * The rows in `keys` that arrived since `previous`, each with its stagger step

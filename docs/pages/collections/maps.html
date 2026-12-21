@@ -1,5 +1,5 @@
 <h1>Maps and spatial search</h1>
-<p class="lead">A location is a field on a record. Store the point with the place it describes, then use a spatial query to find places by distance or area.</p>
+<p data-lead>A location is a field on a record. Store the point with the place it describes, then use a spatial query to find places by distance or area.</p>
 
 <h2 id="coordinates">Store map points</h2>
 <p>Use a <a href="{{page:types/geo}}#geopoint">GEOPOINT</a> column on a table or a <a href="{{page:types/geo}}#recognized-point-shapes">point field inside a document</a>. <code>GEOPOINT</code> takes latitude first. A GeoJSON Point takes longitude first. Reversing two valid numbers can silently put a marker in the wrong place.</p>

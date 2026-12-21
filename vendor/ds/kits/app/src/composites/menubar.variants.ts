@@ -1,4 +1,4 @@
-import { dropdownMenu, popover, type DropdownMenuSize } from "@reddb-io/design-system/base/recipes";
+import { BUTTON_STILL, dropdownMenu, popover, type DropdownMenuSize } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 // Rows, headings, separators, icons and their three sizes are the Base
@@ -9,6 +9,8 @@ export const menubar = tv({
   slots: {
     root: "flex items-center gap-[var(--reddb-spatial-gap-sm)] data-[command-menubar]:items-center",
     content: popover({ class: "min-w-48 p-[var(--reddb-spatial-inset-sm)]" }),
+    // A menu title in the bar squashes when pressed but never lifts (BUTTON_STILL).
+    trigger: BUTTON_STILL,
   },
 });
 

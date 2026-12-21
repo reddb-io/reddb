@@ -1,5 +1,5 @@
 <h1>Server and read replicas</h1>
-<p class="lead">A server owns the database files and accepts queries from clients. A standalone server is enough for one shared database. With replication, send writes to a primary and distribute eligible reads to followers.</p>
+<p data-lead>A server owns the database files and accepts queries from clients. A standalone server is enough for one shared database. With replication, send writes to a primary and distribute eligible reads to followers.</p>
 <h2 id="container">Try the container</h2>
 <p>For a local exercise, the following command runs the RedDB image on an isolated container network with a named volume. Port 55055 is its gRPC listener.</p>
 <aside data-note="warning" title="Keep this container isolated"><p>The <code>--dev</code> flag skips authentication. Keep <code>--network none</code> for this exercise and run the client inside the container with <code>docker exec</code>.</p></aside>

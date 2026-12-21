@@ -11,8 +11,8 @@ import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
  */
 export const blogHero = tv({
   slots: {
-    root: "@container/blog-hero group relative block w-full min-w-0 overflow-hidden rounded-lg bg-background text-foreground no-underline transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)]",
-    layout: "grid min-w-0 @2xl/blog-hero:grid-cols-2",
+    root: "@container/blog-hero group relative block w-full min-w-0 rounded-lg bg-background text-foreground no-underline transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] reddb-lift-reach",
+    layout: "grid min-w-0 @2xl/blog-hero:grid-cols-2 overflow-hidden rounded-lg",
     media: "min-h-[var(--reddb-spatial-control-height-lg)] overflow-hidden [&_img]:h-full [&_img]:w-full [&_img]:object-cover",
     content: "flex min-w-0 flex-col justify-end gap-[var(--reddb-spatial-gap-md)] p-[var(--reddb-spatial-inset-lg)]",
     eyebrow: "m-0 text-eyebrow uppercase text-ink-muted",
@@ -44,7 +44,7 @@ export const blogCarousel = tv({
 /** Counted category filters use links, leaving filtering and routing with the page. */
 export const categoryChip = tv({
   slots: {
-    root: "inline-flex min-h-[var(--reddb-spatial-control-height-sm)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-full border border-control-edge px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-label no-underline transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+    root: "inline-flex min-h-[var(--reddb-spatial-control-height-sm)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-full border border-control-edge px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-label no-underline transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
     count: "min-w-[2ch] text-center text-ink-muted",
   },
   variants: {

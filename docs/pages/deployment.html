@@ -1,5 +1,5 @@
 <h1>Deployment</h1>
-<p class="lead">Choose the process that owns the database and where its durable state lives. That choice determines how your application connects and what has to survive a restart.</p>
+<p data-lead>Choose the process that owns the database and where its durable state lives. That choice determines how your application connects and what has to survive a restart.</p>
 <h2 id="embedded">Inside an application</h2><p><a href="{{page:deploy-embedded}}">Embedded mode</a> opens the engine in the application process. Choose an in-memory database for a disposable experiment or a persistent file for data you need to reopen.</p>
 <p>For a microcontroller, <a href="{{page:nano-esp32}}">install the Arduino Nano ESP32 test firmware</a> over USB from your browser.</p>
 <h2 id="server">Across a network</h2><p>Use a <a href="{{page:deploy-server}}">server</a> when several clients share a database. For read replicas, configure the primary and give each process its own persistent volume.</p>

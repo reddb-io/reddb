@@ -15,7 +15,7 @@ export const dropdownMenu = tv({
     item: [
       "select-none text-start outline-hidden",
       "leading-tight [--reddb-glyph-size:var(--reddb-type-label-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-label-glyph-gap)]",
-      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
+      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach",
       "data-[highlighted]:bg-state-selected data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
     ].join(" "),
     // A row's glyph follows its label: the row's type role sets the

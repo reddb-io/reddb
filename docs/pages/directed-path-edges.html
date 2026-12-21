@@ -1,5 +1,5 @@
 <h1>Directed path queries</h1>
-<p class="lead"><code>directed_path_edges</code> returns one row per edge on one directed path from a set of source labels to a set of target labels. BFS minimizes the edge count. Dijkstra minimizes the sum of native edge weights.</p>
+<p data-lead><code>directed_path_edges</code> returns one row per edge on one directed path from a set of source labels to a set of target labels. BFS minimizes the edge count. Dijkstra minimizes the sum of native edge weights.</p>
 <p>The <a href="{{page:route-selection}}">route lab</a> runs these queries locally with RedDB compiled to WebAssembly.</p>
 <h2 id="signature">Signature and arguments</h2>
 <p><code>graph</code> names a graph collection. Pass <code>'bfs'</code> or <code>'dijkstra'</code> as the algorithm. Each remaining argument is a SQL string containing a JSON array of node labels. The optional fifth array restricts the entire path, including its endpoints, to the listed labels. Repeated input labels count once.</p>

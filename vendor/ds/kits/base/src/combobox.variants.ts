@@ -35,7 +35,7 @@ export const combobox = tv({
       "flex cursor-default items-center justify-between rounded-md",
       "min-h-[var(--reddb-spatial-control-height-md)] gap-[var(--reddb-spatial-gap-sm)]",
       "px-[var(--reddb-spatial-inset-md)] text-label font-regular",
-      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:bg-state-hover active:scale-[var(--reddb-motion-press-scale)]",
+      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:bg-state-hover active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach",
       // Highlight and selection are neutral: the Brand red marks the primary
       // action, never the option under the cursor (DESIGN.md, "Interactive states").
       "text-foreground data-[highlighted]:bg-state-selected data-[selected]:font-medium",

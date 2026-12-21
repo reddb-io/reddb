@@ -3,6 +3,7 @@
   import { getContext, untrack, type Snippet } from "svelte";
   import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { afterFormReset, associatedForm } from "./core/native-controls";
+  import { blinkOnSelect } from "./core/flourish";
   import { revealToggle, toggleGroupTarget, toggleGroupValue, type ToggleGroupContract } from "./core/toggle-group";
   import type { HTMLFieldsetAttributes } from "svelte/elements";
   import Fieldset from "./Fieldset.svelte";
@@ -50,6 +51,8 @@
   let element = $state<HTMLFieldSetElement>();
   let list: HTMLDivElement;
   $effect(() => afterFormReset(associatedForm(element, rest.form), () => { local = initial; value = initial; }));
+  // The option the user picks blinks once at expressive and playful.
+  $effect(() => (list ? blinkOnSelect(list, '[aria-pressed="true"]') : undefined));
 
   function choose(option: ToggleGroupOption): void {
     if (disabled || element?.matches(":disabled") || option.disabled || option.value === selected) return;

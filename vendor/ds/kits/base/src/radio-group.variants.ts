@@ -39,7 +39,8 @@ export const radioGroup = tv({
     box: [choiceBox, "rounded-full"].join(" "),
     dot: [
       "pointer-events-none invisible scale-0 col-start-1 row-start-1 peer-checked:visible peer-checked:scale-100",
-      "transition-[transform,scale,opacity] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)]",
+      // The dot grows in place, on the pop spring.
+      "transition-[transform,scale,opacity] duration-[calc(var(--reddb-motion-pop-duration)*var(--reddb-motion-tempo,1))] ease-[var(--reddb-motion-pop)]",
       "size-[calc(var(--reddb-spatial-icon-size-md)*0.4)] rounded-full bg-on-primary",
       "forced-colors:hidden",
     ].join(" "),
@@ -50,7 +51,7 @@ export const radioGroup = tv({
       cards: {
         root: "@container/radio-cards",
         list: "grid-cols-1 @lg/radio-cards:grid-cols-2",
-        option: "transition-[transform,translate,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)] has-checked:bg-state-selected has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-state-hover has-checked:hover:bg-state-selected active:bg-state-pressed",
+        option: "transition-[transform,translate,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] reddb-lift-reach active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach has-checked:bg-state-selected has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-state-hover has-checked:hover:bg-state-selected active:bg-state-pressed",
       },
     },
   },
