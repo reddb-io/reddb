@@ -43,10 +43,22 @@ pub enum ReddbValueType {
 enum StmtResult {
     Direct(Box<RuntimeQueryResult>),
     Owned(OwnedQueryResult),
+    FastRows {
+        columns: Arc<[Arc<str>]>,
+        rows: Vec<Vec<Value>>,
+    },
 }
 
 enum StmtOutcome {
-    FastInsertDml { affected_rows: u64, in_tx: bool },
+    FastInsertDml {
+        affected_rows: u64,
+        in_tx: bool,
+    },
+    FastSelect {
+        columns: Arc<[Arc<str>]>,
+        rows: Vec<Vec<Value>>,
+        is_document: bool,
+    },
     Result(StmtResult),
 }
 
@@ -65,6 +77,54 @@ enum FastInsertPlanCache {
         epoch: u64,
         token: Arc<dyn std::any::Any + Send + Sync>,
     },
+}
+
+#[derive(Clone)]
+enum FastSelectPlanCache {
+    /// Statement is not a user-parameterized `SELECT`.
+    NotSelect,
+    /// Parameterized `SELECT` that could not be resolved yet (e.g. empty
+    /// collection before first insert or raced DDL).
+    Unresolved,
+    /// Resolved at the current `ddl_epoch` as ineligible; re-checked on
+    /// `reprepare` whenever `ddl_epoch` advances.
+    Ineligible,
+    /// DDL-epoch-pinned `FastPointLookupPlan` token (`TABLE` or `DOCUMENT`)
+    /// ready for direct typed execution with zero SQL parsing, zero plan-cache
+    /// lookup, and zero `RuntimeQueryResult` / `UnifiedRecord` allocation.
+    Compiled {
+        epoch: u64,
+        token: Arc<dyn std::any::Any + Send + Sync>,
+    },
+}
+
+fn resolve_fast_select_cache(
+    engine: &OpenEngine,
+    sql: &str,
+    uses_user_placeholders: bool,
+    ddl_epoch: u64,
+) -> FastSelectPlanCache {
+    if !uses_user_placeholders {
+        return FastSelectPlanCache::NotSelect;
+    }
+    let trimmed = sql.trim_start();
+    if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") {
+        return FastSelectPlanCache::NotSelect;
+    }
+    match engine.runtime.resolve_prepared_fast_select_token(sql) {
+        Ok(Some((plan_epoch, token))) if plan_epoch == ddl_epoch => FastSelectPlanCache::Compiled {
+            epoch: plan_epoch,
+            token,
+        },
+        Ok(Some(_)) | Err(()) => FastSelectPlanCache::Unresolved,
+        Ok(None) => {
+            if engine.runtime.ddl_epoch() == ddl_epoch {
+                FastSelectPlanCache::Ineligible
+            } else {
+                FastSelectPlanCache::Unresolved
+            }
+        }
+    }
 }
 
 fn resolve_fast_insert_cache(
@@ -97,10 +157,19 @@ fn resolve_fast_insert_cache(
 }
 
 impl StmtResult {
-    fn as_ref(&self) -> &RuntimeQueryResult {
+    fn as_runtime_result(&self) -> Option<&RuntimeQueryResult> {
         match self {
-            Self::Direct(r) => r.as_ref(),
-            Self::Owned(r) => r,
+            Self::Direct(r) => Some(r.as_ref()),
+            Self::Owned(r) => Some(r),
+            Self::FastRows { .. } => None,
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        match self {
+            Self::Direct(r) => r.result.records.len(),
+            Self::Owned(r) => r.result.records.len(),
+            Self::FastRows { rows, .. } => rows.len(),
         }
     }
 }
@@ -117,6 +186,7 @@ pub struct ReddbStmt {
     uses_user_placeholders: bool,
     session_scoped_sql: bool,
     fast_insert_cache: FastInsertPlanCache,
+    fast_select_cache: FastSelectPlanCache,
     params: Vec<Value>,
     result: Option<StmtResult>,
     /// Next row index to hand out on `step`. `None` means the statement has
@@ -131,6 +201,10 @@ pub struct ReddbStmt {
     fast_insert_hits: u64,
     #[cfg(test)]
     fast_insert_tx_hits: u64,
+    #[cfg(test)]
+    fast_select_hits: u64,
+    #[cfg(test)]
+    fast_select_doc_hits: u64,
 }
 
 impl ReddbStmt {
@@ -166,6 +240,8 @@ impl ReddbStmt {
             .unwrap_or_else(|| engine.runtime.ddl_epoch());
         let fast_insert_cache =
             resolve_fast_insert_cache(engine, sql, uses_user_placeholders, ddl_epoch);
+        let fast_select_cache =
+            resolve_fast_select_cache(engine, sql, uses_user_placeholders, ddl_epoch);
 
         Ok(Self {
             engine: Arc::downgrade(engine),
@@ -175,6 +251,7 @@ impl ReddbStmt {
             uses_user_placeholders,
             session_scoped_sql: sql_is_session_scoped(sql),
             fast_insert_cache,
+            fast_select_cache,
             params: vec![Value::Null; prepared.parameter_count],
             result: None,
             next_row: None,
@@ -185,6 +262,10 @@ impl ReddbStmt {
             fast_insert_hits: 0,
             #[cfg(test)]
             fast_insert_tx_hits: 0,
+            #[cfg(test)]
+            fast_select_hits: 0,
+            #[cfg(test)]
+            fast_select_doc_hits: 0,
         })
     }
 
@@ -230,10 +311,12 @@ impl ReddbStmt {
             let has_row = self
                 .result
                 .as_ref()
-                .is_some_and(|r| next_idx < r.as_ref().result.records.len());
+                .is_some_and(|r| next_idx < r.row_count());
             if has_row {
                 self.next_row = Some(next_idx + 1);
-                self.prepare_current_row_view();
+                if !matches!(self.result, Some(StmtResult::FastRows { .. })) {
+                    self.prepare_current_row_view();
+                }
                 return Ok(REDDB_ROW);
             }
             self.uses_overflow_row = false;
@@ -259,13 +342,23 @@ impl ReddbStmt {
         let current_epoch = engine.runtime.ddl_epoch();
         if self.ddl_epoch != current_epoch {
             self.reprepare(&engine)?;
-        } else if matches!(self.fast_insert_cache, FastInsertPlanCache::Unresolved) {
-            self.fast_insert_cache = resolve_fast_insert_cache(
-                &engine,
-                &self.sql,
-                self.uses_user_placeholders,
-                self.ddl_epoch,
-            );
+        } else {
+            if matches!(self.fast_insert_cache, FastInsertPlanCache::Unresolved) {
+                self.fast_insert_cache = resolve_fast_insert_cache(
+                    &engine,
+                    &self.sql,
+                    self.uses_user_placeholders,
+                    self.ddl_epoch,
+                );
+            }
+            if matches!(self.fast_select_cache, FastSelectPlanCache::Unresolved) {
+                self.fast_select_cache = resolve_fast_select_cache(
+                    &engine,
+                    &self.sql,
+                    self.uses_user_placeholders,
+                    self.ddl_epoch,
+                );
+            }
         }
 
         match self.execute_on_engine(&engine)? {
@@ -289,8 +382,37 @@ impl ReddbStmt {
                 self.overflow_row.clear();
                 Ok(REDDB_DONE)
             }
+            StmtOutcome::FastSelect {
+                columns,
+                rows,
+                is_document,
+            } => {
+                #[cfg(test)]
+                {
+                    self.fast_select_hits += 1;
+                    if is_document {
+                        self.fast_select_doc_hits += 1;
+                    }
+                }
+                let _ = is_document;
+                self.affected_rows = 0;
+                self.uses_overflow_row = false;
+                self.overflow_row.clear();
+                let has_rows = !rows.is_empty();
+                self.result = Some(StmtResult::FastRows { columns, rows });
+                if has_rows {
+                    self.next_row = Some(1);
+                    Ok(REDDB_ROW)
+                } else {
+                    self.next_row = Some(0);
+                    Ok(REDDB_DONE)
+                }
+            }
             StmtOutcome::Result(qr) => {
-                let qr_ref = qr.as_ref();
+                let Some(qr_ref) = qr.as_runtime_result() else {
+                    self.next_row = Some(0);
+                    return Ok(REDDB_DONE);
+                };
                 if statement_type_may_mutate(qr_ref.statement_type) {
                     engine.mark_dirty();
                 }
@@ -373,6 +495,12 @@ impl ReddbStmt {
             self.uses_user_placeholders,
             self.ddl_epoch,
         );
+        self.fast_select_cache = resolve_fast_select_cache(
+            engine,
+            &self.sql,
+            self.uses_user_placeholders,
+            self.ddl_epoch,
+        );
         if self.params.len() != prepared.parameter_count {
             self.params.resize(prepared.parameter_count, Value::Null);
         }
@@ -382,6 +510,11 @@ impl ReddbStmt {
     #[cfg(test)]
     pub(crate) fn fast_insert_hit_counts(&self) -> (u64, u64) {
         (self.fast_insert_hits, self.fast_insert_tx_hits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_select_hit_counts(&self) -> (u64, u64) {
+        (self.fast_select_hits, self.fast_select_doc_hits)
     }
 
     fn execute_on_engine(
@@ -394,6 +527,12 @@ impl ReddbStmt {
             }
             _ => None,
         };
+        let fast_select_token = match &self.fast_select_cache {
+            FastSelectPlanCache::Compiled { epoch, token } if *epoch == self.ddl_epoch => {
+                Some(token)
+            }
+            _ => None,
+        };
         #[cfg(not(target_family = "wasm"))]
         if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
             let engine_cloned = Arc::clone(engine);
@@ -402,6 +541,7 @@ impl ReddbStmt {
             let uses_user = self.uses_user_placeholders;
             let session_scoped = self.session_scoped_sql;
             let fast_insert_token = fast_insert_token.map(Arc::clone);
+            let fast_select_token = fast_select_token.map(Arc::clone);
             let params = std::mem::take(&mut self.params);
             let (params, outcome) = engine
                 .stack_pool
@@ -413,6 +553,7 @@ impl ReddbStmt {
                         uses_user,
                         session_scoped,
                         fast_insert_token.as_deref(),
+                        fast_select_token.as_deref(),
                         &params,
                     );
                     (params, res)
@@ -428,6 +569,7 @@ impl ReddbStmt {
             self.uses_user_placeholders,
             self.session_scoped_sql,
             fast_insert_token.map(Arc::as_ref),
+            fast_select_token.map(Arc::as_ref),
             &self.params,
         )
     }
@@ -436,7 +578,7 @@ impl ReddbStmt {
         let current_idx = self.next_row?.checked_sub(1)?;
         self.result
             .as_ref()?
-            .as_ref()
+            .as_runtime_result()?
             .result
             .records
             .get(current_idx)
@@ -445,7 +587,7 @@ impl ReddbStmt {
     fn prepare_current_row_view(&mut self) {
         self.overflow_row.clear();
         self.uses_overflow_row = false;
-        let Some(result) = self.result.as_ref().map(StmtResult::as_ref) else {
+        let Some(result) = self.result.as_ref().and_then(StmtResult::as_runtime_result) else {
             return;
         };
         let Some(current_idx) = self.next_row.and_then(|idx| idx.checked_sub(1)) else {
@@ -486,6 +628,13 @@ impl ReddbStmt {
     }
 
     fn column_count(&self) -> usize {
+        if let Some(StmtResult::FastRows { columns, rows }) = self.result.as_ref() {
+            return self
+                .next_row
+                .and_then(|idx| idx.checked_sub(1))
+                .and_then(|idx| rows.get(idx))
+                .map_or(0, |_| columns.len());
+        }
         if self.uses_overflow_row {
             self.overflow_row.len()
         } else {
@@ -495,6 +644,11 @@ impl ReddbStmt {
     }
 
     fn column_name_at(&self, col_index: usize) -> Option<&str> {
+        if let Some(StmtResult::FastRows { columns, rows }) = self.result.as_ref() {
+            let current_idx = self.next_row?.checked_sub(1)?;
+            rows.get(current_idx)?;
+            return columns.get(col_index).map(AsRef::as_ref);
+        }
         if self.uses_overflow_row {
             self.overflow_row.get(col_index).map(|(k, _)| k.as_ref())
         } else {
@@ -506,6 +660,10 @@ impl ReddbStmt {
     }
 
     fn column_value_at(&self, col_index: usize) -> Option<&Value> {
+        if let Some(StmtResult::FastRows { rows, .. }) = self.result.as_ref() {
+            let current_idx = self.next_row?.checked_sub(1)?;
+            return rows.get(current_idx)?.get(col_index);
+        }
         if self.uses_overflow_row {
             self.overflow_row.get(col_index).map(|(_, v)| v)
         } else {
@@ -522,6 +680,7 @@ impl Drop for ReddbStmt {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_prepared_core(
     engine: &OpenEngine,
     sql: &str,
@@ -529,6 +688,7 @@ fn execute_prepared_core(
     uses_user_placeholders: bool,
     session_scoped_sql: bool,
     fast_insert_token: Option<&(dyn std::any::Any + Send + Sync)>,
+    fast_select_token: Option<&(dyn std::any::Any + Send + Sync)>,
     params: &[Value],
 ) -> Result<StmtOutcome, (ReddbStatus, String)> {
     let run_direct = |in_tx: bool| -> Result<StmtOutcome, (ReddbStatus, String)> {
@@ -543,6 +703,22 @@ fn execute_prepared_core(
                         in_tx,
                     })
                     .map_err(|error| (ReddbStatus::CallError, error.to_string()));
+            }
+        }
+        if !in_tx {
+            if let Some(token) = fast_select_token {
+                if let Some(res) = engine
+                    .runtime
+                    .try_execute_prepared_fast_select_token(token, params)
+                {
+                    return res
+                        .map(|(columns, rows, is_document)| StmtOutcome::FastSelect {
+                            columns,
+                            rows,
+                            is_document,
+                        })
+                        .map_err(|error| (ReddbStatus::CallError, error.to_string()));
+                }
             }
         }
         if uses_user_placeholders || params.is_empty() {
