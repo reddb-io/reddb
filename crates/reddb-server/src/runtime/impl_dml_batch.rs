@@ -680,15 +680,32 @@ impl RedDBRuntime {
         }
 
         // Single-source documents keep promoted index columns (`score`) in the
-        // body, not as stored fields. Resolve each indexed column from the body
-        // and fold it into the field snapshots so the diff below sees the value
-        // move — for an ordinary stored column this adds nothing.
+        // body, not as stored fields, and fall back to the row logical ID when
+        // top-level `"id"` is absent from a Document body (`B-90c`). Resolve
+        // each indexed column and fold it into the field snapshots so the diff
+        // below sees the value move — for an ordinary stored column this adds
+        // nothing.
+        let pre_logical_id = applied
+            .replaced_entity
+            .as_ref()
+            .map(|e| e.logical_id())
+            .unwrap_or_else(|| applied.entity.logical_id());
         let pre = self
             .index_store_ref()
-            .augment_body_derived_index_fields(&applied.pre_mutation_fields, &indexed_cols);
+            .augment_body_derived_index_fields_for_entity(
+                &applied.collection,
+                pre_logical_id,
+                &applied.pre_mutation_fields,
+                &indexed_cols,
+            );
         let post = self
             .index_store_ref()
-            .augment_body_derived_index_fields(&post, &indexed_cols);
+            .augment_body_derived_index_fields_for_entity(
+                &applied.collection,
+                applied.entity.logical_id(),
+                &post,
+                &indexed_cols,
+            );
 
         if let Some(old_version) = applied.replaced_entity.as_ref() {
             let old_index_fields: Vec<(String, reddb_types::Value)> = pre
