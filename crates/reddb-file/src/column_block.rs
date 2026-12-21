@@ -465,6 +465,11 @@ pub fn decode_column_block_granule_bloom_blob(
         u32::from_le_bytes(bytes[0..4].try_into().expect("bloom header length checked"));
     let count =
         u32::from_le_bytes(bytes[4..8].try_into().expect("bloom header length checked")) as usize;
+    // Each bloom starts with a four-byte block count. Reject an impossible
+    // count before reserving attacker-controlled capacity.
+    if count > (bytes.len() - 8) / 4 {
+        return Err(ColumnBlockFrameError::BadDirectory);
+    }
     let mut blooms = Vec::with_capacity(count);
     let mut cur = 8;
     for _ in 0..count {
@@ -610,5 +615,28 @@ mod tests {
         let decoded = decode_column_block_granule_bloom_blob(&encoded).unwrap();
         assert_eq!(decoded.granule_size, 64);
         assert_eq!(decoded.blooms, vec![&one[..]]);
+    }
+
+    #[test]
+    fn b117_granule_bloom_bounds_untrusted_count_and_preserves_round_trips() {
+        let empty = encode_column_block_granule_bloom_blob(64, &[]);
+        assert!(decode_column_block_granule_bloom_blob(&empty)
+            .unwrap()
+            .blooms
+            .is_empty());
+
+        let bloom = [0u8; 4];
+        let one = encode_column_block_granule_bloom_blob(64, &[&bloom]);
+        assert_eq!(
+            decode_column_block_granule_bloom_blob(&one).unwrap().blooms,
+            vec![&bloom]
+        );
+
+        let mut malformed = empty;
+        malformed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_column_block_granule_bloom_blob(&malformed),
+            Err(ColumnBlockFrameError::BadDirectory)
+        ));
     }
 }
