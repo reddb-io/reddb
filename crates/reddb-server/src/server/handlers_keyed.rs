@@ -6,10 +6,11 @@ impl RedDBServer {
         method: &str,
         path: &str,
         query: &BTreeMap<String, String>,
+        headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> Option<HttpResponse> {
         if let Some(rest) = path.strip_prefix("/v1/kv/") {
-            return Some(self.handle_v1_kv(method, rest, query, body));
+            return Some(self.handle_v1_kv(method, rest, query, headers, body));
         }
         if let Some(rest) = path.strip_prefix("/v1/config/") {
             return Some(self.handle_v1_config(method, rest, query, body));
@@ -25,6 +26,7 @@ impl RedDBServer {
         method: &str,
         rest: &str,
         query: &BTreeMap<String, String>,
+        headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> HttpResponse {
         let parts = path_parts(rest);
@@ -35,7 +37,15 @@ impl RedDBServer {
             },
             [collection, key, "watch"] => match method {
                 "GET" => match decoded_http_kv_target(collection, key) {
-                    Ok((collection, key)) => self.handle_watch_kv(&collection, &key, query),
+                    Ok((collection, key)) => {
+                        if let Some(deny) =
+                            self.check_collection_http_policy(headers, "select", &collection)
+                        {
+                            deny
+                        } else {
+                            self.handle_watch_kv(&collection, &key, query)
+                        }
+                    }
                     Err(response) => response,
                 },
                 _ => json_error(405, "method not allowed for KV watch endpoint"),
@@ -475,4 +485,109 @@ fn json_string_array_field(payload: &JsonValue, field: &str) -> Result<Vec<Strin
                 .ok_or_else(|| format!("field '{field}' must contain only strings"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod b130_tests {
+    use super::*;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
+    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+    use crate::{RedDBOptions, RedDBRuntime};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    fn get(server: &RedDBServer, token: Option<&str>, path: &str) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTP");
+        let address = listener.local_addr().expect("local address");
+        let server = server.clone();
+        let serving = std::thread::spawn(move || server.serve_one_on(listener).expect("serve"));
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .expect("read timeout");
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        serving.join().expect("server thread");
+        let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("HTTP status");
+        (status, body.to_string())
+    }
+
+    #[test]
+    fn b130_v1_kv_watch_enforces_collection_select_policy() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())
+                    .expect("in-memory runtime");
+                runtime.execute_query("CREATE KV b130_secrets").expect("KV");
+                runtime
+                    .execute_query("KV PUT b130_secrets.token = 'B130_PRIVATE_CANARY'")
+                    .expect("committed event");
+                let auth = Arc::new(AuthStore::new(AuthConfig {
+                    enabled: true,
+                    require_auth: true,
+                    ..AuthConfig::default()
+                }));
+                auth.create_user("blocked", "pw", Role::Read)
+                    .expect("blocked reader");
+                auth.create_user("allowed", "pw", Role::Read)
+                    .expect("allowed reader");
+                auth.put_policy(
+                    Policy::from_json_str(
+                        r#"{"id":"b130_deny","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["collection:b130_secrets"]}]}"#,
+                    )
+                    .expect("deny policy"),
+                )
+                .expect("install policy");
+                auth.attach_policy(
+                    PrincipalRef::User(UserId::platform("blocked")),
+                    "b130_deny",
+                )
+                .expect("attach policy");
+                let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+                let blocked = auth.authenticate("blocked", "pw").expect("login").token;
+                let allowed = auth.authenticate("allowed", "pw").expect("login").token;
+                let direct = "/collections/b130_secrets/kv/token/watch?since_lsn=0";
+                let alias = "/v1/kv/b130_secrets/token/watch?since_lsn=0";
+                assert_eq!(get(&server, Some(&blocked), direct).0, 403);
+                let denied = get(&server, Some(&blocked), alias);
+                assert_eq!(denied.0, 403, "{denied:?}");
+                assert!(!denied.1.contains("B130_PRIVATE_CANARY"));
+                let permitted = get(&server, Some(&allowed), alias);
+                assert_eq!(permitted.0, 200, "{permitted:?}");
+                assert!(permitted.1.contains("B130_PRIVATE_CANARY"));
+
+                let open = RedDBRuntime::with_options(RedDBOptions::in_memory())
+                    .expect("no-auth runtime");
+                open.execute_query("CREATE KV b130_open").expect("open KV");
+                open.execute_query("KV PUT b130_open.token = 'B130_OPEN_CANARY'")
+                    .expect("open event");
+                let open_server = RedDBServer::new(open);
+                let open_response = get(
+                    &open_server,
+                    None,
+                    "/v1/kv/b130_open/token/watch?since_lsn=0",
+                );
+                assert_eq!(open_response.0, 200, "{open_response:?}");
+                assert!(open_response.1.contains("B130_OPEN_CANARY"));
+            })
+            .expect("spawn fixture")
+            .join()
+            .expect("fixture");
+    }
 }

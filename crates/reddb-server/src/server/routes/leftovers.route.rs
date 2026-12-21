@@ -163,7 +163,7 @@ fn config_key(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespon
 }
 
 fn keyed_v1_kv(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    server.handle_v1_keyed_route(req.method, req.path, req.query, req.body)
+    server.handle_v1_keyed_route(req.method, req.path, req.query, req.headers, req.body)
 }
 
 fn kv_dynamic_kvs(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
