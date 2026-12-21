@@ -363,6 +363,7 @@ fn is_pure_local_read(expr: Option<&QueryExpr>) -> bool {
         expr,
         Some(
             QueryExpr::KvCommand(reddb_rql::ast::KvCommand::List { .. })
+                | QueryExpr::ConfigCommand(reddb_rql::ast::ConfigCommand::List { .. })
                 | QueryExpr::Table(_)
                 | QueryExpr::Explain(_)
         )
@@ -8714,6 +8715,14 @@ impl LiveClusterCoordinator {
                         .is_some_and(|contract| {
                             contract.declared_model == crate::catalog::CollectionModel::KV
                         }));
+                let is_config_write = matches!(parsed_expr, Some(QueryExpr::ConfigCommand(_)))
+                    || (parsed_expr.is_none()
+                        && runtime
+                            .db()
+                            .collection_contract_arc(coll_id.as_str())
+                            .is_some_and(|contract| {
+                                contract.declared_model == crate::catalog::CollectionModel::CONFIG
+                            }));
                 let prior_kv_id = if is_kv_write {
                     std::str::from_utf8(shard_key)
                         .ok()
@@ -8791,6 +8800,8 @@ impl LiveClusterCoordinator {
                         cdc.into_iter()
                             .filter(move |event| {
                                 event.collection == coll_id.as_str()
+                                    && !(is_config_write
+                                        && (event.kv.is_some() || event.entity_kind == "kv"))
                                     && (!is_kv_write
                                         || event.operation != ChangeOperation::Delete
                                         || prior_kv_id
@@ -30052,5 +30063,282 @@ mod tests {
         assert_eq!(served_coll, "bench_kv");
         assert_eq!(served_owner, "n1");
         assert_eq!(served_cuts, cut_epoch3);
+    }
+
+    #[test]
+    fn b94_live_3n_rf3_config_delete_replicates_tombstone_across_all_ingress_and_reopen() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_paths: Vec<std::path::PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("b94_node_{i}.rdb")))
+            .collect();
+        let cases = [
+            ("city", "Rio", 0usize, 0usize),
+            ("region", "Sul", 1usize, 2usize),
+            ("tier", "gold", 2usize, 1usize),
+        ];
+
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("build scoped cluster runtime");
+        cluster_rt.block_on(async {
+            let n_ranges: u16 = 3;
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+
+            let listeners: Vec<std::net::TcpListener> = (0..3)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                .collect();
+            let addrs: Vec<String> = listeners
+                .iter()
+                .map(|l| l.local_addr().expect("addr").to_string())
+                .collect();
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let node_ids = ["n1", "n2", "n3"];
+            let sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::new();
+            let mut coords = Vec::new();
+            let mut sups = Vec::new();
+            let mut servers = Vec::new();
+
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    &db_paths[i],
+                ))
+                .expect("open persistent rt");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable result cache");
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        FailoverProfile::AGGRESSIVE,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let coord = LiveClusterCoordinator::new(
+                    ClusterConfig::new(
+                        "b94-3n",
+                        node_ids[i],
+                        &urls[i],
+                        "",
+                        "",
+                        cluster_peers.clone(),
+                    ),
+                    Arc::clone(&sup),
+                );
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach");
+                rt.attach_cluster_coordinator(Arc::clone(&coord));
+                let srv = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = srv.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+
+            let create_sql = "CREATE CONFIG items";
+            for rt in &rts {
+                let _guard = LocalExecGuard::enter();
+                rt.execute_query(create_sql).expect("create config");
+            }
+            let coll_id = CollectionId::new("items").unwrap();
+            let ranges: Vec<WireRangeOwnership> = (0..3)
+                .map(|idx| {
+                    let lo = if idx == 0 {
+                        RangeBound::Min
+                    } else {
+                        RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                    };
+                    let hi = if idx == 2 {
+                        RangeBound::Max
+                    } else {
+                        RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                    };
+                    let m1 = (idx + 1) % 3;
+                    let m2 = (idx + 2) % 3;
+                    let range = RangeOwnership::establish(
+                        coll_id.clone(),
+                        RangeId::new((idx + 1) as u64),
+                        ShardKeyMode::Hash,
+                        RangeBounds::new(lo, hi).expect("bounds"),
+                        node_identity_for_id(node_ids[idx]),
+                        [
+                            node_identity_for_id(node_ids[m1]),
+                            node_identity_for_id(node_ids[m2]),
+                        ],
+                        PlacementMetadata::with_replication_factor(3),
+                    );
+                    WireRangeOwnership::from_range(&range)
+                })
+                .collect();
+            let ev = ClusterCatalogEvent::EstablishCollection {
+                collection: "items".into(),
+                shard_column: "key".into(),
+                shard_key_mode: "hash".into(),
+                ranges,
+                time_bucket_ns: None,
+            };
+            for c in &coords {
+                c.apply_catalog_event(ev.clone());
+                c.known_ddl_sqls
+                    .write()
+                    .insert("items".into(), (create_sql.into(), "key".into()));
+            }
+
+            let rts_bg = rts.clone();
+            let coords_bg = coords.clone();
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let exec = |node: usize, sql: &str| {
+                    QueryRequestExecutor::new(&rts_bg[node], &reg)
+                        .execute(QueryRequest::sql(sql, vec![]))
+                        .unwrap_or_else(|e| panic!("node-{node} `{sql}` failed: {e}"))
+                };
+                let wait_mirrors = || {
+                    for rid in 1..=3u64 {
+                        let max_lsn = coords_bg
+                            .iter()
+                            .map(|c| c.local_range_applied_lsn("items", rid))
+                            .max()
+                            .unwrap_or(0);
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < deadline
+                            && coords_bg
+                                .iter()
+                                .any(|c| c.local_range_applied_lsn("items", rid) < max_lsn)
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                };
+
+                for (key, val, put_via, del_via) in cases {
+                    exec(put_via, &format!("PUT CONFIG items {key} = '{val}'"));
+                    wait_mirrors();
+                    for ingress in 0..3 {
+                        let got = exec(ingress, &format!("GET CONFIG items {key}"));
+                        assert_eq!(
+                            got.result
+                                .records
+                                .first()
+                                .and_then(|r| r.get("value"))
+                                .and_then(|v| v.as_text()),
+                            Some(val),
+                            "live node-{ingress} GET CONFIG items {key} before delete"
+                        );
+                    }
+                    exec(del_via, &format!("DELETE CONFIG items {key}"));
+                    wait_mirrors();
+                    for ingress in 0..3 {
+                        let got = exec(ingress, &format!("GET CONFIG items {key}"));
+                        let live_val = got
+                            .result
+                            .records
+                            .first()
+                            .and_then(|r| r.get("value"))
+                            .filter(|v| !matches!(v, Value::Null));
+                        assert!(
+                            live_val.is_none(),
+                            "live node-{ingress} GET CONFIG items {key} must be absent after delete, got {live_val:?}"
+                        );
+                    }
+                }
+                for rt in &rts_bg {
+                    rt.flush().expect("flush");
+                }
+            })
+            .await
+            .expect("join b94 ops");
+
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
+
+        // Independently reopen EVERY physical .rdb file without a coordinator:
+        // ALL 3 nodes (owner AND both hot mirrors) MUST retain BOTH v1 AND the
+        // v2 delete tombstone so deleted config keys NEVER resurrect on failover!
+        for (i, path) in db_paths.iter().enumerate() {
+            let reopened = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
+                .expect("reopen standalone");
+            for (key, val, _, _) in cases {
+                let get_res = reopened
+                    .execute_query(&format!("GET CONFIG items {key}"))
+                    .expect("cold config get");
+                let live_val = get_res
+                    .result
+                    .records
+                    .first()
+                    .and_then(|r| r.get("value"))
+                    .filter(|v| !matches!(v, Value::Null));
+                assert!(
+                    live_val.is_none(),
+                    "cold reopened node-{i} resurrected deleted config key `{key}` as {live_val:?}"
+                );
+                let hist = reopened
+                    .execute_query(&format!("HISTORY CONFIG items {key}"))
+                    .expect("cold config history");
+                assert_eq!(
+                    hist.result.records.len(),
+                    2,
+                    "cold reopened node-{i} must retain both v1 ('{val}') and v2 tombstone for `{key}`, got {:?}",
+                    hist.result.records
+                );
+                assert!(
+                    hist.result.records.iter().any(|r| {
+                        r.get("tombstone") == Some(&Value::Boolean(true))
+                            && matches!(
+                                r.get("version"),
+                                Some(Value::Integer(2) | Value::UnsignedInteger(2))
+                            )
+                    }),
+                    "cold reopened node-{i} missing v2 tombstone for `{key}`: {:?}",
+                    hist.result.records
+                );
+            }
+            reopened.graceful_shutdown(true).expect("shutdown reopened");
+        }
     }
 }
