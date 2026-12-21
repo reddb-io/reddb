@@ -33,6 +33,12 @@ data:
   REDDB_STORAGE_PROFILE: "cluster"
   REDDB_STORAGE_PACKAGING: "operational-directory"
   RED_CLUSTER_HA_INTENT: "declared"
+  # Cluster members cannot bootstrap auth yet, so this cluster accepts anonymous
+  # clients. These override the auth defaults baked into the official image.
+  REDDB_BOOTSTRAP_PRESET: ""
+  REDDB_AUTH: "false"
+  REDDB_REQUIRE_AUTH: "false"
+  REDDB_NO_AUTH: "true"
   REDDB_CLUSTER_ID: "reddb-cluster"
   REDDB_CLUSTER_REPLICATION_FACTOR: "3"
   REDDB_CLUSTER_HEADLESS_SERVICE: "reddb-cluster-headless"

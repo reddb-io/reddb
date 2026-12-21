@@ -10,12 +10,23 @@ environments:
 ## Deploy with `kubectl`
 
 ```bash
+kubectl create namespace reddb-serverless
+
+# Create initial admin credentials out-of-band (never commit real passwords)
+kubectl -n reddb-serverless create secret generic reddb-auth \
+  --from-literal=username=admin \
+  --from-literal=password="$(openssl rand -base64 24)" \
+  --from-literal=vault-passphrase="$(openssl rand -base64 32)"
+
 # Apply serverless manifests (defaults to local emptyDir + optional remote backend)
 kubectl apply -f examples/kubernetes/serverless/manifest.yaml
 
 # Wait for rollout
 kubectl -n reddb-serverless rollout status deployment/reddb-serverless
 ```
+
+Back up `vault-passphrase` before you store data. Every restart needs the same value,
+and without it the vault cannot be opened.
 
 For remote object storage (S3/R2/MinIO), create an S3 credentials Secret and
 set `RED_BACKEND: "s3"`, `RED_S3_BUCKET`, `RED_S3_ENDPOINT`, and `RED_LEASE_REQUIRED: "true"`
