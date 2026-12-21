@@ -3779,7 +3779,6 @@ mod hydration_tests {
                     .clone();
 
                 assert_eq!(r_native.get("n"), r_hyper.get("n"));
-                assert_eq!(r_native.get("s"), r_hyper.get("s"));
                 assert_eq!(r_native.get("av"), r_hyper.get("av"));
                 // Native TimeSeries stores `value` as Float while Hypertable BIGINT is Integer.
                 let as_f64 = |v: Option<&Value>| match v {
@@ -3787,6 +3786,7 @@ mod hydration_tests {
                     Some(Value::Float(f)) => Some(*f),
                     _ => None,
                 };
+                assert_eq!(as_f64(r_native.get("s")), as_f64(r_hyper.get("s")));
                 assert_eq!(as_f64(r_native.get("mn")), as_f64(r_hyper.get("mn")));
                 assert_eq!(as_f64(r_native.get("mx")), as_f64(r_hyper.get("mx")));
                 assert!(r_mutable.get("n").is_some());

@@ -252,7 +252,7 @@ fn attempt(
             let active_workers = morsel_plan.workers.min(total_groups).max(1);
             let cursor = AtomicUsize::new(0);
             let failed = AtomicBool::new(false);
-            let sum_slots = state.sums.len();
+            let sum_slots = state.sum_slot_count();
             let sum_count_slots = state.sum_agg_counts.len();
             let count_only_slots = state.count_only.len();
 
@@ -360,13 +360,13 @@ fn attempt(
                 return None;
             }
             let mut total_sums = vec![0i128; sum_slots];
+            let mut total_sum_counts = vec![0u64; sum_count_slots];
             for res in worker_results {
                 let acc = res?;
                 for (dst, src) in total_sums.iter_mut().zip(acc.sums.into_iter()) {
                     *dst += src;
                 }
-                for (dst, src) in state
-                    .sum_agg_counts
+                for (dst, src) in total_sum_counts
                     .iter_mut()
                     .zip(acc.sum_agg_counts.into_iter())
                 {
@@ -385,8 +385,12 @@ fn attempt(
                     io.1 += bytes;
                 }
             }
-            for (dst, sum) in state.sums.iter_mut().zip(total_sums.into_iter()) {
-                *dst += sum as f64;
+            for (slot, (sum, count)) in total_sums
+                .into_iter()
+                .zip(total_sum_counts.into_iter())
+                .enumerate()
+            {
+                state.add_sum_int_batch(slot, sum, count);
             }
             stats.plan = "columnar";
             stats.reason = "";
@@ -427,18 +431,17 @@ fn attempt(
             }
             if input.sum.is_some() || input.count.is_some() {
                 let mut n = 0u64;
-                let mut sum = 0i64;
+                let mut sum = 0i128;
                 for i in 0..rows {
                     if mask[i] && valid[i] != 0 {
                         n += 1;
                         if input.sum.is_some() {
-                            sum += values[i];
+                            sum += i128::from(values[i]);
                         }
                     }
                 }
                 if let Some(i) = input.sum {
-                    state.sums[i] += sum as f64;
-                    state.sum_agg_counts[i] += n;
+                    state.add_sum_int_batch(i, sum, n);
                 }
                 if let Some(i) = input.count {
                     state.count_only[i] += n;

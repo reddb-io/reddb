@@ -3078,10 +3078,11 @@ mod agg_spill_codec {
             let mut t = 0;
             t += w_vec_val(w, &self.group_values).map_err(SpillError::Io)?;
             let s = &self.state;
+            let (sums, sum_ints, sum_has_float) = s.spill_sums();
             t += w_u64(w, s.count).map_err(SpillError::Io)?;
-            t += w_vec_f64(w, &s.sums).map_err(SpillError::Io)?;
-            t += w_vec_i128(w, &s.sum_ints).map_err(SpillError::Io)?;
-            t += w_vec_bool(w, &s.sum_has_float).map_err(SpillError::Io)?;
+            t += w_vec_f64(w, sums).map_err(SpillError::Io)?;
+            t += w_vec_i128(w, sum_ints).map_err(SpillError::Io)?;
+            t += w_vec_bool(w, sum_has_float).map_err(SpillError::Io)?;
             t += w_vec_u64(w, &s.sum_agg_counts).map_err(SpillError::Io)?;
             t += w_vec_f64(w, &s.sum_squares).map_err(SpillError::Io)?;
             t += w_vec_u64(w, &s.count_only).map_err(SpillError::Io)?;
@@ -3124,46 +3125,50 @@ mod agg_spill_codec {
             for _ in 0..gv_n {
                 group_values.push(r_val(r, budget).map_err(SpillError::Io)?);
             }
+            let mut state = SlottedAggState::with_spilled_sums(
+                r_u64(r).map_err(SpillError::Io)?,
+                r_vec_f64(r, budget).map_err(SpillError::Io)?,
+                r_vec_i128(r, budget).map_err(SpillError::Io)?,
+                r_vec_bool(r, budget).map_err(SpillError::Io)?,
+            )
+            .map_err(|msg| {
+                SpillError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+            })?;
+            state.sum_agg_counts = r_vec_u64(r, budget).map_err(SpillError::Io)?;
+            state.sum_squares = r_vec_f64(r, budget).map_err(SpillError::Io)?;
+            state.count_only = r_vec_u64(r, budget).map_err(SpillError::Io)?;
+            state.mins = r_vec_option_val(r, budget).map_err(SpillError::Io)?;
+            state.maxs = r_vec_option_val(r, budget).map_err(SpillError::Io)?;
+            state.all_values = r_vec_vec_f64(r, budget).map_err(SpillError::Io)?;
+            state.concat_values = r_vec_vec_str(r, budget).map_err(SpillError::Io)?;
+            state.first_values = r_vec_option_val(r, budget).map_err(SpillError::Io)?;
+            state.last_values = r_vec_option_val(r, budget).map_err(SpillError::Io)?;
+            state.array_values = r_vec_vec_val(r, budget).map_err(SpillError::Io)?;
+            state.distinct_sets = r_vec_option_set_str(r, budget).map_err(SpillError::Io)?;
+            state.sum_distinct_values = r_sum_distinct_sets(r, budget)?;
+            state.approx_hlls = r_vec_option_bytes(r, budget, |b| {
+                reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(b)
+            })
+            .map_err(SpillError::Io)?;
+            state.merged_hlls = r_vec_option_bytes(r, budget, |b| {
+                reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(b)
+            })
+            .map_err(SpillError::Io)?;
+            state.approx_tdigests = r_vec_option_bytes(r, budget, |b| {
+                reddb_engine::query::runtime::sketches::TDigest::from_bytes(&b)
+            })
+            .map_err(SpillError::Io)?;
+            state.merged_tdigests = r_vec_option_bytes(r, budget, |b| {
+                reddb_engine::query::runtime::sketches::TDigest::from_bytes(&b)
+            })
+            .map_err(SpillError::Io)?;
+            state.approx_top_k = r_vec_option_bytes(r, budget, |b| {
+                reddb_engine::query::runtime::sketches::SpaceSavingTopK::from_bytes(&b)
+            })
+            .map_err(SpillError::Io)?;
             Ok(Some(AggregateGroup {
                 group_values,
-                state: SlottedAggState {
-                    count: r_u64(r).map_err(SpillError::Io)?,
-                    sums: r_vec_f64(r, budget).map_err(SpillError::Io)?,
-                    sum_ints: r_vec_i128(r, budget).map_err(SpillError::Io)?,
-                    sum_has_float: r_vec_bool(r, budget).map_err(SpillError::Io)?,
-                    sum_agg_counts: r_vec_u64(r, budget).map_err(SpillError::Io)?,
-                    sum_squares: r_vec_f64(r, budget).map_err(SpillError::Io)?,
-                    count_only: r_vec_u64(r, budget).map_err(SpillError::Io)?,
-                    mins: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    maxs: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    all_values: r_vec_vec_f64(r, budget).map_err(SpillError::Io)?,
-                    concat_values: r_vec_vec_str(r, budget).map_err(SpillError::Io)?,
-                    first_values: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    last_values: r_vec_option_val(r, budget).map_err(SpillError::Io)?,
-                    array_values: r_vec_vec_val(r, budget).map_err(SpillError::Io)?,
-                    distinct_sets: r_vec_option_set_str(r, budget).map_err(SpillError::Io)?,
-                    sum_distinct_values: r_sum_distinct_sets(r, budget)?,
-                    approx_hlls: r_vec_option_bytes(r, budget, |b| {
-                        reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(b)
-                    })
-                    .map_err(SpillError::Io)?,
-                    merged_hlls: r_vec_option_bytes(r, budget, |b| {
-                        reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(b)
-                    })
-                    .map_err(SpillError::Io)?,
-                    approx_tdigests: r_vec_option_bytes(r, budget, |b| {
-                        reddb_engine::query::runtime::sketches::TDigest::from_bytes(&b)
-                    })
-                    .map_err(SpillError::Io)?,
-                    merged_tdigests: r_vec_option_bytes(r, budget, |b| {
-                        reddb_engine::query::runtime::sketches::TDigest::from_bytes(&b)
-                    })
-                    .map_err(SpillError::Io)?,
-                    approx_top_k: r_vec_option_bytes(r, budget, |b| {
-                        reddb_engine::query::runtime::sketches::SpaceSavingTopK::from_bytes(&b)
-                    })
-                    .map_err(SpillError::Io)?,
-                },
+                state,
             }))
         }
     }
@@ -5749,8 +5754,7 @@ fn columnar_range_state(
     record_ts_clock_count_batch(clock_resolved, clock_fallback);
     crate::runtime::query_budget::charge(0)?;
     if need_sum {
-        state.sums.fill(sum);
-        state.sum_agg_counts.fill(state.count);
+        state.fill_sum_float(sum, state.count);
     }
     Ok(Some(state))
 }
@@ -5914,6 +5918,7 @@ fn adaptive_moving_window_state(
 ) -> RedDBResult<Option<SlottedAggState>> {
     use crate::storage::timeseries::adaptive_regions::{
         evaluate_window, AdaptiveWindowKind, AdaptiveWindowQuery, AdaptiveWindowValue,
+        NumericValueKind,
     };
 
     let Some(filter) = filter else {
@@ -5991,8 +5996,11 @@ fn adaptive_moving_window_state(
                 state.count_only[idx] = num.n;
             }
             ProjSlot::SumCount(idx) => {
-                state.sums[idx] = num.total as f64;
-                state.sum_agg_counts[idx] = num.n;
+                if matches!(num.value_kind, NumericValueKind::Float) {
+                    state.set_sum_float(idx, num.total as f64, num.n);
+                } else {
+                    state.set_sum_int(idx, num.total, num.n);
+                }
             }
             ProjSlot::Min(idx) => {
                 state.mins[idx] = num.minimum.map(|v| num.value_kind.to_value(v));
@@ -9769,7 +9777,7 @@ mod indexed_aggregate_tests {
                 .find(|r| r.get("grp") == Some(&Value::text(long_group.as_str())))
                 .expect("TOAST long group");
             assert_eq!(long_rec.get("COUNT(*)"), Some(&Value::Integer(1)));
-            assert_eq!(long_rec.get("SUM(val)"), Some(&Value::Integer(7)));
+            assert_eq!(long_rec.get("SUM(val)"), Some(&Value::Float(7.0)));
         }
     }
 
@@ -10650,5 +10658,377 @@ mod b74b_subtree_range_agg_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn b100_table_scan_columnar_serial_and_parallel_sum_exact_and_nonzero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b100_table_scan.rdb");
+        let opts = crate::RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        let mut expected_serial: i128 = 0;
+        let mut expected_all_id: i128 = 0;
+        let mut expected_all_amt: i128 = 0;
+        let mut expected_filtered_amt: i128 = 0;
+        let mut expected_filtered_cnt: i64 = 0;
+
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("open runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+
+            // 1. Serial columnar table_scan path (exact 4,096 rows = 1 batch, column.exact = true).
+            rt.execute_query("CREATE TABLE b100_serial (id INTEGER PRIMARY KEY, amount BIGINT)")
+                .expect("create serial");
+            for chunk_start in (1..=4_096i64).step_by(512) {
+                let mut vals = Vec::with_capacity(512);
+                for i in chunk_start..(chunk_start + 512).min(4_097) {
+                    let v = i * 1_000_000 + (i % 97);
+                    expected_serial += i128::from(v);
+                    vals.push(format!("({i}, {v})"));
+                }
+                rt.execute_query(&format!(
+                    "INSERT INTO b100_serial (id, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert serial");
+            }
+            rt.checkpoint().expect("checkpoint serial");
+
+            let (res_serial, stats_serial) = super::super::table_scan::observe(|| {
+                rt.execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM b100_serial")
+                    .expect("query serial")
+            });
+            assert_eq!(
+                stats_serial.plan, "columnar",
+                "expected columnar serial table_scan plan, reason={}",
+                stats_serial.reason
+            );
+            assert_eq!(res_serial.result.records.len(), 1);
+            assert_eq!(
+                res_serial.result.records[0].get("c"),
+                Some(&Value::Integer(4_096))
+            );
+            assert_eq!(
+                res_serial.result.records[0].get("s"),
+                Some(&Value::Integer(expected_serial as i64))
+            );
+
+            // 2. Parallel morsel columnar table_scan path (12,000 rows = 3 batches)
+            //    verifying COUNT(*), SUM(id), SUM(amount) post-checkpoint and after cold reopen.
+            rt.execute_query(
+                "CREATE TABLE b100_parallel (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount BIGINT)",
+            )
+            .expect("create parallel");
+            for chunk_start in (1..=12_000i64).step_by(500) {
+                let mut batch = Vec::with_capacity(500);
+                for id in chunk_start..(chunk_start + 500).min(12_001) {
+                    let tenant = (id % 10) + 1;
+                    let amount = id * 100 + tenant;
+                    expected_all_id += i128::from(id);
+                    expected_all_amt += i128::from(amount);
+                    if (3..=6).contains(&tenant) {
+                        expected_filtered_amt += i128::from(amount);
+                        expected_filtered_cnt += 1;
+                    }
+                    batch.push(format!("({id}, {tenant}, {amount})"));
+                }
+                rt.execute_query(&format!(
+                    "INSERT INTO b100_parallel (id, tenant_id, amount) VALUES {}",
+                    batch.join(",")
+                ))
+                .expect("insert parallel batch");
+            }
+            rt.checkpoint().expect("checkpoint parallel");
+
+            let (res_par, stats_par) = super::super::table_scan::observe(|| {
+                rt.execute_query(
+                    "SELECT COUNT(*) AS c, SUM(id) AS sid, SUM(amount) AS s FROM b100_parallel",
+                )
+                .expect("query parallel")
+            });
+            assert_eq!(
+                stats_par.plan, "columnar",
+                "expected columnar parallel table_scan plan, reason={}",
+                stats_par.reason
+            );
+            assert_eq!(
+                res_par.result.records[0].get("c"),
+                Some(&Value::Integer(12_000))
+            );
+            assert_eq!(
+                res_par.result.records[0].get("sid"),
+                Some(&Value::Integer(expected_all_id as i64))
+            );
+            assert_eq!(
+                res_par.result.records[0].get("s"),
+                Some(&Value::Integer(expected_all_amt as i64))
+            );
+
+            let (res_filt, stats_filt) = super::super::table_scan::observe(|| {
+                rt.execute_query(
+                    "SELECT COUNT(*) AS c, SUM(amount) AS s FROM b100_parallel WHERE tenant_id BETWEEN 3 AND 6",
+                )
+                .expect("query parallel filtered")
+            });
+            assert_eq!(stats_filt.plan, "columnar");
+            assert_eq!(
+                res_filt.result.records[0].get("c"),
+                Some(&Value::Integer(expected_filtered_cnt))
+            );
+            assert_eq!(
+                res_filt.result.records[0].get("s"),
+                Some(&Value::Integer(expected_filtered_amt as i64))
+            );
+        }
+
+        // Cold reopen verification of both serial and parallel columnar table_scan sums.
+        {
+            let rt = RedDBRuntime::with_options(opts).expect("reopen runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+
+            let (res_serial, stats_serial) = super::super::table_scan::observe(|| {
+                rt.execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM b100_serial")
+                    .expect("reopen query serial")
+            });
+            assert_eq!(stats_serial.plan, "columnar");
+            assert_eq!(
+                res_serial.result.records[0].get("c"),
+                Some(&Value::Integer(4_096))
+            );
+            assert_eq!(
+                res_serial.result.records[0].get("s"),
+                Some(&Value::Integer(expected_serial as i64))
+            );
+
+            let (res_par, stats_par) = super::super::table_scan::observe(|| {
+                rt.execute_query(
+                    "SELECT COUNT(*) AS c, SUM(id) AS sid, SUM(amount) AS s FROM b100_parallel",
+                )
+                .expect("reopen query parallel")
+            });
+            assert_eq!(stats_par.plan, "columnar");
+            assert_eq!(
+                res_par.result.records[0].get("c"),
+                Some(&Value::Integer(12_000))
+            );
+            assert_eq!(
+                res_par.result.records[0].get("sid"),
+                Some(&Value::Integer(expected_all_id as i64))
+            );
+            assert_eq!(
+                res_par.result.records[0].get("s"),
+                Some(&Value::Integer(expected_all_amt as i64))
+            );
+        }
+    }
+
+    #[test]
+    fn b100_timeseries_columnar_range_state_sum_nonzero_and_float_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b100_ts_col_range.rdb");
+        let opts = crate::RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let rt = RedDBRuntime::with_options(opts).expect("open runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query("CREATE HYPERTABLE b100_ts TIME_COLUMN ts CHUNK_INTERVAL '1s'")
+            .expect("create hypertable");
+
+        const CHUNK_NS: u64 = 1_000_000_000;
+        const PERIOD_NS: u64 = 1_000_000;
+        const BASE_NS: u64 = 1_700_000_000 * CHUNK_NS;
+
+        let mut points: Vec<(u64, f64)> = Vec::new();
+        for chunk_idx in 0..2u64 {
+            let chunk_base = BASE_NS + chunk_idx * CHUNK_NS + 10 * PERIOD_NS;
+            for i in 0..100u64 {
+                let ts = chunk_base + i * PERIOD_NS;
+                let val = ((i % 4) + 1) as f64 * 0.5;
+                points.push((ts, val));
+            }
+        }
+        for batch in points.chunks(50) {
+            let tuples = batch
+                .iter()
+                .map(|(ts, val)| format!("({ts}, {val})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!("INSERT INTO b100_ts (ts, value) VALUES {tuples}"))
+                .expect("insert points");
+        }
+        let sealed = rt.seal_hypertable_chunks("b100_ts").expect("seal");
+        assert_eq!(sealed, 2);
+        assert!(
+            rt.db().hypertables().sql_projection("b100_ts").is_some(),
+            "expected active SqlProjection"
+        );
+
+        let expected_sum: f64 = points.iter().map(|&(_, v)| v).sum();
+        let lo = points.first().unwrap().0;
+        let hi = points.last().unwrap().0;
+
+        let res = rt
+            .execute_query(&format!(
+                "SELECT COUNT(*) AS c, SUM(value) AS s FROM b100_ts WHERE ts >= {lo} AND ts <= {hi}"
+            ))
+            .expect("columnar range sum");
+        assert_eq!(res.result.records.len(), 1);
+        assert_eq!(res.result.records[0].get("c"), Some(&Value::Integer(200)));
+        match res.result.records[0].get("s") {
+            Some(Value::Float(got)) => {
+                assert!(
+                    (*got - expected_sum).abs() < 1e-9,
+                    "expected float sum {expected_sum}, got {got}"
+                );
+            }
+            other => panic!("expected Value::Float({expected_sum}), got {other:?}"),
+        }
+
+        // Empty range inside sealed bounds must return NULL for SUM(value), not 0.
+        let gap_lo = BASE_NS + 500 * PERIOD_NS;
+        let gap_hi = BASE_NS + 600 * PERIOD_NS;
+        let empty = rt
+            .execute_query(&format!(
+                "SELECT COUNT(*) AS c, SUM(value) AS s FROM b100_ts WHERE ts >= {gap_lo} AND ts <= {gap_hi}"
+            ))
+            .expect("empty range");
+        assert_eq!(empty.result.records[0].get("c"), Some(&Value::Integer(0)));
+        assert_eq!(empty.result.records[0].get("s"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn b100_adaptive_moving_window_sum_nonzero_integer_and_float_parity() {
+        const BASE: u64 = 1_797_721_200_000_000_000;
+        const MIN: u64 = 60_000_000_000;
+        const STEP: u64 = 15_000_000_000;
+
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
+            .expect("opt_in");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 4")
+            .expect("slots");
+        rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
+            .expect("reset");
+
+        rt.execute_query("CREATE TABLE b100_mut_int (series INT, ts BIGINT, val BIGINT)")
+            .expect("create int table");
+        rt.execute_query("CREATE TIMESERIES b100_ts_flt")
+            .expect("create float timeseries");
+
+        let mut int_tuples = Vec::new();
+        let mut flt_tuples = Vec::new();
+        let mut all_int = Vec::new();
+        let mut all_flt = Vec::new();
+        for i in 0..360u64 {
+            let ts = BASE + i * 1_000_000_000;
+            let iv = (i as i64) + 1;
+            let fv = ((i % 10) + 1) as f64;
+            int_tuples.push(format!("(1, {ts}, {iv})"));
+            flt_tuples.push(format!("({ts}, 's1', {fv})"));
+            all_int.push((ts, iv));
+            all_flt.push((ts, fv));
+        }
+        rt.execute_query(&format!(
+            "INSERT INTO b100_mut_int (series, ts, val) VALUES {}",
+            int_tuples.join(",")
+        ))
+        .expect("seed int");
+        rt.execute_query(&format!(
+            "INSERT INTO b100_ts_flt (timestamp, metric, value) VALUES {}",
+            flt_tuples.join(",")
+        ))
+        .expect("seed float");
+
+        // Advance moving window 5 steps so both integer table and native float TimeSeries
+        // pass the 3-of-8 admission gate and serve directly via `adaptive_moving_window_state`.
+        for step in 0..5u64 {
+            let lo = BASE + step * STEP;
+            let hi = lo + 3 * MIN;
+            let exp_int_n = all_int
+                .iter()
+                .filter(|&&(ts, _)| ts >= lo && ts < hi)
+                .count() as i64;
+            let exp_int_sum: i64 = all_int
+                .iter()
+                .filter(|&&(ts, _)| ts >= lo && ts < hi)
+                .map(|&(_, v)| v)
+                .sum();
+            let got_int = rt
+                .execute_query(&format!(
+                    "SELECT COUNT(val) AS n, SUM(val) AS total, AVG(val) AS avg_v FROM b100_mut_int WHERE series = 1 AND ts >= {lo} AND ts < {hi}"
+                ))
+                .expect("int window");
+            assert_eq!(
+                got_int.result.records[0].get("n"),
+                Some(&Value::Integer(exp_int_n)),
+                "int count mismatch at step {step}"
+            );
+            assert_eq!(
+                got_int.result.records[0].get("total"),
+                Some(&Value::Integer(exp_int_sum)),
+                "int sum mismatch at step {step}"
+            );
+            let exp_int_avg = exp_int_sum as f64 / exp_int_n as f64;
+            match got_int.result.records[0].get("avg_v") {
+                Some(Value::Float(got)) => {
+                    assert!(
+                        (*got - exp_int_avg).abs() < 1e-9,
+                        "int avg mismatch at step {step}: got {got}, expected {exp_int_avg}"
+                    );
+                }
+                other => panic!("expected Float avg at step {step}, got {other:?}"),
+            }
+
+            let exp_flt_n = all_flt
+                .iter()
+                .filter(|&&(ts, _)| ts >= lo && ts < hi)
+                .count() as i64;
+            let exp_flt_sum: f64 = all_flt
+                .iter()
+                .filter(|&&(ts, _)| ts >= lo && ts < hi)
+                .map(|&(_, v)| v)
+                .sum();
+            let got_flt = rt
+                .execute_query(&format!(
+                    "SELECT COUNT(value) AS n, SUM(value) AS total FROM b100_ts_flt WHERE metric = 's1' AND timestamp >= {lo} AND timestamp < {hi}"
+                ))
+                .expect("float window");
+            assert_eq!(
+                got_flt.result.records[0].get("n"),
+                Some(&Value::Integer(exp_flt_n)),
+                "float count mismatch at step {step}"
+            );
+            assert_eq!(
+                got_flt.result.records[0].get("total"),
+                Some(&Value::Float(exp_flt_sum)),
+                "float sum mismatch at step {step}"
+            );
+        }
+
+        let stats_res = rt
+            .execute_query("SELECT TS_ADAPTIVE_STATS() AS j")
+            .expect("adaptive stats");
+        let stats_json: serde_json::Value = match stats_res.result.records[0].get("j") {
+            Some(Value::Text(s)) => serde_json::from_str(s).expect("parse stats json"),
+            other => panic!("expected JSON text stats, got {other:?}"),
+        };
+        assert_eq!(
+            stats_json["admissions"].as_u64(),
+            Some(2),
+            "expected both int table and float timeseries admitted, got {stats_json}"
+        );
+        assert!(
+            stats_json["hits"].as_u64().unwrap_or(0) >= 6,
+            "expected adaptive_moving_window_state hits >= 6, got {stats_json}"
+        );
     }
 }
