@@ -440,8 +440,8 @@ jobs:
             rm -rf "$PGO_GEN_TARGET"
 
             echo "=== PGO Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, profile-use) ==="
-            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-use=${PGO_DIR}/merged.profdata" \
-              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-use=${PGO_DIR}/merged.profdata" \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -Cprofile-use=${PGO_DIR}/merged.profdata" \
               cargo build --locked --profile release-pgo --target ${{ matrix.target }} --bin red
 
             mkdir -p "target/${{ matrix.target }}/release"
@@ -452,10 +452,10 @@ jobs:
           fi
 
       - name: Strip (Linux native)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          strip target/${{ matrix.target }}/release/red
-          strip target/${{ matrix.target }}/release/red_client
+          strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red
+          strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red_client
 
       - name: Package assets
         shell: bash
@@ -776,8 +776,8 @@ jobs:
         # must not reach users. The musl legs ship the subprocess transport.
         shell: bash
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe
         run: |
           set -euo pipefail
           case "${{ matrix.target }}" in
@@ -789,7 +789,7 @@ jobs:
           (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }})
           cp "drivers/node/target/${{ matrix.target }}/release/${LIB}" "${OUT}"
           if [[ "${{ matrix.target }}" == *linux* ]]; then
-            strip --strip-unneeded "${OUT}"
+            strip --strip-unneeded -R .comment -R '.note*' "${OUT}"
           fi
           ls -lh "${OUT}"
           node -e '
