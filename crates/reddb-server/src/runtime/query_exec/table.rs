@@ -1709,13 +1709,12 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let queryable =
-        index_store.filter(|store| super::runtime_indexes_queryable(&query.table, store));
+    let queryable = canonical_table_indexes(db, query, index_store);
     let (Some(store), Some(mut snapshot)) = (
         queryable,
         crate::runtime::impl_core::capture_current_snapshot(),
     ) else {
-        return execute_runtime_canonical_table_query_indexed(db, query, index_store);
+        return execute_runtime_canonical_table_query_indexed(db, query, queryable);
     };
     // A transaction, AS OF or a branch pins the snapshot: nothing to wait for.
     if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
@@ -1792,8 +1791,7 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    let index_store =
-        index_store.filter(|store| super::runtime_indexes_queryable(&query.table, store));
+    let index_store = canonical_table_indexes(db, query, index_store);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let Some(mut snapshot) = snapshot else {
         return execute_runtime_canonical_table_query_inner(db, query, index_store);
@@ -1815,6 +1813,40 @@ const UNIVERSAL_SCAN_ONCE_ENV: &str = "REDDB_EXPERIMENTAL_UNIVERSAL_SCAN_ONCE";
 fn universal_scan_once_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var(UNIVERSAL_SCAN_ONCE_ENV).as_deref() == Ok("1"))
+}
+
+// Select the scan before the writer-wait loop. With no index handle the
+// executor cannot switch to a secondary lookup, even if DDL publishes one
+// during the scan. Paged providers on other tables say nothing about this plan.
+fn canonical_table_indexes<'a>(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: Option<&'a super::index_store::IndexStore>,
+) -> Option<&'a super::index_store::IndexStore> {
+    let store =
+        index_store.filter(|store| super::runtime_indexes_queryable(&query.table, store))?;
+    if universal_scan_once_enabled() && is_universal_query_source(&query.table)
+        && query.source.is_none()
+        && query.alias.is_none()
+        && query.as_of.is_none()
+        && query.sessionize.is_none()
+        && query.grouping_sets.is_empty()
+        && query.distinct_on.is_empty()
+        // Plain named tables and the implicit ANY source share an AST shape.
+        && db.store().get_collection(&query.table).is_none()
+        && db.collection_contract_arc(&query.table).is_none()
+        && global_attribute_scan_shape(query, &effective_table_projections(query))
+    {
+        let filter = super::bound_table_filter(db, query);
+        if extract_point_entity_id(&filter).is_none()
+            && filter.as_ref().is_some_and(|filter| {
+                visit_universal_filter_field_roots(filter, query, &mut |_| {})
+            })
+        {
+            return None;
+        }
+    }
+    Some(store)
 }
 
 // The optimistic path may repeat a read when a writer races it. Never repeat
@@ -1847,18 +1879,6 @@ fn indexed_query_can_retry(
         )
     });
     let filter = super::bound_table_filter(db, query);
-    // A filtered universal scan reads the statement's MVCC snapshot directly.
-    // Retrying it after an unscoped write just discards a complete scan.
-    // Keep point probes and any possible secondary index on the fenced path.
-    if universal_scan_once_enabled()
-        && plain_source
-        && is_universal_query_source(&query.table)
-        && filter.is_some()
-        && extract_point_entity_id(&filter).is_none()
-        && !store.has_any_index_for_collection(&query.table)
-    {
-        return false;
-    }
     // Pure trailing expression conjuncts are applied to index candidates (#3074).
     let expression_residual = filter.as_ref().is_some_and(|filter| {
         runtime_filter_contains_compare_expr(filter)
@@ -3123,22 +3143,9 @@ fn execute_runtime_canonical_table_query_inner(
     // the WHERE clause references plain attributes. Collections with unknown
     // shape stay in the candidate set so dynamic graph/document collections
     // can still match.
-    if effective_filter.is_some()
-        && is_universal_query_source(&query.table)
-        && effective_group_by.is_empty()
-        && effective_having.is_none()
-        && query.expand.is_none()
-        && !effective_projections.iter().any(|p| {
-            matches!(
-                p,
-                Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
-            ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
-        })
-    {
+    if effective_filter.is_some() && global_attribute_scan_shape(query, &effective_projections) {
         let filter = effective_filter.as_ref().ok_or_else(|| {
-            RedDBError::Internal(
-                "global attribute scan selected without a WHERE clause".into(),
-            )
+            RedDBError::Internal("global attribute scan selected without a WHERE clause".into())
         })?;
         if let Some(candidate_collections) =
             universal_candidate_collections_for_filter(db, query, filter)
@@ -4987,13 +4994,30 @@ fn runtime_field_ref_uses_document_path(field: &FieldRef, query: &TableQuery) ->
     }
 }
 
+fn global_attribute_scan_shape(query: &TableQuery, projections: &[Projection]) -> bool {
+    is_universal_query_source(&query.table)
+        && query.group_by.is_empty()
+        && query.group_by_exprs.is_empty()
+        && query.having.is_none()
+        && query.having_expr.is_none()
+        && query.expand.is_none()
+        && !projections.iter().any(|p| {
+            matches!(
+                p,
+                Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
+            ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
+        })
+}
+
 fn universal_candidate_collections_for_filter(
     db: &RedDB,
     query: &TableQuery,
     filter: &Filter,
 ) -> Option<Vec<String>> {
     let mut fields = Vec::new();
-    if !collect_universal_filter_field_roots(filter, query, &mut fields) || fields.is_empty() {
+    if !visit_universal_filter_field_roots(filter, query, &mut |root| fields.push(root.to_owned()))
+        || fields.is_empty()
+    {
         return None;
     }
     fields.sort();
@@ -5008,10 +5032,10 @@ fn universal_candidate_collections_for_filter(
     )
 }
 
-fn collect_universal_filter_field_roots(
+fn visit_universal_filter_field_roots(
     filter: &Filter,
     query: &TableQuery,
-    out: &mut Vec<String>,
+    visit: &mut impl FnMut(&str),
 ) -> bool {
     match filter {
         Filter::Compare { field, .. }
@@ -5022,14 +5046,14 @@ fn collect_universal_filter_field_roots(
         | Filter::Like { field, .. }
         | Filter::StartsWith { field, .. }
         | Filter::EndsWith { field, .. }
-        | Filter::Contains { field, .. } => push_universal_filter_field_root(field, query, out),
+        | Filter::Contains { field, .. } => visit_universal_filter_field_root(field, query, visit),
         Filter::CompareFields { left, right, .. } => {
-            push_universal_filter_field_root(left, query, out)
-                && push_universal_filter_field_root(right, query, out)
+            visit_universal_filter_field_root(left, query, visit)
+                && visit_universal_filter_field_root(right, query, visit)
         }
         Filter::And(left, right) => {
-            collect_universal_filter_field_roots(left, query, out)
-                && collect_universal_filter_field_roots(right, query, out)
+            visit_universal_filter_field_roots(left, query, visit)
+                && visit_universal_filter_field_roots(right, query, visit)
         }
         // OR/NOT and expression filters can be soundly executed by the
         // existing universal plan. Keep them there until we have a candidate
@@ -5038,10 +5062,10 @@ fn collect_universal_filter_field_roots(
     }
 }
 
-fn push_universal_filter_field_root(
+fn visit_universal_filter_field_root(
     field: &FieldRef,
     query: &TableQuery,
-    out: &mut Vec<String>,
+    visit: &mut impl FnMut(&str),
 ) -> bool {
     let FieldRef::TableColumn { table, column } = field else {
         return false;
@@ -5058,7 +5082,7 @@ fn push_universal_filter_field_root(
     if is_universal_runtime_field(root) {
         return false;
     }
-    out.push(root.to_string());
+    visit(root);
     true
 }
 
@@ -6531,15 +6555,14 @@ mod tests {
         SCAN_RACE.set(Some((runtime, next, passes + 1)));
     }
 
-    #[test]
-    fn b131_universal_scan_during_document_writes() {
+    fn scan_test_mode(test: &str) -> Option<bool> {
         // Isolate the process-wide OnceLock and environment from parallel tests.
         const CHILD: &str = "REDDB_B131_TEST_MODE";
         let Ok(mode) = std::env::var(CHILD) else {
             for mode in ["default", "opt-in"] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child
-                    .arg("b131_universal_scan_during_document_writes")
+                    .arg(test)
                     .env(CHILD, mode)
                     .env_remove(super::UNIVERSAL_SCAN_ONCE_ENV);
                 if mode == "opt-in" {
@@ -6553,16 +6576,124 @@ mod tests {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            return;
+            return None;
         };
         let enabled = mode == "opt-in";
         assert_eq!(super::universal_scan_once_enabled(), enabled);
+        Some(enabled)
+    }
+
+    #[test]
+    fn b131_universal_scan_during_document_writes() {
+        let Some(enabled) = scan_test_mode("b131_universal_scan_during_document_writes") else {
+            return;
+        };
         check_indexed_read_retries_after_publication();
 
         let runtime = rt();
         exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         exec(&runtime, "CREATE DOCUMENT race_docs");
         insert_document(&runtime, 1);
+        check_document_scan_race(&runtime, enabled);
+    }
+
+    #[test]
+    fn b131b_reopened_universal_scan_with_unrelated_paged_hash() {
+        let Some(enabled) =
+            scan_test_mode("b131b_reopened_universal_scan_with_unrelated_paged_hash")
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("paged.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .unwrap();
+        let seed = RedDBRuntime::with_options(options.clone()).unwrap();
+        exec(&seed, "CREATE DOCUMENT race_docs");
+        insert_document(&seed, 1);
+        exec(&seed, "CREATE TABLE unrelated (id INT, code TEXT)");
+        exec(
+            &seed,
+            "CREATE UNIQUE INDEX by_code ON unrelated (code) USING HASH",
+        );
+        exec(
+            &seed,
+            "INSERT INTO unrelated (id, code) VALUES (7, 'seven')",
+        );
+        seed.checkpoint().unwrap();
+        drop(seed);
+
+        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options)
+        })
+        .unwrap();
+        exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
+        let store = runtime.index_store_ref();
+        assert!(store.hash.is_paged("unrelated", "by_code"));
+        assert!(store.has_any_index_for_collection("any"));
+        assert!(runtime
+            .db()
+            .store()
+            .get_collection("race_docs")
+            .unwrap()
+            .has_backing());
+        check_document_scan_race(&runtime, enabled);
+
+        let keeps_indexes = |sql: &str| {
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+                panic!("expected table query: {sql}");
+            };
+            super::canonical_table_indexes(&runtime.db(), &query, Some(store)).is_some()
+        };
+        assert_eq!(keeps_indexes("SELECT * WHERE marker = 'match'"), !enabled);
+        for sql in [
+            "SELECT * WHERE rid = 1",
+            "SELECT * WHERE marker = 'match' OR seq = 1",
+            "SELECT * FROM race_docs WHERE marker = 'match'",
+            "SELECT * FROM unrelated WHERE code = 'seven'",
+        ] {
+            assert!(keeps_indexes(sql), "{sql}");
+        }
+
+        // A named read still observes the index publication fence across DDL.
+        let sql = "SELECT * FROM unrelated WHERE code = 'seven'";
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected table query");
+        };
+        for ddl in [
+            None,
+            Some("DROP INDEX by_code ON unrelated"),
+            Some("CREATE INDEX by_code ON unrelated (code) USING HASH"),
+        ] {
+            if let Some(ddl) = ddl {
+                exec(&runtime, ddl);
+            }
+            assert!(keeps_indexes(sql));
+            let (mut snapshot, _retention) = runtime.native_read_snapshot().unwrap();
+            snapshot.requires_index_fallback = false;
+            let db = runtime.db();
+            let attempt = || super::try_indexed_table_query(&db, &query, store, snapshot.clone());
+            let publishing = store.begin_indexed_mutation("unrelated");
+            assert!(attempt().is_none());
+            drop(publishing);
+            let rows = attempt().expect("named read stays retryable").unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
+        }
+
+        // DDL can give a universal source spelling a real collection.
+        exec(&runtime, "CREATE TABLE mixed (id INT, marker TEXT)");
+        exec(
+            &runtime,
+            "CREATE INDEX mixed_marker ON mixed (marker) USING HASH",
+        );
+        assert!(keeps_indexes("SELECT * FROM mixed WHERE marker = 'match'"));
+    }
+
+    fn check_document_scan_race(runtime: &RedDBRuntime, enabled: bool) {
         let sql = "SELECT * WHERE marker = 'match'";
         for next in 2..=5 {
             SCAN_RACE.set(Some((runtime.clone(), next, 0)));
