@@ -1119,6 +1119,80 @@ fn ca_row_field<'a>(
     row.columns.get(idx)
 }
 
+fn ca_value_as_u64_ts(val: &Value) -> Option<u64> {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) => u64::try_from(*n).ok(),
+        Value::UnsignedInteger(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn ca_value_as_f64(val: &Value) -> Option<f64> {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
+        Value::UnsignedInteger(n) => Some(*n as f64),
+        Value::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
+/// Extract the nanosecond event timestamp from either a native
+/// `EntityData::TimeSeries` point or an `EntityData::Row` table/hypertable row
+/// (`"ts"` takes precedence over `"timestamp"` for backward compatibility).
+fn ca_entity_timestamp_ns(
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    schema: Option<&[String]>,
+) -> Option<u64> {
+    match &entity.data {
+        crate::storage::unified::entity::EntityData::TimeSeries(ts) => Some(ts.timestamp_ns),
+        crate::storage::unified::entity::EntityData::Row(row) => ca_row_field(row, schema, "ts")
+            .or_else(|| ca_row_field(row, schema, "timestamp"))
+            .and_then(ca_value_as_u64_ts),
+        _ => None,
+    }
+}
+
+/// Extract a numeric aggregate source value from either a native
+/// `EntityData::TimeSeries` point (`value`, `timestamp`/`ts`, or `fields`) or
+/// an `EntityData::Row` table/hypertable row.
+fn ca_entity_numeric_field(
+    entity: &crate::storage::unified::entity::UnifiedEntity,
+    schema: Option<&[String]>,
+    source_column: &str,
+) -> Option<f64> {
+    match &entity.data {
+        crate::storage::unified::entity::EntityData::TimeSeries(ts) => {
+            if source_column == "*" {
+                Some(1.0)
+            } else if source_column.eq_ignore_ascii_case("value") {
+                Some(ts.value)
+            } else if source_column.eq_ignore_ascii_case("timestamp")
+                || source_column.eq_ignore_ascii_case("ts")
+            {
+                Some(ts.timestamp_ns as f64)
+            } else {
+                ts.fields
+                    .get(source_column)
+                    .or_else(|| {
+                        ts.fields
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(source_column))
+                            .map(|(_, v)| v)
+                    })
+                    .and_then(ca_value_as_f64)
+            }
+        }
+        crate::storage::unified::entity::EntityData::Row(row) => {
+            if source_column == "*" {
+                Some(1.0)
+            } else {
+                ca_row_field(row, schema, source_column).and_then(ca_value_as_f64)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     use crate::storage::timeseries::continuous_aggregate::{
         ContinuousAggregateColumn, ContinuousAggregateSpec,
@@ -1270,32 +1344,17 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                     ) {
                         return true;
                     }
-                    let crate::storage::unified::entity::EntityData::Row(row) = &entity.data else {
+                    let Some(ts) = ca_entity_timestamp_ns(entity, schema_slice) else {
                         return true;
-                    };
-                    let ts = match ca_row_field(row, schema_slice, "ts") {
-                        Some(Value::Integer(n) | Value::BigInt(n)) => match u64::try_from(*n) {
-                            Ok(v) => v,
-                            Err(_) => return true,
-                        },
-                        Some(Value::UnsignedInteger(n)) => *n,
-                        _ => return true,
                     };
                     if ts < start || ts >= end {
                         return true;
                     }
                     let mut values = std::collections::HashMap::new();
                     for col in &spec.columns {
-                        let v =
-                            ca_row_field(row, schema_slice, &col.source_column).and_then(
-                                |v| match v {
-                                    Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
-                                    Value::UnsignedInteger(n) => Some(*n as f64),
-                                    Value::Float(f) => Some(*f),
-                                    _ => None,
-                                },
-                            );
-                        if let Some(f) = v {
+                        if let Some(f) =
+                            ca_entity_numeric_field(entity, schema_slice, &col.source_column)
+                        {
                             values.insert(col.alias.clone(), f);
                         }
                     }
@@ -1357,17 +1416,8 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                         ) {
                             return true;
                         }
-                        let crate::storage::unified::entity::EntityData::Row(row) = &entity.data
-                        else {
+                        let Some(ts) = ca_entity_timestamp_ns(entity, schema_slice) else {
                             return true;
-                        };
-                        let ts = match ca_row_field(row, schema_slice, "ts") {
-                            Some(Value::Integer(n) | Value::BigInt(n)) => match u64::try_from(*n) {
-                                Ok(v) => v,
-                                Err(_) => return true,
-                            },
-                            Some(Value::UnsignedInteger(n)) => *n,
-                            _ => return true,
                         };
                         min_ts = Some(min_ts.map_or(ts, |prev| prev.min(ts)));
                         true
@@ -2417,6 +2467,262 @@ mod tests {
                 &format!("SELECT CA_QUERY('ca_2026', {TS_2026_12_20_0000}, 'v')")
             ),
             Value::Float(25.0)
+        );
+    }
+
+    #[test]
+    fn b77b_native_timeseries_ca_refresh_bootstrap_window_and_reopen_parity() {
+        const MINUTE_NS: u64 = 60_000_000_000;
+        const B0: u64 = 1_797_724_740_000_000_000; // aligned 1m bucket
+        const B1: u64 = B0 + MINUTE_NS;
+        const B2: u64 = B1 + MINUTE_NS;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = crate::RedDBOptions::persistent(dir.path().join("b77b_native_ts.rdb"))
+            .with_bounded_disk_residency(true);
+        let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open paged runtime");
+        rt.execute_query("CREATE TIMESERIES ticks")
+            .expect("create native timeseries");
+
+        // Bucket B0: 4 points (`value`: 10, 20, 30, 40 -> count=4, sum=100, avg=25, min=10, max=40;
+        //                       `units`: 2, 4, 6, 8   -> count=4, sum=20,  avg=5,  min=2,  max=8).
+        // Bucket B1: 2 points (`value`: 50, 70 -> sum=120; `units`: 10, 14 -> sum=24).
+        for (idx, (ts, val, units)) in [
+            (B0 + 1_000_000_000, 10.0, 2i64),
+            (B0 + 10_000_000_000, 20.0, 4),
+            (B0 + 25_000_000_000, 30.0, 6),
+            (B0 + 45_000_000_000, 40.0, 8),
+            (B1 + 5_000_000_000, 50.0, 10),
+            (B1 + 35_000_000_000, 70.0, 14),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.execute_query(&format!(
+                "INSERT INTO ticks (metric, value, timestamp, units) VALUES ('cpu_{idx}', {val}, {ts}, {units})"
+            ))
+            .expect("insert native ts point");
+        }
+
+        // Register CAs for COUNT/SUM/AVG/MIN/MAX across both `value` and extra numeric field `units`.
+        for (name, alias, agg, field) in [
+            ("ca_val_cnt", "c", "count", "value"),
+            ("ca_val_sum", "s", "sum", "value"),
+            ("ca_val_avg", "a", "avg", "value"),
+            ("ca_val_min", "lo", "min", "value"),
+            ("ca_val_max", "hi", "max", "value"),
+            ("ca_units_sum", "us", "sum", "units"),
+            ("ca_units_avg", "ua", "avg", "units"),
+            ("ca_units_min", "ulo", "min", "units"),
+            ("ca_units_max", "uhi", "max", "units"),
+            ("ca_units_cnt", "uc", "count", "units"),
+        ] {
+            assert_eq!(
+                single_scalar(
+                    &rt,
+                    &format!(
+                        "SELECT CA_REGISTER('{name}', 'ticks', '1m', '{alias}', '{agg}', '{field}', '0s', '365d')"
+                    )
+                ),
+                Value::Boolean(true),
+                "register {name}"
+            );
+        }
+
+        // 1. Bootstrap 2-arg CA_REFRESH through B2 absorbs all 6 native TimeSeries points!
+        for name in [
+            "ca_val_cnt",
+            "ca_val_sum",
+            "ca_val_avg",
+            "ca_val_min",
+            "ca_val_max",
+            "ca_units_sum",
+            "ca_units_avg",
+            "ca_units_min",
+            "ca_units_max",
+            "ca_units_cnt",
+        ] {
+            assert_eq!(
+                single_scalar(&rt, &format!("SELECT CA_REFRESH('{name}', {B2})")),
+                Value::Integer(6),
+                "bootstrap 2-arg CA_REFRESH for {name} must absorb all 6 native TS points"
+            );
+        }
+
+        let assert_b0_and_b1 = |runtime: &crate::RedDBRuntime, label: &str| {
+            for (name, alias, expected_b0, expected_b1) in [
+                ("ca_val_cnt", "c", 4.0, 2.0),
+                ("ca_val_sum", "s", 100.0, 120.0),
+                ("ca_val_avg", "a", 25.0, 60.0),
+                ("ca_val_min", "lo", 10.0, 50.0),
+                ("ca_val_max", "hi", 40.0, 70.0),
+                ("ca_units_cnt", "uc", 4.0, 2.0),
+                ("ca_units_sum", "us", 20.0, 24.0),
+                ("ca_units_avg", "ua", 5.0, 12.0),
+                ("ca_units_min", "ulo", 2.0, 10.0),
+                ("ca_units_max", "uhi", 8.0, 14.0),
+            ] {
+                assert_eq!(
+                    single_scalar(
+                        runtime,
+                        &format!("SELECT CA_QUERY('{name}', {B0}, '{alias}')")
+                    ),
+                    Value::Float(expected_b0),
+                    "{label}: B0 mismatch for {name}"
+                );
+                assert_eq!(
+                    single_scalar(
+                        runtime,
+                        &format!("SELECT CA_QUERY('{name}', {B1}, '{alias}')")
+                    ),
+                    Value::Float(expected_b1),
+                    "{label}: B1 mismatch for {name}"
+                );
+            }
+        };
+        assert_b0_and_b1(&rt, "live bootstrap");
+
+        // 2. Late point in B0 + explicit 3-arg window CA_REFRESH replaces B0 cleanly without double-counting.
+        rt.execute_query(&format!(
+            "INSERT INTO ticks (metric, value, timestamp, units) VALUES ('cpu_late', 50.0, {}, 10)",
+            B0 + 50_000_000_000
+        ))
+        .expect("insert late point");
+        assert_eq!(
+            single_scalar(&rt, &format!("SELECT CA_REFRESH('ca_val_sum', {B0}, {B1})")),
+            Value::Integer(5),
+            "explicit 3-arg window CA_REFRESH must absorb 5 points in B0"
+        );
+        assert_eq!(
+            single_scalar(&rt, &format!("SELECT CA_QUERY('ca_val_sum', {B0}, 's')")),
+            Value::Float(150.0)
+        );
+        assert_eq!(
+            single_scalar(
+                &rt,
+                &format!("SELECT CA_REFRESH('ca_units_sum', {B0}, {B1})")
+            ),
+            Value::Integer(5)
+        );
+        assert_eq!(
+            single_scalar(&rt, &format!("SELECT CA_QUERY('ca_units_sum', {B0}, 'us')")),
+            Value::Float(30.0)
+        );
+
+        // 3. Checkpoint + cold reopen retains all native TimeSeries points and CA_REFRESH parity.
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+
+        let reopened = crate::RedDBRuntime::with_options(options).expect("cold reopen");
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                "SELECT CA_REGISTER('ca_reopen_sum', 'ticks', '1m', 's', 'sum', 'value', '0s', '365d')"
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                "SELECT CA_REGISTER('ca_reopen_units', 'ticks', '1m', 'us', 'sum', 'units', '0s', '365d')"
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_REFRESH('ca_reopen_sum', {B2})")
+            ),
+            Value::Integer(7)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_REFRESH('ca_reopen_units', {B2})")
+            ),
+            Value::Integer(7)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_QUERY('ca_reopen_sum', {B0}, 's')")
+            ),
+            Value::Float(150.0)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_QUERY('ca_reopen_sum', {B1}, 's')")
+            ),
+            Value::Float(120.0)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_QUERY('ca_reopen_units', {B0}, 'us')")
+            ),
+            Value::Float(30.0)
+        );
+        assert_eq!(
+            single_scalar(
+                &reopened,
+                &format!("SELECT CA_QUERY('ca_reopen_units', {B1}, 'us')")
+            ),
+            Value::Float(24.0)
+        );
+    }
+
+    #[test]
+    fn b77b_table_with_timestamp_column_and_ts_precedence_ca_refresh() {
+        const MINUTE_NS: u64 = 60_000_000_000;
+        const B0: u64 = 1_797_724_740_000_000_000;
+        const B1: u64 = B0 + MINUTE_NS;
+
+        let rt = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
+        // Mutable CREATE TABLE using `timestamp` (no `ts` column).
+        rt.execute_query(
+            "CREATE TABLE sensor_events (id INTEGER PRIMARY KEY, timestamp BIGINT NOT NULL, reading DOUBLE PRECISION NOT NULL)",
+        )
+        .expect("create sensor_events");
+        rt.execute_query(&format!(
+            "INSERT INTO sensor_events (id, timestamp, reading) VALUES (1, {}, 12.5), (2, {}, 27.5)",
+            B0 + 5_000_000_000,
+            B0 + 20_000_000_000
+        ))
+        .expect("insert sensor_events");
+
+        assert_eq!(
+            single_scalar(
+                &rt,
+                "SELECT CA_REGISTER('ca_sensor_sum', 'sensor_events', '1m', 'total', 'sum', 'reading', '0s', '365d')"
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            single_scalar(&rt, &format!("SELECT CA_REFRESH('ca_sensor_sum', {B1})")),
+            Value::Integer(2),
+            "table with `timestamp` column must absorb all rows"
+        );
+        assert_eq!(
+            single_scalar(
+                &rt,
+                &format!("SELECT CA_QUERY('ca_sensor_sum', {B0}, 'total')")
+            ),
+            Value::Float(40.0)
+        );
+        assert_eq!(
+            single_scalar(
+                &rt,
+                &format!("SELECT CA_REFRESH('ca_sensor_sum', {B0}, {B1})")
+            ),
+            Value::Integer(2)
+        );
+        assert_eq!(
+            single_scalar(
+                &rt,
+                &format!("SELECT CA_QUERY('ca_sensor_sum', {B0}, 'total')")
+            ),
+            Value::Float(40.0)
         );
     }
 }
