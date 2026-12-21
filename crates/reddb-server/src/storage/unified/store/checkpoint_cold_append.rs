@@ -364,6 +364,9 @@ pub(crate) struct PreparedSparseDelta {
     secondary_trees: Vec<PreparedSecondaryTree>,
     payload: parking_lot::Mutex<Option<PreparedSparsePayload>>,
     changed_xid_high_water_mark: u64,
+    /// Ownership epoch opened during off-lock overflow prewrite (`B-114b-2`),
+    /// if overflow pages were streamed directly to disk before lock acquisition.
+    prewrite_epoch: Option<u64>,
 }
 
 struct PreparedSecondaryTree {
@@ -388,7 +391,10 @@ impl UnifiedStore {
         manager: &Arc<SegmentManager>,
         budget: usize,
     ) -> Result<Option<PreparedSparseDelta>, StoreError> {
-        if self.commit.is_none() || self.pager.is_none() || !manager.has_backing() {
+        let (Some(pager), Some(commit)) = (self.pager.as_ref(), self.commit.as_ref()) else {
+            return Ok(None);
+        };
+        if !manager.has_backing() {
             return Ok(None);
         }
         let max_bytes = budget.min(16 * 1024 * 1024);
@@ -547,6 +553,222 @@ impl UnifiedStore {
 
         const MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES: usize = 2;
         const SPARSE_CATCHUP_MIN_ROWS: usize = 64;
+        const PREWRITE_CHUNK_ROWS: usize = 256;
+        const PREWRITE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+        const PREWRITE_MIN_TOTAL_BYTES: usize = 128 * 1024;
+        const PREENCODED_ROW_META_COST: usize = 96;
+
+        struct PrewriteStreamGuard<'a> {
+            store: &'a UnifiedStore,
+            pager: &'a Pager,
+            epoch: Option<u64>,
+            page_ids: Vec<u32>,
+            io_failed: bool,
+        }
+        impl Drop for PrewriteStreamGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(epoch) = self.epoch.take() {
+                    if self.io_failed {
+                        self.pager.fence_interrupted_ownership();
+                        self.store.volume_deltas.fail_prewrite_streaming(epoch);
+                    } else {
+                        self.store
+                            .volume_deltas
+                            .finish_prewrite_streaming(epoch, std::mem::take(&mut self.page_ids));
+                    }
+                }
+            }
+        }
+        let mut prewrite_guard = PrewriteStreamGuard {
+            store: self,
+            pager,
+            epoch: None,
+            page_ids: Vec::new(),
+            io_failed: false,
+        };
+        let mut prewrite_disabled = false;
+        let mut overflow_chunk: Vec<(EntityId, Vec<u8>)> = Vec::new();
+        let mut overflow_chunk_bytes = 0usize;
+        let mut prewrite_ms = 0u64;
+
+        let flush_overflow_chunk = |chunk: &mut Vec<(EntityId, Vec<u8>)>,
+                                    chunk_bytes: &mut usize,
+                                    rows: &mut HashMap<
+            EntityId,
+            super::checkpoint_delta::PreverifiedSparseRow,
+        >,
+                                    used_bytes: &mut usize,
+                                    guard: &mut PrewriteStreamGuard<'_>,
+                                    disabled: &mut bool,
+                                    prewrite_ms: &mut u64,
+                                    force_if_small: bool|
+         -> Result<(), StoreError> {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            if *disabled
+                || (guard.epoch.is_none()
+                    && !force_if_small
+                    && *chunk_bytes < PREWRITE_MIN_TOTAL_BYTES)
+            {
+                for (id, bytes) in chunk.drain(..) {
+                    let extra = bytes.capacity().saturating_sub(PREENCODED_ROW_META_COST);
+                    if used_bytes.saturating_add(extra) <= max_bytes {
+                        *used_bytes = used_bytes.saturating_add(extra);
+                        rows.insert(
+                            id,
+                            super::checkpoint_delta::PreverifiedSparseRow {
+                                key: id.raw().to_be_bytes().to_vec(),
+                                payload: super::checkpoint_delta::PreverifiedRowPayload::Raw(bytes),
+                                is_insert: true,
+                            },
+                        );
+                    }
+                }
+                *chunk_bytes = 0;
+                return Ok(());
+            }
+            if guard.epoch.is_none() {
+                // Brief metadata-only lock (~50 us, zero disk I/O) to claim a
+                // clean ownership epoch only when no other pager mutator or
+                // background count build is active.
+                let opened = {
+                    let _pub_guard = self.vault_publication_lock.lock();
+                    let _ownership = pager.lock_ownership_mutations();
+                    if self.ownership_active_epoch.load(Ordering::Acquire) == 0
+                        && self.volume_deltas.is_prewrite_idle()
+                        && self.count_builds.read().is_empty()
+                    {
+                        let epoch = commit
+                            .next_page_ownership_epoch(self)
+                            .map_err(StoreError::Io)?;
+                        commit
+                            .begin_page_ownership_epoch(self, epoch)
+                            .map_err(StoreError::Io)?;
+                        let started = self.volume_deltas.begin_prewrite_streaming(epoch);
+                        debug_assert!(started);
+                        Some(epoch)
+                    } else {
+                        None
+                    }
+                };
+                match opened {
+                    Some(epoch) => guard.epoch = Some(epoch),
+                    None => {
+                        *disabled = true;
+                        for (id, bytes) in chunk.drain(..) {
+                            let extra = bytes.capacity().saturating_sub(PREENCODED_ROW_META_COST);
+                            if used_bytes.saturating_add(extra) <= max_bytes {
+                                *used_bytes = used_bytes.saturating_add(extra);
+                                rows.insert(
+                                    id,
+                                    super::checkpoint_delta::PreverifiedSparseRow {
+                                        key: id.raw().to_be_bytes().to_vec(),
+                                        payload:
+                                            super::checkpoint_delta::PreverifiedRowPayload::Raw(
+                                                bytes,
+                                            ),
+                                        is_insert: true,
+                                    },
+                                );
+                            }
+                        }
+                        *chunk_bytes = 0;
+                        return Ok(());
+                    }
+                }
+            }
+            let epoch = guard.epoch.expect("prewrite epoch active");
+            if self.volume_deltas.is_prewrite_cancel_requested(epoch) {
+                *disabled = true;
+                for (id, bytes) in chunk.drain(..) {
+                    let extra = bytes.capacity().saturating_sub(PREENCODED_ROW_META_COST);
+                    if used_bytes.saturating_add(extra) <= max_bytes {
+                        *used_bytes = used_bytes.saturating_add(extra);
+                        rows.insert(
+                            id,
+                            super::checkpoint_delta::PreverifiedSparseRow {
+                                key: id.raw().to_be_bytes().to_vec(),
+                                payload: super::checkpoint_delta::PreverifiedRowPayload::Raw(bytes),
+                                is_insert: true,
+                            },
+                        );
+                    }
+                }
+                *chunk_bytes = 0;
+                return Ok(());
+            }
+            let started = std::time::Instant::now();
+            let val_refs: Vec<&[u8]> = chunk.iter().map(|(_, b)| b.as_slice()).collect();
+            guard.io_failed = true;
+            let batch = reddb_engine::storage::btree::value_layout::prewrite_overflow_batch(
+                pager.as_ref(),
+                &val_refs,
+            )
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            guard.io_failed = false;
+            *prewrite_ms = prewrite_ms.saturating_add(started.elapsed().as_millis() as u64);
+
+            if batch.first_oversize.is_some() || batch.cells.len() != chunk.len() {
+                for &(pid, _) in &batch.overflow_proofs {
+                    guard.page_ids.push(pid);
+                }
+                *disabled = true;
+                chunk.clear();
+                *chunk_bytes = 0;
+                return Ok(());
+            }
+
+            let mut proof_cursor = 0usize;
+            let mut batch_pages = 0usize;
+            for ((id, _raw_bytes), (idx, cell)) in chunk.drain(..).zip(batch.cells) {
+                let _ = idx;
+                let overflow_proofs = match reddb_file::decode_btree_value_cell(&cell) {
+                    Ok(reddb_file::BTreeValueCell::Pointer {
+                        head_page_id,
+                        total_len,
+                        ..
+                    }) => {
+                        let n_pages =
+                            reddb_engine::storage::overflow::pages_needed(total_len as usize);
+                        let end = proof_cursor + n_pages;
+                        let slice = &batch.overflow_proofs[proof_cursor..end];
+                        debug_assert_eq!(slice[0].0, head_page_id);
+                        proof_cursor = end;
+                        for &(pid, _) in slice {
+                            guard.page_ids.push(pid);
+                        }
+                        batch_pages += n_pages;
+                        slice.to_vec()
+                    }
+                    Ok(reddb_file::BTreeValueCell::Inline { .. }) => Vec::new(),
+                    Err(e) => {
+                        return Err(StoreError::Serialization(e.to_string()));
+                    }
+                };
+                rows.insert(
+                    id,
+                    super::checkpoint_delta::PreverifiedSparseRow {
+                        key: id.raw().to_be_bytes().to_vec(),
+                        payload: super::checkpoint_delta::PreverifiedRowPayload::Preencoded(
+                            super::checkpoint_delta::PreencodedSparseCell {
+                                cell,
+                                overflow_proofs,
+                            },
+                        ),
+                        is_insert: true,
+                    },
+                );
+            }
+            debug_assert_eq!(proof_cursor, batch.overflow_proofs.len());
+            if batch_pages > 0 {
+                self.volume_deltas
+                    .note_off_lock_overflow_prewritten(batch_pages);
+            }
+            *chunk_bytes = 0;
+            Ok(())
+        };
+
         let mut pending_ids = ids;
 
         for pass in 0..=MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES {
@@ -689,26 +911,55 @@ impl UnifiedStore {
                     continue;
                 }
                 let final_bytes = projected.unwrap_or(raw);
-                let row_cost = final_bytes.capacity()
-                    + key_p.as_ref().map_or(0, Vec::capacity)
+                let postings_cost = key_p.as_ref().map_or(0, Vec::capacity)
                     + secondary_after
                         .iter()
                         .map(|p| p.as_ref().map_or(0, Vec::capacity))
-                        .sum::<usize>()
-                    + 72;
+                        .sum::<usize>();
+                let overflow_eligible = !prewrite_disabled
+                    && final_bytes.len()
+                        > reddb_engine::storage::btree::value_layout::OVERFLOW_THRESHOLD
+                    && final_bytes.len()
+                        <= reddb_engine::storage::btree::value_layout::MAX_VALUE_SIZE;
+                let row_cost = if overflow_eligible {
+                    PREENCODED_ROW_META_COST + postings_cost
+                } else {
+                    final_bytes.capacity() + postings_cost + 72
+                };
                 if used_bytes.saturating_add(row_cost) > max_bytes {
                     break;
                 }
                 used_bytes = used_bytes.saturating_add(row_cost);
                 changed_xid_high_water_mark = changed_xid_high_water_mark.max(max_xid);
-                rows.insert(
-                    id,
-                    super::checkpoint_delta::PreverifiedSparseRow {
-                        key: id.raw().to_be_bytes().to_vec(),
-                        bytes: final_bytes,
-                        is_insert: true,
-                    },
-                );
+                if overflow_eligible {
+                    overflow_chunk_bytes = overflow_chunk_bytes.saturating_add(final_bytes.len());
+                    overflow_chunk.push((id, final_bytes));
+                    if overflow_chunk.len() >= PREWRITE_CHUNK_ROWS
+                        || overflow_chunk_bytes >= PREWRITE_CHUNK_BYTES
+                    {
+                        flush_overflow_chunk(
+                            &mut overflow_chunk,
+                            &mut overflow_chunk_bytes,
+                            &mut rows,
+                            &mut used_bytes,
+                            &mut prewrite_guard,
+                            &mut prewrite_disabled,
+                            &mut prewrite_ms,
+                            false,
+                        )?;
+                    }
+                } else {
+                    rows.insert(
+                        id,
+                        super::checkpoint_delta::PreverifiedSparseRow {
+                            key: id.raw().to_be_bytes().to_vec(),
+                            payload: super::checkpoint_delta::PreverifiedRowPayload::Raw(
+                                final_bytes,
+                            ),
+                            is_insert: true,
+                        },
+                    );
+                }
                 if let Some(kp) = key_p {
                     pre_verified_postings[0].push((kp, id));
                 }
@@ -718,6 +969,22 @@ impl UnifiedStore {
                     }
                 }
                 pass_added += 1;
+            }
+            if !overflow_chunk.is_empty()
+                && (prewrite_guard.epoch.is_some()
+                    || overflow_chunk_bytes >= PREWRITE_MIN_TOTAL_BYTES)
+            {
+                let force_if_small = prewrite_guard.epoch.is_some();
+                flush_overflow_chunk(
+                    &mut overflow_chunk,
+                    &mut overflow_chunk_bytes,
+                    &mut rows,
+                    &mut used_bytes,
+                    &mut prewrite_guard,
+                    &mut prewrite_disabled,
+                    &mut prewrite_ms,
+                    force_if_small,
+                )?;
             }
             if pass > 0 && pass_added > 0 {
                 self.volume_deltas.note_off_lock_catchup(pass_added);
@@ -762,7 +1029,23 @@ impl UnifiedStore {
             pending_ids = next_batch;
         }
         drop(wal_reader);
+        if !overflow_chunk.is_empty() {
+            let force_if_small = prewrite_guard.epoch.is_some();
+            flush_overflow_chunk(
+                &mut overflow_chunk,
+                &mut overflow_chunk_bytes,
+                &mut rows,
+                &mut used_bytes,
+                &mut prewrite_guard,
+                &mut prewrite_disabled,
+                &mut prewrite_ms,
+                force_if_small,
+            )?;
+        }
         if !superseded_during_prep.is_empty() {
+            for id in &superseded_during_prep {
+                rows.remove(id);
+            }
             for postings in &mut pre_verified_postings {
                 postings.retain(|(_, id)| !superseded_during_prep.contains(id));
             }
@@ -809,12 +1092,44 @@ impl UnifiedStore {
             }
         }
         let probe_ms = probe_started.elapsed().as_millis() as u64;
-        if verify_ms + probe_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
+
+        // If we prewrote overflow pages off-lock, issue a reader-safe
+        // `sync_file_data()` completely OUTSIDE `vault_publication_lock` so
+        // the subsequent under-lock `pager.sync()` only flushes the small set
+        // of modified B-tree leaf/proof/catalog pages (`B-114b-2`).
+        let mut presync_ms = 0u64;
+        let prewritten_pages = prewrite_guard.page_ids.len();
+        let prewrite_epoch = if let Some(epoch) = prewrite_guard.epoch.take() {
+            if !prewrite_guard.page_ids.is_empty()
+                && !self.volume_deltas.is_prewrite_cancel_requested(epoch)
+            {
+                let sync_started = std::time::Instant::now();
+                if let Err(err) = pager.sync_file_data() {
+                    pager.fence_interrupted_ownership();
+                    self.volume_deltas.fail_prewrite_streaming(epoch);
+                    return Err(StoreError::Io(std::io::Error::other(err.to_string())));
+                }
+                presync_ms = sync_started.elapsed().as_millis() as u64;
+            }
+            let page_ids = std::mem::take(&mut prewrite_guard.page_ids);
+            self.volume_deltas
+                .finish_prewrite_streaming(epoch, page_ids);
+            Some(epoch)
+        } else {
+            None
+        };
+
+        if verify_ms + probe_ms + presync_ms
+            >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS
+        {
             tracing::info!(
                 collection,
                 rows = rows.len(),
                 verify_ms,
+                prewrite_ms,
                 probe_ms,
+                presync_ms,
+                prewritten_pages,
                 "prepared off-lock sparse cold delta"
             );
         }
@@ -862,6 +1177,7 @@ impl UnifiedStore {
                 pre_verified_postings,
             })),
             changed_xid_high_water_mark,
+            prewrite_epoch,
         }))
     }
 
@@ -875,6 +1191,7 @@ impl UnifiedStore {
         current: &mut CheckpointVersion,
         backing_wait: Option<std::time::Duration>,
         prepared_delta: Option<&PreparedSparseDelta>,
+        mut adopted_prewrite: Option<(u64, &mut std::collections::HashSet<u32>)>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         let started = std::time::Instant::now();
         // Postings are reconciled against the image this checkpoint publishes
@@ -1039,6 +1356,11 @@ impl UnifiedStore {
                                 && prep.excluded_xids == *current.excluded_xids
                                 && prep.pending_vault == *current.pending_vault
                                 && prep.base_max_id == base_max_id
+                                && prep.prewrite_epoch.is_none_or(|epoch| {
+                                    adopted_prewrite
+                                        .as_ref()
+                                        .is_some_and(|(adopted, _)| *adopted == epoch)
+                                })
                                 && Arc::as_ptr(tree) as usize == prep.data_tree_ptr
                                 && tree.root_page_id() == prep.data_root
                                 && tree.sealed_primary_image() == Some(prep.data_sealed)
@@ -1278,6 +1600,7 @@ impl UnifiedStore {
                             base_max_id,
                             Some(&ids),
                             preverified_rows.as_mut(),
+                            adopted_prewrite.as_mut().map(|(_, pages)| &mut **pages),
                         )?;
                         if applied.is_some() {
                             // Data and projections share the active page-undo epoch;
