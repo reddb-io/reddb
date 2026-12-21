@@ -52,6 +52,7 @@ pub mod segment;
 pub mod segment_codec;
 pub mod store;
 pub mod tokenization;
+pub mod ts_block_summary;
 pub(super) mod visibility_map;
 
 pub use bitmap_index::{BitmapColumnIndex, BitmapIndexManager, BitmapIndexStats};
@@ -106,6 +107,10 @@ pub use segment::{
 pub use segment_codec::{select_codecs, ColumnSemantics};
 pub(crate) use store::DeferredStoreWalActions;
 pub use store::{StoreError, StoreStats, UnifiedStore, UnifiedStoreConfig};
+pub use ts_block_summary::{
+    ClosedBlockSummary, LazyTsBlockSummary, TieBreakOrder, TsBlockTopKStats, TsTopKEntry,
+    TS_BLOCK_ROWS,
+};
 // Query DSL for fluent multi-modal queries
 pub use dsl::{
     Filter as DslFilter, FilterOp, FilterValue, GraphQueryBuilder, HybridQueryBuilder,
