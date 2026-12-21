@@ -2541,6 +2541,9 @@ pub struct LiveClusterCoordinator {
     /// Observability counters for pre-serialization distributed `GROUP BY`
     /// Top-K pruning (`B-70` one-owner & `B-70b` split-group ordered key).
     distributed_agg_prune_metrics: DistributedAggPruneMetrics,
+    /// Number of local/owner partial-aggregation legs served by the zero-copy
+    /// borrowed `RDOC` document fast path (`B-81c`, both resident and paged).
+    document_direct_partial_agg_legs_total: AtomicU64,
     /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
     /// (both as owner and as hot-mirror replica) — reported in heartbeats for
     /// zero-RPO `plan_hot_mirror_failover`.
@@ -2662,6 +2665,7 @@ impl LiveClusterCoordinator {
             mirror_shippers: RwLock::new(HashMap::new()),
             mirror_frame_share_cache: Arc::new(MirrorFrameShareCache::new()),
             distributed_agg_prune_metrics: DistributedAggPruneMetrics::default(),
+            document_direct_partial_agg_legs_total: AtomicU64::new(0),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
             txn_aborted: Mutex::new(HashSet::new()),
@@ -3105,6 +3109,11 @@ impl LiveClusterCoordinator {
     /// pre-serialization Top-K pruning metrics (`B-70` + `B-70b`).
     pub fn distributed_agg_prune_metrics(&self) -> DistributedAggPruneMetricsSnapshot {
         self.distributed_agg_prune_metrics.snapshot()
+    }
+
+    pub fn document_direct_partial_agg_legs_total(&self) -> u64 {
+        self.document_direct_partial_agg_legs_total
+            .load(Ordering::Relaxed)
     }
 
     /// Close all background mirror shipper channels on shutdown so spawned
@@ -10561,6 +10570,9 @@ impl LiveClusterCoordinator {
         tq: &TableQuery,
         spec: &DistributedAggSpec,
     ) -> RedDBResult<Option<BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>>> {
+        if shard_col == DOCUMENT_SHARD_COLUMN {
+            return self.try_compute_local_document_partial_agg_direct(runtime, coll_id, tq, spec);
+        }
         if !self.can_use_direct_storage_scan(runtime, coll_id, Some(tq)) {
             return Ok(None);
         }
@@ -10763,6 +10775,400 @@ impl LiveClusterCoordinator {
                 groups.insert(vec![OrdGroupValue::Text(k)], v);
             }
         }
+        Ok(Some(groups))
+    }
+
+    /// Zero-copy borrowed `RDOC` local partial aggregation for `CollectionModel::Document`
+    /// collections on BOTH resident (`B-42b`) and paged (`B-42`) stores (`B-81c`).
+    ///
+    /// Resolves `"id"` (for exact logical hash-slot ownership without inventing a
+    /// physical `RID`) alongside predicate, `GROUP BY`, and aggregate fields in a
+    /// single stack-allocated `resolve_field_offsets_last_wins` pass, enforcing MVCC
+    /// snapshot visibility, moderation masking, install fences, and fail-closed
+    /// fallback on any unsupported shape, non-RDOC row, or secret field.
+    fn can_use_direct_document_partial_agg(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        tq: &TableQuery,
+    ) -> bool {
+        if runtime.current_xid().is_some() {
+            return false;
+        }
+        if tq.distinct
+            || !tq.distinct_on.is_empty()
+            || tq.as_of.is_some()
+            || tq.sessionize.is_some()
+            || tq.expand.is_some()
+            || tq.having.is_some()
+            || tq.having_expr.is_some()
+            || !tq.grouping_sets.is_empty()
+        {
+            return false;
+        }
+        let coll = coll_id.as_str();
+        if crate::runtime::masking::active_table_has_masking(coll)
+            || crate::runtime::execution_context::current_tenant().is_some()
+            || crate::runtime::execution_context::current_auth_identity().is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(runtime, coll)
+            || runtime.is_rls_enabled(coll)
+            || runtime.tenant_column(coll).is_some()
+            || runtime.vcs_is_versioned(coll).unwrap_or(true)
+        {
+            return false;
+        }
+        let db = runtime.db();
+        if db.collection_has_timed_visibility(coll) {
+            return false;
+        }
+        let Some(contract) = db.collection_contract_arc(coll) else {
+            return false;
+        };
+        if contract.declared_model != crate::catalog::CollectionModel::Document {
+            return false;
+        }
+        if contract
+            .declared_columns
+            .iter()
+            .any(|col| col.data_type.eq_ignore_ascii_case("secret") || col.masking.is_some())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn try_compute_local_document_partial_agg_direct(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        tq: &TableQuery,
+        spec: &DistributedAggSpec,
+    ) -> RedDBResult<Option<BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>>> {
+        use reddb_engine::storage::manager::BorrowedDocumentScanItem;
+        use reddb_types::document_body_codec::{
+            decode_borrowed_value_at_offset, resolve_field_offsets_last_wins, BorrowedDocValue,
+        };
+
+        const MAX_DIRECT_DOC_ROOT_FIELDS: usize = 24;
+
+        let coll_name = coll_id.as_str();
+        let generation = self.collection_read_generation(coll_name);
+        if generation.pending && !self.only_displaced_installs(coll_id) {
+            return Ok(None);
+        }
+        if !self.can_use_direct_document_partial_agg(runtime, coll_id, tq) {
+            return Ok(None);
+        }
+        let Some(preds) = compile_direct_predicates(tq) else {
+            return Ok(None);
+        };
+        let Some(mut owned_filter) = self.owned_hash_filter_for(coll_id, None) else {
+            return Ok(None);
+        };
+        if owned_filter.spans.is_empty() {
+            self.document_direct_partial_agg_legs_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(BTreeMap::new()));
+        }
+
+        // Build deduplicated top-level RDOC field list with slot 0 reserved for `"id"`.
+        let mut root_names: Vec<&str> = Vec::with_capacity(8);
+        root_names.push("id");
+        fn intern_doc_root<'a>(
+            root_names: &mut Vec<&'a str>,
+            name: &'a str,
+            max: usize,
+        ) -> Option<usize> {
+            if !is_direct_doc_root_field(name) {
+                return None;
+            }
+            if let Some(pos) = root_names.iter().position(|&existing| existing == name) {
+                return Some(pos);
+            }
+            if root_names.len() >= max {
+                return None;
+            }
+            root_names.push(name);
+            Some(root_names.len() - 1)
+        }
+
+        let mut pred_slots: Vec<usize> = Vec::with_capacity(preds.len());
+        for pred in &preds {
+            let Some(slot) =
+                intern_doc_root(&mut root_names, &pred.col_name, MAX_DIRECT_DOC_ROOT_FIELDS)
+            else {
+                return Ok(None);
+            };
+            pred_slots.push(slot);
+        }
+        let mut group_slots: Vec<usize> = Vec::with_capacity(spec.group_cols.len());
+        for gcol in &spec.group_cols {
+            let Some(slot) = intern_doc_root(&mut root_names, gcol, MAX_DIRECT_DOC_ROOT_FIELDS)
+            else {
+                return Ok(None);
+            };
+            group_slots.push(slot);
+        }
+        let mut agg_specs: Vec<(usize, DistAggKind, Option<usize>)> =
+            Vec::with_capacity(spec.items.len());
+        for (idx, item) in spec.items.iter().enumerate() {
+            if let DistAggItem::Agg { kind, arg_col, .. } = item {
+                let slot = match arg_col.as_deref() {
+                    Some(col) => {
+                        match intern_doc_root(&mut root_names, col, MAX_DIRECT_DOC_ROOT_FIELDS) {
+                            Some(s) => Some(s),
+                            None => return Ok(None),
+                        }
+                    }
+                    None => None,
+                };
+                agg_specs.push((idx, *kind, slot));
+            }
+        }
+
+        let db = runtime.db();
+        let store = db.store();
+        let Some(coll) = store.get_collection(coll_name) else {
+            self.document_direct_partial_agg_legs_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(BTreeMap::new()));
+        };
+        if coll.scheduled_metadata_expiry_count() > 0 {
+            return Ok(None);
+        }
+        let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
+
+        // Anonymous/id-less documents always map to the exact same `Value::Null`
+        // shard slot as `native_document_key` (never inventing a physical `RID`).
+        let null_doc_owned = owned_filter
+            .contains_slot(hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Null)).value());
+
+        let no_groups = spec.group_cols.is_empty();
+        let single_group = spec.group_cols.len() == 1;
+        let mut single_states = if no_groups {
+            Some(spec.init_states())
+        } else {
+            None
+        };
+        let mut single_any_row = false;
+        let mut text_groups: HashMap<String, Vec<PartialAggState>> = HashMap::new();
+        let mut int_groups: HashMap<i64, Vec<PartialAggState>> = HashMap::new();
+        let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+        let mut bailed = false;
+        let root_len = root_names.len();
+
+        let scan_res = coll.try_scan_borrowed_documents(Some(&snapshot_ctx), usize::MAX, |item| {
+            let body: &[u8] = match item {
+                BorrowedDocumentScanItem::Borrowed(doc) => doc.body,
+                BorrowedDocumentScanItem::Entity(entity) => {
+                    match borrow_resident_document_body(entity) {
+                        ResidentDocBodyBorrow::Document(bytes) => bytes,
+                        ResidentDocBodyBorrow::ModerationHidden => return true,
+                        ResidentDocBodyBorrow::NeedFullDecode => {
+                            bailed = true;
+                            return false;
+                        }
+                    }
+                }
+            };
+
+            let mut offsets = [None; MAX_DIRECT_DOC_ROOT_FIELDS];
+            if resolve_field_offsets_last_wins(body, None, &root_names, &mut offsets[..root_len])
+                .is_err()
+            {
+                bailed = true;
+                return false;
+            }
+
+            // 1. Evaluate WHERE predicates FIRST before hashing shard key.
+            for (i, pred) in preds.iter().enumerate() {
+                let val_opt = match offsets[pred_slots[i]] {
+                    Some(off) => match decode_borrowed_value_at_offset(body, off) {
+                        Ok(BorrowedDocValue::Secret { .. }) | Err(_) => {
+                            bailed = true;
+                            return false;
+                        }
+                        Ok(v) => Some(v),
+                    },
+                    None => None,
+                };
+                match eval_direct_pred_borrowed(val_opt, body, pred) {
+                    Ok(true) => {}
+                    Ok(false) => return true,
+                    Err(_) => {
+                        bailed = true;
+                        return false;
+                    }
+                }
+            }
+
+            // 2. Enforce exact RF=3 logical document hash-slot ownership (`id` at slot 0).
+            let owned = match offsets[0] {
+                None => null_doc_owned,
+                Some(id_off) => match decode_borrowed_value_at_offset(body, id_off) {
+                    Ok(id_val) => match is_borrowed_doc_id_owned(&mut owned_filter, id_val, body) {
+                        Ok(Some(is_owned)) => is_owned,
+                        Ok(None) | Err(_) => {
+                            bailed = true;
+                            return false;
+                        }
+                    },
+                    Err(_) => {
+                        bailed = true;
+                        return false;
+                    }
+                },
+            };
+            if !owned {
+                return true;
+            }
+
+            // 3. Accumulate directly into partial states with zero QueryRecord allocs.
+            let accumulate_row = |states: &mut [PartialAggState]| -> bool {
+                for &(item_idx, kind, slot_opt) in &agg_specs {
+                    let val_opt = match slot_opt.and_then(|s| offsets[s]) {
+                        Some(off) => match decode_borrowed_value_at_offset(body, off) {
+                            Ok(BorrowedDocValue::Secret { .. }) | Err(_) => return false,
+                            Ok(v) => Some(v),
+                        },
+                        None => None,
+                    };
+                    match states[item_idx].accumulate_borrowed(kind, val_opt, body) {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => return false,
+                    }
+                }
+                true
+            };
+
+            if no_groups {
+                single_any_row = true;
+                let states = single_states.as_mut().expect("no_groups state");
+                if !accumulate_row(states) {
+                    bailed = true;
+                    return false;
+                }
+            } else if single_group {
+                let gval = match offsets[group_slots[0]] {
+                    Some(off) => match decode_borrowed_value_at_offset(body, off) {
+                        Ok(BorrowedDocValue::Secret { .. }) | Err(_) => {
+                            bailed = true;
+                            return false;
+                        }
+                        Ok(v) => v,
+                    },
+                    None => BorrowedDocValue::Null,
+                };
+                match gval {
+                    BorrowedDocValue::Text(s) => {
+                        let states = if let Some(existing) = text_groups.get_mut(s) {
+                            existing
+                        } else {
+                            text_groups
+                                .entry(s.to_owned())
+                                .or_insert_with(|| spec.init_states())
+                        };
+                        if !accumulate_row(states) {
+                            bailed = true;
+                            return false;
+                        }
+                    }
+                    BorrowedDocValue::Integer(i) | BorrowedDocValue::BigInt(i) => {
+                        let states = int_groups.entry(i).or_insert_with(|| spec.init_states());
+                        if !accumulate_row(states) {
+                            bailed = true;
+                            return false;
+                        }
+                    }
+                    BorrowedDocValue::UnsignedInteger(u) => {
+                        let states = int_groups
+                            .entry(u as i64)
+                            .or_insert_with(|| spec.init_states());
+                        if !accumulate_row(states) {
+                            bailed = true;
+                            return false;
+                        }
+                    }
+                    other => {
+                        let Ok(owned_val) = other.to_owned_value(body) else {
+                            bailed = true;
+                            return false;
+                        };
+                        let gk = vec![OrdGroupValue::from_value(owned_val)];
+                        let states = groups.entry(gk).or_insert_with(|| spec.init_states());
+                        if !accumulate_row(states) {
+                            bailed = true;
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                let mut gk = Vec::with_capacity(group_slots.len());
+                for &slot in &group_slots {
+                    let gval = match offsets[slot] {
+                        Some(off) => match decode_borrowed_value_at_offset(body, off) {
+                            Ok(BorrowedDocValue::Secret { .. }) | Err(_) => {
+                                bailed = true;
+                                return false;
+                            }
+                            Ok(v) => v,
+                        },
+                        None => BorrowedDocValue::Null,
+                    };
+                    let Ok(owned_val) = gval.to_owned_value(body) else {
+                        bailed = true;
+                        return false;
+                    };
+                    gk.push(OrdGroupValue::from_value(owned_val));
+                }
+                let states = groups.entry(gk).or_insert_with(|| spec.init_states());
+                if !accumulate_row(states) {
+                    bailed = true;
+                    return false;
+                }
+            }
+            true
+        });
+
+        if scan_res.is_err() || bailed || generation != self.collection_read_generation(coll_name) {
+            return Ok(None);
+        }
+
+        if no_groups {
+            if single_any_row {
+                if let Some(states) = single_states {
+                    groups.insert(Vec::new(), states);
+                }
+            }
+        } else {
+            let merge_into_groups =
+                |groups: &mut BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>,
+                 key: Vec<OrdGroupValue>,
+                 incoming: Vec<PartialAggState>| {
+                    use std::collections::btree_map::Entry;
+                    match groups.entry(key) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(incoming);
+                        }
+                        Entry::Occupied(mut slot) => {
+                            let existing = slot.get_mut();
+                            for (idx, item) in spec.items.iter().enumerate() {
+                                if let DistAggItem::Agg { kind, .. } = item {
+                                    existing[idx].merge(*kind, &incoming[idx]);
+                                }
+                            }
+                        }
+                    }
+                };
+            for (k, v) in text_groups {
+                merge_into_groups(&mut groups, vec![OrdGroupValue::Text(k)], v);
+            }
+            for (k, v) in int_groups {
+                merge_into_groups(&mut groups, vec![OrdGroupValue::Int(k)], v);
+            }
+        }
+        self.document_direct_partial_agg_legs_total
+            .fetch_add(1, Ordering::Relaxed);
         Ok(Some(groups))
     }
 
@@ -17333,6 +17739,146 @@ impl PartialAggState {
         }
     }
 
+    fn accumulate_borrowed(
+        &mut self,
+        kind: DistAggKind,
+        val: Option<reddb_types::document_body_codec::BorrowedDocValue<'_>>,
+        body: &[u8],
+    ) -> Result<bool, reddb_types::document_body_codec::DocBodyError> {
+        use reddb_types::document_body_codec::BorrowedDocValue;
+
+        if matches!(val, Some(BorrowedDocValue::Secret { .. })) {
+            return Ok(false);
+        }
+        match kind {
+            DistAggKind::CountStar | DistAggKind::CountNonNullLit => {
+                self.count = self.count.saturating_add(1);
+                Ok(true)
+            }
+            DistAggKind::CountNull => Ok(true),
+            DistAggKind::CountCol => {
+                if let Some(v) = val {
+                    if !matches!(v, BorrowedDocValue::Null) {
+                        self.count = self.count.saturating_add(1);
+                    }
+                }
+                Ok(true)
+            }
+            DistAggKind::Sum | DistAggKind::Avg => {
+                let Some(v) = val else {
+                    return Ok(true);
+                };
+                match v {
+                    BorrowedDocValue::Integer(i) | BorrowedDocValue::BigInt(i) => {
+                        self.count = self.count.saturating_add(1);
+                        self.sum_f64 += i as f64;
+                        if self.all_int {
+                            if let Some(next) = self.sum_i64.checked_add(i) {
+                                self.sum_i64 = next;
+                            } else {
+                                self.all_int = false;
+                            }
+                        }
+                    }
+                    BorrowedDocValue::UnsignedInteger(u) => {
+                        self.count = self.count.saturating_add(1);
+                        self.sum_f64 += u as f64;
+                        if self.all_int {
+                            if let Ok(i) = i64::try_from(u) {
+                                if let Some(next) = self.sum_i64.checked_add(i) {
+                                    self.sum_i64 = next;
+                                } else {
+                                    self.all_int = false;
+                                }
+                            } else {
+                                self.all_int = false;
+                            }
+                        }
+                    }
+                    BorrowedDocValue::Float(f) if f.is_finite() => {
+                        self.count = self.count.saturating_add(1);
+                        self.sum_f64 += f;
+                        self.all_int = false;
+                    }
+                    BorrowedDocValue::Other { .. } => {
+                        let owned = v.to_owned_value(body)?;
+                        self.accumulate(kind, Some(&owned));
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            }
+            DistAggKind::Min | DistAggKind::Max => {
+                let Some(v) = val else {
+                    return Ok(true);
+                };
+                if matches!(v, BorrowedDocValue::Null) {
+                    return Ok(true);
+                }
+                let want = if kind == DistAggKind::Min {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+                match v {
+                    BorrowedDocValue::Integer(i) | BorrowedDocValue::BigInt(i) => {
+                        let replace = match &self.extrema {
+                            None => true,
+                            Some(Value::Integer(cur) | Value::BigInt(cur)) => i.cmp(cur) == want,
+                            Some(cur) => compare_values_for_sort(&Value::Integer(i), cur) == want,
+                        };
+                        if replace {
+                            self.extrema = Some(Value::Integer(i));
+                        }
+                    }
+                    BorrowedDocValue::UnsignedInteger(u) => {
+                        let candidate = Value::UnsignedInteger(u);
+                        let replace = match &self.extrema {
+                            None => true,
+                            Some(cur) => compare_values_for_sort(&candidate, cur) == want,
+                        };
+                        if replace {
+                            self.extrema = Some(candidate);
+                        }
+                    }
+                    BorrowedDocValue::Float(f) => {
+                        let candidate = Value::Float(f);
+                        let replace = match &self.extrema {
+                            None => true,
+                            Some(cur) => compare_values_for_sort(&candidate, cur) == want,
+                        };
+                        if replace {
+                            self.extrema = Some(candidate);
+                        }
+                    }
+                    BorrowedDocValue::Text(s) => {
+                        let replace = match &self.extrema {
+                            None => true,
+                            Some(Value::Text(cur)) => s.cmp(cur.as_ref()) == want,
+                            Some(cur) => compare_values_for_sort(&Value::text_str(s), cur) == want,
+                        };
+                        if replace {
+                            self.extrema = Some(Value::text_str(s));
+                        }
+                    }
+                    other => {
+                        let owned = other.to_owned_value(body)?;
+                        self.accumulate(kind, Some(&owned));
+                    }
+                }
+                Ok(true)
+            }
+            _ => {
+                let Some(v) = val else {
+                    return Ok(true);
+                };
+                let owned = v.to_owned_value(body)?;
+                self.accumulate(kind, Some(&owned));
+                Ok(true)
+            }
+        }
+    }
+
     fn merge(&mut self, kind: DistAggKind, other: &PartialAggState) {
         match kind {
             DistAggKind::CountStar
@@ -19062,6 +19608,251 @@ fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a V
         }
     }
     None
+}
+
+enum ResidentDocBodyBorrow<'a> {
+    Document(&'a [u8]),
+    ModerationHidden,
+    NeedFullDecode,
+}
+
+#[inline]
+fn borrow_resident_document_body(
+    entity: &crate::storage::UnifiedEntity,
+) -> ResidentDocBodyBorrow<'_> {
+    use reddb_engine::storage::visibility::{
+        MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING, MODERATION_STATUS_REJECTED,
+    };
+
+    let crate::storage::EntityKind::TableRow { .. } = &entity.kind else {
+        return ResidentDocBodyBorrow::NeedFullDecode;
+    };
+    let crate::storage::EntityData::Row(row) = &entity.data else {
+        return ResidentDocBodyBorrow::NeedFullDecode;
+    };
+    if entity.has_aux()
+        && (!entity.embeddings().is_empty()
+            || !entity.cross_refs().is_empty()
+            || entity.branch_version().is_some())
+    {
+        return ResidentDocBodyBorrow::NeedFullDecode;
+    }
+
+    let mut body_slice: Option<&[u8]> = None;
+    let mut moderation_hidden = false;
+
+    if let Some(named) = &row.named {
+        if named.is_empty() || named.len() > 2 {
+            return ResidentDocBodyBorrow::NeedFullDecode;
+        }
+        for (name, val) in named.iter() {
+            if name == "body" {
+                if body_slice.is_some() {
+                    return ResidentDocBodyBorrow::NeedFullDecode;
+                }
+                match val {
+                    Value::Json(bytes)
+                        if bytes.starts_with(reddb_types::document_body_codec::MAGIC) =>
+                    {
+                        body_slice = Some(bytes.as_slice());
+                    }
+                    _ => return ResidentDocBodyBorrow::NeedFullDecode,
+                }
+            } else if name == MODERATION_STATUS_FIELD {
+                match val {
+                    Value::Text(status)
+                        if status.as_ref() == MODERATION_STATUS_PENDING
+                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
+                    {
+                        moderation_hidden = true;
+                    }
+                    _ => return ResidentDocBodyBorrow::NeedFullDecode,
+                }
+            } else {
+                return ResidentDocBodyBorrow::NeedFullDecode;
+            }
+        }
+    } else if let Some(schema) = &row.schema {
+        if schema.is_empty() || schema.len() > 2 || row.columns.len() != schema.len() {
+            return ResidentDocBodyBorrow::NeedFullDecode;
+        }
+        for (name, val) in schema.iter().zip(row.columns.iter()) {
+            if name == "body" {
+                if body_slice.is_some() {
+                    return ResidentDocBodyBorrow::NeedFullDecode;
+                }
+                match val {
+                    Value::Json(bytes)
+                        if bytes.starts_with(reddb_types::document_body_codec::MAGIC) =>
+                    {
+                        body_slice = Some(bytes.as_slice());
+                    }
+                    _ => return ResidentDocBodyBorrow::NeedFullDecode,
+                }
+            } else if name == MODERATION_STATUS_FIELD {
+                match val {
+                    Value::Text(status)
+                        if status.as_ref() == MODERATION_STATUS_PENDING
+                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
+                    {
+                        moderation_hidden = true;
+                    }
+                    _ => return ResidentDocBodyBorrow::NeedFullDecode,
+                }
+            } else {
+                return ResidentDocBodyBorrow::NeedFullDecode;
+            }
+        }
+    } else {
+        return ResidentDocBodyBorrow::NeedFullDecode;
+    }
+
+    let Some(body) = body_slice else {
+        return ResidentDocBodyBorrow::NeedFullDecode;
+    };
+    if moderation_hidden {
+        return ResidentDocBodyBorrow::ModerationHidden;
+    }
+    ResidentDocBodyBorrow::Document(body)
+}
+
+fn is_direct_doc_root_field(name: &str) -> bool {
+    if name.is_empty() || name.contains('.') {
+        return false;
+    }
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "body"
+            | "rid"
+            | "_rid"
+            | "_entity_id"
+            | "_row_id"
+            | "_collection"
+            | "_kind"
+            | "_tenant"
+            | "_created_at"
+            | "_updated_at"
+            | "_sequence_id"
+            | "rcollection"
+            | "rkind"
+            | "rtenant"
+            | "rcreated_at"
+            | "rupdated_at"
+            | "collection"
+            | "kind"
+            | "tenant"
+            | "created_at"
+            | "updated_at"
+            | "metadata"
+            | "__moderation_status"
+    )
+}
+
+#[inline]
+fn is_borrowed_doc_id_owned(
+    owned_filter: &mut OwnedHashFilter,
+    id_val: reddb_types::document_body_codec::BorrowedDocValue<'_>,
+    body: &[u8],
+) -> Result<Option<bool>, reddb_types::document_body_codec::DocBodyError> {
+    use reddb_types::document_body_codec::BorrowedDocValue;
+
+    match id_val {
+        BorrowedDocValue::Secret { .. } => Ok(None),
+        BorrowedDocValue::Integer(i) | BorrowedDocValue::BigInt(i) => {
+            let mut buf = [0u8; 24];
+            let slice = fmt_i64_stack(i, &mut buf);
+            Ok(Some(
+                owned_filter.contains_slot(hash_shard_key_to_slot(slice).value()),
+            ))
+        }
+        BorrowedDocValue::UnsignedInteger(u) => {
+            let mut buf = [0u8; 24];
+            let slice = fmt_u64_stack(u, &mut buf);
+            Ok(Some(
+                owned_filter.contains_slot(hash_shard_key_to_slot(slice).value()),
+            ))
+        }
+        BorrowedDocValue::Text(s) => {
+            if s.len() <= 254 && !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+                let mut buf = [0u8; 256];
+                buf[0] = b'"';
+                buf[1..1 + s.len()].copy_from_slice(s.as_bytes());
+                buf[1 + s.len()] = b'"';
+                Ok(Some(owned_filter.contains_slot(
+                    hash_shard_key_to_slot(&buf[..s.len() + 2]).value(),
+                )))
+            } else {
+                let bytes = crate::json::Value::String(s.to_owned())
+                    .to_string()
+                    .into_bytes();
+                Ok(Some(
+                    owned_filter.contains_slot(hash_shard_key_to_slot(&bytes).value()),
+                ))
+            }
+        }
+        BorrowedDocValue::Bool(b) => {
+            let slice: &[u8] = if b { b"true" } else { b"false" };
+            Ok(Some(
+                owned_filter.contains_slot(hash_shard_key_to_slot(slice).value()),
+            ))
+        }
+        BorrowedDocValue::Null => Ok(Some(
+            owned_filter.contains_slot(hash_shard_key_to_slot(b"null").value()),
+        )),
+        other => {
+            let owned = other.to_owned_value(body)?;
+            let bytes = owned.to_json().to_string().into_bytes();
+            Ok(Some(
+                owned_filter.contains_slot(hash_shard_key_to_slot(&bytes).value()),
+            ))
+        }
+    }
+}
+
+#[inline]
+fn eval_direct_pred_borrowed(
+    val: Option<reddb_types::document_body_codec::BorrowedDocValue<'_>>,
+    body: &[u8],
+    pred: &DirectColPred,
+) -> Result<bool, reddb_types::document_body_codec::DocBodyError> {
+    use reddb_types::document_body_codec::BorrowedDocValue;
+
+    match pred.op {
+        DirectPredOp::IsNull => Ok(matches!(val, None | Some(BorrowedDocValue::Null))),
+        DirectPredOp::IsNotNull => Ok(!matches!(val, None | Some(BorrowedDocValue::Null))),
+        _ => {
+            let Some(v) = val else {
+                return Ok(false);
+            };
+            if matches!(v, BorrowedDocValue::Null) || matches!(pred.rhs, Value::Null) {
+                return Ok(false);
+            }
+            let ord = match (v, &pred.rhs) {
+                (
+                    BorrowedDocValue::Integer(a) | BorrowedDocValue::BigInt(a),
+                    Value::Integer(b) | Value::BigInt(b) | Value::Timestamp(b),
+                ) => a.cmp(b),
+                (BorrowedDocValue::Text(a), Value::Text(b)) => a.cmp(b.as_ref()),
+                (BorrowedDocValue::Float(a), Value::Float(_)) => {
+                    compare_values_for_sort(&Value::Float(a), &pred.rhs)
+                }
+                (BorrowedDocValue::Bool(a), Value::Boolean(b)) => a.cmp(b),
+                (other, _) => {
+                    let owned = other.to_owned_value(body)?;
+                    return Ok(eval_direct_pred(Some(&owned), pred));
+                }
+            };
+            Ok(match pred.op {
+                DirectPredOp::Eq => ord == std::cmp::Ordering::Equal,
+                DirectPredOp::Ne => ord != std::cmp::Ordering::Equal,
+                DirectPredOp::Lt => ord == std::cmp::Ordering::Less,
+                DirectPredOp::Le => ord != std::cmp::Ordering::Greater,
+                DirectPredOp::Gt => ord == std::cmp::Ordering::Greater,
+                DirectPredOp::Ge => ord != std::cmp::Ordering::Less,
+                DirectPredOp::IsNull | DirectPredOp::IsNotNull => unreachable!(),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -30339,6 +31130,659 @@ mod tests {
                 );
             }
             reopened.graceful_shutdown(true).expect("shutdown reopened");
+        }
+    }
+
+    #[test]
+    fn b81c_live_3n_rf3_document_groupby_direct_parity_resident_and_paged() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        fn extract_rows(res: &RuntimeQueryResult) -> Vec<Vec<(String, Value)>> {
+            res.result
+                .records
+                .iter()
+                .map(|r| {
+                    res.result
+                        .columns
+                        .iter()
+                        .map(|c| (c.clone(), r.get(c).cloned().unwrap_or(Value::Null)))
+                        .collect()
+                })
+                .collect()
+        }
+
+        for paged in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_paths: Vec<PathBuf> = (0..3)
+                .map(|i| dir.path().join(format!("b81c_p{paged}_n{i}.rdb")))
+                .collect();
+            let standalone = RedDBRuntime::in_memory().expect("standalone");
+            standalone
+                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            standalone
+                .execute_query("CREATE COLLECTION docs KIND document")
+                .expect("standalone coll");
+            standalone
+                .execute_query("CREATE COLLECTION empty_docs KIND document")
+                .expect("standalone empty coll");
+
+            let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(6)
+                .enable_all()
+                .build()
+                .expect("build scoped cluster runtime");
+            cluster_rt.block_on(async {
+                let n_ranges: u16 = 3;
+                let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+                let listeners: Vec<std::net::TcpListener> = (0..3)
+                    .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                    .collect();
+                let addrs: Vec<String> = listeners
+                    .iter()
+                    .map(|l| l.local_addr().expect("addr").to_string())
+                    .collect();
+                let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+                let node_ids = ["n1", "n2", "n3"];
+                let sup_peers: Vec<SupervisorPeer> = (0..3)
+                    .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                    .collect();
+                let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                    .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                    .collect();
+
+                let mut rts = Vec::new();
+                let mut coords = Vec::new();
+                let mut sups = Vec::new();
+                let mut servers = Vec::new();
+
+                for (i, listener) in listeners.into_iter().enumerate() {
+                    let opts = crate::api::RedDBOptions::persistent(&db_paths[i])
+                        .with_bounded_disk_residency(paged);
+                    let rt = RedDBRuntime::with_options(opts).expect("open rt");
+                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                        .expect("disable cache");
+                    let sup = SupervisorNode::new_data(
+                        rt.clone(),
+                        SupervisorConfig::from_failover_profile(
+                            node_ids[i],
+                            &urls[i],
+                            sup_peers.clone(),
+                            FailoverProfile::AGGRESSIVE,
+                        )
+                        .with_mode(SupervisorMode::ShardedCluster),
+                    );
+                    let coord = LiveClusterCoordinator::new(
+                        ClusterConfig::new(
+                            "b81c-3n",
+                            node_ids[i],
+                            &urls[i],
+                            "",
+                            "",
+                            cluster_peers.clone(),
+                        ),
+                        Arc::clone(&sup),
+                    );
+                    coord
+                        .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                        .expect("attach");
+                    rt.attach_cluster_coordinator(Arc::clone(&coord));
+                    let srv = RedDBGrpcServer::with_options(
+                        rt.clone(),
+                        GrpcServerOptions {
+                            bind_addr: addrs[i].clone(),
+                            tls: None,
+                        },
+                        Arc::new(AuthStore::new(AuthConfig {
+                            require_auth: false,
+                            ..AuthConfig::default()
+                        })),
+                    )
+                    .with_supervisor(Arc::clone(&sup));
+                    servers.push(tokio::spawn(async move {
+                        let _ = srv.serve_on(listener).await;
+                    }));
+                    rts.push(rt);
+                    coords.push(coord);
+                    sups.push(sup);
+                }
+
+                for coll in ["docs", "empty_docs"] {
+                    let create_sql = format!("CREATE COLLECTION {coll} KIND document");
+                    for rt in &rts {
+                        let _guard = LocalExecGuard::enter();
+                        rt.execute_query(&create_sql).expect("create collection");
+                    }
+                    let coll_id = CollectionId::new(coll).unwrap();
+                    let ranges: Vec<WireRangeOwnership> = (0..3)
+                        .map(|idx| {
+                            let lo = if idx == 0 {
+                                RangeBound::Min
+                            } else {
+                                RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                            };
+                            let hi = if idx == 2 {
+                                RangeBound::Max
+                            } else {
+                                RangeBound::Key(
+                                    (stride * (idx as u16 + 1)).to_be_bytes().to_vec(),
+                                )
+                            };
+                            let m1 = (idx + 1) % 3;
+                            let m2 = (idx + 2) % 3;
+                            let range = RangeOwnership::establish(
+                                coll_id.clone(),
+                                RangeId::new((idx + 1) as u64),
+                                ShardKeyMode::Hash,
+                                RangeBounds::new(lo, hi).expect("bounds"),
+                                node_identity_for_id(node_ids[idx]),
+                                vec![
+                                    node_identity_for_id(node_ids[m1]),
+                                    node_identity_for_id(node_ids[m2]),
+                                ],
+                                PlacementMetadata::with_replication_factor(3),
+                            );
+                            WireRangeOwnership::from_range(&range)
+                        })
+                        .collect();
+                    let ev = ClusterCatalogEvent::EstablishCollection {
+                        collection: coll.into(),
+                        shard_column: DOCUMENT_SHARD_COLUMN.into(),
+                        shard_key_mode: "hash".into(),
+                        ranges,
+                        time_bucket_ns: None,
+                    };
+                    for c in &coords {
+                        c.apply_catalog_event(ev.clone());
+                        c.known_ddl_sqls.write().insert(
+                            coll.into(),
+                            (create_sql.clone(), DOCUMENT_SHARD_COLUMN.into()),
+                        );
+                    }
+                }
+
+                let rts_bg = rts.clone();
+                let coords_bg = coords.clone();
+                let st_bg = standalone.clone();
+                tokio::task::spawn_blocking(move || {
+                    let reg = PreparedRegistry::new();
+                    let exec = |node: usize, sql: &str| {
+                        QueryRequestExecutor::new(&rts_bg[node], &reg)
+                            .execute(QueryRequest::sql(sql, vec![]))
+                            .unwrap_or_else(|e| panic!("paged={paged} node-{node} `{sql}`: {e}"))
+                    };
+                    let direct_legs = || -> u64 {
+                        coords_bg
+                            .iter()
+                            .map(|c| c.document_direct_partial_agg_legs_total())
+                            .sum()
+                    };
+
+                    // Seed 120 docs: numeric IDs, string IDs, NULL category, NULL score,
+                    // and exact 2^53+1 (`9007199254740993`) integer SUM precision.
+                    let cats = ["alpha", "beta", "gamma", "delta"];
+                    let mut total_docs = 0i64;
+                    for i in 1..=96i64 {
+                        let cat = cats[(i as usize) % cats.len()];
+                        let score = (i % 17) * 10 + 5;
+                        let sql = if i % 2 == 0 {
+                            format!(
+                                r#"INSERT INTO docs DOCUMENT VALUES ({{"id": {i}, "category": "{cat}", "score": {score}, "tier": {}, "pad": "payload-{i:04}-xxxxxxxx"}})"#,
+                                i % 3
+                            )
+                        } else {
+                            format!(
+                                r#"INSERT INTO docs DOCUMENT VALUES ({{"id": "doc_{i:04}", "category": "{cat}", "score": {score}, "tier": {}, "pad": "payload-{i:04}-yyyyyyyy"}})"#,
+                                i % 3
+                            )
+                        };
+                        exec((i as usize) % 3, &sql);
+                        st_bg.execute_query(&sql).expect("st insert");
+                        total_docs += 1;
+                    }
+                    // 2^53 + 1 exact SUM rows (must NOT round through f64!)
+                    for j in 0..2i64 {
+                        let id = 10_000 + j;
+                        let sql = format!(
+                            r#"INSERT INTO docs DOCUMENT VALUES ({{"id": {id}, "category": "big_int", "score": 9007199254740993, "tier": 9}})"#
+                        );
+                        exec((j as usize) % 3, &sql);
+                        st_bg.execute_query(&sql).expect("st big_int");
+                        total_docs += 1;
+                    }
+                    // NULL group + NULL score rows
+                    for sql in [
+                        r#"INSERT INTO docs DOCUMENT VALUES ({"id": "null_cat_1", "score": 11, "tier": 1})"#,
+                        r#"INSERT INTO docs DOCUMENT VALUES ({"id": "null_cat_2", "category": null, "score": 29, "tier": 1})"#,
+                        r#"INSERT INTO docs DOCUMENT VALUES ({"id": "null_score_1", "category": "alpha", "score": null, "tier": 1})"#,
+                    ] {
+                        exec(0, sql);
+                        st_bg.execute_query(sql).expect("st null");
+                        total_docs += 1;
+                    }
+
+                    // Checkpoint so paged mode moves rows into immutable B-tree leaves!
+                    if paged {
+                        for rt in &rts_bg {
+                            rt.checkpoint().expect("paged checkpoint");
+                        }
+                    }
+
+                    let direct_queries = [
+                        // Full multi-aggregate GROUP BY + ORDER BY (exclude big_int from
+                        // standalone f64 reference; big_int exact 2^53+1 SUM is verified
+                        // explicitly against exact integer math right below)
+                        "SELECT category, COUNT(*) AS cnt, COUNT(score) AS scored, SUM(score) AS sum_s, AVG(score) AS avg_s, MIN(score) AS min_s, MAX(score) AS max_s FROM docs WHERE tier < 9 GROUP BY category ORDER BY category ASC",
+                        // Filtered WHERE + GROUP BY + ORDER BY + LIMIT
+                        "SELECT category, COUNT(*) AS cnt, SUM(score) AS total FROM docs WHERE tier >= 1 AND tier < 9 AND score > 20 GROUP BY category ORDER BY total DESC, category ASC LIMIT 3",
+                        // Unaliased B-69b column-name parity
+                        "SELECT category, COUNT(*), COUNT(score), SUM(score), MIN(score), MAX(score) FROM docs WHERE tier < 9 GROUP BY category ORDER BY category ASC",
+                        // Global ungrouped aggregate
+                        "SELECT COUNT(*) AS n, SUM(score) AS total, MIN(score) AS lo, MAX(score) AS hi FROM docs WHERE tier < 9",
+                        // Empty collection
+                        "SELECT category, COUNT(*) AS cnt, SUM(score) AS s FROM empty_docs GROUP BY category ORDER BY category ASC",
+                        "SELECT COUNT(*) AS n, SUM(score) AS s FROM empty_docs",
+                    ];
+
+                    for sql in direct_queries {
+                        let st_res = st_bg.execute_query(sql).expect("standalone query");
+                        for ingress in 0..3 {
+                            let before = direct_legs();
+                            let c_res = exec(ingress, sql);
+                            let after = direct_legs();
+                            assert!(
+                                after > before,
+                                "paged={paged} ingress={ingress} direct borrowed RDOC path MUST fire for `{sql}` (before={before}, after={after})"
+                            );
+                            if !st_res.result.records.is_empty() {
+                                assert_eq!(
+                                    c_res.result.columns, st_res.result.columns,
+                                    "paged={paged} ingress={ingress} columns mismatch for `{sql}`"
+                                );
+                            }
+                            assert_eq!(
+                                extract_rows(&c_res),
+                                extract_rows(&st_res),
+                                "paged={paged} ingress={ingress} rows mismatch for `{sql}`"
+                            );
+                        }
+                    }
+
+                    // Explicitly verify RF=3 masking (exact total_docs, NEVER 3*total_docs)
+                    // AND exact 2^53+1 SUM = 18014398509481986.
+                    let big = exec(
+                        1,
+                        "SELECT category, COUNT(*) AS cnt, SUM(score) AS sum_s FROM docs WHERE category = 'big_int' GROUP BY category",
+                    );
+                    assert_eq!(big.result.records.len(), 1);
+                    assert_eq!(big.result.records[0].get("cnt"), Some(&Value::Integer(2)));
+                    assert_eq!(
+                        big.result.records[0].get("sum_s"),
+                        Some(&Value::Integer(18_014_398_509_481_986))
+                    );
+                    let total = exec(2, "SELECT COUNT(*) AS n, SUM(tier) AS st FROM docs");
+                    assert_eq!(
+                        total.result.records[0].get("n"),
+                        Some(&Value::Integer(total_docs))
+                    );
+
+                    // Unsupported predicate (`OR`) MUST fail closed cleanly without incrementing
+                    // direct_legs and still return exact parity via SQL fallback!
+                    let fallback_sql = "SELECT category, COUNT(*) AS cnt, SUM(score) AS s FROM docs WHERE category = 'alpha' OR category = 'beta' GROUP BY category ORDER BY category ASC";
+                    let st_fb = st_bg.execute_query(fallback_sql).expect("st fallback");
+                    let before_fb = direct_legs();
+                    let c_fb = exec(0, fallback_sql);
+                    let after_fb = direct_legs();
+                    assert_eq!(
+                        after_fb, before_fb,
+                        "paged={paged} OR predicate must fail closed to SQL fallback"
+                    );
+                    assert_eq!(extract_rows(&c_fb), extract_rows(&st_fb));
+                })
+                .await
+                .expect("join b81c");
+
+                for i in 0..3 {
+                    coords[i].clear_mirror_shippers();
+                    sups[i].stop();
+                    servers[i].abort();
+                    rts[i].detach_cluster_coordinator();
+                }
+                for s in servers {
+                    let _ = s.await;
+                }
+                for rt in &rts {
+                    rt.graceful_shutdown(true).expect("graceful shutdown");
+                }
+                drop(coords);
+                drop(sups);
+                drop(rts);
+            });
+            cluster_rt.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn b81c_anonymous_idless_docs_single_owner_and_mvcc_update_delete_parity() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        fn extract_rows(res: &RuntimeQueryResult) -> Vec<Vec<(String, Value)>> {
+            res.result
+                .records
+                .iter()
+                .map(|r| {
+                    res.result
+                        .columns
+                        .iter()
+                        .map(|c| (c.clone(), r.get(c).cloned().unwrap_or(Value::Null)))
+                        .collect()
+                })
+                .collect()
+        }
+
+        for paged in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_paths: Vec<PathBuf> = (0..3)
+                .map(|i| dir.path().join(format!("b81c_anon_p{paged}_n{i}.rdb")))
+                .collect();
+            let standalone = RedDBRuntime::in_memory().expect("standalone");
+            standalone
+                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            standalone
+                .execute_query("CREATE COLLECTION anon_docs KIND document")
+                .expect("standalone anon");
+            standalone
+                .execute_query("CREATE COLLECTION mvcc_docs KIND document")
+                .expect("standalone mvcc");
+
+            let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(6)
+                .enable_all()
+                .build()
+                .expect("build scoped cluster runtime");
+            cluster_rt.block_on(async {
+                let n_ranges: u16 = 3;
+                let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+                let listeners: Vec<std::net::TcpListener> = (0..3)
+                    .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                    .collect();
+                let addrs: Vec<String> = listeners
+                    .iter()
+                    .map(|l| l.local_addr().expect("addr").to_string())
+                    .collect();
+                let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+                let node_ids = ["n1", "n2", "n3"];
+                let sup_peers: Vec<SupervisorPeer> = (0..3)
+                    .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                    .collect();
+                let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                    .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                    .collect();
+
+                let mut rts = Vec::new();
+                let mut coords = Vec::new();
+                let mut sups = Vec::new();
+                let mut servers = Vec::new();
+
+                for (i, listener) in listeners.into_iter().enumerate() {
+                    let opts = crate::api::RedDBOptions::persistent(&db_paths[i])
+                        .with_bounded_disk_residency(paged);
+                    let rt = RedDBRuntime::with_options(opts).expect("open rt");
+                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                        .expect("disable cache");
+                    let sup = SupervisorNode::new_data(
+                        rt.clone(),
+                        SupervisorConfig::from_failover_profile(
+                            node_ids[i],
+                            &urls[i],
+                            sup_peers.clone(),
+                            FailoverProfile::AGGRESSIVE,
+                        )
+                        .with_mode(SupervisorMode::ShardedCluster),
+                    );
+                    let coord = LiveClusterCoordinator::new(
+                        ClusterConfig::new(
+                            "b81c-anon",
+                            node_ids[i],
+                            &urls[i],
+                            "",
+                            "",
+                            cluster_peers.clone(),
+                        ),
+                        Arc::clone(&sup),
+                    );
+                    coord
+                        .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                        .expect("attach");
+                    rt.attach_cluster_coordinator(Arc::clone(&coord));
+                    let srv = RedDBGrpcServer::with_options(
+                        rt.clone(),
+                        GrpcServerOptions {
+                            bind_addr: addrs[i].clone(),
+                            tls: None,
+                        },
+                        Arc::new(AuthStore::new(AuthConfig {
+                            require_auth: false,
+                            ..AuthConfig::default()
+                        })),
+                    )
+                    .with_supervisor(Arc::clone(&sup));
+                    servers.push(tokio::spawn(async move {
+                        let _ = srv.serve_on(listener).await;
+                    }));
+                    rts.push(rt);
+                    coords.push(coord);
+                    sups.push(sup);
+                }
+
+                for coll in ["anon_docs", "mvcc_docs"] {
+                    let create_sql = format!("CREATE COLLECTION {coll} KIND document");
+                    for rt in &rts {
+                        let _guard = LocalExecGuard::enter();
+                        rt.execute_query(&create_sql).expect("create collection");
+                    }
+                    let coll_id = CollectionId::new(coll).unwrap();
+                    let ranges: Vec<WireRangeOwnership> = (0..3)
+                        .map(|idx| {
+                            let lo = if idx == 0 {
+                                RangeBound::Min
+                            } else {
+                                RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                            };
+                            let hi = if idx == 2 {
+                                RangeBound::Max
+                            } else {
+                                RangeBound::Key(
+                                    (stride * (idx as u16 + 1)).to_be_bytes().to_vec(),
+                                )
+                            };
+                            let m1 = (idx + 1) % 3;
+                            let m2 = (idx + 2) % 3;
+                            let range = RangeOwnership::establish(
+                                coll_id.clone(),
+                                RangeId::new((idx + 1) as u64),
+                                ShardKeyMode::Hash,
+                                RangeBounds::new(lo, hi).expect("bounds"),
+                                node_identity_for_id(node_ids[idx]),
+                                vec![
+                                    node_identity_for_id(node_ids[m1]),
+                                    node_identity_for_id(node_ids[m2]),
+                                ],
+                                PlacementMetadata::with_replication_factor(3),
+                            );
+                            WireRangeOwnership::from_range(&range)
+                        })
+                        .collect();
+                    let ev = ClusterCatalogEvent::EstablishCollection {
+                        collection: coll.into(),
+                        shard_column: DOCUMENT_SHARD_COLUMN.into(),
+                        shard_key_mode: "hash".into(),
+                        ranges,
+                        time_bucket_ns: None,
+                    };
+                    for c in &coords {
+                        c.apply_catalog_event(ev.clone());
+                        c.known_ddl_sqls.write().insert(
+                            coll.into(),
+                            (create_sql.clone(), DOCUMENT_SHARD_COLUMN.into()),
+                        );
+                    }
+                }
+
+                let rts_bg = rts.clone();
+                let coords_bg = coords.clone();
+                let st_bg = standalone.clone();
+                tokio::task::spawn_blocking(move || {
+                    let reg = PreparedRegistry::new();
+                    let exec = |node: usize, sql: &str| {
+                        QueryRequestExecutor::new(&rts_bg[node], &reg)
+                            .execute(QueryRequest::sql(sql, vec![]))
+                            .unwrap_or_else(|e| panic!("paged={paged} node-{node} `{sql}`: {e}"))
+                    };
+                    let direct_legs = || -> u64 {
+                        coords_bg
+                            .iter()
+                            .map(|c| c.document_direct_partial_agg_legs_total())
+                            .sum()
+                    };
+
+                    // 1. 60 anonymous/id-less documents MUST route identically to ONE owner
+                    //    (never inventing physical RID -> [60, 0, 0], total 60, never 180!).
+                    for i in 0..60i64 {
+                        let cat = if i % 2 == 0 { "even" } else { "odd" };
+                        let score = i + 1;
+                        let sql = format!(
+                            r#"INSERT INTO anon_docs DOCUMENT VALUES ({{"category": "{cat}", "score": {score}}})"#
+                        );
+                        exec((i as usize) % 3, &sql);
+                        st_bg.execute_query(&sql).expect("st anon");
+                    }
+                    if paged {
+                        for rt in &rts_bg {
+                            rt.checkpoint().expect("checkpoint anon");
+                        }
+                    }
+
+                    // Verify per-node direct partial-agg counts are [60, 0, 0] (one owner!).
+                    let anon_cid = CollectionId::new("anon_docs").unwrap();
+                    let anon_sql = "SELECT category, COUNT(*) AS cnt, SUM(score) AS sum_s FROM anon_docs GROUP BY category ORDER BY category ASC";
+                    let parsed_anon = match reddb_rql::parse(anon_sql).expect("parse").query {
+                        QueryExpr::Table(tq) => tq,
+                        other => panic!("unexpected expr {other:?}"),
+                    };
+                    let DistributedAggPlan::Supported(anon_spec) =
+                        plan_distributed_agg(&parsed_anon)
+                    else {
+                        panic!("expected supported agg plan");
+                    };
+                    let mut per_node_counts: Vec<u64> = Vec::new();
+                    for i in 0..3 {
+                        let partial = coords_bg[i]
+                            .try_compute_local_partial_agg_direct(
+                                &rts_bg[i],
+                                &anon_cid,
+                                DOCUMENT_SHARD_COLUMN,
+                                None,
+                                &parsed_anon,
+                                &anon_spec,
+                            )
+                            .expect("local direct")
+                            .expect("direct must fire for anon_docs");
+                        let node_cnt: u64 = partial.values().map(|s| s[1].count).sum();
+                        per_node_counts.push(node_cnt);
+                    }
+                    per_node_counts.sort_unstable();
+                    assert_eq!(
+                        per_node_counts,
+                        vec![0, 0, 60],
+                        "paged={paged} anonymous docs must route to ONE single owner [0, 0, 60], never inventing RID"
+                    );
+                    let st_anon = st_bg.execute_query(anon_sql).expect("st anon query");
+                    for ingress in 0..3 {
+                        let before = direct_legs();
+                        let res = exec(ingress, anon_sql);
+                        assert!(direct_legs() > before);
+                        assert_eq!(extract_rows(&res), extract_rows(&st_anon));
+                    }
+
+                    // 2. Post-checkpoint UPDATE (MVCC xmax != 0 + dirty overlay) and DELETE
+                    //    must exclude retired versions with 100% parity on resident AND paged!
+                    for i in 1..=30i64 {
+                        let cat = if i % 3 == 0 { "c0" } else { "c1" };
+                        let score = i * 10;
+                        let sql = format!(
+                            r#"INSERT INTO mvcc_docs DOCUMENT VALUES ({{"id": {i}, "doc_id": {i}, "category": "{cat}", "score": {score}}})"#
+                        );
+                        exec((i as usize) % 3, &sql);
+                        st_bg.execute_query(&sql).expect("st mvcc insert");
+                    }
+                    if paged {
+                        for rt in &rts_bg {
+                            rt.checkpoint().expect("checkpoint mvcc before mutations");
+                        }
+                    }
+                    // Mutate after checkpoint (creates dirty overlay + xmax != 0 versions)
+                    for (sql, ingress) in [
+                        (
+                            "UPDATE mvcc_docs SET score = 999, category = 'updated' WHERE doc_id = 5",
+                            0usize,
+                        ),
+                        ("UPDATE mvcc_docs SET score = 888 WHERE doc_id = 12", 1usize),
+                        ("DELETE FROM mvcc_docs WHERE doc_id = 3", 2usize),
+                        ("DELETE FROM mvcc_docs WHERE doc_id = 18", 0usize),
+                    ] {
+                        exec(ingress, sql);
+                        st_bg.execute_query(sql).expect("st mvcc mut");
+                    }
+                    let mvcc_sql = "SELECT category, COUNT(*) AS cnt, SUM(score) AS sum_s, MIN(score) AS lo, MAX(score) AS hi FROM mvcc_docs GROUP BY category ORDER BY category ASC";
+                    let st_mvcc = st_bg.execute_query(mvcc_sql).expect("st mvcc query");
+                    for ingress in 0..3 {
+                        let before = direct_legs();
+                        let res = exec(ingress, mvcc_sql);
+                        assert!(
+                            direct_legs() > before,
+                            "paged={paged} ingress={ingress} direct path must fire over dirty overlay + post-update/delete"
+                        );
+                        assert_eq!(
+                            extract_rows(&res),
+                            extract_rows(&st_mvcc),
+                            "paged={paged} ingress={ingress} MVCC post-UPDATE/DELETE parity mismatch"
+                        );
+                    }
+                })
+                .await
+                .expect("join b81c anon/mvcc");
+
+                for i in 0..3 {
+                    coords[i].clear_mirror_shippers();
+                    sups[i].stop();
+                    servers[i].abort();
+                    rts[i].detach_cluster_coordinator();
+                }
+                for s in servers {
+                    let _ = s.await;
+                }
+                for rt in &rts {
+                    rt.graceful_shutdown(true).expect("graceful shutdown");
+                }
+                drop(coords);
+                drop(sups);
+                drop(rts);
+            });
+            cluster_rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
 }
