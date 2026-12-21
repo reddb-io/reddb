@@ -2420,7 +2420,7 @@ impl RedDBRuntime {
             || self.has_active_masking_for(&plan.table)
             || plan.has_explicit_retention
             || !plan.manager.metadata_expiry_projection_ready()
-            || plan.manager.scheduled_metadata_expiry_count() != 0
+            || plan.manager.has_any_metadata_expiry_versions()
         {
             return None;
         }
@@ -4441,7 +4441,7 @@ impl RedDBRuntime {
         if self.ddl_epoch() != plan.ddl_epoch
             || self.is_rls_enabled(&plan.table)
             || !plan.manager.metadata_expiry_projection_ready()
-            || plan.manager.scheduled_metadata_expiry_count() != 0
+            || plan.manager.has_any_metadata_expiry_versions()
             || plan.manager.column_schema_epoch() != plan.schema_epoch
             || !self.inner.pending_claim_locks.read().is_empty()
         {

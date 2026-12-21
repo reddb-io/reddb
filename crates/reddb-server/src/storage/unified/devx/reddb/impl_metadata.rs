@@ -135,7 +135,7 @@ impl RedDB {
                 .get_collection(collection)
                 .is_some_and(|manager| {
                     !manager.metadata_expiry_projection_ready()
-                        || manager.scheduled_metadata_expiry_count() != 0
+                        || manager.has_any_metadata_expiry_versions()
                 })
     }
 
@@ -166,8 +166,7 @@ impl RedDB {
                 return false;
             }
         }
-        if manager.metadata_expiry_projection_ready()
-            && manager.scheduled_metadata_expiry_count() == 0
+        if manager.metadata_expiry_projection_ready() && !manager.has_any_metadata_expiry_versions()
         {
             return true;
         }
