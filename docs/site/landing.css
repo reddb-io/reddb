@@ -1,8 +1,6 @@
 .landing .workspace { grid-template-columns: minmax(0, 1fr) auto; }
 .landing main { grid-column: 1; container-type: inline-size; }
 .landing-inner { max-width: 86rem; padding: 0 clamp(1.1rem, 5cqi, 5rem) 4rem; margin-inline: auto; }
-.landing-hero h1 em { color: var(--accent); font-style: normal; }
-.landing-hero img { display: block; width: 100%; height: auto; aspect-ratio: 1.19; object-fit: cover; }
 .landing-intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); align-items: baseline; gap: var(--reddb-spatial-layout-gap-lg); padding-block: clamp(2rem, 4.5cqi, 4rem); border-block: 1px solid var(--line); }
 .landing-intro h2, .landing-guides h2 { margin: 0; font-size: clamp(1.8rem, 3cqi, 2.8rem); line-height: 1.1; }
 .landing-intro p { margin: 0; max-width: 65ch; }
@@ -10,8 +8,6 @@
 .landing-intro p + p { margin-top: 1rem; color: var(--muted); }
 .landing-guides { padding-block-start: clamp(2rem, 4.5cqi, 4rem); }
 .landing-guides h2 { margin-bottom: 1.4rem; }
-.landing-hero [data-hero-cta] { text-decoration: none; border-style: solid; }
 @container (max-width: 48rem) {
   .landing-intro { grid-template-columns: 1fr; gap: var(--reddb-spatial-layout-gap-md); }
-  .landing-hero img { aspect-ratio: 2.15; }
 }

@@ -1,20 +1,34 @@
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv } from "@reddb-io/design-system/base/recipes";
+import type { ChartSize } from "./chart";
+import { COMPOSITE_CHART_SPEC_SIZE_OPTIONS, compositeChartSpec } from "./composite-chart.spec-recipe";
 
-/** One compact, framework-independent mixed-chart surface. */
+/** A composite chart's four sizes, from its Spec: the plot's height in md controls. */
+export const COMPOSITE_CHART_SIZES = COMPOSITE_CHART_SPEC_SIZE_OPTIONS;
+export type CompositeChartSize = (typeof COMPOSITE_CHART_SIZES)[number];
+
+/** The plot's rows for a size: `xs` keeps `sm`'s three. Omitted, the layout chooses. */
+export function compositePlotSize(size: CompositeChartSize | undefined): ChartSize | undefined {
+  return size === "xs" ? "sm" : size;
+}
+
+/**
+ * One compact, framework-independent mixed-chart surface. The panel, toolbar, legend,
+ * toggles, readout, axis key and dialog header are the Spec (composite-chart.spec.json);
+ * the web adds the plot's clip and focus ring, the empty state, the dialog's frame and
+ * the LayerChart surface colours.
+ */
 export const compositeChart = tv({
+  extend: compositeChartSpec,
   slots: {
-    root: "min-w-0 contain-inline-size text-foreground",
-    panel: "relative m-0 flex min-h-0 min-w-0 flex-col [--color-surface-100:var(--reddb-color-background)] [--color-surface-200:var(--reddb-color-muted)] [--color-surface-300:var(--reddb-color-muted)] [--color-surface-content:var(--reddb-color-foreground)]",
-    toolbar: "flex shrink-0 flex-wrap items-center justify-between gap-x-[var(--reddb-spatial-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)]",
-    legend: "flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",
-    legendItem: "inline-flex min-h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-target-min)] max-w-full items-center justify-center gap-[var(--reddb-spatial-gap-sm)] rounded-md px-[var(--reddb-spatial-gap-sm)] text-caption aria-[pressed=false]:text-ink-muted",
-    swatch: "w-[var(--reddb-spatial-inset-sm)] shrink-0",
+    root: "contain-inline-size",
+    panel: "relative m-0 [--color-surface-100:var(--reddb-color-background)] [--color-surface-200:var(--reddb-color-muted)] [--color-surface-300:var(--reddb-color-muted)] [--color-surface-content:var(--reddb-color-foreground)]",
+    toolbar: "gap-y-[var(--reddb-spatial-gap-sm)]",
+    legendItem: "max-w-full aria-[pressed=false]:text-ink-muted",
+    swatch: "w-[var(--reddb-spatial-inset-sm)]",
     plot: "relative min-h-0 min-w-0 overflow-hidden focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus",
-    readout: "flex shrink-0 flex-wrap items-center gap-x-[var(--reddb-spatial-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)] py-[var(--reddb-spatial-gap-sm)] text-caption text-ink-muted numeric",
-    axes: "text-caption text-ink-muted",
+    readout: "gap-y-[var(--reddb-spatial-gap-sm)]",
     empty: "absolute inset-0 flex items-center justify-center p-[var(--reddb-spatial-inset-sm)] text-caption text-ink-muted",
     dialog: "m-0 h-dvh max-h-dvh w-dvw max-w-none rounded-none p-[var(--reddb-spatial-inset-sm)]",
-    header: "flex shrink-0 items-center justify-between gap-[var(--reddb-spatial-gap-md)] pb-[var(--reddb-spatial-gap-sm)]",
   },
 }, typeRoleMerge);

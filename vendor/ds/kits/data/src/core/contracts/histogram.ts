@@ -1,6 +1,7 @@
 import type { ColorToken } from "../chart-color";
 import type { ChartNumberFormat } from "../../chart";
-import type { ChartSeries, ChartSize } from "../../chart";
+import type { ChartSeries } from "../../chart";
+import type { HistogramSize } from "../../histogram.variants";
 import type { ChartLoading } from "../../chart-loading";
 /** Portable Histogram properties shared by native adapters. */
 export interface HistogramContract {
@@ -33,8 +34,8 @@ export interface HistogramContract {
     width?: number;
     /** Fixed drawing height in px. Omitted, ten rows of the Density's control height. */
     height?: number;
-    /** Shared Density-relative plot height: three, six or ten control rows. An explicit `height` wins. Defaults to ten rows. */
-    size?: ChartSize;
+    /** Plot height in md controls, relative to Density: `"xs"` and `"sm"` three rows, `"md"` six, `"lg"` ten. An explicit `height` wins. Defaults to `"lg"`. */
+    size?: HistogramSize;
     /**
          * When LayerChart loads: `lazy` (default) once the figure nears the viewport, `eager` as soon as
          * it mounts. Until then — and in the server render — the figure holds a placeholder of the

@@ -49,9 +49,10 @@ export const splitView = tv({
     // against the pane it was given, not the window, so a GridList in a narrow
     // pane steps down even on a wide screen.
     pane: "@container/split-pane min-h-0 min-w-0 grow-0 overflow-auto",
-    // Focus is the ink focus outline every DS control draws.
+    // Focus is the ink focus outline every DS control draws. `z-[1]`: a drag
+    // held past a bound draws the divider a little into the next pane, over it.
     divider:
-      "shrink-0 touch-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+      "z-[1] shrink-0 touch-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
   },
   variants: { orientation: ORIENTATION, dragging: DRAGGING },
   defaultVariants: { orientation: "horizontal", dragging: false },

@@ -1,19 +1,20 @@
+import { breadcrumbsSpec } from "./breadcrumbs.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { rowOverflow } from "./overflow.variants";
 import { typeRoleMerge } from "./type-roles";
 
 const collapsing = rowOverflow({ policy: "collapse" });
 
+// The Spec holds the trail's type, inks and row; the web keeps the list reset,
+// the link's hover and target, the separator, and the overflow policy.
 export const breadcrumbs = tv({
+  extend: breadcrumbsSpec,
   slots: {
-    root: "text-caption font-regular text-ink-muted",
-    list: "m-0 flex list-none items-center gap-[var(--reddb-spatial-gap-lg)] ps-0",
-    item: "flex items-center gap-[var(--reddb-spatial-gap-lg)]",
-    current: "font-regular text-foreground",
+    list: "m-0 list-none ps-0",
     // The visible link stays one caption line; its hit area is the target
     // floor (24px, 44px under a coarse pointer), centred on it.
     link: [
-      "relative font-regular text-ink-muted hover:text-foreground focus-visible:text-foreground underline-offset-[calc(var(--reddb-spatial-gap-sm)/2)]",
+      "relative hover:text-foreground focus-visible:text-foreground underline-offset-[calc(var(--reddb-spatial-gap-sm)/2)]",
       "before:absolute before:left-1/2 before:top-1/2 before:h-[var(--reddb-spatial-target-min)] before:w-full before:min-w-[var(--reddb-spatial-target-min)] before:-translate-x-1/2 before:-translate-y-1/2 before:content-['']",
     ].join(" "),
     separator: "select-none text-ink-muted/70",

@@ -1,6 +1,7 @@
 <!-- Calendar heatmap composed from LayerChart's SVG Chart and Calendar marks. -->
 <script module lang="ts">
   export * from "./core/heatmap";
+  export type { HeatmapSize } from "./heatmap.variants";
 </script>
 
 <script lang="ts">
@@ -17,6 +18,7 @@
     type ChartSeries,
   } from "./chart";
   import { chartFigure } from "./chart.variants";
+  import { HEATMAP_SIZE_ROWS, heatmap } from "./heatmap.variants";
   import { heatmapEngine } from "./chart-engines";
   import { lazyChart } from "./chart-loader.svelte";
   import type { ChartLoading } from "./chart-loading";
@@ -34,12 +36,13 @@
     series = 1, color,
     width,
     height,
+    size = "md",
     loading = "lazy",
     class: className = "",
   }: Props = $props();
 
   const FALLBACK_WIDTH = 640;
-  const ROWS = 5;
+  const ROWS = $derived(HEATMAP_SIZE_ROWS[size]);
   let box = $state<DOMRectReadOnly>();
   let rhythm = $state(COMFORTABLE_CHART_RHYTHM);
   let probe: HTMLElement;
@@ -89,7 +92,7 @@
   role="img"
   aria-label={label}
   style:--color-primary={tokenColor(color, `var(--reddb-color-series-${series})`)}
-  class={chartFigure({ series, fluid: width === undefined, class: `w-full overflow-hidden rounded-lg ${className}` })}
+  class={chartFigure({ series, fluid: width === undefined, class: heatmap({ size, class: className }) })}
 >
   <span
     bind:this={probe}

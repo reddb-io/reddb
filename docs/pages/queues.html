@@ -10,7 +10,7 @@ QUEUE GROUP CREATE receipts mailers;
 QUEUE PUSH receipts 'order-42';
 QUEUE READ receipts GROUP mailers CONSUMER w1 COUNT 1;</code></pre>
 
-<h3 class="text-body font-bold" id="priority">Prioritize a job or publish row changes</h3>
+<h3 id="priority">Prioritize a job or publish row changes</h3>
 <p><code>LPUSH</code> puts urgent work at the front. A table with <code>WITH EVENTS</code> publishes changes that a subscription can deliver to a queue.</p>
 <pre><code class="language-sql">QUEUE LPUSH receipts 'order-43';
 CREATE TABLE orders (id TEXT, state TEXT) WITH EVENTS;

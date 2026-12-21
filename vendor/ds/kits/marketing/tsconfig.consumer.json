@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "types": ["vite/client"],
+    "paths": {
+      "@reddb-io/design-system/base": ["../base/src/index.ts"],
+      "@reddb-io/design-system/marketing": ["./src/index.ts"]
+    }
+  },
+  "include": [
+    "src",
+    "test/fixtures/BackgroundMediaAppearanceConsumer.svelte",
+    "test/fixtures/HeroCtaConsumer.svelte",
+    "test/fixtures/MarketingAttentionConsumer.svelte",
+    "test/fixtures/MarketingChromeConsumer.svelte",
+    "test/fixtures/MarketingContentConsumer.svelte",
+    "test/fixtures/SocialProofConsumer.svelte",
+    "test/fixtures/MarketingConversionConsumer.svelte",
+    "test/fixtures/ReadinessConsumer.svelte"
+  ]
+}

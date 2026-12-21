@@ -41,7 +41,7 @@
   let requestedSrc = untrack(() => src);
   $effect(() => { if (src !== requestedSrc) { requestedSrc = src; failedSrc = undefined; } });
   $effect(() => { if (avatarImageFailed(image)) failedSrc = src; });
-  const AVATAR_PX = { sm: 28, md: 36, lg: 44 } as const;
+  const AVATAR_PX = { xs: 20, sm: 28, md: 36, lg: 44 } as const;
   const styles = $derived(avatar({ size }));
   const pixelSize = $derived(AVATAR_PX[size]);
 </script>

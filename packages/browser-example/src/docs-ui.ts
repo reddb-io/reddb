@@ -24,6 +24,7 @@ function surface(host: HTMLElement, density: string) {
   shadow.adoptedStyleSheets = [sheet]
   const target = document.createElement('div')
   target.dataset.theme = 'application'
+  if (host.id === 'docs-tools' || host.hasAttribute('data-rest-lab')) target.dataset.motion = 'tactile'
   target.dataset.density = density
   target.dataset.colorScheme = document.body.dataset.colorScheme
   if (host.id === 'docs-tools') target.className = 'tools-root'

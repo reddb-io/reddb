@@ -3,10 +3,10 @@ import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { renderDocsHero } from '../browser-example/scripts/render-docs-hero.mjs'
+import { designSystemAssets } from './design-system-assets.mjs'
 import { readerColumns } from './reader-columns.mjs'
 import { Marked } from 'marked'
 import { decodeHTML } from 'entities'
-import { highlightSql } from '../browser-example/src/sql-grammar.ts'
 import { writeSearchIndex } from './search.mjs'
 import { buildHybridSearch } from './search/build.mjs'
 import { typeGuides } from './type-guides.mjs'
@@ -100,7 +100,7 @@ function example(id, [name, sql, trips] = examples[id]) {
   const buttons = trips ? trips.map(([label, from, to]) =>
     `<button class="${controls.primary}" data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
     : '<button class="' + controls.primary + '" data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${escape(name)}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div data-color-scheme="dark">${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button class="' + controls.button + '" data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span>${escape(name)}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div class="example-actions">${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button class="' + controls.button + '" data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
@@ -226,8 +226,6 @@ for (const page of pages) {
     article = article.replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
   article = article.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html }))
-  article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
-    (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
   const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
@@ -247,6 +245,9 @@ for (const page of pages) {
   } else if (page.path) {
     content = readerColumns(article, editorial, { inlineNotes: page.section === 'collections' })
   }
+  // Render after pairing so the source pre stays with its introduction. Keep search on plain code.
+  if (page.path) content = content.replace(/<pre><code(?: class="language-([\w-]+)")?>([\s\S]*?)<\/code><\/pre>/g,
+    (_, language, source) => editorial({ kind: 'code', language, html: decodeHTML(source) }))
   const readerParts = { root, breadcrumbs, article: content, footerNotices, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { signup, skipLink: hero.skipLink, primary: controls.primary, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
@@ -288,6 +289,9 @@ for (const page of pages.filter(page => page.path.startsWith('guide/') && !page.
 await writeSearchIndex(searchPages.filter(page => page.fullText), output)
 if (hybrid) await buildHybridSearch(searchPages, output)
 await cp(resolve(docs, 'site'), output, { recursive: true })
+for (const [file, source] of Object.entries(designSystemAssets)) {
+  await cp(resolve(repo, 'vendor/ds', source), resolve(output, 'vendor/design-system', file))
+}
 const nano = resolve(output, 'guide/nano-esp32')
 await cp(fileURLToPath(import.meta.resolve('esptool-js/bundle.js')), resolve(nano, 'esptool.js'))
 await cp(fileURLToPath(import.meta.resolve('esptool-js/LICENSE')), resolve(nano, 'esptool-LICENSE.txt'))
@@ -298,7 +302,7 @@ const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
 const assets = ['docs.css', 'appearance.css', 'workspace.js', 'search.js', 'webmcp.js',
-  'search-headings.json']
+  'search-headings.json', ...Object.keys(designSystemAssets).map(file => 'vendor/design-system/' + file)]
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
   [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],

@@ -1,5 +1,6 @@
 import type { CollectionSearch } from "@reddb-io/design-system/base/interaction";
 import type { CommandPaletteCommand } from "../../composites/command-palette.behavior";
+import type { CommandPaletteSize } from "../../composites/command-palette.variants";
 
 /** Portable CommandPalette properties shared by native adapters. */
 export interface CommandPaletteContract {
@@ -19,6 +20,11 @@ export interface CommandPaletteContract {
     commands?: readonly CommandPaletteCommand[];
 /** Optional remote source of commands in relevance order. Bind actions in the application. */
     searchCommands?: CollectionSearch<CommandPaletteCommand>;
+/**
+     * Command row size, relative to Density: `xs` for a dense tool strip, then `sm`, `md`
+     * (default) and `lg`. The heading's inset follows the row's.
+     */
+    size?: CommandPaletteSize;
 /** Whether the palette is open: `bind:open`. */
     open?: boolean;
 /** Disables the trigger Button, so the palette cannot be opened. Defaults to `false`. */

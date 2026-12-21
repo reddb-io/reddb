@@ -23,8 +23,9 @@ export const codeBlock = tv({
       "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
     ].join(" "),
     // Decorative line numbers in the faint ink, so the code reads first; the
-    // code role's line height keeps each number level with its line.
-    gutter: "select-none pr-[var(--reddb-spatial-gap-md)] text-right text-code text-ink-faint",
+    // code role's line height keeps each number level with its line. A muted
+    // rule closes the gutter into its own column, gap-md either side of it.
+    gutter: "select-none pr-[var(--reddb-spatial-gap-md)] mr-[var(--reddb-spatial-gap-md)] border-r border-muted text-right text-code text-ink-faint",
     // A search match takes the Highlight's mark fill; the current one is also bold over
     // a warning underline, the same as GPUI.
     match: "rounded-sm bg-feedback-warning-surface text-foreground",
@@ -33,9 +34,10 @@ export const codeBlock = tv({
     code: "block whitespace-pre",
   },
   variants: {
-    // Flush: the Spec drops the frame and the radius, for code that fills a
-    // well whose ground and edges are already drawn (a response pane); the pre
-    // squares its corners with it. The toolbar keeps its rule.
+    // Flush: the Spec drops the frame, the radius and the code's inset, for
+    // code that fills a well whose ground, edges and inset are already drawn
+    // (a response pane), so the gutter starts on the well's content edge; the
+    // pre squares its corners with it. The toolbar keeps its rule.
     flush: {
       true: { pre: "rounded-none" },
       false: {},

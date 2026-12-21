@@ -1,5 +1,13 @@
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv } from "@reddb-io/design-system/base/recipes";
+import { DASHBOARD_PERIOD_FILTER_SPEC_SIZE_OPTIONS, dashboardPeriodFilterSpec } from "./dashboard-period-filter.spec-recipe";
+
+/** The period filter's four sizes, from its Spec: the trigger's control step. */
+export const DASHBOARD_PERIOD_FILTER_SIZES = DASHBOARD_PERIOD_FILTER_SPEC_SIZE_OPTIONS;
+export type DashboardPeriodFilterSize = (typeof DASHBOARD_PERIOD_FILTER_SIZES)[number];
+
+/** The trigger's frame, from the Spec (dashboard-period-filter.spec.json): a Select's row, edge and radius. */
+export const dashboardPeriodFilter = tv({ extend: dashboardPeriodFilterSpec }, typeRoleMerge);
 
 // Use the same grid height for four-, five- and six-week pages. Only weeks
 // containing dates consume that space, so the shortcuts follow the last dates.

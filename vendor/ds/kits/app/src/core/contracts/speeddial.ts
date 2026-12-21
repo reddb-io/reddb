@@ -23,7 +23,7 @@ export interface SpeedDialContract {
     side?: Side;
 /** Preferred alignment along the chosen side: `start`, `center` or `end`. Defaults to `end`. */
     align?: Align;
-/** Distance, in pixels, between the trigger and the revealed actions. Defaults to `8`. */
+/** Distance, in pixels, between the trigger and the revealed actions. Defaults to the region's `gap-md`, so it follows Density. */
     sideOffset?: number;
 /**
      * Safe distance, in pixels, kept between the actions and the viewport edges. Defaults to `8`.

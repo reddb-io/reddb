@@ -76,8 +76,8 @@
 
 <svelte:window onkeydown={shortcut}/>
 <Button icon="search" size="md" aria-label="Search docs" aria-haspopup="dialog" aria-expanded={open}
-  aria-keyshortcuts="Control+k Meta+k /" onclick={show} class={narrow.current ? 'aspect-square px-0' : undefined}>
-  {#if !narrow.current}Search docs <Kbd keys={[modifier, 'K']} size="sm" aria-hidden="true"/>{/if}
+  aria-keyshortcuts="Control+k Meta+k /" onclick={show}>
+  {#if !narrow.current}Search docs <Kbd keys={[modifier, 'K']} size="xs" aria-hidden="true"/>{/if}
 </Button>
 <CommandPalette presentation="dialog" contentLabel="Search documentation" label="Search terms"
   placeholder="Try CREATE TABLE, queues or GeoPoint" emptyLabel={message}

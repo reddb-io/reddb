@@ -1,3 +1,1 @@
 * text eol=lf
-# Keep the upstream file byte-identical to its receipt.
-kits/base/dist/src/description-list.appearance.ts whitespace=-blank-at-eof

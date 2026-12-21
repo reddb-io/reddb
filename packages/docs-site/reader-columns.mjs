@@ -7,7 +7,7 @@ export function readerColumns(article, editorial, { inlineNotes = false } = {}) 
   let prose = [], examples = []
   function finish() {
     if (!prose.length && !examples.length) return
-    const companion = examples.length ? '<div class="reader-examples">' + examples.join('\n') + '</div>' : ''
+    const companion = examples.length ? '<div class="reader-examples" data-theme="application">' + examples.join('\n') + '</div>' : ''
     const text = editorial({ kind: 'prose', html: prose.join('\n') })
     pairs.push('<div class="reader-pair">' + text + companion + '</div>')
     prose = []

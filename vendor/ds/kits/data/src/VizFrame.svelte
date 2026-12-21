@@ -8,6 +8,7 @@
 <script lang="ts">
   import { setContext, type Snippet } from "svelte";
   import { CONTROL_SIZE_CONTEXT, Icon, LoadingIndicator, quietControl } from "@reddb-io/design-system/base";
+  import { scrollShadow } from "@reddb-io/design-system/base/recipes";
   import { chartActionTarget } from "./internal/frame-control-classes";
   import { vizFrame, type VizFrameSurface } from "./viz-frame.variants";
   import {
@@ -358,9 +359,10 @@
         </div>
       {/if}
       {#if viewMode === "table" && tableRows && tableRows.length > 0}
-        <div class="max-h-72 overflow-auto rounded-md border border-muted bg-elevation-sunken-surface">
+        <div class="max-h-72 overflow-auto rounded-md border border-muted bg-elevation-sunken-surface" {@attach scrollShadow}>
           <table class="w-full border-collapse text-left text-caption numeric">
-            <thead class="sticky top-0 bg-elevation-raised-surface text-ink-muted">
+            <!-- Its rows take no Density role: the scroll shadow comes in over the first row, measured. -->
+            <thead class="reddb-scroll-shadow sticky top-0 bg-elevation-raised-surface text-ink-muted">
               <tr>
                 <th class="border-b border-b-transparent px-2.5 py-1.5 relative after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-muted font-medium">Label</th>
                 {#each tableColumns as col}

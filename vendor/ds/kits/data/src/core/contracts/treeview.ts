@@ -18,6 +18,6 @@ export interface TreeViewContract extends CollectionStateContract {
     renamable?: boolean | ((node: TreeNode) => boolean);
     /** Drag-and-drop reorder capability, offered when `onreorder` is given. A predicate can limit draggable nodes. */
     reorderable?: boolean | ((node: TreeNode) => boolean);
-    /** Row height on the row-height roles: `2xs` (a dense inspector), `xs` or `sm` (the default). */
+    /** Row height: `2xs` (a dense inspector), `xs` or `sm` (the default) on the row-height roles, or `md` on the md control. */
     size?: TreeViewSize;
 }

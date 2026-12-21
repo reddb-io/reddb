@@ -2,6 +2,7 @@
 <script module lang="ts">
   export type { ChartCurve, ChartNumberFormat, ChartSeries, ChartSize, ChartLayout, ChartReadout, ChartHeight, ChartTimestamp, ChartTimeRange } from "./chart";
   export type { ChartLoading } from "./chart-loading";
+  export type { TimeSeriesSize } from "./time-series.variants";
 
   export type { TimeSeriesPoint, TimeSeriesDataset } from "./time-series";
 
@@ -24,11 +25,11 @@
     type ChartNumberFormat,
     type ChartCurve,
     type ChartSeries,
-    type ChartSize,
   } from "./chart";
   import { timeBrushResult, type TimeBrush, chartTimeRange, inTimeRange, chartTimeIndex, chartCursor } from "./core/chart-time";
   import { chartSurface, chartReadout, chartRows, chartHeightStyle, chartAdaptiveHeight } from "./chart-layout.variants";
   import { chartFigure } from "./chart.variants";
+  import { timeSeries, timeSeriesPlotSize } from "./time-series.variants";
   import { timeSeriesEngine } from "./chart-engines";
   import { lazyChart } from "./chart-loader.svelte";
   import type { ChartLoading } from "./chart-loading";
@@ -138,7 +139,9 @@
   const datasets = $derived(timeSeriesDatasets(data, label, series, palette));
   const explores = $derived(interactive ?? (data.length > 0 && "data" in data[0]!));
   const legacyRows = $derived(explores ? 6 : 10);
-  const ROWS = $derived(chartRows(layout, legacyRows, size));
+  const plotSize = $derived(timeSeriesPlotSize(size));
+  const styles = $derived(timeSeries({ size: size ?? "md" }));
+  const ROWS = $derived(chartRows(layout, legacyRows, plotSize));
   let keyboard = $state(false);
   let hoverPos = $state<{ x: number; y: number; localIndex: number } | null>(null);
   const visible = $derived(datasets.filter((dataset) => !hiddenSeries.includes(dataset.id)));
@@ -365,7 +368,7 @@
   role={explores ? "group" : "img"}
   aria-label={label}
   style:--color-primary={tokenColor(color, `var(--reddb-color-series-${series})`)}
-  class={chartFigure({ series, fluid: width === undefined, class: `w-full overflow-hidden rounded-lg ${chartSurface({ fill: height === "fill" })} ${className}` })}
+  class={chartFigure({ series, fluid: width === undefined, class: `${styles.root()} ${chartSurface({ fill: height === "fill" })} ${className}` })}
 >
   <span
     bind:this={probe}
@@ -379,7 +382,7 @@
     data-chart-explorer
     data-chart-source={sync && explores ? label : undefined}
     bind:contentRect={plotBox}
-    style:height={chartHeightStyle(layout, legacyRows, size, height)}
+    style:height={chartHeightStyle(layout, legacyRows, plotSize, height)}
     role={explores ? "slider" : undefined}
     tabindex={explores && samples.length > 0 ? 0 : undefined}
     aria-label={explores ? `Explore ${label}` : undefined}
@@ -388,7 +391,7 @@
     aria-valuemax={explores ? Math.max(0, samples.length - 1) : undefined}
     aria-valuenow={explores ? index : undefined}
     aria-valuetext={explores ? announcement : undefined}
-    class={`relative min-h-0 shrink-0 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${canBrush ? "cursor-crosshair" : ""} ${height === "fill" ? "flex-1" : chartAdaptiveHeight(layout, legacyRows, size, height)}`}
+    class={`relative min-h-0 shrink-0 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${canBrush ? "cursor-crosshair" : ""} ${height === "fill" ? "flex-1" : chartAdaptiveHeight(layout, legacyRows, plotSize, height)}`}
     onpointermove={(event) => explorePointer(event)}
     onpointerdown={(event) => explorePointer(event, true)}
     onpointerup={finishBrush}
@@ -579,25 +582,25 @@
     <ChartHoverTooltip payload={hoverTooltip} />
   </div>
   {#if explores}
-    <div data-chart-legend aria-label={`${label} series`} class="flex flex-wrap gap-[var(--reddb-spatial-gap-sm)]">
+    <div data-chart-legend aria-label={`${label} series`} class={styles.legend()}>
       {#each datasets as dataset (dataset.id)}
         <button type="button" aria-pressed={!hiddenSeries.includes(dataset.id)} data-chart-legend-item={dataset.id}
-          class={quietControl({ ink: "foreground", class: "inline-flex min-h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-target-min)] max-w-full items-center justify-center gap-[var(--reddb-spatial-gap-sm)] rounded-md px-[var(--reddb-spatial-gap-sm)] aria-[pressed=false]:text-ink-muted" })}
+          class={quietControl({ ink: "foreground", class: styles.legendItem() })}
           onpointerenter={() => sync?.setFocusedSeries(dataset.id)}
           onpointerleave={() => sync?.setFocusedSeries(null)}
           onfocus={() => sync?.setFocusedSeries(dataset.id)}
           onblur={() => sync?.setFocusedSeries(null)}
           onclick={() => toggle(dataset.id)}>
-          <span aria-hidden="true" class={`size-[var(--reddb-spatial-gap-md)] rounded-full border border-current ${hiddenSeries.includes(dataset.id) ? "bg-transparent" : "bg-current"}`} style:color={dataset.paint}></span>
-          <span class="text-caption">{dataset.label}</span>
+          <span aria-hidden="true" class={styles.swatch({ class: hiddenSeries.includes(dataset.id) ? "bg-transparent" : "bg-current" })} style:color={dataset.paint}></span>
+          <span class={styles.legendLabel()}>{dataset.label}</span>
         </button>
       {/each}
     </div>
-    <div data-chart-tooltip aria-live={keyboard ? "polite" : "off"} class={readout === "hidden" ? "sr-only" : `flex shrink-0 min-h-[var(--reddb-spatial-control-height-md)] flex-wrap items-center gap-x-[var(--reddb-spatial-layout-gap-sm)] gap-y-[var(--reddb-spatial-gap-sm)] text-caption text-ink-muted numeric ${chartReadout(layout, readout)}`}>
+    <div data-chart-tooltip aria-live={keyboard ? "polite" : "off"} class={readout === "hidden" ? "sr-only" : styles.readout({ class: chartReadout(layout, readout) })}>
       <span data-chart-sample>{sampleLabel}</span>
       {#each readings as reading (reading.id)}
         <span data-chart-reading={reading.id} class:underline={focusedSeries === reading.id}>
-          {reading.label} <strong class="font-medium text-foreground">{reading.value}</strong>
+          {reading.label} <strong class={styles.readingValue()}>{reading.value}</strong>
           {#if reading.detail}<span data-chart-pin-detail>{reading.detail}</span>{/if}
         </span>
       {/each}

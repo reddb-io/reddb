@@ -1,4 +1,5 @@
 import { fromAbsolute, getDayOfWeek, parseDate, parseDateTime, toCalendarDate } from "@internationalized/date";
+import type { DashboardPeriodFilterSize } from "./dashboard-period.variants";
 
 /** Stable IDs for persisted filters; translated menu labels are presentation only. */
 export const dashboardPeriodLabels = {
@@ -93,6 +94,11 @@ export interface DashboardPeriodFilterContract {
   hourCycle?: 12 | 24;
   /** Visible field name. */
   label: string;
+  /**
+   * The trigger's control step, relative to Density: `xs`, `sm`, `md` (default) or `lg`, level
+   * with a Select or a Button of the same size. The summary reads in the label role at every size.
+   */
+  size?: DashboardPeriodFilterSize;
   /** Current selection; null means the whole report. */
   value: DashboardPeriod | null;
   /** Presets supported by this report, in display order within each group. */

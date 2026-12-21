@@ -1,4 +1,5 @@
-import { calmScope, REDUCED_MOTION_QUERY, watchMotion } from "./motion-preference";
+import { calmScope, watchMotion } from "./motion-preference";
+import { morphPresentation } from "./morph";
 
 /** Native visibility/motion observation with adapter-owned cleanup. */
 export function observeActivity(
@@ -69,7 +70,12 @@ export function valuePresentation(element: HTMLElement) {
     },
   };
 }
-/** A decorative clone never owns committed state or focus. */
+/**
+ * A committed transfer presents as a morph: the destination is drawn out of
+ * the source on the settle spring (see `morphPresentation`). Neither element's
+ * semantics or focus change; `duration` times it only where the theme ships no
+ * spring physics. It stops when the source leaves the screen or the page.
+ */
 export function transferPresentation(
   host: HTMLElement,
   fromId: string,
@@ -78,102 +84,14 @@ export function transferPresentation(
 ) {
   const doc = host.ownerDocument,
     from = doc.getElementById(fromId),
-    to = doc.getElementById(toId),
-    win = doc.defaultView;
-  if (
-    !from ||
-    !to ||
-    from === to ||
-    doc.hidden ||
-    calmScope(host) || calmScope(from) || calmScope(to) ||
-    win?.matchMedia?.(REDUCED_MOTION_QUERY).matches
-  )
-    return () => {};
-  const a = from.getBoundingClientRect(),
-    b = to.getBoundingClientRect();
-  if (
-    !a.width ||
-    !a.height ||
-    !b.width ||
-    !b.height ||
-    !win ||
-    a.bottom < 0 ||
-    a.top > win.innerHeight ||
-    a.right < 0 ||
-    a.left > win.innerWidth
-  )
-    return () => {};
-  const clone = from.cloneNode(true) as HTMLElement;
-  for (const node of [clone, ...clone.querySelectorAll<HTMLElement>("*")]) {
-    node.removeAttribute("id");
-    node.removeAttribute("name");
-    node.removeAttribute("autofocus");
-  }
-  clone.inert = true;
-  clone.setAttribute("aria-hidden", "true");
-  clone.setAttribute("data-transfer-clone", "");
-  Object.assign(clone.style, {
-    position: "fixed",
-    left: `${a.left}px`,
-    top: `${a.top}px`,
-    width: `${a.width}px`,
-    height: `${a.height}px`,
-    margin: "0",
-    pointerEvents: "none",
-    transformOrigin: "top left",
-    zIndex: "2147483647",
+    to = doc.getElementById(toId);
+  if (!from || !to || calmScope(host)) return () => {};
+  const morph = morphPresentation(to, from, Number.isFinite(duration) ? duration : 400);
+  const watch = observeActivity(from, (allowed) => {
+    if (!allowed) morph();
   });
-  const material = win.getComputedStyle(from);
-  for (let i = 0; i < material.length; i++) {
-    const property = material.item(i);
-    if (property.startsWith("--reddb-"))
-      clone.style.setProperty(property, material.getPropertyValue(property));
-  }
-  Object.assign(clone.style, {
-    fontFamily: material.fontFamily,
-    fontSize: material.fontSize,
-    lineHeight: material.lineHeight,
-    color: material.color,
-  });
-  doc.body.append(clone);
-  let animation: Animation | undefined,
-    disposed = false;
-  let stop = () => {};
-  const destroy = () => {
-    if (disposed) return;
-    disposed = true;
-    stop();
-    animation?.cancel();
-    clone.remove();
-  };
-  stop = observeActivity(from, (allowed) => {
-    if (!allowed) destroy();
-  });
-  if (disposed) {
-    stop();
-    return destroy;
-  }
-  animation = clone.animate?.(
-    [
-      { transform: "translate(0, 0) scale(1)", opacity: 0.9 },
-      {
-        transform: `translate(${b.left - a.left}px, ${b.top - a.top}px) scale(${b.width / a.width}, ${b.height / a.height})`,
-        opacity: 0,
-      },
-    ],
-    {
-      duration: Math.max(
-        0,
-        Math.min(1500, Number.isFinite(duration) ? duration : 400),
-      ),
-      easing: "cubic-bezier(.16,1,.3,1)",
-      fill: "forwards",
-    },
-  );
-  if (animation) animation.finished.then(destroy, destroy);
-  else destroy();
   return () => {
-    stop();
-    destroy();
+    watch();
+    morph();
   };
 }

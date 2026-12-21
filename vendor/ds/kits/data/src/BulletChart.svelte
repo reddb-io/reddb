@@ -5,10 +5,12 @@
 -->
 <script module lang="ts">
   export type { BulletItem } from "./core/dense-charts";
+  export type { BulletChartSize } from "./bullet-chart.variants";
 </script>
 
 <script lang="ts">
   import ChartHoverTooltip from "./internal/ChartHoverTooltip.svelte";
+  import { bulletChart, type BulletChartSize } from "./bullet-chart.variants";
   import type { ChartTooltipPayload } from "./core/chart-tooltip";
   import {
     bulletItemPercent,
@@ -24,6 +26,8 @@
     label?: string;
     /** Optional custom value formatter overriding each item's `unit`. */
     format?: (value: number, item: BulletItem) => string;
+    /** The track's height in control steps, relative to Density: `"xs"` a dense cell, `"sm"` the dashboard row, `"md"` and `"lg"` taller tracks. Defaults to `"sm"`. */
+    size?: BulletChartSize;
     /** Additional classes merged onto the root figure. */
     class?: string;
   }
@@ -32,8 +36,10 @@
     items,
     label = "Bullet metrics",
     format,
+    size = "sm",
     class: className = "",
   }: Props = $props();
+  const styles = $derived(bulletChart({ size }));
 
   let containerEl = $state<HTMLElement>();
   let hovered = $state<{ item: BulletItem; color: string; x: number; y: number; w: number; h: number } | null>(null);
@@ -91,7 +97,7 @@
   data-ds-chart
   data-chart-kind="bullet-chart"
   aria-label={label}
-  class={`relative m-0 flex w-full min-w-0 flex-col gap-2.5 ${className}`}
+  class={styles.root({ class: className })}
   onpointerleave={() => (hovered = null)}
 >
   {#each items as item, idx (item.id)}
@@ -105,32 +111,32 @@
     <div
       data-bullet-row={item.id}
       style:opacity={dimmed ? 0.42 : 1}
-      class="grid grid-cols-[minmax(100px,150px)_1fr_72px] items-center gap-2.5 min-w-0 transition-opacity duration-[var(--reddb-motion-press-duration)]"
+      class={styles.row()}
       onpointerenter={(e) => onRowMove(e, item, paint)}
       onpointermove={(e) => onRowMove(e, item, paint)}
     >
-      <div class="flex min-w-0 flex-col">
-        <span class="truncate text-caption font-medium text-foreground">{item.label}</span>
+      <div class={styles.heading()}>
+        <span class={styles.label()}>{item.label}</span>
         {#if item.subtitle}
-          <span class="truncate text-caption text-ink-muted">{item.subtitle}</span>
+          <span class={styles.subtitle()}>{item.subtitle}</span>
         {/if}
       </div>
-      <div class="relative h-[var(--reddb-spatial-control-height-sm)] w-full overflow-hidden rounded-sm bg-elevation-sunken-surface">
-        <div class="absolute inset-y-0 left-0 bg-foreground/8" style:width={`${bulletItemPercent(r3, maxVal)}%`}></div>
-        <div class="absolute inset-y-0 left-0 bg-foreground/12" style:width={`${bulletItemPercent(r2, maxVal)}%`}></div>
-        <div class="absolute inset-y-0 left-0 bg-foreground/18" style:width={`${bulletItemPercent(r1, maxVal)}%`}></div>
+      <div class={styles.track()}>
+        <div class={styles.outerRange()} style:width={`${bulletItemPercent(r3, maxVal)}%`}></div>
+        <div class={styles.middleRange()} style:width={`${bulletItemPercent(r2, maxVal)}%`}></div>
+        <div class={styles.innerRange()} style:width={`${bulletItemPercent(r1, maxVal)}%`}></div>
         <div
-          class="absolute top-1.5 bottom-1.5 left-0 rounded-r-sm transition-[width] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)]"
+          class={styles.bar()}
           style:width={`${valPct}%`}
           style:background={paint}
         ></div>
         <div
           aria-hidden="true"
-          class="absolute top-0.5 bottom-0.5 w-0.5 rounded-full bg-foreground"
+          class={styles.target()}
           style:left={`calc(${targetPct}% - 1px)`}
         ></div>
       </div>
-      <span class="text-right font-code text-caption font-medium numeric text-foreground">
+      <span class={styles.value()}>
         {fmt(item.value, item)}
       </span>
     </div>

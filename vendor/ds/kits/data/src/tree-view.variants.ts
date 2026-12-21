@@ -15,7 +15,7 @@ export const treeView = tv({
 }, typeRoleMerge);
 
 export type TreeViewVariants = VariantProps<typeof treeView>;
-/** A TreeView row size: `2xs`, `xs` or `sm` (the default), on the row-height roles. */
+/** A TreeView row size: `2xs`, `xs` or `sm` (the default) on the row-height roles, or `md` on the md control. */
 export type TreeViewSize = NonNullable<TreeViewVariants["size"]>;
 /** The TreeView row sizes, smallest first. */
 export const TREE_VIEW_SIZES = TREE_VIEW_SPEC_SIZE_OPTIONS satisfies readonly TreeViewSize[];

@@ -4,10 +4,12 @@
 -->
 <script module lang="ts">
   export type { StateTimelineRow, StateTimelineSegment } from "./core/dense-charts";
+  export type { StateTimelineSize } from "./state-timeline.variants";
 </script>
 
 <script lang="ts">
   import ChartHoverTooltip from "./internal/ChartHoverTooltip.svelte";
+  import { stateTimeline, stateTimelineTrackHeight, type StateTimelineSize } from "./state-timeline.variants";
   import type { ChartTooltipPayload } from "./core/chart-tooltip";
   import {
     chartLabelSurface,
@@ -25,8 +27,10 @@
     rows: readonly StateTimelineRow[];
     /** Accessible chart description. */
     label?: string;
-    /** Row bar height in pixels. */
+    /** Row bar height in pixels, when no `size` is set. */
     rowHeight?: number;
+    /** The track's height in control steps, relative to Density: `"xs"` to `"lg"`. Omitted, the track is `rowHeight` pixels tall. */
+    size?: StateTimelineSize;
     /** Optional formatter for timestamps/offsets shown in hover tooltips. */
     formatTime?: (t: number) => string;
     /** Additional classes merged onto the root figure. */
@@ -37,11 +41,13 @@
     rows,
     label = "State timeline",
     rowHeight = 24,
+    size,
     formatTime = (t: number) => formatCompactNumber(t, "duration-ms"),
     class: className = "",
   }: Props = $props();
 
   const domain = $derived(stateTimelineDomain(rows));
+  const styles = $derived(stateTimeline({ size }));
   let containerEl = $state<HTMLElement>();
   let hovered = $state<{
     rowLabel: string;
@@ -102,19 +108,16 @@
   data-ds-chart
   data-chart-kind="state-timeline"
   aria-label={label}
-  class={`relative m-0 flex w-full min-w-0 flex-col gap-1.5 ${className}`}
+  class={styles.root({ class: className })}
   onpointerleave={() => {
     hovered = null;
     sync?.setHoverX(null, label);
   }}
 >
   {#each rows as row (row.id)}
-    <div class="grid grid-cols-[minmax(88px,132px)_1fr] items-center gap-[var(--reddb-spatial-gap-md)] min-w-0">
-      <span class="truncate font-code text-caption text-ink-muted">{row.label}</span>
-      <div
-        class="relative w-full overflow-hidden rounded-sm bg-elevation-sunken-surface"
-        style:height={`${rowHeight}px`}
-      >
+    <div class={styles.row()}>
+      <span class={styles.label()}>{row.label}</span>
+      <div class={styles.track()} style:height={stateTimelineTrackHeight(size, rowHeight)}>
         {#each row.segments as seg, idx (`${row.id}-${idx}`)}
           {@const leftPct = projectValue(seg.start, domain, 0, 100)}
           {@const rightPct = projectValue(seg.end, domain, 0, 100)}
@@ -128,11 +131,11 @@
             style:width={`${widthPct}%`}
             style:background={chartLabelSurface(stateSegmentColor(seg))}
             style:opacity={dimmed ? 0.35 : active ? 1 : 0.88}
-            class="absolute inset-y-0.5 flex items-center overflow-hidden rounded-sm px-1.5 text-caption font-medium text-foreground transition-opacity duration-[var(--reddb-motion-press-duration)]"
+            class={styles.segment()}
             onpointermove={(e) => onSegmentMove(e, row.label, seg)}
           >
             {#if widthPct >= 14}
-              <span class="truncate">{seg.state}</span>
+              <span class={styles.name()}>{seg.state}</span>
             {/if}
           </div>
         {/each}
@@ -140,7 +143,7 @@
           <div
             aria-hidden="true"
             style:left={`${syncCursorPercent}%`}
-            class="pointer-events-none absolute inset-y-0 w-px bg-foreground/70"
+            class={styles.cursor()}
           ></div>
         {/if}
       </div>

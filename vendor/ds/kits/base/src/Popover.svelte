@@ -37,7 +37,7 @@
     size,
     side = "bottom",
     align = "start",
-    sideOffset = 8,
+    sideOffset,
     collisionPadding = 8,
     trigger,
     children,
@@ -89,7 +89,7 @@
       id={contentId}
       {side}
       {align}
-      {sideOffset}
+      sideOffset={sideOffset ?? portal.gap}
       avoidCollisions={true}
       {collisionPadding}
       {trapFocus}

@@ -51,7 +51,8 @@ export const tabs = tv({
     // How the selection is drawn. `underline`, the default, is the shared
     // selection language above. `text` is the quiet strip of a dense tool:
     // no rule under the list and no selected surface; only the active
-    // label's full ink and weight mark it.
+    // label's full ink and weight mark it. A vertical `text` nav keeps the
+    // rule beside its column (compound below).
     variant: {
       underline: {},
       text: {
@@ -112,8 +113,9 @@ export const tabs = tv({
     { variant: "text", orientation: "horizontal", size: "lg", class: { list: "first:-ms-[var(--reddb-spatial-inset-lg)]" } },
     { variant: "text", orientation: "horizontal", size: "xl", class: { list: "first:-ms-[var(--reddb-spatial-inset-lg)]" } },
     { variant: "text", orientation: "horizontal", size: "2xl", class: { list: "first:-ms-[var(--reddb-spatial-inset-lg)]" } },
-    // A quiet vertical nav draws no rule and no active edge either.
-    { orientation: "vertical", variant: "text", class: { list: "border-e-0", trigger: "me-0 border-e-0" } },
+    // A quiet vertical nav draws no active edge, but keeps the list's rule:
+    // the nav is its own column beside the panel, as GPUI draws it.
+    { orientation: "vertical", variant: "text", class: { trigger: "me-0 border-e-0" } },
     // A vertical nav runs at a list's pitch: from 2xs to md each trigger is
     // held to the row height of its step, the Spec's minimum, as GPUI's is.
     { orientation: "vertical", size: "2xs", class: { trigger: "h-[var(--reddb-spatial-row-2xs)]" } },

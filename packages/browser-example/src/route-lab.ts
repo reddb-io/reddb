@@ -1,6 +1,9 @@
 import { openPrivateLab } from './private-lab'
 import { flightQuery } from './docs-flights'
-import { highlightSql } from './sql-grammar'
+import { mount, unmount } from 'svelte'
+import { fromStore, writable } from 'svelte/store'
+import { CodeBlock } from '@reddb-io/design-system/base'
+import { sqlGrammar } from './sql-grammar'
 
 // A new worker and an unnamed database keep each run independent of OPFS and previous runs.
 export async function openRouteLab(direct: number) {
@@ -26,11 +29,17 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   const fare = form.querySelector('input')!
   const saved = params.get(fare.name)
   if (saved !== null && /^\d{1,7}$/.test(saved) && Number(saved) <= 1000000) fare.value = saved
-  const code = form.querySelector('code')!
+  const target = form.querySelector<HTMLElement>('[data-route-preview]')!
+  const statement = writable('')
+  const code = fromStore(statement)
+  target.replaceChildren()
+  const block = mount(CodeBlock, {
+    target, props: { get code() { return code.current }, grammar: sqlGrammar, toolbar: false, 'data-language': 'sql' },
+  })
   function preview() {
     const data = new FormData(form)
     const mode = data.get('algorithm') === 'dijkstra' ? 'flight-fare' : 'flight-stops'
-    code.innerHTML = highlightSql(flightQuery(mode, [String(data.get('source'))], String(data.get('targets')).split(',')))
+    statement.set(flightQuery(mode, [String(data.get('source'))], String(data.get('targets')).split(',')))
   }
   function remember() {
     preview()
@@ -42,7 +51,7 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   function submit(event: SubmitEvent) {
     event.preventDefault()
     remember()
-    const result = form.reportValidity() ? run(code.textContent!, fare.valueAsNumber)
+    const result = form.reportValidity() ? run(code.current, fare.valueAsNumber)
       : Promise.resolve({ error: 'Choose valid airports, algorithm and direct fare.' })
     const invocation = event as LabSubmit
     if (invocation.agentInvoked) invocation.respondWith(result)
@@ -54,6 +63,7 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   form.setAttribute('toolname', 'run_reddb_route_lab')
   return () => {
     form.removeAttribute('toolname')
+    void unmount(block)
     form.removeEventListener('input', remember)
     form.removeEventListener('submit', submit)
   }

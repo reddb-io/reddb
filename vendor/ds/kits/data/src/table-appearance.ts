@@ -140,13 +140,3 @@ export function dataTableRowClass(
   }
   return classes.join(" ");
 }
-
-/** Explorer chrome has its own bands; it never recolors the grid's content. */
-export const tableExplorerClasses = {
-  root: "flex h-full w-full min-h-0 min-w-0 flex-col bg-background text-foreground",
-  toolbar: "flex shrink-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-md)] border-b border-elevation-base-border bg-elevation-sunken-surface px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] text-caption",
-  filters: "grid max-h-[25%] shrink-0 overflow-auto grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-[var(--reddb-spatial-gap-md)] border-b border-elevation-base-border bg-elevation-sunken-surface p-[var(--reddb-spatial-inset-md)]",
-  filter: "grid min-w-0 gap-[var(--reddb-spatial-gap-sm)] text-caption text-ink-muted",
-  grid: "min-h-0 flex-1 overflow-hidden p-[var(--reddb-spatial-inset-sm)]",
-  footer: "m-0 shrink-0 border-t border-elevation-base-border bg-elevation-sunken-surface px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] text-caption text-ink-muted",
-};

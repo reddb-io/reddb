@@ -1,6 +1,7 @@
 <!-- Raw numeric distributions binned by the DS and rendered by LayerChart. -->
 <script module lang="ts">
   export * from "./core/histogram";
+  export type { HistogramSize } from "./histogram.variants";
 </script>
 
 <script lang="ts">
@@ -17,10 +18,9 @@
     bandLabelCount,
     observeChartRhythm,
     valueAxisGutter,
-    type ChartSeries,
-    type ChartSize,
   } from "./chart";
   import { chartFigure } from "./chart.variants";
+  import { histogram, histogramPlotSize } from "./histogram.variants";
   import { histogramEngine } from "./chart-engines";
   import { lazyChart } from "./chart-loader.svelte";
   import type { ChartLoading } from "./chart-loading";
@@ -48,7 +48,8 @@
   }: Props = $props();
 
   const FALLBACK_WIDTH = 640;
-  const ROWS = $derived(CHART_ROWS[size]);
+  const ROWS = $derived(CHART_ROWS[histogramPlotSize(size)]);
+  const styles = histogram();
   // Space between bars, as a fraction of each bin: enough to read the bins
   // apart while the distribution still reads as one continuous shape.
   const BAND_PADDING = 0.08;
@@ -91,7 +92,9 @@
   const resolvedPaint = $derived(tokenColor(color, `var(--reddb-color-series-${series})`));
   const totalCount = $derived(data.reduce((sum, bin) => sum + bin.count, 0));
   const stats = $derived(computeSummaryStats(values));
-  let hoveredBin = $state<{ index: number; x: number; y: number } | null>(null);
+  // `x` and `y` are the pointer in the figure, where the tooltip sits; `left` and
+  // `top` the drawing's origin in it, past the figure's padding.
+  let hoveredBin = $state<{ index: number; x: number; y: number; left: number; top: number } | null>(null);
 
   const statMarkers = $derived.by(() => {
     if (!showMarkers || !stats || data.length === 0) return [];
@@ -150,13 +153,17 @@
 
   function handleHistogramMove(event: PointerEvent): void {
     if (data.length === 0) return;
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const target = event.currentTarget as HTMLElement;
+    const rect = target.getBoundingClientRect();
+    const style = getComputedStyle(target);
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
+    const left = target.clientLeft + (parseFloat(style.paddingLeft) || 0);
+    const top = target.clientTop + (parseFloat(style.paddingTop) || 0);
     const plotW = Math.max(1, drawingWidth - padding.left - padding.right);
-    const frac = Math.max(0, Math.min(0.9999, (x - padding.left) / plotW));
+    const frac = Math.max(0, Math.min(0.9999, (x - left - padding.left) / plotW));
     const idx = Math.floor(frac * data.length);
-    hoveredBin = { index: idx, x, y };
+    hoveredBin = { index: idx, x, y, left, top };
   }
 </script>
 
@@ -172,7 +179,7 @@
   role="img"
   aria-label={label}
   style:--color-primary={resolvedPaint}
-  class={chartFigure({ series, fluid: width === undefined, class: `w-full overflow-hidden rounded-lg ${className}` })}
+  class={chartFigure({ series, fluid: width === undefined, class: `${styles.root()} ${className}` })}
   onpointermove={handleHistogramMove}
   onpointerleave={() => (hoveredBin = null)}
 >
@@ -234,9 +241,9 @@
       <span
         data-histogram-highlight
         aria-hidden="true"
-        class="pointer-events-none absolute bg-foreground/10"
-        style:left={`${padding.left + hoveredBin.index * bandW}px`}
-        style:top={`${padding.top}px`}
+        class={styles.highlight()}
+        style:left={`${hoveredBin.left + padding.left + hoveredBin.index * bandW}px`}
+        style:top={`${hoveredBin.top + padding.top}px`}
         style:width={`${bandW}px`}
         style:height={`${Math.max(0, drawingHeight - padding.top - padding.bottom)}px`}
       ></span>

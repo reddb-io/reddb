@@ -133,10 +133,19 @@
       "types": "./kits/data/src/viz-sync.ts",
       "default": "./kits/data/src/viz-sync.ts"
     },
+    "./marketing": {
+      "svelte": "./kits/marketing/src/index.ts",
+      "default": "./kits/marketing/src/index.ts"
+    },
+    "./marketing/recipes": {
+      "types": "./kits/marketing/src/recipes.ts",
+      "default": "./kits/marketing/src/recipes.ts"
+    },
     "./styles.css": "./styles/all.css",
     "./styles/all.css": "./styles/all.css",
     "./styles/application.css": "./styles/application.css",
-    "./styles/base.css": "./styles/base.css"
+    "./styles/base.css": "./styles/base.css",
+    "./styles/marketing.css": "./styles/marketing.css"
   },
   "sideEffects": [
     "./kits/data/**/*.css",

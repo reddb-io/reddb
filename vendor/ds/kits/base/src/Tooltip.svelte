@@ -86,7 +86,7 @@
             id={tooltipId}
             side="top"
             align="center"
-            sideOffset={8}
+            sideOffset={portal.gap}
             avoidCollisions={true}
             collisionPadding={8}
           >

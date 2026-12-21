@@ -1,0 +1,15 @@
+{
+  "$comment": "kit-lint rule 8 (wave 6A): interactive elements that draw their own states instead of the quietControl() contract, each with the reason it is not a quiet control. An entry that matches nothing fails as stale.",
+  "allow": [
+    {
+      "file": "src/composites/EditorialArticle.svelte",
+      "element": "Link",
+      "reason": "An article's tags are inline links in a line of text: ink with the persistent underline that thickens on hover is their affordance (DESIGN.md, Links); the class only sets the secondary ink."
+    },
+    {
+      "file": "src/primitives/BackgroundVideo.svelte",
+      "element": "button",
+      "reason": "The pause control sits on moving imagery, so it carries its own scrim (background at 80%) to stay legible. A translucent ink fill would let the video through; its hover makes the scrim opaque instead, and its disabled state follows reduced motion."
+    }
+  ]
+}

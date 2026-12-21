@@ -23,13 +23,14 @@
   import {
     SPLIT_BOUNDS,
     clampFraction,
-    fractionAt,
+    dragAt,
     fractionForKey,
     percentOf,
     separatorOrientation,
     type SplitOrientation,
   } from "./split-view.behavior";
   import { splitView } from "./split-view.variants";
+  import { rubberBandReach, snapBack } from "@reddb-io/design-system/base/recipes";
 
   interface Props extends SplitViewContract, Omit<HTMLAttributes<HTMLDivElement>, "class"> {
     /** Called with the new fraction after each pointer or keyboard move. */
@@ -57,6 +58,11 @@
 
   let container: HTMLElement | undefined = $state();
   let dragging = $state(false);
+  let divider: HTMLElement | undefined = $state();
+  // How far past its bound the divider is drawn while a drag pulls it there;
+  // it springs back on release. 0 at calm and under reduced motion.
+  let stretch = $state(0);
+  let settling: Animation | undefined;
 
   const bounds = $derived({ min, max });
   const position = $derived(clampFraction(fraction, bounds));
@@ -64,6 +70,8 @@
 
   function grab(event: PointerEvent): void {
     dragging = true;
+    settling?.cancel();
+    settling = undefined;
     // Capture keeps the moves coming once the pointer outruns a divider four
     // pixels wide, which it does immediately. Where there is no pointer
     // capture — jsdom, or a browser declining the id — the root handlers keep
@@ -78,14 +86,16 @@
   function move(event: PointerEvent): void {
     if (!dragging || !container) return;
     const box = container.getBoundingClientRect();
+    const reach = rubberBandReach(container);
     const next =
       orientation === "horizontal"
-        ? fractionAt(event.clientX - box.left, box.width, bounds)
-        : fractionAt(event.clientY - box.top, box.height, bounds);
+        ? dragAt(event.clientX - box.left, box.width, bounds, reach)
+        : dragAt(event.clientY - box.top, box.height, bounds, reach);
     // A move the container cannot measure leaves the divider alone rather than
     // slamming it to an edge.
     if (next === null) return;
-    commit(next);
+    stretch = next.stretch;
+    commit(next.fraction);
   }
 
   function commit(next: number): void {
@@ -96,6 +106,8 @@
 
   function release(): void {
     dragging = false;
+    if (stretch !== 0 && divider) settling = snapBack(divider, orientation === "horizontal" ? "x" : "y", stretch);
+    stretch = 0;
   }
 
   function key(event: KeyboardEvent): void {
@@ -128,7 +140,9 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
+    bind:this={divider}
     class={slots.divider()}
+    style:translate={stretch === 0 ? undefined : orientation === "horizontal" ? `${stretch}px 0px` : `0px ${stretch}px`}
     data-split-view-divider
     role="separator"
     tabindex="0"

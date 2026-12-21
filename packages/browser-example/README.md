@@ -185,11 +185,11 @@ separate from the active application cache until activation.
 
 ## Vendored Design System
 
-The UI composes the official Svelte Base, App and Data Kits through canonical
-`@reddb-io/design-system/base`, `/app`, `/data/CodeField` and `/data/DataTable` imports.
-The root `design-system.manifest.json` pins the same release as the docs site. Official Sync lands the
-Kits and Application styles in `vendor/ds` with `design-system.receipt.json`;
-do not hand-edit those files.
+The docs and playground share one Svelte package. Import Base, App, Data and Marketing
+through the public `@reddb-io/design-system` subpaths. The root `design-system.manifest.json`
+pins the release. Official Sync installs the kits and styles in `vendor/ds` and records
+their hashes in `design-system.receipt.json`. See [the docs guide](../../docs/README.md#design-system)
+for the upgrade and composition conventions.
 
 The composition follows the DS's [red-ui query editor reference](https://github.com/reddb-io/design-system/blob/v2026.12.21/apps/showcase/src/routes/examples/red-ui/query/+page.svelte):
 a compact application frame, local artifact panel, line-numbered CodeField,

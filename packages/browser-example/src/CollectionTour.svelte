@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Card, Carousel, Heading, Link, Stack, Text } from '@reddb-io/design-system/base'
+  import { Card, Carousel, CodeBlock, Heading, Link, Stack, Text } from '@reddb-io/design-system/base'
   import {
     ChartNoAxesCombined, FileJson, GitFork, KeyRound, ListOrdered, ScrollText, Table2, Waypoints,
   } from '@lucide/svelte'
@@ -40,7 +40,7 @@
             </Stack>
           </Stack>
           <Text>{slide.detail}</Text>
-          <div class="rounded-md bg-elevation-sunken-surface p-[var(--reddb-spatial-inset-md)] font-mono text-caption">{slide.sample}</div>
+          <CodeBlock code={slide.sample} toolbar={false} />
           <Link href={slide.href}>Explore {slide.label}</Link>
         </Stack>
       </Card>

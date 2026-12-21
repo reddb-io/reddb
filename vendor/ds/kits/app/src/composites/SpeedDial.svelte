@@ -27,7 +27,7 @@
     size = "md",
     side = "top",
     align = "end",
-    sideOffset = 8,
+    sideOffset,
     collisionPadding = 8,
     trigger,
     class: className,

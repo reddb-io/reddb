@@ -65,7 +65,7 @@ export interface DateRangePickerContract {
     side?: Side;
 /** Preferred alignment of the Popover along the selected side. Defaults to `start`. */
     align?: Align;
-/** Distance in pixels between the trigger and the Popover. Defaults to `8`. */
+/** Distance in pixels between the trigger and the Popover. Defaults to the region's `gap-md`, so it follows Density. */
     sideOffset?: number;
 /** Safe distance in pixels kept between the Popover and the viewport edges. Defaults to `8`. */
     collisionPadding?: number;

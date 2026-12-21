@@ -3,6 +3,7 @@
   export type { SparklineVariant } from "./chart";
   export type { ChartCurve, ChartSeries } from "./chart";
   export type { ChartLoading } from "./chart-loading";
+  export type { SparklineSize } from "./sparkline.variants";
 </script>
 
 <script lang="ts">
@@ -13,6 +14,7 @@
   import { onMount } from "svelte";
   import { COMFORTABLE_CHART_RHYTHM, formatChartNumber, observeChartRhythm, type ChartCurve, type ChartSeries, type SparklineVariant } from "./chart";
   import { chartFigure } from "./chart.variants";
+  import { SPARKLINE_ROWS, sparkline } from "./sparkline.variants";
   import { sparklineEngine } from "./chart-engines";
   import { lazyChart } from "./chart-loader.svelte";
   import type { ChartLoading } from "./chart-loading";
@@ -31,6 +33,7 @@
     strokeWidth = 2, series = 1, color,
     variant = "line",
     curve = "smooth",
+    size = "md",
     width,
     height,
     loading = "lazy",
@@ -48,7 +51,8 @@
     });
   });
 
-  const ROWS = 1.5;
+  const ROWS = $derived(SPARKLINE_ROWS[size] ?? SPARKLINE_ROWS.md);
+  const styles = sparkline();
   let box = $state<DOMRectReadOnly>();
   let rhythm = $state(COMFORTABLE_CHART_RHYTHM);
   let probe: HTMLElement;
@@ -159,7 +163,7 @@
   role="img"
   aria-label={label}
   style:--color-primary={resolvedPaint}
-  class={chartFigure({ series, fluid: width === undefined, class: `overflow-visible ${width === undefined ? "block w-full" : "inline-block max-w-full"} ${className}` })}
+  class={chartFigure({ series, fluid: width === undefined, class: `${styles.root()} ${width === undefined ? "block w-full" : "inline-block max-w-full"} ${className}` })}
   onpointermove={handlePointerMove}
   onpointerleave={() => { hoveredIndex = null; sync?.setHoverX(null, label); }}
 >
@@ -171,13 +175,13 @@
   ></span>
   {#if chart.Engine}
     {@const Engine = chart.Engine}
-    <div class="relative" style:width={`${drawingWidth}px`} style:height={`${drawingHeight}px`}>
+    <div class={styles.drawing()} style:width={`${drawingWidth}px`} style:height={`${drawingHeight}px`}>
       <Engine {strokeWidth} {data} {curve} {variant} width={drawingWidth} height={drawingHeight} />
       {#if referenceY !== null}
         <span
           data-sparkline-reference
           aria-hidden="true"
-          class="pointer-events-none absolute inset-x-0 border-t border-dashed border-ink-muted/60"
+          class={styles.reference()}
           style:top={`${referenceY}px`}
         ></span>
       {/if}
@@ -185,7 +189,7 @@
         <span
           data-sparkline-endpoint
           aria-hidden="true"
-          class="pointer-events-none absolute size-2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-background"
+          class={styles.endpoint()}
           style:left={`${latestPoint.x}px`}
           style:top={`${latestPoint.y}px`}
           style:background={resolvedPaint}
@@ -195,13 +199,13 @@
         <span
           data-sparkline-crosshair
           aria-hidden="true"
-          class="pointer-events-none absolute top-0 bottom-0 w-px bg-foreground/30"
+          class={styles.crosshair()}
           style:left={`${hoveredPoint.x}px`}
         ></span>
         <span
           data-sparkline-dot
           aria-hidden="true"
-          class="pointer-events-none absolute size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-background shadow-sm"
+          class={styles.dot()}
           style:left={`${hoveredPoint.x}px`}
           style:top={`${hoveredPoint.y}px`}
           style:background={resolvedPaint}
@@ -209,7 +213,7 @@
       {/if}
     </div>
   {:else}
-    <!-- The drawing's own height before it exists: `height`, or ROWS of the
+    <!-- The drawing's own height before it exists: `height`, or the size's ROWS of the
          Density's control height — the length the probe reads once mounted —
          so the swap to the engine moves nothing (CLS 0) at every stop. -->
     <div

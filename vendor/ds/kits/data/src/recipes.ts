@@ -23,3 +23,4 @@ export * from "./projection-chart.variants";
 export * from "./dashboard-period.variants";
 export * from "./viz-frame.variants";
 export * from "./data-table.variants";
+export * from "./sparkline.variants";

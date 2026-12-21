@@ -9,6 +9,7 @@
   import {
     workspaceTabs,
     workspaceSelection,
+    workspaceTabsControlSize,
     mountWorkspaceFocus,
   } from "../core/workspace-tabs";
   import { workspaceTabsAppearance } from "../workspace-tabs.variants";
@@ -22,6 +23,7 @@
   let {
     label,
     items,
+    size = "md",
     selected,
     onselectedchange,
     oncloserequest,
@@ -35,7 +37,8 @@
     children,
     class: className,
   }: Props = $props();
-  const s = workspaceTabsAppearance(),
+  const s = $derived(workspaceTabsAppearance({ size })),
+    control = $derived(workspaceTabsControlSize(size)),
     uid = $props.id();
   let local = $state<string | null>(null);
   let root: HTMLDivElement;
@@ -154,7 +157,7 @@
             style:grid-column={index * 2 + 2}
           >
             <Button
-              size="sm"
+              size={control}
               variant="ghost"
               disabled={item.disabled}
               tabindex={active === item.id ? 0 : -1}
@@ -166,7 +169,7 @@
           </div>{/if}
       {/each}
     </div>
-    {#if oncreaterequest}<Button variant="ghost" size="sm" class={s.create()} aria-label={createLabel} title={createLabel} onclick={oncreaterequest}><span aria-hidden="true">+</span></Button>{/if}
+    {#if oncreaterequest}<Button variant="ghost" size={control} class={s.create()} aria-label={createLabel} title={createLabel} onclick={oncreaterequest}><span aria-hidden="true">+</span></Button>{/if}
     </div>
     {#each documents as item (item.id)}<Bits.Content
         value={item.id}

@@ -12,6 +12,8 @@
 // resizes, and a Kit component has no idea how big its container will be in an
 // application it has never seen.
 
+import { rubberBand } from "@reddb-io/design-system/base/recipes";
+
 /** The axis the panes are laid out along. */
 export const SPLIT_ORIENTATIONS = ["horizontal", "vertical"] as const;
 export type SplitOrientation = (typeof SPLIT_ORIENTATIONS)[number];
@@ -67,6 +69,23 @@ export function fractionAt(
 ): number | null {
   if (!Number.isFinite(offset) || !Number.isFinite(size) || size <= 0) return null;
   return clampFraction(offset / size, bounds);
+}
+
+/**
+ * A drag at `offset` along a container `size` long: the fraction it commits,
+ * held inside `bounds`, and the stretch in px drawn past the bound it is held
+ * at (`rubberBand`, up to `reach`; 0 within bounds or when `reach` is 0).
+ * `null` when the container cannot be measured, as `fractionAt`.
+ */
+export function dragAt(
+  offset: number,
+  size: number,
+  bounds: SplitBounds = SPLIT_BOUNDS,
+  reach = 0,
+): { fraction: number; stretch: number } | null {
+  const fraction = fractionAt(offset, size, bounds);
+  if (fraction === null) return null;
+  return { fraction, stretch: rubberBand(offset - fraction * size, reach) };
 }
 
 /**

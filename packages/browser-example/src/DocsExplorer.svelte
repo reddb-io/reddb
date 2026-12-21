@@ -3,13 +3,9 @@
 </script>
 <script lang="ts">
   import { label, select } from '@reddb-io/design-system/base/recipes'
-  import { Checkbox, Heading, Progress } from '@reddb-io/design-system/base'
-  import Input from '../vendor/docs-ds/kits/base/dist/src/Input.svelte'
-  import Drawer from '../vendor/docs-ds/kits/base/dist/src/Drawer.svelte'
-  import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
-  import EmptyState from '../vendor/docs-ds/kits/base/dist/src/EmptyState.svelte'
+  import { Button, Checkbox, Drawer, EmptyState, Heading, Input, Progress } from '@reddb-io/design-system/base'
   import { Database } from '@lucide/svelte'
-  import TableExplorer from '../vendor/docs-ds/kits/data/dist/src/TableExplorer.svelte'
+  import TableExplorer from '@reddb-io/design-system/data/TableExplorer'
   import type { Result, Rows, NativeType } from './docs-graph'
   import DocsNativeValues from './DocsNativeValues.svelte'
   import DocsCollectionValues from './DocsCollectionValues.svelte'
@@ -194,7 +190,7 @@
         <pre class="json-document"><code>{json}</code></pre>
       {:else if view === 'graph' && edges}
         {#if edges.rows.length > 1000 && !pathOnly}<p>Showing the first 1,000 edges.</p>{/if}
-        {#await import('../vendor/docs-ds/kits/data/dist/src/GraphExplorer.svelte')}
+        {#await import('@reddb-io/design-system/data/GraphExplorer')}
           <p>Loading graph…</p>
         {:then module}
           <module.default label="Graph result" data={graph} context={title}/>

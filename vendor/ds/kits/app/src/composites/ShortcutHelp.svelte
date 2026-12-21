@@ -39,7 +39,7 @@
               <span class={s.name()}>{item.label}</span><span class={s.keys()}
                 >{#each item.keys as key, index (index)}<Kbd
                     keys={[key]}
-                    size="sm"
+                    size="xs"
                   />{/each}</span
               >
             </li>{/each}

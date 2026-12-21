@@ -1,13 +1,15 @@
+import { paginationSpec } from "./pagination.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
+// The Spec holds the row and the page control; the web keeps the list reset,
+// the page's minimum width and its current-page state.
 export const pagination = tv({
+  extend: paginationSpec,
   slots: {
-    root: "text-foreground",
-    list: "m-0 flex list-none flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)] ps-0",
+    list: "m-0 list-none flex-wrap ps-0",
     page: [
-      "inline-flex h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-control-height-sm)]",
-      "items-center justify-center rounded-md border border-control-edge px-[var(--reddb-spatial-inset-sm)]",
+      "min-w-[var(--reddb-spatial-control-height-sm)]",
       // The current page wears the shared selection language: a neutral
       // surface, full-weight ink, and a 2px ink underline — not a red
       // outline (DESIGN.md, "Interactive states").

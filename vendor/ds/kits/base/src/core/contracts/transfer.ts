@@ -6,7 +6,7 @@ export interface TransferContract {
   toId: string;
   /** Change after a committed transfer; initial render does not animate. */
   trigger?: string | number;
-  /** Presentation duration in milliseconds, bounded to 1500. */
+  /** Fallback duration in milliseconds, bounded to 1500, where the theme ships no settle spring; the morph otherwise runs on the settle spring. */
   duration?: number;
   /** Suppress and cancel positional motion. */
   paused?: boolean;

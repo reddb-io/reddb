@@ -24,7 +24,7 @@ export interface PopoverContract {
     side?: Side;
 /** Preferred alignment along the selected side. */
     align?: Align;
-/** Distance from the trigger in pixels. */
+/** Distance from the trigger in pixels. Defaults to the region's `gap-md`, so it follows Density. */
     sideOffset?: number;
 /** Safe distance from viewport collision edges in pixels. */
     collisionPadding?: number;

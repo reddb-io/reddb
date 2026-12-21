@@ -18,9 +18,9 @@
   }
   let { triggerLabel, contentLabel, label, commands = [], searchCommands, open = $bindable(false),
     onopenchange, disabled = false, class: className, contentClass, inputClass,
-    onselect, presentation = "popover", placeholder, emptyLabel = "No matching commands" }: Props = $props();
+    onselect, presentation = "popover", placeholder, emptyLabel = "No matching commands", size = "md" }: Props = $props();
   const uid = $props.id();
-  const s = commandPalette(), c = combobox();
+  const s = $derived(commandPalette({ size })), c = combobox();
   let query = $state("");
   let value = $state("");
   let remote = $state<SearchResult<CommandPaletteCommand>>();
@@ -67,11 +67,11 @@
                 <Bits.Group class={s.group()}>
                   {#if group.label}<Bits.GroupHeading class={s.heading()}>{group.label}</Bits.GroupHeading>{/if}
                   {#each group.items as command (command.id)}
-                    <Bits.Item value={command.id} label={command.label} disabled={command.disabled} aria-disabled={command.disabled || undefined} class={quietControl({ ink: "foreground", class: `group/command ${c.item()}` })}>
+                    <Bits.Item value={command.id} label={command.label} disabled={command.disabled} aria-disabled={command.disabled || undefined} class={quietControl({ ink: "foreground", class: `group/command ${c.item()} ${s.item()}` })}>
                       <span class={s.identity()}><span>{command.label}</span>
                         {#if command.description}<span class={s.description()}>{command.description}</span>{/if}</span>
                       {#if command.shortcut?.length}<span class={s.keys()} aria-hidden="true">
-                        {#each command.shortcut as key, index (index)}<Kbd keys={[key]} size="sm" />{/each}
+                        {#each command.shortcut as key, index (index)}<Kbd keys={[key]} size="xs" />{/each}
                       </span>{/if}
                     </Bits.Item>
                   {/each}
