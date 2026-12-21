@@ -15,6 +15,7 @@
 <script lang="ts">
  import type {CodeFieldContract} from "./core/contracts/codefield";
   import { tick } from "svelte";
+  import { CODE_TOKEN_CLASSES } from "@reddb-io/design-system/base";
   import {
     variableTokenGrammar,
     type CodeFieldCompletion,
@@ -91,7 +92,8 @@
     if (state === "unresolved") {
       return "text-[var(--reddb-color-feedback-danger-foreground)] underline decoration-wavy";
     }
-    return kind === "text" ? "text-foreground" : "text-primary-text";
+    // The Syntax Roles a CodeBlock paints, so one grammar highlights both.
+    return CODE_TOKEN_CLASSES[kind] ?? "text-foreground";
   }
 
   function syncScroll(): void {

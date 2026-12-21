@@ -57,7 +57,7 @@ export type CodeBlockVariants = VariantProps<typeof codeBlock>;
 
 /** One span of highlighted source: its exact text and the grammar's kind for it. */
 export interface CodeToken {
-  /** Grammar-owned kind; `keyword`, `string`, `number` and `comment` have a role, the rest read as text. */
+  /** Grammar-owned kind; `keyword`, `type`, `function`, `string`, `number` and `comment` have a role, the rest read as text. */
   kind: string;
   /** Exact source text of the span; the spans concatenate back to the code. */
   value: string;
@@ -73,12 +73,19 @@ export interface CodeTokenizer {
   tokenize(code: string): readonly CodeToken[];
 }
 
-/** Token kinds with a highlight role; every other kind keeps the block's foreground. */
+/**
+ * Token kinds with a Syntax Role (`--reddb-color-syntax-<role>`, held to 4.5:1
+ * on every ground in every Theme); every other kind keeps the block's
+ * foreground. A grammar names its kinds with these roles and never restyles
+ * them. GPUI's `SyntaxKind` paints the same roles.
+ */
 export const CODE_TOKEN_CLASSES: Readonly<Record<string, string>> = {
-  keyword: "text-primary-text",
-  string: "text-[var(--reddb-color-feedback-success-foreground)]",
-  number: "text-[var(--reddb-color-feedback-info-foreground)]",
-  comment: "text-ink-muted italic",
+  keyword: "text-syntax-keyword font-semibold",
+  type: "text-syntax-type",
+  function: "text-syntax-function",
+  string: "text-syntax-string",
+  number: "text-syntax-number",
+  comment: "text-syntax-comment italic",
 };
 
 /** A half-open span of the code, in UTF-16 offsets: `start` inclusive, `end` exclusive. */
