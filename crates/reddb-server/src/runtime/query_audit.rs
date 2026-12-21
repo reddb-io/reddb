@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::crypto::uuid::Uuid;
@@ -97,19 +98,37 @@ pub struct QueryAuditEvent {
     pub query_hash: Option<String>,
 }
 
+#[repr(align(128))]
+struct PaddedAtomicBool(AtomicBool);
+
+impl PaddedAtomicBool {
+    const fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+}
+
 pub struct QueryAuditStream {
     store: parking_lot::RwLock<Option<Arc<UnifiedStore>>>,
     config: parking_lot::RwLock<QueryAuditConfig>,
+    /// Lock-free cache-line-isolated mirrors of `config.enabled` and
+    /// `config.enabled && !config.rules.is_empty()` (`B-105`), eliminating
+    /// global `RwLock::read()` contention on every point-read fast path.
+    enabled: PaddedAtomicBool,
+    has_active_rules: PaddedAtomicBool,
 }
 
 impl QueryAuditStream {
     pub fn new(store: Arc<UnifiedStore>, config: QueryAuditConfig) -> Self {
-        if config.enabled {
+        let enabled = config.enabled;
+        let has_active_rules = enabled && !config.rules.is_empty();
+        if enabled {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
         Self {
             store: parking_lot::RwLock::new(Some(store)),
             config: parking_lot::RwLock::new(config),
+            enabled: PaddedAtomicBool::new(enabled),
+            has_active_rules: PaddedAtomicBool::new(has_active_rules),
         }
     }
 
@@ -120,26 +139,34 @@ impl QueryAuditStream {
 
     /// Rebind to a freshly swapped [`UnifiedStore`] after online rebootstrap.
     pub fn rebind_store(&self, store: Arc<UnifiedStore>) {
-        if self.config.read().enabled {
+        if self.enabled.0.load(Ordering::Acquire) {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
         *self.store.write() = Some(store);
     }
 
     pub fn enable_infrastructure(&self) {
-        self.config.write().enabled = true;
+        {
+            let mut cfg = self.config.write();
+            cfg.enabled = true;
+            self.enabled.0.store(true, Ordering::Release);
+            self.has_active_rules
+                .0
+                .store(!cfg.rules.is_empty(), Ordering::Release);
+        }
         if let Some(store) = self.store.read().clone() {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
     }
 
+    #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.config.read().enabled
+        self.enabled.0.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn has_rules(&self) -> bool {
-        let cfg = self.config.read();
-        cfg.enabled && !cfg.rules.is_empty()
+        self.has_active_rules.0.load(Ordering::Acquire)
     }
 
     pub fn rules(&self) -> Vec<QueryAuditRule> {
@@ -147,15 +174,22 @@ impl QueryAuditStream {
     }
 
     pub fn add_rule(&self, rule: QueryAuditRule) {
-        let mut cfg = self.config.write();
-        cfg.enabled = true;
-        cfg.rules.push(rule);
+        {
+            let mut cfg = self.config.write();
+            cfg.enabled = true;
+            cfg.rules.push(rule);
+            self.enabled.0.store(true, Ordering::Release);
+            self.has_active_rules.0.store(true, Ordering::Release);
+        }
         if let Some(store) = self.store.read().clone() {
             let _ = store.get_or_create_collection(QUERY_AUDIT_COLLECTION);
         }
     }
 
     pub fn emit(&self, event: QueryAuditEvent) {
+        if !self.has_rules() {
+            return;
+        }
         let cfg = self.config.read();
         if !cfg.enabled || !cfg.rules.iter().any(|rule| rule.matches(&event)) {
             return;
@@ -218,5 +252,68 @@ impl QueryAuditStream {
             }),
         );
         let _ = store.insert_auto(QUERY_AUDIT_COLLECTION, entity);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn b105_query_audit_lockfree_has_rules_reflects_mutations_across_threads() {
+        let store = Arc::new(UnifiedStore::new());
+        let stream = Arc::new(QueryAuditStream::new(
+            Arc::clone(&store),
+            QueryAuditConfig::default(),
+        ));
+        assert!(!stream.is_enabled());
+        assert!(!stream.has_rules());
+
+        // Enabling infrastructure without rules flips `is_enabled` but keeps `has_rules == false`.
+        stream.enable_infrastructure();
+        assert!(stream.is_enabled());
+        assert!(!stream.has_rules());
+
+        // 8 concurrent readers observe `has_rules() == false` until `add_rule` flips it atomically.
+        let saw_rule = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let s = Arc::clone(&stream);
+            let saw = Arc::clone(&saw_rule);
+            let st = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                while !st.load(Ordering::Acquire) {
+                    if s.has_rules() {
+                        saw.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                assert!(s.has_rules(), "reader must observe active rule immediately");
+                assert!(s.is_enabled());
+            }));
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            !saw_rule.load(Ordering::Acquire),
+            "no reader may observe has_rules=true before add_rule"
+        );
+        stream.add_rule(QueryAuditRule::new().collection("orders"));
+        assert!(stream.has_rules());
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            r.join().expect("reader thread");
+        }
+
+        // Pre-configured rules start with both lock-free flags set.
+        let pre = QueryAuditStream::new(
+            store,
+            QueryAuditConfig::enabled_with_rules(vec![QueryAuditRule::new().action("select")]),
+        );
+        assert!(pre.is_enabled());
+        assert!(pre.has_rules());
     }
 }

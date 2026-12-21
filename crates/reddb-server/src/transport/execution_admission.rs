@@ -1006,9 +1006,80 @@ impl PreAuthAdmission {
     }
 }
 
+const EXEC_ACTIVE_MASK: u64 = 0x000F_FFFF;
+const EXEC_BULK_SHIFT: u32 = 20;
+const EXEC_BULK_MASK: u64 = 0x000F_FFFF;
+const EXEC_WAITING_SHIFT: u32 = 40;
+const EXEC_WAITING_ONE: u64 = 1u64 << EXEC_WAITING_SHIFT;
+
+#[cfg(target_pointer_width = "64")]
+const ADMISSION_STAT_STRIPES: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const ADMISSION_STAT_STRIPES: usize = 1;
+
+static NEXT_ADMISSION_STAT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn current_admission_stat_stripe() -> usize {
+    if ADMISSION_STAT_STRIPES == 1 {
+        0
+    } else {
+        thread_local! {
+            static STRIPE: usize = NEXT_ADMISSION_STAT_STRIPE
+                .fetch_add(1, Ordering::Relaxed)
+                & (ADMISSION_STAT_STRIPES - 1);
+        }
+        STRIPE.with(|&idx| idx)
+    }
+}
+
+#[repr(align(128))]
+struct PaddedAtomicU64(AtomicU64);
+
+impl PaddedAtomicU64 {
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+}
+
+#[repr(align(128))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+impl PaddedAtomicUsize {
+    const fn new(v: usize) -> Self {
+        Self(AtomicUsize::new(v))
+    }
+}
+
+#[repr(align(128))]
+struct AdmitStatStripe {
+    oltp_admitted: AtomicU64,
+    analytics_admitted: AtomicU64,
+}
+
+impl AdmitStatStripe {
+    const fn new() -> Self {
+        Self {
+            oltp_admitted: AtomicU64::new(0),
+            analytics_admitted: AtomicU64::new(0),
+        }
+    }
+}
+
 struct Inner {
     active_max: usize,
     queued_max: usize,
+    /// Packed `(waiting: u24 << 40) | (bulk_active: u20 << 20) | (active: u20)`
+    /// on a dedicated 128-byte cache line for lock-free uncontended
+    /// `try_acquire_classified` and `ExecutionPermit::drop` (`B-105`).
+    fast_state: PaddedAtomicU64,
+    /// Lock-free mirror of `state.reserve_policy.effective_bulk_limit(active_max)`,
+    /// updated under `state.lock()` on every policy change (`B-84b` / `B-105`).
+    effective_bulk_limit: PaddedAtomicUsize,
+    /// Thread-striped immediate-admission counters eliminating cross-core MESI
+    /// bouncing on uncontended point-read bursts (`B-105`). Heap-boxed so
+    /// `ExecutionAdmission::new` keeps a tiny debug stack frame.
+    admit_stripes: Box<[AdmitStatStripe]>,
     txn_gate: TransactionAdmissionGate,
     pre_auth: PreAuthAdmission,
     state: Mutex<State>,
@@ -1045,8 +1116,6 @@ impl ClassCounters {
 
 #[derive(Default)]
 struct State {
-    active: usize,
-    bulk_active: usize,
     bulk_waiting: usize,
     next_id: u64,
     waiting: VecDeque<Waiter>,
@@ -1075,6 +1144,7 @@ pub(crate) struct ExecutionPermit {
     admission: ExecutionAdmission,
     latency: bool,
     blocking: bool,
+    #[cfg(test)]
     scheduled_at: Instant,
     wait: Duration,
 }
@@ -1101,11 +1171,36 @@ impl ExecutionPermit {
 
 impl Drop for ExecutionPermit {
     fn drop(&mut self) {
-        let mut state = self.admission.inner.state.lock();
-        state.active -= 1;
-        if !self.latency {
-            state.bulk_active -= 1;
+        let delta = ExecutionAdmission::permit_delta(self.latency);
+        if !self.blocking {
+            loop {
+                let cur = self.admission.inner.fast_state.0.load(Ordering::Acquire);
+                if (cur >> EXEC_WAITING_SHIFT) != 0 {
+                    break;
+                }
+                debug_assert!((cur & EXEC_ACTIVE_MASK) > 0);
+                debug_assert!(self.latency || ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) > 0);
+                if self
+                    .admission
+                    .inner
+                    .fast_state
+                    .0
+                    .compare_exchange_weak(cur, cur - delta, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
         }
+        let mut state = self.admission.inner.state.lock();
+        let prev = self
+            .admission
+            .inner
+            .fast_state
+            .0
+            .fetch_sub(delta, Ordering::AcqRel);
+        debug_assert!((prev & EXEC_ACTIVE_MASK) > 0);
+        debug_assert!(self.latency || ((prev >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) > 0);
         if self.blocking {
             state.picking += 1;
         }
@@ -1130,6 +1225,11 @@ impl Registration {
             return false;
         };
         let removed = state.remove(index);
+        self.admission
+            .inner
+            .fast_state
+            .0
+            .fetch_sub(EXEC_WAITING_ONE, Ordering::AcqRel);
         if removed.latency {
             state.oltp_counters.cancelled_total =
                 state.oltp_counters.cancelled_total.saturating_add(1);
@@ -1194,10 +1294,21 @@ impl ExecutionAdmission {
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let active = plan.io_execution_workers.max(1);
         let queued = plan.http_max_handlers.saturating_sub(active);
+        assert!(
+            active <= EXEC_ACTIVE_MASK as usize,
+            "execution admission active_max exceeds packed fast-state width"
+        );
+        let initial_bulk_limit = AnalyticsReservePolicy::disabled().effective_bulk_limit(active);
         Self {
             inner: Arc::new(Inner {
                 active_max: active,
                 queued_max: queued,
+                fast_state: PaddedAtomicU64::new(0),
+                effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
+                admit_stripes: (0..ADMISSION_STAT_STRIPES)
+                    .map(|_| AdmitStatStripe::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
                 txn_gate: TransactionAdmissionGate::from_tuning_plan(plan),
                 pre_auth: PreAuthAdmission::from_tuning_plan(plan),
                 state: Mutex::default(),
@@ -1211,14 +1322,26 @@ impl ExecutionAdmission {
             active_max > 0,
             "execution admission active_max must be positive"
         );
+        assert!(
+            active_max <= EXEC_ACTIVE_MASK as usize,
+            "execution admission active_max exceeds packed fast-state width"
+        );
         let txn_active = active_max.max(8);
         let txn_queued = queued_max.max(txn_active.saturating_mul(2));
         let pre_auth_active = active_max.clamp(4, 64);
         let pre_auth_queued = queued_max.max(pre_auth_active.saturating_mul(2));
+        let initial_bulk_limit =
+            AnalyticsReservePolicy::disabled().effective_bulk_limit(active_max);
         Self {
             inner: Arc::new(Inner {
                 active_max,
                 queued_max,
+                fast_state: PaddedAtomicU64::new(0),
+                effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
+                admit_stripes: (0..ADMISSION_STAT_STRIPES)
+                    .map(|_| AdmitStatStripe::new())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
                 txn_gate: TransactionAdmissionGate::new(txn_active, txn_queued, 4),
                 pre_auth: PreAuthAdmission::new(pre_auth_active, pre_auth_queued),
                 state: Mutex::default(),
@@ -1560,12 +1683,45 @@ impl ExecutionAdmission {
         }
     }
 
+    #[inline]
+    const fn permit_delta(latency: bool) -> u64 {
+        1u64 + if latency { 0 } else { 1u64 << EXEC_BULK_SHIFT }
+    }
+
+    #[inline]
+    fn load_counts(&self) -> (usize, usize) {
+        let cur = self.inner.fast_state.0.load(Ordering::Acquire);
+        let active = (cur & EXEC_ACTIVE_MASK) as usize;
+        let bulk_active = ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) as usize;
+        (active, bulk_active)
+    }
+
+    #[inline]
+    fn record_fast_admitted(&self, latency: bool) {
+        let stripe = &self.inner.admit_stripes[current_admission_stat_stripe()];
+        if latency {
+            stripe.oltp_admitted.fetch_add(1, Ordering::Relaxed);
+        } else {
+            stripe.analytics_admitted.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn sum_fast_admitted(&self) -> (u64, u64) {
+        let mut oltp = 0u64;
+        let mut analytics = 0u64;
+        for stripe in &self.inner.admit_stripes {
+            oltp = oltp.saturating_add(stripe.oltp_admitted.load(Ordering::Relaxed));
+            analytics = analytics.saturating_add(stripe.analytics_admitted.load(Ordering::Relaxed));
+        }
+        (oltp, analytics)
+    }
+
     pub(crate) fn active_max(&self) -> usize {
         self.inner.active_max
     }
 
     pub(crate) fn active(&self) -> usize {
-        self.inner.state.lock().active
+        (self.inner.fast_state.0.load(Ordering::Acquire) & EXEC_ACTIVE_MASK) as usize
     }
 
     pub(crate) fn queued_max(&self) -> usize {
@@ -1573,7 +1729,8 @@ impl ExecutionAdmission {
     }
 
     pub(crate) fn queued(&self) -> usize {
-        self.inner.state.lock().waiting.len().min(self.queued_max())
+        ((self.inner.fast_state.0.load(Ordering::Acquire) >> EXEC_WAITING_SHIFT) as usize)
+            .min(self.queued_max())
     }
 
     /// Return the current opt-in analytics concurrency reserve policy.
@@ -1584,8 +1741,7 @@ impl ExecutionAdmission {
     /// Return the current effective upper bound on concurrent analytics/bulk executions.
     #[cfg(test)]
     pub(crate) fn effective_analytics_max(&self) -> usize {
-        let state = self.inner.state.lock();
-        self.bulk_limit_locked(&state)
+        self.inner.effective_bulk_limit.0.load(Ordering::Acquire)
     }
 
     /// Reconfigure the opt-in analytics reserve policy live, waking queued
@@ -1597,6 +1753,10 @@ impl ExecutionAdmission {
         policy.validate_for_active_max(self.active_max())?;
         let mut state = self.inner.state.lock();
         state.reserve_policy = policy;
+        self.inner
+            .effective_bulk_limit
+            .0
+            .store(policy.effective_bulk_limit(self.active_max()), Ordering::Release);
         self.progress(state);
         Ok(())
     }
@@ -1610,6 +1770,10 @@ impl ExecutionAdmission {
         };
         next.validate_for_active_max(self.active_max())?;
         state.reserve_policy = next;
+        self.inner
+            .effective_bulk_limit
+            .0
+            .store(next.effective_bulk_limit(self.active_max()), Ordering::Release);
         self.progress(state);
         Ok(())
     }
@@ -1623,6 +1787,10 @@ impl ExecutionAdmission {
         };
         next.validate_for_active_max(self.active_max())?;
         state.reserve_policy = next;
+        self.inner
+            .effective_bulk_limit
+            .0
+            .store(next.effective_bulk_limit(self.active_max()), Ordering::Release);
         self.progress(state);
         Ok(())
     }
@@ -1631,7 +1799,9 @@ impl ExecutionAdmission {
     /// admission telemetry (`B-84b`).
     pub(crate) fn metrics_snapshot(&self) -> ExecutionAdmissionMetricsSnapshot {
         let state = self.inner.state.lock();
-        let oltp_active = state.active.saturating_sub(state.bulk_active);
+        let (active, bulk_active) = self.load_counts();
+        let (fast_oltp, fast_analytics) = self.sum_fast_admitted();
+        let oltp_active = active.saturating_sub(bulk_active);
         let oltp_queued = state.waiting.len().saturating_sub(state.bulk_waiting);
         ExecutionAdmissionMetricsSnapshot {
             active_max: self.active_max(),
@@ -1641,7 +1811,7 @@ impl ExecutionAdmission {
             oltp: AdmissionClassMetrics {
                 active: oltp_active,
                 queued: oltp_queued,
-                admitted_total: state.oltp_counters.admitted_total,
+                admitted_total: state.oltp_counters.admitted_total.saturating_add(fast_oltp),
                 queued_total: state.oltp_counters.queued_total,
                 rejected_total: state.oltp_counters.rejected_total,
                 cancelled_total: state.oltp_counters.cancelled_total,
@@ -1649,9 +1819,12 @@ impl ExecutionAdmission {
                 wait_us_max: state.oltp_counters.wait_us_max,
             },
             analytics: AdmissionClassMetrics {
-                active: state.bulk_active,
+                active: bulk_active,
                 queued: state.bulk_waiting,
-                admitted_total: state.analytics_counters.admitted_total,
+                admitted_total: state
+                    .analytics_counters
+                    .admitted_total
+                    .saturating_add(fast_analytics),
                 queued_total: state.analytics_counters.queued_total,
                 rejected_total: state.analytics_counters.rejected_total,
                 cancelled_total: state.analytics_counters.cancelled_total,
@@ -1668,6 +1841,10 @@ impl ExecutionAdmission {
         let mut state = self.inner.state.lock();
         state.oltp_counters.reset();
         state.analytics_counters.reset();
+        for stripe in &self.inner.admit_stripes {
+            stripe.oltp_admitted.store(0, Ordering::Relaxed);
+            stripe.analytics_admitted.store(0, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -1678,20 +1855,20 @@ impl ExecutionAdmission {
     // The only exception to FIFO is the OLTP slot reserve (legacy last-slot
     // reserve when default-OFF, or the configured opt-in analytics cap / OLTP
     // reserve). Within either class, never skip an older job.
-    fn next(&self, state: &State, bulk_limit: usize) -> Option<usize> {
-        if state.active >= self.active_max() || state.waiting.is_empty() {
+    fn next(&self, state: &State, active: usize, bulk_active: usize, bulk_limit: usize) -> Option<usize> {
+        if active >= self.active_max() || state.waiting.is_empty() {
             return None;
         }
         // When analytics/bulk is at or above its cap while total active slots
         // remain open for OLTP, admit the oldest waiting OLTP request directly.
-        if state.bulk_active >= bulk_limit {
+        if bulk_active >= bulk_limit {
             return state.waiting.iter().position(|w| w.latency);
         }
         // Keep the reserved query eligible when a bulk worker returns before
         // the extra thread wakes. Within either class, never skip an older job.
         if self.active_max() > 1
-            && state.bulk_active == state.active
-            && state.bulk_active + state.bulk_waiting >= bulk_limit
+            && bulk_active == active
+            && bulk_active + state.bulk_waiting >= bulk_limit
             && state.bulk_waiting < state.waiting.len()
         {
             return state.waiting.iter().position(|w| w.latency);
@@ -1699,41 +1876,108 @@ impl ExecutionAdmission {
         Some(0)
     }
 
-    fn take(
+    fn take_from_waiter(
         &self,
         state: &mut State,
         latency: bool,
         blocking: bool,
-        scheduled_at: Instant,
+        #[cfg_attr(not(test), allow(unused_variables))] scheduled_at: Instant,
         wait: Duration,
     ) -> ExecutionPermit {
-        state.active += 1;
+        // Atomically transition one waiter slot into one active permit in a
+        // single instruction so lock-free `try_acquire_classified` can never
+        // observe `waiting == 0` before `active` reflects the woken permit.
+        let delta = Self::permit_delta(latency);
+        self.inner
+            .fast_state
+            .0
+            .fetch_sub(EXEC_WAITING_ONE - delta, Ordering::AcqRel);
         if latency {
             state.oltp_counters.record_admitted(wait);
         } else {
-            state.bulk_active += 1;
             state.analytics_counters.record_admitted(wait);
         }
         ExecutionPermit {
             admission: self.clone(),
             latency,
             blocking,
+            #[cfg(test)]
             scheduled_at,
             wait,
         }
     }
 
     pub(crate) fn try_acquire_classified(&self, latency: bool) -> Option<ExecutionPermit> {
-        let now = Instant::now();
+        let active_max = self.active_max();
+        let delta = Self::permit_delta(latency);
+        let bulk_limit = self.inner.effective_bulk_limit.0.load(Ordering::Acquire);
+        loop {
+            let cur = self.inner.fast_state.0.load(Ordering::Acquire);
+            let waiting = (cur >> EXEC_WAITING_SHIFT) as usize;
+            let active = (cur & EXEC_ACTIVE_MASK) as usize;
+            let bulk_active = ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) as usize;
+            if waiting != 0 {
+                // Waiters are present: fall through to the mutex slow path so
+                // OLTP requests can still bypass analytics-only queues when
+                // reserved slots are open, preserving exact `B-84b` parity.
+                break;
+            }
+            if active >= active_max || (!latency && bulk_active >= bulk_limit) {
+                return None;
+            }
+            if self
+                .inner
+                .fast_state
+                .0
+                .compare_exchange_weak(cur, cur + delta, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.record_fast_admitted(latency);
+                return Some(ExecutionPermit {
+                    admission: self.clone(),
+                    latency,
+                    blocking: false,
+                    #[cfg(test)]
+                    scheduled_at: Instant::now(),
+                    wait: Duration::ZERO,
+                });
+            }
+        }
+
         let mut state = self.inner.state.lock();
         let bulk_limit = self.bulk_limit_locked(&state);
-        if state.active >= self.active_max()
-            || (!latency && state.bulk_active >= bulk_limit)
-            || self.next(&state, bulk_limit).is_some()
-        {
-            return None;
+        loop {
+            let cur = self.inner.fast_state.0.load(Ordering::Acquire);
+            let active = (cur & EXEC_ACTIVE_MASK) as usize;
+            let bulk_active = ((cur >> EXEC_BULK_SHIFT) & EXEC_BULK_MASK) as usize;
+            if active >= active_max
+                || (!latency && bulk_active >= bulk_limit)
+                || self.next(&state, active, bulk_active, bulk_limit).is_some()
+            {
+                return None;
+            }
+            if self
+                .inner
+                .fast_state
+                .0
+                .compare_exchange_weak(cur, cur + delta, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if latency {
+                    state.oltp_counters.record_admitted(Duration::ZERO);
+                } else {
+                    state.analytics_counters.record_admitted(Duration::ZERO);
+                }
+                return Some(ExecutionPermit {
+                    admission: self.clone(),
+                    latency,
+                    blocking: false,
+                    #[cfg(test)]
+                    scheduled_at: Instant::now(),
+                    wait: Duration::ZERO,
+                });
+            }
         }
-        Some(self.take(&mut state, latency, false, now, Duration::ZERO))
     }
 
     pub(crate) async fn acquire(&self) -> Result<ExecutionPermit, ExecutionAdmissionError> {
@@ -1775,14 +2019,27 @@ impl ExecutionAdmission {
     ) -> Result<Registration, ExecutionAdmissionError> {
         let started = Instant::now();
         let mut state = self.inner.state.lock();
+        // Publish our waiter bit BEFORE checking `active` / `bulk_active` so
+        // concurrent lock-free drops observe `waiting > 0` and serialize on
+        // `state.lock()`, eliminating lost wakeups, and concurrent lock-free
+        // acquires cannot sneak past our capacity check.
+        self.inner
+            .fast_state
+            .0
+            .fetch_add(EXEC_WAITING_ONE, Ordering::AcqRel);
+        let (active, bulk_active) = self.load_counts();
         let bulk_limit = self.bulk_limit_locked(&state);
         // Include jobs whose thread has not started, even when the operator
         // has configured zero overflow slots. They are not active calls.
-        if state.active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
+        if active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
             || (!latency
-                && state.bulk_active + state.bulk_waiting
+                && bulk_active + state.bulk_waiting
                     >= bulk_limit.saturating_add(self.queued_max()))
         {
+            self.inner
+                .fast_state
+                .0
+                .fetch_sub(EXEC_WAITING_ONE, Ordering::AcqRel);
             if latency {
                 state.oltp_counters.rejected_total =
                     state.oltp_counters.rejected_total.saturating_add(1);
@@ -1819,7 +2076,8 @@ impl ExecutionAdmission {
     fn progress<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, State>) {
         loop {
             let bulk_limit = self.bulk_limit_locked(&state);
-            let Some(index) = self.next(&state, bulk_limit) else {
+            let (active, bulk_active) = self.load_counts();
+            let Some(index) = self.next(&state, active, bulk_active, bulk_limit) else {
                 return;
             };
             if let Target::Blocking(pool, ..) = &state.waiting[index].target {
@@ -1837,7 +2095,7 @@ impl ExecutionAdmission {
                 unreachable!()
             };
             let wait = waiter.started.elapsed();
-            let permit = self.take(&mut state, waiter.latency, false, waiter.started, wait);
+            let permit = self.take_from_waiter(&mut state, waiter.latency, false, waiter.started, wait);
             drop(state);
             let _ = tx.send(permit);
             state = self.inner.state.lock();
@@ -1849,7 +2107,8 @@ impl ExecutionAdmission {
             let mut state = self.inner.state.lock();
             state.picking -= 1;
             let bulk_limit = self.bulk_limit_locked(&state);
-            let Some(index) = self.next(&state, bulk_limit) else {
+            let (active, bulk_active) = self.load_counts();
+            let Some(index) = self.next(&state, active, bulk_active, bulk_limit) else {
                 return;
             };
             if !matches!(state.waiting[index].target, Target::Blocking(..)) {
@@ -1861,7 +2120,7 @@ impl ExecutionAdmission {
                 unreachable!()
             };
             let wait = waiter.started.elapsed();
-            let permit = self.take(&mut state, waiter.latency, true, waiter.started, wait);
+            let permit = self.take_from_waiter(&mut state, waiter.latency, true, waiter.started, wait);
             self.progress(state);
             // Isolate unwinding jobs as spawn_blocking does. The permit's
             // destructor makes this worker available for the next iteration.
@@ -2814,5 +3073,116 @@ mod tests {
                 AnalyticsReservePolicy::disabled()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn b105_execution_admission_lockfree_fast_path_reserve_and_reconfig_parity() {
+        let gate = ExecutionAdmission::new(8, 32);
+        gate.set_analytics_reserve_policy(AnalyticsReservePolicy {
+            analytics_max_concurrency: 3,
+            oltp_reserved_slots: 2,
+        })
+        .expect("set reserve policy");
+        assert_eq!(gate.effective_analytics_max(), 3);
+
+        // 1. 8-thread lock-free contention stress verifying strict active/analytics bounds
+        //    and exact striped admitted_total parity.
+        let live_total = Arc::new(AtomicUsize::new(0));
+        let max_total = Arc::new(AtomicUsize::new(0));
+        let live_analytics = Arc::new(AtomicUsize::new(0));
+        let max_analytics = Arc::new(AtomicUsize::new(0));
+        let oltp_ok = Arc::new(AtomicU64::new(0));
+        let analytics_ok = Arc::new(AtomicU64::new(0));
+        let start_barrier = Arc::new(std::sync::Barrier::new(8));
+
+        let mut workers = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let g = gate.clone();
+            let lt = Arc::clone(&live_total);
+            let mt = Arc::clone(&max_total);
+            let la = Arc::clone(&live_analytics);
+            let ma = Arc::clone(&max_analytics);
+            let oo = Arc::clone(&oltp_ok);
+            let ao = Arc::clone(&analytics_ok);
+            let bar = Arc::clone(&start_barrier);
+            workers.push(std::thread::spawn(move || {
+                bar.wait();
+                for iter in 0..2_000usize {
+                    let is_oltp = ((tid + iter) % 3) != 0;
+                    if let Some(permit) = g.try_acquire_classified(is_oltp) {
+                        let cur_t = lt.fetch_add(1, Ordering::AcqRel) + 1;
+                        mt.fetch_max(cur_t, Ordering::Relaxed);
+                        if is_oltp {
+                            oo.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let cur_a = la.fetch_add(1, Ordering::AcqRel) + 1;
+                            ma.fetch_max(cur_a, Ordering::Relaxed);
+                            ao.fetch_add(1, Ordering::Relaxed);
+                            la.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        lt.fetch_sub(1, Ordering::AcqRel);
+                        drop(permit);
+                    }
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("b105 admission worker");
+        }
+
+        assert!(max_total.load(Ordering::Acquire) <= 8);
+        assert!(max_analytics.load(Ordering::Acquire) <= 3);
+        assert_eq!(gate.active(), 0);
+        assert_eq!(gate.queued(), 0);
+        let snap = gate.metrics_snapshot();
+        assert_eq!(snap.oltp.active, 0);
+        assert_eq!(snap.analytics.active, 0);
+        assert_eq!(snap.oltp.admitted_total, oltp_ok.load(Ordering::Acquire));
+        assert_eq!(
+            snap.analytics.admitted_total,
+            analytics_ok.load(Ordering::Acquire)
+        );
+
+        // 2. Analytics cap saturation + OLTP fast-path bypass + live policy expansion wakeup.
+        let a1 = gate.try_acquire_classified(false).expect("a1");
+        let a2 = gate.try_acquire_classified(false).expect("a2");
+        let a3 = gate.try_acquire_classified(false).expect("a3");
+        assert!(
+            gate.try_acquire_classified(false).is_none(),
+            "analytics cap=3 must reject 4th immediate analytics acquire"
+        );
+
+        let g_wait = gate.clone();
+        let queued_analytics = tokio::spawn(async move { g_wait.acquire_classified(false).await });
+        for _ in 0..200 {
+            if gate.queued() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(gate.queued(), 1);
+
+        // Even while an analytics waiter is queued, OLTP must still admit immediately
+        // into the reserved slots without blocking behind analytics.
+        let o1 = gate
+            .try_acquire_classified(true)
+            .expect("OLTP must bypass analytics-only queue");
+        assert_eq!(gate.active(), 4);
+        assert_eq!(gate.queued(), 1);
+        drop(o1);
+
+        // Expanding analytics cap live from 3 -> 4 must immediately wake the queued waiter.
+        gate.set_analytics_max_concurrency(4)
+            .expect("expand analytics cap live");
+        let a4 = tokio::time::timeout(Duration::from_secs(2), queued_analytics)
+            .await
+            .expect("queued analytics woke on live cap expansion")
+            .expect("task join")
+            .expect("permit ok");
+        assert_eq!(gate.queued(), 0);
+        assert_eq!(gate.active(), 4);
+        drop((a1, a2, a3, a4));
+        assert_eq!(gate.active(), 0);
+        assert_eq!(gate.queued(), 0);
     }
 }
