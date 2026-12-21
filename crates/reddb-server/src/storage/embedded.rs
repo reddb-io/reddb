@@ -200,12 +200,21 @@ impl Drop for EmbeddedSnapshotFence {
     }
 }
 
+#[derive(Default)]
+struct EmbeddedWalOverflowState {
+    last_overflow_at: Option<Instant>,
+    recent_streak: u32,
+    last_wal_region_bytes: u64,
+}
+
 pub(crate) struct EmbeddedCommitSession {
     inner: reddb_file::embedded::EmbeddedGroupCommitSession,
     path: PathBuf,
     live_mode: AtomicU8,
     wal_flush_count: Arc<AtomicU64>,
     wal_free_bytes: Arc<AtomicU64>,
+    wal_overflow_checkpoints: AtomicU64,
+    wal_overflow_state: parking_lot::Mutex<EmbeddedWalOverflowState>,
     async_state: Arc<EmbeddedAsyncState>,
     collection_async_windows: parking_lot::RwLock<HashMap<String, u64>>,
 }
@@ -292,6 +301,32 @@ impl EmbeddedCommitSession {
 
     pub(crate) fn note_wal_free_bytes(&self, open: &EmbeddedRdbOpen) {
         update_wal_free_bytes(&self.wal_free_bytes, open);
+    }
+
+    pub(crate) fn plan_wal_overflow(&self, burst_window: Duration) -> (u32, u64) {
+        let state = self.wal_overflow_state.lock();
+        let in_burst = state
+            .last_overflow_at
+            .is_some_and(|last| last.elapsed() <= burst_window);
+        let next_streak = if in_burst {
+            state.recent_streak.saturating_add(1)
+        } else {
+            1
+        };
+        (next_streak, state.last_wal_region_bytes)
+    }
+
+    pub(crate) fn record_wal_overflow_checkpoint(&self, streak: u32, new_wal_region_bytes: u64) {
+        let mut state = self.wal_overflow_state.lock();
+        state.last_overflow_at = Some(Instant::now());
+        state.recent_streak = streak;
+        state.last_wal_region_bytes = new_wal_region_bytes;
+        self.wal_overflow_checkpoints
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn wal_overflow_checkpoint_count(&self) -> u64 {
+        self.wal_overflow_checkpoints.load(Ordering::Acquire)
     }
 
     pub(crate) fn async_buffered_count(&self) -> u64 {
@@ -539,6 +574,8 @@ impl EmbeddedRdbArtifact {
             live_mode: AtomicU8::new(EMBEDDED_MODE_UNSET),
             wal_flush_count,
             wal_free_bytes,
+            wal_overflow_checkpoints: AtomicU64::new(0),
+            wal_overflow_state: parking_lot::Mutex::new(EmbeddedWalOverflowState::default()),
             collection_async_windows: parking_lot::RwLock::new(HashMap::new()),
         }
     }

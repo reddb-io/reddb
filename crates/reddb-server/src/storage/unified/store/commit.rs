@@ -2,6 +2,75 @@ use super::*;
 use crate::api::DurabilityMode;
 use crate::storage::wal::{WalReader, WalRecord, WalWriter};
 use reddb_engine::storage::resident_file::EMBEDDED_WAL_HEADROOM_LIMIT;
+
+/// Soft dynamic WAL reservation ceiling for sustained embedded multi-row
+/// transaction bursts (`B-72b`). Keeps crash recovery replay bounded while
+/// amortizing full-database snapshots across hundreds of transactions.
+const EMBEDDED_WAL_DYNAMIC_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Back-to-back overflow burst window for stepping up embedded WAL capacity.
+const EMBEDDED_WAL_BURST_WINDOW: Duration = Duration::from_secs(5);
+/// Minimum single-commit WAL size eligible for batch-amortized growth past the
+/// 1 MiB small-write headroom limit (e.g. multi-row transactions / bulk ops).
+const EMBEDDED_WAL_BATCH_GROWTH_MIN_BYTES: u64 = 8 * 1024;
+/// Minimum multi-row batch size eligible to avoid getting trapped below 1 MiB
+/// when a ZSTD-compressed snapshot is much smaller than uncompressed WAL rows.
+const EMBEDDED_WAL_SMALL_DB_BATCH_MIN_BYTES: u64 = 2 * 1024;
+
+fn compute_embedded_wal_growth_capacity(
+    snapshot_bytes: u64,
+    encoded_len: u64,
+    resident_covers_actions: bool,
+    recent_overflow_streak: u32,
+    previous_wal_region_bytes: u64,
+    resident_memory_bytes_max: Option<u64>,
+) -> u64 {
+    let dynamic_cap = match resident_memory_bytes_max {
+        Some(limit) => {
+            let budget_cap = (limit / 32).max(EMBEDDED_WAL_HEADROOM_LIMIT);
+            EMBEDDED_WAL_DYNAMIC_MAX_BYTES.min(budget_cap)
+        }
+        None => EMBEDDED_WAL_DYNAMIC_MAX_BYTES,
+    };
+    let headroom = snapshot_bytes.min(EMBEDDED_WAL_HEADROOM_LIMIT);
+    let batch_amortized = if encoded_len >= EMBEDDED_WAL_BATCH_GROWTH_MIN_BYTES {
+        if recent_overflow_streak >= 2 {
+            // Sustained rapid burst of multi-row/large transactions: grow
+            // dynamically (up to `dynamic_cap`, 8 MiB default) so hundreds of
+            // commits amortize across ~2 overflow checkpoints instead of dozens.
+            let by_batch = encoded_len.saturating_mul(128);
+            let by_prev = previous_wal_region_bytes.saturating_mul(4);
+            by_batch.max(by_prev).min(dynamic_cap)
+        } else if resident_covers_actions && snapshot_bytes >= 2 * EMBEDDED_WAL_HEADROOM_LIMIT {
+            // Large existing store on its first wide overflow: preserve the
+            // half-snapshot amortization bound so initial growth stays proportional.
+            let target = encoded_len.saturating_mul(16).min(16 * 1024 * 1024);
+            target.min(snapshot_bytes / 2)
+        } else {
+            // Compressed snapshot is small (< 2 MiB) relative to uncompressed
+            // WAL batches: amortize ~32 similar batches (up to 2 MiB on first
+            // overflow) instead of clamping down to compressed `snapshot_bytes / 2`.
+            encoded_len
+                .saturating_mul(32)
+                .min(2 * EMBEDDED_WAL_HEADROOM_LIMIT)
+                .min(dynamic_cap)
+        }
+    } else if encoded_len >= EMBEDDED_WAL_SMALL_DB_BATCH_MIN_BYTES
+        && snapshot_bytes < EMBEDDED_WAL_HEADROOM_LIMIT
+    {
+        encoded_len
+            .saturating_mul(32)
+            .min(EMBEDDED_WAL_HEADROOM_LIMIT)
+            .min(dynamic_cap)
+    } else {
+        0
+    };
+    if resident_covers_actions {
+        headroom.max(batch_amortized)
+    } else {
+        // This batch still has to fit in the WAL after snapshot publication.
+        headroom.max(batch_amortized).max(encoded_len)
+    }
+}
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -837,15 +906,24 @@ impl StoreOwnershipRecorder {
         pages: &[u32],
         make_record: impl Fn(u64, u32) -> reddb_file::page_ownership_journal::PageOwnershipRecord,
     ) -> io::Result<()> {
-        for chunk in pages.chunks(256) {
-            let records: Vec<_> = chunk
-                .iter()
-                .map(|&id| make_record(self.epoch, id))
-                .collect();
-            self.coordinator
-                .append_durable_page_ownership_batch(&records)?;
+        if pages.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // Encode all records into one contiguous WAL payload and commit behind
+        // ONE durability barrier across Strict, WalDurableGrouped, and Async
+        // modes, avoiding both O(pages / 256) per-chunk fsyncs and background
+        // async-flusher wakeups between intermediate chunks.
+        let mut bytes = Vec::with_capacity(pages.len().saturating_mul(36));
+        for &id in pages {
+            let record = make_record(self.epoch, id);
+            // Validate before WalRecord::encode, which expects a valid frame.
+            reddb_file::page_ownership_journal::encode(record)?;
+            WalRecord::PageOwnership { record }.encode_into(&mut bytes);
+        }
+        self.coordinator
+            .ownership_last_epoch
+            .fetch_max(self.epoch, Ordering::AcqRel);
+        self.coordinator.append_durable_ownership_bytes(bytes)
     }
 }
 
@@ -2513,7 +2591,8 @@ impl StoreCommitCoordinator {
         for (idx, lane) in self.lanes.iter().enumerate() {
             let mut wal = lane.wal.lock();
             let wave = lane.queue.drain_ping_pong();
-            if !wave.is_empty() {
+            let had_wave = !wave.is_empty();
+            if had_wave {
                 if wave.start_lsn != wal.current_lsn() {
                     return Err(io::Error::other("WAL queue offset differs from writer"));
                 }
@@ -2524,7 +2603,9 @@ impl StoreCommitCoordinator {
                 }
                 lane.queue.recycle_ping_pong_buf(wave.bytes);
             }
-            wal.sync()?;
+            if had_wave || wal.current_lsn() > wal.durable_lsn() {
+                wal.sync()?;
+            }
             synced_ends[idx] = wal.current_lsn();
         }
         let synced_end = synced_ends[0];
@@ -2638,22 +2719,26 @@ impl StoreCommitCoordinator {
         }
 
         // Truncate or retain post-boundary tail frames on all secondary lanes `1..K`.
+        let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         for (idx, lane) in self.lanes.iter().enumerate().skip(1) {
             let lane_boundary = if idx < boundary.lane_count {
                 boundary.lane_ends[idx]
             } else {
-                reddb_file::WAL_FILE_HEADER_BYTES as u64
+                header_len
             };
             let mut lane_wal = lane.wal.lock();
             if lane_boundary != lane_wal.current_lsn() {
                 any_rewrite = true;
                 self.retain_secondary_lane_wal(&lane.wal_path, &mut lane_wal, lane_boundary)?;
-            } else if let Err(err) = lane_wal.truncate() {
-                drop(lane_wal);
-                let (state_lock, cond) = &*lane.state;
-                state_lock.lock().last_error = Some(format!("WAL failed; reopen required: {err}"));
-                cond.notify_all();
-                return Err(err);
+            } else if lane_wal.current_lsn() > header_len || lane_wal.durable_lsn() > header_len {
+                if let Err(err) = lane_wal.truncate() {
+                    drop(lane_wal);
+                    let (state_lock, cond) = &*lane.state;
+                    state_lock.lock().last_error =
+                        Some(format!("WAL failed; reopen required: {err}"));
+                    cond.notify_all();
+                    return Err(err);
+                }
             }
             let lane_durable = lane_wal.durable_lsn();
             let lane_current = lane_wal.current_lsn();
@@ -4814,6 +4899,12 @@ impl UnifiedStore {
             .map_or(0, |s| s.async_buffered_count())
     }
 
+    pub(crate) fn embedded_wal_overflow_checkpoint_count(&self) -> u64 {
+        self.embedded_commit_session
+            .get()
+            .map_or(0, |s| s.wal_overflow_checkpoint_count())
+    }
+
     fn embedded_collection_async_window_for_actions(
         &self,
         actions: &[StoreWalAction],
@@ -5378,23 +5469,30 @@ impl UnifiedStore {
         let snap_fence = self.begin_embedded_snapshot_fence();
         let snapshot = self.to_binary_dump_bytes()?;
         let snapshot_bytes = snapshot.len() as u64;
-        let headroom = snapshot_bytes.min(EMBEDDED_WAL_HEADROOM_LIMIT);
-        let capacity = if resident_covers_actions {
-            // The snapshot commits this batch. Amortize the next full image
-            // over up to 16 similar batches, capped at 16 MiB. Half an image
-            // leaves room for the allocator to round up to a power of two.
-            let target = encoded_len.saturating_mul(16).min(16 * 1024 * 1024);
-            headroom.max(target.min(snapshot_bytes / 2))
-        } else {
-            // This batch still has to fit in the WAL after publication.
-            headroom.max(encoded_len)
-        };
+        let (overflow_streak, previous_wal_region_bytes) = self
+            .embedded_commit_session
+            .get()
+            .map_or((1, 0), |session| {
+                session.plan_wal_overflow(EMBEDDED_WAL_BURST_WINDOW)
+            });
+        let capacity = compute_embedded_wal_growth_capacity(
+            snapshot_bytes,
+            encoded_len,
+            resident_covers_actions,
+            overflow_streak,
+            previous_wal_region_bytes,
+            self.config.resident_memory_bytes_max,
+        );
         let checkpoint = crate::storage::EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(
             path, &snapshot, capacity,
         )
         .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
         snap_fence.commit_snapshot();
         if let Some(session) = self.embedded_commit_session.get() {
+            session.record_wal_overflow_checkpoint(
+                overflow_streak,
+                checkpoint.manifest.wal_region_bytes,
+            );
             session.note_wal_free_bytes(&checkpoint);
             session.note_physical_flush();
         }
@@ -5403,6 +5501,7 @@ impl UnifiedStore {
             target: "reddb::embedded_checkpoint",
             snapshot_bytes = snapshot.len(),
             wal_region_bytes = checkpoint.manifest.wal_region_bytes,
+            overflow_streak,
             resident_covers_actions,
             elapsed_us = started.elapsed().as_micros() as u64,
             "embedded WAL overflow checkpoint"
@@ -7852,6 +7951,221 @@ mod tests {
             store.get_collection("items").expect("collection").count(),
             2
         );
+    }
+
+    #[test]
+    fn b72b_embedded_wal_growth_policy_unit_controls() {
+        // Negative control 1: tiny single-row database stays compact (no bloat).
+        assert_eq!(
+            compute_embedded_wal_growth_capacity(8 * 1024, 250, true, 1, 64 * 1024, None),
+            8 * 1024
+        );
+        // Negative control 2: populated store with tiny single write keeps 1 MiB headroom.
+        assert_eq!(
+            compute_embedded_wal_growth_capacity(2 * 1024 * 1024, 56, false, 1, 64 * 1024, None,),
+            EMBEDDED_WAL_HEADROOM_LIMIT
+        );
+        // Negative control 3: small 4 KiB overwrites on a 2 MiB store stay at 1 MiB.
+        assert_eq!(
+            compute_embedded_wal_growth_capacity(
+                2 * 1024 * 1024,
+                4 * 1024,
+                true,
+                3,
+                EMBEDDED_WAL_HEADROOM_LIMIT,
+                None,
+            ),
+            EMBEDDED_WAL_HEADROOM_LIMIT
+        );
+        // Existing wide autocommit on a 3 MiB store keeps proportional 1.5 MiB -> 2 MiB initial step.
+        assert_eq!(
+            compute_embedded_wal_growth_capacity(
+                3 * 1024 * 1024,
+                307 * 1024,
+                true,
+                1,
+                64 * 1024,
+                None,
+            ),
+            3 * 1024 * 1024 / 2
+        );
+        // B-72b multi-row burst (35 KiB/txn, compressed 200 KiB snapshot):
+        // Overflow #1 jumps past compressed snapshot/2 to > 1 MiB (rounds to 2 MiB);
+        // Overflow #2 in rapid burst jumps to 8 MiB and caps cleanly at 8 MiB.
+        let first =
+            compute_embedded_wal_growth_capacity(200 * 1024, 35 * 1024, true, 1, 64 * 1024, None);
+        assert!(
+            first > EMBEDDED_WAL_HEADROOM_LIMIT && first <= 2 * EMBEDDED_WAL_HEADROOM_LIMIT,
+            "first multi-row overflow should request >1 MiB..=2 MiB, got {first}"
+        );
+        let second = compute_embedded_wal_growth_capacity(
+            400 * 1024,
+            35 * 1024,
+            true,
+            2,
+            2 * 1024 * 1024,
+            None,
+        );
+        assert_eq!(second, EMBEDDED_WAL_DYNAMIC_MAX_BYTES);
+        let capped = compute_embedded_wal_growth_capacity(
+            800 * 1024,
+            35 * 1024,
+            true,
+            5,
+            8 * 1024 * 1024,
+            None,
+        );
+        assert_eq!(capped, EMBEDDED_WAL_DYNAMIC_MAX_BYTES);
+
+        // Tight memory budgets clamp dynamic growth proportionally (edge safety).
+        assert_eq!(
+            compute_embedded_wal_growth_capacity(
+                400 * 1024,
+                35 * 1024,
+                true,
+                2,
+                2 * 1024 * 1024,
+                Some(32 * 1024 * 1024),
+            ),
+            EMBEDDED_WAL_HEADROOM_LIMIT
+        );
+        assert_eq!(
+            compute_embedded_wal_growth_capacity(
+                400 * 1024,
+                35 * 1024,
+                true,
+                2,
+                2 * 1024 * 1024,
+                Some(128 * 1024 * 1024),
+            ),
+            4 * 1024 * 1024
+        );
+        // Oversized single batch still reserves at least its own encoded length.
+        assert_eq!(
+            compute_embedded_wal_growth_capacity(
+                512 * 1024,
+                12 * 1024 * 1024,
+                false,
+                1,
+                64 * 1024,
+                None,
+            ),
+            12 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn b72b_retire_and_detach_pages_coalesce_chunks_behind_single_fsync() {
+        use crate::storage::engine::pager::PageOwnershipRecorder;
+        use reddb_file::page_ownership_journal::PageOwnershipRecord;
+
+        for mode in [
+            DurabilityMode::Strict,
+            DurabilityMode::WalDurableGrouped,
+            DurabilityMode::Async,
+        ] {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let wal_path = directory.path().join("ownership_batch.wal");
+            let coordinator = Arc::new(
+                StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
+                    .expect("open WAL"),
+            );
+            let recorder =
+                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 11).expect("begin epoch");
+            let pages: Vec<u32> = (100..1124).collect(); // 1,024 pages = 4 x 256-page chunks
+
+            let before_retire = coordinator.fsync_count();
+            recorder.retire_pages(&pages).expect("retire 1024 pages");
+            assert_eq!(
+                coordinator.fsync_count(),
+                before_retire + 1,
+                "retiring 4x256 chunks must issue ONE durability sync ({mode:?})"
+            );
+
+            let before_detach = coordinator.fsync_count();
+            recorder
+                .detach_free_pages(&pages)
+                .expect("detach 1024 pages");
+            assert_eq!(
+                coordinator.fsync_count(),
+                before_detach + 1,
+                "detaching 4x256 chunks must issue ONE durability sync ({mode:?})"
+            );
+
+            // Every single Retire and DetachFree record must already be durable on disk in FIFO order.
+            let records: Vec<_> = WalReader::open(&wal_path)
+                .expect("read WAL")
+                .iter()
+                .map(|item| item.expect("WAL record").1)
+                .collect();
+            assert_eq!(records.len(), 1 + pages.len() * 2, "{mode:?}");
+            assert_eq!(
+                records[0],
+                WalRecord::PageOwnership {
+                    record: PageOwnershipRecord::Begin { epoch: 11 }
+                }
+            );
+            for (idx, &page_id) in pages.iter().enumerate() {
+                assert_eq!(
+                    records[1 + idx],
+                    WalRecord::PageOwnership {
+                        record: PageOwnershipRecord::Retire { epoch: 11, page_id }
+                    }
+                );
+                assert_eq!(
+                    records[1 + pages.len() + idx],
+                    WalRecord::PageOwnership {
+                        record: PageOwnershipRecord::DetachFree { epoch: 11, page_id }
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b72b_truncate_through_skips_redundant_syncs_and_truncates_on_clean_lanes() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let wal_path = directory.path().join("striped.wal");
+        let coordinator = StoreCommitCoordinator::open_with_options(
+            &wal_path,
+            DurabilityMode::WalDurableGrouped,
+            GroupCommitOptions::default(),
+            4,
+            None,
+        )
+        .expect("open 4-lane WAL");
+        // Write 1 durable action on lane 0 while lanes 1..3 remain untouched and clean.
+        coordinator
+            .append_actions(&[StoreWalAction::CreateCollection {
+                name: "striped_test".into(),
+            }])
+            .expect("append lane 0");
+        let boundary = coordinator.checkpoint_boundary();
+        // Verify lanes 1..3 are already empty and synced before truncate_through.
+        for lane in &coordinator.lanes[1..] {
+            let wal = lane.wal.lock();
+            assert_eq!(wal.current_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
+            assert_eq!(wal.durable_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
+        }
+        coordinator
+            .truncate_through(boundary, true)
+            .expect("truncate across striped lanes");
+        // Verify lane 0 truncated cleanly and follow-up writes succeed across lanes.
+        assert_eq!(
+            coordinator.primary().wal.lock().current_lsn(),
+            reddb_file::WAL_FILE_HEADER_BYTES as u64
+        );
+        coordinator
+            .append_actions(&[StoreWalAction::CreateCollection {
+                name: "after_truncate".into(),
+            }])
+            .expect("follow-up append after clean-lane truncate");
+        let records: Vec<_> = WalReader::open(&wal_path)
+            .expect("read post-truncate WAL")
+            .iter()
+            .map(|item| item.expect("record").1)
+            .collect();
+        assert!(!records.is_empty());
     }
 
     /// Serialise tests that mutate `REDDB_GROUP_COMMIT_WINDOW_US`.
