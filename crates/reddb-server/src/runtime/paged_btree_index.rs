@@ -20,10 +20,205 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-// Every valid family tag is below 255. An unrepresentable key retains a
-// physical marker; the query then takes the existing authoritative scan.
-// Never silently omit oversized or unsupported values from a complete index.
+// Every valid family tag is below 254. An unrepresentable key retains a
+// physical marker (`SCAN_REQUIRED`); the query then takes the existing
+// authoritative scan. `OMITTED_MARKER` is strictly in-memory inside
+// `OverlayBtree::touched` to track live rows that lacked an indexed field so
+// covering index scans fail closed instead of silently dropping rows.
 const SCAN_REQUIRED: u8 = 255;
+const OMITTED_MARKER: u8 = 254;
+
+/// Maximum base-table rows certified by a single per-root completeness scan.
+const COVERING_CERTIFY_MAX_BASE_ROWS: u64 = 1_000_000;
+/// Maximum dirty overlay touched rows admitted for covering streaming when
+/// elastic SQL projections are enabled (big-RAM mode).
+const COVERING_OVERLAY_MAX_TOUCHED_ELASTIC: usize = 1_024;
+/// Maximum dirty overlay touched rows admitted for covering streaming under
+/// tight memory when elastic SQL projections are unavailable.
+const COVERING_OVERLAY_MAX_TOUCHED_TIGHT: usize = 4_096;
+
+/// Atomic telemetry counters for existing covering BTREE ordered aggregation (`B-71b`).
+#[derive(Debug, Default)]
+pub(crate) struct CoveringBtreeAggCounters {
+    pub(crate) hits: AtomicU64,
+    pub(crate) postings_visited: AtomicU64,
+    pub(crate) skip_disabled: AtomicU64,
+    pub(crate) skip_no_index: AtomicU64,
+    pub(crate) skip_safety_gate: AtomicU64,
+    pub(crate) skip_incomplete_coverage: AtomicU64,
+    pub(crate) skip_type_or_order: AtomicU64,
+    pub(crate) skip_cost_gate: AtomicU64,
+    pub(crate) skip_generation_race: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CoveringBtreeAggStatsSnapshot {
+    pub(crate) hits: u64,
+    pub(crate) postings_visited: u64,
+    pub(crate) skip_disabled: u64,
+    pub(crate) skip_no_index: u64,
+    pub(crate) skip_safety_gate: u64,
+    pub(crate) skip_incomplete_coverage: u64,
+    pub(crate) skip_type_or_order: u64,
+    pub(crate) skip_cost_gate: u64,
+    pub(crate) skip_generation_race: u64,
+}
+
+static COVERING_BTREE_AGG_COUNTERS: CoveringBtreeAggCounters = CoveringBtreeAggCounters {
+    hits: AtomicU64::new(0),
+    postings_visited: AtomicU64::new(0),
+    skip_disabled: AtomicU64::new(0),
+    skip_no_index: AtomicU64::new(0),
+    skip_safety_gate: AtomicU64::new(0),
+    skip_incomplete_coverage: AtomicU64::new(0),
+    skip_type_or_order: AtomicU64::new(0),
+    skip_cost_gate: AtomicU64::new(0),
+    skip_generation_race: AtomicU64::new(0),
+};
+
+static COVERING_BTREE_AGG_ENV_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DISABLE_COVERING_BTREE_AGG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_LAST_COVERING_BTREE_AGG_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_LAST_COVERING_BTREE_AGG_POSTINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_LAST_COVERING_BTREE_SKIP: std::cell::Cell<Option<CoveringBtreeSkipReason>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoveringBtreeSkipReason {
+    Disabled,
+    NoIndex,
+    SafetyGate,
+    IncompleteCoverage,
+    TypeOrOrder,
+    CostGate,
+    GenerationRace,
+}
+
+#[inline]
+pub(crate) fn covering_btree_agg_disabled() -> bool {
+    #[cfg(test)]
+    if TEST_DISABLE_COVERING_BTREE_AGG.with(std::cell::Cell::get) {
+        return true;
+    }
+    *COVERING_BTREE_AGG_ENV_DISABLED.get_or_init(|| {
+        std::env::var_os("REDDB_DISABLE_COVERING_BTREE_AGG")
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_disable_covering_btree_agg(disabled: bool) {
+    TEST_DISABLE_COVERING_BTREE_AGG.with(|slot| slot.set(disabled));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_covering_btree_agg_trace() {
+    TEST_LAST_COVERING_BTREE_AGG_HITS.with(|slot| slot.set(0));
+    TEST_LAST_COVERING_BTREE_AGG_POSTINGS.with(|slot| slot.set(0));
+    TEST_LAST_COVERING_BTREE_SKIP.with(|slot| slot.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn test_covering_btree_agg_trace() -> (u64, u64, Option<CoveringBtreeSkipReason>) {
+    (
+        TEST_LAST_COVERING_BTREE_AGG_HITS.with(std::cell::Cell::get),
+        TEST_LAST_COVERING_BTREE_AGG_POSTINGS.with(std::cell::Cell::get),
+        TEST_LAST_COVERING_BTREE_SKIP.with(std::cell::Cell::get),
+    )
+}
+
+#[inline]
+pub(crate) fn record_covering_btree_skip(reason: CoveringBtreeSkipReason) {
+    match reason {
+        CoveringBtreeSkipReason::Disabled => {
+            COVERING_BTREE_AGG_COUNTERS
+                .skip_disabled
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        CoveringBtreeSkipReason::NoIndex => {
+            COVERING_BTREE_AGG_COUNTERS
+                .skip_no_index
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        CoveringBtreeSkipReason::SafetyGate => {
+            COVERING_BTREE_AGG_COUNTERS
+                .skip_safety_gate
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        CoveringBtreeSkipReason::IncompleteCoverage => {
+            COVERING_BTREE_AGG_COUNTERS
+                .skip_incomplete_coverage
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        CoveringBtreeSkipReason::TypeOrOrder => {
+            COVERING_BTREE_AGG_COUNTERS
+                .skip_type_or_order
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        CoveringBtreeSkipReason::CostGate => {
+            COVERING_BTREE_AGG_COUNTERS
+                .skip_cost_gate
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        CoveringBtreeSkipReason::GenerationRace => {
+            COVERING_BTREE_AGG_COUNTERS
+                .skip_generation_race
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(test)]
+    TEST_LAST_COVERING_BTREE_SKIP.with(|slot| slot.set(Some(reason)));
+}
+
+#[inline]
+pub(crate) fn record_covering_btree_hit(postings_visited: u64) {
+    COVERING_BTREE_AGG_COUNTERS
+        .hits
+        .fetch_add(1, Ordering::Relaxed);
+    COVERING_BTREE_AGG_COUNTERS
+        .postings_visited
+        .fetch_add(postings_visited, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        TEST_LAST_COVERING_BTREE_AGG_HITS.with(|slot| slot.set(slot.get() + 1));
+        TEST_LAST_COVERING_BTREE_AGG_POSTINGS.with(|slot| slot.set(slot.get() + postings_visited));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn covering_btree_agg_stats() -> CoveringBtreeAggStatsSnapshot {
+    CoveringBtreeAggStatsSnapshot {
+        hits: COVERING_BTREE_AGG_COUNTERS.hits.load(Ordering::Relaxed),
+        postings_visited: COVERING_BTREE_AGG_COUNTERS
+            .postings_visited
+            .load(Ordering::Relaxed),
+        skip_disabled: COVERING_BTREE_AGG_COUNTERS
+            .skip_disabled
+            .load(Ordering::Relaxed),
+        skip_no_index: COVERING_BTREE_AGG_COUNTERS
+            .skip_no_index
+            .load(Ordering::Relaxed),
+        skip_safety_gate: COVERING_BTREE_AGG_COUNTERS
+            .skip_safety_gate
+            .load(Ordering::Relaxed),
+        skip_incomplete_coverage: COVERING_BTREE_AGG_COUNTERS
+            .skip_incomplete_coverage
+            .load(Ordering::Relaxed),
+        skip_type_or_order: COVERING_BTREE_AGG_COUNTERS
+            .skip_type_or_order
+            .load(Ordering::Relaxed),
+        skip_cost_gate: COVERING_BTREE_AGG_COUNTERS
+            .skip_cost_gate
+            .load(Ordering::Relaxed),
+        skip_generation_race: COVERING_BTREE_AGG_COUNTERS
+            .skip_generation_race
+            .load(Ordering::Relaxed),
+    }
+}
 
 struct BtreeProjection {
     uuid_columns: Arc<[String]>,
@@ -151,6 +346,10 @@ pub(super) struct RuntimeBtreeIndex {
     /// published. A range read without the publication lock checks it around
     /// its reads of the tree and the overlay: unchanged, they belong together.
     generation: AtomicU64,
+    /// Cached Pigeonhole base-completeness certificate `(index_root, data_root, complete)`
+    /// proving that 100% of entities in the immutable published `data_root` emitted
+    /// a valid non-`SCAN_REQUIRED` posting in `index_root` (`B-71b`).
+    certified_complete_root: parking_lot::RwLock<Option<(u32, u32, bool)>>,
 }
 
 /// Attempts of a range read without the publication lock before it takes it.
@@ -173,6 +372,10 @@ struct OverlayBtree {
     last_broad_range: AtomicU64,
     postings: BTreeMap<Vec<u8>, BTreeSet<EntityId>>,
     scan_required: BTreeSet<EntityId>,
+    /// Live dirty rows whose projection returned `Ok(None)` (missing an indexed
+    /// column). Tracked strictly in memory so covering index scans fail closed
+    /// instead of silently dropping rows lacking a column.
+    omitted_rows: BTreeSet<EntityId>,
     revision: u64,
     touched: std::collections::HashMap<EntityId, (u64, Option<Vec<u8>>)>,
     /// Bytes held, kept current by every change: memory accounting asks on
@@ -224,6 +427,15 @@ impl OverlayBtree {
         self.release_touch(entity_id, previous.as_deref());
     }
 
+    fn mark_omitted(&mut self, entity_id: EntityId) {
+        self.remove_current(entity_id);
+        if self.omitted_rows.insert(entity_id) {
+            self.bytes += OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES;
+        }
+        self.bytes += 1;
+        self.touch(entity_id, Some(vec![OMITTED_MARKER]));
+    }
+
     fn release_touch(&mut self, entity_id: EntityId, previous: Option<&[u8]>) {
         self.release(OVERLAY_ROW_BYTES + OVERLAY_REVISION_BYTES);
         let Some(key) = previous else {
@@ -232,6 +444,12 @@ impl OverlayBtree {
         self.release(key.len());
         if key == [SCAN_REQUIRED] {
             if self.scan_required.remove(&entity_id) {
+                self.release(OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES);
+            }
+            return;
+        }
+        if key == [OMITTED_MARKER] {
+            if self.omitted_rows.remove(&entity_id) {
                 self.release(OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES);
             }
             return;
@@ -323,8 +541,10 @@ impl OverlayBtree {
                 key.as_ref().map_or(0, Vec::len) + OVERLAY_ROW_BYTES + OVERLAY_REVISION_BYTES
             })
             .sum::<usize>();
-        (postings + touched + self.scan_required.len() * (OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES))
-            as u64
+        (postings
+            + touched
+            + (self.scan_required.len() + self.omitted_rows.len())
+                * (OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES)) as u64
     }
 }
 
@@ -590,6 +810,17 @@ fn for_each_merged_posting(
     }
     let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
     let mut cursor = index.ordered_range(lower, upper)?;
+    // Clean post-checkpoint / post-reopen fast path: zero overlay merge and
+    // zero per-posting `Vec` allocation — consume borrowed scratch before advancing.
+    if overlay.touched.is_empty() && overlay.postings.is_empty() {
+        while let Some((length, entity_id)) = cursor.next_posting(&mut posting)? {
+            if !visit(&posting[..length], entity_id)? {
+                return Ok(());
+            }
+        }
+        return Ok(());
+    }
+    let has_touched = !overlay.touched.is_empty();
     let mut physical = cursor.next_posting(&mut posting)?;
     let mut live = overlay
         .postings
@@ -608,20 +839,22 @@ fn for_each_merged_posting(
             (None, Some(_)) => false,
             (None, None) => return Ok(()),
         };
-        let go_on = if take_physical {
+        if take_physical {
             let (length, entity_id) = physical.expect("physical posting is present");
-            let key = posting[..length].to_vec();
-            physical = cursor.next_posting(&mut posting)?;
-            if overlay.touched.contains_key(&entity_id) {
-                continue;
+            // Consume-before-advance (`B-71b`): borrow `&posting[..length]` directly
+            // without allocating a per-posting `Vec`, and stop immediately if `visit`
+            // returns `false` without executing one extra cursor advance.
+            if (!has_touched || !overlay.touched.contains_key(&entity_id))
+                && !visit(&posting[..length], entity_id)?
+            {
+                return Ok(());
             }
-            visit(&key, entity_id)?
+            physical = cursor.next_posting(&mut posting)?;
         } else {
             let (key, entity_id) = live.next().expect("live posting is present");
-            visit(key, entity_id)?
-        };
-        if !go_on {
-            return Ok(());
+            if !visit(key, entity_id)? {
+                return Ok(());
+            }
         }
     }
 }
@@ -1206,6 +1439,7 @@ impl RuntimeBtreeIndex {
             .project_fields(fields)
             .map_err(|error| error.to_string())?
         else {
+            self.overlay.write().mark_omitted(entity_id);
             return Ok(());
         };
         self.overlay.write().insert(key, entity_id);
@@ -1231,12 +1465,17 @@ impl RuntimeBtreeIndex {
         let mut slots = Vec::with_capacity(self.projection.columns.len());
         for column in &self.projection.columns {
             let Some(pos) = schema.iter().position(|s| s == column) else {
-                // Missing column yields `project_fields -> Ok(None)`: nothing to insert.
+                // Missing column yields `project_fields -> Ok(None)`: record omitted
+                // live rows so covering scans fail closed instead of dropping them.
+                let mut overlay = self.overlay.write();
+                for &entity_id in ids {
+                    overlay.mark_omitted(entity_id);
+                }
                 return Ok(true);
             };
             slots.push(pos);
         }
-        let mut encoded: Vec<(EntityId, Vec<u8>)> = Vec::with_capacity(ids.len());
+        let mut encoded: Vec<(EntityId, Option<Vec<u8>>)> = Vec::with_capacity(ids.len());
         let mut output = [0u8; SECONDARY_KEY_BYTES_MAX];
         for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
             let mut length = 0usize;
@@ -1266,18 +1505,22 @@ impl RuntimeBtreeIndex {
                 }
             }
             if !complete {
+                encoded.push((entity_id, None));
                 continue;
             }
             if scan_required {
-                encoded.push((entity_id, vec![SCAN_REQUIRED]));
+                encoded.push((entity_id, Some(vec![SCAN_REQUIRED])));
             } else {
-                encoded.push((entity_id, output[..length].to_vec()));
+                encoded.push((entity_id, Some(output[..length].to_vec())));
             }
         }
         if !encoded.is_empty() {
             let mut overlay = self.overlay.write();
             for (entity_id, key) in encoded {
-                overlay.insert(key, entity_id);
+                match key {
+                    Some(key) => overlay.insert(key, entity_id),
+                    None => overlay.mark_omitted(entity_id),
+                }
             }
         }
         Ok(true)
@@ -1324,7 +1567,7 @@ impl RuntimeBtreeIndex {
         if let Some(key) = new_key {
             overlay.insert(key, entity_id);
         } else {
-            overlay.remove(entity_id);
+            overlay.mark_omitted(entity_id);
         }
         Ok(())
     }
@@ -1951,6 +2194,7 @@ impl RuntimeBtreeIndex {
                     .map(move |entity_id| (key.as_slice(), entity_id))
             })
             .peekable();
+        let has_touched = !overlay.touched.is_empty();
         loop {
             let take_physical = match (physical, live.peek()) {
                 (Some((length, _)), Some((live_key, _))) => posting[..length] <= **live_key,
@@ -1961,7 +2205,7 @@ impl RuntimeBtreeIndex {
             let entity_id = if take_physical {
                 let (_, entity_id) = physical.expect("physical candidate is present");
                 physical = cursor.next_posting(&mut posting)?;
-                if overlay.touched.contains_key(&entity_id) {
+                if has_touched && overlay.touched.contains_key(&entity_id) {
                     continue;
                 }
                 entity_id
@@ -2843,6 +3087,1088 @@ impl IndexStore {
     }
 }
 
+/// Maximum numeric aggregate slots supported by covering BTREE ordered
+/// aggregation (matches `INLINE_NUMERIC_SLOTS` in `aggregate.rs`).
+pub(crate) const COVERING_BTREE_MAX_AGG_SLOTS: usize = 4;
+
+/// Aggregated group emitted by an existing covering BTREE ordered scan (`B-71b`).
+pub(crate) struct CoveringBtreeGroupAgg {
+    pub(crate) key: Value,
+    pub(crate) rows: u64,
+    pub(crate) sums: [Value; COVERING_BTREE_MAX_AGG_SLOTS],
+    pub(crate) avgs: [Value; COVERING_BTREE_MAX_AGG_SLOTS],
+}
+
+pub(crate) struct CoveringBtreeAggRequest<'a> {
+    pub(crate) table: &'a str,
+    pub(crate) group_col: &'a str,
+    pub(crate) agg_cols: &'a [&'a str],
+    pub(crate) ascending: bool,
+    pub(crate) nulls_first: bool,
+    pub(crate) offset: Option<u64>,
+    pub(crate) limit: Option<u64>,
+    pub(crate) max_groups: usize,
+    pub(crate) elastic_enabled: bool,
+    pub(crate) budget_active: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CoveringNumericSlot {
+    count: u64,
+    sum_i128: i128,
+    sum_f64: f64,
+    has_float: bool,
+}
+
+impl CoveringNumericSlot {
+    #[inline]
+    fn add_int(&mut self, value: i64) {
+        self.count += 1;
+        if self.has_float {
+            self.sum_f64 += value as f64;
+        } else if let Some(next) = self.sum_i128.checked_add(i128::from(value)) {
+            self.sum_i128 = next;
+        } else {
+            self.sum_f64 = self.sum_i128 as f64 + value as f64;
+            self.has_float = true;
+        }
+    }
+
+    #[inline]
+    fn add_uint(&mut self, value: u64) {
+        self.count += 1;
+        if self.has_float {
+            self.sum_f64 += value as f64;
+        } else if let Some(next) = self.sum_i128.checked_add(i128::from(value)) {
+            self.sum_i128 = next;
+        } else {
+            self.sum_f64 = self.sum_i128 as f64 + value as f64;
+            self.has_float = true;
+        }
+    }
+
+    #[inline]
+    fn add_float(&mut self, value: f64) {
+        if !self.has_float {
+            self.sum_f64 = self.sum_i128 as f64;
+            self.has_float = true;
+        }
+        self.count += 1;
+        self.sum_f64 += value;
+    }
+
+    fn sum_value(&self) -> Value {
+        if self.count == 0 {
+            Value::Null
+        } else if self.has_float {
+            reddb_engine::query::runtime::aggregation::sum_f64_to_value(self.sum_f64)
+        } else if let Ok(n) = i64::try_from(self.sum_i128) {
+            Value::Integer(n)
+        } else {
+            Value::Float(self.sum_i128 as f64)
+        }
+    }
+
+    fn avg_value(&self) -> Value {
+        if self.count == 0 {
+            Value::Null
+        } else if self.has_float {
+            Value::Float(self.sum_f64 / self.count as f64)
+        } else {
+            Value::Float(self.sum_i128 as f64 / self.count as f64)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecodedOrderedNumeric {
+    Null,
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+}
+
+/// Decode a single-column ordered key prefix produced by `encode_ordered_key`
+/// for proven exact-equality total-order group families (`0 | 1 | 2 | 3 | 4 | 6`).
+fn decode_ordered_group_key(raw: &[u8]) -> Option<Value> {
+    let tag = *raw.first()?;
+    match tag {
+        0 => (raw.len() == 1).then_some(Value::Null),
+        1 => (raw.len() == 2).then_some(Value::Boolean(raw[1] != 0)),
+        2 => {
+            let bytes: [u8; 8] = raw.get(1..9)?.try_into().ok()?;
+            (raw.len() == 9).then_some(Value::Integer(
+                (u64::from_be_bytes(bytes) ^ (1u64 << 63)) as i64,
+            ))
+        }
+        3 => {
+            let bytes: [u8; 8] = raw.get(1..9)?.try_into().ok()?;
+            (raw.len() == 9).then_some(Value::BigInt(
+                (u64::from_be_bytes(bytes) ^ (1u64 << 63)) as i64,
+            ))
+        }
+        4 => {
+            let bytes: [u8; 8] = raw.get(1..9)?.try_into().ok()?;
+            (raw.len() == 9).then_some(Value::UnsignedInteger(u64::from_be_bytes(bytes)))
+        }
+        6 => {
+            let mut at = 1usize;
+            let mut buf = Vec::with_capacity(raw.len().saturating_sub(3));
+            loop {
+                let b = *raw.get(at)?;
+                at += 1;
+                if b == 0 {
+                    match *raw.get(at)? {
+                        0 => {
+                            at += 1;
+                            break;
+                        }
+                        255 => {
+                            at += 1;
+                            buf.push(0);
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    buf.push(b);
+                }
+            }
+            if at != raw.len() {
+                return None;
+            }
+            let text = String::from_utf8(buf).ok()?;
+            Some(Value::text(text))
+        }
+        _ => None,
+    }
+}
+
+/// Decode one ordered numeric column starting at `key[at]`, advancing `at`.
+/// Returns `None` on non-numeric / non-finite / malformed values so callers
+/// fail closed cleanly.
+fn decode_ordered_numeric_at(key: &[u8], at: &mut usize) -> Option<DecodedOrderedNumeric> {
+    let tag = *key.get(*at)?;
+    *at += 1;
+    match tag {
+        0 => Some(DecodedOrderedNumeric::Null),
+        2 | 3 => {
+            let bytes: [u8; 8] = key.get(*at..*at + 8)?.try_into().ok()?;
+            *at += 8;
+            let val = (u64::from_be_bytes(bytes) ^ (1u64 << 63)) as i64;
+            Some(DecodedOrderedNumeric::Int(val))
+        }
+        4 => {
+            let bytes: [u8; 8] = key.get(*at..*at + 8)?.try_into().ok()?;
+            *at += 8;
+            Some(DecodedOrderedNumeric::UInt(u64::from_be_bytes(bytes)))
+        }
+        5 => {
+            let bytes: [u8; 8] = key.get(*at..*at + 8)?.try_into().ok()?;
+            *at += 8;
+            let ordered = u64::from_be_bytes(bytes);
+            let bits = if ordered & (1u64 << 63) != 0 {
+                ordered ^ (1u64 << 63)
+            } else {
+                !ordered
+            };
+            let f = f64::from_bits(bits);
+            f.is_finite().then_some(DecodedOrderedNumeric::Float(f))
+        }
+        _ => None,
+    }
+}
+
+/// Decode the requested `agg_col_positions` from a complete multi-column
+/// ordered posting key starting at `group_len` (right after column 0).
+fn accumulate_covering_agg_slots(
+    key: &[u8],
+    group_len: usize,
+    agg_col_positions: &[usize],
+    max_col_pos: usize,
+    slots: &mut [CoveringNumericSlot; COVERING_BTREE_MAX_AGG_SLOTS],
+) -> Option<()> {
+    if agg_col_positions.is_empty() {
+        return Some(());
+    }
+    let mut decoded_col0: Option<DecodedOrderedNumeric> = None;
+    for (slot_idx, &pos) in agg_col_positions.iter().enumerate() {
+        if pos == 0 {
+            let val = match decoded_col0 {
+                Some(v) => v,
+                None => {
+                    let mut c0 = 0usize;
+                    let v = decode_ordered_numeric_at(key, &mut c0)?;
+                    decoded_col0 = Some(v);
+                    v
+                }
+            };
+            match val {
+                DecodedOrderedNumeric::Null => {}
+                DecodedOrderedNumeric::Int(v) => slots[slot_idx].add_int(v),
+                DecodedOrderedNumeric::UInt(v) => slots[slot_idx].add_uint(v),
+                DecodedOrderedNumeric::Float(v) => slots[slot_idx].add_float(v),
+            }
+        }
+    }
+    if max_col_pos == 0 {
+        return Some(());
+    }
+    let mut at = group_len;
+    for col_pos in 1..=max_col_pos {
+        let needed = agg_col_positions.contains(&col_pos);
+        if needed {
+            let val = decode_ordered_numeric_at(key, &mut at)?;
+            for (slot_idx, &pos) in agg_col_positions.iter().enumerate() {
+                if pos == col_pos {
+                    match val {
+                        DecodedOrderedNumeric::Null => {}
+                        DecodedOrderedNumeric::Int(v) => slots[slot_idx].add_int(v),
+                        DecodedOrderedNumeric::UInt(v) => slots[slot_idx].add_uint(v),
+                        DecodedOrderedNumeric::Float(v) => slots[slot_idx].add_float(v),
+                    }
+                }
+            }
+        } else {
+            let step = encoded_prefix_len(key.get(at..)?, 1)?;
+            at = at.checked_add(step)?;
+        }
+    }
+    Some(())
+}
+
+fn finish_covering_group(
+    key: Value,
+    rows: u64,
+    slots: &[CoveringNumericSlot; COVERING_BTREE_MAX_AGG_SLOTS],
+    agg_slot_count: usize,
+) -> CoveringBtreeGroupAgg {
+    let mut sums = [Value::Null, Value::Null, Value::Null, Value::Null];
+    let mut avgs = [Value::Null, Value::Null, Value::Null, Value::Null];
+    for i in 0..agg_slot_count {
+        sums[i] = slots[i].sum_value();
+        avgs[i] = slots[i].avg_value();
+    }
+    CoveringBtreeGroupAgg {
+        key,
+        rows,
+        sums,
+        avgs,
+    }
+}
+
+impl RuntimeBtreeIndex {
+    /// Certify once per immutable `(index_root, data_root)` pair that 100% of
+    /// live base entities in `data_root` emitted a valid non-`SCAN_REQUIRED`
+    /// posting in `index_root` (Pigeonhole Principle completeness proof).
+    ///
+    /// Clean bases (`postings == expected_base_rows`) prove completeness with
+    /// zero primary-table reads. When `postings < expected_base_rows` (e.g.
+    /// after `DELETE`/`UPDATE` + checkpoint left retired `xmax != 0` MVCC
+    /// tombstones in `data_root`), reconciles once against `backing_source` to
+    /// distinguish retired tombstones from missing-column omissions.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_base_certified_complete(
+        &self,
+        index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+        backing_source: &dyn reddb_engine::storage::collection_read::CollectionRead,
+        format_version: u32,
+        read_limit: usize,
+        snapshot_manager: &crate::storage::transaction::snapshot::SnapshotManager,
+        data_root: u32,
+        expected_base_rows: u64,
+        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+    ) -> crate::RedDBResult<bool> {
+        let index_root = index.root_page_id();
+        if let Some((cached_idx, cached_data, complete)) = *self.certified_complete_root.read() {
+            if cached_idx == index_root && cached_data == data_root {
+                return Ok(complete);
+            }
+        }
+        if expected_base_rows > COVERING_CERTIFY_MAX_BASE_ROWS {
+            return Ok(false);
+        }
+        let mut postings = 0u64;
+        let mut has_scan_required = false;
+        let mut cancelled_err: Option<crate::RedDBError> = None;
+        let scan = index.try_for_each(|key, _| {
+            if cancel.is_active() && (postings & 1023) == 0 {
+                if let Err(err) = cancel.check() {
+                    cancelled_err = Some(err);
+                    return Err(StoreError::Serialization("cancelled".into()));
+                }
+            }
+            if key.first() == Some(&SCAN_REQUIRED) {
+                has_scan_required = true;
+            }
+            postings += 1;
+            Ok(())
+        });
+        if let Some(err) = cancelled_err {
+            return Err(err);
+        }
+        scan.map_err(crate::RedDBError::from)?;
+        let complete = if has_scan_required {
+            false
+        } else if postings == expected_base_rows {
+            true
+        } else if postings < expected_base_rows {
+            let mut cursor = backing_source.cursor().map_err(crate::RedDBError::from)?;
+            let mut live_rows = 0u64;
+            let mut seen = 0u64;
+            let mut all_tombstones_committed = true;
+            while let Some(record) = cursor
+                .next_record(read_limit)
+                .map_err(crate::RedDBError::from)?
+            {
+                if cancel.is_active() && (seen & 1023) == 0 {
+                    cancel.check()?;
+                }
+                seen += 1;
+                let (entity, _) = record
+                    .decode_with_budget(format_version, read_limit)
+                    .map_err(crate::RedDBError::from)?;
+                if (entity.xmin != 0
+                    && (snapshot_manager.is_aborted(entity.xmin)
+                        || snapshot_manager.is_active(entity.xmin)))
+                    || (entity.xmax != 0
+                        && (snapshot_manager.is_aborted(entity.xmax)
+                            || snapshot_manager.is_active(entity.xmax)))
+                {
+                    all_tombstones_committed = false;
+                    break;
+                }
+                if entity.xmax == 0 {
+                    live_rows += 1;
+                }
+            }
+            all_tombstones_committed && postings == live_rows
+        } else {
+            false
+        };
+        *self.certified_complete_root.write() = Some((index_root, data_root, complete));
+        Ok(complete)
+    }
+}
+
+impl IndexStore {
+    /// Stream ordered `GROUP BY <group_col>` numeric aggregates directly from
+    /// an EXISTING covering paged BTREE index (`B-71b`) with zero automatic
+    /// index creation, full Pigeonhole base/overlay completeness proofs,
+    /// consume-before-advance cursor merging, and cost + prefix-budget gating.
+    pub(crate) fn try_covering_btree_ordered_agg(
+        &self,
+        runtime: &RedDBRuntime,
+        manager: &crate::storage::unified::SegmentManager,
+        req: &CoveringBtreeAggRequest<'_>,
+        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+    ) -> crate::RedDBResult<Option<Vec<CoveringBtreeGroupAgg>>> {
+        if covering_btree_agg_disabled() {
+            record_covering_btree_skip(CoveringBtreeSkipReason::Disabled);
+            return Ok(None);
+        }
+        if req.agg_cols.len() > COVERING_BTREE_MAX_AGG_SLOTS {
+            record_covering_btree_skip(CoveringBtreeSkipReason::TypeOrOrder);
+            return Ok(None);
+        }
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            record_covering_btree_skip(CoveringBtreeSkipReason::NoIndex);
+            return Ok(None);
+        }
+
+        // Select the narrowest EXISTING covering BTREE index whose leading
+        // column is `group_col` and that contains every requested `agg_col`.
+        // Never create indexes automatically.
+        let chosen: Option<(Arc<RuntimeBtreeIndex>, Vec<usize>)> = {
+            let guard = self.paged_btrees.read();
+            let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, Vec<usize>)> = guard
+                .values()
+                .filter(|provider| provider.collection == req.table)
+                .filter_map(|provider| {
+                    let cols = &provider.projection.columns;
+                    if cols.first().map(String::as_str) != Some(req.group_col) {
+                        return None;
+                    }
+                    if provider
+                        .projection
+                        .uuid_columns
+                        .iter()
+                        .any(|u| u == req.group_col)
+                    {
+                        return None;
+                    }
+                    let mut positions = Vec::with_capacity(req.agg_cols.len());
+                    for &agg_col in req.agg_cols {
+                        if provider
+                            .projection
+                            .uuid_columns
+                            .iter()
+                            .any(|u| u == agg_col)
+                        {
+                            return None;
+                        }
+                        let pos = cols.iter().position(|c| c == agg_col)?;
+                        positions.push(pos);
+                    }
+                    Some((Arc::clone(provider), positions))
+                })
+                .collect();
+            candidates.sort_by(|(l, _), (r, _)| {
+                l.projection
+                    .columns
+                    .len()
+                    .cmp(&r.projection.columns.len())
+                    .then_with(|| l.name.cmp(&r.name))
+            });
+            candidates.into_iter().next()
+        };
+        let Some((provider, agg_col_positions)) = chosen else {
+            record_covering_btree_skip(CoveringBtreeSkipReason::NoIndex);
+            return Ok(None);
+        };
+
+        let total_rows = manager.count();
+        let offset = req
+            .offset
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        let limit = req.limit.map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+
+        // Upfront cost gate: when elastic projections are enabled (big RAM),
+        // parallel elastic beats full-table and DESC scans (`2.42-3.59x`); only
+        // admit bounded ascending prefix scans under a tight posting budget.
+        if req.elastic_enabled && (!req.ascending || limit.is_none()) {
+            record_covering_btree_skip(CoveringBtreeSkipReason::CostGate);
+            return Ok(None);
+        }
+        let max_postings_budget: usize = if req.elastic_enabled {
+            if total_rows >= 4_096 {
+                (total_rows / 8).clamp(512, 8_192)
+            } else {
+                (total_rows / 4).max(32)
+            }
+        } else {
+            usize::MAX
+        };
+        let max_overlay_touched = if req.elastic_enabled {
+            COVERING_OVERLAY_MAX_TOUCHED_ELASTIC
+        } else {
+            COVERING_OVERLAY_MAX_TOUCHED_TIGHT
+        };
+
+        // Snapshot mutation/checkpoint generation + overlay completeness & cost.
+        if runtime.inner.transaction_state.has_active_transactions()
+            || self.indexed_mutation_active_for(req.table)
+        {
+            record_covering_btree_skip(CoveringBtreeSkipReason::SafetyGate);
+            return Ok(None);
+        }
+        let mut_gen0 = self.indexed_mutation_generation_for(req.table);
+        let gen0 = provider.generation.load(Ordering::Acquire);
+        let (rev0, mut delta_overlay) = {
+            let overlay = provider.overlay.read();
+            if !overlay.scan_required.is_empty() || !overlay.omitted_rows.is_empty() {
+                record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+                return Ok(None);
+            }
+            if overlay.touched.len() > max_overlay_touched {
+                record_covering_btree_skip(CoveringBtreeSkipReason::CostGate);
+                return Ok(None);
+            }
+            let rev = overlay.revision;
+            let cloned = if overlay.touched.is_empty() && overlay.postings.is_empty() {
+                OverlayBtree {
+                    revision: rev,
+                    ..Default::default()
+                }
+            } else {
+                OverlayBtree {
+                    revision: rev,
+                    postings: overlay.postings.clone(),
+                    touched: overlay.touched.clone(),
+                    ..Default::default()
+                }
+            };
+            (rev, cloned)
+        };
+
+        let store = runtime.db().store();
+        let Some(index) = store.secondary_index_unfenced(
+            &provider.collection,
+            &provider.name,
+            &provider.identity,
+        ) else {
+            record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+            return Ok(None);
+        };
+        let Some(data_root) = manager.backing_root_page() else {
+            record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+            return Ok(None);
+        };
+        let Some(backing_source) = manager.backing_source() else {
+            record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+            return Ok(None);
+        };
+        if !index.covers_source(backing_source.as_ref()) {
+            record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
+            return Ok(None);
+        }
+        let Some(base_rows) = manager.backing_count_at_root(data_root) else {
+            record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
+            return Ok(None);
+        };
+        if provider.generation.load(Ordering::Acquire) != gen0 {
+            record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
+            return Ok(None);
+        }
+
+        // Pigeonhole completeness proof over the immutable base generation.
+        let read_limit = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
+            .unwrap_or(usize::MAX)
+            .clamp(1, 16 * 1024 * 1024);
+        let snapshot_manager = runtime.inner.transaction_state.snapshot_manager();
+        if !provider.ensure_base_certified_complete(
+            &index,
+            backing_source.as_ref(),
+            store.format_version(),
+            read_limit,
+            &snapshot_manager,
+            data_root,
+            base_rows,
+            cancel,
+        )? {
+            record_covering_btree_skip(CoveringBtreeSkipReason::IncompleteCoverage);
+            return Ok(None);
+        }
+
+        // Reconcile dirty overlay entries against MVCC visibility so rolled-back
+        // `INSERT` postings (which stay in the secondary-index overlay until
+        // checkpoint/GC) are never counted, and any unexpected live row marked
+        // removed in `touched` fails closed cleanly. Zero work when overlay is empty.
+        if !delta_overlay.touched.is_empty() {
+            let mut drop_from_postings: Vec<(EntityId, Vec<u8>)> = Vec::new();
+            for (&entity_id, &(_rev, ref key_opt)) in &delta_overlay.touched {
+                let entity = manager
+                    .try_get(entity_id, read_limit)
+                    .map_err(crate::RedDBError::from)?;
+                let visible = entity.as_ref().is_some_and(|e| {
+                    let xmin_ok = e.xmin == 0
+                        || (!snapshot_manager.is_aborted(e.xmin)
+                            && !snapshot_manager.is_active(e.xmin));
+                    let xmax_ok = e.xmax == 0 || snapshot_manager.is_aborted(e.xmax);
+                    xmin_ok && xmax_ok
+                });
+                match key_opt {
+                    Some(key) => {
+                        if !visible {
+                            drop_from_postings.push((entity_id, key.clone()));
+                        }
+                    }
+                    None => {
+                        if visible {
+                            record_covering_btree_skip(CoveringBtreeSkipReason::SafetyGate);
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            for (entity_id, key) in drop_from_postings {
+                if let Some(ids) = delta_overlay.postings.get_mut(&key) {
+                    ids.remove(&entity_id);
+                    if ids.is_empty() {
+                        delta_overlay.postings.remove(&key);
+                    }
+                }
+                if let Some(entry) = delta_overlay.touched.get_mut(&entity_id) {
+                    entry.1 = None;
+                }
+            }
+        }
+
+        let verify_linearizable = || -> bool {
+            provider.generation.load(Ordering::Acquire) == gen0
+                && provider.overlay.read().revision == rev0
+                && self.indexed_mutation_generation_for(req.table) == mut_gen0
+                && !runtime.inner.transaction_state.has_active_transactions()
+        };
+
+        if limit == Some(0) {
+            if !verify_linearizable() {
+                record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
+                return Ok(None);
+            }
+            record_covering_btree_hit(0);
+            return Ok(Some(Vec::new()));
+        }
+
+        // Prove single homogeneous non-NULL group-key family & zero SCAN_REQUIRED
+        // across merged base + overlay in 2 O(log N) seeks.
+        let mut first_non_null_tag: Option<u8> = None;
+        for_each_merged_posting(
+            &index,
+            &delta_overlay,
+            Included(&[1u8][..]),
+            Unbounded,
+            |key, _| {
+                first_non_null_tag = key.first().copied();
+                Ok(false)
+            },
+        )
+        .map_err(crate::RedDBError::from)?;
+
+        if let Some(fam) = first_non_null_tag {
+            if !matches!(fam, 1 | 2 | 3 | 4 | 6) {
+                record_covering_btree_skip(CoveringBtreeSkipReason::TypeOrOrder);
+                return Ok(None);
+            }
+            if fam > 1 {
+                let mut has_earlier = false;
+                for_each_merged_posting(
+                    &index,
+                    &delta_overlay,
+                    Included(&[1u8][..]),
+                    Excluded(&[fam][..]),
+                    |_, _| {
+                        has_earlier = true;
+                        Ok(false)
+                    },
+                )
+                .map_err(crate::RedDBError::from)?;
+                if has_earlier {
+                    record_covering_btree_skip(CoveringBtreeSkipReason::TypeOrOrder);
+                    return Ok(None);
+                }
+            }
+            let mut has_later = false;
+            for_each_merged_posting(
+                &index,
+                &delta_overlay,
+                Included(&[fam + 1][..]),
+                Unbounded,
+                |_, _| {
+                    has_later = true;
+                    Ok(false)
+                },
+            )
+            .map_err(crate::RedDBError::from)?;
+            if has_later {
+                record_covering_btree_skip(CoveringBtreeSkipReason::TypeOrOrder);
+                return Ok(None);
+            }
+        }
+
+        let max_col_pos = agg_col_positions.iter().copied().max().unwrap_or(0);
+        let agg_slot_count = req.agg_cols.len();
+        let effective_nulls_first = if req.ascending {
+            req.nulls_first
+        } else {
+            !req.nulls_first
+        };
+        let mut postings_visited: u64 = 0;
+
+        let aggregate_null_group = |postings_visited: &mut u64| -> crate::RedDBResult<
+            Result<Option<CoveringBtreeGroupAgg>, CoveringBtreeSkipReason>,
+        > {
+            let mut rows = 0u64;
+            let mut slots = [CoveringNumericSlot::default(); COVERING_BTREE_MAX_AGG_SLOTS];
+            let mut skip_reason: Option<CoveringBtreeSkipReason> = None;
+            let mut abort_err: Option<crate::RedDBError> = None;
+            let scan = for_each_merged_posting(
+                &index,
+                &delta_overlay,
+                Included(&[0u8][..]),
+                Excluded(&[1u8][..]),
+                |key, _| {
+                    if req.budget_active {
+                        if let Err(err) = crate::runtime::function_budget::charge(1) {
+                            abort_err = Some(err);
+                            return Ok(false);
+                        }
+                    }
+                    if cancel.is_active() && (*postings_visited & 255) == 0 {
+                        if let Err(err) = cancel.check() {
+                            abort_err = Some(err);
+                            return Ok(false);
+                        }
+                    }
+                    if *postings_visited >= max_postings_budget as u64 {
+                        skip_reason = Some(CoveringBtreeSkipReason::CostGate);
+                        return Ok(false);
+                    }
+                    *postings_visited += 1;
+                    if key.first() != Some(&0) {
+                        skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                        return Ok(false);
+                    }
+                    if accumulate_covering_agg_slots(
+                        key,
+                        1,
+                        &agg_col_positions,
+                        max_col_pos,
+                        &mut slots,
+                    )
+                    .is_none()
+                    {
+                        skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                        return Ok(false);
+                    }
+                    rows += 1;
+                    Ok(true)
+                },
+            );
+            if let Some(err) = abort_err {
+                return Err(err);
+            }
+            scan.map_err(crate::RedDBError::from)?;
+            if let Some(reason) = skip_reason {
+                return Ok(Err(reason));
+            }
+            if rows == 0 {
+                Ok(Ok(None))
+            } else {
+                Ok(Ok(Some(finish_covering_group(
+                    Value::Null,
+                    rows,
+                    &slots,
+                    agg_slot_count,
+                ))))
+            }
+        };
+
+        let mut results: Vec<CoveringBtreeGroupAgg>;
+
+        if req.ascending {
+            let target_groups = limit.map(|lim| offset.saturating_add(lim));
+            let cap = limit.unwrap_or(64).min(1024);
+            results = Vec::with_capacity(cap);
+            let mut groups_seen: usize = 0;
+
+            if effective_nulls_first {
+                match aggregate_null_group(&mut postings_visited)? {
+                    Ok(Some(null_group)) => {
+                        groups_seen += 1;
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            groups_seen,
+                            req.max_groups,
+                        )?;
+                        if groups_seen > offset {
+                            results.push(null_group);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        record_covering_btree_skip(reason);
+                        return Ok(None);
+                    }
+                }
+            }
+
+            if let Some(fam) = first_non_null_tag {
+                let done_early = target_groups.is_some_and(|t| groups_seen >= t);
+                if !done_early {
+                    let mut cur_group_raw: Vec<u8> = Vec::with_capacity(32);
+                    let mut cur_rows: u64 = 0;
+                    let mut cur_slots =
+                        [CoveringNumericSlot::default(); COVERING_BTREE_MAX_AGG_SLOTS];
+                    let mut skip_reason: Option<CoveringBtreeSkipReason> = None;
+                    let mut abort_err: Option<crate::RedDBError> = None;
+                    let mut hit_target = false;
+
+                    let scan = for_each_merged_posting(
+                        &index,
+                        &delta_overlay,
+                        Included(&[fam][..]),
+                        Excluded(&[fam + 1][..]),
+                        |key, _| {
+                            if req.budget_active {
+                                if let Err(err) = crate::runtime::function_budget::charge(1) {
+                                    abort_err = Some(err);
+                                    return Ok(false);
+                                }
+                            }
+                            if cancel.is_active() && (postings_visited & 255) == 0 {
+                                if let Err(err) = cancel.check() {
+                                    abort_err = Some(err);
+                                    return Ok(false);
+                                }
+                            }
+                            if postings_visited >= max_postings_budget as u64 {
+                                skip_reason = Some(CoveringBtreeSkipReason::CostGate);
+                                return Ok(false);
+                            }
+                            postings_visited += 1;
+
+                            let Some(group_len) = encoded_prefix_len(key, 1) else {
+                                skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                                return Ok(false);
+                            };
+                            let group_slice = &key[..group_len];
+                            if cur_rows == 0 {
+                                cur_group_raw.clear();
+                                cur_group_raw.extend_from_slice(group_slice);
+                            } else if group_slice != cur_group_raw.as_slice() {
+                                if cur_group_raw.as_slice() >= group_slice {
+                                    skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                                    return Ok(false);
+                                }
+                                groups_seen += 1;
+                                if let Err(err) = crate::runtime::materialization_limit::check(
+                                    "aggregation",
+                                    groups_seen,
+                                    req.max_groups,
+                                ) {
+                                    abort_err = Some(err);
+                                    return Ok(false);
+                                }
+                                if groups_seen > offset {
+                                    let Some(decoded_key) =
+                                        decode_ordered_group_key(&cur_group_raw)
+                                    else {
+                                        skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                                        return Ok(false);
+                                    };
+                                    results.push(finish_covering_group(
+                                        decoded_key,
+                                        cur_rows,
+                                        &cur_slots,
+                                        agg_slot_count,
+                                    ));
+                                }
+                                if target_groups.is_some_and(|t| groups_seen >= t) {
+                                    hit_target = true;
+                                    cur_rows = 0;
+                                    return Ok(false);
+                                }
+                                cur_group_raw.clear();
+                                cur_group_raw.extend_from_slice(group_slice);
+                                cur_rows = 0;
+                                cur_slots =
+                                    [CoveringNumericSlot::default(); COVERING_BTREE_MAX_AGG_SLOTS];
+                            }
+
+                            if accumulate_covering_agg_slots(
+                                key,
+                                group_len,
+                                &agg_col_positions,
+                                max_col_pos,
+                                &mut cur_slots,
+                            )
+                            .is_none()
+                            {
+                                skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                                return Ok(false);
+                            }
+                            cur_rows += 1;
+                            Ok(true)
+                        },
+                    );
+                    if let Some(err) = abort_err {
+                        return Err(err);
+                    }
+                    scan.map_err(crate::RedDBError::from)?;
+                    if let Some(reason) = skip_reason {
+                        record_covering_btree_skip(reason);
+                        return Ok(None);
+                    }
+                    if !hit_target && cur_rows > 0 {
+                        groups_seen += 1;
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            groups_seen,
+                            req.max_groups,
+                        )?;
+                        if groups_seen > offset && target_groups.is_none_or(|t| groups_seen <= t) {
+                            let Some(decoded_key) = decode_ordered_group_key(&cur_group_raw) else {
+                                record_covering_btree_skip(CoveringBtreeSkipReason::TypeOrOrder);
+                                return Ok(None);
+                            };
+                            results.push(finish_covering_group(
+                                decoded_key,
+                                cur_rows,
+                                &cur_slots,
+                                agg_slot_count,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if !effective_nulls_first && target_groups.is_none_or(|t| groups_seen < t) {
+                match aggregate_null_group(&mut postings_visited)? {
+                    Ok(Some(null_group)) => {
+                        groups_seen += 1;
+                        crate::runtime::materialization_limit::check(
+                            "aggregation",
+                            groups_seen,
+                            req.max_groups,
+                        )?;
+                        if groups_seen > offset {
+                            results.push(null_group);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        record_covering_btree_skip(reason);
+                        return Ok(None);
+                    }
+                }
+            }
+        } else {
+            // DESC under tight memory: stream all groups forward in exact order
+            // (bounded by `max_groups`), reverse non-NULL groups, place optional
+            // NULL group per `effective_nulls_first`, and slice OFFSET/LIMIT.
+            let mut non_null_groups: Vec<CoveringBtreeGroupAgg> = Vec::new();
+            if let Some(fam) = first_non_null_tag {
+                let mut cur_group_raw: Vec<u8> = Vec::with_capacity(32);
+                let mut cur_rows: u64 = 0;
+                let mut cur_slots = [CoveringNumericSlot::default(); COVERING_BTREE_MAX_AGG_SLOTS];
+                let mut skip_reason: Option<CoveringBtreeSkipReason> = None;
+                let mut abort_err: Option<crate::RedDBError> = None;
+
+                let scan = for_each_merged_posting(
+                    &index,
+                    &delta_overlay,
+                    Included(&[fam][..]),
+                    Excluded(&[fam + 1][..]),
+                    |key, _| {
+                        if req.budget_active {
+                            if let Err(err) = crate::runtime::function_budget::charge(1) {
+                                abort_err = Some(err);
+                                return Ok(false);
+                            }
+                        }
+                        if cancel.is_active() && (postings_visited & 255) == 0 {
+                            if let Err(err) = cancel.check() {
+                                abort_err = Some(err);
+                                return Ok(false);
+                            }
+                        }
+                        postings_visited += 1;
+
+                        let Some(group_len) = encoded_prefix_len(key, 1) else {
+                            skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                            return Ok(false);
+                        };
+                        let group_slice = &key[..group_len];
+                        if cur_rows == 0 {
+                            cur_group_raw.clear();
+                            cur_group_raw.extend_from_slice(group_slice);
+                        } else if group_slice != cur_group_raw.as_slice() {
+                            if cur_group_raw.as_slice() >= group_slice {
+                                skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                                return Ok(false);
+                            }
+                            if let Err(err) = crate::runtime::materialization_limit::check(
+                                "aggregation",
+                                non_null_groups.len() + 1,
+                                req.max_groups,
+                            ) {
+                                abort_err = Some(err);
+                                return Ok(false);
+                            }
+                            let Some(decoded_key) = decode_ordered_group_key(&cur_group_raw) else {
+                                skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                                return Ok(false);
+                            };
+                            non_null_groups.push(finish_covering_group(
+                                decoded_key,
+                                cur_rows,
+                                &cur_slots,
+                                agg_slot_count,
+                            ));
+                            cur_group_raw.clear();
+                            cur_group_raw.extend_from_slice(group_slice);
+                            cur_rows = 0;
+                            cur_slots =
+                                [CoveringNumericSlot::default(); COVERING_BTREE_MAX_AGG_SLOTS];
+                        }
+
+                        if accumulate_covering_agg_slots(
+                            key,
+                            group_len,
+                            &agg_col_positions,
+                            max_col_pos,
+                            &mut cur_slots,
+                        )
+                        .is_none()
+                        {
+                            skip_reason = Some(CoveringBtreeSkipReason::TypeOrOrder);
+                            return Ok(false);
+                        }
+                        cur_rows += 1;
+                        Ok(true)
+                    },
+                );
+                if let Some(err) = abort_err {
+                    return Err(err);
+                }
+                scan.map_err(crate::RedDBError::from)?;
+                if let Some(reason) = skip_reason {
+                    record_covering_btree_skip(reason);
+                    return Ok(None);
+                }
+                if cur_rows > 0 {
+                    crate::runtime::materialization_limit::check(
+                        "aggregation",
+                        non_null_groups.len() + 1,
+                        req.max_groups,
+                    )?;
+                    let Some(decoded_key) = decode_ordered_group_key(&cur_group_raw) else {
+                        record_covering_btree_skip(CoveringBtreeSkipReason::TypeOrOrder);
+                        return Ok(None);
+                    };
+                    non_null_groups.push(finish_covering_group(
+                        decoded_key,
+                        cur_rows,
+                        &cur_slots,
+                        agg_slot_count,
+                    ));
+                }
+            }
+            let null_group = match aggregate_null_group(&mut postings_visited)? {
+                Ok(group) => group,
+                Err(reason) => {
+                    record_covering_btree_skip(reason);
+                    return Ok(None);
+                }
+            };
+            let total_groups = non_null_groups.len() + usize::from(null_group.is_some());
+            crate::runtime::materialization_limit::check(
+                "aggregation",
+                total_groups,
+                req.max_groups,
+            )?;
+            non_null_groups.reverse();
+            results = Vec::with_capacity(total_groups);
+            if effective_nulls_first {
+                if let Some(ng) = null_group {
+                    results.push(ng);
+                }
+                results.extend(non_null_groups);
+            } else {
+                results.extend(non_null_groups);
+                if let Some(ng) = null_group {
+                    results.push(ng);
+                }
+            }
+            let start = offset.min(results.len());
+            let remaining = results.len() - start;
+            let take = limit.unwrap_or(remaining).min(remaining);
+            results.truncate(start + take);
+            if start > 0 {
+                results.drain(0..start);
+            }
+        }
+
+        if !verify_linearizable() {
+            record_covering_btree_skip(CoveringBtreeSkipReason::GenerationRace);
+            return Ok(None);
+        }
+        record_covering_btree_hit(postings_visited);
+        Ok(Some(results))
+    }
+}
+
 impl RedDBRuntime {
     pub(super) fn prepare_paged_btree(
         &self,
@@ -2898,6 +4224,12 @@ impl RedDBRuntime {
             manager.for_each_entity(|entity| {
                 match projection.project(entity, &mut key) {
                     Ok(Some(length)) => overlay.insert(key[..length].to_vec(), entity.id),
+                    Ok(None)
+                        if entity.xmax == 0
+                            && matches!(entity.kind, EntityKind::TableRow { .. }) =>
+                    {
+                        overlay.mark_omitted(entity.id);
+                    }
                     Ok(None) => overlay.remove(entity.id),
                     Err(_) => overlay.insert(vec![SCAN_REQUIRED], entity.id),
                 }
@@ -2914,6 +4246,7 @@ impl RedDBRuntime {
                 projection,
                 overlay: parking_lot::RwLock::new(overlay),
                 generation: AtomicU64::new(0),
+                certified_complete_root: parking_lot::RwLock::new(None),
             }),
         );
         if index.columns.len() >= 2 {
@@ -2947,6 +4280,9 @@ mod tests {
 
     struct NoScan(Arc<dyn CollectionRead + Send + Sync>);
     impl CollectionRead for NoScan {
+        fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
+            self.0.as_paged_source()
+        }
         fn get_record(
             &self,
             id: EntityId,
@@ -3014,13 +4350,16 @@ mod tests {
         let manager = store.get_collection(table).expect("collection");
         let root = manager.backing_root_page().expect("root");
         let count = manager.backing_count_at_root(root).expect("count");
-        manager.install_backing(
-            Arc::new(NoScan(Arc::new(PagedCollection::new(Arc::new(
+        let inner = manager.backing_source().unwrap_or_else(|| {
+            Arc::new(PagedCollection::new(Arc::new(
                 crate::storage::engine::BTree::with_root(
                     Arc::clone(store.pager().expect("pager")),
                     root,
                 ),
-            ))))),
+            )))
+        });
+        manager.install_backing(
+            Arc::new(NoScan(inner)),
             root,
             store.format_version(),
             1024 * 1024,
@@ -5373,5 +6712,701 @@ mod tests {
             .len(),
             60
         );
+    }
+
+    fn b71b_values_match(got: &Value, want: &Value) -> bool {
+        match (got, want) {
+            (Value::Float(a), Value::Float(b)) => {
+                (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
+            }
+            (Value::Float(a), Value::Integer(b)) | (Value::Integer(b), Value::Float(a)) => {
+                (*a - *b as f64).abs() <= 1e-6 * a.abs().max((*b as f64).abs()).max(1.0)
+            }
+            (Value::UnsignedInteger(a), Value::Integer(b))
+            | (Value::Integer(b), Value::UnsignedInteger(a)) => i64::try_from(*a).ok() == Some(*b),
+            _ => got == want,
+        }
+    }
+
+    fn b71b_assert_oracle_parity(
+        runtime: &RedDBRuntime,
+        sql: &str,
+    ) -> (u64, u64, Option<super::CoveringBtreeSkipReason>) {
+        runtime.invalidate_result_cache();
+        super::set_test_disable_covering_btree_agg(true);
+        let oracle = runtime.execute_query(sql).expect(sql).result;
+        super::set_test_disable_covering_btree_agg(false);
+        runtime.invalidate_result_cache();
+        super::reset_test_covering_btree_agg_trace();
+        let actual = runtime.execute_query(sql).expect(sql).result;
+        let trace = super::test_covering_btree_agg_trace();
+        assert_eq!(
+            actual.columns, oracle.columns,
+            "columns mismatch for `{sql}`"
+        );
+        assert_eq!(
+            actual.records.len(),
+            oracle.records.len(),
+            "row count mismatch for `{sql}`: actual={} oracle={}",
+            actual.records.len(),
+            oracle.records.len()
+        );
+        for (idx, (got_rec, want_rec)) in
+            actual.records.iter().zip(oracle.records.iter()).enumerate()
+        {
+            for col in &oracle.columns {
+                let got_val = got_rec.get(col).cloned().unwrap_or(Value::Null);
+                let want_val = want_rec.get(col).cloned().unwrap_or(Value::Null);
+                assert!(
+                    b71b_values_match(&got_val, &want_val),
+                    "mismatch for `{sql}` row {idx} col `{col}`: got={got_val:?} want={want_val:?}"
+                );
+            }
+        }
+        trace
+    }
+
+    #[test]
+    fn b71b_covering_btree_ordered_agg_oracle_parity_asc_desc_nulls_limits_negatives_overflow() {
+        let directory = tempfile::tempdir().expect("b71b parity fixture");
+        let options = RedDBOptions::persistent(directory.path().join("b71b_parity.rdb"))
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER, payload TEXT)",
+        )
+        .expect("create orders");
+        seed.execute_query("CREATE INDEX ix_orders_ta ON orders (tenant_id, amount) USING BTREE")
+            .expect("create covering btree");
+        seed.execute_query(
+            "CREATE TABLE unindexed_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER)",
+        )
+        .expect("create unindexed");
+        seed.execute_query(
+            "CREATE TABLE empty_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)",
+        )
+        .expect("create empty");
+        seed.execute_query(
+            "CREATE INDEX ix_empty_ta ON empty_orders (tenant_id, amount) USING BTREE",
+        )
+        .expect("create empty idx");
+        seed.execute_query(
+            "CREATE TABLE overflow_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER NOT NULL)",
+        )
+        .expect("create overflow");
+        seed.execute_query(
+            "CREATE INDEX ix_ov_ta ON overflow_orders (tenant_id, amount) USING BTREE",
+        )
+        .expect("create overflow idx");
+
+        // Seed 2,000 rows across 200 signed negative & positive tenant groups (-100..99),
+        // NULL tenant_id rows, an all-NULL-amount group (tenant_id = 1), and sparse NULL amounts.
+        let mut id = 1i64;
+        for g in -100..100i64 {
+            for r in 0..10i64 {
+                let amount = if g == 1 || (r == 0 && g % 5 == 0) {
+                    Value::Null
+                } else {
+                    Value::Integer((id * 37) % 1009 - 504)
+                };
+                seed.execute_query_with_params(
+                    "INSERT INTO orders (id, tenant_id, amount, payload) VALUES ($1, $2, $3, $4)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(g),
+                        amount,
+                        Value::text("payload-pad-1234567890"),
+                    ],
+                )
+                .expect("insert order");
+                id += 1;
+            }
+        }
+        // Add 7 rows with NULL tenant_id (mix of numeric and NULL amount).
+        for r in 0..7i64 {
+            let amount = if r % 2 == 0 {
+                Value::Integer(100 + r)
+            } else {
+                Value::Null
+            };
+            seed.execute_query_with_params(
+                "INSERT INTO orders (id, tenant_id, amount, payload) VALUES ($1, $2, $3, $4)",
+                &[
+                    Value::Integer(id),
+                    Value::Null,
+                    amount,
+                    Value::text("null-group"),
+                ],
+            )
+            .expect("insert null tenant");
+            id += 1;
+        }
+        // Unindexed control table (zero automatic index creation!).
+        for i in 1..=60i64 {
+            seed.execute_query_with_params(
+                "INSERT INTO unindexed_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(i),
+                    Value::Integer(i % 12),
+                    Value::Integer(i * 3),
+                ],
+            )
+            .expect("insert unindexed");
+        }
+        // Overflow table: 4 rows of `i64::MAX / 2` in group 1 exceed `i64::MAX` -> must promote to f64.
+        let huge = i64::MAX / 2;
+        for i in 1..=4i64 {
+            seed.execute_query_with_params(
+                "INSERT INTO overflow_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
+                &[Value::Integer(i), Value::Integer(1), Value::Integer(huge)],
+            )
+            .expect("insert overflow");
+        }
+        seed.checkpoint().expect("checkpoint");
+        drop(seed);
+
+        let runtime = open(&options);
+        assert!(
+            !std::sync::Arc::clone(&runtime.inner.memory_accounting)
+                .elastic_slab_pool()
+                .is_enabled(),
+            "128 MiB fixture should run in tight-memory mode"
+        );
+
+        let queries = [
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC NULLS FIRST",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC NULLS LAST",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC OFFSET 5 LIMIT 10",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC NULLS FIRST OFFSET 2 LIMIT 8",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 0",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id DESC",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id DESC NULLS FIRST",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id DESC NULLS LAST",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id DESC OFFSET 3 LIMIT 7",
+            "SELECT tenant_id, COUNT(*) AS n FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 15",
+        ];
+        for sql in queries {
+            let (hits, postings, skip) = b71b_assert_oracle_parity(&runtime, sql);
+            assert_eq!(
+                hits, 1,
+                "expected covering BTREE hit for `{sql}` (skip={skip:?})"
+            );
+            if sql.contains("LIMIT 10") && !sql.contains("DESC") && !sql.contains("OFFSET") {
+                assert!(
+                    postings <= 120,
+                    "expected early-stop prefix scan for `{sql}`, got postings={postings}"
+                );
+            }
+            if sql.contains("LIMIT 0") {
+                assert_eq!(postings, 0, "LIMIT 0 must visit 0 postings");
+            }
+        }
+
+        // Empty table parity.
+        let (empty_hits, empty_postings, _) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM empty_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+        );
+        assert_eq!(empty_hits, 1);
+        assert_eq!(empty_postings, 0);
+
+        // Overflow i64 -> f64 parity.
+        let (ov_hits, _, _) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS avg_v FROM overflow_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
+        );
+        assert_eq!(ov_hits, 1);
+
+        // Unindexed table: MUST skip with NoIndex and NEVER create an automatic index.
+        let btree_count_before = runtime.index_store_ref().paged_btrees.read().len();
+        let (unidx_hits, _, unidx_skip) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM unindexed_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
+        );
+        assert_eq!(unidx_hits, 0);
+        assert_eq!(unidx_skip, Some(super::CoveringBtreeSkipReason::NoIndex));
+        assert_eq!(
+            runtime.index_store_ref().paged_btrees.read().len(),
+            btree_count_before,
+            "B-71b must never create automatic indexes"
+        );
+
+        // Install `NoScan` on `orders` primary tree: covering ASC LIMIT 10 must answer
+        // with ZERO primary-table scans!
+        deny_scan_table(&runtime, "orders");
+        runtime.invalidate_result_cache();
+        super::reset_test_covering_btree_agg_trace();
+        let no_scan_res = runtime
+            .execute_query(
+                "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+            )
+            .expect("covering BTREE must answer without scanning primary table");
+        assert_eq!(no_scan_res.result.records.len(), 10);
+        let (ns_hits, ns_postings, _) = super::test_covering_btree_agg_trace();
+        assert_eq!(ns_hits, 1);
+        assert!(ns_postings <= 120, "ns_postings={ns_postings}");
+
+        // Stale-base negative control: installing a fresh backing handle whose
+        // `Arc<BTree>` identity differs from the secondary index's published source
+        // MUST fail closed via `GenerationRace` (never reading a mismatched base)!
+        {
+            let store = runtime.db().store();
+            let manager = store.get_collection("orders").expect("orders");
+            let root = manager.backing_root_page().expect("root");
+            let count = manager.backing_count_at_root(root).expect("count");
+            manager.install_backing(
+                Arc::new(PagedCollection::new(Arc::new(
+                    crate::storage::engine::BTree::with_root(
+                        Arc::clone(store.pager().expect("pager")),
+                        root,
+                    ),
+                ))),
+                root,
+                store.format_version(),
+                1024 * 1024,
+                count,
+            );
+        }
+        let (sb_hits, _, sb_skip) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+        );
+        assert_eq!(sb_hits, 0, "mismatched base handle must fail closed");
+        assert_eq!(
+            sb_skip,
+            Some(super::CoveringBtreeSkipReason::GenerationRace)
+        );
+    }
+
+    #[test]
+    fn b71b_covering_btree_ordered_agg_live_dirty_overlay_merge_and_reopen() {
+        let directory = tempfile::tempdir().expect("b71b dirty overlay fixture");
+        let options = RedDBOptions::persistent(directory.path().join("b71b_dirty.rdb"))
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query(
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, tenant_id INTEGER, amount INTEGER)",
+        )
+        .expect("create");
+        seed.execute_query("CREATE INDEX ix_ledger_ta ON ledger (tenant_id, amount) USING BTREE")
+            .expect("idx");
+        for i in 1..=600i64 {
+            let tenant = (i % 60) - 30;
+            seed.execute_query_with_params(
+                "INSERT INTO ledger (id, tenant_id, amount) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(i),
+                    Value::Integer(tenant),
+                    Value::Integer(i * 5),
+                ],
+            )
+            .expect("insert");
+        }
+        seed.checkpoint().expect("checkpoint");
+        drop(seed);
+
+        let runtime = open(&options);
+        // Apply live dirty mutations WITHOUT checkpointing:
+        // 1. Delete an entire early group (tenant_id = -30).
+        runtime
+            .execute_query("DELETE FROM ledger WHERE tenant_id = -30")
+            .expect("delete group -30");
+        // 2. Move rows from tenant_id = -29 to a brand-new lowest key -999 with new amount.
+        runtime
+            .execute_query(
+                "UPDATE ledger SET tenant_id = -999, amount = 777 WHERE id IN (1, 61, 121)",
+            )
+            .expect("update move group");
+        // 3. Set amount = NULL on one row in tenant_id = -28.
+        runtime
+            .execute_query("UPDATE ledger SET amount = NULL WHERE id = 2")
+            .expect("update to null");
+        // 4. Insert new rows into lowest key (-1000), existing group (-29), and NULL tenant_id.
+        runtime
+            .execute_query(
+                "INSERT INTO ledger (id, tenant_id, amount) VALUES (9001, -1000, -50), (9002, -1000, 150), (9003, -29, 333), (9004, NULL, 42)",
+            )
+            .expect("dirty inserts");
+
+        for sql in [
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM ledger GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM ledger GROUP BY tenant_id ORDER BY tenant_id ASC OFFSET 3 LIMIT 8",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM ledger GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 10",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM ledger GROUP BY tenant_id ORDER BY tenant_id ASC NULLS FIRST LIMIT 5",
+        ] {
+            let (hits, _, skip) = b71b_assert_oracle_parity(&runtime, sql);
+            assert_eq!(
+                hits, 1,
+                "live dirty overlay merge must hit covering BTREE with exact parity for `{sql}` (skip={skip:?})"
+            );
+        }
+
+        // Checkpoint + reopen and re-verify parity.
+        runtime.checkpoint().expect("checkpoint after dirty");
+        drop(runtime);
+        let reopened = open(&options);
+        let (hits, _, skip) = b71b_assert_oracle_parity(
+            &reopened,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total, AVG(amount) AS mean_val FROM ledger GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+        );
+        assert_eq!(hits, 1, "reopened skip={skip:?}");
+    }
+
+    #[test]
+    fn b71b_covering_btree_ordered_agg_missing_field_negative_control() {
+        let directory = tempfile::tempdir().expect("b71b missing field fixture");
+        let options = RedDBOptions::persistent(directory.path().join("b71b_missing.rdb"))
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query(
+            "CREATE TABLE sparse_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER)",
+        )
+        .expect("create");
+        seed.execute_query(
+            "CREATE INDEX ix_sparse_ta ON sparse_orders (tenant_id, amount) USING BTREE",
+        )
+        .expect("idx");
+        for i in 1..=100i64 {
+            seed.execute_query_with_params(
+                "INSERT INTO sparse_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(i),
+                    Value::Integer(i % 10),
+                    Value::Integer(10),
+                ],
+            )
+            .expect("insert full");
+        }
+        seed.checkpoint().expect("checkpoint complete base");
+        drop(seed);
+
+        let runtime = open(&options);
+        let sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM sparse_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
+        // Before missing-field row: covering BTREE hits cleanly.
+        let (hits_clean, _, _) = b71b_assert_oracle_parity(&runtime, sql);
+        assert_eq!(hits_clean, 1);
+
+        // Insert a row OMITTING nullable `amount`: `BtreeProjection::project` omits this row at :86!
+        // Covering BTREE MUST fail closed (`IncompleteCoverage`) in the dirty overlay so COUNT(*) is exact!
+        runtime
+            .execute_query("INSERT INTO sparse_orders (id, tenant_id) VALUES (9999, 1)")
+            .expect("insert missing-field row");
+        let (hits_dirty, _, skip_dirty) = b71b_assert_oracle_parity(&runtime, sql);
+        assert_eq!(hits_dirty, 0, "missing-field overlay row must fail closed");
+        assert_eq!(
+            skip_dirty,
+            Some(super::CoveringBtreeSkipReason::IncompleteCoverage)
+        );
+
+        // Checkpoint & reopen: Pigeonhole base completeness (`postings < base_rows`) MUST STILL
+        // fail closed (`IncompleteCoverage`) and preserve exact COUNT(*) = 11 for tenant_id = 1!
+        runtime
+            .checkpoint()
+            .expect("checkpoint with missing-field row");
+        drop(runtime);
+        let reopened = open(&options);
+        let (hits_reopen, _, skip_reopen) = b71b_assert_oracle_parity(&reopened, sql);
+        assert_eq!(
+            hits_reopen, 0,
+            "reopened base with missing-field row must fail closed via Pigeonhole check"
+        );
+        assert_eq!(
+            skip_reopen,
+            Some(super::CoveringBtreeSkipReason::IncompleteCoverage)
+        );
+        reopened.invalidate_result_cache();
+        let grouped = reopened.execute_query(sql).expect("verify grouped count");
+        let tenant_one = grouped
+            .result
+            .records
+            .iter()
+            .find(|r| r.get("tenant_id") == Some(&Value::Integer(1)))
+            .expect("tenant_id=1 group present");
+        assert_eq!(tenant_one.get("n"), Some(&Value::Integer(11)));
+    }
+
+    #[test]
+    fn b71b_covering_btree_ordered_agg_ttl_ssi_tx_and_rollback_negative_controls() {
+        let directory = tempfile::tempdir().expect("b71b safety gates fixture");
+        let options = RedDBOptions::persistent(directory.path().join("b71b_safety.rdb"))
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query(
+            "CREATE TABLE ttl_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER) WITH TTL 60 s",
+        )
+        .expect("create ttl");
+        seed.execute_query("CREATE INDEX ix_ttl_ta ON ttl_orders (tenant_id, amount) USING BTREE")
+            .expect("ttl idx");
+        seed.execute_query(
+            "CREATE TABLE masked_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER MASKED WITH DEFAULT)",
+        )
+        .expect("create masked");
+        seed.execute_query(
+            "CREATE INDEX ix_masked_ta ON masked_orders (tenant_id, amount) USING BTREE",
+        )
+        .expect("masked idx");
+        seed.execute_query(
+            "CREATE TABLE plain_orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER)",
+        )
+        .expect("create plain");
+        seed.execute_query(
+            "CREATE INDEX ix_plain_ta ON plain_orders (tenant_id, amount) USING BTREE",
+        )
+        .expect("plain idx");
+        for i in 1..=100i64 {
+            seed.execute_query_with_params(
+                "INSERT INTO ttl_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
+                &[Value::Integer(i), Value::Integer(i % 20), Value::Integer(i)],
+            )
+            .expect("insert ttl");
+            seed.execute_query_with_params(
+                "INSERT INTO masked_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
+                &[Value::Integer(i), Value::Integer(i % 20), Value::Integer(i)],
+            )
+            .expect("insert masked");
+            seed.execute_query_with_params(
+                "INSERT INTO plain_orders (id, tenant_id, amount) VALUES ($1, $2, $3)",
+                &[Value::Integer(i), Value::Integer(i % 20), Value::Integer(i)],
+            )
+            .expect("insert plain");
+        }
+        seed.checkpoint().expect("checkpoint");
+        drop(seed);
+
+        let runtime = open(&options);
+        // 1. TTL & masked tables must bypass covering BTREE completely (no policy bypass!).
+        runtime.invalidate_result_cache();
+        super::reset_test_covering_btree_agg_trace();
+        let ttl_res = runtime
+            .execute_query(
+                "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM ttl_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
+            )
+            .expect("ttl query");
+        assert_eq!(ttl_res.result.records.len(), 5);
+        assert_eq!(super::test_covering_btree_agg_trace().0, 0);
+
+        // Non-admin reader is subject to dynamic PII masking (`MASKED WITH DEFAULT`):
+        // covering BTREE MUST stay completely bypassed (`hits == 0`) with exact parity!
+        {
+            struct AuthResetGuard;
+            impl Drop for AuthResetGuard {
+                fn drop(&mut self) {
+                    crate::runtime::execution_context::clear_current_auth_identity();
+                    crate::runtime::execution_context::set_anonymous_request(false);
+                }
+            }
+            let _auth_guard = AuthResetGuard;
+            crate::runtime::execution_context::set_anonymous_request(false);
+            crate::runtime::execution_context::set_current_auth_principal(
+                crate::auth::UserId::platform("b71b_analyst"),
+                crate::auth::Role::Read,
+            );
+            let (mask_hits, _, _) = b71b_assert_oracle_parity(
+                &runtime,
+                "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM masked_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
+            );
+            assert_eq!(mask_hits, 0, "masked table must never use covering BTREE");
+        }
+
+        let plain_sql = "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM plain_orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5";
+
+        // 2. SSI (`BEGIN ISOLATION LEVEL SERIALIZABLE`) must fall back via SafetyGate.
+        runtime
+            .execute_query("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .expect("begin ssi");
+        let (ssi_hits, _, ssi_skip) = b71b_assert_oracle_parity(&runtime, plain_sql);
+        assert_eq!(ssi_hits, 0);
+        assert_eq!(ssi_skip, Some(super::CoveringBtreeSkipReason::SafetyGate));
+        runtime.execute_query("ROLLBACK").expect("rollback ssi");
+
+        // 3. Active read-write transaction with uncommitted INSERT must fall back via SafetyGate
+        //    and see its uncommitted row cleanly!
+        runtime.execute_query("BEGIN").expect("begin rw");
+        runtime
+            .execute_query(
+                "INSERT INTO plain_orders (id, tenant_id, amount) VALUES (9999, -50, 1234)",
+            )
+            .expect("uncommitted insert");
+        let (tx_hits, _, tx_skip) = b71b_assert_oracle_parity(&runtime, plain_sql);
+        assert_eq!(tx_hits, 0);
+        assert_eq!(tx_skip, Some(super::CoveringBtreeSkipReason::SafetyGate));
+        let in_tx = runtime.execute_query(plain_sql).expect("in tx query");
+        assert_eq!(
+            in_tx.result.records[0].get("tenant_id"),
+            Some(&Value::Integer(-50))
+        );
+        runtime.execute_query("ROLLBACK").expect("rollback rw");
+
+        // 4. Rollback toggle skips cleanly with Disabled telemetry & restores normal hits after.
+        let before_disabled = super::covering_btree_agg_stats().skip_disabled;
+        runtime.invalidate_result_cache();
+        super::set_test_disable_covering_btree_agg(true);
+        super::reset_test_covering_btree_agg_trace();
+        let _ = runtime.execute_query(plain_sql).expect("disabled query");
+        let (dis_hits, _, dis_skip) = super::test_covering_btree_agg_trace();
+        assert_eq!(dis_hits, 0);
+        assert_eq!(dis_skip, Some(super::CoveringBtreeSkipReason::Disabled));
+        assert!(super::covering_btree_agg_stats().skip_disabled > before_disabled);
+        super::set_test_disable_covering_btree_agg(false);
+        let (restored_hits, _, _) = b71b_assert_oracle_parity(&runtime, plain_sql);
+        assert_eq!(restored_hits, 1);
+
+        // 5. Stale / non-queryable index gate MUST fail closed via SafetyGate!
+        runtime
+            .index_store_ref()
+            .mark_collection_non_queryable("plain_orders");
+        let (stale_hits, _, stale_skip) = b71b_assert_oracle_parity(&runtime, plain_sql);
+        assert_eq!(stale_hits, 0);
+        assert_eq!(stale_skip, Some(super::CoveringBtreeSkipReason::SafetyGate));
+    }
+
+    #[test]
+    fn b71b_covering_btree_ordered_agg_cost_gate_low_cardinality_and_high_skew_fallback() {
+        let directory = tempfile::tempdir().expect("b71b cost gate fixture");
+        // Big-RAM budget (`4 GiB`) so elastic SQL projections are enabled and the
+        // cost model strictly gates covering BTREE by prefix rows + overlay size!
+        let options = RedDBOptions::persistent(directory.path().join("b71b_cost.rdb"))
+            .with_memory_budget(4 * 1024 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        for tbl in ["uniform_t", "low_card_t", "skew_first_t", "skew_last_t"] {
+            seed.execute_query(&format!(
+                "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, amount INTEGER NOT NULL)"
+            ))
+            .expect("create");
+            seed.execute_query(&format!(
+                "CREATE INDEX ix_{tbl} ON {tbl} (tenant_id, amount) USING BTREE"
+            ))
+            .expect("idx");
+        }
+        // Populate 4,800 rows in each table using 100-row batches.
+        let n = 4_800i64;
+        for start in (0..n).step_by(100) {
+            let end = (start + 100).min(n);
+            let mut u_vals = Vec::with_capacity(100);
+            let mut lc_vals = Vec::with_capacity(100);
+            let mut sf_vals = Vec::with_capacity(100);
+            let mut sl_vals = Vec::with_capacity(100);
+            for j in start..end {
+                let id = j + 1;
+                let amt = (id * 17) % 1000;
+                u_vals.push(format!("({id},{},{amt})", j % 240));
+                lc_vals.push(format!("({id},{},{amt})", j % 4));
+                let sf_k = if j < (n * 9) / 10 { -1000 } else { j % 240 };
+                let sl_k = if j < (n * 9) / 10 { 1000 } else { j % 240 };
+                sf_vals.push(format!("({id},{sf_k},{amt})"));
+                sl_vals.push(format!("({id},{sl_k},{amt})"));
+            }
+            for (tbl, vals) in [
+                ("uniform_t", u_vals),
+                ("low_card_t", lc_vals),
+                ("skew_first_t", sf_vals),
+                ("skew_last_t", sl_vals),
+            ] {
+                seed.execute_query(&format!(
+                    "INSERT INTO {tbl} (id, tenant_id, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("batch insert");
+            }
+        }
+        seed.checkpoint().expect("checkpoint cost tables");
+        drop(seed);
+
+        let runtime = open(&options);
+        assert!(
+            std::sync::Arc::clone(&runtime.inner.memory_accounting)
+                .elastic_slab_pool()
+                .is_enabled(),
+            "4 GiB fixture must have elastic slab pool enabled"
+        );
+
+        // 1. Uniform 240 groups ASC LIMIT 5 -> ~101 postings << budget -> HITS covering BTREE!
+        let (u_hits, u_postings, u_skip) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
+        );
+        assert_eq!(u_hits, 1, "uniform prefix must hit (skip={u_skip:?})");
+        assert!(u_postings <= 150, "u_postings={u_postings}");
+
+        // 2. Unbounded ASC and DESC LIMIT 5 under big RAM -> upfront CostGate skip (0 postings)!
+        for sql in [
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC",
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 5",
+        ] {
+            let (hits, postings, skip) = b71b_assert_oracle_parity(&runtime, sql);
+            assert_eq!(hits, 0);
+            assert_eq!(postings, 0);
+            assert_eq!(skip, Some(super::CoveringBtreeSkipReason::CostGate));
+        }
+
+        // 3. Low cardinality (4 groups, 1,200 rows/group) ASC LIMIT 2 -> exceeds prefix budget (600)
+        //    -> bails cleanly via CostGate to elastic/hash with exact parity!
+        let (lc_hits, _, lc_skip) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM low_card_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
+        );
+        assert_eq!(lc_hits, 0, "low-cardinality table must bail via CostGate");
+        assert_eq!(lc_skip, Some(super::CoveringBtreeSkipReason::CostGate));
+
+        // 4. High skew (90% = 4,320 rows in FIRST key -1000) ASC LIMIT 2 -> hits runtime prefix
+        //    budget and bails via CostGate!
+        let (sf_hits, _, sf_skip) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_first_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
+        );
+        assert_eq!(sf_hits, 0, "90%-hot first key must bail via CostGate");
+        assert_eq!(sf_skip, Some(super::CoveringBtreeSkipReason::CostGate));
+
+        // 5. High skew (90% in LAST key +1000) ASC LIMIT 2 -> tiny prefix (< 20 postings!) -> HITS!
+        let (sl_hits, sl_postings, sl_skip) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM skew_last_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 2",
+        );
+        assert_eq!(
+            sl_hits, 1,
+            "90%-hot last key prefix must hit covering BTREE (skip={sl_skip:?})"
+        );
+        assert!(sl_postings <= 50, "sl_postings={sl_postings}");
+
+        // 6. Large dirty overlay (> 1,024 touched rows under big RAM) -> CostGate skip!
+        for start in (0..1_100i64).step_by(100) {
+            let vals: Vec<String> = (start..start + 100)
+                .map(|j| format!("({},{},{})", 10_000 + j, j % 240, j))
+                .collect();
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO uniform_t (id, tenant_id, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("dirty overlay burst");
+        }
+        let (ov_hits, _, ov_skip) = b71b_assert_oracle_parity(
+            &runtime,
+            "SELECT tenant_id, COUNT(*) AS n, SUM(amount) AS total FROM uniform_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
+        );
+        assert_eq!(ov_hits, 0, "oversized dirty overlay must bail via CostGate");
+        assert_eq!(ov_skip, Some(super::CoveringBtreeSkipReason::CostGate));
     }
 }
