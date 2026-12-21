@@ -47,6 +47,34 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
 | `primary-replica` | 1 primary StatefulSet + `N` replica StatefulSet (`replica.replicaCount`) | `primary-replica-production-ha` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
 | `cluster` | `3N+` symmetric StatefulSet (`RF=3`) with stable pod DNS & private headless gRPC | `cluster` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
 
+## Stateless cluster router
+
+Set `router.enabled=true` in `mode=cluster` to send clients through a separate
+Deployment. The router has no data volume, WAL or Raft membership. Its Service
+accepts HTTP on port 5000 and RedWire on 5050. Use `routing=single-endpoint`
+in clients. The public topology omits peer addresses. The router uses the
+supervisor Secret to fetch topology and forward queries on private gRPC.
+The data Service stays `ClusterIP` and HTTP Ingress targets the router.
+Keep NetworkPolicy enabled and use a network plugin that enforces it.
+
+```sh
+helm upgrade --install my-db ./charts/reddb \
+  --set mode=cluster --set cluster.replicaCount=3 \
+  --set router.enabled=true --set router.replicaCount=2
+```
+
+The default is two router pods. Set `router.autoscaling.enabled=true` to let
+the HPA manage replica count between `minReplicas` and `maxReplicas`. Configure
+`router.resources.requests` for the utilization targets. Readiness stays
+unavailable until a topology poll succeeds. The liveness probe works while
+seeds are offline.
+
+The router accepts bearer authentication and anonymous clients when allowed
+by the data nodes. Its listeners speak plaintext HTTP and RedWire. Terminate
+client TLS at a trusted proxy and isolate the internal network. Use a direct
+data connection for sessions that need transactions. Read-only sessions
+require a healthy hot mirror by default.
+
 ## Strict Network Separation
 
 The chart enforces strict separation between client-facing and internal control/replication planes across every mode:

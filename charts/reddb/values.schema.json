@@ -360,6 +360,48 @@
         "updateStrategy": { "type": "object" }
       }
     },
+    "router": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "resources": { "type": "object" },
+        "service": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "sessionAffinity": { "type": "string", "enum": ["None", "ClientIP"] },
+            "annotations": { "type": "object" },
+            "wirePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        },
+        "autoscaling": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "minReplicas": { "type": "integer", "minimum": 1 },
+            "maxReplicas": { "type": "integer", "minimum": 1 },
+            "targetCPUUtilizationPercentage": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "const": "" }] },
+            "targetMemoryUtilizationPercentage": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "const": "" }] }
+          }
+        },
+        "topologyPollMs": { "type": "integer", "minimum": 100 },
+        "rpcTimeoutMs": { "type": "integer", "minimum": 100 },
+        "nodeSelector": { "type": "object" },
+        "tolerations": { "type": "array" },
+        "allowedHostnames": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "nodeAffinity": { "type": "object" },
+        "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "type": "array" },
+        "priorityClassName": { "type": "string" },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 }
+      }
+    },
     "probes": {
       "type": "object",
       "properties": {

@@ -334,6 +334,7 @@ impl ClusterRedWireClient {
             match self.send_on(&target, sql, params, commit_policy).await {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(moved)) => {
+                    crate::remote_routing::check_moved_redirect(&moved)?;
                     let retry_addr = {
                         let mut cache = self.cache.write().expect("routing cache lock");
                         normalize_redwire_addr(cache.retry_owner_after_moved(&moved))
@@ -561,5 +562,113 @@ mod tests {
             ErrorCode::AuthRefused,
             "invalid credentials",
         )));
+    }
+
+    async fn spawn_mock_redwire_peer(
+        moved_reason: Option<String>,
+        moved_owner: String,
+    ) -> (String, Arc<AtomicUsize>) {
+        use reddb_wire::redwire::{
+            build_auth_ok_frame_from_payload, build_auth_ok_payload, build_hello_ack_frame,
+            read_frame_async, supported_client_preface, write_frame_async, Frame, MessageKind,
+        };
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::clone(&queries);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut preface = [0; 2];
+                sock.read_exact(&mut preface).await.unwrap();
+                assert_eq!(preface, supported_client_preface());
+                while let Ok(request) = read_frame_async(&mut sock).await {
+                    let id = request.correlation_id;
+                    let reply = match request.kind {
+                        MessageKind::Hello => {
+                            build_hello_ack_frame(id, 1, "anonymous", 0, None).unwrap()
+                        }
+                        MessageKind::AuthResponse => build_auth_ok_frame_from_payload(
+                            id,
+                            build_auth_ok_payload("test", "anonymous", "read", 0),
+                        )
+                        .unwrap(),
+                        MessageKind::Query | MessageKind::QueryWithParams => {
+                            recorded.fetch_add(1, Ordering::SeqCst);
+                            if let Some(reason) = &moved_reason {
+                                let moved = reddb_wire::MovedRedirect {
+                                    collection: "orders".to_string(),
+                                    range_id: 1,
+                                    slot: Some(5554),
+                                    owner_addr: moved_owner.clone(),
+                                    ownership_epoch: 2,
+                                    catalog_version: 2,
+                                    reason: reason.clone(),
+                                };
+                                Frame::new(
+                                    MessageKind::MovedRedirect,
+                                    id,
+                                    reddb_wire::encode_moved_redirect(&moved),
+                                )
+                            } else {
+                                Frame::new(
+                                    MessageKind::Result,
+                                    id,
+                                    br#"{"ok":true,"rows":[]}"#.to_vec(),
+                                )
+                            }
+                        }
+                        _ => break,
+                    };
+                    write_frame_async(&mut sock, &reply).await.unwrap();
+                }
+            }
+        });
+        (addr, queries)
+    }
+
+    #[tokio::test]
+    async fn b118e_cluster_redwire_moved_transaction_reason_is_non_retryable() {
+        let (owner2_addr, owner2_queries) = spawn_mock_redwire_peer(None, String::new()).await;
+        let (owner1_addr, owner1_queries) =
+            spawn_mock_redwire_peer(Some("transaction".to_string()), owner2_addr.clone()).await;
+
+        let client = ClusterRedWireClient::new(Vec::<String>::new(), Auth::Anonymous)
+            .with_failover_retry_budget(Duration::from_millis(50));
+        client
+            .cache
+            .write()
+            .expect("lock")
+            .apply_topology_ranges(vec![ClusterRangeRoute {
+                collection: "orders".to_string(),
+                range_id: 1,
+                slot_start: 0,
+                slot_end: 16_384,
+                owner_id: "n1".to_string(),
+                owner_addr: owner1_addr,
+                hot_mirror_replica_addrs: Vec::new(),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".to_string(),
+            }]);
+
+        let err = client
+            .query_for_key("orders", b"orders:1001", "SELECT 1", &[], None)
+            .await
+            .expect_err("MOVED reason=transaction must be terminal");
+        assert_eq!(err.code, ErrorCode::Protocol);
+        assert!(
+            err.message.contains("transaction"),
+            "unexpected error message: {}",
+            err.message
+        );
+        assert_eq!(owner1_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            owner2_queries.load(Ordering::SeqCst),
+            0,
+            "MOVED reason=transaction must NEVER auto-retry on owner2"
+        );
     }
 }

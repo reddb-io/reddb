@@ -49,6 +49,7 @@ pub enum OperationalNodeRole {
     Replica,
     Witness,
     ClusterMember,
+    Router,
 }
 
 impl OperationalNodeRole {
@@ -60,6 +61,7 @@ impl OperationalNodeRole {
             "replica" => Some(Self::Replica),
             "witness" => Some(Self::Witness),
             "cluster-member" => Some(Self::ClusterMember),
+            "router" => Some(Self::Router),
             _ => None,
         }
     }
@@ -69,6 +71,7 @@ impl OperationalNodeRole {
             Self::Primary => "primary",
             Self::Replica => "replica",
             Self::Witness => "witness",
+            Self::Router => "router",
             Self::Standalone | Self::Serverless | Self::ClusterMember => "standalone",
         }
     }
@@ -78,7 +81,7 @@ impl OperationalNodeRole {
             Self::Standalone => OperationalTopology::Standalone,
             Self::Serverless => OperationalTopology::Serverless,
             Self::Primary | Self::Replica | Self::Witness => OperationalTopology::PrimaryReplica,
-            Self::ClusterMember => OperationalTopology::Cluster,
+            Self::ClusterMember | Self::Router => OperationalTopology::Cluster,
         }
     }
 
@@ -90,6 +93,7 @@ impl OperationalNodeRole {
             Self::Replica => "replica",
             Self::Witness => "witness",
             Self::ClusterMember => "cluster-member",
+            Self::Router => "router",
         }
     }
 }
@@ -140,7 +144,8 @@ pub fn resolve_operational_bootstrap(
                 Some(
                     OperationalNodeRole::Primary
                     | OperationalNodeRole::Replica
-                    | OperationalNodeRole::Witness,
+                    | OperationalNodeRole::Witness
+                    | OperationalNodeRole::Router,
                 ) => process_node_role,
                 _ => topology.map(default_node_role_for_topology),
             })
@@ -151,10 +156,20 @@ pub fn resolve_operational_bootstrap(
     let topology = topology.unwrap_or_else(|| node_role.implied_topology());
     validate_topology_node_role(topology, node_role)?;
 
-    let process_role = process_node_role
-        .unwrap_or(node_role)
-        .process_role()
-        .to_string();
+    // The CLI schema supplies --role=standalone even when the user only
+    // selected REDDB_NODE_ROLE or --node-role. Never boot a data runtime for
+    // an explicitly selected stateless router.
+    let process_role = match (node_role, process_node_role) {
+        (
+            OperationalNodeRole::Router,
+            None | Some(OperationalNodeRole::Standalone | OperationalNodeRole::Router),
+        ) => "router",
+        (OperationalNodeRole::Router, _) | (_, Some(OperationalNodeRole::Router)) => {
+            return Err("router role conflicts with the selected node role".into())
+        }
+        _ => process_node_role.unwrap_or(node_role).process_role(),
+    }
+    .to_string();
 
     let storage_profile = resolve_storage_selection(&input, topology)?;
     let config_file_path = resolve_config_file_path(input.config_file_path.as_deref());
@@ -191,7 +206,7 @@ fn parse_optional_node_role(raw: Option<&str>) -> Result<Option<OperationalNodeR
         .map(|value| {
             OperationalNodeRole::parse(value).ok_or_else(|| {
                 format!(
-                    "node role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, or cluster-member)"
+                    "node role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, cluster-member, or router)"
                 )
             })
         })
@@ -207,8 +222,9 @@ fn parse_process_role(raw: Option<&str>) -> Result<Option<OperationalNodeRole>, 
             "replica" => Ok(OperationalNodeRole::Replica),
             "witness" => Ok(OperationalNodeRole::Witness),
             "cluster-member" => Ok(OperationalNodeRole::ClusterMember),
+            "router" => Ok(OperationalNodeRole::Router),
             _ => Err(format!(
-                "process role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, or cluster-member)"
+                "process role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, cluster-member, or router)"
             )),
         })
         .transpose()
@@ -251,6 +267,7 @@ fn validate_topology_node_role(
             OperationalTopology::Cluster,
             OperationalNodeRole::ClusterMember
         ) | (OperationalTopology::Cluster, OperationalNodeRole::Witness)
+            | (OperationalTopology::Cluster, OperationalNodeRole::Router)
             | (
                 OperationalTopology::Cluster,
                 OperationalNodeRole::Standalone
@@ -447,5 +464,63 @@ mod tests {
         .unwrap();
 
         assert_eq!(plan.config_file_path, "/custom/reddb.json");
+    }
+
+    #[test]
+    fn b118e_router_role_survives_cli_schema_defaults() {
+        use crate::cli::{commands, schema::SchemaParser, token, types::FlagValue};
+
+        for flag in [Some("--role"), Some("--node-role"), None] {
+            let mut args = vec!["server".to_string()];
+            if let Some(flag) = flag {
+                args.extend([flag.to_string(), "router".to_string()]);
+            }
+            let parser = SchemaParser::new(commands::flags_for_command(Some("server")));
+            let result = parser.parse(&token::tokenize(&args));
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
+                role_flag: result.flags.get("role").map(FlagValue::as_str_value),
+                node_role: result
+                    .flags
+                    .get("node-role")
+                    .map(FlagValue::as_str_value)
+                    .or_else(|| flag.is_none().then(|| "router".into())),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(plan.topology, OperationalTopology::Cluster);
+            assert_eq!(plan.process_role, "router", "{flag:?}");
+        }
+    }
+
+    #[test]
+    fn b118e_router_role_requires_a_sharded_cluster() {
+        let cluster_plan = resolve_operational_bootstrap(OperationalBootstrapInput {
+            topology: Some("cluster".to_string()),
+            node_role: Some("router".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cluster_plan.topology, OperationalTopology::Cluster);
+        assert_eq!(cluster_plan.node_role, OperationalNodeRole::Router);
+        assert_eq!(cluster_plan.process_role, "router");
+
+        let flag_plan = resolve_operational_bootstrap(OperationalBootstrapInput {
+            role_flag: Some("router".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(flag_plan.topology, OperationalTopology::Cluster);
+        assert_eq!(flag_plan.process_role, "router");
+
+        for topology in ["primary-replica", "standalone", "serverless"] {
+            let err = resolve_operational_bootstrap(OperationalBootstrapInput {
+                topology: Some(topology.to_string()),
+                node_role: Some("router".to_string()),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(err.contains("not valid for topology"), "{err}");
+        }
     }
 }

@@ -146,7 +146,13 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "reddb.cluster.selectorLabels" . | nindent 14 }}
+        {{- if .Values.router.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "reddb.router.selectorLabels" . | nindent 14 }}
+        {{- end }}
     # Rule 2: Client ports ONLY (RedWire, HTTP/HTTPS, optional PGWire).
+    # When routing is enabled, only cluster members may reach data client ports.
     - ports:
         - port: {{ .Values.cluster.service.wirePort }}
           protocol: TCP
@@ -168,6 +174,40 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "reddb.cluster.selectorLabels" . | nindent 14 }}
+        {{- if not .Values.router.enabled }}
+        {{- with .Values.networkPolicy.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- end }}
+        {{- end }}
+{{- end }}
+{{- if .Values.router.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "reddb.router.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "reddb.router.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Stateless router accepts client RedWire + HTTP ONLY (never exposes gRPC).
+    - ports:
+        - port: {{ .Values.router.service.wirePort }}
+          protocol: TCP
+        - port: {{ .Values.router.service.httpPort }}
+          protocol: TCP
+      from:
         {{- with .Values.networkPolicy.ingressFrom }}
         {{- toYaml . | nindent 8 }}
         {{- else }}

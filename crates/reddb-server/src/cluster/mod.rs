@@ -21,6 +21,8 @@ pub mod ownership_transition;
 pub mod placement;
 pub mod routing;
 pub mod slot;
+#[cfg(not(target_family = "wasm"))]
+pub mod stateless_router;
 pub mod supervisor;
 pub mod topology;
 
@@ -121,6 +123,10 @@ pub use routing::{
 pub use slot::{
     hash_shard_key_to_range_key, hash_shard_key_to_slot, HashSlot, HashSlotError,
     PRODUCTION_HASH_SLOT_COUNT,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use stateless_router::{
+    RoutedPeerTarget, StatelessRouterConfig, StatelessRouterError, StatelessRouterNode,
 };
 pub use supervisor::{
     BlockedFailover, BlockedReason, ClusterSignals, ClusterSupervisor, FailoverPlan,

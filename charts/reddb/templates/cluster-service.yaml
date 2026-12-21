@@ -17,7 +17,8 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.cluster.service.type }}
+  # When the stateless router tier is enabled, data nodes remain strictly private ClusterIP.
+  type: {{ ternary "ClusterIP" .Values.cluster.service.type .Values.router.enabled }}
   sessionAffinity: {{ default "None" .Values.cluster.service.sessionAffinity }}
   ports:
     - name: wire

@@ -68,6 +68,10 @@ Component-specific names.
 {{- printf "%s-headless" (include "reddb.cluster.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "reddb.router.fullname" -}}
+{{- printf "%s-router" (include "reddb.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "reddb.primary.selectorLabels" -}}
 {{ include "reddb.selectorLabels" . }}
 app.kubernetes.io/component: primary
@@ -81,6 +85,11 @@ app.kubernetes.io/component: replica
 {{- define "reddb.cluster.selectorLabels" -}}
 {{ include "reddb.selectorLabels" . }}
 app.kubernetes.io/component: cluster
+{{- end -}}
+
+{{- define "reddb.router.selectorLabels" -}}
+{{ include "reddb.selectorLabels" . }}
+app.kubernetes.io/component: router
 {{- end -}}
 
 {{/*
@@ -135,7 +144,7 @@ Used in `cluster` and `primary-replica` modes to authenticate internal
 cluster/replication supervisor RPCs (B-97).
 */}}
 {{- define "reddb.supervisorSecretEnabled" -}}
-{{- if or (eq .Values.mode "cluster") (eq .Values.mode "primary-replica") -}}
+{{- if or (eq .Values.mode "cluster") (eq .Values.mode "primary-replica") .Values.router.enabled -}}
 {{- if or .Values.supervisor.sharedSecret.existingSecret .Values.supervisor.sharedSecret.value .Values.supervisor.sharedSecret.autoGenerate -}}
 true
 {{- end -}}
@@ -233,6 +242,25 @@ Validate the deployment mode and fail-closed security contracts.
 {{- end -}}
 {{- if and (eq .Values.mode "primary-replica") .Values.auth.enabled (not $hasSupervisorSecret) -}}
 {{- fail "mode=primary-replica with auth.enabled=true requires REDDB_SUPERVISOR_SHARED_SECRET: set supervisor.sharedSecret.existingSecret, supervisor.sharedSecret.value, or supervisor.sharedSecret.autoGenerate=true" -}}
+{{- end -}}
+{{- if .Values.router.enabled -}}
+{{- if ne .Values.mode "cluster" -}}
+{{- fail (printf "router.enabled=true is only supported in mode=cluster (got %q)" .Values.mode) -}}
+{{- end -}}
+{{- if not $hasSupervisorSecret -}}
+{{- fail "router.enabled=true requires REDDB_SUPERVISOR_SHARED_SECRET: set supervisor.sharedSecret.existingSecret, supervisor.sharedSecret.value, or supervisor.sharedSecret.autoGenerate=true" -}}
+{{- end -}}
+{{- if eq (int .Values.router.service.wirePort) (int .Values.router.service.httpPort) -}}
+{{- fail "router HTTP and RedWire ports must be distinct" -}}
+{{- end -}}
+{{- if .Values.router.autoscaling.enabled -}}
+{{- if gt (int .Values.router.autoscaling.minReplicas) (int .Values.router.autoscaling.maxReplicas) -}}
+{{- fail "router.autoscaling.minReplicas must not exceed maxReplicas" -}}
+{{- end -}}
+{{- if not (or .Values.router.autoscaling.targetCPUUtilizationPercentage .Values.router.autoscaling.targetMemoryUtilizationPercentage) -}}
+{{- fail "router autoscaling requires a CPU or memory utilization target" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.auth.vault.bootstrapJob.enabled -}}
 {{- fail "auth.vault.bootstrapJob.enabled is disabled: the legacy hook bootstraps an emptyDir DB, not the StatefulSet PVC. Run red bootstrap against the real volume or use HTTP bootstrap after the writer starts." -}}
@@ -526,7 +554,9 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 {{- end -}}
 
 {{- define "reddb.activeHttpServiceName" -}}
-{{- if eq .Values.mode "cluster" -}}
+{{- if .Values.router.enabled -}}
+{{- include "reddb.router.fullname" . -}}
+{{- else if eq .Values.mode "cluster" -}}
 {{- include "reddb.cluster.fullname" . -}}
 {{- else -}}
 {{- include "reddb.primary.fullname" . -}}
@@ -534,7 +564,9 @@ format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
 {{- end -}}
 
 {{- define "reddb.activeHttpServicePort" -}}
-{{- if eq .Values.mode "cluster" -}}
+{{- if .Values.router.enabled -}}
+{{- .Values.router.service.httpPort -}}
+{{- else if eq .Values.mode "cluster" -}}
 {{- .Values.cluster.service.httpPort -}}
 {{- else -}}
 {{- .Values.primary.service.httpPort -}}
@@ -831,6 +863,28 @@ podAntiAffinity:
       labelSelector:
         matchLabels:
           {{- include "reddb.cluster.selectorLabels" . | nindent 10 }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "reddb.router.defaultAffinity" -}}
+{{- if ne .Values.router.podAntiAffinityPreset "none" }}
+{{- if eq .Values.router.podAntiAffinityPreset "hard" }}
+podAntiAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector:
+        matchLabels:
+          {{- include "reddb.router.selectorLabels" . | nindent 10 }}
+{{- else }}
+podAntiAffinity:
+  preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 100
+      podAffinityTerm:
+        topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            {{- include "reddb.router.selectorLabels" . | nindent 12 }}
 {{- end }}
 {{- end }}
 {{- end -}}

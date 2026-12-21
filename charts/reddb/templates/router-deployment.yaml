@@ -1,0 +1,115 @@
+{{- include "reddb.validateMode" . -}}
+{{- if .Values.router.enabled -}}
+# Stateless RedDB Router Deployment (`red server --role router`, zero PVC).
+# Terminates client RedWire/HTTP traffic and forwards over authenticated private
+# gRPC (55055) while keeping data StatefulSet pods strictly private ClusterIP.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "reddb.router.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  {{- if not .Values.router.autoscaling.enabled }}
+  replicas: {{ .Values.router.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "reddb.router.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "reddb.router.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/supervisor-name: {{ include "reddb.supervisorSecretName" . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "reddb.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.router.terminationGracePeriodSeconds }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.router.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- $routerAffinity := include "reddb.composeAffinity" (dict "root" . "roleValues" .Values.router "defaultAntiAffinity" (include "reddb.router.defaultAffinity" .)) }}
+      {{- if $routerAffinity }}
+      affinity:
+        {{- $routerAffinity | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: reddb-router
+          image: {{ include "reddb.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - server
+            - --role
+            - router
+            - --http-bind
+            - 0.0.0.0:{{ .Values.router.service.httpPort }}
+            - --wire-bind
+            - 0.0.0.0:{{ .Values.router.service.wirePort }}
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.config.logLevel | quote }}
+            - name: REDDB_TOPOLOGY
+              value: {{ .Values.mode | quote }}
+            - name: REDDB_NODE_ROLE
+              value: "router"
+            - name: REDDB_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDDB_CLUSTER_PEERS
+              value: {{ include "reddb.clusterPeers" . | quote }}
+            - name: REDDB_ROUTER_TOPOLOGY_POLL_MS
+              value: {{ .Values.router.topologyPollMs | quote }}
+            - name: REDDB_ROUTER_RPC_TIMEOUT_MS
+              value: {{ .Values.router.rpcTimeoutMs | quote }}
+            {{- include "reddb.supervisorSecretEnv" . | nindent 12 }}
+            {{- with .Values.config.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "reddb.extraEnvFrom" . | nindent 10 }}
+          ports:
+            - name: wire
+              containerPort: {{ .Values.router.service.wirePort }}
+              protocol: TCP
+            - name: http
+              containerPort: {{ .Values.router.service.httpPort }}
+              protocol: TCP
+          {{- include "reddb.probes" . | nindent 10 }}
+          resources:
+            {{- toYaml .Values.router.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}
