@@ -56,13 +56,10 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- $defaultReplicaAffinity := include "reddb.replica.defaultAffinity" . }}
-      {{- if .Values.replica.affinity }}
+      {{- $replicaAffinity := include "reddb.composeAffinity" (dict "root" . "roleValues" .Values.replica "defaultAntiAffinity" (include "reddb.replica.defaultAffinity" .)) }}
+      {{- if $replicaAffinity }}
       affinity:
-        {{- toYaml .Values.replica.affinity | nindent 8 }}
-      {{- else if $defaultReplicaAffinity }}
-      affinity:
-        {{- $defaultReplicaAffinity | nindent 8 }}
+        {{- $replicaAffinity | nindent 8 }}
       {{- end }}
       {{- with .Values.replica.topologySpreadConstraints }}
       topologySpreadConstraints:

@@ -220,6 +220,15 @@
     "podLabels": { "type": "object" },
     "podSecurityContext": { "type": "object" },
     "securityContext": { "type": "object" },
+    "placement": {
+      "type": "object",
+      "properties": {
+        "allowedHostnames": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "primary": {
       "type": "object",
       "required": ["resources", "persistence", "service"],
@@ -258,6 +267,11 @@
         },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
+        "allowedHostnames": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "nodeAffinity": { "type": "object" },
         "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "type": "array" },
@@ -290,6 +304,11 @@
         },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
+        "allowedHostnames": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "nodeAffinity": { "type": "object" },
         "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "type": "array" },
@@ -328,6 +347,11 @@
         "discovery": { "type": "object" },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
+        "allowedHostnames": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "nodeAffinity": { "type": "object" },
         "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "type": "array" },

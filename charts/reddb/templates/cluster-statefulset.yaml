@@ -51,13 +51,10 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- $defaultClusterAffinity := include "reddb.cluster.defaultAffinity" . }}
-      {{- if .Values.cluster.affinity }}
+      {{- $clusterAffinity := include "reddb.composeAffinity" (dict "root" . "roleValues" .Values.cluster "defaultAntiAffinity" (include "reddb.cluster.defaultAffinity" .)) }}
+      {{- if $clusterAffinity }}
       affinity:
-        {{- toYaml .Values.cluster.affinity | nindent 8 }}
-      {{- else if $defaultClusterAffinity }}
-      affinity:
-        {{- $defaultClusterAffinity | nindent 8 }}
+        {{- $clusterAffinity | nindent 8 }}
       {{- end }}
       {{- with .Values.cluster.topologySpreadConstraints }}
       topologySpreadConstraints:

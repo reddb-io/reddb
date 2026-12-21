@@ -55,13 +55,10 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- $defaultPrimaryAffinity := include "reddb.primary.defaultAffinity" . }}
-      {{- if .Values.primary.affinity }}
+      {{- $primaryAffinity := include "reddb.composeAffinity" (dict "root" . "roleValues" .Values.primary "defaultAntiAffinity" (include "reddb.primary.defaultAffinity" .)) }}
+      {{- if $primaryAffinity }}
       affinity:
-        {{- toYaml .Values.primary.affinity | nindent 8 }}
-      {{- else if $defaultPrimaryAffinity }}
-      affinity:
-        {{- $defaultPrimaryAffinity | nindent 8 }}
+        {{- $primaryAffinity | nindent 8 }}
       {{- end }}
       {{- with .Values.primary.topologySpreadConstraints }}
       topologySpreadConstraints:
