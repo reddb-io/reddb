@@ -1316,15 +1316,37 @@ async fn cross_range_write_transaction_rejected_explicitly() {
 
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "BEGIN").expect("begin");
-        exec_sql(
+        // 1. Single-key explicit BEGIN write on a sharded collection fails
+        //    closed before mutating local or mirror state (`B-85`).
+        exec_sql(&rt0, "BEGIN").expect("begin 1");
+        let single_err = exec_sql(
             &rt0,
             &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10)"),
         )
-        .expect("first owned write in txn");
+        .expect_err("explicit BEGIN write on sharded collection must fail closed");
+        let single_msg = single_err.to_string().to_ascii_lowercase();
+        assert!(
+            single_msg.contains("unsupported") && single_msg.contains("transaction"),
+            "expected explicit unsupported cluster transaction error, got: {single_msg}"
+        );
+        // Abort-only fence: COMMIT must be rejected until explicit ROLLBACK.
+        let commit_err = exec_sql(&rt0, "COMMIT")
+            .expect_err("COMMIT after rejected cluster transaction write must fail closed");
+        assert!(
+            commit_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("aborted"),
+            "expected abort-only error on COMMIT, got: {commit_err}"
+        );
+        exec_sql(&rt0, "ROLLBACK").expect("rollback 1");
+
+        // 2. Multi-row cross-writer write inside BEGIN preserves explicit
+        //    WriteTransactionReject::CrossRange rejection.
+        exec_sql(&rt0, "BEGIN").expect("begin 2");
         let err = exec_sql(
             &rt0,
-            &format!("INSERT INTO ledger (id, delta) VALUES ({k2}, -10)"),
+            &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10), ({k2}, -10)"),
         )
         .expect_err("cross-writer write inside BEGIN transaction must be rejected");
         let msg = err.to_string();
@@ -1332,7 +1354,16 @@ async fn cross_range_write_transaction_rejected_explicitly() {
             msg.contains("cross-range write transaction spans") && msg.contains("unsupported"),
             "expected explicit WriteTransactionReject::CrossRange message, got: {msg}"
         );
-        let _ = exec_sql(&rt0, "ROLLBACK");
+        exec_sql(&rt0, "ROLLBACK").expect("rollback 2");
+
+        // Zero uncommitted rows leaked to owner or mirrors.
+        let count_res = exec_sql(&rt0, "SELECT COUNT(*) FROM ledger").expect("count ledger");
+        let count = count_res.result.records[0]
+            .get("count(*)")
+            .or_else(|| count_res.result.records[0].get("count"))
+            .expect("count column")
+            .display_string();
+        assert_eq!(count, "0", "rejected BEGIN writes must leave 0 rows");
     })
     .await
     .expect("join txn test");

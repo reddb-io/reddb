@@ -42,6 +42,20 @@ pub(crate) struct GroupSeekOutcome {
     pub lag: u64,
 }
 
+/// Authoritative durable confirmed progress for one Fanout consumer group
+/// `(queue, group)` inside `red.queue.meta` (`B-86`).
+///
+/// Captures ONLY durable confirmed state (never volatile `GroupRead` leases):
+/// - `watermark`: contiguous `(committed_position, committed_message_id)` from
+///   `KIND_GROUP_OFFSET_LC`
+/// - `residual_acked_ids`: sorted, deduplicated out-of-order confirmed
+///   `message_id`s from `KIND_ACKED_LC` strictly above the watermark.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FanoutGroupDurableState {
+    pub watermark: Option<(u64, u64)>,
+    pub residual_acked_ids: Vec<u64>,
+}
+
 /// Legacy meta-row kind written by the pre-lifecycle delivery path
 /// (`impl_queue::save_queue_pending`). The lifecycle adapter reads these
 /// so a message reserved through the legacy path is visible to
@@ -1269,6 +1283,189 @@ impl PrimaryQueueStore {
             .queue_hot_index()
             .apply_group_seek(queue, group, new_watermark, new_wm_eid);
         Ok(outcome)
+    }
+
+    /// Returns `true` if `queue` is configured with `QueueMode::Fanout`.
+    pub(crate) fn is_fanout_queue(&self, queue: &str) -> bool {
+        let store = self.store();
+        super::impl_queue::load_queue_config(store.as_ref(), queue).mode
+            == crate::storage::queue::QueueMode::Fanout
+    }
+
+    /// Resolve the target consumer group for a Fanout `QUEUE ACK` command
+    /// (including `DELIVERY '<did>'` handles where `group` is omitted in SQL).
+    pub(crate) fn resolve_fanout_ack_group(
+        &self,
+        queue: &str,
+        group: &str,
+        delivery_id: Option<&str>,
+    ) -> Option<String> {
+        if !group.is_empty() {
+            return Some(group.to_string());
+        }
+        let did = delivery_id?;
+        let now_ns = now_unix_ns();
+        if let Some(lease) = self
+            .runtime
+            .queue_hot_index()
+            .volatile()
+            .fanout_resolve_delivery(queue, did, now_ns)
+        {
+            return Some(lease.group);
+        }
+        let store = self.store();
+        if let Some(hit) = self
+            .runtime
+            .queue_hot_index()
+            .resolve_ack_by_delivery(store.as_ref(), did)
+            .filter(|hit| hit.entry.queue == queue)
+        {
+            return Some(hit.entry.group);
+        }
+        self.find_pending_by_delivery(did)
+            .filter(|(_, row)| row.queue == queue)
+            .map(|(_, row)| row.group)
+    }
+
+    /// Snapshot the authoritative durable confirmed state (`KIND_GROUP_OFFSET_LC`
+    /// watermark + `KIND_ACKED_LC` out-of-order confirmed IDs) for `(queue, group)`.
+    pub(crate) fn snapshot_fanout_group_durable_state(
+        &self,
+        queue: &str,
+        group: &str,
+    ) -> FanoutGroupDurableState {
+        let mut watermark: Option<(u64, u64)> = None;
+        for (_, row) in self.subject_rows(KIND_GROUP_OFFSET_LC, queue, Some(group), None) {
+            if let (Some(pos), Some(mid)) = (
+                row_u64(&row, "committed_position"),
+                row_u64(&row, "committed_message_id"),
+            ) {
+                watermark = Some(match watermark {
+                    Some(prev) => prev.max((pos, mid)),
+                    None => (pos, mid),
+                });
+            }
+        }
+        let mut residual_acked_ids: Vec<u64> = self
+            .subject_rows(KIND_ACKED_LC, queue, Some(group), None)
+            .into_iter()
+            .filter_map(|(_, row)| row_u64(&row, "message_id"))
+            .collect();
+        residual_acked_ids.sort_unstable();
+        residual_acked_ids.dedup();
+        FanoutGroupDurableState {
+            watermark,
+            residual_acked_ids,
+        }
+    }
+
+    /// Atomically apply a replicated durable Fanout group state (`watermark` +
+    /// out-of-order `residual_acked_ids`) onto a mirror's `red.queue.meta`
+    /// without re-executing deliveries or touching any other consumer group (`B-86`).
+    pub(crate) fn apply_replicated_fanout_group_state(
+        &self,
+        queue: &str,
+        group: &str,
+        incoming: &FanoutGroupDurableState,
+        allow_regression: bool,
+    ) -> Result<()> {
+        let store = self.store();
+        let _publication = store.vault_publication_lock.lock();
+        let created = store.get_collection(QUEUE_META_COLLECTION).is_none();
+        let _ = store.get_or_create_collection(QUEUE_META_COLLECTION);
+        if created {
+            let _ = super::queue_storage_index::prepare_meta_store(store.as_ref());
+        }
+
+        let current = self.snapshot_fanout_group_durable_state(queue, group);
+        let (target_watermark, target_acked): (Option<(u64, u64)>, Vec<u64>) = if allow_regression {
+            let mut ids = incoming.residual_acked_ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            (incoming.watermark, ids)
+        } else {
+            let wm = match (current.watermark, incoming.watermark) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            };
+            let mut ids = if incoming.watermark >= current.watermark {
+                incoming.residual_acked_ids.clone()
+            } else {
+                let mut merged = current.residual_acked_ids.clone();
+                merged.extend_from_slice(&incoming.residual_acked_ids);
+                merged
+            };
+            ids.sort_unstable();
+            ids.dedup();
+            (wm, ids)
+        };
+
+        let acked_set: std::collections::HashSet<u64> = target_acked.iter().copied().collect();
+        let mut old_meta_eids = Vec::new();
+        for kind in [KIND_GROUP_OFFSET_LC, KIND_ACKED_LC] {
+            for (eid, _) in self.subject_rows(kind, queue, Some(group), None) {
+                old_meta_eids.push(eid);
+            }
+        }
+        if allow_regression {
+            for kind in [KIND_PENDING_LC, KIND_PENDING_LEGACY, KIND_ATTEMPTS_LC] {
+                for (eid, _) in self.subject_rows(kind, queue, Some(group), None) {
+                    old_meta_eids.push(eid);
+                }
+            }
+        } else {
+            for kind in [KIND_PENDING_LC, KIND_PENDING_LEGACY, KIND_ATTEMPTS_LC] {
+                for (eid, row) in self.subject_rows(kind, queue, Some(group), None) {
+                    if let Some(mid) = row_u64(&row, "message_id") {
+                        let absorbed_by_wm = target_watermark
+                            .is_some_and(|(_, wm_id)| wm_id != u64::MAX && mid <= wm_id);
+                        if absorbed_by_wm || acked_set.contains(&mid) {
+                            old_meta_eids.push(eid);
+                        }
+                    }
+                }
+            }
+        }
+        old_meta_eids.sort_unstable_by_key(|e| e.raw());
+        old_meta_eids.dedup();
+
+        let mut rows = crate::storage::unified::store::RowPublication::default();
+        for eid in old_meta_eids {
+            rows.deletes.push((QUEUE_META_COLLECTION.to_string(), eid));
+        }
+        if let Some((wm_pos, wm_id)) = target_watermark {
+            let eid = store.next_entity_id();
+            rows.inserts.push((
+                QUEUE_META_COLLECTION.to_string(),
+                queue_meta_entity_with_id(eid, group_offset_fields(queue, group, wm_pos, wm_id)),
+                None,
+            ));
+        }
+        for mid in &target_acked {
+            let eid = store.next_entity_id();
+            let fields = HashMap::from([
+                ("kind".into(), Value::text(KIND_ACKED_LC)),
+                ("queue".into(), Value::text(queue)),
+                ("group".into(), Value::text(group)),
+                ("message_id".into(), Value::UnsignedInteger(*mid)),
+            ]);
+            rows.inserts.push((
+                QUEUE_META_COLLECTION.to_string(),
+                queue_meta_entity_with_id(eid, fields),
+                None,
+            ));
+        }
+        store
+            .publish_rows(rows)
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
+
+        self.runtime.queue_hot_index().invalidate_pending(queue);
+        self.runtime
+            .queue_hot_index()
+            .volatile()
+            .invalidate_fanout_group(queue, group);
+        Ok(())
     }
 
     /// Batch ordinary autocommit READs before taking the publication fence.

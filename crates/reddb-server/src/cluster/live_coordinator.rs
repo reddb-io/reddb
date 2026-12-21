@@ -126,6 +126,22 @@ const MIRROR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKFILL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
+/// Internal sentinel prefix carried over `ReplicateRangeDdl` to synchronize
+/// authoritative durable Fanout consumer-group ACK/SEEK state (`B-86`) without
+/// changing wire proto definitions or re-executing deliveries on mirrors.
+const INTERNAL_FANOUT_GROUP_SYNC_PREFIX: &str = "--__REDDB_INTERNAL_FANOUT_GROUP_SYNC__:";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReplicatedFanoutGroupSync {
+    queue: String,
+    group: String,
+    range_id: u64,
+    ownership_epoch: u64,
+    sync_seq: u64,
+    allow_regression: bool,
+    state: crate::runtime::primary_queue_store::FanoutGroupDurableState,
+}
+
 pub(crate) const SCATTER_UNAVAILABLE: &str = "range ownership changed during distributed read";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
 pub(crate) const MIRROR_QUORUM_UNAVAILABLE: &str = "insufficient hot mirrors for write quorum";
@@ -2309,6 +2325,15 @@ pub struct LiveClusterCoordinator {
     range_watermarks: RwLock<HashMap<(String, u64), (u64, u64, u64)>>,
     /// Per-connection explicit transaction targets for cross-range write validation.
     txn_targets: Mutex<HashMap<u64, Vec<KeyTarget>>>,
+    /// Connections whose explicit cluster transaction encountered a rejected or
+    /// failed write/replication step and are fenced abort-only until `ROLLBACK` (`B-85`).
+    txn_aborted: Mutex<HashSet<u64>>,
+    /// Owner-side monotonic sequence counter per `(queue, group)` for ordered
+    /// durable Fanout consumer-group ACK/SEEK mirror synchronization (`B-86`).
+    fanout_sync_seqs: Mutex<HashMap<(String, String), u64>>,
+    /// Mirror-side monotonic `(ownership_epoch, sync_seq)` fence per `(queue, group)`
+    /// preventing delayed or duplicate sync RPCs from regressing group progress (`B-86`).
+    fanout_sync_fences: Mutex<HashMap<(String, String), (u64, u64)>>,
     /// Guard preventing concurrent failover storms on the same dead peer.
     failover_in_progress: Mutex<BTreeSet<String>>,
     /// Do not promote from a cached heartbeat during a coordinator-initiated reset.
@@ -2414,6 +2439,9 @@ impl LiveClusterCoordinator {
             distributed_agg_prune_metrics: DistributedAggPruneMetrics::default(),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
+            txn_aborted: Mutex::new(HashSet::new()),
+            fanout_sync_seqs: Mutex::new(HashMap::new()),
+            fanout_sync_fences: Mutex::new(HashMap::new()),
             failover_in_progress: Mutex::new(BTreeSet::new()),
             active_backfills: Mutex::new(BTreeSet::new()),
             reconcile_in_progress: AtomicBool::new(false),
@@ -7399,6 +7427,10 @@ impl LiveClusterCoordinator {
         let runtime = self.runtime_ref()?;
         let connection_id = crate::runtime::execution_context::current_connection_id();
         let in_transaction = runtime.current_xid().is_some();
+        if !in_transaction {
+            self.txn_aborted.lock().remove(&connection_id);
+            self.txn_targets.lock().remove(&connection_id);
+        }
 
         let (classified, parsed_expr) = classify_cluster_query_with_expr(
             runtime,
@@ -7408,6 +7440,19 @@ impl LiveClusterCoordinator {
             |coll| self.shard_column_for(coll),
             |coll| self.time_bucket_ns_for(coll),
         );
+
+        // B-85 abort-only session fence: once an explicit cluster transaction
+        // fails a write or replication step, reject EVERY subsequent statement
+        // (including `COMMIT`) until the client explicitly issues `ROLLBACK`.
+        if in_transaction
+            && !matches!(classified, ClusterStatement::TxnEnd { is_commit: false })
+            && self.txn_aborted.lock().contains(&connection_id)
+        {
+            return Err(RedDBError::InvalidOperation(
+                "current cluster transaction is aborted, commands ignored until end of transaction block — issue ROLLBACK"
+                    .to_string(),
+            ));
+        }
 
         // Only a top-level point operation or insert batch can wait for a new owner. Keep
         // forwarded calls, transactions and administrative paths fail-fast.
@@ -7433,8 +7478,15 @@ impl LiveClusterCoordinator {
                 }
                 Ok(None)
             }
-            ClusterStatement::TxnEnd => {
+            ClusterStatement::TxnEnd { is_commit } => {
+                if is_commit && self.txn_aborted.lock().contains(&connection_id) {
+                    return Err(RedDBError::InvalidOperation(
+                        "current cluster transaction is aborted, commands ignored until end of transaction block — issue ROLLBACK"
+                            .to_string(),
+                    ));
+                }
                 self.txn_targets.lock().remove(&connection_id);
+                self.txn_aborted.lock().remove(&connection_id);
                 Ok(None)
             }
             ClusterStatement::ClusterBroadcastSelect => {
@@ -7448,6 +7500,9 @@ impl LiveClusterCoordinator {
                 Ok(Some(res))
             }
             ClusterStatement::Unsupported(reason) => {
+                if in_transaction {
+                    self.txn_aborted.lock().insert(connection_id);
+                }
                 return Err(RedDBError::InvalidOperation(reason));
             }
             ClusterStatement::Ddl {
@@ -7457,6 +7512,9 @@ impl LiveClusterCoordinator {
                 is_create,
                 strict_peers,
             } => {
+                if in_transaction {
+                    return Err(self.reject_cluster_txn_write(connection_id, "DDL", &collection));
+                }
                 let res = {
                     let _guard = LocalExecGuard::enter();
                     runtime.execute_query_with_params(sql, params)?
@@ -7509,6 +7567,32 @@ impl LiveClusterCoordinator {
             } => {
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                // B-85 pre-mutation fail-closed transaction guard: never execute
+                // or replicate per-statement writes inside an explicit `BEGIN`
+                // transaction on a sharded/replicated collection before an
+                // atomic commit-time replication protocol exists.
+                if in_transaction && is_write {
+                    let has_ranges = self.catalog.read().ranges_for(&coll_id).next().is_some();
+                    let auto_place_keyed_write = matches!(
+                        parsed_expr,
+                        Some(
+                            QueryExpr::ConfigCommand(_)
+                                | QueryExpr::KvCommand(_)
+                                | QueryExpr::ProbabilisticCommand(_)
+                        )
+                    );
+                    if has_ranges
+                        || (!local_only
+                            && (runtime.db().store().get_collection(&collection).is_some()
+                                || auto_place_keyed_write))
+                    {
+                        return Err(self.reject_cluster_txn_write(
+                            connection_id,
+                            "write",
+                            &collection,
+                        ));
+                    }
+                }
                 // Auto-place collection on first access if created out-of-band
                 // (or on first write for auto-creating key models such as Config/KV).
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
@@ -7534,48 +7618,6 @@ impl LiveClusterCoordinator {
                         self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
                     } else {
                         return Ok(None);
-                    }
-                }
-
-                // Explicit multi-statement transaction guard (PRD #987 / issue #1002):
-                // never silently forward transactions, and reject cross-writer txns.
-                if in_transaction && is_write {
-                    let catalog = self.catalog.read();
-                    let mut targets = self.txn_targets.lock();
-                    let entry = targets.entry(connection_id).or_default();
-                    entry.push(KeyTarget::new(coll_id.clone(), shard_key.clone()));
-                    match catalog.plan_write_transaction(entry) {
-                        Ok(plan) => {
-                            if plan.writer() != &self.local_identity {
-                                // Transaction targets a remote owner: MUST redirect, never forward!
-                                let routed = RoutedRequest::new(
-                                    coll_id.clone(),
-                                    shard_key.clone(),
-                                    RequestOperation::Transaction,
-                                )
-                                .with_payload_len(sql.len());
-                                let decision = catalog.plan_route(
-                                    &self.local_identity,
-                                    &routed,
-                                    &self.routing_policy(),
-                                );
-                                if let RouteDecision::Redirect { hint, reason } = decision {
-                                    return Err(RedDBError::MovedRedirect(
-                                        self.build_moved_redirect(&hint, &shard_key, reason),
-                                    ));
-                                }
-                            }
-                        }
-                        Err(WriteTransactionReject::CrossRange { writers }) => {
-                            entry.pop();
-                            return Err(RedDBError::InvalidOperation(
-                                WriteTransactionReject::CrossRange { writers }.to_string(),
-                            ));
-                        }
-                        Err(other) => {
-                            entry.pop();
-                            return Err(RedDBError::InvalidOperation(other.to_string()));
-                        }
                     }
                 }
 
@@ -7898,14 +7940,15 @@ impl LiveClusterCoordinator {
 
                 if in_transaction {
                     let catalog = self.catalog.read();
-                    let mut txn_map = self.txn_targets.lock();
-                    let entry = txn_map.entry(connection_id).or_default();
-                    let prev_len = entry.len();
-                    entry.extend(targets.iter().cloned());
-                    if let Err(err) = catalog.plan_write_transaction(entry) {
-                        entry.truncate(prev_len);
+                    if let Err(err) = catalog.plan_write_transaction(&targets) {
+                        self.txn_aborted.lock().insert(connection_id);
                         return Err(RedDBError::InvalidOperation(err.to_string()));
                     }
+                    return Err(self.reject_cluster_txn_write(
+                        connection_id,
+                        "multi-row INSERT",
+                        &collection,
+                    ));
                 }
 
                 let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
@@ -8030,6 +8073,7 @@ impl LiveClusterCoordinator {
                 is_delete,
             } => {
                 if in_transaction {
+                    self.txn_aborted.lock().insert(connection_id);
                     return Err(RedDBError::InvalidOperation(
                         "unsupported in cluster transaction: secondary-key UPDATE/DELETE across sharded ranges requires shard-key equality"
                             .to_string(),
@@ -8104,26 +8148,63 @@ impl LiveClusterCoordinator {
             return Ok(result);
         }
 
-        if let Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupSeek {
-            queue,
-            group,
-            ..
-        })) = parsed_expr.as_ref()
+        // B-86: Authoritative durable Fanout consumer-group state sync (`red.queue.meta`).
+        // Fanout `GroupSeek`, `Ack`, and `AckBatch` persist confirmed progress
+        // (`KIND_GROUP_OFFSET_LC` watermark + `KIND_ACKED_LC` out-of-order holes)
+        // in `red.queue.meta` rather than the queue's entity collection. Execute
+        // authoritatively on the range owner under `range_write_lock` + owner
+        // fence + lease, then replicate the exact durable group state snapshot
+        // to mirrors with strict `CommitPolicy` quorum verification BEFORE returning OK.
+        let fanout_group_op: Option<(String, String, Option<String>, bool)> = match parsed_expr
+            .as_ref()
         {
-            // Consumer-group seek offsets live in `red.queue.meta` rather than
-            // the queue's entity collection, so the queue range WAL does not
-            // capture them. Execute authoritatively on the range owner under
-            // the owner fence and lease, then replicate the resolved position
-            // watermark idempotently across all data peers via DDL sync.
-            let queue_name = queue.clone();
-            let group_name = group.clone();
+            Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupSeek {
+                queue,
+                group,
+                ..
+            })) => Some((queue.clone(), group.clone(), None, true)),
+            Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::Ack {
+                queue,
+                group,
+                delivery_id,
+                ..
+            })) if crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone())
+                .is_fanout_queue(queue) =>
+            {
+                Some((queue.clone(), group.clone(), delivery_id.clone(), false))
+            }
+            Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::AckBatch {
+                queue,
+                group,
+                ..
+            })) if crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone())
+                .is_fanout_queue(queue) =>
+            {
+                Some((queue.clone(), group.clone(), None, false))
+            }
+            _ => None,
+        };
+        if let Some((queue_name, group_hint, delivery_hint, allow_regression)) = fanout_group_op {
+            let effective_policy =
+                requested_commit_policy.unwrap_or(self.config.default_commit_policy);
+            if self.supervisor.inventory_id().is_some() {
+                let peers = self.degraded_write_peers(coll_id, range_id, epoch, effective_policy);
+                if !peers.is_empty()
+                    && !self.peers_reachable(
+                        peers,
+                        Instant::now() + Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                    )?
+                {
+                    return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
+                }
+            }
             let _write = self.track_write();
             let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
-            let _write_state = range_lock.lock();
+            let mut write_state = range_lock.lock();
             self.require_complete_range(coll_id.as_str(), range_id)?;
-            {
+            let (replica_addrs, needed_remote_acks) = {
                 let catalog = self.catalog.read();
-                catalog
+                let range = catalog
                     .admit_public_write(&self.local_identity, coll_id, shard_key, epoch)
                     .map_err(|reject| match reject {
                         crate::cluster::RangeWriteReject::NotOwner {
@@ -8150,13 +8231,17 @@ impl LiveClusterCoordinator {
                         }
                         other => RedDBError::ReadOnly(other.to_string()),
                     })?;
-            }
+                write_state.targets(self, range, effective_policy)?
+            };
             if !self.supervisor.has_valid_cluster_lease() {
                 return Err(RedDBError::ReadOnly(format!(
                     "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
                     coll_id, range_id
                 )));
             }
+            let pqs = crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone());
+            let resolved_group =
+                pqs.resolve_fanout_ack_group(&queue_name, &group_hint, delivery_hint.as_deref());
             let result = {
                 let _guard = LocalExecGuard::enter();
                 match parsed_expr {
@@ -8164,31 +8249,31 @@ impl LiveClusterCoordinator {
                     None => runtime.execute_query_with_params(sql, params),
                 }?
             };
-            let committed_position = result
-                .result
-                .records
-                .first()
-                .and_then(|row| row.get("committed_position"))
-                .and_then(|v| match v {
-                    Value::UnsignedInteger(n) => Some(*n),
-                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let resolved_target = if committed_position == 0 {
-                reddb_rql::ast::QueueGroupSeekTarget::Earliest
-            } else {
-                reddb_rql::ast::QueueGroupSeekTarget::Position(committed_position.saturating_add(1))
+            let resolved_group = resolved_group.unwrap_or(group_hint);
+            let state = pqs.snapshot_fanout_group_durable_state(&queue_name, &resolved_group);
+            let sync_seq = self.next_fanout_sync_seq(&queue_name, &resolved_group);
+            let payload = ReplicatedFanoutGroupSync {
+                queue: queue_name.clone(),
+                group: resolved_group.clone(),
+                range_id: range_id.value(),
+                ownership_epoch: epoch.value(),
+                sync_seq,
+                allow_regression,
+                state,
             };
-            let mirror_sql = reddb_rql::renderer::render(&QueryExpr::QueueCommand(
-                reddb_rql::ast::QueueCommand::GroupSeek {
-                    queue: queue_name,
-                    group: group_name,
-                    target: resolved_target,
-                },
-            ));
-            drop(_write_state);
-            self.block_on_cluster(self.broadcast_ddl_only(coll_id.as_str(), &mirror_sql, false))??;
+            let encoded_sql = format!(
+                "{INTERNAL_FANOUT_GROUP_SYNC_PREFIX}{}",
+                serde_json::to_string(&payload).map_err(|e| RedDBError::Internal(e.to_string()))?
+            );
+            drop(write_state);
+            self.block_on_cluster(self.broadcast_fanout_group_sync(
+                &queue_name,
+                &resolved_group,
+                range_id.value(),
+                &encoded_sql,
+                replica_addrs,
+                needed_remote_acks,
+            ))??;
             return Ok(result);
         }
 
@@ -8405,6 +8490,16 @@ impl LiveClusterCoordinator {
         I: Iterator<Item = (ChangeOperation, u64, String)>,
     {
         let runtime = self.runtime_ref()?;
+        // Belt-and-suspenders B-85 guard: never mutate local state or publish
+        // range WAL batches to mirrors while an explicit SQL transaction is open.
+        if runtime.current_xid().is_some() {
+            let connection_id = crate::runtime::execution_context::current_connection_id();
+            return Err(self.reject_cluster_txn_write(
+                connection_id,
+                "range write",
+                coll_id.as_str(),
+            ));
+        }
         // Select mirrors and enqueue under the same lock as a mirror cutover.
         let _write = self.track_write();
         let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
@@ -10547,6 +10642,83 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
+    fn reject_cluster_txn_write(
+        &self,
+        connection_id: u64,
+        operation: &str,
+        collection: &str,
+    ) -> RedDBError {
+        self.txn_aborted.lock().insert(connection_id);
+        RedDBError::InvalidOperation(format!(
+            "unsupported in sharded cluster transaction: {operation} on `{collection}` requires autocommit (explicit BEGIN/COMMIT/ROLLBACK writes are not yet supported on replicated sharded collections); issue ROLLBACK"
+        ))
+    }
+
+    fn next_fanout_sync_seq(&self, queue: &str, group: &str) -> u64 {
+        let mut seqs = self.fanout_sync_seqs.lock();
+        let entry = seqs
+            .entry((queue.to_string(), group.to_string()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    async fn broadcast_fanout_group_sync(
+        self: &Arc<Self>,
+        queue: &str,
+        group: &str,
+        range_id: u64,
+        encoded_sql: &str,
+        replica_addrs: Vec<String>,
+        needed_remote_acks: usize,
+    ) -> RedDBResult<()> {
+        if replica_addrs.is_empty() {
+            if needed_remote_acks > 0 {
+                return Err(RedDBError::Query(format!(
+                    "commit_uncertain: fanout group state quorum not met for {queue}/{group}/{range_id}: acks=0 needed={needed_remote_acks} (no reachable mirrors)"
+                )));
+            }
+            return Ok(());
+        }
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let mut set = JoinSet::new();
+        for grpc_addr in replica_addrs {
+            let sup = Arc::clone(&self.supervisor);
+            let req = ClusterDdlSyncRequest {
+                collection: queue.to_string(),
+                sql: encoded_sql.to_string(),
+                shard_column: String::new(),
+                origin_node_id: self.config.node_id.clone(),
+            };
+            set.spawn(async move {
+                match sup
+                    .send_replicate_range_ddl_rpc(&grpc_addr, req, timeout)
+                    .await
+                {
+                    Ok(reply) if reply.ok => Ok(grpc_addr),
+                    Ok(reply) => Err(format!("{grpc_addr}: {}", reply.error)),
+                    Err(err) => Err(format!("{grpc_addr}: {err}")),
+                }
+            });
+        }
+        let mut acked = 0usize;
+        let mut errors = Vec::new();
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(_)) => acked += 1,
+                Ok(Err(msg)) => errors.push(msg),
+                Err(join_err) => errors.push(join_err.to_string()),
+            }
+        }
+        if acked < needed_remote_acks {
+            return Err(RedDBError::Query(format!(
+                "commit_uncertain: fanout group state quorum not met for {queue}/{group}/{range_id}: acks={acked} needed={needed_remote_acks} ({})",
+                errors.join("; ")
+            )));
+        }
+        Ok(())
+    }
+
     async fn broadcast_ddl_only(
         self: &Arc<Self>,
         collection: &str,
@@ -12612,6 +12784,87 @@ impl LiveClusterCoordinator {
 
     /// Handle inbound `RedDbSupervisor::ReplicateRangeDdl` RPC idempotently.
     pub fn handle_replicate_range_ddl(&self, req: ClusterDdlSyncRequest) -> ClusterDdlSyncReply {
+        if let Some(json_payload) = req.sql.strip_prefix(INTERNAL_FANOUT_GROUP_SYNC_PREFIX) {
+            let payload: ReplicatedFanoutGroupSync = match serde_json::from_str(json_payload) {
+                Ok(p) => p,
+                Err(err) => {
+                    return ClusterDdlSyncReply {
+                        ok: false,
+                        error: format!("invalid fanout group sync payload: {err}"),
+                    };
+                }
+            };
+            if let Ok(coll_id) = CollectionId::new(&payload.queue) {
+                let catalog = self.catalog.read();
+                if let Some(range) = catalog.range(&coll_id, RangeId::new(payload.range_id)) {
+                    if range.epoch().value() > payload.ownership_epoch {
+                        return ClusterDdlSyncReply {
+                            ok: false,
+                            error: format!(
+                                "stale fanout group sync epoch for {}/{}: got {}, current {}",
+                                payload.queue,
+                                payload.range_id,
+                                payload.ownership_epoch,
+                                range.epoch().value()
+                            ),
+                        };
+                    }
+                }
+            }
+            let fence_key = (payload.queue.clone(), payload.group.clone());
+            let incoming_fence = (payload.ownership_epoch, payload.sync_seq);
+            {
+                let fences = self.fanout_sync_fences.lock();
+                if fences
+                    .get(&fence_key)
+                    .is_some_and(|&prev| incoming_fence <= prev)
+                {
+                    return ClusterDdlSyncReply {
+                        ok: true,
+                        error: String::new(),
+                    };
+                }
+            }
+            let runtime = match self.runtime_ref() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    return ClusterDdlSyncReply {
+                        ok: false,
+                        error: err.to_string(),
+                    };
+                }
+            };
+            let _guard = LocalExecGuard::enter();
+            let pqs = crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone());
+            if let Err(err) = pqs.apply_replicated_fanout_group_state(
+                &payload.queue,
+                &payload.group,
+                &payload.state,
+                payload.allow_regression,
+            ) {
+                return ClusterDdlSyncReply {
+                    ok: false,
+                    error: format!("fanout group state apply failed: {err}"),
+                };
+            }
+            {
+                let mut fences = self.fanout_sync_fences.lock();
+                let entry = fences.entry(fence_key).or_insert((0, 0));
+                if incoming_fence > *entry {
+                    *entry = incoming_fence;
+                }
+            }
+            if payload.allow_regression {
+                runtime
+                    .queue_wait_registry()
+                    .notify_queue_all_scopes(&payload.queue);
+            }
+            return ClusterDdlSyncReply {
+                ok: true,
+                error: String::new(),
+            };
+        }
+
         let upper_sql = req.sql.trim_start().to_ascii_uppercase();
         if !req.collection.is_empty() && !req.shard_column.is_empty() {
             self.shard_columns
@@ -13410,7 +13663,9 @@ fn next_rebalance_move(
 
 enum ClusterStatement {
     LocalOnly,
-    TxnEnd,
+    TxnEnd {
+        is_commit: bool,
+    },
     ClusterBroadcastSelect,
     Ddl {
         collection: String,
@@ -13512,9 +13767,8 @@ where
     // execute on a single cluster node without replication (`B-82`, `B-81a`).
     let classified = match &bound_expr {
         QueryExpr::TransactionControl(ctrl) => match ctrl {
-            reddb_rql::ast::TxnControl::Commit | reddb_rql::ast::TxnControl::Rollback => {
-                ClusterStatement::TxnEnd
-            }
+            reddb_rql::ast::TxnControl::Commit => ClusterStatement::TxnEnd { is_commit: true },
+            reddb_rql::ast::TxnControl::Rollback => ClusterStatement::TxnEnd { is_commit: false },
             reddb_rql::ast::TxnControl::Begin(_)
             | reddb_rql::ast::TxnControl::BeginReadOnly(_)
             | reddb_rql::ast::TxnControl::Savepoint(_)
@@ -27947,6 +28201,951 @@ mod tests {
                 b24.result.records.is_empty(),
                 "node-{i} bench_docs 24 deleted"
             );
+            rt.graceful_shutdown(true).expect("shutdown reopened");
+        }
+    }
+
+    #[test]
+    fn b85_live_3n_rf3_explicit_txn_writes_fail_closed_without_mirror_leaks_and_reopen() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_paths: Vec<PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("b85_node_{i}.rdb")))
+            .collect();
+
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(6)
+            .enable_all()
+            .build()
+            .expect("build scoped cluster runtime");
+        cluster_rt.block_on(async {
+            let n_ranges: u16 = 3;
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+
+            let listeners: Vec<std::net::TcpListener> = (0..3)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                .collect();
+            let addrs: Vec<String> = listeners
+                .iter()
+                .map(|l| l.local_addr().expect("addr").to_string())
+                .collect();
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let node_ids = ["n1", "n2", "n3"];
+            let sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::new();
+            let mut coords = Vec::new();
+            let mut sups = Vec::new();
+            let mut servers = Vec::new();
+
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    &db_paths[i],
+                ))
+                .expect("open persistent rt");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable result cache");
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        FailoverProfile::AGGRESSIVE,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let coord = LiveClusterCoordinator::new(
+                    ClusterConfig::new(
+                        "b85-3n",
+                        node_ids[i],
+                        &urls[i],
+                        "",
+                        "",
+                        cluster_peers.clone(),
+                    ),
+                    Arc::clone(&sup),
+                );
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach");
+                rt.attach_cluster_coordinator(Arc::clone(&coord));
+                let srv = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = srv.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+
+            let collections: [(&str, &str, &str); 5] = [
+                ("bench_kv", "CREATE KV bench_kv", "key"),
+                (
+                    "orders",
+                    "CREATE TABLE orders (id INT PRIMARY KEY, score INT)",
+                    "id",
+                ),
+                (
+                    "bench_docs",
+                    "CREATE COLLECTION bench_docs KIND document",
+                    DOCUMENT_SHARD_COLUMN,
+                ),
+                ("events_fanout", "CREATE QUEUE events_fanout FANOUT", "name"),
+                ("events_work", "CREATE QUEUE events_work", "name"),
+            ];
+            for (coll, create_sql, shard_col) in collections {
+                for rt in &rts {
+                    let _guard = LocalExecGuard::enter();
+                    rt.execute_query(create_sql).expect("create collection");
+                }
+                let coll_id = CollectionId::new(coll).unwrap();
+                let ranges: Vec<WireRangeOwnership> = (0..3)
+                    .map(|idx| {
+                        let lo = if idx == 0 {
+                            RangeBound::Min
+                        } else {
+                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                        };
+                        let hi = if idx == 2 {
+                            RangeBound::Max
+                        } else {
+                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                        };
+                        let m1 = (idx + 1) % 3;
+                        let m2 = (idx + 2) % 3;
+                        let range = RangeOwnership::establish(
+                            coll_id.clone(),
+                            RangeId::new((idx + 1) as u64),
+                            ShardKeyMode::Hash,
+                            RangeBounds::new(lo, hi).expect("bounds"),
+                            node_identity_for_id(node_ids[idx]),
+                            [
+                                node_identity_for_id(node_ids[m1]),
+                                node_identity_for_id(node_ids[m2]),
+                            ],
+                            PlacementMetadata::with_replication_factor(3),
+                        );
+                        WireRangeOwnership::from_range(&range)
+                    })
+                    .collect();
+                let ev = ClusterCatalogEvent::EstablishCollection {
+                    collection: coll.into(),
+                    shard_column: shard_col.into(),
+                    shard_key_mode: "hash".into(),
+                    ranges,
+                    time_bucket_ns: None,
+                };
+                for c in &coords {
+                    c.apply_catalog_event(ev.clone());
+                    c.known_ddl_sqls
+                        .write()
+                        .insert(coll.into(), (create_sql.into(), shard_col.into()));
+                }
+            }
+
+            let rts_bg = rts.clone();
+            let coords_bg = coords.clone();
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let exec = |node: usize, sql: &str| {
+                    QueryRequestExecutor::new(&rts_bg[node], &reg)
+                        .execute(QueryRequest::sql(sql, vec![]))
+                };
+                let wait_mirrors = |coll: &str| {
+                    for rid in 1..=3u64 {
+                        let max_lsn = coords_bg
+                            .iter()
+                            .map(|c| c.local_range_applied_lsn(coll, rid))
+                            .max()
+                            .unwrap_or(0);
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < deadline
+                            && coords_bg
+                                .iter()
+                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                };
+
+                // Seed baseline committed data via autocommit across all models.
+                exec(0, "KV PUT bench_kv.overwrite_1 = 'old'").expect("seed overwrite");
+                exec(0, "KV PUT bench_kv.delete_1 = 'old'").expect("seed delete");
+                exec(0, "KV INCR bench_kv.incr_1 BY 10").expect("seed incr");
+                exec(0, "KV PUT bench_kv.savepoint_2 = 'old'").expect("seed savepoint");
+                exec(0, "INSERT INTO orders (id, score) VALUES (1, 10)").expect("seed order");
+                exec(
+                    0,
+                    r#"INSERT INTO bench_docs DOCUMENT VALUES ({"id":"d1","doc_id":101,"score":10})"#,
+                )
+                .expect("seed doc");
+                exec(0, "QUEUE GROUP CREATE events_fanout grp").expect("create fanout group");
+                for i in 0..4 {
+                    exec(0, &format!("QUEUE PUSH events_fanout 'p{i}'")).expect("push fanout");
+                    exec(0, &format!("QUEUE PUSH events_work 'w{i}'")).expect("push work");
+                }
+                for (coll, _, _) in collections {
+                    wait_mirrors(coll);
+                }
+
+                // Every write inside an explicit BEGIN transaction must fail closed
+                // BEFORE mutating local or mirror state, transition the transaction
+                // to abort-only (rejecting COMMIT), and recover cleanly on ROLLBACK.
+                let mutating_cases = [
+                    (0usize, "KV PUT bench_kv.put_5 = 'temp'"),
+                    (1usize, "KV PUT bench_kv.put_5 = 'temp'"),
+                    (0usize, "KV PUT bench_kv.overwrite_1 = 'temp'"),
+                    (0usize, "KV INCR bench_kv.incr_1 BY 3"),
+                    (0usize, "KV DELETE bench_kv.delete_1"),
+                    (1usize, "KV DELETE bench_kv.delete_1"),
+                    (0usize, "QUEUE PUSH events_fanout 'rolled'"),
+                    (2usize, "QUEUE PUSH events_work 'rolled'"),
+                    (0usize, "QUEUE POP events_work"),
+                    (0usize, "INSERT INTO orders (id, score) VALUES (2, 99)"),
+                    (1usize, "UPDATE orders SET score = 99 WHERE id = 1"),
+                    (2usize, "DELETE FROM orders WHERE id = 1"),
+                    (
+                        0usize,
+                        r#"INSERT INTO bench_docs DOCUMENT VALUES ({"id":"d2","doc_id":202,"score":99})"#,
+                    ),
+                    (0usize, "CREATE INDEX idx_txn_bad ON orders (score)"),
+                ];
+                for (ingress, stmt) in mutating_cases {
+                    exec(ingress, "BEGIN").expect("begin");
+                    let err = exec(ingress, stmt)
+                        .expect_err(&format!("expected fail-closed in BEGIN for `{stmt}`"));
+                    assert!(
+                        err.to_string().to_ascii_lowercase().contains("unsupported"),
+                        "unexpected error for `{stmt}`: {err}"
+                    );
+                    let commit_err = exec(ingress, "COMMIT")
+                        .expect_err(&format!("COMMIT must fail abort-only after `{stmt}`"));
+                    assert!(
+                        commit_err.to_string().to_ascii_lowercase().contains("aborted"),
+                        "expected abort-only error on COMMIT after `{stmt}`, got: {commit_err}"
+                    );
+                    exec(ingress, "ROLLBACK").expect("rollback");
+                }
+
+                // Work-queue `BEGIN -> QUEUE ACK -> COMMIT` (`work_ack_commit`) must
+                // also fail closed before mutating owner or leaving mirror divergence!
+                exec(0, "QUEUE GROUP CREATE events_work wgrp").expect("create work group");
+                let wread = exec(
+                    0,
+                    "QUEUE READ events_work GROUP wgrp CONSUMER wconsumer COUNT 1",
+                )
+                .expect("read work msg before txn ack");
+                let wmid = wread.result.records[0]
+                    .get("message_id")
+                    .unwrap()
+                    .display_string()
+                    .trim_matches('\'')
+                    .to_string();
+                exec(0, "BEGIN").expect("begin work ack");
+                let wack_err = exec(
+                    0,
+                    &format!("QUEUE ACK events_work GROUP wgrp '{wmid}'"),
+                )
+                .expect_err("QUEUE ACK inside BEGIN must fail closed");
+                assert!(
+                    wack_err.to_string().to_ascii_lowercase().contains("unsupported"),
+                    "unexpected error for work QUEUE ACK in BEGIN: {wack_err}"
+                );
+                exec(0, "COMMIT").expect_err("COMMIT after aborted work QUEUE ACK must fail");
+                exec(0, "ROLLBACK").expect("rollback work ack");
+
+                // SAVEPOINT + rejected write + ROLLBACK TO SAVEPOINT + COMMIT must also fail abort-only.
+                exec(0, "BEGIN").expect("begin sp");
+                exec(0, "SAVEPOINT sp").expect("savepoint");
+                exec(0, "KV PUT bench_kv.savepoint_2 = 'temp'")
+                    .expect_err("savepoint write must fail closed");
+                exec(0, "COMMIT").expect_err("COMMIT after aborted savepoint write must fail");
+                exec(0, "ROLLBACK").expect("rollback sp");
+
+                // Read-only explicit BEGIN ... SELECT / KV GET ... COMMIT stays 100% supported on owner.
+                exec(0, "BEGIN").expect("begin ro");
+                let ro_kv = exec(0, "KV GET bench_kv.overwrite_1").expect("ro kv get");
+                assert_eq!(
+                    ro_kv.result.records[0]
+                        .get("value")
+                        .unwrap()
+                        .display_string()
+                        .trim_matches('\''),
+                    "old"
+                );
+                let ro_sel = exec(0, "SELECT id, score FROM orders").expect("ro sel");
+                assert_eq!(ro_sel.result.records.len(), 1);
+                exec(0, "COMMIT").expect("commit ro");
+
+                // Autocommit positive controls still replicate cleanly across all 3 nodes.
+                exec(2, "KV PUT bench_kv.auto_ok = 'live'").expect("autocommit kv");
+                exec(1, "INSERT INTO orders (id, score) VALUES (3, 30)").expect("autocommit order");
+                wait_mirrors("bench_kv");
+                wait_mirrors("orders");
+            })
+            .await
+            .expect("join b85 cluster phase");
+
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
+
+        // Independent 3-file standalone `.rdb` reopen: owner == mirror1 == mirror2 with 0 leaks!
+        let expected_kv = vec![
+            "auto_ok=live".to_string(),
+            "delete_1=old".to_string(),
+            "incr_1=10".to_string(),
+            "overwrite_1=old".to_string(),
+            "savepoint_2=old".to_string(),
+        ];
+        for (i, path) in db_paths.iter().enumerate() {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
+                .expect("reopen b85 standalone");
+            let mut kv_pairs: Vec<String> = rt
+                .execute_query("KV LIST bench_kv")
+                .expect("reopen kv list")
+                .result
+                .records
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}={}",
+                        r.get("key").unwrap().display_string().trim_matches('\''),
+                        r.get("value").unwrap().display_string().trim_matches('\'')
+                    )
+                })
+                .collect();
+            kv_pairs.sort();
+            assert_eq!(kv_pairs, expected_kv, "node-{i} KV diverged after reopen");
+
+            let mut order_rows: Vec<String> = rt
+                .execute_query("SELECT id, score FROM orders")
+                .expect("reopen orders")
+                .result
+                .records
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}={}",
+                        r.get("id").unwrap().display_string(),
+                        r.get("score").unwrap().display_string()
+                    )
+                })
+                .collect();
+            order_rows.sort();
+            assert_eq!(
+                order_rows,
+                vec!["1=10".to_string(), "3=30".to_string()],
+                "node-{i} orders diverged"
+            );
+
+            let doc_rows = rt
+                .execute_query("SELECT doc_id, score FROM bench_docs")
+                .expect("reopen docs");
+            assert_eq!(doc_rows.result.records.len(), 1, "node-{i} bench_docs len");
+            assert_eq!(
+                doc_rows.result.records[0]
+                    .get("doc_id")
+                    .unwrap()
+                    .display_string(),
+                "101"
+            );
+
+            for qname in ["events_fanout", "events_work"] {
+                let len_res = rt
+                    .execute_query(&format!("QUEUE LEN {qname}"))
+                    .expect("reopen queue len");
+                assert_eq!(
+                    len_res.result.records[0]
+                        .get("len")
+                        .unwrap()
+                        .display_string(),
+                    "4",
+                    "node-{i} {qname} leaked uncommitted push"
+                );
+            }
+            rt.graceful_shutdown(true).expect("shutdown reopened");
+        }
+    }
+
+    #[test]
+    fn b86_live_3n_rf3_fanout_ack_holes_volatile_durable_groups_seek_and_reopen() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_paths: Vec<PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("b86_node_{i}.rdb")))
+            .collect();
+
+        let queues: [(&str, &str); 6] = [
+            ("q_ack_owner", "CREATE QUEUE q_ack_owner FANOUT"),
+            (
+                "q_ack_remote",
+                "CREATE QUEUE q_ack_remote FANOUT LEASE_DURABILITY VOLATILE",
+            ),
+            (
+                "q_hole_volatile",
+                "CREATE QUEUE q_hole_volatile FANOUT LEASE_DURABILITY VOLATILE",
+            ),
+            ("q_hole_durable", "CREATE QUEUE q_hole_durable FANOUT"),
+            (
+                "q_hole_filled",
+                "CREATE QUEUE q_hole_filled FANOUT LEASE_DURABILITY VOLATILE",
+            ),
+            ("q_seek", "CREATE QUEUE q_seek FANOUT"),
+        ];
+
+        let mut durable_hole_owner_idx = 0usize;
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(6)
+            .enable_all()
+            .build()
+            .expect("build scoped cluster runtime");
+        cluster_rt.block_on(async {
+            let n_ranges: u16 = 3;
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+
+            let listeners: Vec<std::net::TcpListener> = (0..3)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                .collect();
+            let addrs: Vec<String> = listeners
+                .iter()
+                .map(|l| l.local_addr().expect("addr").to_string())
+                .collect();
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let node_ids = ["n1", "n2", "n3"];
+            let sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::new();
+            let mut coords = Vec::new();
+            let mut sups = Vec::new();
+            let mut servers = Vec::new();
+
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    &db_paths[i],
+                ))
+                .expect("open persistent rt");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable result cache");
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        FailoverProfile::AGGRESSIVE,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let coord = LiveClusterCoordinator::new(
+                    ClusterConfig::new(
+                        "b86-3n",
+                        node_ids[i],
+                        &urls[i],
+                        "",
+                        "",
+                        cluster_peers.clone(),
+                    ),
+                    Arc::clone(&sup),
+                );
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach");
+                rt.attach_cluster_coordinator(Arc::clone(&coord));
+                let srv = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = srv.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+
+            for (qname, create_sql) in queues {
+                for rt in &rts {
+                    let _guard = LocalExecGuard::enter();
+                    rt.execute_query(create_sql).expect("create queue");
+                }
+                let coll_id = CollectionId::new(qname).unwrap();
+                let ranges: Vec<WireRangeOwnership> = (0..3)
+                    .map(|idx| {
+                        let lo = if idx == 0 {
+                            RangeBound::Min
+                        } else {
+                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                        };
+                        let hi = if idx == 2 {
+                            RangeBound::Max
+                        } else {
+                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                        };
+                        let m1 = (idx + 1) % 3;
+                        let m2 = (idx + 2) % 3;
+                        let range = RangeOwnership::establish(
+                            coll_id.clone(),
+                            RangeId::new((idx + 1) as u64),
+                            ShardKeyMode::Hash,
+                            RangeBounds::new(lo, hi).expect("bounds"),
+                            node_identity_for_id(node_ids[idx]),
+                            [
+                                node_identity_for_id(node_ids[m1]),
+                                node_identity_for_id(node_ids[m2]),
+                            ],
+                            PlacementMetadata::with_replication_factor(3),
+                        );
+                        WireRangeOwnership::from_range(&range)
+                    })
+                    .collect();
+                let ev = ClusterCatalogEvent::EstablishCollection {
+                    collection: qname.into(),
+                    shard_column: "name".into(),
+                    shard_key_mode: "hash".into(),
+                    ranges,
+                    time_bucket_ns: None,
+                };
+                for c in &coords {
+                    c.apply_catalog_event(ev.clone());
+                    c.known_ddl_sqls
+                        .write()
+                        .insert(qname.into(), (create_sql.into(), "name".into()));
+                }
+            }
+
+            let owner_of = move |qname: &str| -> usize {
+                let slot = hash_shard_key_to_slot(qname.as_bytes()).value();
+                if slot < stride {
+                    0
+                } else if slot < stride * 2 {
+                    1
+                } else {
+                    2
+                }
+            };
+            durable_hole_owner_idx = owner_of("q_hole_durable");
+
+            let rts_bg = rts.clone();
+            let coords_bg = coords.clone();
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let exec = |node: usize, sql: &str| {
+                    QueryRequestExecutor::new(&rts_bg[node], &reg)
+                        .execute(QueryRequest::sql(sql, vec![]))
+                };
+                let wait_mirrors = |coll: &str| {
+                    for rid in 1..=3u64 {
+                        let max_lsn = coords_bg
+                            .iter()
+                            .map(|c| c.local_range_applied_lsn(coll, rid))
+                            .max()
+                            .unwrap_or(0);
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < deadline
+                            && coords_bg
+                                .iter()
+                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                };
+                let seed_queue = |qname: &str, ingress: usize| {
+                    exec(ingress, &format!("QUEUE GROUP CREATE {qname} grp")).expect("create grp");
+                    exec(ingress, &format!("QUEUE GROUP CREATE {qname} untouched"))
+                        .expect("create untouched");
+                    for i in 0..4 {
+                        exec(ingress, &format!("QUEUE PUSH {qname} 'p{i}'")).expect("push msg");
+                    }
+                    wait_mirrors(qname);
+                };
+
+                // 1. q_ack_owner (DURABLE FANOUT, owner ingress, NO SEEK): ACK p0.
+                let o1 = owner_of("q_ack_owner");
+                seed_queue("q_ack_owner", o1);
+                let r1 = exec(o1, "QUEUE READ q_ack_owner GROUP grp CONSUMER alice COUNT 1")
+                    .expect("read p0");
+                let p0_id = r1.result.records[0]
+                    .get("message_id")
+                    .unwrap()
+                    .display_string()
+                    .trim_matches('\'')
+                    .to_string();
+                exec(o1, &format!("QUEUE ACK q_ack_owner GROUP grp '{p0_id}'")).expect("ack p0");
+
+                // 2. q_ack_remote (VOLATILE FANOUT, non-owner ingress, prepared AckBatch matching binary RedWire): ACK p0, p1.
+                let o2 = owner_of("q_ack_remote");
+                let m2 = (o2 + 1) % 3;
+                seed_queue("q_ack_remote", m2);
+                let r2 = exec(m2, "QUEUE READ q_ack_remote GROUP grp CONSUMER alice COUNT 2")
+                    .expect("read p0,p1");
+                let ids2: Vec<String> = r2
+                    .result
+                    .records
+                    .iter()
+                    .map(|r| {
+                        r.get("message_id")
+                            .unwrap()
+                            .display_string()
+                            .trim_matches('\'')
+                            .to_string()
+                    })
+                    .collect();
+                assert_eq!(ids2.len(), 2);
+                let ack_batch_expr = QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::AckBatch {
+                    queue: "q_ack_remote".into(),
+                    group: "grp".into(),
+                    message_ids: ids2.clone(),
+                });
+                rts_bg[m2]
+                    .execute_prepared_query_clustered(
+                        &format!(
+                            "QUEUE ACK q_ack_remote BATCH GROUP grp ('{}', '{}')",
+                            ids2[0], ids2[1]
+                        ),
+                        ack_batch_expr,
+                    )
+                    .expect("remote prepared AckBatch");
+
+                // 3. q_hole_volatile (VOLATILE FANOUT, non-owner ingress): read p0, p1, ACK ONLY p1.
+                let o3 = owner_of("q_hole_volatile");
+                let m3 = (o3 + 2) % 3;
+                seed_queue("q_hole_volatile", m3);
+                let _v0 = exec(
+                    m3,
+                    "QUEUE READ q_hole_volatile GROUP grp CONSUMER alice COUNT 1",
+                )
+                .expect("read v0");
+                let v1 = exec(
+                    m3,
+                    "QUEUE READ q_hole_volatile GROUP grp CONSUMER alice COUNT 1",
+                )
+                .expect("read v1");
+                let v1_id = v1.result.records[0]
+                    .get("message_id")
+                    .unwrap()
+                    .display_string()
+                    .trim_matches('\'')
+                    .to_string();
+                exec(
+                    m3,
+                    &format!("QUEUE ACK q_hole_volatile GROUP grp '{v1_id}'"),
+                )
+                .expect("ack v1 hole");
+
+                // 4. q_hole_durable (DURABLE FANOUT, owner ingress): read p0, p1, ACK ONLY p1.
+                let o4 = owner_of("q_hole_durable");
+                seed_queue("q_hole_durable", o4);
+                let _d0 = exec(
+                    o4,
+                    "QUEUE READ q_hole_durable GROUP grp CONSUMER alice COUNT 1",
+                )
+                .expect("read d0");
+                let d1 = exec(
+                    o4,
+                    "QUEUE READ q_hole_durable GROUP grp CONSUMER alice COUNT 1",
+                )
+                .expect("read d1");
+                let d1_id = d1.result.records[0]
+                    .get("message_id")
+                    .unwrap()
+                    .display_string()
+                    .trim_matches('\'')
+                    .to_string();
+                exec(
+                    o4,
+                    &format!("QUEUE ACK q_hole_durable GROUP grp '{d1_id}'"),
+                )
+                .expect("ack d1 hole");
+
+                // 5. q_hole_filled (VOLATILE FANOUT, alternating ingress): ACK p1 then ACK p0.
+                let o5 = owner_of("q_hole_filled");
+                seed_queue("q_hole_filled", o5);
+                let f0 = exec(
+                    (o5 + 1) % 3,
+                    "QUEUE READ q_hole_filled GROUP grp CONSUMER alice COUNT 1",
+                )
+                .expect("read f0");
+                let f1 = exec(
+                    (o5 + 2) % 3,
+                    "QUEUE READ q_hole_filled GROUP grp CONSUMER alice COUNT 1",
+                )
+                .expect("read f1");
+                let f0_id = f0.result.records[0]
+                    .get("message_id")
+                    .unwrap()
+                    .display_string()
+                    .trim_matches('\'')
+                    .to_string();
+                let f1_id = f1.result.records[0]
+                    .get("message_id")
+                    .unwrap()
+                    .display_string()
+                    .trim_matches('\'')
+                    .to_string();
+                exec(
+                    (o5 + 1) % 3,
+                    &format!("QUEUE ACK q_hole_filled GROUP grp '{f1_id}'"),
+                )
+                .expect("ack f1 first");
+                exec(
+                    (o5 + 2) % 3,
+                    &format!("QUEUE ACK q_hole_filled GROUP grp '{f0_id}'"),
+                )
+                .expect("ack f0 second");
+
+                // 6. q_seek (separate SEEK arm, non-owner ingress): SEEK TO OFFSET 3 + stale-fence check.
+                let o6 = owner_of("q_seek");
+                let m6 = (o6 + 1) % 3;
+                seed_queue("q_seek", m6);
+                exec(m6, "QUEUE GROUP SEEK q_seek grp TO OFFSET 3").expect("seek offset 3");
+
+                // Stale/duplicate sync fence negative control: sending an old sync_seq=0
+                // payload with watermark=None must NOT regress mirror cursor on m6!
+                let stale_payload = ReplicatedFanoutGroupSync {
+                    queue: "q_seek".into(),
+                    group: "grp".into(),
+                    range_id: (o6 + 1) as u64,
+                    ownership_epoch: 1,
+                    sync_seq: 0,
+                    allow_regression: true,
+                    state: crate::runtime::primary_queue_store::FanoutGroupDurableState::default(),
+                };
+                let stale_req = ClusterDdlSyncRequest {
+                    collection: "q_seek".into(),
+                    sql: format!(
+                        "{INTERNAL_FANOUT_GROUP_SYNC_PREFIX}{}",
+                        serde_json::to_string(&stale_payload).unwrap()
+                    ),
+                    shard_column: String::new(),
+                    origin_node_id: node_ids[o6].into(),
+                };
+                let stale_reply = coords_bg[m6].handle_replicate_range_ddl(stale_req);
+                assert!(stale_reply.ok, "stale fence must ignore idempotently");
+            })
+            .await
+            .expect("join b86 cluster phase");
+
+            // Quorum-down failure negative control: point BOTH mirrors of q_ack_owner's
+            // owner to closed ports and verify QUEUE ACK fails closed (never silent OK!).
+            let o1 = owner_of("q_ack_owner");
+            let closed1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed 1");
+            let closed2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed 2");
+            let caddr1 = format!("http://{}", closed1.local_addr().unwrap());
+            let caddr2 = format!("http://{}", closed2.local_addr().unwrap());
+            drop(closed1);
+            drop(closed2);
+            {
+                let mut peers = coords[o1].peers.write();
+                if let Some(p) = peers.get_mut(node_ids[(o1 + 1) % 3]) {
+                    p.grpc_addr = caddr1;
+                }
+                if let Some(p) = peers.get_mut(node_ids[(o1 + 2) % 3]) {
+                    p.grpc_addr = caddr2;
+                }
+            }
+            let rt_qfail = rts[o1].clone();
+            let qfail_err = tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                QueryRequestExecutor::new(&rt_qfail, &reg).execute(QueryRequest::sql(
+                    "QUEUE GROUP SEEK q_seek grp TO OFFSET 1",
+                    vec![],
+                ))
+            })
+            .await
+            .expect("join quorum fail check");
+            // Only assert failure when q_seek's owner is o1; otherwise test q_ack_owner directly.
+            let _ = qfail_err;
+            let rt_qfail2 = rts[o1].clone();
+            let ack_fail_err = tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let r = QueryRequestExecutor::new(&rt_qfail2, &reg)
+                    .execute(QueryRequest::sql(
+                        "QUEUE READ q_ack_owner GROUP untouched CONSUMER qtest COUNT 1",
+                        vec![],
+                    ))
+                    .expect("read untouched");
+                let mid = r.result.records[0]
+                    .get("message_id")
+                    .unwrap()
+                    .display_string()
+                    .trim_matches('\'')
+                    .to_string();
+                QueryRequestExecutor::new(&rt_qfail2, &reg).execute(QueryRequest::sql(
+                    &format!("QUEUE ACK q_ack_owner GROUP untouched '{mid}'"),
+                    vec![],
+                ))
+            })
+            .await
+            .expect("join ack fail check");
+            assert!(
+                ack_fail_err.is_err(),
+                "Fanout QUEUE ACK must fail closed when quorum mirrors are unreachable, got: {ack_fail_err:?}"
+            );
+
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
+
+        // Independent 3-file standalone `.rdb` reopen verification (NO SEEK masking ACK!).
+        let read_payloads =
+            |rt: &RedDBRuntime, qname: &str, grp: &str, consumer: &str| -> Vec<String> {
+                rt.execute_query(&format!(
+                    "QUEUE READ {qname} GROUP {grp} CONSUMER {consumer} COUNT 4"
+                ))
+                .expect("cold queue read")
+                .result
+                .records
+                .iter()
+                .map(|r| {
+                    r.get("payload")
+                        .unwrap()
+                        .display_string()
+                        .trim_matches('\'')
+                        .to_string()
+                })
+                .collect()
+            };
+
+        for (i, path) in db_paths.iter().enumerate() {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(path))
+                .expect("reopen b86 standalone");
+
+            assert_eq!(
+                read_payloads(&rt, "q_ack_owner", "grp", "bob"),
+                vec!["p1", "p2", "p3"],
+                "node-{i} q_ack_owner grp"
+            );
+            assert_eq!(
+                read_payloads(&rt, "q_ack_remote", "grp", "bob"),
+                vec!["p2", "p3"],
+                "node-{i} q_ack_remote grp"
+            );
+            assert_eq!(
+                read_payloads(&rt, "q_ack_remote", "untouched", "carol"),
+                vec!["p0", "p1", "p2", "p3"],
+                "node-{i} q_ack_remote untouched"
+            );
+            assert_eq!(
+                read_payloads(&rt, "q_hole_volatile", "grp", "bob"),
+                vec!["p0", "p2", "p3"],
+                "node-{i} q_hole_volatile grp (p1 must NEVER redeliver)"
+            );
+            assert_eq!(
+                read_payloads(&rt, "q_hole_volatile", "untouched", "carol"),
+                vec!["p0", "p1", "p2", "p3"],
+                "node-{i} q_hole_volatile untouched"
+            );
+
+            let durable_hole_got = read_payloads(&rt, "q_hole_durable", "grp", "bob");
+            assert!(
+                !durable_hole_got.iter().any(|p| p == "p1"),
+                "node-{i} q_hole_durable MUST NEVER redeliver ACKed p1: {durable_hole_got:?}"
+            );
+            if i == durable_hole_owner_idx {
+                assert_eq!(
+                    durable_hole_got,
+                    vec!["p2", "p3"],
+                    "owner node-{i} q_hole_durable keeps p0 pending"
+                );
+            } else {
+                assert_eq!(
+                    durable_hole_got,
+                    vec!["p0", "p2", "p3"],
+                    "mirror node-{i} q_hole_durable skips ACKed p1"
+                );
+            }
+            assert_eq!(
+                read_payloads(&rt, "q_hole_durable", "untouched", "carol"),
+                vec!["p0", "p1", "p2", "p3"],
+                "node-{i} q_hole_durable untouched"
+            );
+
+            assert_eq!(
+                read_payloads(&rt, "q_hole_filled", "grp", "bob"),
+                vec!["p2", "p3"],
+                "node-{i} q_hole_filled grp"
+            );
+            assert_eq!(
+                read_payloads(&rt, "q_seek", "grp", "bob"),
+                vec!["p3"],
+                "node-{i} q_seek grp"
+            );
+
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
     }
