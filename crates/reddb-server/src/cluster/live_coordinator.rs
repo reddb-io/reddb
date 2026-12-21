@@ -2544,6 +2544,14 @@ pub struct LiveClusterCoordinator {
     /// Number of local/owner partial-aggregation legs served by the zero-copy
     /// borrowed `RDOC` document fast path (`B-81c`, both resident and paged).
     document_direct_partial_agg_legs_total: AtomicU64,
+    /// Strictly shadow-only cluster per-owner Bloom routing mask mode (`0 = off`,
+    /// `1 = shadow`; default OFF; zero pruning in any mode, `B-84d`).
+    cluster_bloom_shadow_mode: std::sync::atomic::AtomicU8,
+    /// Shadow-only Bloom observation counters (`B-84d`).
+    cluster_bloom_shadow_metrics: ClusterBloomShadowMetrics,
+    /// Bounded in-RAM per-`(collection, column, range_id)` Bloom filter cache
+    /// keyed with exact `(epoch, slot_start, slot_end, write_gen)` (`B-84d`).
+    cluster_bloom_cache: RwLock<ClusterRangeBloomCache>,
     /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
     /// (both as owner and as hot-mirror replica) — reported in heartbeats for
     /// zero-RPO `plan_hot_mirror_failover`.
@@ -2666,6 +2674,13 @@ impl LiveClusterCoordinator {
             mirror_frame_share_cache: Arc::new(MirrorFrameShareCache::new()),
             distributed_agg_prune_metrics: DistributedAggPruneMetrics::default(),
             document_direct_partial_agg_legs_total: AtomicU64::new(0),
+            cluster_bloom_shadow_mode: std::sync::atomic::AtomicU8::new(
+                ClusterBloomShadowMode::Off.as_u8(),
+            ),
+            cluster_bloom_shadow_metrics: ClusterBloomShadowMetrics::default(),
+            cluster_bloom_cache: RwLock::new(ClusterRangeBloomCache::new(
+                CLUSTER_BLOOM_DEFAULT_MAX_ENTRIES,
+            )),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
             txn_aborted: Mutex::new(HashSet::new()),
@@ -3116,6 +3131,58 @@ impl LiveClusterCoordinator {
             .load(Ordering::Relaxed)
     }
 
+    pub fn cluster_bloom_shadow_mode(&self) -> ClusterBloomShadowMode {
+        ClusterBloomShadowMode::from_u8(self.cluster_bloom_shadow_mode.load(Ordering::Acquire))
+    }
+
+    pub fn set_cluster_bloom_shadow_mode(&self, mode: ClusterBloomShadowMode) {
+        let prev = ClusterBloomShadowMode::from_u8(
+            self.cluster_bloom_shadow_mode
+                .swap(mode.as_u8(), Ordering::AcqRel),
+        );
+        if mode == ClusterBloomShadowMode::Off && prev != ClusterBloomShadowMode::Off {
+            let removed = self.cluster_bloom_cache.write().clear_all();
+            if removed > 0 {
+                self.cluster_bloom_shadow_metrics
+                    .invalidations_total
+                    .fetch_add(removed, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn cluster_bloom_shadow_metrics(&self) -> ClusterBloomShadowMetricsSnapshot {
+        let enabled = self.cluster_bloom_shadow_mode() == ClusterBloomShadowMode::Shadow;
+        self.cluster_bloom_shadow_metrics.snapshot(enabled)
+    }
+
+    pub fn render_cluster_bloom_shadow_prometheus(&self) -> String {
+        self.cluster_bloom_shadow_metrics().render_prometheus()
+    }
+
+    fn invalidate_bloom_range(&self, collection: &str, range_id: u64) {
+        let removed = self
+            .cluster_bloom_cache
+            .write()
+            .invalidate_range(collection, range_id);
+        if removed > 0 {
+            self.cluster_bloom_shadow_metrics
+                .invalidations_total
+                .fetch_add(removed, Ordering::Relaxed);
+        }
+    }
+
+    fn invalidate_bloom_collection(&self, collection: &str) {
+        let removed = self
+            .cluster_bloom_cache
+            .write()
+            .invalidate_collection(collection);
+        if removed > 0 {
+            self.cluster_bloom_shadow_metrics
+                .invalidations_total
+                .fetch_add(removed, Ordering::Relaxed);
+        }
+    }
+
     /// Close all background mirror shipper channels on shutdown so spawned
     /// shipper tasks exit promptly and release their `Arc<SupervisorNode>`.
     pub(crate) fn clear_mirror_shippers(&self) {
@@ -3242,6 +3309,8 @@ impl LiveClusterCoordinator {
                         let _ = catalog.apply_update(range);
                     }
                 }
+                drop(catalog);
+                self.invalidate_bloom_collection(&collection);
             }
             ClusterCatalogEvent::UpdateRange { range } => {
                 self.apply_range_updates_batch(vec![range], false, evictions);
@@ -3333,6 +3402,7 @@ impl LiveClusterCoordinator {
                     if catalog.apply_update(entry).is_err() {
                         continue;
                     }
+                    self.invalidate_bloom_range(&coll_name, rid);
                     if rebalance_on_return {
                         self.managed.note_displacement(&coll_name);
                     }
@@ -7607,6 +7677,7 @@ impl LiveClusterCoordinator {
     ) -> Result<(), String> {
         self.snapshot_installs
             .finish(path, collection, range_id, slot_end)?;
+        self.invalidate_bloom_range(collection, range_id);
         self.notify_install_progress();
         Ok(())
     }
@@ -9039,6 +9110,7 @@ impl LiveClusterCoordinator {
                 let _guard = LocalExecGuard::enter();
                 write()?
             };
+            self.invalidate_bloom_range(&coll_name, range_id.value());
             let db_snap = runtime.db();
             let store = db_snap.store();
             let format_version = store.format_version();
@@ -9727,6 +9799,19 @@ impl LiveClusterCoordinator {
             None
         };
 
+        let shadow_eq_pred = if self.cluster_bloom_shadow_mode() == ClusterBloomShadowMode::Shadow {
+            parsed_tq
+                .as_ref()
+                .and_then(|tq| extract_bloom_shadow_eq_predicate(tq, &shard_col))
+        } else {
+            None
+        };
+        if !local_only && shadow_eq_pred.is_some() {
+            self.cluster_bloom_shadow_metrics
+                .queries_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
         let check_owned_ranges = || -> RedDBResult<()> {
             if self.collection_install_incomplete(coll_name)
                 && self.catalog.read().ranges_for(coll_id).any(|range| {
@@ -9740,7 +9825,29 @@ impl LiveClusterCoordinator {
         };
         let execute_local_leg = || -> RedDBResult<RuntimeQueryResult> {
             let generation = self.collection_read_generation(coll_name);
-            check_owned_ranges()?;
+            let shadow_proposal = shadow_eq_pred.as_ref().map(|(eq_col, eq_bytes)| {
+                let cuts = self.owned_range_cuts_now(coll_id);
+                self.evaluate_local_bloom_shadow_proposal(
+                    runtime,
+                    coll_id,
+                    &shard_col,
+                    time_bucket_ns,
+                    eq_col,
+                    eq_bytes,
+                    &cuts,
+                )
+            });
+            if let Err(err) = check_owned_ranges() {
+                if shadow_proposal.is_some() {
+                    self.cluster_bloom_shadow_metrics
+                        .legs_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.cluster_bloom_shadow_metrics
+                        .uncertain_included_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(err);
+            }
             let _guard = LocalExecGuard::enter();
             let result = if is_count_star {
                 let count = if has_filter {
@@ -9906,6 +10013,15 @@ impl LiveClusterCoordinator {
             };
             check_owned_ranges()?;
             self.check_read_generation(coll_name, generation)?;
+            if let (Some(proposal), Some((eq_col, _))) = (shadow_proposal, shadow_eq_pred.as_ref())
+            {
+                let has_hit = if is_count_star {
+                    extract_count_star(&result).unwrap_or(1) > 0
+                } else {
+                    !result.result.records.is_empty()
+                };
+                self.record_bloom_shadow_leg_outcome(coll_name, eq_col, proposal, has_hit);
+            }
             Ok(result)
         };
 
@@ -10071,6 +10187,14 @@ impl LiveClusterCoordinator {
                             let reply = match reply {
                                 Ok(reply) => reply,
                                 Err(err) => {
+                                    if coord.cluster_bloom_shadow_mode()
+                                        == ClusterBloomShadowMode::Shadow
+                                    {
+                                        coord
+                                            .cluster_bloom_shadow_metrics
+                                            .uncertain_included_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
                                     let Some(until) = read_until else {
                                         return Err(RedDBError::Internal(format!(
                                             "scatter read leg to {owner_id}: {err}"
@@ -10508,7 +10632,215 @@ impl LiveClusterCoordinator {
             spans,
             time_bucket_ns,
             text_memo: HashMap::new(),
+            last_i64: None,
+            last_u64: None,
         })
+    }
+
+    fn evaluate_local_bloom_shadow_proposal(
+        &self,
+        runtime: &RedDBRuntime,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        time_bucket_ns: Option<u64>,
+        eq_col: &str,
+        eq_bytes: &[u8],
+        expected_cuts: &[LegRangeCut],
+    ) -> BloomShadowProposal {
+        if expected_cuts.is_empty() {
+            return BloomShadowProposal::Include;
+        }
+        let coll_name = coll_id.as_str();
+        if runtime.current_xid().is_some()
+            || self.collection_read_generation(coll_name).pending
+            || crate::runtime::masking::active_table_has_masking(coll_name)
+            || crate::runtime::execution_context::current_tenant().is_some()
+            || crate::runtime::execution_context::current_auth_identity().is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(runtime, coll_name)
+            || runtime.is_rls_enabled(coll_name)
+            || runtime.tenant_column(coll_name).is_some()
+            || runtime.vcs_is_versioned(coll_name).unwrap_or(true)
+        {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        if self.collection_install_incomplete(coll_name)
+            && expected_cuts
+                .iter()
+                .any(|c| self.range_install_incomplete(coll_name, c.range_id))
+        {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        if self.owned_range_cuts_now(coll_id) != expected_cuts {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        if self
+            .owned_hash_filter_for(coll_id, time_bucket_ns)
+            .is_none()
+        {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        let db = runtime.db();
+        if db.collection_has_timed_visibility(coll_name) {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        let store = db.store();
+        let Some(coll) = store.get_collection(coll_name) else {
+            return BloomShadowProposal::ProposedPrunable;
+        };
+        if coll.scheduled_metadata_expiry_count() > 0 {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        let col_lc = eq_col.to_ascii_lowercase();
+
+        // Fast path: check if every expected range already has a fresh filter
+        // matching the exact `(epoch, slot_start, slot_end, write_gen)` cut.
+        let mut missing_cuts: Vec<LegRangeCut> = Vec::new();
+        {
+            let cache = self.cluster_bloom_cache.read();
+            if cache.max_entries == 0 {
+                return BloomShadowProposal::UncertainInclude;
+            }
+            let mut any_might_contain = false;
+            for cut in expected_cuts {
+                let expected_gen = cache.current_write_gen(coll_name, cut.range_id);
+                if let Some(entry) = cache.get_fresh(coll_name, &col_lc, cut, expected_gen) {
+                    if entry.filter.might_contain(eq_bytes) {
+                        any_might_contain = true;
+                    }
+                } else {
+                    missing_cuts.push(*cut);
+                }
+            }
+            if missing_cuts.is_empty() {
+                return if any_might_contain {
+                    BloomShadowProposal::Include
+                } else {
+                    BloomShadowProposal::ProposedPrunable
+                };
+            }
+        }
+
+        // Lazily build fresh in-RAM Bloom filter(s) for missing range(s) under
+        // an MVCC snapshot, verifying zero concurrent writes or catalog/generation
+        // shifts before caching (otherwise fail open to UncertainInclude).
+        let gen_before = self.collection_read_generation(coll_name);
+        let write_gens_before: Vec<(u64, u64)> = {
+            let cache = self.cluster_bloom_cache.read();
+            missing_cuts
+                .iter()
+                .map(|c| (c.range_id, cache.current_write_gen(coll_name, c.range_id)))
+                .collect()
+        };
+        let Ok((snapshot_ctx, _retention)) = runtime.native_read_snapshot() else {
+            return BloomShadowProposal::UncertainInclude;
+        };
+        let mut built: Vec<(LegRangeCut, u64, ClusterRangeBloomFilter)> = missing_cuts
+            .iter()
+            .zip(write_gens_before.iter())
+            .map(|(cut, &(_, wgen))| (*cut, wgen, ClusterRangeBloomFilter::new()))
+            .collect();
+        let mut uncertain_build = false;
+        let scan_res = coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
+            let Some(key_bytes) =
+                extract_entity_shard_key_for_collection(entity, shard_col, time_bucket_ns)
+            else {
+                uncertain_build = true;
+                return false;
+            };
+            let slot = hash_shard_key_to_slot(&key_bytes).value();
+            let Some((_, _, filter)) = built
+                .iter_mut()
+                .find(|(cut, _, _)| slot >= cut.slot_start && slot < cut.slot_end)
+            else {
+                return true;
+            };
+            match extract_bloom_entity_value(entity, eq_col) {
+                BloomEntityVal::MissingOrNull => {}
+                BloomEntityVal::Key(bytes) => filter.insert(&bytes),
+                BloomEntityVal::Uncertain => {
+                    uncertain_build = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if scan_res.is_err()
+            || uncertain_build
+            || self.collection_read_generation(coll_name) != gen_before
+            || self.owned_range_cuts_now(coll_id) != expected_cuts
+        {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        let mut cache = self.cluster_bloom_cache.write();
+        if cache.max_entries == 0 {
+            return BloomShadowProposal::UncertainInclude;
+        }
+        for (cut, wgen, _) in &built {
+            if cache.current_write_gen(coll_name, cut.range_id) != *wgen {
+                return BloomShadowProposal::UncertainInclude;
+            }
+        }
+        let mut evictions = 0u64;
+        for (cut, wgen, filter) in built {
+            evictions += cache.insert_entry(coll_name, &col_lc, cut, wgen, filter);
+        }
+        if evictions > 0 {
+            self.cluster_bloom_shadow_metrics
+                .invalidations_total
+                .fetch_add(evictions, Ordering::Relaxed);
+        }
+        let mut any_might_contain = false;
+        for cut in expected_cuts {
+            let expected_gen = cache.current_write_gen(coll_name, cut.range_id);
+            let Some(entry) = cache.get_fresh(coll_name, &col_lc, cut, expected_gen) else {
+                return BloomShadowProposal::UncertainInclude;
+            };
+            if entry.filter.might_contain(eq_bytes) {
+                any_might_contain = true;
+            }
+        }
+        if any_might_contain {
+            BloomShadowProposal::Include
+        } else {
+            BloomShadowProposal::ProposedPrunable
+        }
+    }
+
+    fn record_bloom_shadow_leg_outcome(
+        &self,
+        collection: &str,
+        column: &str,
+        proposal: BloomShadowProposal,
+        has_hit: bool,
+    ) {
+        self.cluster_bloom_shadow_metrics
+            .legs_total
+            .fetch_add(1, Ordering::Relaxed);
+        match proposal {
+            BloomShadowProposal::Include => {}
+            BloomShadowProposal::UncertainInclude => {
+                self.cluster_bloom_shadow_metrics
+                    .uncertain_included_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            BloomShadowProposal::ProposedPrunable => {
+                self.cluster_bloom_shadow_metrics
+                    .legs_proposed_prunable_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if has_hit {
+                    self.cluster_bloom_shadow_metrics
+                        .false_negatives_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        target: "reddb::cluster::bloom_shadow",
+                        node_id = %self.config.node_id,
+                        collection,
+                        column,
+                        "shadow Bloom mask proposed prunable on a leg that returned actual matching rows"
+                    );
+                }
+            }
+        }
     }
 
     fn can_use_direct_storage_scan(
@@ -19259,12 +19591,60 @@ struct OwnedHashFilter {
     spans: Vec<(u16, u16)>,
     time_bucket_ns: Option<u64>,
     text_memo: HashMap<String, bool>,
+    /// Single last-typed `i64` shard-key owner memo per scan (`B-74e-1`).
+    last_i64: Option<(i64, bool)>,
+    /// Single last-typed `u64` shard-key owner memo per scan (`B-74e-1`).
+    last_u64: Option<(u64, bool)>,
 }
 
 impl OwnedHashFilter {
     #[inline]
     fn contains_slot(&self, slot: u16) -> bool {
         self.spans.iter().any(|&(s, e)| slot >= s && slot < e)
+    }
+
+    #[inline]
+    fn is_i64_owned(&mut self, i: i64) -> bool {
+        if let Some(interval) = self.time_bucket_ns.filter(|&v| v > 0) {
+            if i >= 0 {
+                let bucket = ((i as u64) / interval) * interval;
+                return self.is_u64_key_owned(bucket);
+            }
+        }
+        if let Some((prev, owned)) = self.last_i64 {
+            if prev == i {
+                return owned;
+            }
+        }
+        let mut buf = [0u8; 24];
+        let slice = fmt_i64_stack(i, &mut buf);
+        let owned = self.contains_slot(hash_shard_key_to_slot(slice).value());
+        self.last_i64 = Some((i, owned));
+        owned
+    }
+
+    #[inline]
+    fn is_u64_key_owned(&mut self, key: u64) -> bool {
+        if let Some((prev, owned)) = self.last_u64 {
+            if prev == key {
+                return owned;
+            }
+        }
+        let mut buf = [0u8; 24];
+        let slice = fmt_u64_stack(key, &mut buf);
+        let owned = self.contains_slot(hash_shard_key_to_slot(slice).value());
+        self.last_u64 = Some((key, owned));
+        owned
+    }
+
+    #[inline]
+    fn is_u64_owned(&mut self, u: u64) -> bool {
+        let n = if let Some(interval) = self.time_bucket_ns.filter(|&v| v > 0) {
+            (u / interval) * interval
+        } else {
+            u
+        };
+        self.is_u64_key_owned(n)
     }
 
     #[inline]
@@ -19281,30 +19661,8 @@ impl OwnedHashFilter {
                 }
                 owned
             }
-            Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => {
-                let mut buf = [0u8; 24];
-                let slice = if let Some(interval) = self.time_bucket_ns.filter(|&v| v > 0) {
-                    if *i >= 0 {
-                        let bucket = ((*i as u64) / interval) * interval;
-                        fmt_u64_stack(bucket, &mut buf)
-                    } else {
-                        fmt_i64_stack(*i, &mut buf)
-                    }
-                } else {
-                    fmt_i64_stack(*i, &mut buf)
-                };
-                self.contains_slot(hash_shard_key_to_slot(slice).value())
-            }
-            Value::UnsignedInteger(u) => {
-                let mut buf = [0u8; 24];
-                let n = if let Some(interval) = self.time_bucket_ns.filter(|&v| v > 0) {
-                    (*u / interval) * interval
-                } else {
-                    *u
-                };
-                let slice = fmt_u64_stack(n, &mut buf);
-                self.contains_slot(hash_shard_key_to_slot(slice).value())
-            }
+            Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => self.is_i64_owned(*i),
+            Value::UnsignedInteger(u) => self.is_u64_owned(*u),
             other => {
                 let bytes = value_to_shard_key_bytes_bucketed(other, self.time_bucket_ns);
                 self.contains_slot(hash_shard_key_to_slot(&bytes).value())
@@ -19759,19 +20117,9 @@ fn is_borrowed_doc_id_owned(
     match id_val {
         BorrowedDocValue::Secret { .. } => Ok(None),
         BorrowedDocValue::Integer(i) | BorrowedDocValue::BigInt(i) => {
-            let mut buf = [0u8; 24];
-            let slice = fmt_i64_stack(i, &mut buf);
-            Ok(Some(
-                owned_filter.contains_slot(hash_shard_key_to_slot(slice).value()),
-            ))
+            Ok(Some(owned_filter.is_i64_owned(i)))
         }
-        BorrowedDocValue::UnsignedInteger(u) => {
-            let mut buf = [0u8; 24];
-            let slice = fmt_u64_stack(u, &mut buf);
-            Ok(Some(
-                owned_filter.contains_slot(hash_shard_key_to_slot(slice).value()),
-            ))
-        }
+        BorrowedDocValue::UnsignedInteger(u) => Ok(Some(owned_filter.is_u64_owned(u))),
         BorrowedDocValue::Text(s) => {
             if s.len() <= 254 && !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
                 let mut buf = [0u8; 256];
@@ -19852,6 +20200,404 @@ fn eval_direct_pred_borrowed(
                 DirectPredOp::IsNull | DirectPredOp::IsNotNull => unreachable!(),
             })
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shadow-only 3N Per-Owner Bloom Routing Mask (`B-84d`) — ZERO PRUNING
+// ---------------------------------------------------------------------------
+
+pub const CLUSTER_BLOOM_SHADOW_CONFIG_KEY: &str = "runtime.cluster_bloom_shadow.enabled";
+
+const CLUSTER_BLOOM_DEFAULT_MAX_ENTRIES: usize = 256;
+const CLUSTER_BLOOM_WORDS: usize = 16; // 1024 bits (128 bytes) per (coll, col, range)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterBloomShadowMode {
+    Off,
+    Shadow,
+}
+
+impl ClusterBloomShadowMode {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Shadow => 1,
+        }
+    }
+
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Shadow,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn parse_config_value(key: &str, value: &Value) -> Result<Self, String> {
+        match value {
+            Value::Boolean(false) => Ok(Self::Off),
+            Value::Boolean(true) => Ok(Self::Shadow),
+            Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "off" | "false" | "0" | "disabled" => Ok(Self::Off),
+                "shadow" | "true" | "1" | "on" => Ok(Self::Shadow),
+                other => Err(format!(
+                    "invalid value `{other}` for `{key}`: only `off`/`false` or `shadow`/`true` are supported (pruning is disabled)"
+                )),
+            },
+            other => Err(format!(
+                "invalid value `{other:?}` for `{key}`: expected boolean or `off`/`shadow`"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClusterBloomShadowMetricsSnapshot {
+    pub enabled: bool,
+    pub queries_total: u64,
+    pub legs_total: u64,
+    pub legs_proposed_prunable_total: u64,
+    pub uncertain_included_total: u64,
+    pub false_negatives_total: u64,
+    pub invalidations_total: u64,
+}
+
+impl ClusterBloomShadowMetricsSnapshot {
+    pub fn render_prometheus(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(512);
+        let _ = writeln!(
+            out,
+            "reddb_cluster_bloom_shadow_enabled {}",
+            u8::from(self.enabled)
+        );
+        let _ = writeln!(
+            out,
+            "reddb_cluster_bloom_shadow_queries_total {}",
+            self.queries_total
+        );
+        let _ = writeln!(
+            out,
+            "reddb_cluster_bloom_shadow_legs_total {}",
+            self.legs_total
+        );
+        let _ = writeln!(
+            out,
+            "reddb_cluster_bloom_shadow_legs_proposed_prunable_total {}",
+            self.legs_proposed_prunable_total
+        );
+        let _ = writeln!(
+            out,
+            "reddb_cluster_bloom_shadow_uncertain_included_total {}",
+            self.uncertain_included_total
+        );
+        let _ = writeln!(
+            out,
+            "reddb_cluster_bloom_shadow_false_negatives_total {}",
+            self.false_negatives_total
+        );
+        let _ = writeln!(
+            out,
+            "reddb_cluster_bloom_shadow_invalidations_total {}",
+            self.invalidations_total
+        );
+        out
+    }
+}
+
+#[derive(Default)]
+struct ClusterBloomShadowMetrics {
+    queries_total: AtomicU64,
+    legs_total: AtomicU64,
+    legs_proposed_prunable_total: AtomicU64,
+    uncertain_included_total: AtomicU64,
+    false_negatives_total: AtomicU64,
+    invalidations_total: AtomicU64,
+}
+
+impl ClusterBloomShadowMetrics {
+    fn snapshot(&self, enabled: bool) -> ClusterBloomShadowMetricsSnapshot {
+        ClusterBloomShadowMetricsSnapshot {
+            enabled,
+            queries_total: self.queries_total.load(Ordering::Relaxed),
+            legs_total: self.legs_total.load(Ordering::Relaxed),
+            legs_proposed_prunable_total: self.legs_proposed_prunable_total.load(Ordering::Relaxed),
+            uncertain_included_total: self.uncertain_included_total.load(Ordering::Relaxed),
+            false_negatives_total: self.false_negatives_total.load(Ordering::Relaxed),
+            invalidations_total: self.invalidations_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BloomShadowProposal {
+    Include,
+    ProposedPrunable,
+    UncertainInclude,
+}
+
+#[derive(Debug, Clone)]
+struct ClusterRangeBloomFilter {
+    words: [u64; CLUSTER_BLOOM_WORDS],
+}
+
+impl ClusterRangeBloomFilter {
+    fn new() -> Self {
+        Self {
+            words: [0u64; CLUSTER_BLOOM_WORDS],
+        }
+    }
+
+    #[inline]
+    fn hashes(key: &[u8]) -> (u64, u64) {
+        // FNV-1a 64-bit + SplitMix64 avalanche for 4 independent double-hash probes.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in key {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let mut z1 = h.wrapping_add(0x9e3779b97f4a7c15);
+        z1 = (z1 ^ (z1 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z1 = (z1 ^ (z1 >> 27)).wrapping_mul(0x94d049bb133111eb);
+        let h1 = z1 ^ (z1 >> 31);
+
+        let mut z2 = h.rotate_left(29).wrapping_add(0x517cc1b727220a95);
+        z2 = (z2 ^ (z2 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z2 = (z2 ^ (z2 >> 27)).wrapping_mul(0x94d049bb133111eb);
+        let h2 = (z2 ^ (z2 >> 31)) | 1;
+        (h1, h2)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: &[u8]) {
+        let bit_count = (CLUSTER_BLOOM_WORDS * 64) as u64;
+        let (h1, h2) = Self::hashes(key);
+        for probe in 0..4u64 {
+            let bit = (h1.wrapping_add(probe.wrapping_mul(h2)) % bit_count) as usize;
+            self.words[bit / 64] |= 1u64 << (bit % 64);
+        }
+    }
+
+    #[inline]
+    fn might_contain(&self, key: &[u8]) -> bool {
+        let bit_count = (CLUSTER_BLOOM_WORDS * 64) as u64;
+        let (h1, h2) = Self::hashes(key);
+        for probe in 0..4u64 {
+            let bit = (h1.wrapping_add(probe.wrapping_mul(h2)) % bit_count) as usize;
+            if (self.words[bit / 64] & (1u64 << (bit % 64))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct RangeBloomEntry {
+    epoch: u64,
+    slot_start: u16,
+    slot_end: u16,
+    write_gen: u64,
+    filter: ClusterRangeBloomFilter,
+}
+
+struct ClusterRangeBloomCache {
+    entries: HashMap<(String, String, u64), RangeBloomEntry>,
+    write_gens: HashMap<(String, u64), u64>,
+    max_entries: usize,
+}
+
+impl ClusterRangeBloomCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            write_gens: HashMap::new(),
+            max_entries,
+        }
+    }
+
+    fn current_write_gen(&self, collection: &str, range_id: u64) -> u64 {
+        self.write_gens
+            .get(&(collection.to_string(), range_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn get_fresh(
+        &self,
+        collection: &str,
+        col_lc: &str,
+        cut: &LegRangeCut,
+        expected_gen: u64,
+    ) -> Option<&RangeBloomEntry> {
+        let entry =
+            self.entries
+                .get(&(collection.to_string(), col_lc.to_string(), cut.range_id))?;
+        (entry.epoch == cut.epoch
+            && entry.slot_start == cut.slot_start
+            && entry.slot_end == cut.slot_end
+            && entry.write_gen == expected_gen)
+            .then_some(entry)
+    }
+
+    fn insert_entry(
+        &mut self,
+        collection: &str,
+        col_lc: &str,
+        cut: LegRangeCut,
+        write_gen: u64,
+        filter: ClusterRangeBloomFilter,
+    ) -> u64 {
+        let mut evicted = 0u64;
+        let key = (collection.to_string(), col_lc.to_string(), cut.range_id);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            evicted = self.entries.len() as u64;
+            self.entries.clear();
+        }
+        self.entries.insert(
+            key,
+            RangeBloomEntry {
+                epoch: cut.epoch,
+                slot_start: cut.slot_start,
+                slot_end: cut.slot_end,
+                write_gen,
+                filter,
+            },
+        );
+        evicted
+    }
+
+    fn invalidate_range(&mut self, collection: &str, range_id: u64) -> u64 {
+        let entry_gen = self
+            .write_gens
+            .entry((collection.to_string(), range_id))
+            .or_insert(0);
+        *entry_gen = entry_gen.wrapping_add(1);
+        let before = self.entries.len();
+        self.entries
+            .retain(|(c, _, rid), _| !(c == collection && *rid == range_id));
+        (before - self.entries.len()) as u64
+    }
+
+    fn invalidate_collection(&mut self, collection: &str) -> u64 {
+        for ((c, _), gen) in &mut self.write_gens {
+            if c == collection {
+                *gen = gen.wrapping_add(1);
+            }
+        }
+        let before = self.entries.len();
+        self.entries.retain(|(c, _, _), _| c != collection);
+        (before - self.entries.len()) as u64
+    }
+
+    fn clear_all(&mut self) -> u64 {
+        let count = self.entries.len() as u64;
+        self.entries.clear();
+        count
+    }
+}
+
+fn canonical_bloom_value_bytes(val: &Value) -> Option<Vec<u8>> {
+    match val {
+        Value::Integer(i) | Value::BigInt(i) | Value::Timestamp(i) => {
+            let mut out = Vec::with_capacity(9);
+            out.push(b'I');
+            out.extend_from_slice(&i.to_le_bytes());
+            Some(out)
+        }
+        Value::UnsignedInteger(u) => {
+            let mut out = Vec::with_capacity(9);
+            if let Ok(i) = i64::try_from(*u) {
+                out.push(b'I');
+                out.extend_from_slice(&i.to_le_bytes());
+            } else {
+                out.push(b'U');
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Some(out)
+        }
+        Value::Text(s) => {
+            let mut out = Vec::with_capacity(1 + s.len());
+            out.push(b'T');
+            out.extend_from_slice(s.as_bytes());
+            Some(out)
+        }
+        Value::Boolean(b) => Some(vec![b'B', u8::from(*b)]),
+        _ => None,
+    }
+}
+
+fn extract_bloom_shadow_eq_predicate(
+    tq: &TableQuery,
+    shard_col: &str,
+) -> Option<(String, Vec<u8>)> {
+    let preds = compile_direct_predicates(tq)?;
+    for pred in preds {
+        if pred.op != DirectPredOp::Eq {
+            continue;
+        }
+        if pred.col_name.eq_ignore_ascii_case(shard_col)
+            || !is_direct_doc_root_field(&pred.col_name)
+        {
+            continue;
+        }
+        if let Some(bytes) = canonical_bloom_value_bytes(&pred.rhs) {
+            return Some((pred.col_name, bytes));
+        }
+    }
+    None
+}
+
+enum BloomEntityVal {
+    MissingOrNull,
+    Key(Vec<u8>),
+    Uncertain,
+}
+
+fn extract_bloom_entity_value(
+    entity: &crate::storage::UnifiedEntity,
+    col_name: &str,
+) -> BloomEntityVal {
+    use reddb_types::document_body_codec::{
+        decode_borrowed_value_at_offset, resolve_field_offsets_last_wins, BorrowedDocValue,
+    };
+
+    match borrow_resident_document_body(entity) {
+        ResidentDocBodyBorrow::Document(body) => {
+            let mut offsets = [None; 1];
+            if resolve_field_offsets_last_wins(body, None, &[col_name], &mut offsets).is_err() {
+                return BloomEntityVal::Uncertain;
+            }
+            let Some(off) = offsets[0] else {
+                return BloomEntityVal::MissingOrNull;
+            };
+            match decode_borrowed_value_at_offset(body, off) {
+                Ok(BorrowedDocValue::Null) => BloomEntityVal::MissingOrNull,
+                Ok(BorrowedDocValue::Secret { .. }) | Err(_) => BloomEntityVal::Uncertain,
+                Ok(v) => match v.to_owned_value(body) {
+                    Ok(owned) => match canonical_bloom_value_bytes(&owned) {
+                        Some(bytes) => BloomEntityVal::Key(bytes),
+                        None => BloomEntityVal::Uncertain,
+                    },
+                    Err(_) => BloomEntityVal::Uncertain,
+                },
+            }
+        }
+        ResidentDocBodyBorrow::ModerationHidden => BloomEntityVal::MissingOrNull,
+        ResidentDocBodyBorrow::NeedFullDecode => match &entity.data {
+            crate::storage::EntityData::Row(row) => {
+                if row_field_ci(row, "body").is_some() {
+                    return BloomEntityVal::Uncertain;
+                }
+                match row_field_ci(row, col_name) {
+                    None | Some(Value::Null) => BloomEntityVal::MissingOrNull,
+                    Some(v) => match canonical_bloom_value_bytes(v) {
+                        Some(bytes) => BloomEntityVal::Key(bytes),
+                        None => BloomEntityVal::Uncertain,
+                    },
+                }
+            }
+            _ => BloomEntityVal::Uncertain,
+        },
     }
 }
 
@@ -31784,5 +32530,496 @@ mod tests {
             });
             cluster_rt.shutdown_timeout(Duration::from_secs(2));
         }
+    }
+
+    #[test]
+    fn b74e1_integer_last_key_memo_matches_unmemoized_ownership_1_to_1() {
+        // Test across multiple span layouts including split spans and empty spans.
+        let span_layouts: &[Vec<(u16, u16)>] = &[
+            vec![(0, 5461)],
+            vec![(5461, 10922)],
+            vec![(10922, PRODUCTION_HASH_SLOT_COUNT)],
+            vec![(0, 2048), (8192, 10240)],
+            vec![],
+        ];
+        let mut total_checks = 0usize;
+        for spans in span_layouts {
+            for bucket in [None, Some(60_000_000_000u64)] {
+                let mut filter = OwnedHashFilter {
+                    spans: spans.clone(),
+                    time_bucket_ns: bucket,
+                    text_memo: HashMap::new(),
+                    last_i64: None,
+                    last_u64: None,
+                };
+                let reference = |val: &Value| -> bool {
+                    let bytes = value_to_shard_key_bytes_bucketed(val, bucket);
+                    let slot = hash_shard_key_to_slot(&bytes).value();
+                    spans.iter().any(|&(s, e)| slot >= s && slot < e)
+                };
+
+                // Repeated runs + negative, zero, positive, boundary i64, u64, and interleaved text.
+                let mut sequence: Vec<Value> = vec![
+                    Value::Integer(i64::MIN),
+                    Value::Integer(i64::MIN),
+                    Value::Integer(-999_999),
+                    Value::Integer(-999_999),
+                    Value::Integer(-1),
+                    Value::Integer(0),
+                    Value::Integer(0),
+                    Value::UnsignedInteger(0),
+                    Value::UnsignedInteger(0),
+                    Value::Integer(1),
+                    Value::BigInt(1),
+                    Value::Timestamp(1),
+                    Value::Integer(i64::MAX),
+                    Value::Integer(i64::MAX),
+                    Value::UnsignedInteger(i64::MAX as u64),
+                    Value::UnsignedInteger((i64::MAX as u64) + 1),
+                    Value::UnsignedInteger(u64::MAX),
+                    Value::UnsignedInteger(u64::MAX),
+                ];
+                for i in -128i64..=256 {
+                    // Repeated run of 3 identical keys to exercise hit path, then interleaved text/u64.
+                    sequence.push(Value::Integer(i));
+                    sequence.push(Value::Integer(i));
+                    if i >= 0 {
+                        sequence.push(Value::UnsignedInteger(i as u64));
+                        sequence.push(Value::UnsignedInteger(i as u64));
+                    }
+                    if i % 16 == 0 {
+                        sequence.push(Value::text(format!("k_{i}")));
+                        sequence.push(Value::text(format!("k_{i}")));
+                    }
+                }
+                for val in &sequence {
+                    let got = filter.is_value_owned(val);
+                    let expected = reference(val);
+                    assert_eq!(
+                        got, expected,
+                        "B-74e-1 memo mismatch for val={val:?} bucket={bucket:?} spans={spans:?}"
+                    );
+                    total_checks += 1;
+                }
+            }
+        }
+        assert!(total_checks >= 4_000, "expected >= 4000 oracle checks");
+    }
+
+    #[test]
+    fn b84d_default_off_and_config_validation_rejects_prune() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(
+            rt.clone(),
+            crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "n1",
+                "http://127.0.0.1:1",
+                vec![crate::replication::supervisor::SupervisorPeer::data(
+                    "n1",
+                    "http://127.0.0.1:1",
+                )],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster),
+        );
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new(
+                "b84d-cfg",
+                "n1",
+                "http://127.0.0.1:1",
+                "",
+                "",
+                vec![ClusterPeerInfo::data("n1", "http://127.0.0.1:1", "", "")],
+            ),
+            Arc::clone(&sup),
+        );
+        rt.attach_cluster_coordinator(Arc::clone(&coord));
+
+        // Default MUST be strictly OFF with zero shadow counters.
+        assert_eq!(
+            coord.cluster_bloom_shadow_mode(),
+            ClusterBloomShadowMode::Off
+        );
+        let m0 = coord.cluster_bloom_shadow_metrics();
+        assert!(!m0.enabled);
+        assert_eq!(m0.queries_total, 0);
+        assert_eq!(m0.legs_total, 0);
+        assert_eq!(m0.false_negatives_total, 0);
+
+        // Toggle via SET CONFIG (`true`, `'off'`, `'shadow'`, `false`) + reject `'prune'`.
+        rt.execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = true")
+            .expect("enable via bool");
+        assert_eq!(
+            coord.cluster_bloom_shadow_mode(),
+            ClusterBloomShadowMode::Shadow
+        );
+        rt.execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'off'")
+            .expect("disable via off");
+        assert_eq!(
+            coord.cluster_bloom_shadow_mode(),
+            ClusterBloomShadowMode::Off
+        );
+        rt.execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'shadow'")
+            .expect("enable via shadow");
+        assert_eq!(
+            coord.cluster_bloom_shadow_mode(),
+            ClusterBloomShadowMode::Shadow
+        );
+        let err = rt
+            .execute_query("SET CONFIG runtime.cluster_bloom_shadow.enabled = 'prune'")
+            .expect_err("pruning mode MUST be rejected");
+        assert!(
+            err.to_string().contains("pruning is disabled"),
+            "unexpected error: {err}"
+        );
+
+        // Prometheus helper renders all 7 required metrics.
+        let prom = coord.render_cluster_bloom_shadow_prometheus();
+        for metric in [
+            "reddb_cluster_bloom_shadow_enabled 1",
+            "reddb_cluster_bloom_shadow_queries_total 0",
+            "reddb_cluster_bloom_shadow_legs_total 0",
+            "reddb_cluster_bloom_shadow_legs_proposed_prunable_total 0",
+            "reddb_cluster_bloom_shadow_uncertain_included_total 0",
+            "reddb_cluster_bloom_shadow_false_negatives_total 0",
+            "reddb_cluster_bloom_shadow_invalidations_total 0",
+        ] {
+            assert!(prom.contains(metric), "missing `{metric}` in:\n{prom}");
+        }
+        rt.detach_cluster_coordinator();
+    }
+
+    #[test]
+    fn b84d_live_3n_shadow_bloom_zero_false_negatives_mutations_and_uncertain_drills() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_paths: Vec<PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("b84d_node_{i}.rdb")))
+            .collect();
+
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(6)
+            .enable_all()
+            .build()
+            .expect("build scoped cluster runtime");
+        cluster_rt.block_on(async {
+            let n_ranges: u16 = 3;
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+            let listeners: Vec<std::net::TcpListener> = (0..3)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                .collect();
+            let addrs: Vec<String> = listeners
+                .iter()
+                .map(|l| l.local_addr().expect("addr").to_string())
+                .collect();
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let node_ids = ["n1", "n2", "n3"];
+            let sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::new();
+            let mut coords = Vec::new();
+            let mut sups = Vec::new();
+            let mut servers = Vec::new();
+
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    &db_paths[i],
+                ))
+                .expect("open rt");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable cache");
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        FailoverProfile::AGGRESSIVE,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let coord = LiveClusterCoordinator::new(
+                    ClusterConfig::new(
+                        "b84d-3n",
+                        node_ids[i],
+                        &urls[i],
+                        "",
+                        "",
+                        cluster_peers.clone(),
+                    ),
+                    Arc::clone(&sup),
+                );
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach");
+                rt.attach_cluster_coordinator(Arc::clone(&coord));
+                let srv = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = srv.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+
+            let create_sql = "CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, grp INT)";
+            for rt in &rts {
+                let _guard = LocalExecGuard::enter();
+                rt.execute_query(create_sql).expect("create table");
+                rt.execute_query("CREATE INDEX idx_items_tag ON items (tag) USING HASH")
+                    .expect("create index");
+            }
+            let coll_id = CollectionId::new("items").unwrap();
+            let ranges: Vec<WireRangeOwnership> = (0..3)
+                .map(|idx| {
+                    let lo = if idx == 0 {
+                        RangeBound::Min
+                    } else {
+                        RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                    };
+                    let hi = if idx == 2 {
+                        RangeBound::Max
+                    } else {
+                        RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                    };
+                    let m1 = (idx + 1) % 3;
+                    let m2 = (idx + 2) % 3;
+                    let range = RangeOwnership::establish(
+                        coll_id.clone(),
+                        RangeId::new((idx + 1) as u64),
+                        ShardKeyMode::Hash,
+                        RangeBounds::new(lo, hi).expect("bounds"),
+                        node_identity_for_id(node_ids[idx]),
+                        vec![
+                            node_identity_for_id(node_ids[m1]),
+                            node_identity_for_id(node_ids[m2]),
+                        ],
+                        PlacementMetadata::with_replication_factor(3),
+                    );
+                    WireRangeOwnership::from_range(&range)
+                })
+                .collect();
+            let ev = ClusterCatalogEvent::EstablishCollection {
+                collection: "items".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                ranges,
+                time_bucket_ns: None,
+            };
+            for c in &coords {
+                c.apply_catalog_event(ev.clone());
+                c.known_ddl_sqls
+                    .write()
+                    .insert("items".into(), (create_sql.into(), "id".into()));
+            }
+
+            let rts_bg = rts.clone();
+            let coords_bg = coords.clone();
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let exec = |node: usize, sql: &str| {
+                    QueryRequestExecutor::new(&rts_bg[node], &reg)
+                        .execute(QueryRequest::sql(sql, vec![]))
+                        .unwrap_or_else(|e| panic!("node-{node} `{sql}`: {e}"))
+                };
+                let sum_metrics = || -> ClusterBloomShadowMetricsSnapshot {
+                    coords_bg.iter().fold(
+                        ClusterBloomShadowMetricsSnapshot::default(),
+                        |mut acc, c| {
+                            let s = c.cluster_bloom_shadow_metrics();
+                            acc.enabled |= s.enabled;
+                            acc.queries_total += s.queries_total;
+                            acc.legs_total += s.legs_total;
+                            acc.legs_proposed_prunable_total += s.legs_proposed_prunable_total;
+                            acc.uncertain_included_total += s.uncertain_included_total;
+                            acc.false_negatives_total += s.false_negatives_total;
+                            acc.invalidations_total += s.invalidations_total;
+                            acc
+                        },
+                    )
+                };
+
+                // Seed rows across all 3 owners:
+                // - `rare_only` exists on ONE row (1 owner only -> 2 owners prunable!)
+                // - `dup_all` exists across 12 rows spanning all 3 owners!
+                // - `absent_key` exists nowhere (all 3 owners prunable!)
+                exec(0, "INSERT INTO items (id, tag, grp) VALUES (1, 'rare_only', 7)");
+                for id in 2..=15i64 {
+                    exec(
+                        (id as usize) % 3,
+                        &format!("INSERT INTO items (id, tag, grp) VALUES ({id}, 'dup_all', 100)"),
+                    );
+                }
+
+                // 1. Default-OFF control: zero shadow metrics recorded.
+                let off_res = exec(0, "SELECT id, tag FROM items WHERE tag = 'rare_only'");
+                assert_eq!(off_res.result.records.len(), 1);
+                let m_off = sum_metrics();
+                assert!(!m_off.enabled);
+                assert_eq!(m_off.queries_total, 0);
+                assert_eq!(m_off.legs_total, 0);
+                assert_eq!(m_off.false_negatives_total, 0);
+
+                // 2. Enable shadow mode on all 3 nodes (strictly observation, ZERO pruning!).
+                for c in &coords_bg {
+                    c.set_cluster_bloom_shadow_mode(ClusterBloomShadowMode::Shadow);
+                }
+
+                // Sparse single-owner hit, absent key, and multi-owner duplicate hit.
+                let r_rare = exec(0, "SELECT id, tag FROM items WHERE tag = 'rare_only'");
+                assert_eq!(r_rare.result.records.len(), 1);
+                let r_absent = exec(1, "SELECT id, tag FROM items WHERE tag = 'absent_key'");
+                assert_eq!(r_absent.result.records.len(), 0);
+                let r_dup = exec(2, "SELECT id, tag FROM items WHERE tag = 'dup_all'");
+                assert_eq!(r_dup.result.records.len(), 14);
+                let r_cnt = exec(0, "SELECT COUNT(*) AS n FROM items WHERE tag = 'dup_all'");
+                assert_eq!(
+                    r_cnt.result.records[0].get("n"),
+                    Some(&Value::Integer(14))
+                );
+
+                let m_shadow = sum_metrics();
+                assert!(m_shadow.enabled);
+                assert_eq!(m_shadow.queries_total, 4);
+                assert_eq!(m_shadow.legs_total, 12);
+                assert!(
+                    m_shadow.legs_proposed_prunable_total >= 4,
+                    "expected sparse + absent owners proposed prunable, got {m_shadow:?}"
+                );
+                assert_eq!(
+                    m_shadow.false_negatives_total, 0,
+                    "zero false negatives invariant violated: {m_shadow:?}"
+                );
+
+                // 3. Post-INSERT / UPDATE / DELETE invalidation drill:
+                //    `fresh_ins` was previously absent (cached filter would say absent if NOT invalidated!),
+                //    `updated_tag` mutates an existing row, and `rare_only` is deleted!
+                let inv_before = sum_metrics().invalidations_total;
+                exec(1, "INSERT INTO items (id, tag, grp) VALUES (200, 'absent_key', 9)");
+                exec(2, "UPDATE items SET tag = 'updated_tag' WHERE id = 2");
+                exec(0, "DELETE FROM items WHERE id = 1");
+                let inv_after = sum_metrics().invalidations_total;
+                assert!(
+                    inv_after > inv_before,
+                    "INSERT/UPDATE/DELETE must invalidate cached range Bloom filters (before={inv_before}, after={inv_after})"
+                );
+
+                let after_ins = exec(0, "SELECT id FROM items WHERE tag = 'absent_key'");
+                assert_eq!(after_ins.result.records.len(), 1);
+                let after_upd = exec(1, "SELECT id FROM items WHERE tag = 'updated_tag'");
+                assert_eq!(after_upd.result.records.len(), 1);
+                let after_del = exec(2, "SELECT id FROM items WHERE tag = 'rare_only'");
+                assert_eq!(after_del.result.records.len(), 0);
+                assert_eq!(
+                    sum_metrics().false_negatives_total,
+                    0,
+                    "post-mutation reads MUST have zero false negatives"
+                );
+
+                // 4. Uncertain drills:
+                //    (a) Memory budget cap == 0 -> uncertain_included_total increases, 0 false negatives.
+                let unc_before = sum_metrics().uncertain_included_total;
+                {
+                    let mut cache = coords_bg[0].cluster_bloom_cache.write();
+                    cache.max_entries = 0;
+                    cache.clear_all();
+                }
+                let r_cap = exec(0, "SELECT id FROM items WHERE tag = 'absent_key'");
+                assert_eq!(r_cap.result.records.len(), 1);
+                let unc_after_cap = sum_metrics().uncertain_included_total;
+                assert!(
+                    unc_after_cap > unc_before,
+                    "budget cap must mark owner uncertain-included"
+                );
+                coords_bg[0].cluster_bloom_cache.write().max_entries =
+                    CLUSTER_BLOOM_DEFAULT_MAX_ENTRIES;
+
+                //    (b) Pending snapshot install on an owned range -> uncertain_included_total increases!
+                let unc_before_inst = sum_metrics().uncertain_included_total;
+                let _ = coords_bg[1]
+                    .snapshot_installs
+                    .begin(None, "items", 2, stride * 2);
+                let _ = QueryRequestExecutor::new(&rts_bg[0], &reg).execute(QueryRequest::sql(
+                    "SELECT id FROM items WHERE tag = 'updated_tag'",
+                    vec![],
+                ));
+                let _ = coords_bg[1].finish_snapshot_install(None, "items", 2, stride * 2);
+                let unc_after_inst = sum_metrics().uncertain_included_total;
+                assert!(
+                    unc_after_inst > unc_before_inst,
+                    "pending snapshot install must mark owner uncertain-included"
+                );
+
+                //    (c) Epoch bump / catalog UpdateRange invalidates filter cleanly!
+                let inv_before_epoch = sum_metrics().invalidations_total;
+                let _ = exec(0, "SELECT id FROM items WHERE tag = 'dup_all'");
+                let bumped = {
+                    let cat = coords_bg[0].catalog.read();
+                    let cur = cat.range(&coll_id, RangeId::new(1)).expect("range 1");
+                    let mut wire = WireRangeOwnership::from_range(cur);
+                    wire.ownership_epoch += 1;
+                    wire
+                };
+                for c in &coords_bg {
+                    c.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                        range: bumped.clone(),
+                    });
+                }
+                assert!(
+                    sum_metrics().invalidations_total > inv_before_epoch,
+                    "epoch bump UpdateRange must invalidate cached Bloom filter"
+                );
+                let r_after_epoch = exec(1, "SELECT id FROM items WHERE tag = 'dup_all'");
+                assert_eq!(r_after_epoch.result.records.len(), 13);
+
+                assert_eq!(
+                    sum_metrics().false_negatives_total,
+                    0,
+                    "false_negatives_total MUST stay strictly 0 across all drills"
+                );
+            })
+            .await
+            .expect("join b84d");
+
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
 }
