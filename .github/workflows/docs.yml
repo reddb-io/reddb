@@ -56,6 +56,7 @@ jobs:
           DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
           DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
           DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
+          REDDB_DOCS_SEARCH: ${{ vars.REDDB_DOCS_SEARCH }}
 
       - name: Stage verified Nano images for same-origin Web Serial downloads
         continue-on-error: ${{ github.ref == 'refs/heads/main' }}

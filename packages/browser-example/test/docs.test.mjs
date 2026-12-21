@@ -17,7 +17,7 @@ import { families } from '../../docs-site/catalog.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
 import { verifyCloudLogin } from './docs-cloud.mjs'
 
-const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
+const root = process.env.REDDB_DOCS_TEST_DIR || fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
 let browser, server, url = process.env.REDDB_DOCS_TEST_URL
 before(async () => {
   if (!url) {
@@ -291,7 +291,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await input.fill('BFS Traversal')
     await results.filter({ hasText: 'BFS Traversal · Pathfinding Algorithms' }).first().waitFor()
     assert.match(await results.first().innerText(), /BFS Traversal · Pathfinding Algorithms/)
-    assert.ok(!requests.some(path => path.endsWith('.wasm')))
+    assert.ok(!requests.some(path => path.endsWith('.wasm') && !path.includes('/search/')))
     await page.keyboard.press('ArrowDown')
     await page.keyboard.press('ArrowUp')
     await page.keyboard.press('Enter')
@@ -330,6 +330,90 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await results.filter({ hasText: 'Browser playground' }).click()
     await page.waitForURL(url + 'browser/')
   } finally { await page.close() }
+})
+
+test('hybrid search loads on open, reuses the model and resolves indirect questions', async t => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  try {
+    const assets = []
+    context.on('request', req => assets.push(req.url()))
+    await page.goto(url)
+    const button = page.getByRole('button', { name: 'Search docs', exact: true })
+    await button.waitFor()
+    if (!(await page.locator('#docs-search').evaluate(n => n.hasAttribute('data-hybrid')))) return t.skip('Hybrid search disabled')
+    assert.ok(!assets.some(path => path.includes('/search/') || path.endsWith('search-worker.js')))
+    await button.click()
+    const palette = page.getByRole('dialog', { name: 'Search documentation' })
+    const input = palette.getByRole('combobox')
+    await page.evaluate(async () => {
+      const cache = await caches.open('reddb-docs-search-v1')
+      const deadline = performance.now() + 15000
+      while ((await cache.keys()).length < 3 && performance.now() < deadline) {
+        await new Promise(resolve => requestAnimationFrame(resolve))
+      }
+    })
+    const manifest = await page.evaluate(async root => (await fetch(root + 'search/manifest.json')).json(), url)
+    const binary = key => url + 'search/' + manifest[key] + '.bin'
+    const cacheKeys = () => page.evaluate(async () => (await (await caches.open('reddb-docs-search-v1')).keys()).map(req => req.url))
+    const first = await cacheKeys()
+    const wasm = url + 'search/' + manifest.engine + '.wasm'
+    assert.deepEqual(first.sort(), [binary('model'), binary('index'), wasm].sort())
+    assert.ok(!assets.some(path => path.includes('reddb_ffi')))
+    await input.fill('Which machine owns a write in a distributed installation?')
+    await palette.getByRole('option').filter({ hasText: 'How a write finds its owner' }).first().waitFor()
+    assert.ok(!assets.some(path => path.includes('/pagefind/')))
+    // Simulate a docs-only update. The other two entries must be reusable.
+    await page.evaluate(async path => (await caches.open('reddb-docs-search-v1')).delete(path), binary('index'))
+    const requests = []
+    await context.route('**/search/*', route => {
+      const path = route.request().url()
+      requests.push(path)
+      return path === wasm || path === binary('model') ? route.abort() : route.continue()
+    })
+    await page.goto(url + 'guide/queues/')
+    assets.length = 0
+    await button.click()
+    await input.fill('QUEUE GROUP SEEK')
+    await palette.getByRole('option').filter({ hasText: 'Replay one fanout group' }).first().waitFor()
+    assert.ok(requests.includes(binary('index')), requests.join(', '))
+    assert.ok(!requests.includes(binary('model')) && !requests.includes(wasm))
+    assert.deepEqual((await cacheKeys()).sort(), first.sort())
+    assert.ok(!assets.some(path => path.includes('/pagefind/')))
+  } finally { await context.close() }
+})
+
+test('keyword search works without the embedding model', async t => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  try {
+    await page.goto(url)
+    if (!(await page.locator('#docs-search').evaluate(n => n.hasAttribute('data-hybrid')))) return t.skip('Hybrid search disabled')
+    const model = await page.evaluate(async root => (await fetch(root + 'search/manifest.json')).json(), url)
+    let blocked = false
+    await context.route(url + 'search/' + model.model + '.bin', route => { blocked = true; return route.abort() })
+    await context.route('**/pagefind/**', route => route.abort())
+    await page.getByRole('button', { name: 'Search docs', exact: true }).click()
+    const palette = page.getByRole('dialog', { name: 'Search documentation' })
+    await palette.getByRole('combobox').fill('replay queue group')
+    await palette.getByRole('option').filter({ hasText: 'Replay one fanout group' }).first().waitFor()
+    assert.ok(blocked)
+  } finally { await context.close() }
+})
+
+test('Pagefind takes over if the search worker fails', async () => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  try {
+    await context.route('**/search-worker.js', route => route.abort())
+    await page.goto(url + 'types/')
+    const fallback = page.waitForRequest('**/pagefind/pagefind.js')
+    await page.getByRole('button', { name: 'Search docs', exact: true }).click()
+    const palette = page.getByRole('dialog', { name: 'Search documentation' })
+    await palette.getByRole('combobox').fill('GeoPoint')
+    await fallback
+    await palette.getByRole('option').filter({ hasText: 'GeoPoint · Geo Types' }).first().waitFor()
+  } finally { await context.close() }
 })
 
 test('search can still open a section when the full-text index fails', async () => {

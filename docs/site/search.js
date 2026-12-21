@@ -25,10 +25,53 @@ async function searchSections(query, signal) {
   })
 }
 
+// Start warming the worker when the palette opens. The first query can
+// arrive before the worker, and the palette cancels superseded lookups.
+function hybridSearch() {
+  let worker, sequence = 0
+  const pending = new Map()
+  function warm() {
+    if (worker !== undefined) return
+    try {
+      worker = new Worker(new URL('./search-worker.js', root), { type: 'module' })
+      worker.onmessage = ({ data }) => pending.get(data.id)?.(data.hits)
+      worker.onerror = () => {
+        worker.terminate()
+        worker = null
+        for (const finish of pending.values()) finish([])
+      }
+    } catch { worker = null }
+  }
+  document.addEventListener('reddb:open-search', warm, { once: true })
+  return async (query, signal) => {
+    warm()
+    signal.throwIfAborted()
+    if (worker) {
+      const hits = await new Promise(resolve => {
+        const id = ++sequence
+        const cancel = () => finish([])
+        const timer = setTimeout(cancel, 3000)
+        function finish(hits) {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', cancel)
+          pending.delete(id)
+          resolve(hits)
+        }
+        pending.set(id, finish)
+        signal.addEventListener('abort', cancel, { once: true })
+        worker.postMessage({ id, query })
+      })
+      signal.throwIfAborted()
+      if (hits.length) return hits
+    }
+    return searchSections(query, signal)
+  }
+}
+
 async function localSearch() {
   const { mountSearch } = await import('./browser/docs-ui.js')
   slot.replaceChildren()
-  mountSearch(slot, searchSections)
+  mountSearch(slot, slot.hasAttribute('data-hybrid') ? hybridSearch() : searchSections)
 }
 
 function loadAsset(element) {
