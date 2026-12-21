@@ -3060,6 +3060,10 @@ impl RedDBRuntime {
         {
             return Ok(None);
         }
+        #[cfg(not(target_family = "wasm"))]
+        if crate::cluster::live_coordinator::is_cluster_range_write_scoped(&query.table) {
+            return Ok(None);
+        }
         let Some(filter) = effective_update_filter(query) else {
             return Ok(None);
         };
@@ -3389,6 +3393,12 @@ impl RedDBRuntime {
             };
             target_scan.find_target_ids()?
         };
+        #[cfg(not(target_family = "wasm"))]
+        let ids_to_update = crate::cluster::live_coordinator::filter_cluster_range_write_targets(
+            &store,
+            &query.table,
+            ids_to_update,
+        )?;
         let order_limit = if query.claim_limit.is_some() {
             None
         } else {
@@ -4344,6 +4354,12 @@ impl RedDBRuntime {
         let (ids_to_delete, batch_size) = {
             let _topology_guard = topology_lock.read();
             let ids = scan.find_target_ids()?;
+            #[cfg(not(target_family = "wasm"))]
+            let ids = crate::cluster::live_coordinator::filter_cluster_range_write_targets(
+                &self.db().store(),
+                &query.table,
+                ids,
+            )?;
             let bulk = ids.len() > UPDATE_APPLY_CHUNK_SIZE && self.current_xid().is_none();
             let bulk_table = bulk
                 && self
