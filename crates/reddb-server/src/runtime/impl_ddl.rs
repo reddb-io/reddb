@@ -22,6 +22,9 @@ fn vault_master_key_ref(collection: &str) -> String {
     format!("red.vault.{collection}.master_key")
 }
 
+/// Largest declared vector dimension.
+const MAX_VECTOR_DIMENSION: usize = 65_536;
+
 impl RedDBRuntime {
     fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
@@ -787,6 +790,14 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
+        }
+        // The index reserves memory per dimension, and the size comes from the
+        // statement, so bound it before creating or persisting anything.
+        if query.dimension > MAX_VECTOR_DIMENSION {
+            return Err(RedDBError::Query(format!(
+                "VECTOR DIM must not exceed {MAX_VECTOR_DIMENSION}, got {}",
+                query.dimension
+            )));
         }
         let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.name).is_some() {

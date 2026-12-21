@@ -118,6 +118,14 @@ struct ProbabilisticStateEntry {
     bytes: Vec<u8>,
 }
 
+/// Largest state one CREATE may reserve. The size comes from the statement, so
+/// it is checked before anything is allocated.
+const MAX_PROBABILISTIC_STATE_BYTES: usize = 64 * 1024 * 1024;
+/// A sketch keeps `WIDTH x DEPTH` 64-bit counters.
+const MAX_SKETCH_COUNTERS: usize = MAX_PROBABILISTIC_STATE_BYTES / std::mem::size_of::<u64>();
+/// A filter keeps one byte per item, rounded up to a power of two of buckets.
+const MAX_FILTER_CAPACITY: usize = MAX_PROBABILISTIC_STATE_BYTES / 2;
+
 impl RedDBRuntime {
     pub(crate) fn load_probabilistic_state(&self) -> RedDBResult<()> {
         // 1. Read-only backward-compatibility fallback for legacy databases that
@@ -1609,6 +1617,14 @@ impl RedDBRuntime {
                 depth,
                 if_not_exists,
             } => {
+                if width
+                    .checked_mul(*depth)
+                    .is_none_or(|counters| counters > MAX_SKETCH_COUNTERS)
+                {
+                    return Err(RedDBError::Query(format!(
+                        "SKETCH WIDTH x DEPTH must not exceed {MAX_SKETCH_COUNTERS} counters, got {width} x {depth}"
+                    )));
+                }
                 let mut sketches =
                     probabilistic_write(&state.sketches, "probabilistic sketch store");
                 if sketches.contains_key(name) {
@@ -1832,6 +1848,11 @@ impl RedDBRuntime {
                 capacity,
                 if_not_exists,
             } => {
+                if *capacity > MAX_FILTER_CAPACITY {
+                    return Err(RedDBError::Query(format!(
+                        "FILTER CAPACITY must not exceed {MAX_FILTER_CAPACITY}, got {capacity}"
+                    )));
+                }
                 let mut filters = probabilistic_write(&state.filters, "probabilistic filter store");
                 if filters.contains_key(name) {
                     if *if_not_exists {
@@ -2629,5 +2650,81 @@ mod recovery_tests {
         }
         reopened.graceful_shutdown(false).expect("shutdown");
         drop(reopened);
+    }
+}
+
+#[cfg(test)]
+mod b148_tests {
+    use crate::{RedDBOptions, RedDBRuntime};
+
+    #[test]
+    fn b148_oversized_create_statements_are_rejected_before_allocation() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        for (name, statement, bound) in [
+            (
+                "s",
+                "CREATE SKETCH s WIDTH 1000000000000 DEPTH 8",
+                "counters",
+            ),
+            (
+                "s",
+                "CREATE SKETCH s WIDTH 8 DEPTH 1000000000000",
+                "counters",
+            ),
+            (
+                "s",
+                "CREATE SKETCH s WIDTH 9223372036854775807 DEPTH 9223372036854775807",
+                "counters",
+            ),
+            ("s", "CREATE SKETCH s WIDTH 8388609 DEPTH 1", "counters"),
+            ("f", "CREATE FILTER f CAPACITY 33554433", "CAPACITY"),
+            ("f", "CREATE FILTER f CAPACITY 1000000000000", "CAPACITY"),
+            (
+                "f",
+                "CREATE FILTER f CAPACITY 9223372036854775807",
+                "CAPACITY",
+            ),
+            ("v", "CREATE VECTOR v DIM 65537 METRIC cosine", "DIM"),
+            (
+                "v",
+                "CREATE VECTOR v DIM 1000000000000 METRIC cosine",
+                "DIM",
+            ),
+            (
+                "v",
+                "CREATE VECTOR v DIM 9223372036854775807 METRIC cosine",
+                "DIM",
+            ),
+            (
+                "v",
+                "CREATE COLLECTION v KIND vector.turbo DIM 9223372036854775807",
+                "DIM",
+            ),
+        ] {
+            let error = runtime
+                .execute_query(statement)
+                .expect_err(statement)
+                .to_string();
+            assert!(error.contains("must not exceed"), "{statement}: {error}");
+            assert!(error.contains(bound), "{statement}: {error}");
+            assert!(
+                runtime.db().store().get_collection(name).is_none(),
+                "{statement} must leave nothing behind"
+            );
+        }
+
+        // The names stay free, and sizes within the bounds keep working.
+        for statement in [
+            "CREATE SKETCH s WIDTH 100000 DEPTH 8",
+            "SKETCH ADD s 'a' 2",
+            "CREATE FILTER f CAPACITY 500000",
+            "FILTER ADD f 'a'",
+            "CREATE VECTOR v DIM 4096 METRIC cosine",
+            "CREATE VECTOR widest DIM 65536 METRIC cosine",
+        ] {
+            runtime
+                .execute_query(statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
     }
 }
