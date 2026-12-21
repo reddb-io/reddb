@@ -32,7 +32,7 @@ const pages = [
   { path: 'lab/rest', file: 'rest-lab', section: 'lab', title: 'Local REST API', summary: 'Publish a table in this tab and query it with fetch, even offline.' },
   { path: 'lab/route-selection', file: 'route-selection', section: 'lab', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
   { path: 'guide/getting-started', file: 'getting-started', section: 'introduction', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
-  { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose a collection model and try its native operations.' },
+  { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose among eight collection models for records, logs, API metrics, graphs, spatial search and jobs.' },
   { path: 'guide/queues', file: 'queues', section: 'collections', title: 'Queues and streaming', summary: 'Batch jobs, acknowledge deliveries and replay a fanout queue.' },
   { path: 'guide/drivers', file: 'drivers', section: 'drivers', title: 'Language drivers', summary: 'Find your language binding and check its deployment coverage.' },
   { path: 'guide/postgresql', file: 'postgresql', section: 'drivers', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
