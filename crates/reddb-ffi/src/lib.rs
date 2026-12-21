@@ -1796,4 +1796,280 @@ mod tests {
             close(handle);
         }
     }
+
+    #[test]
+    fn b72a_ffi_txn_100x_prepared_insert_hits_fast_path_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b72a-ffi-txn.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: test upholds every C ABI ownership & lifetime contract.
+        unsafe {
+            let h1 = open(Some(&path_text));
+            exec_sql(
+                h1,
+                "CREATE TABLE bench_tx (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, val TEXT, n INTEGER NOT NULL)",
+            );
+
+            let stmt = prepare_sql(
+                h1,
+                "INSERT INTO bench_tx (id, tag, val, n) VALUES ($1, $2, $3, $4)",
+            );
+            assert_eq!(reddb_stmt_param_count(stmt), 4);
+
+            // 1. BEGIN + 100x prepared INSERT ($1..$4) + read-your-writes + COMMIT.
+            exec_sql(h1, "BEGIN");
+            for i in 1..=100i64 {
+                let k = format!("key-{i:03}");
+                let v = format!("val-{i:03}");
+                assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+                assert_eq!(reddb_stmt_bind_int64(stmt, 1, i), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(stmt, 2, k.as_ptr().cast::<c_char>(), k.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_bind_text(stmt, 3, v.as_ptr().cast::<c_char>(), v.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_bind_int64(stmt, 4, i * 7),
+                    ReddbStatus::Ok as c_int
+                );
+                let mut err = ptr::null_mut();
+                assert_eq!(
+                    reddb_stmt_step(stmt, &mut err),
+                    REDDB_DONE,
+                    "row {i} failed: {}",
+                    take(err)
+                );
+                assert_eq!(reddb_stmt_affected_rows(stmt), 1);
+            }
+            assert_eq!(
+                (&*stmt).fast_insert_hit_counts(),
+                (100, 100),
+                "all 100 prepared INSERT steps inside BEGIN..COMMIT must hit typed fast path"
+            );
+
+            // Read-your-writes inside open transaction BEFORE COMMIT.
+            let ryw = prepare_sql(h1, "SELECT tag, n FROM bench_tx WHERE id = $1");
+            assert_eq!(reddb_stmt_bind_int64(ryw, 1, 73), ReddbStatus::Ok as c_int);
+            let mut err = ptr::null_mut();
+            assert_eq!(reddb_stmt_step(ryw, &mut err), REDDB_ROW, "{}", take(err));
+            let mut k_len = 0usize;
+            let k_ptr = reddb_stmt_column_text(ryw, 0, &mut k_len);
+            let k_str = std::str::from_utf8(std::slice::from_raw_parts(k_ptr.cast::<u8>(), k_len))
+                .expect("utf8");
+            assert_eq!(k_str, "key-073");
+            assert_eq!(reddb_stmt_column_int64(ryw, 1), 73 * 7);
+            reddb_stmt_finalize(ryw);
+
+            exec_sql(h1, "COMMIT");
+            reddb_stmt_finalize(stmt);
+            close(h1);
+
+            // 2. Reopen persisted .rdb and verify all 100 committed rows + post-reopen txn fast path.
+            let h2 = open(Some(&path_text));
+            let cnt = prepare_sql(h2, "SELECT COUNT(*) AS c, SUM(n) AS s FROM bench_tx");
+            assert_eq!(reddb_stmt_step(cnt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(cnt, 0), 100);
+            assert_eq!(reddb_stmt_column_int64(cnt, 1), 5050 * 7);
+            reddb_stmt_finalize(cnt);
+
+            let stmt2 = prepare_sql(
+                h2,
+                "INSERT INTO bench_tx (id, tag, val, n) VALUES ($1, $2, $3, $4)",
+            );
+            exec_sql(h2, "BEGIN");
+            for i in 101..=150i64 {
+                let k = format!("reopen-{i}");
+                let v = format!("v-{i}");
+                assert_eq!(reddb_stmt_reset(stmt2), ReddbStatus::Ok as c_int);
+                assert_eq!(reddb_stmt_bind_int64(stmt2, 1, i), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(stmt2, 2, k.as_ptr().cast::<c_char>(), k.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_bind_text(stmt2, 3, v.as_ptr().cast::<c_char>(), v.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(reddb_stmt_bind_int64(stmt2, 4, i), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_step(stmt2, &mut err),
+                    REDDB_DONE,
+                    "{}",
+                    take(err)
+                );
+            }
+            assert_eq!((&*stmt2).fast_insert_hit_counts(), (50, 50));
+            exec_sql(h2, "COMMIT");
+
+            let cnt2 = prepare_sql(h2, "SELECT COUNT(*) AS c FROM bench_tx");
+            assert_eq!(reddb_stmt_step(cnt2, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(cnt2, 0), 150);
+            reddb_stmt_finalize(cnt2);
+            reddb_stmt_finalize(stmt2);
+            close(h2);
+        }
+    }
+
+    #[test]
+    fn b72a_ffi_txn_conflict_rollback_schema_invalidation_and_readonly() {
+        // SAFETY: test owns every handle and statement pointer cleanly.
+        unsafe {
+            let handle = open(None);
+            exec_sql(
+                handle,
+                "CREATE TABLE guard_tx (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+            );
+            let stmt = prepare_sql(handle, "INSERT INTO guard_tx (id, label) VALUES ($1, $2)");
+
+            // 1. Mid-txn PK violation fails at exact row 50 without corrupting rows 1..=49;
+            //    ROLLBACK leaves 0 rows cleanly.
+            exec_sql(handle, "BEGIN");
+            let mut err = ptr::null_mut();
+            for i in 1..=49i64 {
+                let label = format!("lbl-{i}");
+                assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+                assert_eq!(reddb_stmt_bind_int64(stmt, 1, i), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(stmt, 2, label.as_ptr().cast::<c_char>(), label.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
+            }
+            // Row 50 duplicates uncommitted row 10.
+            let dup = "dup-10";
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_bind_int64(stmt, 1, 10), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 2, dup.as_ptr().cast::<c_char>(), dup.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(stmt, &mut err),
+                ReddbStatus::CallError as c_int
+            );
+            let err_msg = take(err);
+            assert!(
+                err_msg.to_ascii_lowercase().contains("unique")
+                    || err_msg.to_ascii_lowercase().contains("primary")
+                    || err_msg.to_ascii_lowercase().contains("duplicate"),
+                "unexpected conflict error: {err_msg}"
+            );
+            assert_eq!((&*stmt).fast_insert_hit_counts(), (49, 49));
+
+            // Rows 1..=49 remain intact before ROLLBACK.
+            let mid = prepare_sql(handle, "SELECT COUNT(*) AS n FROM guard_tx");
+            assert_eq!(reddb_stmt_step(mid, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(mid, 0), 49);
+            reddb_stmt_finalize(mid);
+
+            exec_sql(handle, "ROLLBACK");
+            let after_rb = prepare_sql(handle, "SELECT COUNT(*) AS n FROM guard_tx");
+            assert_eq!(
+                reddb_stmt_step(after_rb, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(after_rb, 0), 0);
+            reddb_stmt_finalize(after_rb);
+
+            // 2. BEGIN READ ONLY rejection negative control.
+            exec_sql(handle, "BEGIN READ ONLY");
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_bind_int64(stmt, 1, 1), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 2, dup.as_ptr().cast::<c_char>(), dup.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(stmt, &mut err),
+                ReddbStatus::CallError as c_int
+            );
+            let ro_msg = take(err);
+            assert!(
+                ro_msg.to_ascii_lowercase().contains("read-only"),
+                "expected read-only rejection, got: {ro_msg}"
+            );
+            exec_sql(handle, "ROLLBACK");
+
+            // 3. Schema drift (ALTER TABLE + DROP/recreate) invalidates cached fast-insert token.
+            exec_sql(
+                handle,
+                "ALTER TABLE guard_tx ADD COLUMN extra INTEGER DEFAULT 77",
+            );
+            exec_sql(handle, "BEGIN");
+            let after_alter = "after-alter";
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_bind_int64(stmt, 1, 1), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(
+                    stmt,
+                    2,
+                    after_alter.as_ptr().cast::<c_char>(),
+                    after_alter.len()
+                ),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
+            // Must NOT have used stale fast-insert token after ALTER TABLE added a 3rd column.
+            assert_eq!((&*stmt).fast_insert_hit_counts(), (49, 49));
+            exec_sql(handle, "COMMIT");
+            let check_extra = prepare_sql(handle, "SELECT extra FROM guard_tx WHERE id = $1");
+            assert_eq!(
+                reddb_stmt_bind_int64(check_extra, 1, 1),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(check_extra, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(check_extra, 0), 77);
+            reddb_stmt_finalize(check_extra);
+
+            // DROP + recreate with INTEGER second column must invalidate cached token & enforce type.
+            exec_sql(handle, "DROP TABLE guard_tx");
+            exec_sql(
+                handle,
+                "CREATE TABLE guard_tx (id INTEGER PRIMARY KEY, label INTEGER NOT NULL)",
+            );
+            exec_sql(handle, "BEGIN");
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_bind_int64(stmt, 1, 5), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(
+                    stmt,
+                    2,
+                    after_alter.as_ptr().cast::<c_char>(),
+                    after_alter.len()
+                ),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(stmt, &mut err),
+                ReddbStatus::CallError as c_int
+            );
+            let _ = take(err);
+            // Valid integer succeeds via newly recompiled fast-insert token!
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_bind_int64(stmt, 1, 5), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_bind_int64(stmt, 2, 99), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE, "{}", take(err));
+            assert_eq!((&*stmt).fast_insert_hit_counts(), (50, 50));
+            exec_sql(handle, "COMMIT");
+
+            let check = prepare_sql(handle, "SELECT label FROM guard_tx WHERE id = $1");
+            assert_eq!(reddb_stmt_bind_int64(check, 1, 5), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_step(check, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(check, 0), 99);
+            reddb_stmt_finalize(check);
+            reddb_stmt_finalize(stmt);
+            close(handle);
+        }
+    }
 }

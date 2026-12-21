@@ -45,6 +45,57 @@ enum StmtResult {
     Owned(OwnedQueryResult),
 }
 
+enum StmtOutcome {
+    FastInsertDml { affected_rows: u64, in_tx: bool },
+    Result(StmtResult),
+}
+
+#[derive(Clone)]
+enum FastInsertPlanCache {
+    /// Statement is not a user-parameterized `INSERT`.
+    NotInsert,
+    /// Parameterized `INSERT` that could not be resolved yet (or raced DDL).
+    Unresolved,
+    /// Resolved at the current `ddl_epoch` as ineligible; re-checked on
+    /// `reprepare` whenever `ddl_epoch` advances.
+    Ineligible,
+    /// DDL-epoch-pinned `FastParamInsertPlan` token ready for direct typed
+    /// execution with zero SQL lookup or `RuntimeQueryResult` allocation.
+    Compiled {
+        epoch: u64,
+        token: Arc<dyn std::any::Any + Send + Sync>,
+    },
+}
+
+fn resolve_fast_insert_cache(
+    engine: &OpenEngine,
+    sql: &str,
+    uses_user_placeholders: bool,
+    ddl_epoch: u64,
+) -> FastInsertPlanCache {
+    if !uses_user_placeholders {
+        return FastInsertPlanCache::NotInsert;
+    }
+    let trimmed = sql.trim_start();
+    if trimmed.len() < 12 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
+        return FastInsertPlanCache::NotInsert;
+    }
+    match engine.runtime.resolve_prepared_fast_insert_token(sql) {
+        Some((plan_epoch, token)) if plan_epoch == ddl_epoch => FastInsertPlanCache::Compiled {
+            epoch: plan_epoch,
+            token,
+        },
+        Some(_) => FastInsertPlanCache::Unresolved,
+        None => {
+            if engine.runtime.ddl_epoch() == ddl_epoch {
+                FastInsertPlanCache::Ineligible
+            } else {
+                FastInsertPlanCache::Unresolved
+            }
+        }
+    }
+}
+
 impl StmtResult {
     fn as_ref(&self) -> &RuntimeQueryResult {
         match self {
@@ -65,6 +116,7 @@ pub struct ReddbStmt {
     ddl_epoch: u64,
     uses_user_placeholders: bool,
     session_scoped_sql: bool,
+    fast_insert_cache: FastInsertPlanCache,
     params: Vec<Value>,
     result: Option<StmtResult>,
     /// Next row index to hand out on `step`. `None` means the statement has
@@ -75,6 +127,10 @@ pub struct ReddbStmt {
     overflow_row: Vec<(Arc<str>, Value)>,
     uses_overflow_row: bool,
     affected_rows: u64,
+    #[cfg(test)]
+    fast_insert_hits: u64,
+    #[cfg(test)]
+    fast_insert_tx_hits: u64,
 }
 
 impl ReddbStmt {
@@ -108,6 +164,8 @@ impl ReddbStmt {
             .prepared
             .ddl_epoch(prepared.id)
             .unwrap_or_else(|| engine.runtime.ddl_epoch());
+        let fast_insert_cache =
+            resolve_fast_insert_cache(engine, sql, uses_user_placeholders, ddl_epoch);
 
         Ok(Self {
             engine: Arc::downgrade(engine),
@@ -116,12 +174,17 @@ impl ReddbStmt {
             ddl_epoch,
             uses_user_placeholders,
             session_scoped_sql: sql_is_session_scoped(sql),
+            fast_insert_cache,
             params: vec![Value::Null; prepared.parameter_count],
             result: None,
             next_row: None,
             overflow_row: Vec::new(),
             uses_overflow_row: false,
             affected_rows: 0,
+            #[cfg(test)]
+            fast_insert_hits: 0,
+            #[cfg(test)]
+            fast_insert_tx_hits: 0,
         })
     }
 
@@ -196,25 +259,55 @@ impl ReddbStmt {
         let current_epoch = engine.runtime.ddl_epoch();
         if self.ddl_epoch != current_epoch {
             self.reprepare(&engine)?;
+        } else if matches!(self.fast_insert_cache, FastInsertPlanCache::Unresolved) {
+            self.fast_insert_cache = resolve_fast_insert_cache(
+                &engine,
+                &self.sql,
+                self.uses_user_placeholders,
+                self.ddl_epoch,
+            );
         }
 
-        let qr = self.execute_on_engine(&engine)?;
-        let qr_ref = qr.as_ref();
-        if statement_type_may_mutate(qr_ref.statement_type) {
-            engine.mark_dirty();
-        }
-        self.affected_rows = qr_ref.affected_rows;
-        let has_rows = !qr_ref.result.records.is_empty();
-        self.result = Some(qr);
-        if has_rows {
-            self.next_row = Some(1);
-            self.prepare_current_row_view();
-            Ok(REDDB_ROW)
-        } else {
-            self.next_row = Some(0);
-            self.uses_overflow_row = false;
-            self.overflow_row.clear();
-            Ok(REDDB_DONE)
+        match self.execute_on_engine(&engine)? {
+            StmtOutcome::FastInsertDml {
+                affected_rows,
+                in_tx,
+            } => {
+                #[cfg(test)]
+                {
+                    self.fast_insert_hits += 1;
+                    if in_tx {
+                        self.fast_insert_tx_hits += 1;
+                    }
+                }
+                let _ = in_tx;
+                engine.mark_dirty();
+                self.affected_rows = affected_rows;
+                self.result = None;
+                self.next_row = Some(0);
+                self.uses_overflow_row = false;
+                self.overflow_row.clear();
+                Ok(REDDB_DONE)
+            }
+            StmtOutcome::Result(qr) => {
+                let qr_ref = qr.as_ref();
+                if statement_type_may_mutate(qr_ref.statement_type) {
+                    engine.mark_dirty();
+                }
+                self.affected_rows = qr_ref.affected_rows;
+                let has_rows = !qr_ref.result.records.is_empty();
+                self.result = Some(qr);
+                if has_rows {
+                    self.next_row = Some(1);
+                    self.prepare_current_row_view();
+                    Ok(REDDB_ROW)
+                } else {
+                    self.next_row = Some(0);
+                    self.uses_overflow_row = false;
+                    self.overflow_row.clear();
+                    Ok(REDDB_DONE)
+                }
+            }
         }
     }
 
@@ -274,16 +367,33 @@ impl ReddbStmt {
             .prepared
             .ddl_epoch(prepared.id)
             .unwrap_or_else(|| engine.runtime.ddl_epoch());
+        self.fast_insert_cache = resolve_fast_insert_cache(
+            engine,
+            &self.sql,
+            self.uses_user_placeholders,
+            self.ddl_epoch,
+        );
         if self.params.len() != prepared.parameter_count {
             self.params.resize(prepared.parameter_count, Value::Null);
         }
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fast_insert_hit_counts(&self) -> (u64, u64) {
+        (self.fast_insert_hits, self.fast_insert_tx_hits)
+    }
+
     fn execute_on_engine(
         &mut self,
         engine: &Arc<OpenEngine>,
-    ) -> Result<StmtResult, (ReddbStatus, String)> {
+    ) -> Result<StmtOutcome, (ReddbStatus, String)> {
+        let fast_insert_token = match &self.fast_insert_cache {
+            FastInsertPlanCache::Compiled { epoch, token } if *epoch == self.ddl_epoch => {
+                Some(token)
+            }
+            _ => None,
+        };
         #[cfg(not(target_family = "wasm"))]
         if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
             let engine_cloned = Arc::clone(engine);
@@ -291,6 +401,7 @@ impl ReddbStmt {
             let prepared_id = self.prepared_id;
             let uses_user = self.uses_user_placeholders;
             let session_scoped = self.session_scoped_sql;
+            let fast_insert_token = fast_insert_token.map(Arc::clone);
             let params = std::mem::take(&mut self.params);
             let (params, outcome) = engine
                 .stack_pool
@@ -301,6 +412,7 @@ impl ReddbStmt {
                         prepared_id,
                         uses_user,
                         session_scoped,
+                        fast_insert_token.as_deref(),
                         &params,
                     );
                     (params, res)
@@ -315,6 +427,7 @@ impl ReddbStmt {
             self.prepared_id,
             self.uses_user_placeholders,
             self.session_scoped_sql,
+            fast_insert_token.map(Arc::as_ref),
             &self.params,
         )
     }
@@ -415,28 +528,43 @@ fn execute_prepared_core(
     prepared_id: PreparedId,
     uses_user_placeholders: bool,
     session_scoped_sql: bool,
+    fast_insert_token: Option<&(dyn std::any::Any + Send + Sync)>,
     params: &[Value],
-) -> Result<StmtResult, (ReddbStatus, String)> {
-    let run_direct = || -> Result<StmtResult, (ReddbStatus, String)> {
+) -> Result<StmtOutcome, (ReddbStatus, String)> {
+    let run_direct = |in_tx: bool| -> Result<StmtOutcome, (ReddbStatus, String)> {
+        if let Some(token) = fast_insert_token {
+            if let Some(res) = engine
+                .runtime
+                .try_execute_prepared_fast_insert_token(token, params)
+            {
+                return res
+                    .map(|affected_rows| StmtOutcome::FastInsertDml {
+                        affected_rows,
+                        in_tx,
+                    })
+                    .map_err(|error| (ReddbStatus::CallError, error.to_string()));
+            }
+        }
         if uses_user_placeholders || params.is_empty() {
             engine
                 .runtime
                 .execute_query_with_params(sql, params)
-                .map(|r| StmtResult::Direct(Box::new(r)))
+                .map(|r| StmtOutcome::Result(StmtResult::Direct(Box::new(r))))
                 .map_err(|error| (ReddbStatus::CallError, error.to_string()))
         } else {
             let param_values = params.iter().map(value_to_param_value).collect();
             QueryRequestExecutor::new(&engine.runtime, &engine.prepared)
                 .execute(QueryRequest::prepared(prepared_id, param_values))
-                .map(StmtResult::Owned)
+                .map(|r| StmtOutcome::Result(StmtResult::Owned(r)))
                 .map_err(|error| (ReddbStatus::CallError, error.to_string()))
         }
     };
 
-    if session_scoped_sql || engine.tx_active() {
-        engine.with_sql_tx_connection(run_direct)
+    let tx_active = engine.tx_active();
+    if session_scoped_sql || tx_active {
+        engine.with_sql_tx_connection(|| run_direct(tx_active))
     } else {
-        run_direct()
+        run_direct(false)
     }
 }
 
