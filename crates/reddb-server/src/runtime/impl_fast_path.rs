@@ -21,6 +21,7 @@ use reddb_types::{DataType, Value};
 const FAST_POINT_LOOKUP_CACHE_MAX: usize = 512;
 const FAST_IN_LITERAL_MAX: usize = 256;
 const FAST_RANGE_LIMIT_MAX_WINDOW: usize = 4096;
+const FAST_DOC_MAX_ROOTS: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct FastPointLookupCacheEntry {
@@ -163,27 +164,86 @@ pub(super) struct FastRangeLimitPlan {
     offset: usize,
 }
 
+#[derive(Clone, Copy)]
+enum FastDocFallback {
+    None,
+    CreatedAt,
+    UpdatedAt,
+    Collection,
+    Kind,
+    Null,
+}
+
+#[derive(Clone)]
+enum FastDocFieldSpec {
+    TopLevel {
+        root_slot: usize,
+        fallback: FastDocFallback,
+    },
+    NestedPath {
+        literal_slot: Option<usize>,
+        root_slot: usize,
+        tail: Vec<String>,
+    },
+}
+
+enum FastPointLookupSource {
+    Table {
+        filter_col_idx: usize,
+        out_col_indices: Vec<usize>,
+        expected_row_schema: Arc<Vec<String>>,
+        projects_all: bool,
+        schema_epoch: u64,
+    },
+    Document {
+        filter_col_name: String,
+        root_names: Vec<String>,
+        filter_field: FastDocFieldSpec,
+        out_fields: Vec<FastDocFieldSpec>,
+    },
+}
+
 pub(super) struct FastPointLookupPlan {
+    runtime_id: u64,
+    ddl_epoch: u64,
     table: String,
     hash_index_name: Arc<str>,
     is_unique_index: bool,
-    filter_col_idx: usize,
+    source: FastPointLookupSource,
     filter_col_type: Option<DataType>,
     out_columns: Vec<String>,
+    out_col_names: Arc<[Arc<str>]>,
     out_schema: Arc<Vec<Arc<str>>>,
-    out_col_indices: Vec<usize>,
-    expected_row_schema: Arc<Vec<String>>,
-    projects_all: bool,
     limit: Option<usize>,
     /// Direct handles cached once per DDL epoch so hot point lookups execute
     /// with ZERO global `RwLock::read()` acquisitions (`M-14`).
     manager: Arc<crate::storage::SegmentManager>,
-    schema_epoch: u64,
     hash_index: Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
     hash_index_gen: u64,
     collection_mutation: Arc<crate::runtime::index_store::CollectionMutationState>,
     unscoped_mutation: Arc<crate::runtime::index_store::CollectionMutationState>,
     has_explicit_retention: bool,
+}
+
+impl FastPointLookupPlan {
+    #[inline]
+    fn filter_column_name(&self) -> Option<&str> {
+        match &self.source {
+            FastPointLookupSource::Table {
+                filter_col_idx,
+                expected_row_schema,
+                ..
+            } => expected_row_schema.get(*filter_col_idx).map(String::as_str),
+            FastPointLookupSource::Document {
+                filter_col_name, ..
+            } => Some(filter_col_name.as_str()),
+        }
+    }
+
+    #[inline]
+    fn is_document(&self) -> bool {
+        matches!(self.source, FastPointLookupSource::Document { .. })
+    }
 }
 
 /// Lock-free 8-slot thread-local plan cache avoiding global `RwLock::read()`
@@ -273,6 +333,10 @@ thread_local! {
     static FAST_PARAM_INSERT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static FAST_PARAM_INSERT_TX_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static FAST_POINT_LOOKUP_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static FAST_POINT_LOOKUP_DOC_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -286,6 +350,19 @@ pub(crate) fn fast_param_insert_test_counters() -> (u64, u64) {
     let total = FAST_PARAM_INSERT_HITS.with(std::cell::Cell::get);
     let in_tx = FAST_PARAM_INSERT_TX_HITS.with(std::cell::Cell::get);
     (total, in_tx)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_fast_point_lookup_test_counters() {
+    FAST_POINT_LOOKUP_HITS.with(|c| c.set(0));
+    FAST_POINT_LOOKUP_DOC_HITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn fast_point_lookup_test_counters() -> (u64, u64) {
+    let total = FAST_POINT_LOOKUP_HITS.with(std::cell::Cell::get);
+    let docs = FAST_POINT_LOOKUP_DOC_HITS.with(std::cell::Cell::get);
+    (total, docs)
 }
 
 pub(super) enum StackHashKey<'a> {
@@ -806,6 +883,462 @@ fn row_has_extra_named_fields(
 }
 
 #[inline]
+fn intern_fast_doc_root(roots: &mut Vec<String>, name: &str) -> Option<usize> {
+    if let Some(pos) = roots.iter().position(|existing| existing == name) {
+        return Some(pos);
+    }
+    if roots.len() >= FAST_DOC_MAX_ROOTS {
+        return None;
+    }
+    roots.push(name.to_owned());
+    Some(roots.len() - 1)
+}
+
+fn classify_fast_doc_field(
+    field: &FieldRef,
+    table_name: &str,
+    table_alias: Option<&str>,
+    roots: &mut Vec<String>,
+) -> Option<FastDocFieldSpec> {
+    let FieldRef::TableColumn { table, column } = field else {
+        return None;
+    };
+    if column.is_empty() {
+        return None;
+    }
+    let matches_table = table.is_empty() || table == table_name || table_alias == Some(table);
+    let dotted_path: Option<String> = if !table.is_empty() && !matches_table {
+        if table.eq_ignore_ascii_case("metadata") {
+            return None;
+        }
+        Some(format!("{table}.{column}"))
+    } else if column.contains('.') {
+        if column.starts_with("metadata.") {
+            return None;
+        }
+        Some(column.clone())
+    } else {
+        None
+    };
+
+    if let Some(path) = dotted_path {
+        let segments =
+            reddb_engine::query::runtime::field_resolution::parse_runtime_document_path(&path);
+        let (first, rest) = segments.split_first()?;
+        if first.eq_ignore_ascii_case("metadata") {
+            return None;
+        }
+        if first == "body" {
+            let (inner_root, inner_tail) = rest.split_first()?;
+            let root_slot = intern_fast_doc_root(roots, inner_root)?;
+            if inner_tail.is_empty() {
+                return Some(FastDocFieldSpec::TopLevel {
+                    root_slot,
+                    fallback: FastDocFallback::None,
+                });
+            }
+            return Some(FastDocFieldSpec::NestedPath {
+                literal_slot: None,
+                root_slot,
+                tail: inner_tail.to_vec(),
+            });
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let literal_slot = intern_fast_doc_root(roots, &path);
+        let root_slot = intern_fast_doc_root(roots, first)?;
+        return Some(FastDocFieldSpec::NestedPath {
+            literal_slot,
+            root_slot,
+            tail: rest.to_vec(),
+        });
+    }
+
+    match column.as_str() {
+        "body" | "metadata" | "rid" | "entity_id" | "row_id" | "rcreated_at" | "rupdated_at"
+        | "red_sequence_id" | "rcollection" | "red_collection" | "rkind" | "red_kind"
+        | "rtenant" => return None,
+        _ => {}
+    }
+
+    let fallback = match column.as_str() {
+        "created_at" => FastDocFallback::CreatedAt,
+        "updated_at" => FastDocFallback::UpdatedAt,
+        "collection" => FastDocFallback::Collection,
+        "kind" => FastDocFallback::Kind,
+        "tenant" => FastDocFallback::Null,
+        _ => FastDocFallback::None,
+    };
+    let root_slot = intern_fast_doc_root(roots, column.as_str())?;
+    Some(FastDocFieldSpec::TopLevel {
+        root_slot,
+        fallback,
+    })
+}
+
+enum FastDocBody<'a> {
+    Body(&'a [u8]),
+    ModerationHidden,
+    Fallback,
+}
+
+#[inline]
+fn borrow_fast_doc_body<'a>(
+    entity: &'a crate::storage::UnifiedEntity,
+    row: &'a crate::storage::RowData,
+) -> FastDocBody<'a> {
+    use reddb_engine::storage::entity::EntityKind;
+    use reddb_engine::storage::visibility::{
+        MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING, MODERATION_STATUS_REJECTED,
+    };
+    if !matches!(entity.kind, EntityKind::TableRow { .. }) {
+        return FastDocBody::Fallback;
+    }
+    if entity.has_aux()
+        && (!entity.embeddings().is_empty()
+            || !entity.cross_refs().is_empty()
+            || entity.branch_version().is_some())
+    {
+        return FastDocBody::Fallback;
+    }
+    let mut body_slice: Option<&[u8]> = None;
+    let mut moderation_hidden = false;
+
+    if let Some(named) = &row.named {
+        if named.is_empty() || named.len() > 2 {
+            return FastDocBody::Fallback;
+        }
+        for (name, val) in named.iter() {
+            if name == "body" {
+                match val {
+                    Value::Json(bytes)
+                        if bytes.starts_with(reddb_types::document_body_codec::MAGIC) =>
+                    {
+                        body_slice = Some(bytes.as_slice());
+                    }
+                    _ => return FastDocBody::Fallback,
+                }
+            } else if name == MODERATION_STATUS_FIELD {
+                match val {
+                    Value::Text(status)
+                        if status.as_ref() == MODERATION_STATUS_PENDING
+                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
+                    {
+                        moderation_hidden = true;
+                    }
+                    _ => return FastDocBody::Fallback,
+                }
+            } else {
+                return FastDocBody::Fallback;
+            }
+        }
+    } else if let Some(schema) = &row.schema {
+        if schema.is_empty() || schema.len() > 2 || row.columns.len() != schema.len() {
+            return FastDocBody::Fallback;
+        }
+        for (name, val) in schema.iter().zip(row.columns.iter()) {
+            if name == "body" {
+                if body_slice.is_some() {
+                    return FastDocBody::Fallback;
+                }
+                match val {
+                    Value::Json(bytes)
+                        if bytes.starts_with(reddb_types::document_body_codec::MAGIC) =>
+                    {
+                        body_slice = Some(bytes.as_slice());
+                    }
+                    _ => return FastDocBody::Fallback,
+                }
+            } else if name == MODERATION_STATUS_FIELD {
+                match val {
+                    Value::Text(status)
+                        if status.as_ref() == MODERATION_STATUS_PENDING
+                            || status.as_ref() == MODERATION_STATUS_REJECTED =>
+                    {
+                        moderation_hidden = true;
+                    }
+                    _ => return FastDocBody::Fallback,
+                }
+            } else {
+                return FastDocBody::Fallback;
+            }
+        }
+    } else {
+        return FastDocBody::Fallback;
+    }
+
+    let Some(body) = body_slice else {
+        return FastDocBody::Fallback;
+    };
+    if moderation_hidden {
+        return FastDocBody::ModerationHidden;
+    }
+    FastDocBody::Body(body)
+}
+
+#[inline]
+fn fast_doc_fallback_value(
+    fallback: FastDocFallback,
+    entity: &crate::storage::UnifiedEntity,
+    table_name: &str,
+) -> Option<Value> {
+    match fallback {
+        FastDocFallback::None => None,
+        FastDocFallback::CreatedAt => Some(Value::UnsignedInteger(entity.created_at)),
+        FastDocFallback::UpdatedAt => Some(Value::UnsignedInteger(entity.updated_at)),
+        FastDocFallback::Collection => Some(Value::text(table_name)),
+        FastDocFallback::Kind => Some(Value::text("document")),
+        FastDocFallback::Null => Some(Value::Null),
+    }
+}
+
+fn resolve_fast_doc_nested_rdoc(rdoc_bytes: &[u8], tail: &[String]) -> Result<Option<Value>, ()> {
+    let Some((head, rest)) = tail.split_first() else {
+        return Ok(None);
+    };
+    let mut off = [None; 1];
+    reddb_types::document_body_codec::resolve_field_offsets_last_wins(
+        rdoc_bytes,
+        None,
+        &[head.as_str()],
+        &mut off,
+    )
+    .map_err(|_| ())?;
+    let Some(val_off) = off[0] else {
+        return Ok(None);
+    };
+    let borrowed =
+        reddb_types::document_body_codec::decode_borrowed_value_at_offset(rdoc_bytes, val_off)
+            .map_err(|_| ())?;
+    if matches!(
+        borrowed,
+        reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
+    ) {
+        return Err(());
+    }
+    if rest.is_empty() {
+        let owned = borrowed.to_owned_value(rdoc_bytes).map_err(|_| ())?;
+        if matches!(owned, Value::Secret(_)) {
+            return Err(());
+        }
+        Ok(Some(owned))
+    } else {
+        resolve_fast_doc_nested_borrowed(borrowed, rdoc_bytes, rest)
+    }
+}
+
+fn resolve_fast_doc_nested_borrowed(
+    root_val: reddb_types::document_body_codec::BorrowedDocValue<'_>,
+    body: &[u8],
+    tail: &[String],
+) -> Result<Option<Value>, ()> {
+    use reddb_engine::query::runtime::field_resolution::{
+        resolve_runtime_document_json_path, resolve_runtime_document_path_from_value,
+    };
+    use reddb_types::document_body_codec::BorrowedDocValue;
+    match root_val {
+        BorrowedDocValue::Secret { .. } => Err(()),
+        BorrowedDocValue::Json(bytes) => {
+            if bytes.starts_with(reddb_types::document_body_codec::MAGIC) {
+                return resolve_fast_doc_nested_rdoc(bytes, tail);
+            }
+            let Ok(json) = reddb_types::json::from_slice::<reddb_types::json::Value>(bytes) else {
+                return Ok(None);
+            };
+            match resolve_runtime_document_json_path(&json, tail) {
+                Some(Value::Secret(_)) => Err(()),
+                other => Ok(other),
+            }
+        }
+        BorrowedDocValue::Text(raw) => {
+            let trimmed = raw.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                let Ok(json) = reddb_types::json::from_str::<reddb_types::json::Value>(raw) else {
+                    return Ok(None);
+                };
+                match resolve_runtime_document_json_path(&json, tail) {
+                    Some(Value::Secret(_)) => Err(()),
+                    other => Ok(other),
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        other => {
+            let owned = other.to_owned_value(body).map_err(|_| ())?;
+            if matches!(owned, Value::Secret(_)) {
+                return Err(());
+            }
+            match resolve_runtime_document_path_from_value(&owned, tail) {
+                Some(Value::Secret(_)) => Err(()),
+                other => Ok(other),
+            }
+        }
+    }
+}
+
+#[inline]
+fn borrowed_doc_value_eq(
+    borrowed: reddb_types::document_body_codec::BorrowedDocValue<'_>,
+    body: &[u8],
+    expected: &Value,
+) -> Result<bool, ()> {
+    use reddb_types::document_body_codec::BorrowedDocValue;
+    match (borrowed, expected) {
+        (BorrowedDocValue::Secret { .. }, _) => Err(()),
+        (BorrowedDocValue::Text(a), Value::Text(b)) => Ok(a == b.as_ref()),
+        (
+            BorrowedDocValue::Integer(a) | BorrowedDocValue::BigInt(a),
+            Value::Integer(b) | Value::BigInt(b),
+        ) => Ok(a == *b),
+        (BorrowedDocValue::UnsignedInteger(a), Value::UnsignedInteger(b)) => Ok(a == *b),
+        (BorrowedDocValue::Bool(a), Value::Boolean(b)) => Ok(a == *b),
+        (BorrowedDocValue::Null, _) => Ok(false),
+        _ => {
+            let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
+            if matches!(owned, Value::Secret(_)) {
+                return Err(());
+            }
+            Ok(crate::runtime::join_filter::compare_runtime_values(
+                &owned,
+                expected,
+                CompareOp::Eq,
+            ))
+        }
+    }
+}
+
+#[inline]
+fn fast_doc_field_equals(
+    spec: &FastDocFieldSpec,
+    body: &[u8],
+    entity: &crate::storage::UnifiedEntity,
+    table_name: &str,
+    offsets: &[Option<u32>],
+    expected: &Value,
+) -> Result<bool, ()> {
+    match spec {
+        FastDocFieldSpec::TopLevel {
+            root_slot,
+            fallback,
+        } => {
+            if let Some(off) = offsets[*root_slot] {
+                let borrowed =
+                    reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
+                        .map_err(|_| ())?;
+                return borrowed_doc_value_eq(borrowed, body, expected);
+            }
+            let Some(val) = fast_doc_fallback_value(*fallback, entity, table_name) else {
+                return Ok(false);
+            };
+            Ok(crate::runtime::join_filter::compare_runtime_values(
+                &val,
+                expected,
+                CompareOp::Eq,
+            ))
+        }
+        FastDocFieldSpec::NestedPath {
+            literal_slot,
+            root_slot,
+            tail,
+        } => {
+            if let Some(lit_slot) = literal_slot {
+                if let Some(off) = offsets[*lit_slot] {
+                    let borrowed =
+                        reddb_types::document_body_codec::decode_borrowed_value_at_offset(
+                            body, off,
+                        )
+                        .map_err(|_| ())?;
+                    return borrowed_doc_value_eq(borrowed, body, expected);
+                }
+            }
+            let Some(off) = offsets[*root_slot] else {
+                return Ok(false);
+            };
+            let borrowed =
+                reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
+                    .map_err(|_| ())?;
+            let Some(val) = resolve_fast_doc_nested_borrowed(borrowed, body, tail)? else {
+                return Ok(false);
+            };
+            Ok(crate::runtime::join_filter::compare_runtime_values(
+                &val,
+                expected,
+                CompareOp::Eq,
+            ))
+        }
+    }
+}
+
+#[inline]
+fn resolve_fast_doc_field_owned(
+    spec: &FastDocFieldSpec,
+    body: &[u8],
+    entity: &crate::storage::UnifiedEntity,
+    table_name: &str,
+    offsets: &[Option<u32>],
+) -> Result<Value, ()> {
+    match spec {
+        FastDocFieldSpec::TopLevel {
+            root_slot,
+            fallback,
+        } => {
+            if let Some(off) = offsets[*root_slot] {
+                let borrowed =
+                    reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
+                        .map_err(|_| ())?;
+                if matches!(
+                    borrowed,
+                    reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
+                ) {
+                    return Err(());
+                }
+                let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
+                if matches!(owned, Value::Secret(_)) {
+                    return Err(());
+                }
+                return Ok(owned);
+            }
+            Ok(fast_doc_fallback_value(*fallback, entity, table_name).unwrap_or(Value::Null))
+        }
+        FastDocFieldSpec::NestedPath {
+            literal_slot,
+            root_slot,
+            tail,
+        } => {
+            if let Some(lit_slot) = literal_slot {
+                if let Some(off) = offsets[*lit_slot] {
+                    let borrowed =
+                        reddb_types::document_body_codec::decode_borrowed_value_at_offset(
+                            body, off,
+                        )
+                        .map_err(|_| ())?;
+                    if matches!(
+                        borrowed,
+                        reddb_types::document_body_codec::BorrowedDocValue::Secret { .. }
+                    ) {
+                        return Err(());
+                    }
+                    let owned = borrowed.to_owned_value(body).map_err(|_| ())?;
+                    if matches!(owned, Value::Secret(_)) {
+                        return Err(());
+                    }
+                    return Ok(owned);
+                }
+            }
+            let Some(off) = offsets[*root_slot] else {
+                return Ok(Value::Null);
+            };
+            let borrowed =
+                reddb_types::document_body_codec::decode_borrowed_value_at_offset(body, off)
+                    .map_err(|_| ())?;
+            Ok(resolve_fast_doc_nested_borrowed(borrowed, body, tail)?.unwrap_or(Value::Null))
+        }
+    }
+}
+
+#[inline]
 fn extract_int_value(val: &Value) -> Option<i64> {
     match val {
         Value::Integer(n) | Value::BigInt(n) => Some(*n),
@@ -1035,8 +1568,7 @@ impl RedDBRuntime {
                 let plan = self.resolve_fast_point_lookup_plan(sql)?;
                 let shard_col = shard_col_lookup(&plan.table);
                 if plan
-                    .expected_row_schema
-                    .get(plan.filter_col_idx)
+                    .filter_column_name()
                     .is_some_and(|c| c.eq_ignore_ascii_case(&shard_col))
                 {
                     return Some(ClusterFastKey::TableValue {
@@ -1052,8 +1584,7 @@ impl RedDBRuntime {
                 let plan = self.resolve_fast_point_lookup_plan(&template)?;
                 let shard_col = shard_col_lookup(&plan.table);
                 if plan
-                    .expected_row_schema
-                    .get(plan.filter_col_idx)
+                    .filter_column_name()
                     .is_some_and(|c| c.eq_ignore_ascii_case(&shard_col))
                 {
                     return Some(ClusterFastKey::TableValue {
@@ -1296,18 +1827,35 @@ impl RedDBRuntime {
                 }
             }
         }
+        match self.resolve_fast_point_lookup_plan_uncached(template, epoch, rt_id) {
+            Ok(plan) => plan,
+            Err(()) => None,
+        }
+    }
+
+    /// Resolve a compiled point-lookup plan, preserving the distinction between:
+    /// - `Ok(Some(plan))` — compiled & cached for `epoch`
+    /// - `Ok(None)` — permanently ineligible for `epoch` (negatively cached)
+    /// - `Err(())` — transient state (e.g. collection empty before first insert),
+    ///   NOT negatively cached so callers can retry on subsequent executions.
+    fn resolve_fast_point_lookup_plan_uncached(
+        &self,
+        template: &str,
+        epoch: u64,
+        rt_id: u64,
+    ) -> Result<Option<Arc<FastPointLookupPlan>>, ()> {
         enum CompileOutcome {
             Eligible(Arc<FastPointLookupPlan>),
             Ineligible,
             RetryLater,
         }
-        let outcome = match self.compile_fast_point_lookup_plan(template) {
+        let outcome = match self.compile_fast_point_lookup_plan(template, epoch, rt_id) {
             Some(Ok(plan)) => CompileOutcome::Eligible(plan),
             Some(Err(())) => CompileOutcome::RetryLater,
             None => CompileOutcome::Ineligible,
         };
         match outcome {
-            CompileOutcome::RetryLater => None,
+            CompileOutcome::RetryLater => Err(()),
             CompileOutcome::Eligible(plan) => {
                 let mut cache = self.inner.fast_point_lookup_cache.write();
                 if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(template) {
@@ -1320,7 +1868,9 @@ impl RedDBRuntime {
                         plan: Some(Arc::clone(&plan)),
                     },
                 );
-                Some(plan)
+                TLS_POINT_LOOKUP_PLANS
+                    .with(|c| c.borrow_mut().insert(rt_id, epoch, template, Some(&plan)));
+                Ok(Some(plan))
             }
             CompileOutcome::Ineligible => {
                 let mut cache = self.inner.fast_point_lookup_cache.write();
@@ -1331,9 +1881,100 @@ impl RedDBRuntime {
                     template.to_string(),
                     FastPointLookupCacheEntry { epoch, plan: None },
                 );
-                None
+                TLS_POINT_LOOKUP_PLANS
+                    .with(|c| c.borrow_mut().insert(rt_id, epoch, template, None));
+                Ok(None)
             }
         }
+    }
+
+    /// Resolve and cache a DDL-epoch-pinned opaque fast-select token for a
+    /// prepared SQL point lookup (`TABLE` or `DOCUMENT`).
+    ///
+    /// - `Ok(Some((ddl_epoch, token)))`: eligible for direct typed binary execution.
+    /// - `Ok(None)`: ineligible at the current `ddl_epoch` (use full SQL executor).
+    /// - `Err(())`: transient runtime state (e.g., empty collection before first
+    ///   insert); caller should keep the cache unresolved and retry on next step.
+    pub fn resolve_prepared_fast_select_token(
+        &self,
+        sql: &str,
+    ) -> Result<Option<(u64, Arc<dyn std::any::Any + Send + Sync>)>, ()> {
+        let trimmed = sql.trim_start();
+        if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") {
+            return Ok(None);
+        }
+        let epoch = self.ddl_epoch();
+        let rt_id = self.runtime_cache_id();
+        if let Some(hit) = TLS_POINT_LOOKUP_PLANS.with(|c| c.borrow().get(rt_id, epoch, sql)) {
+            return Ok(hit.map(|plan| {
+                let plan_epoch = plan.ddl_epoch;
+                let token: Arc<dyn std::any::Any + Send + Sync> = plan;
+                (plan_epoch, token)
+            }));
+        }
+        {
+            let cache = self.inner.fast_point_lookup_cache.read();
+            if let Some(entry) = cache.get(sql) {
+                if entry.epoch == epoch {
+                    let plan = entry.plan.clone();
+                    TLS_POINT_LOOKUP_PLANS
+                        .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, plan.as_ref()));
+                    return Ok(plan.map(|plan| {
+                        let plan_epoch = plan.ddl_epoch;
+                        let token: Arc<dyn std::any::Any + Send + Sync> = plan;
+                        (plan_epoch, token)
+                    }));
+                }
+            }
+        }
+        match self.resolve_fast_point_lookup_plan_uncached(sql, epoch, rt_id)? {
+            Some(plan) => {
+                let plan_epoch = plan.ddl_epoch;
+                let token: Arc<dyn std::any::Any + Send + Sync> = plan;
+                Ok(Some((plan_epoch, token)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Execute a prepared fast-select token returned by
+    /// [`Self::resolve_prepared_fast_select_token`] directly on the typed binary
+    /// point-lookup path (`TABLE` or `DOCUMENT`), returning
+    /// `Some(Ok((columns, rows, is_document)))` with zero SQL parsing, zero
+    /// `RuntimeQueryResult` / `UnifiedRecord` boxing, and zero JSON round-trips.
+    ///
+    /// Returns `None` whenever the token is stale (`ddl_epoch` or runtime mismatch),
+    /// parameter count mismatches, an explicit transaction is active, or any
+    /// security/masking/RLS/TTL/schema/fallback condition requires the full SQL
+    /// executor.
+    pub fn try_execute_prepared_fast_select_token(
+        &self,
+        token: &(dyn std::any::Any + Send + Sync),
+        params: &[Value],
+    ) -> Option<RedDBResult<(Arc<[Arc<str>]>, Vec<Vec<Value>>, bool)>> {
+        if params.len() != 1 || !self.fast_point_lookup_context_eligible() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let plan = token.downcast_ref::<FastPointLookupPlan>()?;
+        if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
+            return None;
+        }
+        let (rows, _scanned) = self.execute_fast_point_lookup_core(
+            plan,
+            &params[0],
+            plan.out_col_names.len(),
+            |_entity, _row, values| values,
+        )?;
+        Some(Ok((
+            Arc::clone(&plan.out_col_names),
+            rows,
+            plan.is_document(),
+        )))
     }
 
     /// Returns `Some(Ok(plan))` if eligible, `Some(Err(()))` if runtime state (e.g.
@@ -1342,6 +1983,8 @@ impl RedDBRuntime {
     fn compile_fast_point_lookup_plan(
         &self,
         template: &str,
+        ddl_epoch: u64,
+        runtime_id: u64,
     ) -> Option<Result<Arc<FastPointLookupPlan>, ()>> {
         let trimmed = template.trim();
         let head = trimmed.get(..6)?;
@@ -1386,6 +2029,7 @@ impl RedDBRuntime {
         if self.inner.views.read().contains_key(&tq.table)
             || self.inner.foreign_tables.is_foreign_table(&tq.table)
             || self.is_rls_enabled(&tq.table)
+            || self.has_active_masking_for(&tq.table)
             || self.vcs_is_versioned(&tq.table).unwrap_or(true)
             || self
                 .inner
@@ -1396,13 +2040,13 @@ impl RedDBRuntime {
             return None;
         }
 
-        // Verify the WHERE clause is strictly `<col> = $1` (or `$1 = <col>`).
+        // Verify the WHERE clause is strictly `<field> = $1` (or `$1 = <field>`).
         let table_name = tq.table.as_str();
         let table_alias = tq.alias.as_deref();
         let matches_table = |qualifier: &str| -> bool {
             qualifier.is_empty() || qualifier == table_name || table_alias == Some(qualifier)
         };
-        let filter_col = if let Some(expr) = tq.where_expr.as_ref() {
+        let (filter_qualifier, filter_raw_col) = if let Some(expr) = tq.where_expr.as_ref() {
             match expr {
                 Expr::BinaryOp {
                     op: BinOp::Eq,
@@ -1423,12 +2067,7 @@ impl RedDBRuntime {
                             field: FieldRef::TableColumn { table, column },
                             ..
                         },
-                    ) if matches_table(table)
-                        && !column.contains('.')
-                        && !column.starts_with('_') =>
-                    {
-                        column.clone()
-                    }
+                    ) => (table.as_str(), column.as_str()),
                     _ => return None,
                 },
                 _ => return None,
@@ -1453,19 +2092,164 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .collection_contract_arc(&tq.table)?;
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
-            || contract.declared_columns.is_empty()
-            || contract.declared_columns.iter().any(|c| {
-                c.data_type.eq_ignore_ascii_case("secret")
-                    || c.generated.as_ref().is_some_and(|expr| expr.is_virtual())
-            })
-        {
+        let projections = effective_table_projections(&tq);
+        if projections.is_empty() {
             return None;
         }
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(&tq.table) else {
             return Some(Err(()));
         };
+        let idx_store = self.index_store_ref();
+        let has_explicit_retention = contract.retention_column.is_some();
+
+        if contract.declared_model == crate::catalog::CollectionModel::Document {
+            if contract
+                .declared_columns
+                .iter()
+                .any(|c| c.data_type.eq_ignore_ascii_case("secret") || c.masking.is_some())
+            {
+                return None;
+            }
+            let filter_field_ref = FieldRef::TableColumn {
+                table: filter_qualifier.to_string(),
+                column: filter_raw_col.to_string(),
+            };
+            let filter_col_name = if matches_table(filter_qualifier) {
+                if filter_raw_col.is_empty() || filter_raw_col.starts_with('_') {
+                    return None;
+                }
+                filter_raw_col.to_string()
+            } else {
+                if filter_qualifier.starts_with('_') || filter_raw_col.is_empty() {
+                    return None;
+                }
+                format!("{filter_qualifier}.{filter_raw_col}")
+            };
+
+            let mut root_names: Vec<String> = Vec::new();
+            let filter_field = classify_fast_doc_field(
+                &filter_field_ref,
+                table_name,
+                table_alias,
+                &mut root_names,
+            )?;
+
+            let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col_name)?;
+            let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
+            let hash_index_gen = idx_store.hash.topology_generation();
+            let Some(hash_index) = idx_store.hash.index_handle(&tq.table, &hash_index_name) else {
+                return Some(Err(()));
+            };
+            let (collection_mutation, unscoped_mutation) =
+                idx_store.collection_mutation_handles(&tq.table);
+
+            let mut out_columns = Vec::with_capacity(projections.len());
+            let mut out_fields = Vec::with_capacity(projections.len());
+            for proj in &projections {
+                match proj {
+                    Projection::All => return None,
+                    Projection::Column(col)
+                        if !col.starts_with("LIT:") && !col.starts_with('_') =>
+                    {
+                        let field_ref = FieldRef::TableColumn {
+                            table: String::new(),
+                            column: col.clone(),
+                        };
+                        let spec = classify_fast_doc_field(
+                            &field_ref,
+                            table_name,
+                            table_alias,
+                            &mut root_names,
+                        )?;
+                        out_columns.push(col.clone());
+                        out_fields.push(spec);
+                    }
+                    Projection::Alias(col, alias)
+                        if !col.starts_with("LIT:") && !col.starts_with('_') =>
+                    {
+                        let field_ref = FieldRef::TableColumn {
+                            table: String::new(),
+                            column: col.clone(),
+                        };
+                        let spec = classify_fast_doc_field(
+                            &field_ref,
+                            table_name,
+                            table_alias,
+                            &mut root_names,
+                        )?;
+                        out_columns.push(alias.clone());
+                        out_fields.push(spec);
+                    }
+                    Projection::Field(field_ref @ FieldRef::TableColumn { column, .. }, alias)
+                        if !column.starts_with('_') =>
+                    {
+                        let spec = classify_fast_doc_field(
+                            field_ref,
+                            table_name,
+                            table_alias,
+                            &mut root_names,
+                        )?;
+                        let label = alias
+                            .clone()
+                            .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
+                        out_columns.push(label);
+                        out_fields.push(spec);
+                    }
+                    _ => return None,
+                }
+            }
+            let out_schema = fast_output_schema(&projections, &mut out_columns)?;
+            let out_col_names: Arc<[Arc<str>]> = out_columns
+                .iter()
+                .map(|c| Arc::from(c.as_str()))
+                .collect::<Vec<_>>()
+                .into();
+
+            return Some(Ok(Arc::new(FastPointLookupPlan {
+                runtime_id,
+                ddl_epoch,
+                table: tq.table,
+                hash_index_name,
+                is_unique_index: idx.unique,
+                source: FastPointLookupSource::Document {
+                    filter_col_name,
+                    root_names,
+                    filter_field,
+                    out_fields,
+                },
+                filter_col_type: None,
+                out_columns,
+                out_col_names,
+                out_schema,
+                limit: tq.limit.map(|l| l as usize),
+                manager,
+                hash_index,
+                hash_index_gen,
+                collection_mutation,
+                unscoped_mutation,
+                has_explicit_retention,
+            })));
+        }
+
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || contract.declared_columns.is_empty()
+            || contract.declared_columns.iter().any(|c| {
+                c.data_type.eq_ignore_ascii_case("secret")
+                    || c.masking.is_some()
+                    || c.generated.as_ref().is_some_and(|expr| expr.is_virtual())
+            })
+        {
+            return None;
+        }
+        if !matches_table(filter_qualifier)
+            || filter_raw_col.contains('.')
+            || filter_raw_col.starts_with('_')
+        {
+            return None;
+        }
+        let filter_col = filter_raw_col.to_string();
+
         let row_schema = manager.column_schema().unwrap_or_else(|| {
             Arc::new(
                 contract
@@ -1485,7 +2269,6 @@ impl RedDBRuntime {
                     .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
             });
 
-        let idx_store = self.index_store_ref();
         let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col)?;
         let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
         let hash_index_gen = idx_store.hash.topology_generation();
@@ -1495,7 +2278,6 @@ impl RedDBRuntime {
         let (collection_mutation, unscoped_mutation) =
             idx_store.collection_mutation_handles(&tq.table);
         let schema_epoch = manager.column_schema_epoch();
-        let has_explicit_retention = contract.retention_column.is_some();
         let is_unique_column = idx.unique
             || contract.table_def.as_ref().is_some_and(|td| {
                 (td.primary_key.len() == 1 && td.primary_key[0] == filter_col)
@@ -1513,10 +2295,6 @@ impl RedDBRuntime {
                         .any(|i| i.unique && i.columns.len() == 1 && i.columns[0] == filter_col)
             });
 
-        let projections = effective_table_projections(&tq);
-        if projections.is_empty() {
-            return None;
-        }
         let mut out_columns = Vec::with_capacity(projections.len());
         let mut out_col_indices = Vec::with_capacity(projections.len());
         for proj in &projections {
@@ -1556,23 +2334,34 @@ impl RedDBRuntime {
                 _ => return None,
             }
         }
+        let user_col_count = out_columns.len();
         let out_schema = fast_output_schema(&projections, &mut out_columns)?;
+        let out_col_names: Arc<[Arc<str>]> = out_columns[..user_col_count]
+            .iter()
+            .map(|c| Arc::from(c.as_str()))
+            .collect::<Vec<_>>()
+            .into();
         let projects_all = matches!(projections.as_slice(), [Projection::All]);
 
         Some(Ok(Arc::new(FastPointLookupPlan {
+            runtime_id,
+            ddl_epoch,
             table: tq.table,
             hash_index_name,
             is_unique_index: is_unique_column,
-            filter_col_idx,
+            source: FastPointLookupSource::Table {
+                filter_col_idx,
+                out_col_indices,
+                expected_row_schema: row_schema,
+                projects_all,
+                schema_epoch,
+            },
             filter_col_type,
             out_columns,
+            out_col_names,
             out_schema,
-            out_col_indices,
-            expected_row_schema: row_schema,
-            projects_all,
             limit: tq.limit.map(|l| l as usize),
             manager,
-            schema_epoch,
             hash_index,
             hash_index_gen,
             collection_mutation,
@@ -1587,6 +2376,46 @@ impl RedDBRuntime {
         plan: &FastPointLookupPlan,
         raw_param: &Value,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        let (records, scanned) = self.execute_fast_point_lookup_core(
+            plan,
+            raw_param,
+            plan.out_schema.len(),
+            |entity, row, values| {
+                projected_table_row(entity, row, Arc::clone(&plan.out_schema), values)
+            },
+        )?;
+
+        Some(Ok(RuntimeQueryResult {
+            query: query.to_string(),
+            mode: reddb_rql::modes::QueryMode::Sql,
+            statement: "select",
+            engine: "runtime-table",
+            result: crate::storage::query::unified::UnifiedResult {
+                columns: plan.out_columns.clone(),
+                records,
+                stats: crate::storage::query::unified::QueryStats {
+                    rows_scanned: scanned,
+                    ..Default::default()
+                },
+                pre_serialized_json: None,
+            },
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        }))
+    }
+
+    fn execute_fast_point_lookup_core<T, F>(
+        &self,
+        plan: &FastPointLookupPlan,
+        raw_param: &Value,
+        values_capacity: usize,
+        mut build_row: F,
+    ) -> Option<(Vec<T>, u64)>
+    where
+        F: FnMut(&crate::storage::UnifiedEntity, &crate::storage::RowData, Vec<Value>) -> T,
+    {
         if self.is_rls_enabled(&plan.table)
             || self.has_active_masking_for(&plan.table)
             || plan.has_explicit_retention
@@ -1603,12 +2432,19 @@ impl RedDBRuntime {
         let key = encode_stack_hash_key(coerced.as_ref())?;
 
         let manager = &plan.manager;
-        if manager.column_schema_epoch() != plan.schema_epoch {
-            if let Some(current_schema) = manager.column_schema() {
-                if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
-                    && current_schema.as_slice() != plan.expected_row_schema.as_slice()
-                {
-                    return None;
+        if let FastPointLookupSource::Table {
+            expected_row_schema,
+            schema_epoch,
+            ..
+        } = &plan.source
+        {
+            if manager.column_schema_epoch() != *schema_epoch {
+                if let Some(current_schema) = manager.column_schema() {
+                    if !Arc::ptr_eq(&current_schema, expected_row_schema)
+                        && current_schema.as_slice() != expected_row_schema.as_slice()
+                    {
+                        return None;
+                    }
                 }
             }
         }
@@ -1618,10 +2454,7 @@ impl RedDBRuntime {
         // `has_explicit_retention == false`, `metadata_expiry_projection_ready == true`,
         // and `scheduled_metadata_expiry_count() == 0` above guarantee no TTL/retention
         // expiry applies to this collection, avoiding 3x `db.snapshot()` + `contracts.read()`.
-        let project_entity = |entity: &crate::storage::UnifiedEntity| -> Result<
-            Option<crate::storage::query::unified::UnifiedRecord>,
-            (),
-        > {
+        let mut project_entity = |entity: &crate::storage::UnifiedEntity| -> Result<Option<T>, ()> {
             let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
             else {
                 return Err(());
@@ -1632,33 +2465,89 @@ impl RedDBRuntime {
             let Some(row) = entity.data.as_row() else {
                 return Err(());
             };
-            if plan.projects_all && row_has_extra_named_fields(row, &plan.expected_row_schema) {
-                return Err(());
+            match &plan.source {
+                FastPointLookupSource::Table {
+                    filter_col_idx,
+                    out_col_indices,
+                    expected_row_schema,
+                    projects_all,
+                    ..
+                } => {
+                    if *projects_all && row_has_extra_named_fields(row, expected_row_schema) {
+                        return Err(());
+                    }
+                    let Some(filter_val) = row_col_val(row, expected_row_schema, *filter_col_idx)
+                    else {
+                        return Err(());
+                    };
+                    if !crate::runtime::join_filter::compare_runtime_values(
+                        filter_val,
+                        coerced.as_ref(),
+                        CompareOp::Eq,
+                    ) {
+                        return Ok(None);
+                    }
+                    let mut values = Vec::with_capacity(values_capacity);
+                    for &ci in out_col_indices {
+                        let Some(v) = row_col_val(row, expected_row_schema, ci) else {
+                            return Err(());
+                        };
+                        values.push(v.clone());
+                    }
+                    Ok(Some(build_row(entity, row, values)))
+                }
+                FastPointLookupSource::Document {
+                    root_names,
+                    filter_field,
+                    out_fields,
+                    ..
+                } => {
+                    let body = match borrow_fast_doc_body(entity, row) {
+                        FastDocBody::Body(body) => body,
+                        FastDocBody::ModerationHidden => return Ok(None),
+                        FastDocBody::Fallback => return Err(()),
+                    };
+                    let mut root_strs = [""; FAST_DOC_MAX_ROOTS];
+                    let root_len = root_names.len();
+                    for (slot, name) in root_strs.iter_mut().zip(root_names.iter()) {
+                        *slot = name.as_str();
+                    }
+                    let mut offsets = [None; FAST_DOC_MAX_ROOTS];
+                    if reddb_types::document_body_codec::resolve_field_offsets_last_wins(
+                        body,
+                        None,
+                        &root_strs[..root_len],
+                        &mut offsets[..root_len],
+                    )
+                    .is_err()
+                    {
+                        return Err(());
+                    }
+                    let filter_matched = fast_doc_field_equals(
+                        filter_field,
+                        body,
+                        entity,
+                        &plan.table,
+                        &offsets[..root_len],
+                        coerced.as_ref(),
+                    )?;
+                    if !filter_matched {
+                        return Ok(None);
+                    }
+                    let mut values = Vec::with_capacity(values_capacity);
+                    for spec in out_fields {
+                        let val = resolve_fast_doc_field_owned(
+                            spec,
+                            body,
+                            entity,
+                            &plan.table,
+                            &offsets[..root_len],
+                        )?;
+                        values.push(val);
+                    }
+                    Ok(Some(build_row(entity, row, values)))
+                }
             }
-            let Some(filter_val) = row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
-            else {
-                return Err(());
-            };
-            if !crate::runtime::join_filter::compare_runtime_values(
-                filter_val,
-                coerced.as_ref(),
-                CompareOp::Eq,
-            ) {
-                return Ok(None);
-            }
-            let mut values = Vec::with_capacity(plan.out_schema.len());
-            for &ci in &plan.out_col_indices {
-                let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
-                    return Err(());
-                };
-                values.push(v.clone());
-            }
-            Ok(Some(projected_table_row(
-                entity,
-                row,
-                Arc::clone(&plan.out_schema),
-                values,
-            )))
         };
 
         // For unique-key point reads during a concurrent hot-row UPDATE, an
@@ -1667,7 +2556,7 @@ impl RedDBRuntime {
         // during an active indexed mutation rather than falling back straight
         // to the snapshot/await_real_writers slow path.
         let max_attempts = if plan.is_unique_index { 4usize } else { 1usize };
-        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> = Vec::new();
+        let mut records: Vec<T> = Vec::new();
         let mut scanned = 0u64;
         let use_cached_hash = idx_store.hash.topology_generation() == plan.hash_index_gen;
 
@@ -1911,25 +2800,14 @@ impl RedDBRuntime {
             return None;
         }
 
-        Some(Ok(RuntimeQueryResult {
-            query: query.to_string(),
-            mode: reddb_rql::modes::QueryMode::Sql,
-            statement: "select",
-            engine: "runtime-table",
-            result: crate::storage::query::unified::UnifiedResult {
-                columns: plan.out_columns.clone(),
-                records,
-                stats: crate::storage::query::unified::QueryStats {
-                    rows_scanned: scanned,
-                    ..Default::default()
-                },
-                pre_serialized_json: None,
-            },
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        }))
+        #[cfg(test)]
+        {
+            FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
+            if plan.is_document() {
+                FAST_POINT_LOOKUP_DOC_HITS.with(|c| c.set(c.get() + 1));
+            }
+        }
+        Some((records, scanned))
     }
 
     fn execute_fast_int_in_lookup_plan(
@@ -1941,6 +2819,16 @@ impl RedDBRuntime {
         if sorted_ints.is_empty() {
             return None;
         }
+        let FastPointLookupSource::Table {
+            filter_col_idx,
+            out_col_indices,
+            expected_row_schema,
+            projects_all,
+            ..
+        } = &plan.source
+        else {
+            return None;
+        };
         if self.is_rls_enabled(&plan.table)
             || self.has_active_masking_for(&plan.table)
             || self
@@ -1971,8 +2859,8 @@ impl RedDBRuntime {
             return None;
         }
         if let Some(current_schema) = manager.column_schema() {
-            if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
-                && current_schema.as_slice() != plan.expected_row_schema.as_slice()
+            if !Arc::ptr_eq(&current_schema, expected_row_schema)
+                && current_schema.as_slice() != expected_row_schema.as_slice()
             {
                 return None;
             }
@@ -2032,12 +2920,11 @@ impl RedDBRuntime {
                 fallback = true;
                 return;
             };
-            if plan.projects_all && row_has_extra_named_fields(row, &plan.expected_row_schema) {
+            if *projects_all && row_has_extra_named_fields(row, expected_row_schema) {
                 fallback = true;
                 return;
             }
-            let Some(filter_val) = row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
-            else {
+            let Some(filter_val) = row_col_val(row, expected_row_schema, *filter_col_idx) else {
                 fallback = true;
                 return;
             };
@@ -2053,8 +2940,8 @@ impl RedDBRuntime {
             }
             seen_logical.push(logical);
             let mut values = Vec::with_capacity(plan.out_schema.len());
-            for &ci in &plan.out_col_indices {
-                let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
+            for &ci in out_col_indices {
+                let Some(v) = row_col_val(row, expected_row_schema, ci) else {
                     fallback = true;
                     return;
                 };
@@ -8882,6 +9769,123 @@ mod tests {
         assert_eq!(
             recreated.result.records[0].get("val"),
             Some(&Value::Integer(42))
+        );
+    }
+
+    #[test]
+    fn b80a_document_fast_point_lookup_and_token_guards() {
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query("CREATE DOCUMENT items_doc")
+            .expect("create doc collection");
+        rt.execute_query(
+            r#"INSERT INTO items_doc DOCUMENT VALUES ({"doc_id":"a1","region":"us","score":10,"meta":{"id":"m1","tier":"gold"}})"#,
+        )
+        .expect("insert doc 1");
+        rt.execute_query(
+            r#"INSERT INTO items_doc DOCUMENT VALUES ({"doc_id":"a2","region":"eu","score":20,"meta":{"id":"m2","tier":"silver"}})"#,
+        )
+        .expect("insert doc 2");
+        rt.execute_query("CREATE INDEX idx_items_doc_id ON items_doc (doc_id) USING HASH")
+            .expect("create hash index");
+        rt.execute_query("CREATE INDEX idx_items_meta_id ON items_doc (meta.id)")
+            .expect("create nested btree+hash index");
+
+        // 1. Direct prepared fast-select token on top-level HASH index.
+        reset_fast_point_lookup_test_counters();
+        let sql =
+            "SELECT doc_id, region, score, meta.tier, missing FROM items_doc WHERE doc_id = $1";
+        let (epoch, token) = rt
+            .resolve_prepared_fast_select_token(sql)
+            .expect("no transient err")
+            .expect("compiled doc token");
+        assert_eq!(epoch, rt.ddl_epoch());
+        let (cols, rows, is_doc) = rt
+            .try_execute_prepared_fast_select_token(token.as_ref(), &[Value::text("a1")])
+            .expect("fast path hit")
+            .expect("ok");
+        assert!(is_doc);
+        let col_names: Vec<&str> = cols.iter().map(AsRef::as_ref).collect();
+        assert_eq!(
+            col_names,
+            vec!["doc_id", "region", "score", "meta.tier", "missing"]
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Value::text("a1"));
+        assert_eq!(rows[0][1], Value::text("us"));
+        assert_eq!(rows[0][2], Value::Integer(10));
+        assert_eq!(rows[0][3], Value::text("gold"));
+        assert_eq!(rows[0][4], Value::Null);
+        assert_eq!(fast_point_lookup_test_counters(), (1, 1));
+
+        // 2. Nested dotted indexed field (`meta.id`) via BTREE companion `_hash` pocket.
+        let nested_sql = "SELECT doc_id, meta.tier AS tier FROM items_doc WHERE meta.id = $1";
+        let (_, nested_token) = rt
+            .resolve_prepared_fast_select_token(nested_sql)
+            .expect("no transient err")
+            .expect("compiled nested doc token");
+        let (ncols, nrows, nis_doc) = rt
+            .try_execute_prepared_fast_select_token(nested_token.as_ref(), &[Value::text("m2")])
+            .expect("nested fast path hit")
+            .expect("ok");
+        assert!(nis_doc);
+        assert_eq!(ncols[0].as_ref(), "doc_id");
+        assert_eq!(ncols[1].as_ref(), "tier");
+        assert_eq!(nrows.len(), 1);
+        assert_eq!(nrows[0][0], Value::text("a2"));
+        assert_eq!(nrows[0][1], Value::text("silver"));
+        assert_eq!(fast_point_lookup_test_counters(), (2, 2));
+
+        // 3. `execute_query_with_params` also hits the DOCUMENT fast point lookup!
+        let via_sql = rt
+            .execute_query_with_params(sql, &[Value::text("a2")])
+            .expect("sql param query");
+        assert_eq!(via_sql.result.records.len(), 1);
+        assert_eq!(
+            via_sql.result.records[0].get("region"),
+            Some(&Value::text("eu"))
+        );
+        assert_eq!(fast_point_lookup_test_counters(), (3, 3));
+
+        // 4. Stale token after DROP INDEX returns None immediately.
+        rt.execute_query("DROP INDEX idx_items_doc_id ON items_doc")
+            .expect("drop index");
+        assert!(
+            rt.try_execute_prepared_fast_select_token(token.as_ref(), &[Value::text("a1")])
+                .is_none(),
+            "stale token after DROP INDEX must decline"
+        );
+        assert!(
+            rt.resolve_prepared_fast_select_token(sql)
+                .expect("ok")
+                .is_none(),
+            "unindexed DOCUMENT query must not compile fast token"
+        );
+
+        // 5. Masked table with anonymous / non-admin caller declines fast token and masks value.
+        rt.execute_query(
+            "CREATE TABLE pii_guard (id INTEGER PRIMARY KEY, email TEXT MASKED WITH EMAIL)",
+        )
+        .expect("create masked table");
+        rt.execute_query("INSERT INTO pii_guard (id, email) VALUES (1, 'bob@example.com')")
+            .expect("insert masked row");
+        assert!(
+            rt.resolve_prepared_fast_select_token("SELECT id, email FROM pii_guard WHERE id = $1")
+                .expect("ok")
+                .is_none(),
+            "masked table must never compile fast-select token"
+        );
+        super::execution_context::set_anonymous_request(true);
+        let masked_res = rt
+            .execute_query_with_params(
+                "SELECT id, email FROM pii_guard WHERE id = $1",
+                &[Value::Integer(1)],
+            )
+            .expect("masked select");
+        super::execution_context::set_anonymous_request(false);
+        assert_ne!(
+            masked_res.result.records[0].get("email"),
+            Some(&Value::text("bob@example.com")),
+            "anonymous caller must receive masked PII value"
         );
     }
 }

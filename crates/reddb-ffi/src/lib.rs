@@ -2072,4 +2072,645 @@ mod tests {
             close(handle);
         }
     }
+
+    unsafe fn stmt_col_text(stmt: *const ReddbStmt, col: u32) -> String {
+        let mut len = 0usize;
+        let ptr = reddb_stmt_column_text(stmt, col, &mut len);
+        assert!(!ptr.is_null(), "expected non-null text at col {col}");
+        std::str::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
+            .expect("valid utf8")
+            .to_string()
+    }
+
+    unsafe fn stmt_col_name(stmt: *const ReddbStmt, col: u32) -> String {
+        let mut len = 0usize;
+        let ptr = reddb_stmt_column_name(stmt, col, &mut len);
+        assert!(!ptr.is_null(), "expected non-null column name at col {col}");
+        std::str::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
+            .expect("valid utf8")
+            .to_string()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b80a_embedded_doc_prepared_select_hits_fast_path_and_matches_full_sql() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b80a-doc-fast-select.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: test upholds every C ABI ownership & lifetime contract.
+        unsafe {
+            let h1 = open(Some(&path_text));
+            exec_sql(h1, "CREATE DOCUMENT docs");
+            exec_sql(
+                h1,
+                "CREATE INDEX idx_docs_doc_id ON docs (doc_id) USING HASH",
+            );
+
+            // Prepare BEFORE first insert to verify Unresolved -> Compiled transition.
+            let pre_stmt = prepare_sql(
+                h1,
+                "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1",
+            );
+            assert_eq!(reddb_stmt_param_count(pre_stmt), 1);
+
+            let regions = ["us-east", "eu-west", "ap-south", "sa-east"];
+            let tiers = ["gold", "silver", "bronze"];
+            exec_sql(h1, "BEGIN");
+            for i in 1..=200i64 {
+                let doc_id = format!("doc-{i:04}");
+                let idx = usize::try_from(i).expect("non-negative idx");
+                let region = regions[idx % regions.len()];
+                let tier = tiers[idx % tiers.len()];
+                let score = i * 3;
+                let amount = (i as f64) * 1.25;
+                let note_part = if i % 2 == 0 {
+                    format!(r#","note":"memo-{i}""#)
+                } else {
+                    String::new()
+                };
+                let sql = format!(
+                    r#"INSERT INTO docs DOCUMENT VALUES ({{"doc_id":"{doc_id}","region":"{region}","score":{score},"amount":{amount:.2},"active":true,"meta":{{"tier":"{tier}"}}{note_part}}})"#
+                );
+                exec_sql(h1, &sql);
+            }
+            exec_sql(h1, "COMMIT");
+
+            // 1. Existing rows via prepared DOCUMENT fast path (including present & missing fields,
+            //    nested `meta.tier`, and exact column names/types/values).
+            let mut err = ptr::null_mut();
+            for i in [1i64, 2, 42, 99, 200] {
+                let key = format!("doc-{i:04}");
+                assert_eq!(reddb_stmt_reset(pre_stmt), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(pre_stmt, 1, key.as_ptr().cast::<c_char>(), key.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_step(pre_stmt, &mut err),
+                    REDDB_ROW,
+                    "row {key} failed: {}",
+                    take(err)
+                );
+                assert_eq!(reddb_stmt_column_count(pre_stmt), 6);
+                assert_eq!(stmt_col_name(pre_stmt, 0), "doc_id");
+                assert_eq!(stmt_col_name(pre_stmt, 1), "region");
+                assert_eq!(stmt_col_name(pre_stmt, 2), "score");
+                assert_eq!(stmt_col_name(pre_stmt, 3), "amount");
+                assert_eq!(stmt_col_name(pre_stmt, 4), "meta.tier");
+                assert_eq!(stmt_col_name(pre_stmt, 5), "note");
+
+                assert_eq!(stmt_col_text(pre_stmt, 0), key);
+                assert_eq!(
+                    stmt_col_text(pre_stmt, 1),
+                    regions[usize::try_from(i).expect("idx") % regions.len()]
+                );
+                assert_eq!(reddb_stmt_column_int64(pre_stmt, 2), i * 3);
+                assert!((reddb_stmt_column_double(pre_stmt, 3) - (i as f64) * 1.25).abs() < 1e-6);
+                assert_eq!(
+                    stmt_col_text(pre_stmt, 4),
+                    tiers[usize::try_from(i).expect("idx") % tiers.len()]
+                );
+                if i % 2 == 0 {
+                    assert_eq!(
+                        reddb_stmt_column_type(pre_stmt, 5),
+                        ReddbValueType::Text as c_int
+                    );
+                    assert_eq!(stmt_col_text(pre_stmt, 5), format!("memo-{i}"));
+                } else {
+                    assert_eq!(
+                        reddb_stmt_column_type(pre_stmt, 5),
+                        ReddbValueType::Null as c_int
+                    );
+                }
+                // Exhaust cursor -> REDDB_DONE.
+                assert_eq!(reddb_stmt_step(pre_stmt, &mut err), REDDB_DONE);
+
+                // Cross-check parity against full SQL executor (compound predicate forces full SQL).
+                let full_stmt = prepare_sql(
+                    h1,
+                    "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1 AND score >= 0",
+                );
+                assert_eq!(
+                    reddb_stmt_bind_text(full_stmt, 1, key.as_ptr().cast::<c_char>(), key.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_step(full_stmt, &mut err),
+                    REDDB_ROW,
+                    "{}",
+                    take(err)
+                );
+                assert_eq!((&*full_stmt).fast_select_hit_counts(), (0, 0));
+                assert_eq!(reddb_stmt_column_count(full_stmt), 6);
+                for c in 0..6u32 {
+                    assert_eq!(stmt_col_name(pre_stmt, c), stmt_col_name(full_stmt, c));
+                }
+                assert_eq!(stmt_col_text(full_stmt, 0), key);
+                assert_eq!(
+                    stmt_col_text(full_stmt, 1),
+                    regions[usize::try_from(i).expect("idx") % regions.len()]
+                );
+                assert_eq!(reddb_stmt_column_int64(full_stmt, 2), i * 3);
+                assert!((reddb_stmt_column_double(full_stmt, 3) - (i as f64) * 1.25).abs() < 1e-6);
+                assert_eq!(
+                    stmt_col_text(full_stmt, 4),
+                    tiers[usize::try_from(i).expect("idx") % tiers.len()]
+                );
+                assert_eq!(
+                    reddb_stmt_column_type(full_stmt, 5),
+                    if i % 2 == 0 {
+                        ReddbValueType::Text as c_int
+                    } else {
+                        ReddbValueType::Null as c_int
+                    }
+                );
+                reddb_stmt_finalize(full_stmt);
+            }
+
+            // 2. Miss & wrong-key negative controls (also served by fast path -> 0 rows),
+            //    followed by an explicit hit -> miss -> different hit -> original hit
+            //    rebind + reset + value consumption + row exhaustion cycle.
+            for missing in ["doc-9999", "doc-0000", ""] {
+                assert_eq!(reddb_stmt_reset(pre_stmt), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(
+                        pre_stmt,
+                        1,
+                        missing.as_ptr().cast::<c_char>(),
+                        missing.len()
+                    ),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_step(pre_stmt, &mut err),
+                    REDDB_DONE,
+                    "missing key {missing:?} unexpectedly matched"
+                );
+                assert_eq!(reddb_stmt_column_count(pre_stmt), 0);
+            }
+            for &(key, expected_id) in &[
+                ("doc-0001", Some(1i64)),
+                ("doc-9999", None),
+                ("doc-0200", Some(200i64)),
+                ("doc-0001", Some(1i64)),
+            ] {
+                assert_eq!(reddb_stmt_reset(pre_stmt), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(pre_stmt, 1, key.as_ptr().cast::<c_char>(), key.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                match expected_id {
+                    Some(i) => {
+                        assert_eq!(
+                            reddb_stmt_step(pre_stmt, &mut err),
+                            REDDB_ROW,
+                            "rebind cycle {key} failed: {}",
+                            take(err)
+                        );
+                        assert_eq!(stmt_col_text(pre_stmt, 0), key);
+                        assert_eq!(
+                            stmt_col_text(pre_stmt, 1),
+                            regions[usize::try_from(i).expect("idx") % regions.len()]
+                        );
+                        assert_eq!(reddb_stmt_column_int64(pre_stmt, 2), i * 3);
+                        assert_eq!(
+                            reddb_stmt_step(pre_stmt, &mut err),
+                            REDDB_DONE,
+                            "rebind cycle {key} must exhaust after 1 row"
+                        );
+                    }
+                    None => {
+                        assert_eq!(
+                            reddb_stmt_step(pre_stmt, &mut err),
+                            REDDB_DONE,
+                            "rebind cycle miss {key} must return immediate DONE"
+                        );
+                        assert_eq!(reddb_stmt_column_count(pre_stmt), 0);
+                    }
+                }
+            }
+            assert_eq!(
+                (&*pre_stmt).fast_select_hit_counts(),
+                (12, 12),
+                "all hits, misses, and rebind cycle steps must execute on compiled DOCUMENT fast select token"
+            );
+
+            // 3. Aliased DOCUMENT projections & TABLE compiled fast select token parity.
+            let alias_stmt = prepare_sql(
+                h1,
+                "SELECT doc_id AS doc_key, meta.tier AS tier_label, score AS pts FROM docs WHERE doc_id = $1",
+            );
+            let k42 = "doc-0042";
+            assert_eq!(
+                reddb_stmt_bind_text(alias_stmt, 1, k42.as_ptr().cast::<c_char>(), k42.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(alias_stmt, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(stmt_col_name(alias_stmt, 0), "doc_key");
+            assert_eq!(stmt_col_name(alias_stmt, 1), "tier_label");
+            assert_eq!(stmt_col_name(alias_stmt, 2), "pts");
+            assert_eq!(stmt_col_text(alias_stmt, 0), k42);
+            assert_eq!(stmt_col_text(alias_stmt, 1), tiers[42 % tiers.len()]);
+            assert_eq!(reddb_stmt_column_int64(alias_stmt, 2), 42 * 3);
+            assert_eq!((&*alias_stmt).fast_select_hit_counts(), (1, 1));
+            reddb_stmt_finalize(alias_stmt);
+
+            // Paired debug latency proof: compiled DOCUMENT fast path vs full SQL vs JSON-RPC.
+            let bench_full = prepare_sql(
+                h1,
+                "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1 AND score >= 0",
+            );
+            let n_iters = 100usize;
+            let t_fast = std::time::Instant::now();
+            for iter in 0..n_iters {
+                let key = format!("doc-{:04}", (iter % 200) + 1);
+                assert_eq!(reddb_stmt_reset(pre_stmt), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(pre_stmt, 1, key.as_ptr().cast::<c_char>(), key.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_step(pre_stmt, &mut err),
+                    REDDB_ROW,
+                    "{}",
+                    take(err)
+                );
+                let _ = reddb_stmt_column_int64(pre_stmt, 2);
+            }
+            let fast_us = t_fast.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
+
+            let t_full = std::time::Instant::now();
+            for iter in 0..n_iters {
+                let key = format!("doc-{:04}", (iter % 200) + 1);
+                assert_eq!(reddb_stmt_reset(bench_full), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(bench_full, 1, key.as_ptr().cast::<c_char>(), key.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                assert_eq!(
+                    reddb_stmt_step(bench_full, &mut err),
+                    REDDB_ROW,
+                    "{}",
+                    take(err)
+                );
+                let _ = reddb_stmt_column_int64(bench_full, 2);
+            }
+            let full_us = t_full.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
+
+            let t_rpc = std::time::Instant::now();
+            for iter in 0..n_iters {
+                let key = format!("doc-{:04}", (iter % 200) + 1);
+                let req = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"sql":"SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = '{key}'"}}}}"#
+                );
+                let resp = call(h1, &req);
+                assert!(resp.contains(&key), "rpc miss: {resp}");
+            }
+            let rpc_us = t_rpc.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
+            eprintln!(
+                "b80a_doc_lookup_us: fast_prepared={fast_us:.2}us full_sql_prepared={full_us:.2}us json_rpc={rpc_us:.2}us speedup_vs_full={:.2}x speedup_vs_rpc={:.2}x",
+                full_us / fast_us.max(0.001),
+                rpc_us / fast_us.max(0.001)
+            );
+            assert_eq!(
+                (&*pre_stmt).fast_select_hit_counts(),
+                (12 + n_iters as u64, 12 + n_iters as u64)
+            );
+            assert_eq!((&*bench_full).fast_select_hit_counts(), (0, 0));
+            reddb_stmt_finalize(bench_full);
+
+            exec_sql(
+                h1,
+                "CREATE TABLE tbl_fast (id INTEGER PRIMARY KEY, label TEXT NOT NULL, score INTEGER NOT NULL)",
+            );
+            exec_sql(
+                h1,
+                "INSERT INTO tbl_fast (id, label, score) VALUES (7, 'seven', 70)",
+            );
+            let tbl_stmt = prepare_sql(h1, "SELECT id, label, score FROM tbl_fast WHERE id = $1");
+            assert_eq!(
+                reddb_stmt_bind_int64(tbl_stmt, 1, 7),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(tbl_stmt, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_count(tbl_stmt), 3);
+            assert_eq!(reddb_stmt_column_int64(tbl_stmt, 0), 7);
+            assert_eq!(stmt_col_text(tbl_stmt, 1), "seven");
+            assert_eq!(reddb_stmt_column_int64(tbl_stmt, 2), 70);
+            assert_eq!(
+                (&*tbl_stmt).fast_select_hit_counts(),
+                (1, 0),
+                "TABLE prepared SELECT must also hit FastSelectRows directly"
+            );
+            reddb_stmt_finalize(tbl_stmt);
+
+            reddb_stmt_finalize(pre_stmt);
+            close(h1);
+
+            // 4. Cold reopen parity: hit -> miss -> different hit -> original hit cycle
+            //    with reset, rebind, typed column consumption, and row exhaustion.
+            let h2 = open(Some(&path_text));
+            let reopen_stmt = prepare_sql(
+                h2,
+                "SELECT doc_id, region, score, amount, meta.tier, note FROM docs WHERE doc_id = $1",
+            );
+            for &(key, expected_id) in &[
+                ("doc-0001", Some(1i64)),
+                ("doc-9999", None),
+                ("doc-0200", Some(200i64)),
+                ("doc-0001", Some(1i64)),
+            ] {
+                assert_eq!(reddb_stmt_reset(reopen_stmt), ReddbStatus::Ok as c_int);
+                assert_eq!(
+                    reddb_stmt_bind_text(reopen_stmt, 1, key.as_ptr().cast::<c_char>(), key.len()),
+                    ReddbStatus::Ok as c_int
+                );
+                match expected_id {
+                    Some(i) => {
+                        assert_eq!(
+                            reddb_stmt_step(reopen_stmt, &mut err),
+                            REDDB_ROW,
+                            "post-reopen {key} failed: {}",
+                            take(err)
+                        );
+                        assert_eq!(stmt_col_text(reopen_stmt, 0), key);
+                        assert_eq!(
+                            stmt_col_text(reopen_stmt, 1),
+                            regions[usize::try_from(i).expect("idx") % regions.len()]
+                        );
+                        assert_eq!(reddb_stmt_column_int64(reopen_stmt, 2), i * 3);
+                        assert_eq!(
+                            stmt_col_text(reopen_stmt, 4),
+                            tiers[usize::try_from(i).expect("idx") % tiers.len()]
+                        );
+                        assert_eq!(
+                            reddb_stmt_step(reopen_stmt, &mut err),
+                            REDDB_DONE,
+                            "post-reopen {key} must exhaust after 1 row"
+                        );
+                    }
+                    None => {
+                        assert_eq!(
+                            reddb_stmt_step(reopen_stmt, &mut err),
+                            REDDB_DONE,
+                            "post-reopen miss {key} must return immediate DONE"
+                        );
+                        assert_eq!(reddb_stmt_column_count(reopen_stmt), 0);
+                    }
+                }
+            }
+            assert_eq!((&*reopen_stmt).fast_select_hit_counts(), (4, 4));
+            reddb_stmt_finalize(reopen_stmt);
+            close(h2);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b80a_embedded_doc_prepared_select_mvcc_txn_rollback_and_ddl_invalidation() {
+        // SAFETY: test owns every handle and statement pointer cleanly.
+        unsafe {
+            let handle = open(None);
+            exec_sql(handle, "CREATE DOCUMENT tx_docs");
+            exec_sql(
+                handle,
+                r#"INSERT INTO tx_docs DOCUMENT VALUES ({"doc_id":"d_1","region":"us","score":10})"#,
+            );
+            exec_sql(
+                handle,
+                r#"INSERT INTO tx_docs DOCUMENT VALUES ({"doc_id":"d_2","region":"eu","score":20})"#,
+            );
+            exec_sql(
+                handle,
+                "CREATE INDEX idx_tx_docs_id ON tx_docs (doc_id) USING HASH",
+            );
+
+            let stmt = prepare_sql(
+                handle,
+                "SELECT doc_id, region, score FROM tx_docs WHERE doc_id = $1",
+            );
+            let mut err = ptr::null_mut();
+
+            // 1. Baseline autocommit hits compiled DOCUMENT fast path.
+            let d1 = "d_1";
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
+            assert_eq!((&*stmt).fast_select_hit_counts(), (1, 1));
+
+            // 2. Inside BEGIN: INSERT + UPDATE + DELETE -> read-your-writes declines fast path
+            //    to MVCC transactional SQL; ROLLBACK restores exact baseline & resumes fast path.
+            exec_sql(handle, "BEGIN");
+            exec_sql(
+                handle,
+                r#"INSERT INTO tx_docs DOCUMENT VALUES ({"doc_id":"d_3","region":"ap","score":30})"#,
+            );
+            exec_sql(
+                handle,
+                "UPDATE tx_docs SET score = 999 WHERE doc_id = 'd_1'",
+            );
+            exec_sql(handle, "DELETE FROM tx_docs WHERE doc_id = 'd_2'");
+
+            let d3 = "d_3";
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d3.as_ptr().cast::<c_char>(), d3.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(stmt_col_text(stmt, 0), "d_3");
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 30);
+
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 999);
+
+            let d2 = "d_2";
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d2.as_ptr().cast::<c_char>(), d2.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE);
+
+            // Must NOT have used autocommit fast path while transaction was open.
+            assert_eq!((&*stmt).fast_select_hit_counts(), (1, 1));
+
+            exec_sql(handle, "ROLLBACK");
+
+            // Post-ROLLBACK autocommit lookups see original state and hit fast path again.
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d3.as_ptr().cast::<c_char>(), d3.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_DONE);
+
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
+
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d2.as_ptr().cast::<c_char>(), d2.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 20);
+            assert_eq!((&*stmt).fast_select_hit_counts(), (4, 4));
+
+            // 3. Committed transaction writes are immediately visible on the fast path.
+            exec_sql(handle, "BEGIN");
+            exec_sql(
+                handle,
+                r#"INSERT INTO tx_docs DOCUMENT VALUES ({"doc_id":"d_4","region":"sa","score":40})"#,
+            );
+            exec_sql(handle, "COMMIT");
+            let d4 = "d_4";
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d4.as_ptr().cast::<c_char>(), d4.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 40);
+            assert_eq!((&*stmt).fast_select_hit_counts(), (5, 5));
+
+            // 4. DROP INDEX invalidates cached token -> declines cleanly to full SQL scan;
+            //    CREATE INDEX re-enables fast path automatically on next step.
+            exec_sql(handle, "DROP INDEX idx_tx_docs_id ON tx_docs");
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
+            assert_eq!(
+                (&*stmt).fast_select_hit_counts(),
+                (5, 5),
+                "DROP INDEX must invalidate compiled fast-select token"
+            );
+
+            exec_sql(
+                handle,
+                "CREATE INDEX idx_tx_docs_id ON tx_docs (doc_id) USING HASH",
+            );
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_step(stmt, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(stmt, 2), 10);
+            assert_eq!(
+                (&*stmt).fast_select_hit_counts(),
+                (6, 6),
+                "CREATE INDEX must transparently re-enable compiled fast-select token"
+            );
+
+            // 5. Negative controls: SELECT * on DOCUMENT, dynamic PII masking, and RLS
+            //    must NEVER bypass security/policy rules.
+            let star_stmt = prepare_sql(handle, "SELECT * FROM tx_docs WHERE doc_id = $1");
+            assert_eq!(
+                reddb_stmt_bind_text(star_stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(star_stmt, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!((&*star_stmt).fast_select_hit_counts(), (0, 0));
+            reddb_stmt_finalize(star_stmt);
+
+            exec_sql(
+                handle,
+                "CREATE TABLE masked_users (id INTEGER PRIMARY KEY, email TEXT MASKED WITH EMAIL)",
+            );
+            exec_sql(
+                handle,
+                "INSERT INTO masked_users (id, email) VALUES (1, 'alice@example.com')",
+            );
+            let mask_stmt = prepare_sql(handle, "SELECT id, email FROM masked_users WHERE id = $1");
+            assert_eq!(
+                reddb_stmt_bind_int64(mask_stmt, 1, 1),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(mask_stmt, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(
+                (&*mask_stmt).fast_select_hit_counts(),
+                (0, 0),
+                "table with MASKED WITH column must decline compiled fast-select token"
+            );
+            assert_eq!(stmt_col_text(mask_stmt, 1), "alice@example.com");
+
+            // Dropping the masking rule bumps ddl_epoch and allows transparent recompilation.
+            exec_sql(
+                handle,
+                "ALTER TABLE masked_users ALTER COLUMN email DROP MASKED",
+            );
+            assert_eq!(reddb_stmt_reset(mask_stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_int64(mask_stmt, 1, 1),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(mask_stmt, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(stmt_col_text(mask_stmt, 1), "alice@example.com");
+            assert_eq!((&*mask_stmt).fast_select_hit_counts(), (1, 0));
+            reddb_stmt_finalize(mask_stmt);
+
+            exec_sql(handle, "ALTER TABLE tx_docs ENABLE ROW LEVEL SECURITY");
+            assert_eq!(reddb_stmt_reset(stmt), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_text(stmt, 1, d1.as_ptr().cast::<c_char>(), d1.len()),
+                ReddbStatus::Ok as c_int
+            );
+            let _ = reddb_stmt_step(stmt, &mut err);
+            if !err.is_null() {
+                let _ = take(err);
+            }
+            assert_eq!(
+                (&*stmt).fast_select_hit_counts(),
+                (6, 6),
+                "RLS-enabled collection must decline compiled fast-select token"
+            );
+
+            reddb_stmt_finalize(stmt);
+            close(handle);
+        }
+    }
 }
