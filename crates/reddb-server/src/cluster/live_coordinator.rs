@@ -7892,6 +7892,32 @@ impl LiveClusterCoordinator {
             ));
         }
 
+        // Cluster handling can return before the runtime's ordinary statement
+        // privilege gate. Check the original caller before any local execution
+        // or ForwardQuery RPC, including the fast-key classifier's no-AST path.
+        if crate::runtime::execution_context::current_auth_identity().is_some() {
+            let authenticated_expr = if parsed_expr.is_none() {
+                let parsed =
+                    parse_multi(sql).map_err(|error| RedDBError::Query(error.to_string()))?;
+                Some(if params.is_empty() {
+                    parsed
+                } else {
+                    crate::storage::query::user_params::bind(&parsed, params)
+                        .map_err(|error| RedDBError::Query(error.to_string()))?
+                })
+            } else {
+                None
+            };
+            runtime
+                .check_query_privilege(
+                    parsed_expr
+                        .as_ref()
+                        .or(authenticated_expr.as_ref())
+                        .expect("authenticated cluster query has a parsed expression"),
+                )
+                .map_err(RedDBError::Query)?;
+        }
+
         // Only a top-level point operation or insert batch can wait for a new owner. Keep
         // forwarded calls, transactions and administrative paths fail-fast.
         let deadline = (!local_only
@@ -8434,6 +8460,19 @@ impl LiveClusterCoordinator {
                 }
 
                 let grouped = self.group_insert(&coll_id, &shard_keys, 0..shard_keys.len())?;
+                // ForwardQuery carries node credentials, not the client's tenant,
+                // RLS, or masking context. Reject a mixed batch before its local
+                // rows can be committed when any owner would need that context.
+                if crate::runtime::execution_context::current_auth_identity().is_some()
+                    && Self::collection_requires_client_identity(runtime, &collection)
+                    && grouped
+                        .keys()
+                        .any(|(owner, _, _)| owner != &self.local_identity)
+                {
+                    return Err(RedDBError::Query(format!(
+                        "authenticated query on protected collection '{collection}' must target locally owned ranges"
+                    )));
+                }
 
                 // Single-owner batch fast path: keep original SQL/AST untouched!
                 if grouped.len() == 1 {
@@ -8534,6 +8573,19 @@ impl LiveClusterCoordinator {
             } => {
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                if !local_only
+                    && crate::runtime::execution_context::current_auth_identity().is_some()
+                    && Self::collection_requires_client_identity(runtime, &collection)
+                    && self
+                        .catalog
+                        .read()
+                        .ranges_for(&coll_id)
+                        .any(|range| range.owner() != &self.local_identity)
+                {
+                    return Err(RedDBError::Query(format!(
+                        "authenticated query on protected collection '{collection}' must target locally owned ranges"
+                    )));
+                }
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
                     return Ok(None);
@@ -8563,6 +8615,19 @@ impl LiveClusterCoordinator {
                 }
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
+                if !local_only
+                    && crate::runtime::execution_context::current_auth_identity().is_some()
+                    && Self::collection_requires_client_identity(runtime, &collection)
+                    && self
+                        .catalog
+                        .read()
+                        .ranges_for(&coll_id)
+                        .any(|range| range.owner() != &self.local_identity)
+                {
+                    return Err(RedDBError::Query(format!(
+                        "authenticated query on protected collection '{collection}' must target locally owned ranges"
+                    )));
+                }
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
                     if !local_only && runtime.db().store().get_collection(&collection).is_some() {
@@ -9387,6 +9452,21 @@ impl LiveClusterCoordinator {
         false
     }
 
+    fn collection_requires_client_identity(runtime: &RedDBRuntime, collection: &str) -> bool {
+        runtime.tenant_column(collection).is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(runtime, collection)
+            || runtime.is_rls_enabled(collection)
+            || runtime
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    contract
+                        .declared_columns
+                        .iter()
+                        .any(|column| column.masking.is_some())
+                })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_single_key_to_owner(
         self: &Arc<Self>,
@@ -9400,6 +9480,15 @@ impl LiveClusterCoordinator {
         incoming_hops: u8,
         read_until: Option<Instant>,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        let runtime = self.runtime_ref()?;
+        if crate::runtime::execution_context::current_auth_identity().is_some()
+            && Self::collection_requires_client_identity(runtime, hint.collection().as_str())
+        {
+            return Err(RedDBError::Query(format!(
+                "authenticated query on protected collection '{}' must target a locally owned range",
+                hint.collection().as_str()
+            )));
+        }
         let params_json = encode_values_json(params)?;
         let commit_policy_str = requested_commit_policy
             .map(CommitPolicy::detail_label)
@@ -12898,6 +12987,32 @@ impl LiveClusterCoordinator {
         } else {
             None
         };
+
+        // ForwardQuery authenticates the sending node, but does not restore the
+        // original client's policy context. A protected collection may not be
+        // executed under the node identity, even if an ingress node missed the
+        // policy because catalogs changed between routing and receipt.
+        if !req.collection.is_empty() {
+            if let Ok(runtime) = self.runtime_ref() {
+                if runtime.auth_store().is_some_and(|store| store.is_enabled()) {
+                    let mut tables = vec![req.collection.clone()];
+                    if let Ok(expr) = parse_multi(&req.sql) {
+                        tables.extend(crate::runtime::impl_core::collect_table_refs(&expr));
+                    }
+                    if let Some(protected) = tables
+                        .iter()
+                        .find(|table| Self::collection_requires_client_identity(runtime, table))
+                    {
+                        return ClusterForwardReply {
+                            error: format!(
+                                "forwarded query on protected collection '{protected}' requires client identity"
+                            ),
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+        }
 
         let hop_u8 = req.hop.min(u32::from(u8::MAX)) as u8;
         let exec =
