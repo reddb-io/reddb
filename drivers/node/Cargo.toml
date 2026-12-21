@@ -32,11 +32,14 @@ napi-build = "2"
 #
 # Size-tuned release profile: the addon ships alongside the `red` CLI binary in
 # `@reddb-io/red-<platform>` npm packages, whose unpacked payload must stay
-# safely under 95 MiB. Thin LTO + `opt-level = "s"` + symbol stripping dead-strips
-# unused server/network codepaths from the embedded cdylib without spiking link RAM.
+# safely under 95 MiB (`B-76b`). Fat LTO across 1 CGU + `opt-level = "z"` +
+# symbol stripping dead-strips unused server/network/CLI codepaths from the
+# embedded cdylib while leaving the `red` server's `opt-level = 3` / PGO / fat
+# LTO release profile strictly untouched.
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 debug = false
 panic = "abort"
 strip = "symbols"
