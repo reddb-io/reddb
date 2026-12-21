@@ -12,7 +12,8 @@ kubectl create namespace reddb-standalone
 # Create initial admin credentials out-of-band (never commit real passwords)
 kubectl -n reddb-standalone create secret generic reddb-auth \
   --from-literal=username=admin \
-  --from-literal=password="$(openssl rand -base64 24)"
+  --from-literal=password="$(openssl rand -base64 24)" \
+  --from-literal=vault-passphrase="$(openssl rand -base64 32)"
 
 # Apply standalone manifests
 kubectl apply -f examples/kubernetes/standalone/manifest.yaml
@@ -21,7 +22,12 @@ kubectl apply -f examples/kubernetes/standalone/manifest.yaml
 kubectl -n reddb-standalone rollout status statefulset/reddb-standalone
 ```
 
+Back up `vault-passphrase` before you store data. Every restart needs the same value,
+and without it the vault cannot be opened.
+
 ## Deploy with Helm
+
+This uses the `reddb-auth` Secret created above.
 
 ```bash
 helm install reddb ./charts/reddb \
@@ -29,6 +35,9 @@ helm install reddb ./charts/reddb \
   --set mode=standalone \
   --set auth.enabled=true \
   --set auth.existingSecret=reddb-auth \
+  --set-string 'config.extraEnv[0].name=REDDB_VAULT_PASSPHRASE' \
+  --set-string 'config.extraEnv[0].valueFrom.secretKeyRef.name=reddb-auth' \
+  --set-string 'config.extraEnv[0].valueFrom.secretKeyRef.key=vault-passphrase' \
   --set storage.memoryBudget=1536MiB
 ```
 

@@ -25,16 +25,59 @@ kubectl -n reddb-ha create secret generic reddb-supervisor \
 
 kubectl -n reddb-ha create secret generic reddb-auth \
   --from-literal=username=admin \
-  --from-literal=password="$(openssl rand -base64 24)"
+  --from-literal=password="$(openssl rand -base64 24)" \
+  --from-literal=vault-passphrase="$(openssl rand -base64 32)"
 
-# 2. Apply primary + N-replica manifests
+# 2. Apply primary + N-replica manifests. Replica pods wait for the
+#    reddb-replication Secret created below.
 kubectl apply -f examples/kubernetes/primary-replica/manifest.yaml
+kubectl -n reddb-ha rollout status statefulset/reddb-primary
+```
 
-# 3. Scale read replicas to any N (e.g. N=3)
+Back up `vault-passphrase` before you store data. Every restart needs the same value,
+and without it the vault cannot be opened.
+
+### Give each replica its own replication user
+
+Replicas authenticate to the primary with an API key. Each one needs its own user,
+named after its pod. In a second terminal, run
+`kubectl -n reddb-ha port-forward statefulset/reddb-primary 5000:5000`, then
+(requires `curl` and `jq`):
+
+```bash
+URL=http://127.0.0.1:5000
+PASSWORD="$(kubectl -n reddb-ha get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d)"
+TOKEN="$(jq -n --arg p "$PASSWORD" '{username: "admin", password: $p}' |
+  curl -fsS "$URL/auth/login" -H 'Content-Type: application/json' -d @- | jq -r .token)"
+post() { curl -fsS "$URL$1" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @-; }
+
+POLICY='{"id":"replication","version":1,"statements":[{"effect":"allow","actions":["cluster:replication:stream","cluster:replication:ack"],"resources":["cluster:replication"]}]}'
+jq -n --arg q "CREATE POLICY 'replication' AS '$POLICY'" '{query: $q}' | post /query
+
+KEYS=()
+for POD in reddb-replica-0 reddb-replica-1; do
+  jq -n --arg u "$POD" --arg p "$(openssl rand -hex 24)" '{username: $u, password: $p, role: "read"}' | post /auth/users
+  KEY="$(jq -n --arg u "$POD" '{username: $u, name: "replication", role: "read"}' | post /auth/api-keys | jq -r .key)"
+  jq -n --arg q "ATTACH POLICY 'replication' TO USER \"$POD\"" '{query: $q}' | post /query
+  KEYS+=("--from-literal=$POD=$KEY")
+done
+
+kubectl -n reddb-ha create secret generic reddb-replication "${KEYS[@]}"
+kubectl -n reddb-ha rollout status statefulset/reddb-replica
+```
+
+Before you scale out, create a user and key for each new pod (`reddb-replica-2`, ...)
+the same way and add the key to the `reddb-replication` Secret. Then scale:
+
+```bash
 kubectl -n reddb-ha scale statefulset/reddb-replica --replicas=3
 ```
 
 ## Deploy with Helm
+
+> **Do not use this mode yet.** The chart does not pass `--role` to the server, so the
+> primary and the replicas each run as separate standalone databases and nothing is
+> replicated. Use the manifest above until the chart is fixed.
 
 ```bash
 helm install reddb ./charts/reddb \

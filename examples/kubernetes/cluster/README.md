@@ -9,6 +9,10 @@ Symmetric 3-node (or `3N+`, e.g. 5-node) HA cluster with replication factor `3`:
 - **Mandatory `REDDB_SUPERVISOR_SHARED_SECRET`:** Injected via Kubernetes Secret `reddb-supervisor`.
 - **Production Reliability:** Required `1`-pod-per-node anti-affinity (`requiredDuringSchedulingIgnoredDuringExecution`), `PodDisruptionBudget` (`maxUnavailable: 1`), `/health/ready` readiness probes, bounded disk residency (`REDDB_MEMORY_BUDGET=1536MiB`).
 
+> **No client authentication.** Cluster members cannot bootstrap auth yet, so this
+> manifest accepts anonymous clients with full access. Its `NetworkPolicy` limits
+> clients to the `reddb-cluster` namespace, but only if your CNI enforces policies.
+
 ## Deploy with `kubectl`
 
 ```bash

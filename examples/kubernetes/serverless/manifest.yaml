@@ -125,7 +125,26 @@ spec:
           envFrom:
             - configMapRef:
                 name: reddb-serverless-config
-          # For production auth/S3 credentials, mount from Secrets (e.g. REDDB_USERNAME/REDDB_PASSWORD, RED_S3_ACCESS_KEY/RED_S3_SECRET_KEY).
+          # For S3, also mount RED_S3_ACCESS_KEY/RED_S3_SECRET_KEY from a Secret.
+          env:
+            - name: REDDB_PRESET
+              value: "production"
+            - name: REDDB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: username
+            - name: REDDB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: password
+            # Seals the vault that holds the credentials. Every restart needs the same value.
+            - name: REDDB_VAULT_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: vault-passphrase
           ports:
             - name: wire
               containerPort: 5050

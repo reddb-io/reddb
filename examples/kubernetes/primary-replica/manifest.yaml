@@ -38,6 +38,9 @@ data:
   REDDB_DATA_PATH: "/data/data.rdb"
   REDDB_MEMORY_BUDGET: "1536MiB"
   RED_PRIMARY_COMMIT_POLICY: "quorum"
+  # The quorum policy needs a synchronous quorum: here, one replica must acknowledge.
+  RED_REPLICATION_QUORUM_MODE: "sync"
+  RED_REPLICATION_QUORUM_MIN_REPLICAS: "1"
   REDDB_WIRE_BIND_ADDR: "0.0.0.0:5050"
   REDDB_HTTP_BIND_ADDR: "0.0.0.0:5000"
   REDDB_GRPC_BIND_ADDR: "0.0.0.0:55055"
@@ -206,6 +209,9 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - server
+            # REDDB_NODE_ROLE alone leaves the process in the standalone role.
+            - --role
+            - primary
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -232,6 +238,12 @@ spec:
                 secretKeyRef:
                   name: reddb-auth
                   key: password
+            # Seals the vault that holds the credentials. Every restart needs the same value.
+            - name: REDDB_VAULT_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: vault-passphrase
             - name: REDDB_SUPERVISOR_SHARED_SECRET
               valueFrom:
                 secretKeyRef:
@@ -371,6 +383,9 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - server
+            # REDDB_NODE_ROLE alone leaves the process in the standalone role.
+            - --role
+            - replica
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -385,6 +400,10 @@ spec:
           env:
             - name: REDDB_NODE_ROLE
               value: "replica"
+            # The image defaults to the production preset, which only the primary can
+            # bootstrap. Required auth stays on.
+            - name: REDDB_BOOTSTRAP_PRESET
+              value: ""
             - name: REDDB_PRIMARY_ADDR
               value: "http://reddb-primary-0.reddb-primary-headless.reddb-ha.svc.cluster.local:55055"
             - name: REDDB_SUPERVISOR_SHARED_SECRET
@@ -392,6 +411,20 @@ spec:
                 secretKeyRef:
                   name: reddb-supervisor
                   key: shared-secret
+            # Opens the vault copied from the primary, so it needs the primary's value.
+            - name: REDDB_VAULT_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: vault-passphrase
+            # Each replica authenticates to the primary as its own user, named after
+            # the pod. See README.md for creating the users and this Secret.
+            - name: REDDB_REPLICATION_USERNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDDB_REPLICATION_API_KEY_FILE
+              value: "/run/secrets/reddb-replication/$(REDDB_REPLICATION_USERNAME)"
           ports:
             - name: wire
               containerPort: 5050
@@ -437,7 +470,14 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: replication
+              mountPath: /run/secrets/reddb-replication
+              readOnly: true
       volumes:
+        - name: replication
+          secret:
+            secretName: reddb-replication
+            defaultMode: 0440
         - name: tmp
           emptyDir:
             medium: Memory

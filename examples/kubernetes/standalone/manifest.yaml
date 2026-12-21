@@ -169,6 +169,12 @@ spec:
                 secretKeyRef:
                   name: reddb-auth
                   key: password
+            # Seals the vault that holds the credentials. Every restart needs the same value.
+            - name: REDDB_VAULT_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: vault-passphrase
           ports:
             - name: wire
               containerPort: 5050

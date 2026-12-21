@@ -1,6 +1,9 @@
 # Symmetric cluster-shape demo. The same image command (`red server`) is used
 # for every member; env supplies the cluster storage preset and stable
 # identity/discovery contract.
+#
+#   export REDDB_SUPERVISOR_SHARED_SECRET="$(openssl rand -hex 32)"
+#   docker compose -f examples/docker-compose.cluster.yml up --build
 
 x-reddb-cluster-env: &reddb-cluster-env
   RUST_LOG: info
@@ -10,8 +13,19 @@ x-reddb-cluster-env: &reddb-cluster-env
   REDDB_STORAGE_PACKAGING: operational-directory
   REDDB_REPLICA_COUNT: "3"
   REDDB_VAULT: "false"
+  # Cluster members cannot bootstrap auth yet, so this demo accepts anonymous
+  # clients. These override the auth defaults baked into the image.
+  REDDB_BOOTSTRAP_PRESET: ""
+  REDDB_AUTH: "false"
+  REDDB_REQUIRE_AUTH: "false"
+  REDDB_NO_AUTH: "true"
   RED_CLUSTER_HA_INTENT: declared
-  REDDB_CLUSTER_PEERS: cluster-0:55055,cluster-1:55055,cluster-2:55055
+  REDDB_CLUSTER_ID: reddb-compose
+  REDDB_CLUSTER_REPLICATION_FACTOR: "3"
+  REDDB_CLUSTER_PEERS: cluster-0=http://cluster-0:55055,cluster-1=http://cluster-1:55055,cluster-2=http://cluster-2:55055
+  REDDB_SUPERVISOR_PEERS: cluster-0=http://cluster-0:55055,cluster-1=http://cluster-1:55055,cluster-2=http://cluster-2:55055
+  # Shared by all members.
+  REDDB_SUPERVISOR_SHARED_SECRET: ${REDDB_SUPERVISOR_SHARED_SECRET:?set REDDB_SUPERVISOR_SHARED_SECRET}
   REDDB_CONFIG_FILE: /etc/reddb/config.json
 
 services:
@@ -32,6 +46,10 @@ services:
       <<: *reddb-cluster-env
       REDDB_NODE_ROLE: cluster-member
       REDDB_CLUSTER_NODE_ID: cluster-0
+      REDDB_NODE_ID: cluster-0
+      REDDB_GRPC_ADVERTISE_ADDR: http://cluster-0:55055
+      REDDB_HTTP_ADVERTISE_ADDR: http://cluster-0:5000
+      REDDB_REDWIRE_ADVERTISE_ADDR: cluster-0:5050
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 5s
@@ -56,6 +74,10 @@ services:
       <<: *reddb-cluster-env
       REDDB_NODE_ROLE: cluster-member
       REDDB_CLUSTER_NODE_ID: cluster-1
+      REDDB_NODE_ID: cluster-1
+      REDDB_GRPC_ADVERTISE_ADDR: http://cluster-1:55055
+      REDDB_HTTP_ADVERTISE_ADDR: http://cluster-1:5000
+      REDDB_REDWIRE_ADVERTISE_ADDR: cluster-1:5050
     depends_on:
       cluster-0:
         condition: service_healthy
@@ -83,6 +105,10 @@ services:
       <<: *reddb-cluster-env
       REDDB_NODE_ROLE: cluster-member
       REDDB_CLUSTER_NODE_ID: cluster-2
+      REDDB_NODE_ID: cluster-2
+      REDDB_GRPC_ADVERTISE_ADDR: http://cluster-2:55055
+      REDDB_HTTP_ADVERTISE_ADDR: http://cluster-2:5000
+      REDDB_REDWIRE_ADVERTISE_ADDR: cluster-2:5050
     depends_on:
       cluster-0:
         condition: service_healthy

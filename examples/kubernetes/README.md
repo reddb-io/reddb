@@ -51,6 +51,10 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
 
 ### 3. Primary + `N` Read Replicas (`1P+NR`)
 
+> **Do not use this mode yet.** The chart starts these pods as separate standalone
+> databases, so nothing is replicated. Use the
+> [`primary-replica/`](./primary-replica/README.md) manifest instead.
+
 ```bash
 kubectl create namespace reddb
 kubectl -n reddb create secret generic reddb-supervisor \
@@ -84,13 +88,13 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
 ## Option B — Apply Plain Kubernetes Manifests (`kubectl apply`)
 
 ```bash
-# Standalone
+# Standalone (create the auth secret first — see standalone/README.md)
 kubectl apply -f examples/kubernetes/standalone/manifest.yaml
 
-# Serverless
+# Serverless (create the auth secret first — see serverless/README.md)
 kubectl apply -f examples/kubernetes/serverless/manifest.yaml
 
-# Primary-Replica (create the supervisor secret first — see primary-replica/README.md)
+# Primary-Replica (create the secrets and replication users first — see primary-replica/README.md)
 kubectl apply -f examples/kubernetes/primary-replica/manifest.yaml
 
 # Cluster 3N+ RF=3 (create the supervisor secret first — see cluster/README.md)
