@@ -188,21 +188,24 @@ impl<'a> DmlTargetScan<'a> {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
         }
 
-        // Fast path: WHERE _entity_id = N. The resolver maps stable
-        // table-row identity to the version visible to this statement.
+        // Fast path: WHERE rid = N / WHERE entity_id = N. The resolver maps
+        // stable table-row identity to the version visible to this statement.
         // Skip for graph node/edge targets — the table-row resolver only
         // knows TableRow entities, so a graph node whose logical_id == N
         // would be lost and yield zero matches.
+        // Never treat a document's user JSON `"id"` field as a physical
+        // `EntityId` (B-87): `"id"` may hold a user key that differs from or
+        // collides with another document's internal `rid`, or match multiple
+        // documents. Document `WHERE id = ...` must go through the normal
+        // indexed/scan target selection where body-promoted `"id"` wins over
+        // the logical-id fallback (#1363).
         if !matches!(
             self.target,
             Some(UpdateTarget::Nodes) | Some(UpdateTarget::Edges)
         ) {
-            let entity_id = if matches!(self.target, Some(UpdateTarget::Documents)) {
-                extract_document_entity_id_from_filter(self.filter)
-            } else {
+            if let Some(entity_id) =
                 query_exec::extract_entity_id_from_filter(&self.filter.cloned())
-            };
-            if let Some(entity_id) = entity_id {
+            {
                 let logical_id = EntityId::new(entity_id);
                 let entity = if self.live_table_rows {
                     store.try_get_table_row_by_logical_id(self.table, logical_id)?
@@ -458,36 +461,69 @@ impl<'a> DmlTargetScan<'a> {
         };
         let lookup_name = index.hash_lookup_name();
         const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
-        let mut keys: Vec<[u8; 8]> = Vec::with_capacity(3);
-        match *value {
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(4);
+        let push_signed = |n: i64, out: &mut Vec<Vec<u8>>| -> bool {
+            if n.unsigned_abs() > MAX_EXACT_F64_INT as u64 {
+                return false;
+            }
+            out.push(n.to_le_bytes().to_vec());
+            let as_f64 = n as f64;
+            out.push(as_f64.to_le_bytes().to_vec());
+            if n == 0 {
+                out.push((-0.0f64).to_le_bytes().to_vec());
+            }
+            out.push(n.to_string().into_bytes());
+            true
+        };
+        let push_float = |f: f64, out: &mut Vec<Vec<u8>>| {
+            out.push(f.to_le_bytes().to_vec());
+            if f == 0.0 {
+                out.push((-0.0f64).to_le_bytes().to_vec());
+                out.push(0i64.to_le_bytes().to_vec());
+                out.push(b"0".to_vec());
+            } else if f.fract() == 0.0 && f.abs() <= MAX_EXACT_F64_INT as f64 {
+                let n = f as i64;
+                out.push(n.to_le_bytes().to_vec());
+                out.push(n.to_string().into_bytes());
+            }
+        };
+        match value {
             Value::Integer(n) | Value::BigInt(n) => {
-                if n.unsigned_abs() > MAX_EXACT_F64_INT as u64 {
+                if !push_signed(*n, &mut keys) {
                     return Ok(None);
-                }
-                keys.push(n.to_le_bytes());
-                let as_f64 = n as f64;
-                keys.push(as_f64.to_le_bytes());
-                if n == 0 {
-                    keys.push((-0.0f64).to_le_bytes());
                 }
             }
             Value::UnsignedInteger(u) => {
-                if u > MAX_EXACT_F64_INT as u64 {
+                if *u > MAX_EXACT_F64_INT as u64 {
                     return Ok(None);
                 }
-                keys.push(u.to_le_bytes());
-                keys.push((u as f64).to_le_bytes());
-                if u == 0 {
-                    keys.push((-0.0f64).to_le_bytes());
+                keys.push(u.to_le_bytes().to_vec());
+                keys.push((*u as f64).to_le_bytes().to_vec());
+                if *u == 0 {
+                    keys.push((-0.0f64).to_le_bytes().to_vec());
                 }
+                keys.push(u.to_string().into_bytes());
             }
             Value::Float(f) if f.is_finite() => {
-                keys.push(f.to_le_bytes());
-                if f == 0.0 {
-                    keys.push((-0.0f64).to_le_bytes());
-                    keys.push(0i64.to_le_bytes());
-                } else if f.fract() == 0.0 && f.abs() <= MAX_EXACT_F64_INT as f64 {
-                    keys.push((f as i64).to_le_bytes());
+                push_float(*f, &mut keys);
+            }
+            Value::Text(s) => {
+                let trimmed = s.trim();
+                keys.push(s.as_bytes().to_vec());
+                if trimmed != s.as_ref() {
+                    keys.push(trimmed.as_bytes().to_vec());
+                }
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    if !push_signed(n, &mut keys) {
+                        return Ok(None);
+                    }
+                } else if let Ok(f) = trimmed.parse::<f64>() {
+                    if !f.is_finite() {
+                        return Ok(None);
+                    }
+                    push_float(f, &mut keys);
+                } else {
+                    return Ok(None);
                 }
             }
             _ => return Ok(None),
@@ -804,18 +840,30 @@ fn row_value_is_documentish(value: &Value) -> bool {
     matches!(value, Value::Json(_) | Value::Blob(_))
 }
 
+fn text_parses_finite_number(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
 fn document_hash_key_is_exact(filter: &Filter) -> bool {
     match filter {
         Filter::Compare {
             op: CompareOp::Eq,
-            value: Value::Text(_) | Value::Boolean(_),
+            value: Value::Boolean(_),
             ..
         } => true,
+        Filter::Compare {
+            op: CompareOp::Eq,
+            value: Value::Text(s),
+            ..
+        } => !text_parses_finite_number(s),
         Filter::In { values, .. } => {
             !values.is_empty()
-                && values
-                    .iter()
-                    .all(|v| matches!(v, Value::Text(_) | Value::Boolean(_)))
+                && values.iter().all(|v| match v {
+                    Value::Boolean(_) => true,
+                    Value::Text(s) => !text_parses_finite_number(s),
+                    _ => false,
+                })
         }
         Filter::And(left, right) => {
             document_hash_key_is_exact(left) || document_hash_key_is_exact(right)
@@ -833,39 +881,13 @@ fn extract_document_numeric_eq<'a>(filter: &'a Filter) -> Option<(&'a str, &'a V
         } if matches!(
             value,
             Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_) | Value::Float(_)
-        ) =>
+        ) || matches!(value, Value::Text(s) if text_parses_finite_number(s)) =>
         {
             Some((column.as_str(), value))
         }
         Filter::And(left, right) => {
             extract_document_numeric_eq(left).or_else(|| extract_document_numeric_eq(right))
         }
-        _ => None,
-    }
-}
-
-fn extract_document_entity_id_from_filter(filter: Option<&Filter>) -> Option<u64> {
-    use reddb_rql::ast::{CompareOp, FieldRef};
-
-    let filter = filter?;
-    match filter {
-        Filter::Compare { field, op, value } if *op == CompareOp::Eq => {
-            let field_name = match field {
-                FieldRef::TableColumn { column, .. } => column.as_str(),
-                _ => return None,
-            };
-            if field_name != "id" && field_name != "rid" && field_name != "entity_id" {
-                return None;
-            }
-            match value {
-                Value::Integer(n) if *n >= 0 => Some(*n as u64),
-                Value::UnsignedInteger(n) => Some(*n),
-                Value::Text(s) => s.parse::<u64>().ok(),
-                _ => None,
-            }
-        }
-        Filter::And(left, right) => extract_document_entity_id_from_filter(Some(left))
-            .or_else(|| extract_document_entity_id_from_filter(Some(right))),
         _ => None,
     }
 }
@@ -906,5 +928,381 @@ fn entity_row_snapshot(entity: &crate::storage::UnifiedEntity) -> Option<Vec<(St
             Some(snapshot)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+
+    fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
+        rt.execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql} failed: {err:?}"))
+    }
+
+    fn u64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> u64 {
+        match record.get(field) {
+            Some(Value::UnsignedInteger(v)) => *v,
+            Some(Value::Integer(v)) => u64::try_from(*v).expect("non-negative i64"),
+            other => panic!("expected u64 {field}, got {other:?} in {record:?}"),
+        }
+    }
+
+    fn i64_field(record: &crate::storage::query::unified::UnifiedRecord, field: &str) -> i64 {
+        match record.get(field) {
+            Some(Value::Integer(v)) => *v,
+            Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect("fits i64"),
+            other => panic!("expected i64 {field}, got {other:?} in {record:?}"),
+        }
+    }
+
+    #[test]
+    fn b87_document_update_where_numeric_and_text_id_standalone_indexed_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b87_doc_update_id.rdb");
+
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
+                .expect("open persistent runtime");
+            exec(&rt, "CREATE DOCUMENT docs_plain");
+            exec(
+                &rt,
+                r#"INSERT INTO docs_plain DOCUMENT VALUES ({"id": 106, "doc_id": 101, "score": 10})"#,
+            );
+            exec(
+                &rt,
+                r#"INSERT INTO docs_plain DOCUMENT VALUES ({"id": "208", "doc_id": 102, "score": 20})"#,
+            );
+            exec(
+                &rt,
+                r#"INSERT INTO docs_plain DOCUMENT VALUES ({"id": 307, "doc_id": 103, "score": 30})"#,
+            );
+
+            // Standalone unindexed UPDATE by numeric JSON `id = 106`, then by numeric-text `'106'`.
+            let upd_num = exec(&rt, "UPDATE docs_plain SET score = 99 WHERE id = 106");
+            assert_eq!(upd_num.affected_rows, 1, "numeric id = 106 must update");
+            let sel_num = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
+            assert_eq!(sel_num.result.records.len(), 1);
+            assert_eq!(i64_field(&sel_num.result.records[0], "score"), 99);
+
+            let upd_num_as_txt = exec(&rt, "UPDATE docs_plain SET score = 109 WHERE id = '106'");
+            assert_eq!(
+                upd_num_as_txt.affected_rows, 1,
+                "numeric-text predicate id = '106' must update numeric JSON id 106"
+            );
+            let sel_num2 = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 101");
+            assert_eq!(i64_field(&sel_num2.result.records[0], "score"), 109);
+
+            // Standalone unindexed UPDATE on numeric-text JSON `"id": "208"`.
+            let upd_txt = exec(&rt, "UPDATE docs_plain SET score = 88 WHERE id = '208'");
+            assert_eq!(
+                upd_txt.affected_rows, 1,
+                "numeric-text id = '208' must update"
+            );
+            let sel_txt = exec(&rt, "SELECT score FROM docs_plain WHERE doc_id = 102");
+            assert_eq!(sel_txt.result.records.len(), 1);
+            assert_eq!(i64_field(&sel_txt.result.records[0], "score"), 88);
+
+            // Indexed (`HASH (id)`) collection pre- and post-reopen, including cross-type
+            // `WHERE id = '106'` on `{"id": 106}` and `WHERE id = 208` on `{"id": "208"}`.
+            exec(&rt, "CREATE DOCUMENT docs_hash");
+            exec(
+                &rt,
+                "CREATE INDEX idx_docs_hash_id ON docs_hash USING HASH (id)",
+            );
+            exec(
+                &rt,
+                r#"INSERT INTO docs_hash DOCUMENT VALUES ({"id": 106, "doc_id": 201, "score": 10})"#,
+            );
+            exec(
+                &rt,
+                r#"INSERT INTO docs_hash DOCUMENT VALUES ({"id": "208", "doc_id": 202, "score": 20})"#,
+            );
+
+            let upd_idx_num = exec(&rt, "UPDATE docs_hash SET score = 199 WHERE id = 106");
+            assert_eq!(
+                upd_idx_num.affected_rows, 1,
+                "HASH-indexed numeric id = 106 must update"
+            );
+            let upd_idx_num_txt = exec(&rt, "UPDATE docs_hash SET score = 209 WHERE id = '106'");
+            assert_eq!(
+                upd_idx_num_txt.affected_rows, 1,
+                "HASH-indexed numeric-text id = '106' must update numeric JSON id 106"
+            );
+            let upd_idx_txt = exec(&rt, "UPDATE docs_hash SET score = 188 WHERE id = '208'");
+            assert_eq!(
+                upd_idx_txt.affected_rows, 1,
+                "HASH-indexed numeric-text id = '208' must update"
+            );
+            let upd_idx_txt_num = exec(&rt, "UPDATE docs_hash SET score = 198 WHERE id = 208");
+            assert_eq!(
+                upd_idx_txt_num.affected_rows, 1,
+                "HASH-indexed numeric id = 208 must update numeric-text JSON id '208'"
+            );
+
+            rt.checkpoint().expect("checkpoint before reopen");
+        }
+
+        // Reopen and verify persisted values + post-reopen UPDATEs on both collections.
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
+            .expect("reopen persistent runtime");
+        let p1 = exec(&rt, "SELECT score FROM docs_plain WHERE id = 106");
+        assert_eq!(p1.result.records.len(), 1);
+        assert_eq!(i64_field(&p1.result.records[0], "score"), 109);
+        let p2 = exec(&rt, "SELECT score FROM docs_plain WHERE id = '208'");
+        assert_eq!(p2.result.records.len(), 1);
+        assert_eq!(i64_field(&p2.result.records[0], "score"), 88);
+
+        let h1 = exec(&rt, "UPDATE docs_hash SET score = 299 WHERE id = 106");
+        assert_eq!(h1.affected_rows, 1, "post-reopen HASH numeric id update");
+        let h2 = exec(&rt, "UPDATE docs_hash SET score = 288 WHERE id = '208'");
+        assert_eq!(h2.affected_rows, 1, "post-reopen HASH text id update");
+
+        let verify_h1 = exec(&rt, "SELECT score FROM docs_hash WHERE doc_id = 201");
+        assert_eq!(i64_field(&verify_h1.result.records[0], "score"), 299);
+        let verify_h2 = exec(&rt, "SELECT score FROM docs_hash WHERE doc_id = 202");
+        assert_eq!(i64_field(&verify_h2.result.records[0], "score"), 288);
+    }
+
+    #[test]
+    fn b87_document_update_duplicate_user_id_updates_all_matches() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+
+        for (coll, indexed) in [("dup_plain", false), ("dup_indexed", true)] {
+            exec(&rt, &format!("CREATE DOCUMENT {coll}"));
+            if indexed {
+                exec(
+                    &rt,
+                    &format!("CREATE INDEX idx_{coll}_id ON {coll} USING HASH (id)"),
+                );
+            }
+            exec(
+                &rt,
+                &format!(
+                    r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": 106, "tag": "a", "score": 10}})"#
+                ),
+            );
+            exec(
+                &rt,
+                &format!(
+                    r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": 106, "tag": "b", "score": 20}})"#
+                ),
+            );
+            exec(
+                &rt,
+                &format!(
+                    r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": 106, "tag": "c", "score": 30}})"#
+                ),
+            );
+            exec(
+                &rt,
+                &format!(
+                    r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": 999, "tag": "other", "score": 40}})"#
+                ),
+            );
+
+            let updated = exec(
+                &rt,
+                &format!("UPDATE {coll} SET score = 777 WHERE id = 106"),
+            );
+            assert_eq!(
+                updated.affected_rows, 3,
+                "{coll}: all 3 docs sharing user id=106 must update"
+            );
+
+            let matched = exec(&rt, &format!("SELECT score FROM {coll} WHERE id = 106"));
+            assert_eq!(matched.result.records.len(), 3);
+            for rec in &matched.result.records {
+                assert_eq!(i64_field(rec, "score"), 777);
+            }
+            let untouched = exec(&rt, &format!("SELECT score FROM {coll} WHERE id = 999"));
+            assert_eq!(untouched.result.records.len(), 1);
+            assert_eq!(i64_field(&untouched.result.records[0], "score"), 40);
+        }
+    }
+
+    #[test]
+    fn b87_document_update_rid_collision_never_confuses_user_id_with_physical_rid() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+
+        for (coll, indexed) in [("col_plain", false), ("col_indexed", true)] {
+            exec(&rt, &format!("CREATE DOCUMENT {coll}"));
+            if indexed {
+                exec(
+                    &rt,
+                    &format!("CREATE INDEX idx_{coll}_id ON {coll} USING HASH (id)"),
+                );
+            }
+            // Doc 1 has real internal `rid = r1` and user JSON `{"id": 50, "score": 50}`.
+            exec(
+                &rt,
+                &format!(
+                    r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": 50, "name": "doc1", "score": 50}})"#
+                ),
+            );
+            let doc1_sel = exec(&rt, &format!("SELECT rid FROM {coll} WHERE name = 'doc1'"));
+            assert_eq!(doc1_sel.result.records.len(), 1);
+            let r1 = u64_field(&doc1_sel.result.records[0], "rid");
+
+            // Docs 2 and 3 have user JSON `{"id": r1}` colliding with Doc 1's physical `rid`.
+            exec(
+                &rt,
+                &format!(
+                    r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": {r1}, "name": "doc2", "score": 10}})"#
+                ),
+            );
+            exec(
+                &rt,
+                &format!(
+                    r#"INSERT INTO {coll} DOCUMENT VALUES ({{"id": {r1}, "name": "doc3", "score": 20}})"#
+                ),
+            );
+
+            // `SELECT WHERE id = r1` returns Docs 2 & 3.
+            let sel = exec(&rt, &format!("SELECT name FROM {coll} WHERE id = {r1}"));
+            assert_eq!(
+                sel.result.records.len(),
+                2,
+                "{coll}: SELECT must match Docs 2 & 3"
+            );
+
+            // `UPDATE WHERE id = r1` MUST update ONLY Docs 2 & 3 and leave Doc 1 untouched!
+            let upd_by_user_id = exec(
+                &rt,
+                &format!("UPDATE {coll} SET score = 77 WHERE id = {r1}"),
+            );
+            assert_eq!(
+                upd_by_user_id.affected_rows, 2,
+                "{coll}: UPDATE WHERE id = {r1} must update both colliding Docs 2 & 3"
+            );
+
+            let d1 = exec(
+                &rt,
+                &format!("SELECT score FROM {coll} WHERE name = 'doc1'"),
+            );
+            let d2 = exec(
+                &rt,
+                &format!("SELECT score FROM {coll} WHERE name = 'doc2'"),
+            );
+            let d3 = exec(
+                &rt,
+                &format!("SELECT score FROM {coll} WHERE name = 'doc3'"),
+            );
+            assert_eq!(
+                i64_field(&d1.result.records[0], "score"),
+                50,
+                "{coll}: Doc 1 (rid={r1}, user id=50) must stay untouched"
+            );
+            assert_eq!(i64_field(&d2.result.records[0], "score"), 77);
+            assert_eq!(i64_field(&d3.result.records[0], "score"), 77);
+
+            // Positive control: `WHERE rid = r1` targets ONLY Doc 1 by physical identity!
+            let upd_by_rid = exec(
+                &rt,
+                &format!("UPDATE {coll} SET score = 555 WHERE rid = {r1}"),
+            );
+            assert_eq!(
+                upd_by_rid.affected_rows, 1,
+                "{coll}: UPDATE WHERE rid = {r1} must update ONLY Doc 1"
+            );
+            let d1_after = exec(
+                &rt,
+                &format!("SELECT score FROM {coll} WHERE name = 'doc1'"),
+            );
+            let d2_after = exec(
+                &rt,
+                &format!("SELECT score FROM {coll} WHERE name = 'doc2'"),
+            );
+            let d3_after = exec(
+                &rt,
+                &format!("SELECT score FROM {coll} WHERE name = 'doc3'"),
+            );
+            assert_eq!(i64_field(&d1_after.result.records[0], "score"), 555);
+            assert_eq!(i64_field(&d2_after.result.records[0], "score"), 77);
+            assert_eq!(i64_field(&d3_after.result.records[0], "score"), 77);
+
+            // Positive control: `WHERE entity_id = r1` targets ONLY Doc 1 too.
+            let upd_by_eid = exec(
+                &rt,
+                &format!("UPDATE {coll} SET score = 666 WHERE entity_id = {r1}"),
+            );
+            assert_eq!(upd_by_eid.affected_rows, 1);
+            let d1_eid = exec(
+                &rt,
+                &format!("SELECT score FROM {coll} WHERE name = 'doc1'"),
+            );
+            assert_eq!(i64_field(&d1_eid.result.records[0], "score"), 666);
+        }
+    }
+
+    #[test]
+    fn b87_system_identity_controls_for_idless_documents_delete_and_vectors() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory");
+
+        // 1. #1363/#1366 compatibility: documents WITHOUT a body `id` field still fall back
+        //    to logical id for `UPDATE ... WHERE id = <rid>` and `DELETE ... WHERE id = <rid>`.
+        exec(&rt, "CREATE DOCUMENT idless_docs");
+        exec(
+            &rt,
+            r#"INSERT INTO idless_docs DOCUMENT VALUES ({"name": "alpha", "score": 10})"#,
+        );
+        exec(
+            &rt,
+            r#"INSERT INTO idless_docs DOCUMENT VALUES ({"name": "beta", "score": 100})"#,
+        );
+        let alpha_rid = u64_field(
+            &exec(&rt, "SELECT rid FROM idless_docs WHERE name = 'alpha'")
+                .result
+                .records[0],
+            "rid",
+        );
+        let upd = exec(
+            &rt,
+            &format!("UPDATE idless_docs SET score = 15 WHERE id = {alpha_rid}"),
+        );
+        assert_eq!(upd.affected_rows, 1);
+        assert_eq!(
+            i64_field(
+                &exec(&rt, "SELECT score FROM idless_docs WHERE name = 'alpha'")
+                    .result
+                    .records[0],
+                "score"
+            ),
+            15
+        );
+        let del = exec(
+            &rt,
+            &format!("DELETE FROM idless_docs WHERE id = {alpha_rid}"),
+        );
+        assert_eq!(del.affected_rows, 1);
+        assert_eq!(
+            exec(&rt, "SELECT name FROM idless_docs")
+                .result
+                .records
+                .len(),
+            1
+        );
+
+        // 2. Vector `DELETE ... WHERE rid = N` & `WHERE entity_id = N` stay intact.
+        exec(&rt, "CREATE VECTOR vecs DIM 3 METRIC cosine");
+        exec(
+            &rt,
+            "INSERT INTO vecs VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0], 'v1')",
+        );
+        exec(
+            &rt,
+            "INSERT INTO vecs VECTOR (dense, content) VALUES ([0.0, 1.0, 0.0], 'v2')",
+        );
+        let vec_rows = exec(&rt, "SELECT rid FROM vecs");
+        assert_eq!(vec_rows.result.records.len(), 2);
+        let v1_rid = u64_field(&vec_rows.result.records[0], "rid");
+        let v2_rid = u64_field(&vec_rows.result.records[1], "rid");
+
+        let del_v1 = exec(&rt, &format!("DELETE FROM vecs WHERE rid = {v1_rid}"));
+        assert_eq!(del_v1.affected_rows, 1);
+        let del_v2 = exec(&rt, &format!("DELETE FROM vecs WHERE entity_id = {v2_rid}"));
+        assert_eq!(del_v2.affected_rows, 1);
+        assert_eq!(exec(&rt, "SELECT rid FROM vecs").result.records.len(), 0);
     }
 }
