@@ -243,6 +243,56 @@ pub(super) fn deserialize_entity_frame(
     Ok((entity, metadata))
 }
 
+#[cfg(feature = "full")]
+pub(super) fn deserialize_entity_record_with_context(
+    data: &[u8],
+    version: u32,
+    ctx: &mut super::entity_codec::SnapshotRowDecodeContext,
+) -> Result<(UnifiedEntity, Option<Metadata>), String> {
+    let Some(frame) = reddb_file::decode_native_entity_record_frame(data).map_err(invalid)? else {
+        let entity = super::entity_codec::read_entity_from_reader_with_context(
+            &mut reddb_file::native_value::NativeReader::new(data, &mut 0),
+            version,
+            ctx,
+        )
+        .map_err(invalid)?;
+        return Ok((entity, None));
+    };
+    if sealed_series::is_sealed(&frame) {
+        let block = sealed_series::decompress(
+            frame,
+            &mut reddb_file::native_value::DecodeBudget::new(usize::MAX),
+        )
+        .map_err(invalid)?;
+        let selected = sealed_series::select_record(&block, sealed_series::record_selector(&frame))
+            .map_err(invalid)?;
+        return deserialize_entity_frame_with_context(selected, version, ctx);
+    }
+    deserialize_entity_frame_with_context(frame, version, ctx)
+}
+
+#[cfg(feature = "full")]
+pub(super) fn deserialize_entity_frame_with_context(
+    frame: reddb_file::NativeEntityRecordFrame<'_>,
+    version: u32,
+    ctx: &mut super::entity_codec::SnapshotRowDecodeContext,
+) -> Result<(UnifiedEntity, Option<Metadata>), String> {
+    let entity = super::entity_codec::read_entity_from_reader_with_context(
+        &mut reddb_file::native_value::NativeReader::new(frame.entity, &mut 0)
+            .with_reference_names(frame.reference_names),
+        version,
+        ctx,
+    )
+    .map_err(invalid)?;
+    let metadata = if frame.metadata.is_empty() {
+        None
+    } else {
+        let metadata = deserialize_metadata(frame.metadata)?;
+        (!metadata.is_empty()).then_some(metadata)
+    };
+    Ok((entity, metadata))
+}
+
 pub fn serialize_metadata(metadata: Option<&Metadata>) -> Vec<u8> {
     let Some(metadata) = metadata else {
         return Vec::new();

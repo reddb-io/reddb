@@ -1106,7 +1106,7 @@ impl RedDBRuntime {
             let store = runtime.inner.db.snapshot().store();
             let config_already_seeded = store
                 .get_collection("red.config")
-                .map(|m| m.query_all(|_| true).len())
+                .map(|m| m.count())
                 .unwrap_or(0)
                 > 10;
             // Already-bootstrapped embedded single-file reopens already carry
@@ -1815,18 +1815,18 @@ impl RedDBRuntime {
             let Some(manager) = store.get_collection(&collection) else {
                 continue;
             };
-            let observe = |entity: &crate::storage::UnifiedEntity| {
-                high_water_mark = high_water_mark.max(entity.xmin).max(entity.xmax);
-                true
-            };
             if base_high_water_mark.is_some() {
-                // The catalog covers the exact immutable roots. Committed WAL
-                // replay remains resident and must still advance the floor.
-                manager.for_each_entity(observe);
+                // The catalog covers the exact immutable roots. Resident segments
+                // maintain their monotonic XID high-water mark in O(1), covering
+                // both embedded snapshots and replayed WAL overlays (`B-72c`).
+                high_water_mark = high_water_mark.max(manager.resident_max_xid());
             } else {
                 // Older or unproven generations require complete physical
                 // validation, one bounded record at a time, before filtering.
-                manager.try_for_each_entity(usize::MAX, observe)?;
+                manager.try_for_each_entity(usize::MAX, |entity| {
+                    high_water_mark = high_water_mark.max(entity.xmin).max(entity.xmax);
+                    true
+                })?;
             }
         }
         // At boot only the maximum advances the allocator and retires reserved slots.
@@ -2552,5 +2552,608 @@ mod xid_resume_tests {
                 assert!(runtime.snapshot_manager().peek_next_xid() > 600_000);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod b72c_reopen_tests {
+    use super::*;
+    use reddb_types::Value;
+    use std::time::Instant;
+
+    fn build_26k_embedded_fixture(path: &std::path::Path, rows: i64) {
+        let options = RedDBOptions::embedded_single_file(path).expect("embedded options");
+        let runtime = RedDBRuntime::with_options(options).expect("create fixture");
+        runtime
+            .execute_query(
+                "CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, payload TEXT)",
+            )
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_bench_grp ON bench (grp) USING BTREE")
+            .expect("create secondary index");
+        let chunk = 500i64;
+        let mut id = 1i64;
+        while id <= rows {
+            let end = (id + chunk - 1).min(rows);
+            let mut sql = String::with_capacity(64 * 1024);
+            sql.push_str("INSERT INTO bench (id, grp, val, payload) VALUES ");
+            for r in id..=end {
+                if r > id {
+                    sql.push(',');
+                }
+                sql.push_str(&format!(
+                    "({}, {}, {}, 'payload-row-{:06}-abcdefghijklmnop')",
+                    r,
+                    r % 100,
+                    (r * 17) % 10_000,
+                    r
+                ));
+            }
+            runtime.execute_query(&sql).expect("insert chunk");
+            id = end + 1;
+        }
+        runtime.flush().expect("flush fixture");
+        drop(runtime);
+    }
+
+    #[test]
+    fn b72c_embedded_reopen_phase_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("reopen_26k.rdb");
+        let total_rows = 26_000i64;
+        build_26k_embedded_fixture(&path, total_rows);
+
+        // Phase breakdown: raw file snapshot read + ResidentStore::from_snapshot
+        let t_artifact = Instant::now();
+        let (artifact, snapshot) =
+            crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path).expect("artifact");
+        let artifact_us = t_artifact.elapsed().as_micros();
+        let snapshot = snapshot.expect("snapshot bytes");
+        let snapshot_len = snapshot.len();
+        let wal_live = artifact.manifest.wal_live_bytes;
+
+        let t_decode = Instant::now();
+        let (resident, version) =
+            reddb_engine::storage::resident_store::ResidentStore::from_snapshot(
+                &snapshot,
+                &reddb_engine::storage::manager::ManagerConfig::default(),
+                true,
+                1000,
+            )
+            .expect("from_snapshot");
+        let decode_us = t_decode.elapsed().as_micros();
+        assert_eq!(
+            resident.get_collection("bench").expect("bench").count(),
+            total_rows as usize
+        );
+        drop(resident);
+
+        // Full end-to-end RedDBRuntime::with_options reopen + first COUNT(*) + first PK lookup + close
+        let mut open_us = Vec::new();
+        let mut count_us = Vec::new();
+        let mut pk_us = Vec::new();
+        let mut range_us = Vec::new();
+        let mut close_us = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&path).expect("embedded options"),
+            )
+            .expect("reopen");
+            open_us.push(t0.elapsed().as_micros());
+
+            let t1 = Instant::now();
+            let cnt = runtime
+                .execute_query("SELECT COUNT(*) FROM bench")
+                .expect("count");
+            count_us.push(t1.elapsed().as_micros());
+            assert_eq!(cnt.result.records.len(), 1);
+
+            let t2 = Instant::now();
+            let pk = runtime
+                .execute_query_with_params(
+                    "SELECT id, grp, val, payload FROM bench WHERE id = $1",
+                    &[Value::Integer(13_579)],
+                )
+                .expect("pk lookup");
+            pk_us.push(t2.elapsed().as_micros());
+            assert_eq!(pk.result.records.len(), 1);
+            assert_eq!(
+                pk.result.records[0].get("id"),
+                Some(&Value::Integer(13_579))
+            );
+            assert_eq!(
+                pk.result.records[0].get("grp"),
+                Some(&Value::Integer(13_579 % 100))
+            );
+
+            let t3 = Instant::now();
+            let rng = runtime
+                .execute_query("SELECT id FROM bench WHERE grp = 42")
+                .expect("secondary idx lookup");
+            range_us.push(t3.elapsed().as_micros());
+            assert_eq!(rng.result.records.len(), (total_rows / 100) as usize);
+
+            let t4 = Instant::now();
+            drop(runtime);
+            close_us.push(t4.elapsed().as_micros());
+        }
+
+        eprintln!(
+            "B72C_PROFILE rows={total_rows} snapshot_bytes={snapshot_len} wal_live={wal_live} version={version} \
+             artifact_us={artifact_us} from_snapshot_us={decode_us} \
+             open_us={open_us:?} count_us={count_us:?} pk_us={pk_us:?} range_us={range_us:?} close_us={close_us:?}"
+        );
+
+        // Verify GROUP BY, schema alignment, and post-reopen DML + PK uniqueness.
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::embedded_single_file(&path).expect("embedded options"),
+        )
+        .expect("verify reopen");
+        let mgr = rt.db().store().get_collection("bench").expect("bench");
+        assert_eq!(
+            mgr.compact_recovered_rows(),
+            0,
+            "clean reopen rows must already match declared schema without recompaction"
+        );
+        let agg = rt
+            .execute_query("SELECT grp, COUNT(*) AS c, SUM(val) AS s FROM bench GROUP BY grp")
+            .expect("group by");
+        assert_eq!(agg.result.records.len(), 100);
+        // Duplicate PK must be rejected after reopen.
+        assert!(
+            rt.execute_query("INSERT INTO bench (id, grp, val, payload) VALUES (1, 0, 0, 'dup')")
+                .is_err(),
+            "PK uniqueness must stay enforced after fast reopen"
+        );
+        // Fresh INSERT + UPDATE + DELETE must work seamlessly.
+        rt.execute_query(
+            "INSERT INTO bench (id, grp, val, payload) VALUES (99999, 7, 777, 'fresh')",
+        )
+        .expect("post-reopen insert");
+        rt.execute_query("UPDATE bench SET val = 888 WHERE id = 99999")
+            .expect("post-reopen update");
+        let updated = rt
+            .execute_query("SELECT val FROM bench WHERE id = 99999")
+            .expect("read updated");
+        assert_eq!(updated.result.records.len(), 1);
+        assert_eq!(
+            updated.result.records[0].get("val"),
+            Some(&Value::Integer(888))
+        );
+        rt.execute_query("DELETE FROM bench WHERE id = 99999")
+            .expect("post-reopen delete");
+        let gone = rt
+            .execute_query("SELECT id FROM bench WHERE id = 99999")
+            .expect("read deleted");
+        assert!(gone.result.records.is_empty());
+    }
+
+    #[test]
+    fn b72c_clean_reopen_preserves_multimodel_indexes_flexible_ttl_and_xid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("multimodel_b72c.rdb");
+        let ttl_deadline = 4_102_444_800_000i64;
+        let ttl_entity_id: crate::storage::EntityId;
+        let max_xid_before: u64;
+
+        {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&path).expect("embedded options"),
+            )
+            .expect("create");
+            // 1. Non-alphabetical TABLE with PK + BTREE + HASH + BITMAP + 2-col composite BTREE.
+            rt.execute_query(
+                "CREATE TABLE orders (z_id INTEGER PRIMARY KEY, a_grp INTEGER, m_val INTEGER, b_note TEXT)",
+            )
+            .expect("create orders");
+            rt.execute_query("CREATE INDEX idx_orders_grp_bt ON orders (a_grp) USING BTREE")
+                .expect("btree idx");
+            rt.execute_query("CREATE INDEX idx_orders_val_h ON orders (m_val) USING HASH")
+                .expect("hash idx");
+            rt.execute_query("CREATE INDEX idx_orders_grp_bm ON orders (a_grp) USING BITMAP")
+                .expect("bitmap idx");
+            rt.execute_query("CREATE INDEX idx_orders_comp ON orders (a_grp, m_val) USING BTREE")
+                .expect("composite idx");
+
+            for id in 1..=120i64 {
+                rt.execute_query(&format!(
+                    "INSERT INTO orders (z_id, a_grp, m_val, b_note) VALUES ({id}, {}, {}, 'ord-{id}')",
+                    id % 12,
+                    id * 5
+                ))
+                .expect("insert order");
+            }
+            // Delete a few middle rows to create gapped entity IDs + high xmax.
+            rt.execute_query("DELETE FROM orders WHERE z_id IN (25, 50, 75)")
+                .expect("delete gap rows");
+            // Attach TTL metadata to one live row.
+            let mgr = rt.db().store().get_collection("orders").expect("orders");
+            let sample = mgr
+                .query_all(|e| {
+                    e.xmax == 0
+                        && e.data.as_row().and_then(|r| r.get_field("z_id"))
+                            == Some(&Value::Integer(10))
+                })
+                .into_iter()
+                .next()
+                .expect("row 10");
+            ttl_entity_id = sample.id;
+            let mut meta = crate::storage::Metadata::new();
+            meta.set(
+                "_expires_at",
+                crate::storage::MetadataValue::Int(ttl_deadline),
+            );
+            mgr.set_metadata(ttl_entity_id, meta).expect("set ttl");
+
+            // 2. FLEXIBLE table with sparse custom fields.
+            rt.execute_query(
+                "CREATE TABLE flex_items (id INTEGER PRIMARY KEY, price INTEGER) FLEXIBLE",
+            )
+            .expect("create flex");
+            rt.execute_query("INSERT INTO flex_items (id, price) VALUES (1, 100)")
+                .expect("flex 1");
+            rt.execute_query(
+                "INSERT INTO flex_items (id, price, color, wattage) VALUES (2, 200, 'red', 60)",
+            )
+            .expect("flex 2");
+
+            // 3. Native KV collection + tags.
+            rt.execute_query("CREATE KV bench_kv").expect("create kv");
+            rt.execute_query(
+                "INSERT INTO bench_kv KV (key, value) VALUES ('k1', 'v1'), ('k2', 'v2')",
+            )
+            .expect("insert kv");
+
+            // 4. DOCUMENT collection with single-source body secondary index.
+            rt.execute_query("CREATE DOCUMENT docs")
+                .expect("create docs");
+            rt.execute_query("CREATE INDEX idx_docs_kind ON docs (kind) USING HASH")
+                .expect("doc idx");
+            rt.execute_query(
+                r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":1,"kind":"spec","score":90})"#,
+            )
+            .expect("insert doc 1");
+            rt.execute_query(
+                r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":2,"kind":"other","score":10})"#,
+            )
+            .expect("insert doc 2");
+
+            // 5. VECTOR collection with metadata.
+            rt.execute_query("CREATE VECTOR vecs DIM 3 METRIC cosine")
+                .expect("create vecs");
+            rt.execute_query(
+                "INSERT INTO vecs VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0], 'alpha') WITH METADATA (tag='keep')",
+            )
+            .expect("vec 1");
+            rt.execute_query(
+                "INSERT INTO vecs VECTOR (dense, content) VALUES ([0.0, 1.0, 0.0], 'beta') WITH METADATA (tag='drop')",
+            )
+            .expect("vec 2");
+
+            // 6. GRAPH collection with nodes + label index.
+            rt.execute_query("CREATE GRAPH net").expect("create graph");
+            let node_id = rt.db().store().next_entity_id();
+            let mut props = std::collections::HashMap::new();
+            props.insert("name".to_owned(), Value::text("Ada"));
+            let node = crate::storage::UnifiedEntity::graph_node(node_id, "Person", "User", props);
+            rt.db()
+                .store()
+                .insert("net", node)
+                .expect("insert graph node");
+            rt.db()
+                .store()
+                .update_graph_label_index("net", "Person", node_id);
+
+            max_xid_before = {
+                let store = rt.db().store();
+                let mut max_xid = 0u64;
+                for name in store.list_collections() {
+                    if let Some(mgr) = store.get_collection(&name) {
+                        mgr.for_each_entity(|e| {
+                            max_xid = max_xid.max(e.xmin).max(e.xmax);
+                            true
+                        });
+                    }
+                }
+                max_xid
+            };
+            assert!(
+                max_xid_before > 0,
+                "fixture must persist non-zero MVCC XIDs"
+            );
+            rt.flush().expect("flush multimodel");
+        }
+
+        // Reopen twice (2nd pass verifies clean round-trip after fast reopen).
+        for pass in 0..2 {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&path).expect("embedded options"),
+            )
+            .expect("reopen multimodel");
+
+            // Verify O(1) `resident_max_xid()` matches full entity scan on every collection.
+            let reopened_store = rt.db().store();
+            for name in reopened_store.list_collections() {
+                if let Some(mgr) = reopened_store.get_collection(&name) {
+                    let mut scanned = 0u64;
+                    mgr.for_each_entity(|e| {
+                        scanned = scanned.max(e.xmin).max(e.xmax);
+                        true
+                    });
+                    assert!(
+                        mgr.resident_max_xid() >= scanned,
+                        "pass {pass}: resident_max_xid for {name} must cover scanned max XID"
+                    );
+                }
+            }
+            assert!(
+                rt.snapshot_manager().peek_next_xid() > max_xid_before,
+                "pass {pass}: XID allocator must resume above persisted max XID ({max_xid_before})"
+            );
+
+            // TABLE queries: PK point lookup, BTREE range, HASH eq, BITMAP, composite, COUNT, GROUP BY.
+            let pk = rt
+                .execute_query_with_params(
+                    "SELECT z_id, a_grp, m_val, b_note FROM orders WHERE z_id = $1",
+                    &[Value::Integer(42)],
+                )
+                .expect("pk");
+            assert_eq!(pk.result.records.len(), 1);
+            assert_eq!(
+                pk.result.records[0].get("b_note"),
+                Some(&Value::text("ord-42"))
+            );
+
+            let range = rt
+                .execute_query("SELECT z_id FROM orders WHERE a_grp >= 2 AND a_grp <= 4")
+                .expect("btree range");
+            // 30 rows across buckets 2..=4 minus deleted z_id=50 (50%12=2) and z_id=75 (75%12=3) = 28.
+            assert_eq!(range.result.records.len(), 28);
+
+            let hash_q = rt
+                .execute_query("SELECT z_id FROM orders WHERE m_val = 200")
+                .expect("hash eq");
+            assert_eq!(hash_q.result.records.len(), 1);
+            assert_eq!(
+                hash_q.result.records[0].get("z_id"),
+                Some(&Value::Integer(40))
+            );
+
+            let comp_q = rt
+                .execute_query("SELECT z_id FROM orders WHERE a_grp = 4 AND m_val = 200")
+                .expect("composite");
+            assert_eq!(comp_q.result.records.len(), 1);
+
+            let cnt = rt
+                .execute_query("SELECT COUNT(*) AS n FROM orders")
+                .expect("count");
+            assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(117)));
+
+            let grp = rt
+                .execute_query("SELECT a_grp, SUM(m_val) AS s FROM orders GROUP BY a_grp")
+                .expect("group by");
+            assert_eq!(grp.result.records.len(), 12);
+
+            // TTL metadata preserved.
+            let mgr = rt.db().store().get_collection("orders").expect("orders");
+            assert_eq!(
+                mgr.metadata_expiry_deadline(ttl_entity_id),
+                Some(ttl_deadline as u64),
+                "pass {pass}: TTL expiry metadata must survive fast reopen"
+            );
+
+            // FLEXIBLE sparse custom fields preserved.
+            let flex = rt
+                .execute_query("SELECT * FROM flex_items WHERE id = 2")
+                .expect("flex select");
+            assert_eq!(flex.result.records.len(), 1);
+            assert_eq!(
+                flex.result.records[0].get("color"),
+                Some(&Value::text("red"))
+            );
+            assert_eq!(
+                flex.result.records[0].get("wattage"),
+                Some(&Value::Integer(60))
+            );
+            let flex1 = rt
+                .execute_query("SELECT id, color FROM flex_items WHERE id = 1")
+                .expect("flex missing");
+            assert!(
+                matches!(
+                    flex1.result.records[0].get("color"),
+                    None | Some(Value::Null)
+                ),
+                "sparse custom field absent on row 1 must return missing/null"
+            );
+
+            // KV preserved.
+            let kv = rt
+                .execute_query("SELECT value FROM bench_kv WHERE key = 'k2'")
+                .expect("kv");
+            assert_eq!(kv.result.records.len(), 1);
+            assert_eq!(kv.result.records[0].get("value"), Some(&Value::text("v2")));
+
+            // DOCUMENT body-backed index preserved.
+            let doc = rt
+                .execute_query("SELECT body FROM docs WHERE kind = 'spec'")
+                .expect("doc body idx");
+            assert_eq!(doc.result.records.len(), 1);
+
+            // VECTOR metadata filter preserved.
+            let vec_q = rt
+                .execute_query(
+                    "VECTOR SEARCH vecs SIMILAR TO [1.0, 0.0, 0.0] WHERE tag = 'keep' MODE EXACT LIMIT 5",
+                )
+                .expect("vec search");
+            assert_eq!(vec_q.result.records.len(), 1);
+
+            // GRAPH label index preserved.
+            assert_eq!(
+                rt.db()
+                    .store()
+                    .lookup_graph_nodes_by_label_in("net", "Person")
+                    .len(),
+                1
+            );
+
+            if pass == 0 {
+                rt.flush().expect("second flush");
+            }
+        }
+    }
+
+    #[test]
+    fn b72c_dirty_wal_replay_and_atomic_tx_reopen_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dirty_wal_b72c.rdb");
+        let crash_path = dir.path().join("dirty_wal_b72c_crash.rdb");
+        {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&path).expect("embedded options"),
+            )
+            .expect("create");
+            rt.execute_query(
+                "CREATE TABLE ledger (z_id INTEGER PRIMARY KEY, a_bucket INTEGER, amount INTEGER)",
+            )
+            .expect("create");
+            rt.execute_query("CREATE INDEX idx_ledger_bucket ON ledger (a_bucket) USING BTREE")
+                .expect("idx");
+            let mut sql = String::from("INSERT INTO ledger (z_id, a_bucket, amount) VALUES ");
+            for i in 1..=500i64 {
+                if i > 1 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("({i}, {}, {})", i % 10, i * 2));
+            }
+            rt.execute_query(&sql).expect("seed 500");
+            rt.flush().expect("snapshot 500");
+
+            // Uncheckpointed atomic multi-statement transaction (RDBETXB1 WAL overlay).
+            rt.execute_query("BEGIN").expect("begin");
+            for i in 501..=520i64 {
+                rt.execute_query(&format!(
+                    "INSERT INTO ledger (z_id, a_bucket, amount) VALUES ({i}, {}, {})",
+                    i % 10,
+                    i * 3
+                ))
+                .expect("wal insert");
+            }
+            rt.execute_query("UPDATE ledger SET amount = 99999 WHERE z_id = 10")
+                .expect("wal update");
+            rt.execute_query("DELETE FROM ledger WHERE z_id = 20")
+                .expect("wal delete");
+            rt.execute_query("COMMIT").expect("commit");
+            // Capture the crash image BEFORE graceful drop (which checkpoints the WAL).
+            std::fs::copy(&path, &crash_path).expect("copy crash image");
+        }
+
+        let artifact =
+            crate::storage::EmbeddedRdbArtifact::open(&crash_path).expect("open artifact");
+        assert!(
+            artifact.manifest.wal_live_bytes > 0,
+            "fixture must have live embedded WAL bytes before reopen"
+        );
+        drop(artifact);
+
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::embedded_single_file(&crash_path).expect("embedded options"),
+        )
+        .expect("reopen with dirty WAL");
+
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS n FROM ledger")
+            .expect("count");
+        assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(519)));
+
+        let upd = rt
+            .execute_query_with_params(
+                "SELECT amount FROM ledger WHERE z_id = $1",
+                &[Value::Integer(10)],
+            )
+            .expect("updated pk");
+        assert_eq!(
+            upd.result.records[0].get("amount"),
+            Some(&Value::Integer(99999))
+        );
+
+        let del = rt
+            .execute_query_with_params(
+                "SELECT z_id FROM ledger WHERE z_id = $1",
+                &[Value::Integer(20)],
+            )
+            .expect("deleted pk");
+        assert!(del.result.records.is_empty());
+
+        let wal_row = rt
+            .execute_query_with_params(
+                "SELECT amount FROM ledger WHERE z_id = $1",
+                &[Value::Integer(520)],
+            )
+            .expect("wal inserted pk");
+        assert_eq!(
+            wal_row.result.records[0].get("amount"),
+            Some(&Value::Integer(520 * 3))
+        );
+
+        // Secondary index must reflect both snapshot and WAL mutations.
+        let bucket0 = rt
+            .execute_query("SELECT z_id FROM ledger WHERE a_bucket = 0")
+            .expect("bucket 0");
+        // 500/10=50 + 20/10=2 - 1 deleted (id=20) = 51
+        assert_eq!(bucket0.result.records.len(), 51);
+    }
+
+    #[test]
+    fn b72c_negative_control_corrupt_embedded_snapshot_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("corrupt_b72c.rdb");
+        {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::embedded_single_file(&path).expect("embedded options"),
+            )
+            .expect("create");
+            rt.execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+                .expect("create");
+            rt.execute_query("INSERT INTO items (id, label) VALUES (1, 'ok'), (2, 'good')")
+                .expect("insert");
+            rt.flush().expect("flush slot 1");
+            rt.execute_query("INSERT INTO items (id, label) VALUES (3, 'third')")
+                .expect("insert 3");
+            rt.flush().expect("flush slot 2");
+        }
+        let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("artifact");
+        let wal_end = (open.manifest.wal_region_offset + open.manifest.wal_region_bytes) as usize;
+        let snap_bytes = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
+            .expect("read snapshot")
+            .expect("snapshot present");
+        drop(open);
+
+        // Single-bit corruption inside snapshot bytes must fail UnifiedStore::load_from_bytes.
+        let mut corrupt_snap = snap_bytes;
+        let mid = corrupt_snap.len() / 2;
+        corrupt_snap[mid] ^= 0xA5;
+        assert!(
+            crate::storage::unified::UnifiedStore::load_from_bytes(&corrupt_snap).is_err(),
+            "corrupted snapshot payload must fail UnifiedStore::load_from_bytes"
+        );
+
+        // Corrupting every snapshot image slot past the WAL region must fail embedded reopen
+        // even with A/B dual-superblock fallback.
+        let mut raw = std::fs::read(&path).expect("read rdb");
+        assert!(raw.len() > wal_end + 32);
+        for byte in &mut raw[wal_end..] {
+            *byte ^= 0xA5;
+        }
+        std::fs::write(&path, &raw).expect("write corrupt rdb");
+
+        let err = RedDBRuntime::with_options(
+            RedDBOptions::embedded_single_file(&path).expect("embedded options"),
+        );
+        assert!(
+            err.is_err(),
+            "corrupted embedded snapshot slots must fail reopen"
+        );
     }
 }

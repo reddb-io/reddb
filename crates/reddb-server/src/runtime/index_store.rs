@@ -100,11 +100,13 @@ impl SortedColumnIndex {
     }
 
     pub fn insert(&mut self, key: CanonicalKey, entity_id: EntityId) {
-        self.families.insert(key.family());
-        match self.range_family {
-            Some(existing) if existing != key.family() => self.has_mixed_families = true,
-            None => self.range_family = Some(key.family()),
-            _ => {}
+        let family = key.family();
+        if self.range_family != Some(family) {
+            self.families.insert(family);
+            match self.range_family {
+                Some(_) => self.has_mixed_families = true,
+                None => self.range_family = Some(family),
+            }
         }
         let entry = self.entries.entry(key);
         if let std::collections::btree_map::Entry::Vacant(ref entry) = entry {
@@ -3287,6 +3289,475 @@ impl IndexStore {
         growth
     }
 
+    /// Zero-allocation growth estimator for private boot-time index restoration
+    /// (`B-72c`). Enforces the same per-row `read_bytes_max` workspace bound as
+    /// `for_each_index_row` while borrowing columnar values directly without
+    /// cloning `Vec<(String, Value)>` per row or re-acquiring `self.registry`.
+    pub(crate) fn estimate_collection_restore_growth(
+        &self,
+        collection: &str,
+        manager: &crate::storage::unified::SegmentManager,
+        read_bytes_max: usize,
+    ) -> crate::api::RedDBResult<(u64, usize)> {
+        let registry = self.registry.read();
+        let relevant: Vec<&RegisteredIndex> = registry
+            .values()
+            .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
+            .collect();
+        if relevant.is_empty() {
+            return Ok((0, 0));
+        }
+        let primary_schema = manager.column_schema();
+        let body_slot = primary_schema
+            .as_ref()
+            .and_then(|s| s.iter().position(|c| c == "body"));
+        let resolved_slots: Vec<Vec<Option<usize>>> = relevant
+            .iter()
+            .map(|idx| {
+                idx.columns
+                    .iter()
+                    .map(|col| {
+                        if col.contains('.') {
+                            None
+                        } else {
+                            primary_schema
+                                .as_ref()
+                                .and_then(|s| s.iter().position(|c| c == col))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let canonical_bytes = std::mem::size_of::<CanonicalKey>() as u64;
+        let check_row_bytes =
+            manager.has_backing() || manager.resident_bytes() > read_bytes_max as u64;
+        let mut growth = 0u64;
+        let mut row_count = 0usize;
+        let mut failure: Option<crate::api::RedDBError> = None;
+
+        manager.try_for_each_entity(read_bytes_max, |entity| {
+            if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
+                return true;
+            }
+            if check_row_bytes {
+                let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
+                if required_bytes > read_bytes_max {
+                    failure = Some(crate::api::RedDBError::InvalidOperation(format!(
+                        "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
+                    )));
+                    return false;
+                }
+            }
+            let crate::storage::EntityData::Row(row) = &entity.data else {
+                return true;
+            };
+            row_count += 1;
+            let row_has_json_body = matches!(
+                resolve_direct_row_field(row, primary_schema.as_ref(), "body", body_slot),
+                Some(Value::Json(_))
+            );
+            for (idx, slots) in relevant.iter().zip(resolved_slots.iter()) {
+                if matches!(idx.method, IndexMethodKind::BTree | IndexMethodKind::Hash)
+                    && idx.columns.len() > 1
+                {
+                    let mut entry_growth = Some(INDEX_GROWTH_ENTRY_BYTES);
+                    for (col, &slot) in idx.columns.iter().zip(slots.iter()) {
+                        let Some(val) =
+                            resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
+                        else {
+                            entry_growth = None;
+                            break;
+                        };
+                        if let Some(acc) = entry_growth.as_mut() {
+                            *acc = acc
+                                .saturating_add(canonical_bytes)
+                                .saturating_add(value_to_bytes_len(val).max(16));
+                        }
+                    }
+                    let mut delta = entry_growth.unwrap_or(0);
+                    if matches!(idx.method, IndexMethodKind::BTree) && idx.unique {
+                        delta = delta.saturating_mul(2);
+                    }
+                    growth = growth.saturating_add(delta);
+                    continue;
+                }
+                let Some(col) = idx.columns.first() else {
+                    continue;
+                };
+                let slot = slots.first().copied().flatten();
+                let resolved: Option<Cow<'_, Value>> = if row_has_json_body || col.contains('.') {
+                    index_field_value_from(col, |name| row.get_field(name))
+                } else {
+                    resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
+                        .map(Cow::Borrowed)
+                };
+                let Some(val) = resolved.as_deref() else {
+                    continue;
+                };
+                let delta = match idx.method {
+                    IndexMethodKind::Cron => CronIndex::growth(val),
+                    IndexMethodKind::H3 { .. } => INDEX_GROWTH_ENTRY_BYTES
+                        .saturating_add(canonical_bytes)
+                        .saturating_add(16),
+                    IndexMethodKind::Hash | IndexMethodKind::Bitmap => {
+                        estimate_index_entry_bytes(val)
+                    }
+                    IndexMethodKind::BTree => {
+                        let key_bytes = value_to_bytes_len(val);
+                        INDEX_GROWTH_ENTRY_BYTES
+                            .saturating_add(key_bytes)
+                            .saturating_add(INDEX_GROWTH_ENTRY_BYTES)
+                            .saturating_add(canonical_bytes)
+                            .saturating_add(key_bytes.max(16))
+                    }
+                };
+                growth = growth.saturating_add(delta);
+            }
+            true
+        })?;
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        Ok((growth, row_count))
+    }
+
+    /// Zero-allocation single-lock bulk backfill for private boot-time index
+    /// restoration (`B-72c`). Returns `Ok(true)` when all resident indexes on
+    /// `collection` were populated directly; returns `Ok(false)` (leaving
+    /// indexes untouched) when an exotic index shape requires the generic
+    /// named-field fallback.
+    pub(crate) fn try_backfill_collection_restore_direct(
+        &self,
+        collection: &str,
+        manager: &crate::storage::unified::SegmentManager,
+        read_bytes_max: usize,
+        expected_rows: usize,
+    ) -> crate::api::RedDBResult<bool> {
+        let registry = self.registry.read();
+        let relevant: Vec<&RegisteredIndex> = registry
+            .values()
+            .filter(|idx| idx.collection == collection && !self.index_is_paged(idx))
+            .collect();
+        if relevant.is_empty() {
+            return Ok(true);
+        }
+        let all_direct = relevant.iter().all(|idx| {
+            if idx.columns.is_empty() || idx.columns.iter().any(|c| c.contains('.')) {
+                return false;
+            }
+            match idx.method {
+                IndexMethodKind::Hash | IndexMethodKind::Bitmap => idx.columns.len() == 1,
+                IndexMethodKind::BTree => {
+                    idx.columns.len() == 1 || (idx.columns.len() == 2 && !idx.unique)
+                }
+                IndexMethodKind::Cron | IndexMethodKind::H3 { .. } => false,
+            }
+        });
+        if !all_direct {
+            return Ok(false);
+        }
+
+        let uuid_cols = self.uuid_columns.read().get(collection).cloned();
+        let primary_schema = manager.column_schema();
+        // Single-source document collections store indexed fields inside a JSON
+        // `body` column rather than top-level slots; route them to the generic
+        // fallback so `index_field_value` handles body extraction identically.
+        if primary_schema
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|c| c == "body"))
+            || manager.has_observed_row_field("body")
+        {
+            return Ok(false);
+        }
+        let coerce_if_uuid = |col: &str, val: &Value| -> Option<Value> {
+            let names = uuid_cols.as_deref()?;
+            if let Value::Text(text) = val {
+                if names.iter().any(|n| n == col) {
+                    return reddb_types::coerce::coerce(
+                        text.as_ref(),
+                        reddb_types::DataType::Uuid,
+                        None,
+                    )
+                    .ok();
+                }
+            }
+            None
+        };
+
+        let check_row_bytes = manager.has_backing();
+        for idx in &relevant {
+            match idx.method {
+                IndexMethodKind::Hash => {
+                    let col = idx.columns[0].as_str();
+                    let slot = primary_schema
+                        .as_ref()
+                        .and_then(|s| s.iter().position(|c| c == col));
+                    let mut failure: Option<crate::api::RedDBError> = None;
+                    let mut stack = [0u8; 16];
+                    self.hash
+                        .with_index_mut(collection, &idx.name, |hash_index| {
+                            hash_index.reserve(expected_rows);
+                            if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
+                                if !matches!(
+                                    entity.kind,
+                                    crate::storage::EntityKind::TableRow { .. }
+                                ) {
+                                    return true;
+                                }
+                                if check_row_bytes {
+                                    let required_bytes =
+                                        crate::storage::unified::memory_size::entity_bytes(entity);
+                                    if required_bytes > read_bytes_max {
+                                        failure = Some(crate::api::RedDBError::InvalidOperation(
+                                            format!(
+                                                "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
+                                            ),
+                                        ));
+                                        return false;
+                                    }
+                                }
+                                let crate::storage::EntityData::Row(row) = &entity.data else {
+                                    return true;
+                                };
+                                let Some(raw_val) = resolve_direct_row_field(
+                                    row,
+                                    primary_schema.as_ref(),
+                                    col,
+                                    slot,
+                                ) else {
+                                    return true;
+                                };
+                                let coerced = coerce_if_uuid(col, raw_val);
+                                let value = coerced.as_ref().unwrap_or(raw_val);
+                                if idx.unique && matches!(value, Value::Null) {
+                                    return true;
+                                }
+                                let key = value_to_bytes_cow(value, &mut stack);
+                                if let Err(err) = hash_index.insert_slice(&key, entity.id) {
+                                    failure = Some(crate::api::RedDBError::Internal(
+                                        err.to_string(),
+                                    ));
+                                    return false;
+                                }
+                                true
+                            }) {
+                                failure = Some(crate::api::RedDBError::from(err));
+                            }
+                            Ok(())
+                        })
+                        .map_err(|err| crate::api::RedDBError::Internal(err.to_string()))?;
+                    if let Some(err) = failure {
+                        return Err(err);
+                    }
+                }
+                IndexMethodKind::BTree if idx.columns.len() == 1 => {
+                    let col = idx.columns[0].as_str();
+                    let slot = primary_schema
+                        .as_ref()
+                        .and_then(|s| s.iter().position(|c| c == col));
+                    let mut name_buf = [0u8; 128];
+                    let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
+                    let mut failure: Option<crate::api::RedDBError> = None;
+                    let mut saw_value = false;
+                    let mut stack = [0u8; 16];
+                    let found = self.sorted.with_index_mut(collection, col, |sorted_index| {
+                        let hash_res = self.hash.with_index_mut(collection, &pocket, |hash_index| {
+                            hash_index.reserve(expected_rows);
+                            if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
+                                if !matches!(
+                                    entity.kind,
+                                    crate::storage::EntityKind::TableRow { .. }
+                                ) {
+                                    return true;
+                                }
+                                if check_row_bytes {
+                                    let required_bytes =
+                                        crate::storage::unified::memory_size::entity_bytes(entity);
+                                    if required_bytes > read_bytes_max {
+                                        failure = Some(crate::api::RedDBError::InvalidOperation(
+                                            format!(
+                                                "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
+                                            ),
+                                        ));
+                                        return false;
+                                    }
+                                }
+                                let crate::storage::EntityData::Row(row) = &entity.data else {
+                                    return true;
+                                };
+                                let Some(raw_val) = resolve_direct_row_field(
+                                    row,
+                                    primary_schema.as_ref(),
+                                    col,
+                                    slot,
+                                ) else {
+                                    return true;
+                                };
+                                saw_value = true;
+                                let coerced = coerce_if_uuid(col, raw_val);
+                                let value = coerced.as_ref().unwrap_or(raw_val);
+                                SortedIndexManager::insert_into_index(
+                                    sorted_index,
+                                    value,
+                                    entity.id,
+                                );
+                                let key = value_to_bytes_cow(value, &mut stack);
+                                if let Err(err) = hash_index.insert_slice(&key, entity.id) {
+                                    failure = Some(crate::api::RedDBError::Internal(
+                                        err.to_string(),
+                                    ));
+                                    return false;
+                                }
+                                true
+                            }) {
+                                failure = Some(crate::api::RedDBError::from(err));
+                            }
+                            Ok(())
+                        });
+                        if let Err(err) = hash_res {
+                            if failure.is_none() {
+                                failure = Some(crate::api::RedDBError::Internal(err.to_string()));
+                            }
+                        }
+                    });
+                    if let Some(err) = failure {
+                        return Err(err);
+                    }
+                    if !found {
+                        let mut any_row_has_col = false;
+                        manager.try_for_each_entity(read_bytes_max, |entity| {
+                            if let crate::storage::EntityData::Row(row) = &entity.data {
+                                if resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
+                                    .is_some()
+                                {
+                                    any_row_has_col = true;
+                                    return false;
+                                }
+                            }
+                            true
+                        })?;
+                        if any_row_has_col || saw_value {
+                            return Err(crate::api::RedDBError::Internal(format!(
+                                "sorted index for collection '{collection}' column '{col}' was not found"
+                            )));
+                        }
+                    }
+                }
+                IndexMethodKind::BTree if idx.columns.len() == 2 => {
+                    let c0_name = idx.columns[0].as_str();
+                    let c1_name = idx.columns[1].as_str();
+                    let s0 = primary_schema
+                        .as_ref()
+                        .and_then(|s| s.iter().position(|c| c == c0_name));
+                    let s1 = primary_schema
+                        .as_ref()
+                        .and_then(|s| s.iter().position(|c| c == c1_name));
+                    let mut failure: Option<crate::api::RedDBError> = None;
+                    self.sorted
+                        .with_composite_index_mut(collection, &idx.columns, |comp| {
+                            if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
+                                if !matches!(
+                                    entity.kind,
+                                    crate::storage::EntityKind::TableRow { .. }
+                                ) {
+                                    return true;
+                                }
+                                if check_row_bytes {
+                                    let required_bytes =
+                                        crate::storage::unified::memory_size::entity_bytes(entity);
+                                    if required_bytes > read_bytes_max {
+                                        failure = Some(crate::api::RedDBError::InvalidOperation(
+                                            format!(
+                                                "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
+                                            ),
+                                        ));
+                                        return false;
+                                    }
+                                }
+                                let crate::storage::EntityData::Row(row) = &entity.data else {
+                                    return true;
+                                };
+                                let Some(raw0) = resolve_direct_row_field(
+                                    row,
+                                    primary_schema.as_ref(),
+                                    c0_name,
+                                    s0,
+                                ) else {
+                                    return true;
+                                };
+                                let Some(raw1) = resolve_direct_row_field(
+                                    row,
+                                    primary_schema.as_ref(),
+                                    c1_name,
+                                    s1,
+                                ) else {
+                                    return true;
+                                };
+                                let c0 = coerce_if_uuid(c0_name, raw0);
+                                let c1 = coerce_if_uuid(c1_name, raw1);
+                                comp.insert_pair_values(
+                                    c0.as_ref().unwrap_or(raw0),
+                                    c1.as_ref().unwrap_or(raw1),
+                                    entity.id,
+                                );
+                                true
+                            }) {
+                                failure = Some(crate::api::RedDBError::from(err));
+                            }
+                        });
+                    if let Some(err) = failure {
+                        return Err(err);
+                    }
+                }
+                IndexMethodKind::Bitmap => {
+                    let col = idx.columns[0].as_str();
+                    let slot = primary_schema
+                        .as_ref()
+                        .and_then(|s| s.iter().position(|c| c == col));
+                    let mut failure: Option<crate::api::RedDBError> = None;
+                    let mut stack = [0u8; 16];
+                    manager.try_for_each_entity(read_bytes_max, |entity| {
+                        if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
+                            return true;
+                        }
+                        if check_row_bytes {
+                            let required_bytes =
+                                crate::storage::unified::memory_size::entity_bytes(entity);
+                            if required_bytes > read_bytes_max {
+                                failure = Some(crate::api::RedDBError::InvalidOperation(format!(
+                                    "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"
+                                )));
+                                return false;
+                            }
+                        }
+                        let crate::storage::EntityData::Row(row) = &entity.data else {
+                            return true;
+                        };
+                        let Some(raw_val) =
+                            resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
+                        else {
+                            return true;
+                        };
+                        let coerced = coerce_if_uuid(col, raw_val);
+                        let value = coerced.as_ref().unwrap_or(raw_val);
+                        let key = value_to_bytes_cow(value, &mut stack);
+                        if let Err(err) = self.bitmap.insert(collection, col, entity.id, &key) {
+                            failure = Some(crate::api::RedDBError::Internal(err.to_string()));
+                            return false;
+                        }
+                        true
+                    })?;
+                    if let Some(err) = failure {
+                        return Err(err);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// Direct columnar mirror of `estimate_insert_growth` avoiding per-row
     /// named-field scanning when inserting uniform table batches.
     pub(crate) fn estimate_columnar_insert_growth(
@@ -5629,6 +6100,27 @@ fn derive_h3_cell_entities(
             Some((*entity_id, vec![(column.to_string(), cell)]))
         })
         .collect()
+}
+
+#[inline]
+fn resolve_direct_row_field<'a>(
+    row: &'a crate::storage::RowData,
+    primary_schema: Option<&std::sync::Arc<Vec<String>>>,
+    col_name: &str,
+    primary_slot: Option<usize>,
+) -> Option<&'a Value> {
+    if row.named.is_none() {
+        if let (Some(slot), Some(primary)) = (primary_slot, primary_schema) {
+            if row
+                .schema
+                .as_ref()
+                .is_none_or(|row_schema| std::sync::Arc::ptr_eq(primary, row_schema))
+            {
+                return row.columns.get(slot);
+            }
+        }
+    }
+    row.get_field(col_name)
 }
 
 // Conservative per-key allowance for hash/bitmap map slots, postings and

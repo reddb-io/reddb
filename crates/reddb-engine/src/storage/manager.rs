@@ -764,6 +764,11 @@ pub struct SegmentManager {
     /// Shared column schema: column_name → index in Vec<Value>.
     /// Populated on first bulk_insert. Enables columnar storage (Vec instead of HashMap per row).
     column_schema: RwLock<Option<Arc<Vec<String>>>>,
+    /// True only when private snapshot recovery proved every resident row
+    /// already shares `column_schema` by `Arc::ptr_eq` with `named == None`,
+    /// allowing `compact_recovered_rows` to return in O(1) (`B-72c`). Cleared
+    /// on any subsequent mutation or schema replacement.
+    snapshot_rows_aligned: AtomicBool,
     /// Monotonic epoch incremented whenever `column_schema` changes so fast-path
     /// point lookups can validate their cached schema Arc with one atomic load.
     schema_epoch: CachePadded<AtomicU64>,
@@ -844,6 +849,7 @@ impl SegmentManager {
             metadata_expiry: TrackedMetadataExpiry::default(),
             metadata_expiry_projection_ready: AtomicBool::new(true),
             column_schema: RwLock::new(None),
+            snapshot_rows_aligned: AtomicBool::new(false),
             schema_epoch: CachePadded::new(AtomicU64::new(0)),
             recovery_row_schemas: RwLock::new(Vec::new()),
             extra_row_fields: RwLock::new(HashSet::new()),
@@ -892,8 +898,22 @@ impl SegmentManager {
         let cols: Vec<String> = named.keys().cloned().collect();
         let arc = Arc::new(cols);
         *self.column_schema.write() = Some(Arc::clone(&arc));
+        self.snapshot_rows_aligned.store(false, Ordering::Release);
         self.schema_epoch.fetch_add(1, Ordering::Release);
         arc
+    }
+
+    /// Monotonic upper bound of `(xmin, xmax)` across all resident segments
+    /// (growing + sealed) in O(segments) without scanning entities (`B-72c`).
+    pub fn resident_max_xid(&self) -> u64 {
+        let mut max_xid = 0u64;
+        if let Some(growing) = self.growing.read().as_ref() {
+            max_xid = max_xid.max(growing.read().max_observed_xid());
+        }
+        for segment in self.sealed.read().iter() {
+            max_xid = max_xid.max(segment.read().max_observed_xid());
+        }
+        max_xid
     }
 
     /// Get the column schema if it exists.
@@ -1139,6 +1159,25 @@ impl SegmentManager {
         let mut schema = self.column_schema.write();
         if schema.is_none() {
             *schema = Some(Arc::new(columns));
+            self.snapshot_rows_aligned.store(false, Ordering::Release);
+            self.schema_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn set_column_schema_if_empty_arc(&self, columns: Arc<Vec<String>>) {
+        if columns.is_empty()
+            || columns
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != columns.len()
+        {
+            return;
+        }
+        let mut schema = self.column_schema.write();
+        if schema.is_none() {
+            *schema = Some(columns);
+            self.snapshot_rows_aligned.store(false, Ordering::Release);
             self.schema_epoch.fetch_add(1, Ordering::Release);
         }
     }
@@ -1154,6 +1193,9 @@ impl SegmentManager {
         let Some(schema) = self.column_schema() else {
             return 0;
         };
+        if self.snapshot_rows_aligned.load(Ordering::Acquire) {
+            return 0;
+        }
         if schema
             .iter()
             .collect::<std::collections::HashSet<_>>()
@@ -1505,6 +1547,7 @@ impl SegmentManager {
         // Check if we need to seal the current segment first
         self.maybe_seal_growing()?;
 
+        self.snapshot_rows_aligned.store(false, Ordering::Release);
         let segment_arc = self.get_or_create_growing();
         let mut segment = segment_arc.write();
 
@@ -1639,6 +1682,7 @@ impl SegmentManager {
 
     /// A fresh, private dump target advances its allocator for every adopted ID.
     /// An ID above its prior high-water mark cannot occur in an earlier segment.
+    #[cfg(test)]
     pub(super) fn restore_private_snapshot_entity(
         &self,
         entity: UnifiedEntity,
@@ -1648,11 +1692,193 @@ impl SegmentManager {
         self.restore_checked_snapshot_entity(entity, check_duplicate)
     }
 
+    /// Bulk counterpart of [`Self::restore_private_snapshot_entity`] for
+    /// private snapshot reconstruction (`B-72c`): validates uniqueness in O(N)
+    /// via a monotonic high-water fast path, records extra row fields once per
+    /// distinct schema `Arc`, preserves TTL metadata expiry projections, and
+    /// adopts each segment-sized chunk under one exclusive segment lock.
+    pub(super) fn restore_private_snapshot_batch(
+        &self,
+        mut entities: Vec<UnifiedEntity>,
+        mut metadatas: Vec<(EntityId, Metadata)>,
+    ) -> Result<(), SegmentError> {
+        if entities.is_empty() {
+            return Ok(());
+        }
+        let preserve_named = self.recovery_preserves_named_rows();
+        let primary_schema = self.column_schema();
+        let prior_empty = self.total_entities_atomic.load(Ordering::Relaxed) == 0;
+        let prior_next_id = self.next_entity_id.load(Ordering::Relaxed);
+
+        let mut strictly_ascending_above_hw = true;
+        let mut prev_id = 0u64;
+        let mut max_entity_id = 0u64;
+        let mut max_row_id = 0u64;
+        let mut all_aligned = prior_empty && !preserve_named && primary_schema.is_some();
+        let mut seen_extra_schemas: Vec<*const Vec<String>> = Vec::new();
+        let mut fallback_schemas_to_cache: Vec<Arc<Vec<String>>> = Vec::new();
+
+        for (idx, entity) in entities.iter_mut().enumerate() {
+            let raw = entity.id.raw();
+            if idx == 0 {
+                if raw < prior_next_id {
+                    strictly_ascending_above_hw = false;
+                }
+            } else if raw <= prev_id {
+                strictly_ascending_above_hw = false;
+            }
+            prev_id = raw;
+            max_entity_id = max_entity_id.max(raw);
+            if let super::entity::EntityKind::TableRow { row_id, .. } = entity.kind {
+                max_row_id = max_row_id.max(row_id);
+            }
+            if let super::entity::EntityData::Row(ref row) = entity.data {
+                if row.named.is_some() {
+                    all_aligned = false;
+                    self.record_observed_row_fields(entity);
+                    if !preserve_named {
+                        self.restore_recovery_row_layout(entity, primary_schema.clone());
+                    }
+                } else if let Some(ref row_schema) = row.schema {
+                    let matches_primary = primary_schema
+                        .as_ref()
+                        .is_some_and(|primary| Arc::ptr_eq(primary, row_schema));
+                    if !matches_primary {
+                        all_aligned = false;
+                        let ptr = Arc::as_ptr(row_schema);
+                        if !seen_extra_schemas.contains(&ptr) {
+                            seen_extra_schemas.push(ptr);
+                            self.record_observed_row_fields(entity);
+                            if !preserve_named && fallback_schemas_to_cache.len() < 16 {
+                                fallback_schemas_to_cache.push(Arc::clone(row_schema));
+                            }
+                        }
+                    }
+                } else {
+                    all_aligned = false;
+                }
+            } else {
+                all_aligned = false;
+            }
+        }
+
+        if !strictly_ascending_above_hw {
+            let mut seen = HashSet::with_capacity(entities.len());
+            for entity in &entities {
+                if !seen.insert(entity.id)
+                    || (entity.id.raw().saturating_add(1) <= prior_next_id
+                        && self.get_with(entity.id, |_| ()).is_some())
+                {
+                    return Err(SegmentError::AlreadyExists(entity.id));
+                }
+            }
+        }
+
+        if !fallback_schemas_to_cache.is_empty() {
+            let mut schemas = self.recovery_row_schemas.write();
+            for candidate in fallback_schemas_to_cache {
+                if schemas.len() >= 16 {
+                    break;
+                }
+                if !schemas
+                    .iter()
+                    .any(|existing| existing.as_slice() == candidate.as_slice())
+                {
+                    schemas.push(candidate);
+                }
+            }
+        }
+
+        if !metadatas.is_empty() {
+            let mut by_id: HashMap<EntityId, &UnifiedEntity> =
+                HashMap::with_capacity(metadatas.len());
+            if metadatas.len() <= 32 {
+                for &(id, _) in &metadatas {
+                    if let Some(entity) = entities.iter().find(|e| e.id == id) {
+                        by_id.insert(id, entity);
+                    }
+                }
+            } else {
+                for entity in &entities {
+                    by_id.insert(entity.id, entity);
+                }
+            }
+            let mut expiries = Vec::new();
+            for (id, meta) in &metadatas {
+                if let Some(entity) = by_id.get(id) {
+                    if entity.xmax == 0 {
+                        if let Some(deadline) = metadata_expiry_deadline_ms(entity, meta) {
+                            expiries.push((*id, deadline));
+                        }
+                    }
+                }
+            }
+            if !expiries.is_empty() {
+                let mut expiry_guard = self.metadata_expiry.write();
+                for (id, deadline) in expiries {
+                    expiry_guard.replace(id, Some(deadline));
+                }
+            }
+        }
+
+        self.next_entity_id
+            .fetch_max(max_entity_id.saturating_add(1), Ordering::SeqCst);
+        if max_row_id > 0 {
+            self.next_row_id
+                .fetch_max(max_row_id.saturating_add(1), Ordering::SeqCst);
+        }
+
+        let chunk_max = self.config.segment_config.max_entities.max(1);
+        if entities.len() <= chunk_max {
+            let count = entities.len() as u64;
+            self.maybe_seal_growing()?;
+            let segment_arc = self.get_or_create_growing();
+            let mut segment = segment_arc.write();
+            segment.adopt_snapshot_batch(entities, metadatas);
+            drop(segment);
+            self.total_entities_atomic
+                .fetch_add(count, Ordering::Relaxed);
+        } else {
+            let mut meta_map: HashMap<EntityId, Metadata> = metadatas.drain(..).collect();
+            let mut iter = entities.into_iter();
+            loop {
+                let chunk: Vec<UnifiedEntity> = iter.by_ref().take(chunk_max).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                let count = chunk.len() as u64;
+                let mut chunk_metas = Vec::new();
+                if !meta_map.is_empty() {
+                    for entity in &chunk {
+                        if let Some(meta) = meta_map.remove(&entity.id) {
+                            chunk_metas.push((entity.id, meta));
+                        }
+                    }
+                }
+                self.maybe_seal_growing()?;
+                let segment_arc = self.get_or_create_growing();
+                let mut segment = segment_arc.write();
+                segment.adopt_snapshot_batch(chunk, chunk_metas);
+                drop(segment);
+                self.total_entities_atomic
+                    .fetch_add(count, Ordering::Relaxed);
+            }
+        }
+
+        if all_aligned {
+            self.snapshot_rows_aligned.store(true, Ordering::Release);
+        } else {
+            self.snapshot_rows_aligned.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn restore_checked_snapshot_entity(
         &self,
         mut entity: UnifiedEntity,
         check_duplicate: bool,
     ) -> Result<EntityId, SegmentError> {
+        self.snapshot_rows_aligned.store(false, Ordering::Release);
         self.record_observed_row_fields(&entity);
         self.restore_snapshot_row_layout(&mut entity);
         self.maybe_seal_growing()?;
@@ -1706,6 +1932,7 @@ impl SegmentManager {
         mut entities: Vec<UnifiedEntity>,
         preserve_sequence: bool,
     ) -> Result<Vec<EntityId>, SegmentError> {
+        self.snapshot_rows_aligned.store(false, Ordering::Release);
         // Reject the complete cold batch before publishing any of it (`B-35a`):
         // acquire `backing`, `growing`, and `sealed` locks once per batch and
         // elide published B-tree seeks when all explicit IDs exceed `max_entity_id`.
@@ -1828,6 +2055,7 @@ impl SegmentManager {
             }
         }
 
+        self.snapshot_rows_aligned.store(false, Ordering::Release);
         let segment_arc = self.get_or_create_growing();
         let mut segment = segment_arc.write();
         // Single call to GrowingSegment.bulk_insert (one lock, no bloom/cross-refs)

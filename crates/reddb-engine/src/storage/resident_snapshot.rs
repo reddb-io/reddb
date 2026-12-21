@@ -69,8 +69,65 @@ impl ResidentStore {
             max_cross_refs: usize,
             source_names: HashMap<String, (String, bool)>,
             manager: Option<std::sync::Arc<SegmentManager>>,
+            pending_entities: Vec<UnifiedEntity>,
+            pending_metadatas: Vec<(EntityId, Metadata)>,
+            pending_graph_labels: Vec<(String, EntityId)>,
+            max_raw_id: u64,
+            max_seq_id: u64,
+        }
+        impl Restore<'_> {
+            fn flush_current_collection(&mut self) -> Result<(), String> {
+                let Some(manager) = self.manager.as_ref() else {
+                    return Ok(());
+                };
+                if self.pending_entities.is_empty() {
+                    return Ok(());
+                }
+                let entities = std::mem::take(&mut self.pending_entities);
+                let metadatas = std::mem::take(&mut self.pending_metadatas);
+                let graph_labels = std::mem::take(&mut self.pending_graph_labels);
+                let collection = manager.collection();
+                if self.max_seq_id > 0 {
+                    let seq_next = self
+                        .max_seq_id
+                        .saturating_add(1)
+                        .min(ResidentStore::CLUSTER_SEQ_MASK);
+                    self.store
+                        .cluster_seq_high_water
+                        .fetch_max(seq_next, std::sync::atomic::Ordering::SeqCst);
+                }
+                if self.max_raw_id > 0 {
+                    self.store.next_entity_id.fetch_max(
+                        self.max_raw_id.saturating_add(1),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
+                self.max_raw_id = 0;
+                self.max_seq_id = 0;
+                if self.store.context_index.is_collection_enabled(collection) {
+                    self.store
+                        .context_index
+                        .index_entities(collection, entities.iter());
+                }
+                manager
+                    .restore_private_snapshot_batch(entities, metadatas)
+                    .map_err(|err| err.to_string())?;
+                if !graph_labels.is_empty() {
+                    let mut idx = self.store.graph_label_index.write();
+                    for (label, id) in graph_labels {
+                        idx.entry((collection.to_owned(), label))
+                            .or_default()
+                            .push(id);
+                    }
+                }
+                Ok(())
+            }
         }
         impl SnapshotVisitor for Restore<'_> {
+            fn accepts_precompacted_rows(&self) -> bool {
+                true
+            }
+
             fn collection(&mut self, name: &str) -> Result<(), String> {
                 self.collection_with_count(name, 1)
             }
@@ -99,27 +156,69 @@ impl ResidentStore {
                     self.store
                         .get_or_create_collection(canonical, self.manager_config),
                 );
+                let reserve = usize::try_from(entity_count).unwrap_or(0);
+                self.pending_entities.clear();
+                self.pending_entities.reserve(reserve);
+                self.pending_metadatas.clear();
+                self.pending_graph_labels.clear();
+                self.max_raw_id = 0;
+                self.max_seq_id = 0;
                 Ok(())
+            }
+
+            fn declared_schema(&mut self, _collection: &str, schema: std::sync::Arc<Vec<String>>) {
+                if let Some(manager) = self.manager.as_ref() {
+                    manager.set_column_schema_if_empty_arc(schema);
+                }
             }
 
             fn entity(
                 &mut self,
                 _collection: &str,
-                entity: UnifiedEntity,
+                mut entity: UnifiedEntity,
                 metadata: Option<Metadata>,
             ) -> Result<(), String> {
                 let manager = self
                     .manager
                     .as_ref()
                     .expect("collection header precedes entities");
+                let collection = manager.collection();
+                let needs_canonical = !matches!(&entity.kind, EntityKind::TableRow { .. })
+                    || !entity.cross_refs().is_empty();
+                if needs_canonical {
+                    entity.canonicalize_system_collection_names();
+                }
+                if entity.id.raw() == 0 {
+                    entity.id = self.store.next_entity_id();
+                } else {
+                    let raw = entity.id.raw();
+                    self.max_raw_id = self.max_raw_id.max(raw);
+                    self.max_seq_id = self.max_seq_id.max(raw & ResidentStore::CLUSTER_SEQ_MASK);
+                }
+                if let EntityKind::TableRow { ref mut row_id, .. } = entity.kind {
+                    if *row_id == 0 {
+                        *row_id = manager.next_row_id();
+                    }
+                }
+                entity.ensure_table_logical_id();
+                if self.auto_index_refs && !entity.cross_refs().is_empty() {
+                    self.store
+                        .index_entity_refs(&entity, collection, true)
+                        .map_err(|err| err.to_string())?;
+                }
                 let id = entity.id;
-                self.store
-                    .restore_snapshot_entity(manager, entity, self.auto_index_refs)
-                    .map_err(|err| err.to_string())?;
+                if let EntityKind::GraphNode(node) = &entity.kind {
+                    self.pending_graph_labels.push((node.label.clone(), id));
+                }
+                self.pending_entities.push(entity);
                 if let Some(metadata) = metadata {
-                    let _ = manager.set_metadata(id, metadata);
+                    self.pending_metadatas.push((id, metadata));
                 }
                 Ok(())
+            }
+
+            fn finish_collection(&mut self, _name: &str) -> Result<(), String> {
+                self.flush_current_collection()
             }
 
             fn verified_uuid_table(&mut self, name: &str, signature: [u8; 32]) {
@@ -187,6 +286,11 @@ impl ResidentStore {
                 max_cross_refs,
                 source_names: HashMap::new(),
                 manager: None,
+                pending_entities: Vec::new(),
+                pending_metadatas: Vec::new(),
+                pending_graph_labels: Vec::new(),
+                max_raw_id: 0,
+                max_seq_id: 0,
             },
         )?;
         store.foreign_keys_required.store(
@@ -194,44 +298,6 @@ impl ResidentStore {
             std::sync::atomic::Ordering::Release,
         );
         Ok((store, version))
-    }
-
-    /// Load a persisted image and rebuild its derived indexes, retaining the
-    /// stored sequence instead of assigning one from snapshot iteration order.
-    fn restore_snapshot_entity(
-        &self,
-        manager: &SegmentManager,
-        mut entity: UnifiedEntity,
-        auto_index_refs: bool,
-    ) -> Result<EntityId, StoreError> {
-        let collection = manager.collection();
-        entity.canonicalize_system_collection_names();
-        if entity.id.raw() == 0 {
-            entity.id = self.next_entity_id();
-        } else {
-            self.register_entity_id(entity.id);
-        }
-        if let EntityKind::TableRow { ref mut row_id, .. } = entity.kind {
-            if *row_id == 0 {
-                *row_id = manager.next_row_id();
-            } else {
-                manager.register_row_id(*row_id);
-            }
-        }
-        entity.ensure_table_logical_id();
-        self.context_index.index_entity(collection, &entity);
-        if auto_index_refs {
-            self.index_entity_refs(&entity, collection, true)?;
-        }
-        let graph_label = match &entity.kind {
-            EntityKind::GraphNode(node) => Some(node.label.clone()),
-            _ => None,
-        };
-        let id = manager.restore_private_snapshot_entity(entity)?;
-        if let Some(label) = graph_label {
-            self.update_graph_label_index(collection, &label, id);
-        }
-        Ok(id)
     }
 }
 
@@ -541,5 +607,204 @@ mod tests {
             assert_eq!(restored.cross_refs.read().len(), 3);
             assert_eq!(encode(&restored), canonical);
         }
+    }
+
+    #[test]
+    fn b72c_snapshot_restore_aligns_declared_schema_preserves_xid_ttl_and_system_named_rows() {
+        use crate::catalog::{CollectionContract, CollectionModel, DeclaredColumnContract};
+        use crate::storage::entity::RowData;
+        use crate::storage::metadata::MetadataValue;
+        use std::sync::Arc;
+
+        let store = ResidentStore::new();
+        let config = ManagerConfig::default();
+
+        // Non-alphabetical declared column order to verify direct columnar
+        // decoding eliminates post-load permutation.
+        let declared = Arc::new(vec![
+            "z_id".to_owned(),
+            "a_grp".to_owned(),
+            "m_val".to_owned(),
+            "b_note".to_owned(),
+        ]);
+        let bench = store.get_or_create_collection("bench", &config);
+        bench.set_column_schema_if_empty((*declared).clone());
+
+        // Gapped ascending IDs (1..=30, 60..=90) exercise multi-run flat adoption
+        // plus high MVCC XIDs and per-entity TTL metadata.
+        let ids: Vec<u64> = (1..=30).chain(60..=90).collect();
+        for &id in &ids {
+            let mut entity = UnifiedEntity::table_row(EntityId::new(id), "bench", id, vec![]);
+            entity.data = EntityData::Row(RowData {
+                columns: vec![
+                    Value::Integer(id as i64),
+                    Value::Integer((id % 5) as i64),
+                    Value::Integer((id * 10) as i64),
+                    Value::text(format!("note-{id}")),
+                ],
+                named: None,
+                schema: Some(Arc::clone(&declared)),
+            });
+            entity.xmin = 10_000 + id;
+            if id == 15 {
+                entity.xmax = 77_777;
+            }
+            entity.ensure_table_logical_id();
+            bench.insert(entity).expect("insert bench");
+        }
+        let mut ttl_meta = Metadata::new();
+        ttl_meta.set("_expires_at", MetadataValue::Int(4_102_444_800_000));
+        bench
+            .set_metadata(EntityId::new(10), ttl_meta)
+            .expect("ttl meta");
+
+        // Internal `red.*` collection must retain `row.named.is_some()`.
+        let sys = store.get_or_create_collection("red.config", &config);
+        let mut cfg_named = HashMap::new();
+        cfg_named.insert("key".to_owned(), Value::text("k1"));
+        cfg_named.insert("value".to_owned(), Value::text("v1"));
+        let mut cfg_entity = UnifiedEntity::table_row(EntityId::new(500), "red.config", 1, vec![]);
+        cfg_entity.data = EntityData::Row(RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(cfg_named)),
+            schema: None,
+        });
+        cfg_entity.ensure_table_logical_id();
+        sys.insert(cfg_entity).expect("insert red.config");
+
+        let contract = CollectionContract {
+            name: "bench".to_owned(),
+            description: None,
+            description_generated: false,
+            declared_model: CollectionModel::TABLE,
+            schema_mode: crate::catalog::SchemaMode::Strict,
+            origin: crate::catalog::ContractOrigin::Explicit,
+            version: 1,
+            created_at_unix_ms: 0,
+            updated_at_unix_ms: 0,
+            default_ttl_ms: None,
+            vector_dimension: None,
+            vector_metric: None,
+            vector_index_strategy: reddb_types::catalog::VectorIndexStrategy::Standard,
+            context_index_fields: Vec::new(),
+            declared_columns: declared
+                .iter()
+                .map(|name| DeclaredColumnContract {
+                    name: name.clone(),
+                    description: None,
+                    description_generated: false,
+                    data_type: "INTEGER".to_owned(),
+                    sql_type: None,
+                    not_null: false,
+                    default: None,
+                    generated: None,
+                    check: None,
+                    masking: None,
+                    compress: None,
+                    unique: false,
+                    primary_key: false,
+                    enum_variants: Vec::new(),
+                    array_element: None,
+                    decimal_precision: None,
+                })
+                .collect(),
+            table_def: None,
+            timestamps_enabled: false,
+            context_index_enabled: false,
+            metrics_raw_retention_ms: None,
+            pg_publications: Vec::new(),
+            metrics_rollup_policies: Vec::new(),
+            metrics_tenant_identity: None,
+            metrics_namespace: None,
+            append_only: false,
+            subscriptions: Vec::new(),
+            analytics_config: Vec::new(),
+            session_key: None,
+            session_gap_ms: None,
+            retention_duration_ms: None,
+            retention_column: None,
+            analytical_storage: None,
+            graph_contract: None,
+            ai_policy: None,
+        };
+        let aux = crate::catalog::codec::serialize_collection_contracts(&[contract]);
+        store.set_aux_metadata(aux);
+
+        let bytes = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
+        let (restored, _) =
+            ResidentStore::from_snapshot(&bytes, &config, true, 16).expect("restore");
+
+        let restored_bench = restored.get_collection("bench").expect("bench");
+        assert_eq!(restored_bench.count(), ids.len());
+        assert_eq!(restored_bench.resident_max_xid(), 77_777);
+        assert_eq!(
+            restored_bench.metadata_expiry_deadline(EntityId::new(10)),
+            Some(4_102_444_800_000)
+        );
+        // Already aligned to declared column order -> O(1) 0-row compaction.
+        assert_eq!(restored_bench.compact_recovered_rows(), 0);
+        let col_schema = restored_bench.column_schema().expect("declared schema");
+        assert_eq!(col_schema.as_slice(), declared.as_slice());
+        for &id in &ids {
+            let row_entity = restored_bench.get(EntityId::new(id)).expect("row");
+            let row = row_entity.data.as_row().expect("row data");
+            assert!(row.named.is_none());
+            assert!(Arc::ptr_eq(
+                row.schema.as_ref().expect("row schema"),
+                &col_schema
+            ));
+            assert_eq!(row.columns[0], Value::Integer(id as i64));
+            assert_eq!(row.columns[3], Value::text(format!("note-{id}")));
+        }
+
+        let restored_sys = restored.get_collection("red.config").expect("red.config");
+        let sys_row = restored_sys.get(EntityId::new(500)).expect("sys row");
+        assert!(
+            sys_row.data.as_row().expect("row").named.is_some(),
+            "internal red.* rows must preserve named map representation"
+        );
+        let restored_bytes = restored.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
+        let (restored2, _) =
+            ResidentStore::from_snapshot(&restored_bytes, &config, true, 16).expect("restore 2");
+        assert_eq!(
+            restored2.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {}),
+            restored_bytes,
+            "restored snapshot must be a byte-for-byte fixed point"
+        );
+    }
+
+    #[test]
+    fn b72c_snapshot_restore_rejects_corrupt_bytes_and_duplicate_entity_ids() {
+        let store = ResidentStore::new();
+        let config = ManagerConfig::default();
+        let mgr = store.get_or_create_collection("items", &config);
+        for id in 1..=4u64 {
+            let mut e = UnifiedEntity::table_row(
+                EntityId::new(id),
+                "items",
+                id,
+                vec![Value::Integer(id as i64)],
+            );
+            e.ensure_table_logical_id();
+            mgr.insert(e).expect("insert");
+        }
+        let mut corrupt = store.snapshot_bytes(&HashSet::new(), &HashSet::new(), || {});
+        let flip_at = corrupt.len() / 2;
+        corrupt[flip_at] ^= 0xFF;
+        assert!(
+            ResidentStore::from_snapshot(&corrupt, &config, true, 16).is_err(),
+            "corrupted snapshot must fail validation"
+        );
+
+        // Duplicate EntityId inside a batch must be rejected by restore_private_snapshot_batch.
+        let dup_mgr = SegmentManager::with_config("dups", config);
+        let e1 = UnifiedEntity::table_row(EntityId::new(42), "dups", 1, vec![Value::Integer(1)]);
+        let e2 = UnifiedEntity::table_row(EntityId::new(42), "dups", 2, vec![Value::Integer(2)]);
+        assert!(
+            dup_mgr
+                .restore_private_snapshot_batch(vec![e1, e2], Vec::new())
+                .is_err(),
+            "duplicate entity ids in one snapshot batch must be rejected"
+        );
     }
 }

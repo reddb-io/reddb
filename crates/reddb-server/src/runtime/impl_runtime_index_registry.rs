@@ -610,26 +610,26 @@ impl RedDBRuntime {
                 .replace_collection_from(collection, prepared);
             return Ok(());
         }
-        let columns = prepared.indexed_columns_set_with_parents(collection);
-        let mut growth = 0u64;
-        for_each_index_row(manager, &columns, read_bytes_max, |_, fields| {
-            growth = growth.saturating_add(prepared.estimate_insert_growth(
-                collection,
-                std::iter::once(fields),
-                false,
-            ));
-            Ok(())
-        })?;
+        let (growth, row_count) =
+            prepared.estimate_collection_restore_growth(collection, manager, read_bytes_max)?;
         let _entries = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::IndexMemory,
             "index restoration entries",
             growth,
         )?;
-        for_each_index_row(manager, &columns, read_bytes_max, |id, fields| {
-            prepared
-                .index_entity_insert(collection, id, fields)
-                .map_err(RedDBError::Internal)
-        })?;
+        if !prepared.try_backfill_collection_restore_direct(
+            collection,
+            manager,
+            read_bytes_max,
+            row_count,
+        )? {
+            let columns = prepared.indexed_columns_set_with_parents(collection);
+            for_each_index_row(manager, &columns, read_bytes_max, |id, fields| {
+                prepared
+                    .index_entity_insert(collection, id, fields)
+                    .map_err(RedDBError::Internal)
+            })?;
+        }
         self.inner
             .index_store
             .replace_collection_from(collection, prepared);
