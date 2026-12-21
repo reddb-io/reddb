@@ -2,6 +2,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { afterFormReset } from "./core/native-controls";
+  import { wiggleChoice } from "./core/flourish";
   import type { HTMLFieldsetAttributes } from "svelte/elements";
   import type { Snippet } from "svelte";
   import Fieldset from "./Fieldset.svelte";
@@ -97,7 +98,7 @@
               defaultChecked={initial === option.value}
               checked={selected === option.value}
               form={rest.form}
-              onchange={(event) => { local = event.currentTarget.value; value = local; onvaluechange?.(local); }}
+              onchange={(event) => { wiggleChoice(event.currentTarget); local = event.currentTarget.value; value = local; onvaluechange?.(local); }}
               {required}
               disabled={option.disabled}
               class={styles.control({ class: controlClass })}

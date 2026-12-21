@@ -1,4 +1,5 @@
 // ToggleGroup's public option contract and token-only group appearance seam.
+import { BUTTON_STILL } from "./button.variants";
 import { toggleGroupSpec } from "./toggle-group.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
@@ -32,6 +33,8 @@ export const toggleGroup = tv({
       // The list sets the height; a segment stretches to it instead of
       // adding a Button's own minimum inside the list's border.
       "min-h-0 shrink-0 whitespace-nowrap",
+      // A segment squashes when pressed but never lifts out of its row (BUTTON_STILL).
+      BUTTON_STILL,
       // Drawn inside the segment: the scrolling list would clip an outer ring.
       "focus-visible:-outline-offset-2",
       // The list's 1px border sits outside the stretched segment; the hit area

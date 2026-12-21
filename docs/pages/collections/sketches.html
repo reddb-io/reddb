@@ -1,5 +1,5 @@
 <h1>Statistical sketches</h1>
-<p class="lead">A sketch summarizes many observations in bounded memory. Use one when an estimate is sufficient or you can check a possible match against the original record.</p>
+<p data-lead>A sketch summarizes many observations in bounded memory. Use one when an estimate is sufficient or you can check a possible match against the original record.</p>
 
 <h2 id="estimate">Estimate from existing records</h2>
 <p>Use approximate aggregates for distinct counts, percentiles and frequent values. Across shards, merge the underlying states. Adding distinct counts can count the same ID twice. Averaging local percentiles loses the shape of the distribution.</p>

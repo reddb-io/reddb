@@ -9,11 +9,17 @@
 //
 // What each element reads as:
 //
-//   - h1 is the title role, h2 and h3 the heading role, h4 and h5 the body
-//     role at the Brand's bold and medium weights, h6 the eyebrow role. The
-//     Theme decides the sizes, so a Marketing island reads larger with no prop.
-//   - Running copy is the body role in ink; captions, footnotes and table
-//     captions the caption role in secondary ink (`ink-muted`, never `muted`).
+//   - h1 is the title role, h2 the heading role, h3 the subheading role, h4
+//     and h5 the body role at the Brand's bold and medium weights, h6 the
+//     eyebrow role. The Theme decides the sizes, so a Marketing island reads
+//     larger and an Article island reads as a document, with no prop.
+//   - Running copy is the body role in ink; a paragraph marked `data-lead`
+//     (the one that opens a document) the lead role; captions, footnotes and
+//     table captions the caption role in secondary ink (`ink-muted`, never
+//     `muted`).
+//   - Inline code is the mono at the code role's size, never larger than the
+//     copy around it: in Article's 16px body it reads at 14px (0.875em), and in
+//     a heading it keeps the heading's size.
 //   - Links are ink with a persistent underline (WCAG 1.4.1) that
 //     thickens on hover, and draw the ink focus outline.
 //   - Lists keep visible markers at every depth (disc, circle, square;
@@ -27,7 +33,8 @@
 // (`em`), because a marker's room is a glyph width, not a Density step.
 //
 // The measure is the reading width, on DS-named container widths:
-// `prose` (65ch of the current body size, the default), `content` or `full`.
+// `prose` (the Theme's measure, `--reddb-theme-measure`: 65ch of the current
+// body size, 68ch in the Article Theme; the default), `content` or `full`.
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
@@ -48,12 +55,21 @@ const FLOW = [
   "[:where(&)_dd>*+*]:mt-[var(--reddb-spatial-gap-md)]",
 ];
 
+// Inline code's size, a relation rather than a step: the code role, never
+// larger than the copy around it (`1em` resolves where the code sits), and
+// the heading's own size inside a heading. Unregistered custom properties
+// inherit as written, so the `1em` is read at each code element.
+const CODE_SIZE = [
+  "[--reddb-prose-code-size:min(1em,var(--reddb-type-code-font-size))]",
+  "[:where(&)_:is(h1,h2,h3,h4,h5,h6)]:[--reddb-prose-code-size:1em]",
+];
+
 const HEADINGS = [
   "[:where(&)_:is(h1,h2,h3,h4,h5)]:text-foreground",
   "[:where(&)_:is(h1,h2,h3,h4,h5,h6)]:text-balance",
   "[:where(&)_h1]:text-title",
   "[:where(&)_h2]:text-heading",
-  "[:where(&)_h3]:text-heading",
+  "[:where(&)_h3]:text-subheading",
   "[:where(&)_h4]:text-body",
   "[:where(&)_h4]:font-bold",
   "[:where(&)_h5]:text-body",
@@ -79,6 +95,8 @@ const INLINE = [
   "[:where(&)_a:focus-visible]:outline-2",
   "[:where(&)_a:focus-visible]:outline-offset-2",
   "[:where(&)_a:focus-visible]:outline-focus",
+  // The paragraph that opens a document: the lead role, a step above body.
+  "[:where(&)_[data-lead]]:text-lead",
   "[:where(&)_:is(strong,b)]:font-bold",
   "[:where(&)_:is(del,s)]:text-ink-muted",
   "[:where(&)_abbr[title]]:underline",
@@ -86,6 +104,7 @@ const INLINE = [
   // Inline code and key caps: the mono family on a quiet surface, at the
   // size of the copy around them.
   "[:where(&)_code]:font-code",
+  "[:where(&)_code]:text-[length:var(--reddb-prose-code-size)]",
   "[:where(&)_code]:rounded-sm",
   "[:where(&)_code]:bg-muted",
   "[:where(&)_code]:px-[0.3em]",
@@ -205,7 +224,8 @@ const TABLES = [
 ];
 
 const MEASURE = {
-  prose: "max-w-prose",
+  // The Theme's measure; `max-w-prose`'s 65ch where no Theme is linked.
+  prose: "max-w-[var(--reddb-theme-measure,var(--reddb-container-prose))]",
   content: "max-w-content",
   full: "max-w-none",
 } as const;
@@ -214,6 +234,7 @@ export const prose = tv(
   {
     base: [
       "block min-w-0 text-body text-foreground wrap-break-word",
+      ...CODE_SIZE,
       ...FLOW,
       ...HEADINGS,
       ...INLINE,

@@ -1,5 +1,5 @@
 <h1>Queues</h1>
-<p class="lead">A queue tracks work through delivery. A worker claims a message for a limited time, performs the action and acknowledges success.</p>
+<p data-lead>A queue tracks work through delivery. A worker claims a message for a limited time, performs the action and acknowledges success.</p>
 
 <h2 id="delivery">Choose who receives a message</h2>
 <p>Choose <code>WORK</code> when workers share a backlog. Choose <code>FANOUT</code> when each consumer group needs its own progress and replay position. Use a <a href="{{page:collections/streams}}">stream</a> for history you can inspect without taking a lease.</p>

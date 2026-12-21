@@ -144,6 +144,7 @@
     "./styles.css": "./styles/all.css",
     "./styles/all.css": "./styles/all.css",
     "./styles/application.css": "./styles/application.css",
+    "./styles/article.css": "./styles/article.css",
     "./styles/base.css": "./styles/base.css",
     "./styles/marketing.css": "./styles/marketing.css"
   },

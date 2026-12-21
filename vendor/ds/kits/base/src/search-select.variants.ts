@@ -17,7 +17,7 @@ export const searchSelect = tv({
     content: "w-[max(20rem,var(--bits-popover-anchor-width))] max-w-[calc(100vw-2*var(--reddb-spatial-inset-md))] max-h-[min(70dvh,var(--bits-popover-content-available-height))] overflow-y-auto min-w-0 p-[var(--reddb-spatial-inset-sm)]",
     search: "sticky top-0 z-[var(--reddb-layer-raised)] mb-[var(--reddb-spatial-gap-sm)]",
     list: "min-w-0",
-    item: "group flex min-h-[var(--reddb-spatial-control-height-md)] cursor-default items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-body text-foreground transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] data-[highlighted]:bg-state-selected data-[selected]:font-medium data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50",
+    item: "group flex min-h-[var(--reddb-spatial-control-height-md)] cursor-default items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-body text-foreground transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach data-[highlighted]:bg-state-selected data-[selected]:font-medium data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50",
     option: "min-w-0 wrap-break-word",
     description: "block text-caption font-regular text-ink-muted group-data-[highlighted]:text-foreground",
     empty: "block px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-md)] text-body text-ink-muted",

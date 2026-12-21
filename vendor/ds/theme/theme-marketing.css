@@ -25,6 +25,7 @@
   --reddb-theme-ink-strong-dark: var(--reddb-color-neutral-0);
   --reddb-theme-ink-subtle-dark: var(--reddb-color-neutral-300);
   --reddb-theme-ink-subtle-light: var(--reddb-color-neutral-600);
+  --reddb-theme-measure: var(--reddb-container-prose);
   --reddb-theme-muted-dark: color-mix(in srgb, var(--reddb-color-neutral-50) 8%, transparent);
   --reddb-theme-navigation-surface-dark: color-mix(in srgb, var(--reddb-color-brand-primary) 8%, var(--reddb-color-neutral-950));
   --reddb-theme-navigation-surface-light: color-mix(in srgb, var(--reddb-color-brand-primary) 3%, var(--reddb-color-paper));
@@ -47,6 +48,13 @@
   --reddb-theme-type-heading-font-weight: var(--reddb-font-weight-medium);
   --reddb-theme-type-heading-glyph-size: var(--reddb-spacing-6);
   --reddb-theme-type-heading-letter-spacing: var(--reddb-letter-spacing-normal);
+  --reddb-theme-type-lead-font-size: var(--reddb-font-size-lg);
+  --reddb-theme-type-lead-glyph-size: var(--reddb-spacing-5);
+  --reddb-theme-type-lead-line-height: var(--reddb-line-height-relaxed);
+  --reddb-theme-type-subheading-font-size: var(--reddb-font-size-2xl);
+  --reddb-theme-type-subheading-font-weight: var(--reddb-font-weight-medium);
+  --reddb-theme-type-subheading-glyph-size: var(--reddb-spacing-6);
+  --reddb-theme-type-subheading-letter-spacing: var(--reddb-letter-spacing-normal);
   --reddb-theme-type-title-font-size: var(--reddb-fluid-text-3xl-5xl);
   --reddb-theme-type-title-line-height: var(--reddb-line-height-tight);
 }

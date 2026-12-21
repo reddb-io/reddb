@@ -1,7 +1,12 @@
 <h1>Engine</h1>
-<p class="lead">A query describes a result. The engine decides which records or edges to visit to produce it. Start with a directed path and follow that decision from input to returned rows.</p>
+<p data-lead>A query describes a result. The engine decides which records or edges to visit to produce it. Start with a directed path and follow that decision from input to returned rows.</p>
 <h2 id="paths">How the engine selects a path</h2>
-<p>In the browser route lab, the native engine builds outgoing adjacency from the eligible graph edges. <strong>BFS minimizes the number of edges.</strong> From Lisbon it can reach Fiumicino in one leg. <strong>Dijkstra minimizes total weight.</strong> With either Rome airport eligible, it can choose two legs through Madrid to Ciampino for €95 instead of the €160 direct flight.</p>
+<p>For each vertex, the engine follows outgoing edges that match the query. The best path depends on what you want to minimize.</p>
+<h3 id="fewest-hops">Fewest hops</h3>
+<p>Breadth-first search (BFS) visits vertices one hop at a time. In the route lab, the direct flight from Lisbon to Fiumicino wins because it takes just one leg.</p>
+<h3 id="lowest-cost">Lowest total cost</h3>
+<p>Dijkstra’s algorithm adds the weights along each path. With fares as weights and either Rome airport allowed, two flights through Madrid to Ciampino cost €95. The direct flight costs €160.</p>
+<h3 id="selected-edges">Which edges did the engine use?</h3>
 <p>The search records the predecessor edge and reconstructs the selected path. Two edges can join the same airports. The returned <code>edge_rid</code> identifies the specific flight selected. Equal-cost paths can yield different edge sequences. <a href="{{page:directed-path-edges}}#execution">Read the execution order and slicing contract</a>.</p>
 <aside data-note="success" title="Try changing the destination"><p>In the <a href="{{page:route-selection}}#experiment">four-airport lab</a>, allow only FCO. Predict whether the route through Madrid still qualifies, then inspect the returned endpoint in the Explorer.</p></aside>
 <h2 id="indexes">Graph algorithms and vector indexes</h2>

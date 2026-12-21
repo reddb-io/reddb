@@ -22,7 +22,7 @@ body {
   --line: var(--reddb-color-elevation-base-border);
   --page: var(--reddb-color-elevation-base-surface);
   --subtle: var(--reddb-color-elevation-sunken-surface);
-  margin: 0; color: var(--ink); background: var(--page); font: 1rem/1.55 var(--reddb-font-family-sans); }
+  margin: 0; color: var(--ink); background: var(--page); font-family: var(--reddb-font-family-sans); }
 body[data-color-scheme="dark"] { color-scheme: dark; --accent: var(--reddb-color-red-300); }
 :where(a) { color: inherit; text-underline-offset: .2em; }
 :where(a[class]) { text-decoration: none; border: 0 solid; }
@@ -61,7 +61,7 @@ div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content
 .nav-group a[aria-current] { color: var(--accent); background: var(--reddb-color-state-selected); font-weight: 600; }
 .reader.guide { --sidebar: 16rem; }
 main { grid-column: 3; min-width: 0; }
-.reading { max-width: 52rem; margin: 0 auto; padding: var(--reddb-spatial-inset-lg) clamp(1.25rem, 3.5vw, var(--reddb-spatial-section-inset)) 2rem; }
+.reading { padding: var(--reddb-spatial-inset-lg) clamp(1.25rem, 3.5vw, var(--reddb-spatial-section-inset)) 2rem; }
 .reader-pair + .reader-pair { margin-top: var(--reddb-spatial-layout-gap-md); }
 .reading .example { margin-block: var(--reddb-spatial-inset-md); }
 .reading [data-breadcrumbs] { margin-bottom: var(--reddb-spatial-layout-gap-md); }
@@ -69,7 +69,7 @@ article { overflow-wrap: anywhere; }
 .moved-section:not(:target) { display: none; }
 .moved-section:target { scroll-margin-top: 1rem; }
 :where(h1, h2, h3, p, figure, pre) { margin: 0; }
-.reader-pair:has(.type-index) > .reader-prose { grid-column: 1 / -1; max-width: none; }
+.reader-pair:has(.type-index) > .reader-prose { grid-column: 1 / -1; }
 .type-index { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr)); gap: var(--reddb-spatial-layout-gap-md); }
 .type-index h3 { margin-top: 0; }
 .type-index ul { list-style: none; padding: 0; margin: 0; }
@@ -106,7 +106,9 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
   .reader-examples:has(> aside:last-child) { margin-block-end: var(--reddb-spatial-layout-gap-sm); }
 }
 @container (min-width: 49rem) {
-  .reading { display: grid; --tracks: minmax(0, 1fr) minmax(16rem, 38%); --gutter: clamp(1rem, 2.5cqi, 3rem); grid-template-columns: var(--tracks); column-gap: var(--gutter); max-width: none; padding-inline: clamp(1.25rem, 2.5vw, 3rem); }
+  .reading { display: grid; --tracks: minmax(0, 1fr) minmax(16rem, 38%); --gutter: clamp(1rem, 2.5cqi, 3rem); grid-template-columns: var(--tracks); column-gap: var(--gutter); padding-inline: clamp(1.25rem, 2.5vw, 3rem); }
+  /* Let prose take its full measure when the companion column only holds notes. */
+  .reading:not(:has(.reader-examples > :not([data-callout]))) { --tracks: minmax(0, var(--reddb-container-reading)) minmax(16rem, 1fr); }
   .reading > [data-breadcrumbs] { grid-area: 1 / 1; }
   .reading > article { grid-area: 2 / 1 / 3 / -1; min-width: 0; }
   .reading > footer { grid-column: 1 / -1; }
@@ -116,7 +118,6 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
   .reader-examples { align-self: start; border-inline-start: 1px solid var(--line); padding-inline-start: 1rem; }
   body:has([data-explore][aria-expanded="true"]) :is(.reader-examples, .article-toc) { visibility: hidden; }
 }
-.menu-closed .reading { max-width: none; }
 @media (max-width: 48rem) {
   :root { --bar: 0px; --dock: calc(3.55rem + env(safe-area-inset-bottom)); }
   .topbar { grid-template-columns: 1fr auto auto; padding: 0 .6rem; }

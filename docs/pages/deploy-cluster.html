@@ -1,5 +1,5 @@
 <h1>Cluster</h1>
-<p class="lead">A cluster distributes ownership across members. Where a primary and its read replicas serve copies of one dataset, a cluster can place different ranges of the same collection on different members.</p>
+<p data-lead>A cluster distributes ownership across members. Where a primary and its read replicas serve copies of one dataset, a cluster can place different ranges of the same collection on different members.</p>
 <h2 id="ownership">How a write finds its owner</h2>
 <p>The shard key maps a record to a range. The ownership catalog names that range’s writer and records an ownership epoch. A client or router can have an old placement cached after a move. Checking the epoch at the owner prevents a stale route from authorizing a write. Replicas of a range can provide read or recovery capacity.</p>
 <p>For example, two airport records may map to different owners. An operation confined to one range has one write owner. A query spanning ranges also needs routing, coordination and a plan for combining results. Check the operation and driver you intend to use before relying on cross-range transactions or transparent retries. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/architecture/cluster-sharding.md">Range ownership and cross-range contracts</a>.</p>

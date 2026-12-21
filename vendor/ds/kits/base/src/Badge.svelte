@@ -19,6 +19,7 @@
   import type { Tone } from "./tone";
   import { getQuietDefaults } from "./quiet-defaults";
   import { isQuiet, badgeDefaultVariant, badgeIsTag } from "./core/quiet-defaults";
+  import { jumpOnChange } from "./core/flourish";
 
   interface Props extends Omit<HTMLAttributes<HTMLSpanElement>, "class"> {
     /** Status text; required so colour can never be the whole message. */
@@ -50,9 +51,13 @@
   const quietRegion = getQuietDefaults();
   const variant = $derived(ownVariant ?? badgeDefaultVariant(isQuiet(quietRegion), tone, series));
   const tag = $derived(badgeIsTag(isQuiet(quietRegion), mono, size));
+  // A count or label that changes after mount pops the box at expressive and playful.
+  let element = $state<HTMLSpanElement>();
+  $effect(() => (element ? jumpOnChange(element) : undefined));
 </script>
 
 <span
+  bind:this={element}
   {...rest}
   class={badge({ tone, variant, size, series, mono, tag, class: className })}
   data-badge

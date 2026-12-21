@@ -5,7 +5,8 @@ import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
  * A long-form reading surface.
  *
  * The article owns its section inset and the layout rhythm between its parts;
- * its title and description are the Theme's title and body roles, its
+ * its title and description are the Theme's title and lead roles (Marketing's
+ * lead is its body; Article's a step above its body), its
  * metadata and kickers the eyebrow role, so the Marketing Theme's scale sets
  * the hierarchy instead of overrides reaching into another component.
  * Its body composes the Base Prose, so a document reads the same here as
@@ -24,7 +25,8 @@ export const editorialArticle = tv({
     meta: "m-0 font-code text-eyebrow uppercase text-ink-muted",
     heading: "mt-[var(--reddb-spatial-layout-gap-md)] flex flex-col gap-[var(--reddb-spatial-layout-gap-sm)]",
     title: "m-0 max-w-[16ch]",
-    description: "m-0 max-w-prose",
+    // The Theme's reading measure: 65ch, 68ch in the Article Theme.
+    description: "m-0 max-w-[var(--reddb-theme-measure,var(--reddb-container-prose))] text-lead",
     // The body is the Base Prose: element styling, rhythm and the reading
     // measure are its own. The article adds only its vertical inset and the
     // frame its figures give a BackgroundImage.

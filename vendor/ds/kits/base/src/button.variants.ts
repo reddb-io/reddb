@@ -95,7 +95,7 @@ export const button = tv({
     // Tactile geometric response: animates transform & shadow on the
     // compositor without ever interpolating colours, preserving AA contrast on
     // immediate state and Color Scheme switches.
-    "transition-[transform,translate,scale,box-shadow] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)]",
+    "transition-[transform,translate,scale,box-shadow] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] reddb-lift-reach active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach",
     // No colour transition (quiet-control.variants.ts): states and a Color
     // Scheme switch land at full contrast at once.
     // One ink focus ring for every variant and tone: 2px, offset
@@ -206,6 +206,16 @@ export const button = tv({
 }, typeRoleMerge);
 
 /**
+ * Merged over a Button that is a tab, a menu, nav or rail item, or a segment:
+ * it stays where it is under a pointer, so a row of them never jumps away
+ * from the one being reached for. It still squashes when pressed, and keeps
+ * the press's hit reach. Only Buttons, IconButtons and interactive Cards lift.
+ * `reddb-lift-none` displaces `reddb-lift-reach` in the shared merger
+ * (type-roles.ts), so the still control gets no hover hit area below it.
+ */
+export const BUTTON_STILL = "hover:translate-none reddb-lift-none";
+
+/**
  * The loading indicator, inheriting the Button variant's current colour. It
  * sits beside the label, so it takes the label's glyph size, the
  * size a leading `Icon size="text"` takes: the two match at every Density
@@ -225,14 +235,14 @@ export const buttonSpinner = tv({
 
 /**
  * The check a `done` Button leads with, in the spinner's or icon's place. It
- * pops in on the motion level's settle spring, overshooting a little at
+ * pops in place on the motion level's pop spring, bouncing visibly at
  * expressive and playful, while its stroke draws from the corner. Calm and
  * reduced motion settle in 0ms, so the check simply appears.
  */
 export const buttonDone = tv({
   base: [
     "size-[var(--reddb-glyph-size)] shrink-0",
-    "motion-safe:animate-[reddb-pop_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_var(--reddb-motion-settle)_both,reddb-check-draw_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_ease-out_both]",
+    "motion-safe:animate-[reddb-pop_calc(var(--reddb-motion-pop-duration)*var(--reddb-motion-tempo,1))_var(--reddb-motion-pop)_both,reddb-check-draw_calc(var(--reddb-motion-pop-duration)*var(--reddb-motion-tempo,1))_ease-out_both]",
   ].join(" "),
 });
 

@@ -8,7 +8,7 @@ The reader, landing page and browser playground share the [Svelte kits](../vendo
 
 Use Comfortable density and Expressive motion for the public site. The console, explorer and REST tool use Tactile motion. The console and explorer default to Tiny density. The kit honors reduced motion. Only reader pages include the Developer Console and Explore data action.
 
-The article pattern uses `Prose` at its default reading width inside a semantic `article`. We use the Marketing theme for reading and Application for navigation and example columns. It has no separate `data-theme="article"` selector. Leave headings unstyled in source. The [editorial renderer](../packages/browser-example/src/DocsEditorial.svelte) gives direct `h3` subheads the bold body role because the standard prose recipe gives both `h2` and `h3` the heading role.
+The reader uses `<article data-theme="article">` and the [editorial renderer](../packages/browser-example/src/DocsEditorial.svelte) uses `Prose` at its default measure. Mark an introductory paragraph with `<p data-lead>` and leave headings unstyled. Article sets the type hierarchy, inline code size and reading width. Keep Marketing on the landing page and Application on navigation and examples.
 
 Keep page layout in the site styles. The reader owns the two columns, the sticky contents list, the no-script navigation and the width of the explorer drawer. LayerChart draws inside a shadow root, so the explorer supplies the missing path and axis styles there. Use kit props and snippets for controls. Avoid styling child elements inside a component or observing its DOM.
 

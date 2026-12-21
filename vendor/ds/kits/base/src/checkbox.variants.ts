@@ -54,9 +54,9 @@ export const checkbox = tv({
     box: [
       choiceBox,
       "rounded-sm peer-indeterminate:border-primary peer-indeterminate:bg-primary",
-      // Checked, the box pops (1.06 at tactile) and settles on the level's
-      // spring. Filling backwards only, so a later press still compresses it.
-      "peer-checked:animate-[reddb-check-pop_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_var(--reddb-motion-settle)_backwards]",
+      // Checked, the box pops (1.072 at tactile) and settles in place on the
+      // level's pop spring. Filling backwards only, so a later press still compresses it.
+      "peer-checked:animate-[reddb-check-pop_calc(var(--reddb-motion-pop-duration)*var(--reddb-motion-tempo,1))_var(--reddb-motion-pop)_backwards]",
       "motion-reduce:peer-checked:animate-none",
     ].join(" "),
     // A short and a long stroke at right angles, turned 45°: the box's centre
@@ -68,7 +68,8 @@ export const checkbox = tv({
       // settle time instead of popping; calm and reduced motion show it at once.
       "peer-checked:animate-[reddb-check-draw_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_cubic-bezier(0.16,1,0.3,1)_both]",
       "motion-reduce:peer-checked:animate-none",
-      "transition-[transform,scale,opacity] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)]",
+      // The mark scales in place, on the pop spring.
+      "transition-[transform,scale,opacity] duration-[calc(var(--reddb-motion-pop-duration)*var(--reddb-motion-tempo,1))] ease-[var(--reddb-motion-pop)]",
       "aspect-[1/2] w-[calc(var(--reddb-spatial-icon-size-md)*0.3)]",
       "-translate-y-[calc(var(--reddb-spatial-icon-size-md)*0.1)] rotate-45",
       "border-r-2 border-b-2 border-on-primary",

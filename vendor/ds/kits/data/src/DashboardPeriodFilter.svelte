@@ -118,7 +118,7 @@
                     <Tooltip label={`${shortcut.code} · ${shortcut.label}`} content={shortcut.label} class={styles.quick()} aria-pressed={value === shortcut.key} onclick={() => commit(shortcut.key)}>{shortcut.code}</Tooltip>
                   {/each}
                 {/if}
-                {#if shortcuts.extra.length}<Button size="sm" variant="ghost" aria-label="More periods" aria-expanded={more} onclick={() => more = !more}>{more ? "−" : "+"}</Button>{/if}
+                {#if shortcuts.extra.length}<Button size="sm" variant="ghost" class={styles.more()} aria-label="More periods" aria-expanded={more} onclick={() => more = !more}>{more ? "−" : "+"}</Button>{/if}
               </ControlGroup>
             {/if}
           </div>

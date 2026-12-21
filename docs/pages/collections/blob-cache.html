@@ -1,5 +1,5 @@
 <h1>Blob Cache</h1>
-<p class="lead">The Blob Cache stores reusable bytes by namespace and key. Use it to avoid repeating a query or rebuilding a response.</p>
+<p data-lead>The Blob Cache stores reusable bytes by namespace and key. Use it to avoid repeating a query or rebuilding a response.</p>
 
 <h2 id="source">Keep the source records</h2>
 <p>The cache is a service outside <code>red.collections</code>. Keep the underlying data in a collection so the application can regenerate the response on a miss. Use a <a href="{{page:collections/key-value}}">key–value collection</a> if the value itself is the record you need to keep.</p>

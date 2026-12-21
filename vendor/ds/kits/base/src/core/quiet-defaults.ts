@@ -12,7 +12,7 @@
 // component resolves its unset emphasis from that.
 
 /** The `data-theme` values a region can set. */
-export const REGION_THEMES = ["application", "marketing"] as const;
+export const REGION_THEMES = ["application", "marketing", "article"] as const;
 export type RegionTheme = (typeof REGION_THEMES)[number];
 
 /** The `data-density` values a region can set. */

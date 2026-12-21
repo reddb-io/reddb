@@ -1,5 +1,5 @@
 <h1>Embedded</h1>
-<p class="lead">In embedded mode the application owns the database. It opens the engine, issues queries and closes it. There is no network address to provision for another application.</p>
+<p data-lead>In embedded mode the application owns the database. It opens the engine, issues queries and closes it. There is no network address to provision for another application.</p>
 <h2 id="memory-or-file">Choose memory or a file</h2>
 <p>Use <code>memory://</code> for a test or a disposable prototype. Its data lasts for that database instance. Use a <code>file:///</code> URI with an absolute path when records must survive application restarts. Give the application a writable directory, keep the database and its recovery files together and reopen the <strong data-emphasis="underline">same path</strong>.</p>
 <h2 id="rust">Open an embedded database in Rust</h2>

@@ -1,5 +1,5 @@
 // Tabs' token-only appearance seam; Bits UI owns selection and roving focus.
-import type { ButtonSize } from "./button.variants";
+import { BUTTON_STILL, type ButtonSize } from "./button.variants";
 import { tabsSpec } from "./tabs.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
@@ -33,7 +33,9 @@ export const tabs = tv({
     // selecting a tab moves nothing.
     trigger: [
       "-mb-px shrink-0 rounded-b-none border-0 border-b-2 border-transparent",
-      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)]",
+      // A tab squashes when pressed but never lifts: a lifted tab jumped away
+      // from the pointer reaching for it.
+      `transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach ${BUTTON_STILL}`,
       "data-[state=active]:border-foreground data-[state=active]:bg-state-selected",
       "data-[state=active]:font-medium data-[state=active]:text-foreground",
       // An inactive label is regular weight, as in GPUI: Button's own medium

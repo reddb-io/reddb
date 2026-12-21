@@ -10,7 +10,7 @@ export const entityJourney = tv(
       // too little width to keep a word whole.
       stage:
         "min-w-0 @lg/entity-journey:row-span-5 @lg/entity-journey:grid @lg/entity-journey:grid-rows-subgrid",
-      item: "flex h-full w-full min-w-0 items-start @lg/entity-journey:row-span-5 @lg/entity-journey:grid @lg/entity-journey:grid-cols-[minmax(0,1fr)] @lg/entity-journey:grid-rows-subgrid gap-[var(--reddb-spatial-gap-sm)] rounded-[var(--reddb-radius-md)] border border-transparent p-[var(--reddb-spatial-inset-sm)] text-start transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] aria-pressed:border-foreground aria-pressed:bg-state-selected",
+      item: "flex h-full w-full min-w-0 items-start @lg/entity-journey:row-span-5 @lg/entity-journey:grid @lg/entity-journey:grid-cols-[minmax(0,1fr)] @lg/entity-journey:grid-rows-subgrid gap-[var(--reddb-spatial-gap-sm)] rounded-[var(--reddb-radius-md)] border border-transparent p-[var(--reddb-spatial-inset-sm)] text-start transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] reddb-press-reach aria-pressed:border-foreground aria-pressed:bg-state-selected",
       marker:
         "flex size-[var(--reddb-spatial-control-height-sm)] shrink-0 items-center justify-center rounded-full border border-control-edge text-caption numeric",
       body: "grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] @lg/entity-journey:col-start-1 @lg/entity-journey:row-span-4 @lg/entity-journey:grid-rows-subgrid gap-[var(--reddb-spatial-gap-sm)] wrap-break-word",

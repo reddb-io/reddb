@@ -3,6 +3,7 @@
   import { enabledChoiceValue } from "./core/choices";
   import { tabsIndicator } from "./core/tabs-indicator";
   import { tabsPanelMotion } from "./core/tabs-panel-motion";
+  import { blinkOnSelect } from "./core/flourish";
   import type { TabsContract } from "./core/contracts/tabs";
   import { tick, type Snippet } from "svelte";
   import { Tabs as Bits } from "bits-ui";
@@ -102,9 +103,12 @@
         (panel) => panel.dataset.tabsOwner === ownerId && panel.dataset.tabValue === tab.dataset.value,
       ),
     );
+    // A tab the user picks blinks once at expressive and playful.
+    const stopBlink = blinkOnSelect(list, '[role="tab"][aria-selected="true"]');
     return () => {
       stopEdge();
       stopPanel();
+      stopBlink();
     };
   });
 

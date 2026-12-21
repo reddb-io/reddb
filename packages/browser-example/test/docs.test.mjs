@@ -2051,6 +2051,40 @@ test('native sidebar groups the current page and the links within a guide', asyn
   } finally { await page.close() }
 })
 
+test('Article sets the Engine reading scale and measure in both color schemes', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  try {
+    await page.goto(url + 'engine/')
+    const preferences = page.getByRole('button', { name: 'Quick preferences' })
+    await preferences.waitFor()
+    for (const scheme of ['Light', 'Dark']) {
+      await preferences.click()
+      await page.getByRole('dialog', { name: 'Quick preferences' }).getByText(scheme, { exact: true }).click()
+      await page.keyboard.press('Escape')
+      assert.equal(await page.locator('body').getAttribute('data-color-scheme'), scheme.toLowerCase())
+      const metrics = await page.locator('article[data-theme="article"]').evaluate(async article => {
+        await document.fonts.ready
+        const type = selector => {
+          const style = getComputedStyle(article.querySelector('.reader-prose ' + selector))
+          return [parseFloat(style.fontSize), Math.round(parseFloat(style.lineHeight))]
+        }
+        const prose = article.querySelector('.reader-prose')
+        const style = getComputedStyle(prose)
+        return {
+          title: type('h1'), lead: type('[data-lead]'), heading: type('h2'), subheading: type('h3'),
+          body: type('p:not([data-lead])'), code: type('p code')[0],
+          measure: style.getPropertyValue('--reddb-theme-measure').trim(),
+          fullWidth: Math.abs(prose.getBoundingClientRect().width - parseFloat(style.maxWidth)) < 1,
+        }
+      })
+      assert.deepEqual(metrics, {
+        title: [30, 38], lead: [18, 27], heading: [20, 25], subheading: [18, 23],
+        body: [16, 26], code: 14, measure: '68ch', fullWidth: true,
+      }, scheme)
+    }
+  } finally { await page.close() }
+})
+
 test('reader uses the native panel disclosure, resize keys and quick preferences', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   try {
@@ -2062,7 +2096,7 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
     assert.equal(await trail.getByRole('button').count(), 0)
     const panel = page.locator('[data-sidebar-dock]')
     const rail = page.locator('[data-sidebar-rail]')
-    assert.equal(await page.locator('article').getAttribute('data-theme'), 'marketing')
+    assert.equal(await page.locator('article').getAttribute('data-theme'), 'article')
     assert.equal(await page.locator('.reader-prose').first().getAttribute('data-prose-measure'), 'prose')
     await page.evaluate(() => document.fonts.ready)
     const initialRail = await rail.boundingBox()

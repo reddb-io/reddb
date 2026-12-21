@@ -350,6 +350,14 @@
   --text-label--font-weight: var(--reddb-type-label-font-weight);
   --text-label--letter-spacing: var(--reddb-type-label-letter-spacing);
   --text-label--line-height: var(--reddb-type-label-line-height);
+  --text-lead: var(--reddb-type-lead-font-size);
+  --text-lead--font-weight: var(--reddb-type-lead-font-weight);
+  --text-lead--letter-spacing: var(--reddb-type-lead-letter-spacing);
+  --text-lead--line-height: var(--reddb-type-lead-line-height);
+  --text-subheading: var(--reddb-type-subheading-font-size);
+  --text-subheading--font-weight: var(--reddb-type-subheading-font-weight);
+  --text-subheading--letter-spacing: var(--reddb-type-subheading-letter-spacing);
+  --text-subheading--line-height: var(--reddb-type-subheading-line-height);
   --text-tag: var(--reddb-type-tag-font-size);
   --text-tag--font-weight: var(--reddb-type-tag-font-weight);
   --text-tag--letter-spacing: var(--reddb-type-tag-letter-spacing);

@@ -15,8 +15,7 @@
 
 <!-- Only checked-in guide content reaches this build-time renderer. -->
 {#if kind === 'prose'}
-  <!-- Prose gives h2 and h3 the same role. Keep the authored subhead one step below the section. -->
-  <Prose class="reader-prose [&>h3]:text-body [&>h3]:font-bold">{@html html}</Prose>
+  <Prose class="reader-prose">{@html html}</Prose>
 {:else if kind === 'code'}
   <CodeBlock code={html} data-language={language} grammar={language === 'sql' ? sqlGrammar : undefined} toolbar={false} />
 {:else if kind === 'callout'}
