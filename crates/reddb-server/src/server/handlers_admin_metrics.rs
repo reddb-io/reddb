@@ -1626,6 +1626,209 @@ impl RedDBServer {
         // Live hardware resource-saturation and primary projection efficiency.
         crate::server::resource_metrics::render_resource_metrics(&mut body, &self.runtime);
 
+        // Cluster routing, direct document partial-agg, hypertable block pruning /
+        // projection cache, and covering B-Tree subtree summary telemetry (`B-113`).
+        {
+            let (local_handled, forwarded_requests, doc_direct_partial_agg_legs) = self
+                .runtime
+                .cluster_coordinator()
+                .map(|coord| {
+                    (
+                        coord.local_handled_total(),
+                        coord.forwarded_requests_total(),
+                        coord.document_direct_partial_agg_legs_total(),
+                    )
+                })
+                .unwrap_or((0, 0, 0));
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_cluster_local_handled_total Direct client-ingress cluster requests handled locally by the range owner."
+            );
+            let _ = writeln!(body, "# TYPE reddb_cluster_local_handled_total counter");
+            let _ = writeln!(body, "reddb_cluster_local_handled_total {local_handled}");
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_cluster_forwarded_requests_total Cluster requests forwarded over RPC to a remote range owner."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_cluster_forwarded_requests_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_cluster_forwarded_requests_total {forwarded_requests}"
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_document_direct_partial_agg_legs_total Local/owner document partial-aggregation legs served via zero-copy borrowed RDOC fast path."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_document_direct_partial_agg_legs_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_document_direct_partial_agg_legs_total {doc_direct_partial_agg_legs}"
+            );
+
+            let (
+                ht_zone_blocks_total,
+                ht_zone_blocks_candidate_total,
+                ht_projection_hits,
+                ht_projection_rebuilds,
+            ) = self.runtime.hypertable_metrics_counters();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_hypertable_zone_blocks_total Total physical time blocks evaluated by hypertable zone-map pruning."
+            );
+            let _ = writeln!(body, "# TYPE reddb_hypertable_zone_blocks_total counter");
+            let _ = writeln!(
+                body,
+                "reddb_hypertable_zone_blocks_total {ht_zone_blocks_total}"
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_hypertable_zone_blocks_candidate_total Surviving candidate physical blocks scanned after hypertable zone-map pruning."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_hypertable_zone_blocks_candidate_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_hypertable_zone_blocks_candidate_total {ht_zone_blocks_candidate_total}"
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_hypertable_projection_hits_total Hypertable SQL projection and block-fence cache hits."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_hypertable_projection_hits_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_hypertable_projection_hits_total {ht_projection_hits}"
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_hypertable_projection_rebuilds_total Hypertable SQL projection and block-fence builds/rebuilds."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_hypertable_projection_rebuilds_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_hypertable_projection_rebuilds_total {ht_projection_rebuilds}"
+            );
+
+            let subtree = self.runtime.paged_btree_subtree_summary_stats();
+            let _ = writeln!(
+                body,
+                "# HELP reddb_btree_subtree_summary_hits_total Covering B-Tree subtree summary fast-path hits."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_btree_subtree_summary_hits_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_btree_subtree_summary_hits_total {}",
+                subtree.hits
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_btree_subtree_summary_grouped_hits_total Grouped covering B-Tree subtree summary hits."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_btree_subtree_summary_grouped_hits_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_btree_subtree_summary_grouped_hits_total {}",
+                subtree.grouped_hits
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_btree_subtree_summary_prefix_range_hits_total Prefix-range covering B-Tree subtree summary hits."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_btree_subtree_summary_prefix_range_hits_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_btree_subtree_summary_prefix_range_hits_total {}",
+                subtree.prefix_range_hits
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_btree_subtree_summary_interior_leaves_skipped_total Interior B-Tree leaves bypassed via subtree summaries."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_btree_subtree_summary_interior_leaves_skipped_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_btree_subtree_summary_interior_leaves_skipped_total {}",
+                subtree.interior_leaves_skipped
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_btree_subtree_summary_boundary_leaves_visited_total Boundary B-Tree leaves scanned during subtree summary evaluation."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_btree_subtree_summary_boundary_leaves_visited_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_btree_subtree_summary_boundary_leaves_visited_total {}",
+                subtree.boundary_leaves_visited
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_btree_subtree_summary_repaired_rows_total Overlay rows repaired on top of B-Tree subtree summaries."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_btree_subtree_summary_repaired_rows_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_btree_subtree_summary_repaired_rows_total {}",
+                subtree.repaired_rows
+            );
+
+            let _ = writeln!(
+                body,
+                "# HELP reddb_btree_subtree_summary_fallbacks_total Total covering B-Tree subtree summary fallbacks across all reasons."
+            );
+            let _ = writeln!(
+                body,
+                "# TYPE reddb_btree_subtree_summary_fallbacks_total counter"
+            );
+            let _ = writeln!(
+                body,
+                "reddb_btree_subtree_summary_fallbacks_total {}",
+                subtree.total_fallbacks()
+            );
+        }
+
         HttpResponse {
             status: 200,
             content_type: "text/plain; version=0.0.4",

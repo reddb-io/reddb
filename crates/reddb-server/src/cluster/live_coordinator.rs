@@ -2544,6 +2544,12 @@ pub struct LiveClusterCoordinator {
     /// Number of local/owner partial-aggregation legs served by the zero-copy
     /// borrowed `RDOC` document fast path (`B-81c`, both resident and paged).
     document_direct_partial_agg_legs_total: AtomicU64,
+    /// Number of direct client-ingress routed cluster requests (`incoming_hops == 0`)
+    /// executed directly on this node as the local range owner (`B-113`).
+    local_handled_requests_total: AtomicU64,
+    /// Number of cluster requests forwarded over RPC from this node to a remote
+    /// range owner (`B-113`).
+    forwarded_requests_total: AtomicU64,
     /// Strictly shadow-only cluster per-owner Bloom routing mask mode (`0 = off`,
     /// `1 = shadow`; default OFF; zero pruning in any mode, `B-84d`).
     cluster_bloom_shadow_mode: std::sync::atomic::AtomicU8,
@@ -2678,6 +2684,8 @@ impl LiveClusterCoordinator {
             mirror_frame_share_cache: Arc::new(MirrorFrameShareCache::new()),
             distributed_agg_prune_metrics: DistributedAggPruneMetrics::default(),
             document_direct_partial_agg_legs_total: AtomicU64::new(0),
+            local_handled_requests_total: AtomicU64::new(0),
+            forwarded_requests_total: AtomicU64::new(0),
             cluster_bloom_shadow_mode: std::sync::atomic::AtomicU8::new(
                 ClusterBloomShadowMode::Off.as_u8(),
             ),
@@ -3135,6 +3143,14 @@ impl LiveClusterCoordinator {
     pub fn document_direct_partial_agg_legs_total(&self) -> u64 {
         self.document_direct_partial_agg_legs_total
             .load(Ordering::Relaxed)
+    }
+
+    pub fn local_handled_total(&self) -> u64 {
+        self.local_handled_requests_total.load(Ordering::Relaxed)
+    }
+
+    pub fn forwarded_requests_total(&self) -> u64 {
+        self.forwarded_requests_total.load(Ordering::Relaxed)
     }
 
     pub fn cluster_bloom_shadow_mode(&self) -> ClusterBloomShadowMode {
@@ -8204,7 +8220,7 @@ impl LiveClusterCoordinator {
 
                     let step = match decision {
                         RouteDecision::Local { range_id, epoch } => {
-                            if is_eligible_single_key_read {
+                            let res = if is_eligible_single_key_read {
                                 if !self.read_coalescer.local_coalescing_enabled() {
                                     // B-66: execute cheap local eligible reads directly,
                                     // preserving 100% of owner/epoch/generation/MVCC/RLS
@@ -8274,7 +8290,12 @@ impl LiveClusterCoordinator {
                                     requested_commit_policy,
                                 )
                                 .map(Some)
+                            };
+                            if res.is_ok() && incoming_hops == 0 && !local_only {
+                                self.local_handled_requests_total
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
+                            res
                         }
                         RouteDecision::Forward { ref hint } => {
                             let forwarded = if is_eligible_single_key_read {
@@ -8489,6 +8510,10 @@ impl LiveClusterCoordinator {
                             true,
                             requested_commit_policy,
                         )?;
+                        if incoming_hops == 0 && !local_only {
+                            self.local_handled_requests_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         return Ok(Some(res));
                     }
                     let routed = RoutedRequest::new(
@@ -9515,6 +9540,8 @@ impl LiveClusterCoordinator {
                     principal: String::new(),
                     tenant: String::new(),
                 };
+                self.forwarded_requests_total
+                    .fetch_add(1, Ordering::Relaxed);
                 self.block_on_cluster(async {
                     let rpc = self.supervisor.forward_query_with_stage(
                         &owner_peer.grpc_addr,
@@ -12406,6 +12433,9 @@ impl LiveClusterCoordinator {
                     let peer = coord.peer_info(&owner_id).ok_or_else(|| {
                         RedDBError::Internal(format!("unknown cluster peer `{owner_id}`"))
                     })?;
+                    coord
+                        .forwarded_requests_total
+                        .fetch_add(1, Ordering::Relaxed);
                     let reply = coord
                         .supervisor
                         .send_forward_bulk_insert_rpc(
@@ -12798,6 +12828,8 @@ impl LiveClusterCoordinator {
                 hop: 1,
                 ..Default::default()
             };
+            self.forwarded_requests_total
+                .fetch_add(1, Ordering::Relaxed);
             let reply = self
                 .block_on_cluster(self.supervisor.send_forward_bulk_insert_rpc(
                     &peer.grpc_addr,
@@ -12816,20 +12848,33 @@ impl LiveClusterCoordinator {
         let policy =
             runtime.validated_request_commit_policy(Some(self.config.default_commit_policy))?;
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-        self.execute_local_range_write(&id, &key, range_id, epoch, Some(policy), timeout, || {
-            // Use exactly the IDs returned by this WAL batch. A CDC poll can include
-            // concurrent writers or truncate a large Prometheus request.
-            let ids = runtime.insert_cluster_metrics(collection, write)?;
-            let count = ids.len() as u64;
-            let changes = ids.into_iter().map(|id| {
-                (
-                    ChangeOperation::Insert,
-                    id.raw(),
-                    RANGE_METRICS_KIND.to_string(),
-                )
-            });
-            Ok((count, count, changes))
-        })
+        let res = self.execute_local_range_write(
+            &id,
+            &key,
+            range_id,
+            epoch,
+            Some(policy),
+            timeout,
+            || {
+                // Use exactly the IDs returned by this WAL batch. A CDC poll can include
+                // concurrent writers or truncate a large Prometheus request.
+                let ids = runtime.insert_cluster_metrics(collection, write)?;
+                let count = ids.len() as u64;
+                let changes = ids.into_iter().map(|id| {
+                    (
+                        ChangeOperation::Insert,
+                        id.raw(),
+                        RANGE_METRICS_KIND.to_string(),
+                    )
+                });
+                Ok((count, count, changes))
+            },
+        );
+        if res.is_ok() && !forwarded {
+            self.local_handled_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        res
     }
 
     /// Handle inbound `RedDbSupervisor::ForwardBulkInsert` RPC.
@@ -36055,6 +36100,345 @@ mod tests {
             })
             .await
             .expect("join b104b");
+
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn b113_prometheus_metrics_exposes_cluster_routing_and_direct_doc_agg() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+        use crate::server::RedDBServer;
+        use reddb_types::Value;
+
+        fn scrape_metric(rt: &RedDBRuntime, name: &str) -> u64 {
+            let resp = RedDBServer::new(rt.clone()).handle_metrics();
+            assert_eq!(resp.status, 200);
+            let body = String::from_utf8(resp.body.to_vec()).expect("utf8 metrics");
+            assert!(
+                body.contains(&format!("# HELP {name} "))
+                    && body.contains(&format!("# TYPE {name} counter")),
+                "missing HELP/TYPE header for `{name}` in /metrics"
+            );
+            for line in body.lines() {
+                if let Some(rest) = line.strip_prefix(name) {
+                    if let Some(val_str) = rest.strip_prefix(' ') {
+                        return val_str.trim().parse::<u64>().unwrap_or_else(|e| {
+                            panic!("invalid value for `{name}` ({line}): {e}")
+                        });
+                    }
+                }
+            }
+            panic!("metric `{name}` not found in /metrics:\n{body}");
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_paths: Vec<std::path::PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("b113_n{i}.rdb")))
+            .collect();
+
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        cluster_rt.block_on(async {
+            let mut listeners = Vec::new();
+            let mut addrs = Vec::new();
+            for _ in 0..3 {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                addrs.push(l.local_addr().unwrap().to_string());
+                listeners.push(l);
+            }
+            let node_ids = ["b113-n1", "b113-n2", "b113-n3"];
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::new();
+            let mut coords = Vec::new();
+            let mut sups = Vec::new();
+            let mut servers = Vec::new();
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt =
+                    RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_paths[i]))
+                        .expect("open rt");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable cache");
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        FailoverProfile::CONSERVATIVE,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let mut cfg = ClusterConfig::new(
+                    "b113-3n",
+                    node_ids[i],
+                    &urls[i],
+                    "",
+                    "",
+                    cluster_peers.clone(),
+                );
+                cfg.failover_unreachable_ms = 60_000;
+                let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach");
+                rt.attach_cluster_coordinator(Arc::clone(&coord));
+                let srv = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = srv.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+
+            let create_doc_sql = "CREATE DOCUMENT b113_docs";
+            let create_tbl_sql = "CREATE TABLE b113_tbl (id INT PRIMARY KEY, score INT)";
+            for rt in &rts {
+                let _guard = LocalExecGuard::enter();
+                rt.execute_query(create_doc_sql).expect("create doc");
+                rt.execute_query(create_tbl_sql).expect("create tbl");
+            }
+            let build_6_ranges = |coll_name: &str| -> Vec<WireRangeOwnership> {
+                let coll_id = CollectionId::new(coll_name).unwrap();
+                let stride = PRODUCTION_HASH_SLOT_COUNT / 6;
+                (0..6usize)
+                    .map(|idx| {
+                        let lo = if idx == 0 {
+                            RangeBound::Min
+                        } else {
+                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                        };
+                        let hi = if idx == 5 {
+                            RangeBound::Max
+                        } else {
+                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                        };
+                        let owner = idx % 3;
+                        let m1 = (owner + 1) % 3;
+                        let m2 = (owner + 2) % 3;
+                        let range = RangeOwnership::establish(
+                            coll_id.clone(),
+                            RangeId::new((idx + 1) as u64),
+                            ShardKeyMode::Hash,
+                            RangeBounds::new(lo, hi).expect("bounds"),
+                            node_identity_for_id(node_ids[owner]),
+                            [
+                                node_identity_for_id(node_ids[m1]),
+                                node_identity_for_id(node_ids[m2]),
+                            ],
+                            PlacementMetadata::with_replication_factor(3),
+                        );
+                        WireRangeOwnership::from_range(&range)
+                    })
+                    .collect()
+            };
+            let tbl_ev = ClusterCatalogEvent::EstablishCollection {
+                collection: "b113_tbl".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                ranges: build_6_ranges("b113_tbl"),
+                time_bucket_ns: None,
+            };
+            let doc_ev = ClusterCatalogEvent::EstablishCollection {
+                collection: "b113_docs".into(),
+                shard_column: DOCUMENT_SHARD_COLUMN.into(),
+                shard_key_mode: "hash".into(),
+                ranges: build_6_ranges("b113_docs"),
+                time_bucket_ns: None,
+            };
+            for coord in &coords {
+                coord.apply_catalog_event(tbl_ev.clone());
+                coord.apply_catalog_event(doc_ev.clone());
+                let mut ddl = coord.known_ddl_sqls.write();
+                ddl.insert("b113_tbl".into(), (create_tbl_sql.into(), "id".into()));
+                ddl.insert(
+                    "b113_docs".into(),
+                    (create_doc_sql.into(), DOCUMENT_SHARD_COLUMN.into()),
+                );
+            }
+
+            let rts_bg = rts.clone();
+            let coords_bg = coords.clone();
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let mut n0_owned_ids = Vec::new();
+                let mut n1_owned_ids = Vec::new();
+                let coll_id = CollectionId::new("b113_tbl").unwrap();
+
+                for id in 1i64..=36 {
+                    let key = value_to_shard_key_bytes(&Value::Integer(id));
+                    let owner = coords_bg[0]
+                        .catalog
+                        .read()
+                        .route_shard_key(&coll_id, &key)
+                        .expect("route")
+                        .owner()
+                        .clone();
+                    if owner == node_identity_for_id("b113-n1") {
+                        n0_owned_ids.push(id);
+                    } else if owner == node_identity_for_id("b113-n2") {
+                        n1_owned_ids.push(id);
+                    }
+                    QueryRequestExecutor::new(&rts_bg[0], &reg)
+                        .execute(QueryRequest::sql(
+                            &format!("INSERT INTO b113_tbl (id, score) VALUES ({id}, {})", id * 10),
+                            vec![],
+                        ))
+                        .expect("insert tbl");
+                    let region = match id % 3 {
+                        0 => "east",
+                        1 => "west",
+                        _ => "north",
+                    };
+                    QueryRequestExecutor::new(&rts_bg[0], &reg)
+                        .execute(QueryRequest::sql(
+                            &format!(
+                                r#"INSERT INTO b113_docs DOCUMENT VALUES ({{"id":"d{id}","region":"{region}","amount":{}}})"#,
+                                id * 5
+                            ),
+                            vec![],
+                        ))
+                        .expect("insert doc");
+                }
+                assert!(n0_owned_ids.len() >= 3, "need >=3 n0 keys");
+                assert!(n1_owned_ids.len() >= 3, "need >=3 n1 keys");
+
+                // 1. Owner-aware direct reads on n0 -> 0% forwarded!
+                let n0_local_before = scrape_metric(&rts_bg[0], "reddb_cluster_local_handled_total");
+                let n0_fwd_before =
+                    scrape_metric(&rts_bg[0], "reddb_cluster_forwarded_requests_total");
+                for &id in &n0_owned_ids[..3] {
+                    let res = QueryRequestExecutor::new(&rts_bg[0], &reg)
+                        .execute(QueryRequest::sql(
+                            &format!("SELECT id, score FROM b113_tbl WHERE id = {id}"),
+                            vec![],
+                        ))
+                        .expect("local point read");
+                    assert_eq!(res.result.records.len(), 1);
+                }
+                let n0_local_after_direct =
+                    scrape_metric(&rts_bg[0], "reddb_cluster_local_handled_total");
+                let n0_fwd_after_direct =
+                    scrape_metric(&rts_bg[0], "reddb_cluster_forwarded_requests_total");
+                assert_eq!(n0_local_after_direct - n0_local_before, 3);
+                assert_eq!(n0_fwd_after_direct - n0_fwd_before, 0);
+
+                // 2. Non-owner reads sent to n0 for n1-owned keys -> 100% forwarded on n0,
+                //    0 direct local_handled increment on BOTH n0 and n1!
+                let n1_local_before = scrape_metric(&rts_bg[1], "reddb_cluster_local_handled_total");
+                for &id in &n1_owned_ids[..3] {
+                    let res = QueryRequestExecutor::new(&rts_bg[0], &reg)
+                        .execute(QueryRequest::sql(
+                            &format!("SELECT id, score FROM b113_tbl WHERE id = {id}"),
+                            vec![],
+                        ))
+                        .expect("forwarded point read");
+                    assert_eq!(res.result.records.len(), 1);
+                }
+                let n0_local_after_fwd =
+                    scrape_metric(&rts_bg[0], "reddb_cluster_local_handled_total");
+                let n0_fwd_after_fwd =
+                    scrape_metric(&rts_bg[0], "reddb_cluster_forwarded_requests_total");
+                let n1_local_after_fwd =
+                    scrape_metric(&rts_bg[1], "reddb_cluster_local_handled_total");
+                assert_eq!(n0_local_after_fwd - n0_local_after_direct, 0);
+                assert_eq!(n0_fwd_after_fwd - n0_fwd_after_direct, 3);
+                assert_eq!(
+                    n1_local_after_fwd - n1_local_before,
+                    0,
+                    "forwarded RPC hop must not inflate receiving owner's direct local_handled_total"
+                );
+
+                // 3. Direct document partial agg counter exposed on /metrics across all 3 owners.
+                let doc_agg_before: u64 = (0..3)
+                    .map(|i| {
+                        scrape_metric(
+                            &rts_bg[i],
+                            "reddb_document_direct_partial_agg_legs_total",
+                        )
+                    })
+                    .sum();
+                let agg_res = QueryRequestExecutor::new(&rts_bg[0], &reg)
+                    .execute(QueryRequest::sql(
+                        "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM b113_docs GROUP BY region ORDER BY region ASC",
+                        vec![],
+                    ))
+                    .expect("doc group by");
+                assert_eq!(agg_res.result.records.len(), 3);
+                let doc_agg_after: u64 = (0..3)
+                    .map(|i| {
+                        scrape_metric(
+                            &rts_bg[i],
+                            "reddb_document_direct_partial_agg_legs_total",
+                        )
+                    })
+                    .sum();
+                assert!(
+                    doc_agg_after >= doc_agg_before + 3,
+                    "expected all 3 owners to serve direct doc partial agg via /metrics (before={doc_agg_before}, after={doc_agg_after})"
+                );
+
+                // 4. Verify hypertable and B-tree subtree summary metric families are exposed on /metrics.
+                for metric_name in [
+                    "reddb_hypertable_zone_blocks_total",
+                    "reddb_hypertable_zone_blocks_candidate_total",
+                    "reddb_hypertable_projection_hits_total",
+                    "reddb_hypertable_projection_rebuilds_total",
+                    "reddb_btree_subtree_summary_hits_total",
+                    "reddb_btree_subtree_summary_grouped_hits_total",
+                    "reddb_btree_subtree_summary_prefix_range_hits_total",
+                    "reddb_btree_subtree_summary_interior_leaves_skipped_total",
+                    "reddb_btree_subtree_summary_boundary_leaves_visited_total",
+                    "reddb_btree_subtree_summary_repaired_rows_total",
+                    "reddb_btree_subtree_summary_fallbacks_total",
+                ] {
+                    let _ = scrape_metric(&rts_bg[0], metric_name);
+                }
+            })
+            .await
+            .expect("join b113");
 
             for i in 0..3 {
                 coords[i].clear_mirror_shippers();
