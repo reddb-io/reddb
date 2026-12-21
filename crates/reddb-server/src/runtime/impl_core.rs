@@ -1557,6 +1557,18 @@ impl RedDBRuntime {
                 } else {
                     None
                 };
+                #[cfg(not(target_family = "wasm"))]
+                let parsed_cluster_bloom_shadow_mode = if key
+                    == crate::cluster::live_coordinator::CLUSTER_BLOOM_SHADOW_CONFIG_KEY
+                {
+                    let mode = crate::cluster::live_coordinator::ClusterBloomShadowMode::parse_config_value(
+                        key, value,
+                    )
+                    .map_err(RedDBError::Query)?;
+                    Some(mode)
+                } else {
+                    None
+                };
                 // The managed-config guardrail runs first: it owns the
                 // didactic error and the `config:write` control event for
                 // registry-managed keys. The generic capability gate below
@@ -1602,6 +1614,12 @@ impl RedDBRuntime {
                                 super::query_exec::dashboard_dedupe::coordinator_for_store(&store);
                             coord.set_mode(dedupe_mode);
                             self.execution_admission().attach_dashboard_dedupe(coord);
+                        }
+                        #[cfg(not(target_family = "wasm"))]
+                        if let Some(bloom_mode) = parsed_cluster_bloom_shadow_mode {
+                            if let Some(coord) = self.cluster_coordinator() {
+                                coord.set_cluster_bloom_shadow_mode(bloom_mode);
+                            }
                         }
                         // Config changes can flip runtime behavior mid-session
                         // (auto_decrypt, auto_encrypt, etc.) — invalidate the
