@@ -1766,7 +1766,9 @@ impl RedDBRuntime {
             if val_part.len() >= 2 && val_part.starts_with('\'') && val_part.ends_with('\'') {
                 let inner = &val_part[1..val_part.len() - 1];
                 if !inner.contains('\'') && !inner.contains('\\') {
-                    if let Err(err) = self.checkpoint_before_statement() {
+                    if let Err(err) = self.checkpoint_before_statement_for(
+                        super::memory_admission::WritePaceScope::Collection(collection),
+                    ) {
                         return Some(Err(err));
                     }
                     let cmd = reddb_rql::ast::KvCommand::Put {
@@ -4725,7 +4727,9 @@ impl RedDBRuntime {
         ) {
             return Some(Err(err));
         }
-        if let Err(err) = self.checkpoint_before_statement() {
+        if let Err(err) = self.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(&plan.table),
+        ) {
             return Some(Err(err));
         }
         let raw_pk = params.get(plan.pk_param_idx)?;
@@ -5246,7 +5250,9 @@ impl RedDBRuntime {
             .transaction_state
             .in_transaction(current_connection_id());
         if !in_tx {
-            if let Err(err) = self.checkpoint_before_statement() {
+            if let Err(err) = self.checkpoint_before_statement_for(
+                super::memory_admission::WritePaceScope::Collection(&plan.table),
+            ) {
                 return Some(Err(err));
             }
         }
@@ -5454,7 +5460,9 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
-        if let Err(err) = self.checkpoint_before_statement() {
+        if let Err(err) = self.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(&table),
+        ) {
             return Some(Err(err));
         }
 

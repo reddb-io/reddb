@@ -273,7 +273,9 @@ impl<'a> KvAtomicOps<'a> {
         reject_red_config_kv(collection)?;
         // Direct REST/gRPC/MCP/fast-path KV writes must participate in both
         // memory-pressure and volume checkpoints before acquiring key locks (`B-46`).
-        self.runtime.checkpoint_before_statement()?;
+        self.runtime.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(collection),
+        )?;
         // PUT, INCR and CAS serialize replacement of the same physical key.
         let vault_model = model == crate::catalog::CollectionModel::VAULT;
         if vault_model {
@@ -529,7 +531,9 @@ impl<'a> KvAtomicOps<'a> {
         key: &str,
     ) -> RedDBResult<bool> {
         reject_red_config_kv(collection)?;
-        self.runtime.checkpoint_before_statement()?;
+        self.runtime.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(collection),
+        )?;
         let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
@@ -808,7 +812,9 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT INCR is not supported for sealed secrets".to_string(),
             ));
         }
-        self.runtime.checkpoint_before_statement()?;
+        self.runtime.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(collection),
+        )?;
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         if model == crate::catalog::CollectionModel::KV
             && self.runtime.primary_replication().is_some()
@@ -1145,7 +1151,9 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT CAS is not supported for sealed secrets".to_string(),
             ));
         }
-        self.runtime.checkpoint_before_statement()?;
+        self.runtime.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(collection),
+        )?;
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         let _rmw_guard = rmw_lock.lock();
         let history_store = self.runtime.db().store();

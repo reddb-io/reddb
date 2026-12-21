@@ -589,6 +589,67 @@ impl crate::RedDBRuntime {
             self.didactic_budget_error(&op, growth_bytes),
         ))
     }
+}
+
+thread_local! {
+    /// Active target collection for the current SQL DML statement so indirect
+    /// `checkpoint_before_statement()` calls inside `mvcc_lifecycle.rs` pace
+    /// strictly against the collection being written (`B-114c`).
+    static ACTIVE_WRITE_COLLECTION: std::cell::RefCell<Option<(usize, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveWriteCollectionGuard {
+    previous: Option<(usize, String)>,
+}
+
+impl Drop for ActiveWriteCollectionGuard {
+    fn drop(&mut self) {
+        ACTIVE_WRITE_COLLECTION.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// Target collection scope for per-collection volume-delta pacing (`B-114c`).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum WritePaceScope<'a> {
+    /// Statement mutates no collection (e.g. `BEGIN`): never pace behind an
+    /// unrelated collection's in-flight volume delta.
+    None,
+    /// Statement mutates one known collection.
+    Collection(&'a str),
+    /// Transaction commit mutated this set of collections.
+    Collections(&'a [String]),
+    /// Caller could not identify a specific collection; conservatively pace
+    /// behind any in-flight collection nearing `DELTA_HANDOFF_HEADROOM_LIMIT`.
+    Any,
+}
+
+impl WritePaceScope<'_> {
+    fn matches(&self, collection: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Collection(name) => *name == collection,
+            Self::Collections(names) => names.iter().any(|name| name == collection),
+            Self::Any => true,
+        }
+    }
+}
+
+impl crate::RedDBRuntime {
+    pub(super) fn with_active_write_collection<T>(
+        &self,
+        collection: &str,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let _guard = ACTIVE_WRITE_COLLECTION.with(|cell| {
+            let runtime = std::sync::Arc::as_ptr(&self.inner) as usize;
+            let previous = cell.borrow_mut().replace((runtime, collection.to_owned()));
+            ActiveWriteCollectionGuard { previous }
+        });
+        f()
+    }
 
     /// Drain before admitting a new mutation, never after acknowledging it or
     /// inside an unfinished WAL capture. Keep checkpoint workspace below the
@@ -601,19 +662,26 @@ impl crate::RedDBRuntime {
         self.checkpoint_when_due(0, CheckpointBoundary::Statement)
     }
 
+    pub(super) fn checkpoint_before_statement_for(
+        &self,
+        scope: WritePaceScope<'_>,
+    ) -> RedDBResult<()> {
+        self.checkpoint_when_due_for(0, CheckpointBoundary::Statement, Some(scope))
+    }
+
     /// After an explicit transaction `COMMIT` completes (with `current_xid()`
     /// cleared and `vault_publication_lock` released): sample live segment
     /// bytes directly and enforce resident-memory or volume publication so
     /// `BEGIN ... INSERT ... COMMIT` loops page to disk under a memory cap
     /// instead of bypassing statement-boundary checkpoints (`B-46b`).
-    pub(super) fn checkpoint_after_commit(&self) -> RedDBResult<()> {
-        self.checkpoint_when_due(0, CheckpointBoundary::PostCommit)
+    pub(super) fn checkpoint_after_commit_for(&self, scope: WritePaceScope<'_>) -> RedDBResult<()> {
+        self.checkpoint_when_due_for(0, CheckpointBoundary::PostCommit, Some(scope))
     }
 
     /// Before `BEGIN READ ONLY`: enforce memory-pressure eviction only (never
     /// triggering a write-volume checkpoint on a read-only transaction).
     pub(super) fn checkpoint_memory_pressure_only(&self) -> RedDBResult<()> {
-        self.checkpoint_when_due(0, CheckpointBoundary::Growth)
+        self.checkpoint_when_due_for(0, CheckpointBoundary::Growth, Some(WritePaceScope::None))
     }
 
     /// While a statement admits the growth of its own rows: by memory only.
@@ -632,6 +700,15 @@ impl crate::RedDBRuntime {
         growth_bytes: u64,
         boundary: CheckpointBoundary,
     ) -> RedDBResult<()> {
+        self.checkpoint_when_due_for(growth_bytes, boundary, None)
+    }
+
+    fn checkpoint_when_due_for(
+        &self,
+        growth_bytes: u64,
+        boundary: CheckpointBoundary,
+        explicit_scope: Option<WritePaceScope<'_>>,
+    ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
@@ -646,16 +723,24 @@ impl crate::RedDBRuntime {
         {
             return Ok(());
         }
+        // Resolve the implicit SQL target only if a worker actually needs pacing.
+        // A nested call on a different runtime must not inherit this target.
+        let touches = |name: &str| {
+            if let Some(scope) = explicit_scope {
+                return scope.matches(name);
+            }
+            ACTIVE_WRITE_COLLECTION.with(|cell| {
+                cell.borrow().as_ref().is_none_or(|(owner, table)| {
+                    *owner != std::sync::Arc::as_ptr(&self.inner) as usize || table == name
+                })
+            })
+        };
         if matches!(
             boundary,
             CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
         ) {
-            // Fast 1-atomic-load check: if an off-lock volume delta worker is
-            // currently preparing/applying a delta and mutations approach
-            // `CHECKPOINT_MUTATIONS_MAX`, pace every writer (bypassing
-            // `DELTA_SAMPLE_MS`) so concurrent bursts never overflow the
-            // mutation journal into a whole-collection republish.
-            store.pace_in_flight_volume_deltas(std::time::Duration::from_secs(10));
+            // Check every statement, including those between volume samples.
+            store.pace_in_flight_volume_deltas(touches, std::time::Duration::from_secs(10));
         }
         let threshold = store
             .config()
@@ -742,14 +827,20 @@ impl crate::RedDBRuntime {
                         && store.is_volume_delta_in_flight(&trigger.collection)
                     {
                         // Background worker is already preparing/applying this
-                        // collection's delta; pace briefly so concurrent bursts
-                        // never outrun `CHECKPOINT_MUTATIONS_MAX` into a full copy.
+                        // collection's delta; pace ONLY writers targeting this
+                        // collection so concurrent bursts never outrun
+                        // `CHECKPOINT_MUTATIONS_MAX` while unrelated
+                        // collections remain unblocked (`B-114c`).
                         let collection = trigger.collection.clone();
                         drop(trigger);
-                        store.wait_for_in_flight_volume_delta(
-                            &collection,
-                            std::time::Duration::from_secs(10),
-                        );
+                        if touches(&collection) {
+                            store.wait_for_in_flight_volume_delta(
+                                &collection,
+                                std::time::Duration::from_secs(10),
+                            );
+                        } else {
+                            store.note_volume_delta_pace_skipped_unrelated();
+                        }
                         return Ok(());
                     }
                     if !trigger.headroom_critical {
@@ -1077,6 +1168,13 @@ impl crate::RedDBRuntime {
                 off_lock_tail_rows = vd.off_lock_tail_rows,
                 off_lock_aborted = vd.off_lock_aborted,
                 headroom_waits = vd.handoff_headroom_waits,
+                pace_skipped_unrelated = vd.pace_skipped_unrelated,
+                trigger_rows_early = vd.trigger_rows_early,
+                trigger_rows_standard = vd.trigger_rows_standard,
+                trigger_dirty_bytes = vd.trigger_dirty_bytes,
+                trigger_refs_handoff = vd.trigger_refs_handoff,
+                trigger_refs_critical = vd.trigger_refs_critical,
+                trigger_headroom_critical = vd.trigger_headroom_critical,
                 headroom_wait_ms_max = vd.handoff_headroom_wait_ms_max,
                 lock_hold_ms_last = vd.lock_hold_ms_last,
                 lock_hold_ms_max = vd.lock_hold_ms_max,
@@ -3798,8 +3896,7 @@ mod tests {
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(2 * 1024 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let runtime =
-            RedDBRuntime::with_options(options).expect("open b78d hypertable runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("open b78d hypertable runtime");
 
         runtime
             .execute_query("CREATE HYPERTABLE b78d_metrics TIME_COLUMN ts CHUNK_INTERVAL '1m'")
@@ -3829,7 +3926,9 @@ mod tests {
         }
         let reval_before_explicit =
             crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
-        runtime.checkpoint().expect("explicit checkpoint seals chunks");
+        runtime
+            .checkpoint()
+            .expect("explicit checkpoint seals chunks");
         let reval_after_explicit =
             crate::runtime::impl_timeseries::revalidate_sealed_projections_calls_for_test();
         assert!(
@@ -3930,7 +4029,9 @@ mod tests {
         );
 
         // Explicit checkpoint re-seals newly closed chunks and preserves exactness.
-        runtime.checkpoint().expect("explicit checkpoint after stream");
+        runtime
+            .checkpoint()
+            .expect("explicit checkpoint after stream");
         assert!(
             runtime.columnar_chunk_count("b78d_metrics") > sealed_before,
             "explicit checkpoint must resume sealing newly closed chunks"
@@ -3982,9 +4083,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             rt_srv
-                .execute_query(&format!(
-                    "INSERT INTO b78d_pace (id, v) VALUES {values}"
-                ))
+                .execute_query(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"))
                 .expect("seed batch");
         }
         rt_srv.checkpoint().expect("publish base");
@@ -4011,9 +4110,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             rt_srv
-                .execute_query(&format!(
-                    "INSERT INTO b78d_pace (id, v) VALUES {values}"
-                ))
+                .execute_query(&format!("INSERT INTO b78d_pace (id, v) VALUES {values}"))
                 .expect("delta batch");
         }
         store_srv.reset_delta_sample_clock_for_test();
@@ -4053,9 +4150,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             rt_tight
-                .execute_query(&format!(
-                    "INSERT INTO b78d_tight_t (id, v) VALUES {values}"
-                ))
+                .execute_query(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"))
                 .expect("seed tight batch");
         }
         rt_tight.checkpoint().expect("publish tight base");
@@ -4073,9 +4168,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             rt_tight
-                .execute_query(&format!(
-                    "INSERT INTO b78d_tight_t (id, v) VALUES {values}"
-                ))
+                .execute_query(&format!("INSERT INTO b78d_tight_t (id, v) VALUES {values}"))
                 .expect("delta tight batch");
         }
         // Under <= 512 MiB, volume delta trigger must STILL fire (either already
@@ -4090,5 +4183,263 @@ mod tests {
 
         rt_srv.graceful_shutdown(true).expect("shutdown srv");
         rt_tight.graceful_shutdown(true).expect("shutdown tight");
+    }
+
+    fn insert_pacing_rows(rt: &RedDBRuntime, table: &str, first: usize, count: usize) {
+        for start in (first..first + count).step_by(200) {
+            let values = (start..(start + 200).min(first + count))
+                .map(|id| format!("({id}, {})", id % 100))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!("INSERT INTO {table} (id, v) VALUES {values}"))
+                .expect("insert pacing rows");
+        }
+    }
+
+    fn pacing_runtime(path: &std::path::Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(path)
+                .with_memory_budget(2 * 1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("open pacing database")
+    }
+
+    fn verify_pacing_reopen(
+        rt: RedDBRuntime,
+        path: &std::path::Path,
+        tables: &[(&str, i64)],
+        check_kv: bool,
+    ) {
+        rt.checkpoint().expect("final checkpoint");
+        rt.graceful_shutdown(true).expect("shutdown");
+        drop(rt);
+        let reopened = pacing_runtime(path);
+        for (table, expected) in tables {
+            let count = reopened
+                .execute_query(&format!("SELECT COUNT(*) AS c FROM {table}"))
+                .expect("count after reopen");
+            assert_eq!(
+                count.result.records[0].get("c"),
+                Some(&Value::Integer(*expected)),
+                "{table}"
+            );
+        }
+        if check_kv {
+            let kv = reopened
+                .execute_query("KV GET side_kv.k1")
+                .expect("read side_kv");
+            assert!(!kv.result.records.is_empty());
+        }
+        reopened
+            .graceful_shutdown(true)
+            .expect("shutdown after reopen");
+        drop(reopened);
+        let report = crate::storage::compact::scrub_paged(path).expect("scrub after reopen");
+        assert!(
+            report.trees.findings.is_empty(),
+            "{:?}",
+            report.trees.findings
+        );
+        assert_eq!(report.unclassified_pages, 0);
+        assert!(report.assets_verified);
+    }
+
+    #[test]
+    fn b114c_per_collection_pacing_does_not_block_unrelated_collections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b114c_pacing.rdb");
+        let rt = pacing_runtime(&path);
+        for name in ["hot_tbl", "side_tbl"] {
+            rt.execute_query(&format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)"))
+                .expect("create table");
+        }
+        insert_pacing_rows(&rt, "hot_tbl", 1, 33_000);
+        rt.checkpoint().expect("publish hot_tbl");
+        let store = rt.db().store();
+
+        // Hold the worker claim during loading so we can inspect the exact point
+        // at which real, distinct WAL references override short-table suppression.
+        let hold = store
+            .claim_volume_delta_handoff_for_test("hot_tbl")
+            .expect("hold");
+        insert_pacing_rows(&rt, "hot_tbl", 33_001, 13_000);
+        drop(hold);
+        store.record_recent_first_publication_for_test("hot_tbl");
+        store.reset_delta_sample_clock_for_test();
+        assert!(store.collection_outgrowing_its_delta().is_none());
+
+        let hold = store
+            .claim_volume_delta_handoff_for_test("hot_tbl")
+            .expect("hold");
+        insert_pacing_rows(&rt, "hot_tbl", 46_001, 1_000);
+        drop(hold);
+        store.record_recent_first_publication_for_test("hot_tbl");
+        store.record_sparse_delta_phases_for_test(5, 10, 940, 0, 1);
+        store.reset_delta_sample_clock_for_test();
+        let before = store.volume_delta_telemetry();
+        let trigger = store
+            .collection_outgrowing_its_delta()
+            .expect("early reference handoff");
+        assert_eq!(trigger.collection, "hot_tbl");
+        assert_eq!(trigger.pending_rows, 14_000);
+        assert!(!trigger.first_publication && !trigger.headroom_critical);
+        assert_eq!(
+            store.volume_delta_telemetry().trigger_refs_handoff,
+            before.trigger_refs_handoff + 1
+        );
+        let handoff = trigger
+            .try_into_volume_delta_handoff(store.clone())
+            .ok()
+            .expect("claim worker");
+
+        // The last batch starts at 14,200. Subsequent writes to hot_tbl must
+        // now wait for the worker, while unrelated statements must proceed.
+        insert_pacing_rows(&rt, "hot_tbl", 47_001, 400);
+        let before = store.volume_delta_telemetry();
+        assert_eq!(before.handoff_headroom_waits, 0);
+        rt.execute_query("INSERT INTO side_tbl (id, v) VALUES (1, 10)")
+            .expect("side insert");
+        rt.execute_query("BEGIN").expect("side begin");
+        rt.execute_query("INSERT INTO side_tbl (id, v) VALUES (2, 20)")
+            .expect("side transaction");
+        rt.execute_query("COMMIT").expect("side commit");
+        rt.execute_query("KV PUT side_kv.k1 = 'v1'")
+            .expect("side put");
+        let after = store.volume_delta_telemetry();
+        assert!(store.is_volume_delta_in_flight("hot_tbl"));
+        assert_eq!(after.handoff_headroom_waits, before.handoff_headroom_waits);
+        assert!(after.pace_skipped_unrelated >= before.pace_skipped_unrelated + 3);
+
+        // Cross the original 75% reference limit without adding any mutations
+        // to hot_tbl. The critical fallback must still be available.
+        insert_pacing_rows(&rt, "side_tbl", 3, 2_000);
+        store.reset_delta_sample_clock_for_test();
+        let trigger = store
+            .collection_outgrowing_its_delta()
+            .expect("critical references");
+        assert!(trigger.headroom_critical);
+        assert!(store.volume_delta_telemetry().trigger_refs_critical > after.trigger_refs_critical);
+        drop(trigger);
+        assert_eq!(store.volume_delta_telemetry().handoff_headroom_waits, 0);
+
+        // Use a real same-table INSERT as the positive control. Observe entry
+        // into the wait before releasing the worker instead of timing disk I/O.
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                rt.execute_query("INSERT INTO hot_tbl (id, v) VALUES (47401, 1)")
+                    .expect("same-table writer");
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while store.volume_delta_telemetry().handoff_headroom_waits == 0
+                && !writer.is_finished()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let waited = store.volume_delta_telemetry().handoff_headroom_waits > 0;
+            let blocked = !writer.is_finished();
+            drop(handoff);
+            writer.join().expect("writer join");
+            assert!(
+                waited && blocked,
+                "same-table writer must wait for the handoff"
+            );
+        });
+        drop(store);
+        verify_pacing_reopen(rt, &path, &[("hot_tbl", 47_401), ("side_tbl", 2_002)], true);
+    }
+
+    #[test]
+    fn b114c_early_handoff_uses_rows_and_payload_after_light_sorted_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b114c_triggers.rdb");
+        let rt = pacing_runtime(&path);
+        rt.execute_query("CREATE TABLE light_pk (id INT PRIMARY KEY, v INT)")
+            .expect("create light_pk");
+        insert_pacing_rows(&rt, "light_pk", 1, 66_000);
+        rt.checkpoint().expect("publish light_pk");
+        let store = rt.db().store();
+        let hold = store
+            .claim_volume_delta_handoff_for_test("light_pk")
+            .expect("hold");
+        insert_pacing_rows(&rt, "light_pk", 66_001, 8_400);
+        drop(hold);
+        // Seeding can itself incur a heavy index rewrite on a busy host.
+        // Model the end of that window before recording a light sorted delta.
+        store.expire_heavy_sorted_cooldown_for_test();
+        store.record_sparse_delta_phases_for_test(5, 10, 5, 0, 1);
+        assert!(!store.heavy_sorted_cooldown_active_for_test());
+        let before = store.volume_delta_telemetry();
+        store.reset_delta_sample_clock_for_test();
+        let trigger = store
+            .collection_outgrowing_its_delta()
+            .expect("8,192-row trigger");
+        assert_eq!(trigger.collection, "light_pk");
+        assert!(!trigger.headroom_critical);
+        assert_eq!(
+            store.volume_delta_telemetry().trigger_rows_early,
+            before.trigger_rows_early + 1
+        );
+        drop(trigger);
+        rt.checkpoint().expect("checkpoint after light_pk");
+
+        rt.execute_query("CREATE TABLE wide_tbl (id INT PRIMARY KEY, body TEXT)")
+            .expect("create wide_tbl");
+        for start in (1..=33_000).step_by(200) {
+            let values = (start..start + 200)
+                .map(|id| format!("({id}, 's')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!("INSERT INTO wide_tbl (id, body) VALUES {values}"))
+                .expect("seed wide_tbl");
+        }
+        rt.checkpoint().expect("publish wide_tbl");
+        let hold = store
+            .claim_volume_delta_handoff_for_test("wide_tbl")
+            .expect("hold");
+        // A repeated character compresses to a tiny WAL record. Use 24 KiB of
+        // deterministic printable data so the encoded total exceeds 32 MiB.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let payload: String = (0..24 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                alphabet[(state & 63) as usize] as char
+            })
+            .collect();
+        rt.execute_query("BEGIN").expect("begin wide");
+        for start in (33_001..=35_200).step_by(25) {
+            let values = (start..start + 25)
+                .map(|id| format!("({id}, '{payload}')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!("INSERT INTO wide_tbl (id, body) VALUES {values}"))
+                .expect("insert wide");
+        }
+        rt.execute_query("COMMIT").expect("commit wide");
+        drop(hold);
+        store.record_recent_first_publication_for_test("wide_tbl");
+        let before = store.volume_delta_telemetry();
+        store.reset_delta_sample_clock_for_test();
+        let trigger = store
+            .collection_outgrowing_its_delta()
+            .expect("32 MiB trigger");
+        assert_eq!(trigger.collection, "wide_tbl");
+        assert!(!trigger.headroom_critical);
+        assert_eq!(
+            store.volume_delta_telemetry().trigger_dirty_bytes,
+            before.trigger_dirty_bytes + 1
+        );
+        drop(trigger);
+        drop(store);
+        verify_pacing_reopen(
+            rt,
+            &path,
+            &[("light_pk", 74_400), ("wide_tbl", 35_200)],
+            false,
+        );
     }
 }
