@@ -2870,6 +2870,19 @@ where
         if transaction_status() == TransactionStatus::Idle {
             *snapshot = Default::default();
         }
+        if first_word.eq_ignore_ascii_case("DROP_REPLICATION_SLOT")
+            && (SESSION.with(Session::is_read_only)
+                || snapshot.read_only
+                || runtime.check_transaction_write().is_err())
+        {
+            send_error(
+                stream,
+                "25006",
+                "read-only violation: cannot drop a replication slot in a read-only session or transaction",
+            )
+            .await?;
+            return Ok(());
+        }
         if super::replication::command(stream, runtime, auth_context, db, snapshot, sql).await? {
             return Ok(());
         }
@@ -6183,5 +6196,192 @@ mod tests {
         write_frontend_frame(&mut rw_client, b'X', Vec::new()).await;
         ro_server.await.unwrap().unwrap();
         rw_server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn b126_pgwire_read_only_replication_slots_reject_create_and_drop() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::replication::ReplicationConfig;
+
+        async fn connect(
+            runtime: &Arc<RedDBRuntime>,
+            read_only: bool,
+        ) -> (
+            tokio::io::DuplexStream,
+            tokio::task::JoinHandle<Result<(), PgWireError>>,
+        ) {
+            let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(handle_connection(
+                server_io,
+                Arc::clone(runtime),
+                Arc::new(PgWireConfig::default()),
+                None,
+                Default::default(),
+            ));
+            let mut params = vec![("user", "slot_admin"), ("replication", "database")];
+            if read_only {
+                params.push(("default_transaction_read_only", "on"));
+            }
+            write_startup_params(&mut client, &params).await;
+            let (tag, body) = read_backend_frame(&mut client).await;
+            assert_eq!(tag, b'R', "password challenge expected: {body:?}");
+            assert_eq!(i32::from_be_bytes(body[..4].try_into().unwrap()), 3);
+            write_frontend_frame(&mut client, b'p', cstring_body("secret")).await;
+            let startup = read_until_ready(&mut client).await;
+            assert!(
+                !startup.iter().any(|(tag, _)| *tag == b'E'),
+                "replication startup failed: {startup:?}"
+            );
+            if read_only {
+                assert!(startup.iter().any(|(tag, body)| {
+                    *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0on\0"
+                }));
+            }
+            (client, server)
+        }
+
+        async fn query(client: &mut tokio::io::DuplexStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+            write_frontend_frame(client, b'Q', cstring_body(sql)).await;
+            read_until_ready(client).await
+        }
+
+        let directory = tempfile::tempdir().expect("primary directory");
+        let runtime = Arc::new(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join("primary.rdb"))
+                    .with_replication(ReplicationConfig::primary()),
+            )
+            .expect("persistent primary"),
+        );
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("slot_admin", "secret", Role::Admin)
+            .expect("create user");
+        auth.put_policy(
+            Policy::from_json_str(
+                r#"{"id":"b126_replication","version":1,"statements":[{"effect":"allow","actions":["cluster:replication:stream"],"resources":["cluster:replication"]}]}"#,
+            )
+            .expect("parse replication policy"),
+        )
+        .expect("put policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("slot_admin")),
+            "b126_replication",
+        )
+        .expect("attach policy");
+        runtime.set_auth_store(auth);
+
+        let (mut rw, rw_server) = connect(&runtime, false).await;
+        let create_existing = query(
+            &mut rw,
+            "CREATE_REPLICATION_SLOT b126_existing LOGICAL pgoutput NOEXPORT_SNAPSHOT",
+        )
+        .await;
+        assert!(
+            create_existing.iter().any(|(tag, _)| *tag == b'C'),
+            "read-write slot create must succeed: {create_existing:?}"
+        );
+
+        let (mut ro, ro_server) = connect(&runtime, true).await;
+        let identify = query(&mut ro, "IDENTIFY_SYSTEM").await;
+        assert!(identify.iter().any(|(tag, _)| *tag == b'D'));
+        let create = query(
+            &mut ro,
+            "CREATE_REPLICATION_SLOT b126_new LOGICAL pgoutput NOEXPORT_SNAPSHOT",
+        )
+        .await;
+        let drop = query(&mut ro, "DROP_REPLICATION_SLOT b126_existing").await;
+        let observed: Vec<Option<String>> = [&create, &drop]
+            .iter()
+            .map(|frames| {
+                frames
+                    .iter()
+                    .find(|(tag, _)| *tag == b'E')
+                    .and_then(|(_, body)| error_response_field(body, b'C'))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let create_after = query(
+            &mut rw,
+            "CREATE_REPLICATION_SLOT b126_new LOGICAL pgoutput NOEXPORT_SNAPSHOT",
+        )
+        .await;
+        assert!(
+            create_after.iter().any(|(tag, _)| *tag == b'C'),
+            "read-only CREATE must leave the slot absent: {create_after:?}"
+        );
+        let drop_after = query(&mut rw, "DROP_REPLICATION_SLOT b126_existing").await;
+        let create_txn = query(
+            &mut rw,
+            "CREATE_REPLICATION_SLOT b126_txn LOGICAL pgoutput NOEXPORT_SNAPSHOT",
+        )
+        .await;
+        assert!(create_txn.iter().any(|(tag, _)| *tag == b'C'));
+        let begin_read_only =
+            query(&mut rw, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ").await;
+        assert!(
+            begin_read_only.iter().any(|(tag, _)| *tag == b'C'),
+            "begin read-only synchronization transaction: {begin_read_only:?}"
+        );
+        let drop_in_txn = query(&mut rw, "DROP_REPLICATION_SLOT b126_txn").await;
+        let txn_drop_code = drop_in_txn
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .and_then(|(_, body)| error_response_field(body, b'C'));
+        let rollback = query(&mut rw, "ROLLBACK").await;
+        assert!(rollback.iter().any(|(tag, _)| *tag == b'C'));
+        let drop_txn_after = query(&mut rw, "DROP_REPLICATION_SLOT b126_txn").await;
+        let create_regular = query(
+            &mut rw,
+            "CREATE_REPLICATION_SLOT b126_regular LOGICAL pgoutput NOEXPORT_SNAPSHOT",
+        )
+        .await;
+        assert!(create_regular.iter().any(|(tag, _)| *tag == b'C'));
+        let begin_regular = query(&mut rw, "BEGIN READ ONLY").await;
+        assert!(begin_regular.iter().any(|(tag, _)| *tag == b'C'));
+        let drop_regular = query(&mut rw, "DROP_REPLICATION_SLOT b126_regular").await;
+        let regular_drop_code = drop_regular
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .and_then(|(_, body)| error_response_field(body, b'C'));
+        let rollback_regular = query(&mut rw, "ROLLBACK").await;
+        assert!(rollback_regular.iter().any(|(tag, _)| *tag == b'C'));
+        let drop_regular_after = query(&mut rw, "DROP_REPLICATION_SLOT b126_regular").await;
+        assert_eq!(
+            txn_drop_code,
+            Some("25006"),
+            "read-only synchronization transaction must reject slot DROP: drop={drop_in_txn:?}, rw_drop_after={drop_txn_after:?}"
+        );
+        assert_eq!(
+            observed,
+            vec![Some("25006".to_string()), Some("25006".to_string())],
+            "read-only replication slot CREATE and DROP must both fail; rw_drop_after={drop_after:?}"
+        );
+        assert_eq!(
+            regular_drop_code,
+            Some("25006"),
+            "ordinary read-only transaction must reject slot DROP: {drop_regular:?}"
+        );
+        assert!(
+            drop_after.iter().any(|(tag, _)| *tag == b'C'),
+            "read-only DROP must leave the slot present: {drop_after:?}"
+        );
+        assert!(
+            drop_txn_after.iter().any(|(tag, _)| *tag == b'C'),
+            "read-only transaction DROP must leave the slot present: {drop_txn_after:?}"
+        );
+        assert!(
+            drop_regular_after.iter().any(|(tag, _)| *tag == b'C'),
+            "ordinary read-only transaction DROP must leave the slot present: {drop_regular_after:?}"
+        );
+
+        write_frontend_frame(&mut ro, b'X', Vec::new()).await;
+        write_frontend_frame(&mut rw, b'X', Vec::new()).await;
+        ro_server.await.expect("ro join").expect("ro close");
+        rw_server.await.expect("rw join").expect("rw close");
     }
 }
