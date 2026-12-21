@@ -154,6 +154,19 @@ pub(crate) fn evaluate_scalar_function_with_db(
     }
     if matches!(
         func_name.to_ascii_uppercase().as_str(),
+        "TS_ADAPTIVE_STATS" | "TS_ADAPTIVE_RESET" | "TS_ADAPTIVE_WINDOW" | "TS_HLL_MERGE_EVAL"
+    ) {
+        let resolved: Vec<Value> = (0..args.len())
+            .map(|i| resolve_scalar_arg(args, i, source).unwrap_or(Value::Null))
+            .collect();
+        return super::super::expr_eval::dispatch_ts_adaptive_function_public(
+            db?,
+            &func_name.to_ascii_uppercase(),
+            &resolved,
+        );
+    }
+    if matches!(
+        func_name.to_ascii_uppercase().as_str(),
         "LIST_HYPERTABLES" | "LIST_MODELS" | "SHOW_HYPERTABLES" | "SHOW_MODELS"
     ) {
         return super::super::expr_eval::dispatch_introspection_function_public(

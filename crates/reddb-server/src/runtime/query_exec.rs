@@ -397,6 +397,8 @@ fn is_projection_function(name: &str) -> bool {
                 | "EMBED" | "ML_CLASSIFY" | "ML_PREDICT_PROBA"
                 | "SEMANTIC_CACHE_GET" | "SEMANTIC_CACHE_PUT"
                 | "CA_REGISTER" | "CA_DROP" | "CA_STATE" | "CA_LIST" | "CA_REFRESH" | "CA_QUERY"
+                | "TS_ADAPTIVE_STATS" | "TS_ADAPTIVE_RESET" | "TS_ADAPTIVE_WINDOW"
+                | "TS_HLL_MERGE_EVAL"
                 | "LIST_HYPERTABLES" | "SHOW_HYPERTABLES" | "LIST_MODELS" | "SHOW_MODELS"
                 | "HYPERTABLE_PRUNE_CHUNKS" | "HYPERTABLE_DROP_CHUNKS_BEFORE"
                 | "HYPERTABLE_SWEEP_EXPIRED" | "HYPERTABLE_SHOW_CHUNKS"

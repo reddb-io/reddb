@@ -7,6 +7,7 @@
 //! - Retention policies
 //! - Time-bucket aggregation
 
+pub mod adaptive_regions;
 pub mod aggregation;
 pub mod chunk;
 pub mod compression;
@@ -17,6 +18,11 @@ pub mod retention;
 pub(crate) mod sealed;
 
 pub(crate) const DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS: u64 = 86_400_000_000_000;
+
+pub use adaptive_regions::{
+    AdaptiveRegionConfig, AdaptiveRegionMode, AdaptiveRegionStatsSnapshot, AdaptiveWindowKind,
+    AdaptiveWindowOutcome, AdaptiveWindowValue,
+};
 
 pub use aggregation::{time_bucket, AggregationType, WindowAggregator};
 pub use chunk::{TimeSeriesChunk, TimeSeriesPoint};

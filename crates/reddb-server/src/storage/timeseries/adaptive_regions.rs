@@ -1,0 +1,2448 @@
+//! Opt-in TimeSeries Adaptive Moving-Window Regions (`B-78a`) and separate
+//! opt-in dense HyperLogLog window acceleration (`B-78b`).
+//!
+//! Off by default (`AdaptiveRegionMode::Off`). Operators can opt in at runtime
+//! via `SET CONFIG runtime.timeseries.adaptive_regions.mode = 'shadow' | 'opt_in'`
+//! (aliases `'reference'` for `'off'` and `'candidate'` for `'opt_in'`).
+//!
+//! Design invariants:
+//! - Zero write-path hooks: incremental suffix-append and destructive revision
+//!   invalidation reuse `SegmentManager::checkpoint_revisions()` and
+//!   `checkpoint_mutations_since()`.
+//! - Zero mutexes held across source scans.
+//! - Exact parity on `CREATE TIMESERIES`, `CREATE HYPERTABLE`, and mutable
+//!   `CREATE TABLE` sources: falls back strictly to raw scan on uncertain
+//!   revisions, active transactions, SSI, branches, TTL, policies/masking,
+//!   non-integer/NULL numeric inputs, or sparse HLL below `hll_min_rows`.
+//! - Dense HLL never replaces exact `COUNT(DISTINCT)` and never subtracts
+//!   sketches.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
+
+use parking_lot::{Mutex, RwLock};
+use reddb_engine::storage::manager::SegmentManager;
+use reddb_engine::transaction::read::entity_visibility_check;
+use reddb_types::Value;
+
+use crate::api::{RedDBError, RedDBResult};
+use crate::storage::primitives::HyperLogLog;
+use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
+use crate::storage::unified::store::UnifiedStore;
+use crate::RedDB;
+
+/// One-minute ring segment granularity in nanoseconds.
+pub const ADAPTIVE_SEGMENT_NS: u64 = 60_000_000_000;
+/// Number of 1-minute slots retained in each series circular ring (1 hour).
+pub const ADAPTIVE_RING_SLOTS: usize = 60;
+/// Default bounded slot count across series.
+pub const DEFAULT_ADAPTIVE_SLOTS: usize = 2;
+/// Default bounded resident memory budget across adaptive region state (4 MiB).
+pub const DEFAULT_ADAPTIVE_BYTES_CAP: usize = 4 * 1024 * 1024;
+/// Minimum full-minute rows required before admitting a dense HLL region.
+pub const DEFAULT_DENSE_HLL_MIN_ROWS: u64 = 8_192;
+/// Fixed storage HLL precision for opt-in dense HLL moving windows (`p14`).
+pub const DEFAULT_DENSE_HLL_PRECISION: u8 = 14;
+/// 3-of-8 tick admission threshold with recency-2 guard.
+pub const OBSERVATION_THRESHOLD: u32 = 3;
+pub const LOOKBACK_STEPS: u64 = 8;
+pub const PREVIOUS_RECENCY: u64 = 2;
+/// Hard bound on tracked candidate observer entries to prevent churn leaks.
+const MAX_OBSERVER_ENTRIES: usize = 256;
+/// Maximum EntityId span to probe directly before falling back to a single
+/// collection pass for a missing/dirty minute.
+const MAX_DIRECT_EID_SPAN: u64 = 32_768;
+/// Maximum exact integer magnitude representable without f64 precision loss.
+const MAX_EXACT_F64_INT: i128 = 1i128 << 53;
+/// Per-scan entity byte limit matching continuous aggregate scans.
+const SCAN_READ_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+pub const CONFIG_MODE_KEY: &str = "runtime.timeseries.adaptive_regions.mode";
+pub const CONFIG_SLOTS_KEY: &str = "runtime.timeseries.adaptive_regions.slots";
+pub const CONFIG_BYTES_CAP_KEY: &str = "runtime.timeseries.adaptive_regions.bytes_cap";
+pub const CONFIG_HLL_ENABLED_KEY: &str = "runtime.timeseries.adaptive_regions.hll_enabled";
+pub const CONFIG_HLL_MIN_ROWS_KEY: &str = "runtime.timeseries.adaptive_regions.hll_min_rows";
+
+/// Execution mode for adaptive moving-window regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdaptiveRegionMode {
+    /// Disabled (default / `reference` arm): completely bypassed.
+    #[default]
+    Off,
+    /// Observe + compare candidate against raw answer, always serving raw.
+    Shadow,
+    /// Opt-in serving (`candidate` arm): serve admitted windows with strict
+    /// fail-closed fallback to raw scan on any uncertainty.
+    OptIn,
+}
+
+impl AdaptiveRegionMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "reference" | "disabled" | "false" | "0" => Some(Self::Off),
+            "shadow" => Some(Self::Shadow),
+            "opt_in" | "opt-in" | "candidate" | "on" | "enabled" | "true" | "1" => {
+                Some(Self::OptIn)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::OptIn => "opt_in",
+        }
+    }
+
+    pub fn arm_str(self) -> &'static str {
+        match self {
+            Self::Off => "reference",
+            Self::Shadow => "shadow",
+            Self::OptIn => "candidate",
+        }
+    }
+
+    pub fn metric_value(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Shadow => 1,
+            Self::OptIn => 2,
+        }
+    }
+}
+
+/// Runtime configuration resolved from `red.config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveRegionConfig {
+    pub mode: AdaptiveRegionMode,
+    pub slots: usize,
+    pub bytes_cap: usize,
+    pub hll_enabled: bool,
+    pub hll_min_rows: u64,
+}
+
+impl Default for AdaptiveRegionConfig {
+    fn default() -> Self {
+        Self {
+            mode: AdaptiveRegionMode::Off,
+            slots: DEFAULT_ADAPTIVE_SLOTS,
+            bytes_cap: DEFAULT_ADAPTIVE_BYTES_CAP,
+            hll_enabled: false,
+            hll_min_rows: DEFAULT_DENSE_HLL_MIN_ROWS,
+        }
+    }
+}
+
+/// Kind of window aggregation requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdaptiveWindowKind {
+    Numeric,
+    DenseHll { precision: u8 },
+}
+
+/// Canonical series predicate literal used in region identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SeriesFilterValue {
+    Integer(i64),
+    Text(String),
+}
+
+impl SeriesFilterValue {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        match v {
+            Value::Integer(n) | Value::BigInt(n) => Some(Self::Integer(*n)),
+            Value::UnsignedInteger(n) => i64::try_from(*n).ok().map(Self::Integer),
+            Value::Text(s) => Some(Self::Text(s.to_string())),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn matches(&self, v: &Value) -> bool {
+        match (self, v) {
+            (Self::Integer(expected), Value::Integer(actual) | Value::BigInt(actual)) => {
+                *expected == *actual
+            }
+            (Self::Integer(expected), Value::UnsignedInteger(actual)) => {
+                i64::try_from(*actual).ok() == Some(*expected)
+            }
+            (Self::Text(expected), Value::Text(actual)) => expected.as_str() == actual.as_ref(),
+            _ => false,
+        }
+    }
+}
+
+/// Source column `Value` variant preserved for exact `MIN`/`MAX` parity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NumericValueKind {
+    #[default]
+    Integer,
+    BigInt,
+    Float,
+}
+
+impl NumericValueKind {
+    pub fn to_value(self, v: i64) -> Value {
+        match self {
+            Self::Integer => Value::Integer(v),
+            Self::BigInt => Value::BigInt(v),
+            Self::Float => Value::Float(v as f64),
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Float, _) | (_, Self::Float) => Self::Float,
+            (Self::BigInt, _) | (_, Self::BigInt) => Self::BigInt,
+            _ => Self::Integer,
+        }
+    }
+}
+
+/// Exact numeric summary over a moving window of integer values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NumericWindowValue {
+    pub n: u64,
+    pub total: i128,
+    pub minimum: Option<i64>,
+    pub maximum: Option<i64>,
+    pub value_kind: NumericValueKind,
+}
+
+impl NumericWindowValue {
+    pub fn empty() -> Self {
+        Self {
+            n: 0,
+            total: 0,
+            minimum: None,
+            maximum: None,
+            value_kind: NumericValueKind::Integer,
+        }
+    }
+
+    pub fn average(&self) -> Option<f64> {
+        (self.n > 0).then(|| self.total as f64 / self.n as f64)
+    }
+
+    #[inline]
+    fn push(&mut self, value: i64, kind: NumericValueKind) -> bool {
+        let next_total = match self.total.checked_add(i128::from(value)) {
+            Some(v) if v.abs() <= MAX_EXACT_F64_INT => v,
+            _ => return false,
+        };
+        if self.n == 0 {
+            self.value_kind = kind;
+        } else {
+            self.value_kind = self.value_kind.merge(kind);
+        }
+        self.n += 1;
+        self.total = next_total;
+        self.minimum = Some(self.minimum.map_or(value, |cur| cur.min(value)));
+        self.maximum = Some(self.maximum.map_or(value, |cur| cur.max(value)));
+        true
+    }
+
+    #[inline]
+    fn merge(&mut self, other: &NumericWindowValue) -> bool {
+        if other.n == 0 {
+            return true;
+        }
+        let next_total = match self.total.checked_add(other.total) {
+            Some(v) if v.abs() <= MAX_EXACT_F64_INT => v,
+            _ => return false,
+        };
+        if self.n == 0 {
+            self.value_kind = other.value_kind;
+        } else {
+            self.value_kind = self.value_kind.merge(other.value_kind);
+        }
+        self.n += other.n;
+        self.total = next_total;
+        if let Some(min) = other.minimum {
+            self.minimum = Some(self.minimum.map_or(min, |cur| cur.min(min)));
+        }
+        if let Some(max) = other.maximum {
+            self.maximum = Some(self.maximum.map_or(max, |cur| cur.max(max)));
+        }
+        true
+    }
+
+    pub fn to_json_value(&self) -> crate::serde_json::Value {
+        crate::serde_json::json!({
+            "n": self.n,
+            "total": self.total as i64,
+            "minimum": self.minimum,
+            "maximum": self.maximum,
+            "average": self.average(),
+        })
+    }
+}
+
+/// Opt-in storage HyperLogLog summary over a moving window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HllWindowValue {
+    pub precision: u8,
+    pub estimate: u64,
+    pub digest: String,
+}
+
+impl HllWindowValue {
+    pub fn from_hll(hll: &HyperLogLog) -> Self {
+        Self {
+            precision: hll.precision(),
+            estimate: hll.count(),
+            digest: hll.register_digest_hex(),
+        }
+    }
+
+    pub fn to_json_value(&self) -> crate::serde_json::Value {
+        crate::serde_json::json!({
+            "precision": self.precision,
+            "estimate": self.estimate,
+            "digest": self.digest,
+        })
+    }
+}
+
+/// Evaluated moving-window value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdaptiveWindowValue {
+    Numeric(NumericWindowValue),
+    Hll(HllWindowValue),
+}
+
+impl AdaptiveWindowValue {
+    pub fn to_json_value(&self) -> crate::serde_json::Value {
+        match self {
+            Self::Numeric(v) => v.to_json_value(),
+            Self::Hll(v) => v.to_json_value(),
+        }
+    }
+}
+
+/// Full outcome + telemetry returned by a moving-window evaluation.
+#[derive(Debug, Clone)]
+pub struct AdaptiveWindowOutcome {
+    pub value: AdaptiveWindowValue,
+    pub window: [u64; 2],
+    pub served: &'static str,
+    pub shadow: Option<AdaptiveWindowValue>,
+    pub fallback: bool,
+    pub source_revision_confirmed: bool,
+    pub slots: usize,
+    pub bytes: usize,
+}
+
+impl AdaptiveWindowOutcome {
+    pub fn to_json_value(&self) -> crate::serde_json::Value {
+        crate::serde_json::json!({
+            "value": self.value.to_json_value(),
+            "window": self.window.as_slice(),
+            "served": self.served,
+            "shadow": self.shadow.as_ref().map(AdaptiveWindowValue::to_json_value),
+            "fallback": self.fallback,
+            "source_revision_confirmed": self.source_revision_confirmed,
+            "slots": self.slots,
+            "bytes": self.bytes,
+        })
+    }
+}
+
+/// Request specification for a moving-window query.
+#[derive(Debug, Clone)]
+pub struct AdaptiveWindowQuery {
+    pub table: String,
+    pub tenant: Option<String>,
+    pub ts_column: String,
+    pub series_column: Option<String>,
+    pub series_value: Option<SeriesFilterValue>,
+    pub value_column: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub kind: AdaptiveWindowKind,
+}
+
+/// Logical identity of a cached adaptive moving-window region.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RegionKey {
+    table: String,
+    manager_ptr: usize,
+    tenant: Option<String>,
+    ts_column: String,
+    series_column: Option<String>,
+    series_value: Option<SeriesFilterValue>,
+    value_column: String,
+    kind: AdaptiveWindowKind,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ObserverState {
+    recent_ticks: Vec<u64>,
+    last_tick: u64,
+}
+
+impl ObserverState {
+    fn observe_and_check(&mut self, tick: u64) -> bool {
+        let cutoff = tick.saturating_sub(LOOKBACK_STEPS.saturating_sub(1));
+        self.recent_ticks.retain(|&t| t >= cutoff);
+        let recent = self
+            .recent_ticks
+            .iter()
+            .any(|&t| tick.saturating_sub(t) <= PREVIOUS_RECENCY);
+        self.recent_ticks.push(tick);
+        self.last_tick = tick;
+        (self.recent_ticks.len() as u32) >= OBSERVATION_THRESHOLD && recent
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RingPayload {
+    Numeric(NumericWindowValue),
+    Hll { rows: u64, hll: HyperLogLog },
+}
+
+impl RingPayload {
+    fn empty(kind: AdaptiveWindowKind) -> Self {
+        match kind {
+            AdaptiveWindowKind::Numeric => Self::Numeric(NumericWindowValue::empty()),
+            AdaptiveWindowKind::DenseHll { precision } => Self::Hll {
+                rows: 0,
+                hll: HyperLogLog::with_precision(precision).unwrap_or_default(),
+            },
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Numeric(v) => *v = NumericWindowValue::empty(),
+            Self::Hll { rows, hll } => {
+                *rows = 0;
+                hll.clear();
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Numeric(_) => 0,
+            Self::Hll { hll, .. } => hll.as_bytes().len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RingSlot {
+    minute_idx: u64,
+    valid: bool,
+    revision: u64,
+    min_eid: u64,
+    max_eid: u64,
+    extra_eids: Vec<u64>,
+    payload: RingPayload,
+}
+
+impl RingSlot {
+    fn empty(kind: AdaptiveWindowKind) -> Self {
+        Self {
+            minute_idx: u64::MAX,
+            valid: false,
+            revision: 0,
+            min_eid: u64::MAX,
+            max_eid: 0,
+            extra_eids: Vec::new(),
+            payload: RingPayload::empty(kind),
+        }
+    }
+
+    fn reset_for_minute(&mut self, minute_idx: u64) {
+        self.minute_idx = minute_idx;
+        self.valid = true;
+        self.revision = self.revision.wrapping_add(1);
+        self.min_eid = u64::MAX;
+        self.max_eid = 0;
+        self.extra_eids.clear();
+        self.payload.clear();
+    }
+
+    fn invalidate(&mut self) {
+        self.valid = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn record_eid_build(&mut self, eid: u64) {
+        if eid < self.min_eid {
+            self.min_eid = eid;
+        }
+        if eid > self.max_eid {
+            self.max_eid = eid;
+        }
+    }
+
+    fn record_eid_extra(&mut self, eid: u64) {
+        if self.min_eid == u64::MAX {
+            self.min_eid = eid;
+            self.max_eid = eid;
+        } else if eid < self.min_eid || eid > self.max_eid {
+            self.extra_eids.push(eid);
+        }
+    }
+
+    fn contains_eid(&self, eid: u64) -> bool {
+        (self.min_eid != u64::MAX && eid >= self.min_eid && eid <= self.max_eid)
+            || self.extra_eids.contains(&eid)
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.payload.heap_bytes()
+            + self.extra_eids.len() * std::mem::size_of::<u64>()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EdgePoint {
+    ts_ns: u64,
+    value: i64,
+    value_kind: NumericValueKind,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRegion {
+    manager_weak: Weak<SegmentManager>,
+    kind: AdaptiveWindowKind,
+    backing_revision: u64,
+    checkpoint_revisions: Vec<(u64, u64)>,
+    source_count: usize,
+    next_eid_watermark: u64,
+    max_entity_id: u64,
+    last_used_tick: u64,
+    ring: Vec<RingSlot>,
+    /// Exact points cached ONLY for the active partial boundary minutes
+    /// (at most 2 entries: current left edge and current right edge).
+    edge_minutes: BTreeMap<u64, Vec<EdgePoint>>,
+}
+
+impl CachedRegion {
+    fn new(
+        manager: &Arc<SegmentManager>,
+        kind: AdaptiveWindowKind,
+        backing_revision: u64,
+        checkpoint_revisions: Vec<(u64, u64)>,
+        source_count: usize,
+        next_eid_watermark: u64,
+        last_used_tick: u64,
+    ) -> Self {
+        let mut ring = Vec::with_capacity(ADAPTIVE_RING_SLOTS);
+        for _ in 0..ADAPTIVE_RING_SLOTS {
+            ring.push(RingSlot::empty(kind));
+        }
+        Self {
+            manager_weak: Arc::downgrade(manager),
+            kind,
+            backing_revision,
+            checkpoint_revisions,
+            source_count,
+            next_eid_watermark,
+            max_entity_id: 0,
+            last_used_tick,
+            ring,
+            edge_minutes: BTreeMap::new(),
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let ring_bytes: usize = self.ring.iter().map(RingSlot::estimated_bytes).sum();
+        let edge_bytes: usize = self
+            .edge_minutes
+            .values()
+            .map(|pts| pts.len() * std::mem::size_of::<EdgePoint>())
+            .sum();
+        std::mem::size_of::<Self>()
+            + self.checkpoint_revisions.len() * std::mem::size_of::<(u64, u64)>()
+            + ring_bytes
+            + edge_bytes
+    }
+
+    fn slot_mut(&mut self, minute_idx: u64) -> &mut RingSlot {
+        &mut self.ring[(minute_idx as usize) % ADAPTIVE_RING_SLOTS]
+    }
+
+    fn slot(&self, minute_idx: u64) -> &RingSlot {
+        &self.ring[(minute_idx as usize) % ADAPTIVE_RING_SLOTS]
+    }
+
+    fn retain_active_edges(&mut self, left_edge: Option<u64>, right_edge: Option<u64>) {
+        self.edge_minutes
+            .retain(|&m, _| Some(m) == left_edge || Some(m) == right_edge);
+    }
+}
+
+#[derive(Debug, Default)]
+struct EngineCounters {
+    observations: AtomicU64,
+    admissions: AtomicU64,
+    evictions: AtomicU64,
+    hits: AtomicU64,
+    fallbacks: AtomicU64,
+    shadow_checks: AtomicU64,
+    shadow_divergences: AtomicU64,
+    suffix_updates: AtomicU64,
+    destructive_rebuilds: AtomicU64,
+    hll_hits: AtomicU64,
+    hll_sparse_skips: AtomicU64,
+}
+
+impl EngineCounters {
+    fn reset(&self) {
+        self.observations.store(0, Ordering::Relaxed);
+        self.admissions.store(0, Ordering::Relaxed);
+        self.evictions.store(0, Ordering::Relaxed);
+        self.hits.store(0, Ordering::Relaxed);
+        self.fallbacks.store(0, Ordering::Relaxed);
+        self.shadow_checks.store(0, Ordering::Relaxed);
+        self.shadow_divergences.store(0, Ordering::Relaxed);
+        self.suffix_updates.store(0, Ordering::Relaxed);
+        self.destructive_rebuilds.store(0, Ordering::Relaxed);
+        self.hll_hits.store(0, Ordering::Relaxed);
+        self.hll_sparse_skips.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Process-wide Prometheus metrics backing counters.
+static GLOBAL_COUNTERS: LazyLock<EngineCounters> = LazyLock::new(EngineCounters::default);
+
+/// Snapshot of runtime adaptive-region state and counters.
+#[derive(Debug, Clone)]
+pub struct AdaptiveRegionStatsSnapshot {
+    pub config: AdaptiveRegionConfig,
+    pub active_slots: usize,
+    pub bytes_used: usize,
+    pub observations: u64,
+    pub admissions: u64,
+    pub evictions: u64,
+    pub hits: u64,
+    pub fallbacks: u64,
+    pub shadow_checks: u64,
+    pub shadow_divergences: u64,
+    pub suffix_updates: u64,
+    pub destructive_rebuilds: u64,
+    pub hll_hits: u64,
+    pub hll_sparse_skips: u64,
+    pub last_query: Option<AdaptiveWindowOutcome>,
+}
+
+impl AdaptiveRegionStatsSnapshot {
+    pub fn to_json_value(&self) -> crate::serde_json::Value {
+        crate::serde_json::json!({
+            "mode": self.config.mode.as_str(),
+            "arm": self.config.mode.arm_str(),
+            "slots": self.config.slots,
+            "bytes_cap": self.config.bytes_cap,
+            "segment_ns": ADAPTIVE_SEGMENT_NS,
+            "hll_enabled": self.config.hll_enabled,
+            "hll_min_rows": self.config.hll_min_rows,
+            "active_slots": self.active_slots,
+            "bytes_used": self.bytes_used,
+            "observations": self.observations,
+            "admissions": self.admissions,
+            "evictions": self.evictions,
+            "hits": self.hits,
+            "fallbacks": self.fallbacks,
+            "shadow_checks": self.shadow_checks,
+            "shadow_divergences": self.shadow_divergences,
+            "suffix_updates": self.suffix_updates,
+            "destructive_rebuilds": self.destructive_rebuilds,
+            "hll_hits": self.hll_hits,
+            "hll_sparse_skips": self.hll_sparse_skips,
+            "last_query": self.last_query.as_ref().map(AdaptiveWindowOutcome::to_json_value),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedConfigEntry {
+    red_config_ptr: usize,
+    backing_revision: u64,
+    checkpoint_revisions: Vec<(u64, u64)>,
+    config: AdaptiveRegionConfig,
+}
+
+#[derive(Default)]
+struct EngineState {
+    tick: u64,
+    last_window: Option<(u64, u64)>,
+    observers: HashMap<RegionKey, ObserverState>,
+    slots: HashMap<RegionKey, CachedRegion>,
+    bytes_used: usize,
+    last_query: Option<AdaptiveWindowOutcome>,
+}
+
+impl EngineState {
+    fn recompute_bytes(&mut self) {
+        self.bytes_used = self.slots.values().map(CachedRegion::estimated_bytes).sum();
+    }
+
+    fn evict_for_budget(&mut self, max_slots: usize, bytes_cap: usize, counters: &EngineCounters) {
+        while self.slots.len() > max_slots
+            || (self.bytes_used > bytes_cap && !self.slots.is_empty())
+        {
+            let Some(victim_key) = self
+                .slots
+                .iter()
+                .min_by_key(|(_, region)| region.last_used_tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.slots.remove(&victim_key);
+            self.recompute_bytes();
+            counters.evictions.fetch_add(1, Ordering::Relaxed);
+            GLOBAL_COUNTERS.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn enforce_observer_cap(&mut self) {
+        if self.observers.len() <= MAX_OBSERVER_ENTRIES {
+            return;
+        }
+        if let Some(victim) = self
+            .observers
+            .iter()
+            .min_by_key(|(_, obs)| obs.last_tick)
+            .map(|(k, _)| k.clone())
+        {
+            self.observers.remove(&victim);
+        }
+    }
+}
+
+struct AdaptiveRegionEngine {
+    config_cache: Mutex<Option<CachedConfigEntry>>,
+    state: Mutex<EngineState>,
+    counters: EngineCounters,
+}
+
+impl AdaptiveRegionEngine {
+    fn new() -> Self {
+        Self {
+            config_cache: Mutex::new(None),
+            state: Mutex::new(EngineState::default()),
+            counters: EngineCounters::default(),
+        }
+    }
+}
+
+struct StoreEngineEntry {
+    store_weak: Weak<UnifiedStore>,
+    engine: Arc<AdaptiveRegionEngine>,
+}
+
+static STORE_ENGINES: LazyLock<RwLock<HashMap<usize, StoreEngineEntry>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn engine_for_store(store: &Arc<UnifiedStore>) -> Arc<AdaptiveRegionEngine> {
+    let key = Arc::as_ptr(store) as usize;
+    {
+        let read = STORE_ENGINES.read();
+        if let Some(entry) = read.get(&key) {
+            if entry.store_weak.upgrade().is_some() {
+                return Arc::clone(&entry.engine);
+            }
+        }
+    }
+    let mut write = STORE_ENGINES.write();
+    write.retain(|_, entry| entry.store_weak.upgrade().is_some());
+    let entry = write.entry(key).or_insert_with(|| StoreEngineEntry {
+        store_weak: Arc::downgrade(store),
+        engine: Arc::new(AdaptiveRegionEngine::new()),
+    });
+    Arc::clone(&entry.engine)
+}
+
+/// Resolve the active `AdaptiveRegionConfig` for `db` with fast `red.config`
+/// revision caching so `Off` mode incurs negligible per-query overhead.
+pub fn current_config(db: &RedDB) -> AdaptiveRegionConfig {
+    let store = db.store();
+    let engine = engine_for_store(&store);
+    resolve_config(&store, &engine)
+}
+
+fn resolve_config(
+    store: &Arc<UnifiedStore>,
+    engine: &AdaptiveRegionEngine,
+) -> AdaptiveRegionConfig {
+    let red_cfg_mgr = store.get_collection("red.config");
+    let rev_sig = red_cfg_mgr.as_ref().map(|m| {
+        (
+            Arc::as_ptr(m) as usize,
+            m.backing_revision(),
+            m.checkpoint_revisions(),
+        )
+    });
+    if let Some((ptr, backing_rev, ref ckpt_revs)) = rev_sig {
+        let guard = engine.config_cache.lock();
+        if let Some(cached) = guard.as_ref() {
+            if cached.red_config_ptr == ptr
+                && cached.backing_revision == backing_rev
+                && cached.checkpoint_revisions == *ckpt_revs
+            {
+                return cached.config;
+            }
+        }
+    }
+
+    let mut cfg = AdaptiveRegionConfig::default();
+    if let Some(val) = store.get_config(CONFIG_MODE_KEY) {
+        match val {
+            Value::Text(s) => {
+                if let Some(mode) = AdaptiveRegionMode::parse(&s) {
+                    cfg.mode = mode;
+                }
+            }
+            Value::Boolean(b) => {
+                cfg.mode = if b {
+                    AdaptiveRegionMode::OptIn
+                } else {
+                    AdaptiveRegionMode::Off
+                };
+            }
+            _ => {}
+        }
+    }
+    if let Some(val) = store.get_config(CONFIG_SLOTS_KEY) {
+        if let Some(n) = value_to_u64(&val) {
+            cfg.slots = n as usize;
+        }
+    }
+    if let Some(val) = store.get_config(CONFIG_BYTES_CAP_KEY) {
+        if let Some(n) = value_to_u64(&val) {
+            cfg.bytes_cap = n as usize;
+        }
+    }
+    if let Some(val) = store.get_config(CONFIG_HLL_ENABLED_KEY) {
+        match val {
+            Value::Boolean(b) => cfg.hll_enabled = b,
+            Value::Text(s) => {
+                cfg.hll_enabled =
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on");
+            }
+            Value::Integer(n) | Value::BigInt(n) => cfg.hll_enabled = n != 0,
+            Value::UnsignedInteger(n) => cfg.hll_enabled = n != 0,
+            _ => {}
+        }
+    }
+    if let Some(val) = store.get_config(CONFIG_HLL_MIN_ROWS_KEY) {
+        if let Some(n) = value_to_u64(&val) {
+            cfg.hll_min_rows = n;
+        }
+    }
+
+    if let Some((ptr, backing_rev, ckpt_revs)) = rev_sig {
+        *engine.config_cache.lock() = Some(CachedConfigEntry {
+            red_config_ptr: ptr,
+            backing_revision: backing_rev,
+            checkpoint_revisions: ckpt_revs,
+            config: cfg,
+        });
+    }
+    cfg
+}
+
+fn value_to_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Integer(i) | Value::BigInt(i) => u64::try_from(*i).ok(),
+        Value::UnsignedInteger(u) => Some(*u),
+        Value::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as u64),
+        Value::Text(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Reset all cached slots, observers, and per-runtime counters for `db`.
+pub fn reset_for_db(db: &RedDB) {
+    let store = db.store();
+    let engine = engine_for_store(&store);
+    *engine.config_cache.lock() = None;
+    let mut state = engine.state.lock();
+    *state = EngineState::default();
+    engine.counters.reset();
+}
+
+/// Snapshot live runtime stats & config for `TS_ADAPTIVE_STATS()` and `/metrics`.
+pub fn stats_snapshot_for_db(db: &RedDB) -> AdaptiveRegionStatsSnapshot {
+    let store = db.store();
+    let engine = engine_for_store(&store);
+    let config = resolve_config(&store, &engine);
+    let state = engine.state.lock();
+    AdaptiveRegionStatsSnapshot {
+        config,
+        active_slots: state.slots.len(),
+        bytes_used: state.bytes_used,
+        observations: engine.counters.observations.load(Ordering::Relaxed),
+        admissions: engine.counters.admissions.load(Ordering::Relaxed),
+        evictions: engine.counters.evictions.load(Ordering::Relaxed),
+        hits: engine.counters.hits.load(Ordering::Relaxed),
+        fallbacks: engine.counters.fallbacks.load(Ordering::Relaxed),
+        shadow_checks: engine.counters.shadow_checks.load(Ordering::Relaxed),
+        shadow_divergences: engine.counters.shadow_divergences.load(Ordering::Relaxed),
+        suffix_updates: engine.counters.suffix_updates.load(Ordering::Relaxed),
+        destructive_rebuilds: engine.counters.destructive_rebuilds.load(Ordering::Relaxed),
+        hll_hits: engine.counters.hll_hits.load(Ordering::Relaxed),
+        hll_sparse_skips: engine.counters.hll_sparse_skips.load(Ordering::Relaxed),
+        last_query: state.last_query.clone(),
+    }
+}
+
+/// Process-wide counters snapshot for Prometheus `/metrics` export.
+pub fn global_metrics_snapshot(db: &RedDB) -> AdaptiveRegionStatsSnapshot {
+    let local = stats_snapshot_for_db(db);
+    AdaptiveRegionStatsSnapshot {
+        config: local.config,
+        active_slots: local.active_slots,
+        bytes_used: local.bytes_used,
+        observations: GLOBAL_COUNTERS.observations.load(Ordering::Relaxed),
+        admissions: GLOBAL_COUNTERS.admissions.load(Ordering::Relaxed),
+        evictions: GLOBAL_COUNTERS.evictions.load(Ordering::Relaxed),
+        hits: GLOBAL_COUNTERS.hits.load(Ordering::Relaxed),
+        fallbacks: GLOBAL_COUNTERS.fallbacks.load(Ordering::Relaxed),
+        shadow_checks: GLOBAL_COUNTERS.shadow_checks.load(Ordering::Relaxed),
+        shadow_divergences: GLOBAL_COUNTERS.shadow_divergences.load(Ordering::Relaxed),
+        suffix_updates: GLOBAL_COUNTERS.suffix_updates.load(Ordering::Relaxed),
+        destructive_rebuilds: GLOBAL_COUNTERS.destructive_rebuilds.load(Ordering::Relaxed),
+        hll_hits: GLOBAL_COUNTERS.hll_hits.load(Ordering::Relaxed),
+        hll_sparse_skips: GLOBAL_COUNTERS.hll_sparse_skips.load(Ordering::Relaxed),
+        last_query: None,
+    }
+}
+
+fn inc(local: &AtomicU64, global: &AtomicU64) {
+    local.fetch_add(1, Ordering::Relaxed);
+    global.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy)]
+struct ColumnIndices {
+    ts: Option<usize>,
+    series: Option<usize>,
+    val: Option<usize>,
+}
+
+fn resolve_columns(
+    schema: Option<&[String]>,
+    ts_col: &str,
+    series_col: Option<&str>,
+    val_col: &str,
+) -> ColumnIndices {
+    let find = |name: &str| schema.and_then(|cols| cols.iter().position(|c| c == name));
+    ColumnIndices {
+        ts: find(ts_col),
+        series: series_col.and_then(find),
+        val: find(val_col),
+    }
+}
+
+#[inline]
+fn read_row_field<'a>(row: &'a RowData, idx: Option<usize>, name: &str) -> Option<&'a Value> {
+    if let Some(i) = idx {
+        if let Some(v) = row.columns.get(i) {
+            return Some(v);
+        }
+    }
+    row.get_field(name)
+}
+
+#[inline]
+fn extract_ts_ns(val: &Value) -> Option<u64> {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) => u64::try_from(*n).ok(),
+        Value::UnsignedInteger(n) => Some(*n),
+        _ => None,
+    }
+}
+
+#[inline]
+fn extract_exact_i64(val: &Value) -> Option<(i64, NumericValueKind)> {
+    match val {
+        Value::Integer(n) => {
+            (i128::from(*n).abs() <= MAX_EXACT_F64_INT).then_some((*n, NumericValueKind::Integer))
+        }
+        Value::BigInt(n) => {
+            (i128::from(*n).abs() <= MAX_EXACT_F64_INT).then_some((*n, NumericValueKind::BigInt))
+        }
+        Value::UnsignedInteger(n) => i64::try_from(*n)
+            .ok()
+            .filter(|v| i128::from(*v).abs() <= MAX_EXACT_F64_INT)
+            .map(|v| (v, NumericValueKind::Integer)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn add_hll_value(hll: &mut HyperLogLog, val: &Value) -> bool {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) => {
+            if let Ok(u) = u64::try_from(*n) {
+                hll.add_u64_decimal(u);
+                true
+            } else {
+                hll.add(n.to_string().as_bytes());
+                true
+            }
+        }
+        Value::UnsignedInteger(u) => {
+            hll.add_u64_decimal(*u);
+            true
+        }
+        Value::Text(s) => {
+            hll.add(s.as_bytes());
+            true
+        }
+        Value::Null => false,
+        _ => false,
+    }
+}
+
+#[inline]
+fn extract_hll_u64_or_reject(val: &Value) -> Option<i64> {
+    match val {
+        Value::Integer(n) | Value::BigInt(n) => Some(*n),
+        Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
+        _ => None,
+    }
+}
+
+/// Extract timestamp and check optional series filter across BOTH relational
+/// `EntityData::Row` (`CREATE TABLE` / `CREATE HYPERTABLE`) and native
+/// `EntityData::TimeSeries` (`CREATE TIMESERIES`).
+#[inline]
+fn extract_entity_ts_if_matching(
+    entity: &UnifiedEntity,
+    req: &AdaptiveWindowQuery,
+    cols: ColumnIndices,
+) -> Result<Option<u64>, ()> {
+    match &entity.data {
+        EntityData::Row(row) => {
+            if let (Some(scol), Some(sval)) = (&req.series_column, &req.series_value) {
+                let Some(actual) = read_row_field(row, cols.series, scol) else {
+                    return Ok(None);
+                };
+                if !sval.matches(actual) {
+                    return Ok(None);
+                }
+            }
+            let Some(ts_val) = read_row_field(row, cols.ts, &req.ts_column) else {
+                return Ok(None);
+            };
+            extract_ts_ns(ts_val).map(Some).ok_or(())
+        }
+        EntityData::TimeSeries(ts) => {
+            if let (Some(scol), Some(sval)) = (&req.series_column, &req.series_value) {
+                let matched = match (scol.as_str(), sval) {
+                    ("metric", SeriesFilterValue::Text(expected)) => ts.metric == *expected,
+                    (tag_col, SeriesFilterValue::Text(expected)) => {
+                        ts.tags.get(tag_col).is_some_and(|v| v == expected)
+                    }
+                    (tag_col, SeriesFilterValue::Integer(expected)) => {
+                        ts.tags.get(tag_col).and_then(|v| v.parse::<i64>().ok()) == Some(*expected)
+                    }
+                };
+                if !matched {
+                    return Ok(None);
+                }
+            }
+            match req.ts_column.as_str() {
+                "timestamp" | "timestamp_ns" | "time" => Ok(Some(ts.timestamp_ns)),
+                _ => Err(()),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+#[inline]
+fn extract_entity_ts_any(
+    entity: &UnifiedEntity,
+    req: &AdaptiveWindowQuery,
+    cols: ColumnIndices,
+) -> Option<u64> {
+    match &entity.data {
+        EntityData::Row(row) => {
+            read_row_field(row, cols.ts, &req.ts_column).and_then(extract_ts_ns)
+        }
+        EntityData::TimeSeries(ts) => match req.ts_column.as_str() {
+            "timestamp" | "timestamp_ns" | "time" => Some(ts.timestamp_ns),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[inline]
+fn extract_entity_numeric_i64(
+    entity: &UnifiedEntity,
+    req: &AdaptiveWindowQuery,
+    cols: ColumnIndices,
+) -> Option<(i64, NumericValueKind)> {
+    match &entity.data {
+        EntityData::Row(row) => {
+            read_row_field(row, cols.val, &req.value_column).and_then(extract_exact_i64)
+        }
+        EntityData::TimeSeries(ts) => {
+            if req.value_column == "value" {
+                let v = ts.value;
+                if v.is_finite() && v.fract() == 0.0 && v.abs() <= MAX_EXACT_F64_INT as f64 {
+                    Some((v as i64, NumericValueKind::Float))
+                } else {
+                    None
+                }
+            } else {
+                ts.tags
+                    .get(&req.value_column)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|n| i128::from(*n).abs() <= MAX_EXACT_F64_INT)
+                    .map(|n| (n, NumericValueKind::Integer))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn add_entity_hll_value(
+    hll: &mut HyperLogLog,
+    entity: &UnifiedEntity,
+    req: &AdaptiveWindowQuery,
+    cols: ColumnIndices,
+) -> bool {
+    match &entity.data {
+        EntityData::Row(row) => {
+            read_row_field(row, cols.val, &req.value_column).is_some_and(|v| add_hll_value(hll, v))
+        }
+        EntityData::TimeSeries(ts) => {
+            if req.value_column == "value" {
+                let v = ts.value;
+                if v.is_finite() && v.fract() == 0.0 && v >= 0.0 && v <= MAX_EXACT_F64_INT as f64 {
+                    hll.add_u64_decimal(v as u64);
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(tag_val) = ts.tags.get(&req.value_column) {
+                hll.add(tag_val.as_bytes());
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn extract_entity_hll_edge_i64(
+    entity: &UnifiedEntity,
+    req: &AdaptiveWindowQuery,
+    cols: ColumnIndices,
+) -> Option<i64> {
+    match &entity.data {
+        EntityData::Row(row) => {
+            read_row_field(row, cols.val, &req.value_column).and_then(extract_hll_u64_or_reject)
+        }
+        EntityData::TimeSeries(ts) => {
+            if req.value_column == "value" {
+                let v = ts.value;
+                if v.is_finite() && v.fract() == 0.0 && v.abs() <= MAX_EXACT_F64_INT as f64 {
+                    Some(v as i64)
+                } else {
+                    None
+                }
+            } else {
+                ts.tags
+                    .get(&req.value_column)
+                    .and_then(|s| s.parse::<i64>().ok())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate whether the current execution context is eligible for adaptive
+/// moving-window acceleration (strict fail-closed).
+fn eligibility_check(db: &RedDB, req: &AdaptiveWindowQuery, config: &AdaptiveRegionConfig) -> bool {
+    if req.end_ns <= req.start_ns {
+        return false;
+    }
+    let window_ns = req.end_ns - req.start_ns;
+    // Window must fit cleanly inside the 60-minute ring (<= 60 full minutes).
+    if window_ns > ADAPTIVE_SEGMENT_NS * (ADAPTIVE_RING_SLOTS as u64) {
+        return false;
+    }
+    if matches!(req.kind, AdaptiveWindowKind::DenseHll { .. }) && !config.hll_enabled {
+        return false;
+    }
+    // Reject if explicit transaction, SSI, branch, or active own XIDs exist.
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    if let Some(ctx) = snapshot.as_ref() {
+        if ctx.serializable_reader.is_some()
+            || ctx.branch.is_some()
+            || !ctx.own_xids.is_empty()
+            || ctx.requires_index_fallback
+        {
+            return false;
+        }
+    }
+    if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
+        if rt.current_xid().is_some() {
+            return false;
+        }
+        if crate::runtime::impl_core::rls_policy_filter(
+            &rt,
+            &req.table,
+            reddb_rql::ast::PolicyAction::Select,
+        )
+        .is_some()
+        {
+            return false;
+        }
+    }
+    if crate::runtime::masking::active_table_has_masking(&req.table) {
+        return false;
+    }
+    // Reject collections with TTL or retention policies (rows can expire
+    // asynchronously without mutating SegmentManager revisions).
+    if db.collection_default_ttl_ms(&req.table).is_some() {
+        return false;
+    }
+    if db
+        .hypertables()
+        .get(&req.table)
+        .is_some_and(|spec| spec.default_ttl_ns.is_some())
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn entity_is_visible(
+    entity: &UnifiedEntity,
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+) -> bool {
+    if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
+        return false;
+    }
+    match snapshot {
+        Some(ctx) => entity_visibility_check(ctx, entity),
+        None => entity_visible_under_current_snapshot_fast(entity),
+    }
+}
+
+#[inline]
+fn entity_visible_under_current_snapshot_fast(entity: &UnifiedEntity) -> bool {
+    crate::runtime::execution_context::entity_visible_under_current_snapshot(entity)
+}
+
+/// Raw oracle scan over `manager` for exact window `[start_ns, end_ns)`.
+/// Returns `Ok(None)` if a row fails exact numeric/HLL eligibility (e.g. float
+/// or NULL in numeric mode) so SQL callers can fall back seamlessly to the
+/// general aggregate executor.
+fn raw_window_scan(
+    manager: &SegmentManager,
+    req: &AdaptiveWindowQuery,
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+) -> RedDBResult<Option<AdaptiveWindowValue>> {
+    let schema = manager.column_schema();
+    let cols = resolve_columns(
+        schema.as_deref().map(Vec::as_slice),
+        &req.ts_column,
+        req.series_column.as_deref(),
+        &req.value_column,
+    );
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+    let mut seen = 0u64;
+    let mut cancelled = false;
+    let mut unsupported_value = false;
+
+    match req.kind {
+        AdaptiveWindowKind::Numeric => {
+            let mut agg = NumericWindowValue::empty();
+            manager
+                .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+                    if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
+                        cancelled = true;
+                        return false;
+                    }
+                    seen += 1;
+                    if !entity_is_visible(entity, snapshot) {
+                        return true;
+                    }
+                    let ts = match extract_entity_ts_if_matching(entity, req, cols) {
+                        Ok(Some(ts)) => ts,
+                        Ok(None) => return true,
+                        Err(()) => {
+                            unsupported_value = true;
+                            return false;
+                        }
+                    };
+                    if ts < req.start_ns || ts >= req.end_ns {
+                        return true;
+                    }
+                    let Some((n, kind)) = extract_entity_numeric_i64(entity, req, cols) else {
+                        unsupported_value = true;
+                        return false;
+                    };
+                    if !agg.push(n, kind) {
+                        unsupported_value = true;
+                        return false;
+                    }
+                    true
+                })
+                .map_err(RedDBError::from)?;
+            if cancelled {
+                cancel.check()?;
+            }
+            if unsupported_value {
+                return Ok(None);
+            }
+            Ok(Some(AdaptiveWindowValue::Numeric(agg)))
+        }
+        AdaptiveWindowKind::DenseHll { precision } => {
+            let mut hll = HyperLogLog::with_precision(precision)
+                .ok_or_else(|| RedDBError::Query(format!("invalid HLL precision {precision}")))?;
+            manager
+                .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+                    if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
+                        cancelled = true;
+                        return false;
+                    }
+                    seen += 1;
+                    if !entity_is_visible(entity, snapshot) {
+                        return true;
+                    }
+                    let ts = match extract_entity_ts_if_matching(entity, req, cols) {
+                        Ok(Some(ts)) => ts,
+                        Ok(None) => return true,
+                        Err(()) => {
+                            unsupported_value = true;
+                            return false;
+                        }
+                    };
+                    if ts < req.start_ns || ts >= req.end_ns {
+                        return true;
+                    }
+                    if !add_entity_hll_value(&mut hll, entity, req, cols) {
+                        unsupported_value = true;
+                        return false;
+                    }
+                    true
+                })
+                .map_err(RedDBError::from)?;
+            if cancelled {
+                cancel.check()?;
+            }
+            if unsupported_value {
+                return Ok(None);
+            }
+            Ok(Some(AdaptiveWindowValue::Hll(HllWindowValue::from_hll(
+                &hll,
+            ))))
+        }
+    }
+}
+
+/// Window boundary decomposition into full 1-minute ring indices and optional
+/// partial left/right edge minutes.
+#[derive(Debug, Clone, Copy)]
+struct WindowDecomposition {
+    first_full_min: u64,
+    last_full_min: u64,
+    left_edge_min: Option<u64>,
+    right_edge_min: Option<u64>,
+}
+
+fn decompose_window(start_ns: u64, end_ns: u64) -> WindowDecomposition {
+    let start_min = start_ns / ADAPTIVE_SEGMENT_NS;
+    let end_min = end_ns / ADAPTIVE_SEGMENT_NS;
+    if start_min == end_min {
+        return WindowDecomposition {
+            first_full_min: end_min,
+            last_full_min: end_min,
+            left_edge_min: Some(start_min),
+            right_edge_min: None,
+        };
+    }
+    let left_edge_min = (!start_ns.is_multiple_of(ADAPTIVE_SEGMENT_NS)).then_some(start_min);
+    let first_full_min = if left_edge_min.is_some() {
+        start_min + 1
+    } else {
+        start_min
+    };
+    let right_edge_min = (!end_ns.is_multiple_of(ADAPTIVE_SEGMENT_NS)).then_some(end_min);
+    let last_full_min = end_min;
+    WindowDecomposition {
+        first_full_min,
+        last_full_min,
+        left_edge_min,
+        right_edge_min,
+    }
+}
+
+#[derive(Debug)]
+struct BuildResult {
+    region: CachedRegion,
+    full_minute_rows: u64,
+}
+
+/// Build a fresh `CachedRegion` covering all full minutes and edge minutes of
+/// `req` in a single scan with ZERO locks held on `EngineState`.
+#[allow(clippy::too_many_arguments)]
+fn build_region_from_source(
+    store: &UnifiedStore,
+    manager: &Arc<SegmentManager>,
+    req: &AdaptiveWindowQuery,
+    decomp: WindowDecomposition,
+    tick: u64,
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+    snapshot_mgr: Option<&reddb_engine::transaction::snapshot::SnapshotManager>,
+) -> RedDBResult<Option<BuildResult>> {
+    let backing_rev = manager.backing_revision();
+    let ckpt_revs = manager.checkpoint_revisions();
+    let source_count = manager.count();
+    let next_eid_watermark = store.next_entity_id_snapshot();
+    let mut region = CachedRegion::new(
+        manager,
+        req.kind,
+        backing_rev,
+        ckpt_revs.clone(),
+        source_count,
+        next_eid_watermark,
+        tick,
+    );
+
+    let lo_min = decomp.left_edge_min.unwrap_or(decomp.first_full_min);
+    let hi_min = decomp
+        .right_edge_min
+        .unwrap_or_else(|| decomp.last_full_min.saturating_sub(1));
+
+    // Pre-initialize ring slots for the full minutes in this window so even
+    // empty minutes are marked valid for this minute_idx.
+    for m in decomp.first_full_min..decomp.last_full_min {
+        region.slot_mut(m).reset_for_minute(m);
+    }
+    if let Some(m) = decomp.left_edge_min {
+        region.edge_minutes.insert(m, Vec::new());
+    }
+    if let Some(m) = decomp.right_edge_min {
+        region.edge_minutes.insert(m, Vec::new());
+    }
+
+    let schema = manager.column_schema();
+    let cols = resolve_columns(
+        schema.as_deref().map(Vec::as_slice),
+        &req.ts_column,
+        req.series_column.as_deref(),
+        &req.value_column,
+    );
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+    let mut seen = 0u64;
+    let mut cancelled = false;
+    let mut abort_build = false;
+    let mut full_minute_rows = 0u64;
+    let mut max_eid = 0u64;
+
+    manager
+        .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+            if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
+                cancelled = true;
+                return false;
+            }
+            seen += 1;
+            let raw_id = entity.id.raw();
+            if raw_id > max_eid {
+                max_eid = raw_id;
+            }
+            // Never cache uncommitted / active-writer rows into shared rings.
+            if let Some(sm) = snapshot_mgr {
+                if (entity.xmin != 0 && sm.is_active(entity.xmin))
+                    || (entity.xmax != 0 && sm.is_active(entity.xmax))
+                {
+                    if let Some(ts) = extract_entity_ts_any(entity, req, cols) {
+                        if ts >= req.end_ns {
+                            return true;
+                        }
+                    }
+                    abort_build = true;
+                    return false;
+                }
+            }
+            if !entity_is_visible(entity, snapshot) {
+                return true;
+            }
+            let ts = match extract_entity_ts_if_matching(entity, req, cols) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => return true,
+                Err(()) => {
+                    abort_build = true;
+                    return false;
+                }
+            };
+            let m = ts / ADAPTIVE_SEGMENT_NS;
+            if m < lo_min || m > hi_min {
+                return true;
+            }
+
+            if m >= decomp.first_full_min && m < decomp.last_full_min {
+                let slot = region.slot_mut(m);
+                slot.record_eid_build(raw_id);
+                match &mut slot.payload {
+                    RingPayload::Numeric(num) => {
+                        let Some((n, is_float)) = extract_entity_numeric_i64(entity, req, cols)
+                        else {
+                            abort_build = true;
+                            return false;
+                        };
+                        if !num.push(n, is_float) {
+                            abort_build = true;
+                            return false;
+                        }
+                    }
+                    RingPayload::Hll { rows, hll } => {
+                        if !add_entity_hll_value(hll, entity, req, cols) {
+                            abort_build = true;
+                            return false;
+                        }
+                        *rows += 1;
+                    }
+                }
+                full_minute_rows += 1;
+            }
+            if let Some(edge_vec) = region.edge_minutes.get_mut(&m) {
+                let Some((n, value_kind)) = (match req.kind {
+                    AdaptiveWindowKind::Numeric => extract_entity_numeric_i64(entity, req, cols),
+                    AdaptiveWindowKind::DenseHll { .. } => {
+                        extract_entity_hll_edge_i64(entity, req, cols)
+                            .map(|n| (n, NumericValueKind::Integer))
+                    }
+                }) else {
+                    abort_build = true;
+                    return false;
+                };
+                edge_vec.push(EdgePoint {
+                    ts_ns: ts,
+                    value: n,
+                    value_kind,
+                });
+            }
+            true
+        })
+        .map_err(RedDBError::from)?;
+
+    if cancelled {
+        cancel.check()?;
+    }
+    if abort_build {
+        return Ok(None);
+    }
+    // Confirm source revision did not undergo an unseen pre-cutoff change
+    // during our scan. If concurrent post-cutoff appends happened, verify all
+    // new entities are strictly >= end_ns or leave checkpoint_revisions at
+    // `ckpt_revs` so the next delta sync picks them up!
+    if manager.backing_revision() != backing_rev {
+        return Ok(None);
+    }
+    if manager.checkpoint_revisions() != ckpt_revs {
+        // Verify whether any concurrent mutation during the scan touched
+        // rows < end_ns; if so, do not cache this build!
+        let Some(during) = manager.checkpoint_mutations_since(&ckpt_revs) else {
+            return Ok(None);
+        };
+        for eid in during {
+            let Ok(Some(ent)) = manager.try_get(eid, SCAN_READ_LIMIT_BYTES) else {
+                return Ok(None);
+            };
+            let Some(ts) = extract_entity_ts_any(&ent, req, cols) else {
+                return Ok(None);
+            };
+            if ts < req.end_ns || ent.xmax != 0 || eid.raw() <= max_eid {
+                return Ok(None);
+            }
+        }
+    }
+    region.max_entity_id = max_eid;
+    Ok(Some(BuildResult {
+        region,
+        full_minute_rows,
+    }))
+}
+
+/// Compute total segment revision delta between `before` and `after`.
+/// Returns `None` if any previously observed segment disappeared or regressed.
+fn segment_revision_delta(before: &[(u64, u64)], after: &[(u64, u64)]) -> Option<u64> {
+    let prev: HashMap<u64, u64> = before.iter().copied().collect();
+    if prev.len() != before.len() {
+        return None;
+    }
+    let mut retained = 0usize;
+    let mut delta = 0u64;
+    for &(seg_id, rev) in after {
+        if let Some(&old_rev) = prev.get(&seg_id) {
+            retained += 1;
+            if rev < old_rev {
+                return None;
+            }
+            delta = delta.checked_add(rev - old_rev)?;
+        } else {
+            delta = delta.checked_add(rev)?;
+        }
+    }
+    (retained == prev.len()).then_some(delta)
+}
+
+/// Synchronize an existing `CachedRegion` against `manager` using
+/// `checkpoint_mutations_since` (or proven append-only `EntityId` watermark
+/// delta probing when segment mutation journals are disabled), applying O(Δ)
+/// suffix-appends for new rows and targeted per-minute invalidation/rebuild
+/// for destructive mutations. Runs with ZERO lock held on `EngineState`.
+#[allow(clippy::too_many_arguments)]
+fn sync_and_evaluate_region(
+    store: &UnifiedStore,
+    region: &mut CachedRegion,
+    manager: &Arc<SegmentManager>,
+    req: &AdaptiveWindowQuery,
+    decomp: WindowDecomposition,
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+    snapshot_mgr: Option<&reddb_engine::transaction::snapshot::SnapshotManager>,
+    counters: &EngineCounters,
+) -> RedDBResult<Option<AdaptiveWindowValue>> {
+    let backing_rev = manager.backing_revision();
+    if backing_rev != region.backing_revision {
+        return Ok(None);
+    }
+    let current_ckpts = manager.checkpoint_revisions();
+    let current_count = manager.count();
+    let current_next_eid = store.next_entity_id_snapshot();
+    let schema = manager.column_schema();
+    let cols = resolve_columns(
+        schema.as_deref().map(Vec::as_slice),
+        &req.ts_column,
+        req.series_column.as_deref(),
+        &req.value_column,
+    );
+
+    let mut advance_checkpoint_revs = true;
+    let mut new_max_eid = region.max_entity_id;
+
+    if current_ckpts != region.checkpoint_revisions {
+        let changed_ids = if let Some(ids) =
+            manager.checkpoint_mutations_since(&region.checkpoint_revisions)
+        {
+            ids
+        } else {
+            // Segment mutation journals are off (e.g. in-memory or
+            // pre-checkpoint standalone segments). Prove strictly whether
+            // every mutation since `region.checkpoint_revisions` was a
+            // pure append (`rev_delta == count_delta > 0`): any UPDATE or
+            // DELETE strictly forces `rev_delta > count_delta`.
+            let rev_delta = segment_revision_delta(&region.checkpoint_revisions, &current_ckpts);
+            let count_delta = current_count as isize - region.source_count as isize;
+            let append_only_proven = rev_delta.is_some_and(|d| d > 0 && count_delta == d as isize)
+                && current_next_eid > region.next_eid_watermark
+                && (current_next_eid - region.next_eid_watermark) <= MAX_DIRECT_EID_SPAN;
+            if !append_only_proven {
+                // Destructive UPDATE/DELETE or large span: record rebuild
+                // and fall back cleanly to `build_region_from_source`.
+                inc(
+                    &counters.destructive_rebuilds,
+                    &GLOBAL_COUNTERS.destructive_rebuilds,
+                );
+                return Ok(None);
+            }
+            let expected_new = count_delta as usize;
+            let mut found = Vec::with_capacity(expected_new);
+            for raw_id in region.next_eid_watermark..current_next_eid {
+                let eid = EntityId::new(raw_id);
+                if manager
+                    .try_get(eid, SCAN_READ_LIMIT_BYTES)
+                    .map_err(RedDBError::from)?
+                    .is_some()
+                {
+                    found.push(eid);
+                }
+            }
+            if found.len() != expected_new {
+                // An EntityId was allocated before the watermark or a
+                // concurrent race occurred; fail closed to clean rebuild.
+                inc(
+                    &counters.destructive_rebuilds,
+                    &GLOBAL_COUNTERS.destructive_rebuilds,
+                );
+                return Ok(None);
+            }
+            found
+        };
+        let mut suffix_applied = false;
+        for eid in changed_ids {
+            let raw_id = eid.raw();
+            let ent_opt = manager
+                .try_get(eid, SCAN_READ_LIMIT_BYTES)
+                .map_err(RedDBError::from)?;
+            let Some(entity) = ent_opt else {
+                // Entity physically gone: invalidate any ring slot or edge
+                // that might have contained it (conservative).
+                for slot in &mut region.ring {
+                    if slot.valid && slot.contains_eid(raw_id) {
+                        slot.invalidate();
+                    }
+                }
+                region.edge_minutes.clear();
+                continue;
+            };
+
+            let active_xmin =
+                snapshot_mgr.is_some_and(|sm| entity.xmin != 0 && sm.is_active(entity.xmin));
+            let active_xmax =
+                snapshot_mgr.is_some_and(|sm| entity.xmax != 0 && sm.is_active(entity.xmax));
+
+            let ts = match extract_entity_ts_if_matching(&entity, req, cols) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => continue,
+                Err(()) => return Ok(None),
+            };
+            let m = ts / ADAPTIVE_SEGMENT_NS;
+
+            if active_xmin || active_xmax {
+                if ts >= req.end_ns && raw_id > region.max_entity_id && !active_xmax {
+                    // Concurrent post-cutoff writer: do not advance checkpoint
+                    // cursor past this active entity so the next tick folds it.
+                    advance_checkpoint_revs = false;
+                    continue;
+                }
+                // Active uncommitted write inside our window: fail closed!
+                return Ok(None);
+            }
+
+            let is_pure_append = raw_id > region.max_entity_id
+                && entity.xmax == 0
+                && entity_is_visible(&entity, snapshot);
+
+            if is_pure_append {
+                if raw_id > new_max_eid {
+                    new_max_eid = raw_id;
+                }
+                // Fold into ring slot if that minute is currently valid in our ring.
+                let slot = region.slot_mut(m);
+                if slot.valid && slot.minute_idx == m {
+                    slot.record_eid_extra(raw_id);
+                    match &mut slot.payload {
+                        RingPayload::Numeric(num) => {
+                            let Some((n, is_float)) =
+                                extract_entity_numeric_i64(&entity, req, cols)
+                            else {
+                                return Ok(None);
+                            };
+                            if !num.push(n, is_float) {
+                                return Ok(None);
+                            }
+                        }
+                        RingPayload::Hll { rows, hll } => {
+                            if !add_entity_hll_value(hll, &entity, req, cols) {
+                                return Ok(None);
+                            }
+                            *rows += 1;
+                        }
+                    }
+                    suffix_applied = true;
+                } else if slot.minute_idx == m {
+                    // Already invalidated (dirty); record eid so targeted
+                    // rebuild still sees this new version.
+                    slot.record_eid_extra(raw_id);
+                }
+                if let Some(edge_vec) = region.edge_minutes.get_mut(&m) {
+                    let Some((n, value_kind)) = (match req.kind {
+                        AdaptiveWindowKind::Numeric => {
+                            extract_entity_numeric_i64(&entity, req, cols)
+                        }
+                        AdaptiveWindowKind::DenseHll { .. } => {
+                            extract_entity_hll_edge_i64(&entity, req, cols)
+                                .map(|n| (n, NumericValueKind::Integer))
+                        }
+                    }) else {
+                        return Ok(None);
+                    };
+                    edge_vec.push(EdgePoint {
+                        ts_ns: ts,
+                        value: n,
+                        value_kind,
+                    });
+                }
+            } else {
+                // Destructive mutation (`UPDATE` / `DELETE` / tombstone) or
+                // modified existing entity: invalidate ONLY minute `m`!
+                if raw_id > new_max_eid {
+                    new_max_eid = raw_id;
+                }
+                let slot = region.slot_mut(m);
+                if slot.minute_idx == m {
+                    slot.invalidate();
+                    slot.record_eid_extra(raw_id);
+                }
+                region.edge_minutes.remove(&m);
+            }
+        }
+        if suffix_applied {
+            inc(&counters.suffix_updates, &GLOBAL_COUNTERS.suffix_updates);
+        }
+        if advance_checkpoint_revs {
+            region.checkpoint_revisions = current_ckpts;
+            region.source_count = current_count;
+            region.next_eid_watermark = current_next_eid;
+            region.max_entity_id = new_max_eid;
+        }
+    }
+
+    // Determine which full minutes in `[first_full_min, last_full_min)` are
+    // missing or invalidated, and which partial edge minutes need loading.
+    let mut missing_full: HashSet<u64> = HashSet::new();
+    for m in decomp.first_full_min..decomp.last_full_min {
+        let slot = region.slot(m);
+        if !slot.valid || slot.minute_idx != m {
+            missing_full.insert(m);
+        }
+    }
+    let mut missing_edges: HashSet<u64> = HashSet::new();
+    if let Some(m) = decomp.left_edge_min {
+        if !region.edge_minutes.contains_key(&m) {
+            missing_edges.insert(m);
+        }
+    }
+    if let Some(m) = decomp.right_edge_min {
+        if !region.edge_minutes.contains_key(&m) {
+            missing_edges.insert(m);
+        }
+    }
+
+    if !missing_full.is_empty() || !missing_edges.is_empty() {
+        // Fast path: if ONLY a single known clean minute needs edge loading
+        // (e.g. left_edge_min rolling from M0 -> M1 where M1 was already a
+        // valid ring slot with bounded min_eid..=max_eid!), probe ONLY that
+        // minute's EntityId range instead of scanning the whole collection!
+        let mut probed_edges = HashSet::new();
+        for &m in &missing_edges {
+            if missing_full.contains(&m) {
+                continue;
+            }
+            let slot = region.slot(m);
+            if slot.valid && slot.minute_idx == m {
+                if slot.min_eid == u64::MAX {
+                    // Proven empty minute!
+                    region.edge_minutes.insert(m, Vec::new());
+                    probed_edges.insert(m);
+                } else if slot.max_eid.saturating_sub(slot.min_eid) <= MAX_DIRECT_EID_SPAN {
+                    if let Some(pts) = probe_minute_edge_by_eids(
+                        manager,
+                        req,
+                        cols,
+                        m,
+                        slot.min_eid,
+                        slot.max_eid,
+                        &slot.extra_eids,
+                        snapshot,
+                    )? {
+                        region.edge_minutes.insert(m, pts);
+                        probed_edges.insert(m);
+                    }
+                }
+            }
+        }
+        for m in probed_edges {
+            missing_edges.remove(&m);
+        }
+
+        // If any full minutes or edge minutes are still missing, rebuild them
+        // in ONE pass over `manager`.
+        if !missing_full.is_empty() || !missing_edges.is_empty() {
+            if !missing_full.is_empty() {
+                inc(
+                    &counters.destructive_rebuilds,
+                    &GLOBAL_COUNTERS.destructive_rebuilds,
+                );
+            }
+            let ok = refill_minutes_from_source(
+                region,
+                manager,
+                req,
+                cols,
+                &missing_full,
+                &missing_edges,
+                snapshot,
+            )?;
+            if !ok {
+                return Ok(None);
+            }
+        }
+    }
+
+    region.retain_active_edges(decomp.left_edge_min, decomp.right_edge_min);
+
+    // Combine full minutes from the ring + filtered boundary points from
+    // `edge_minutes`.
+    combine_window(region, req, decomp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_minute_edge_by_eids(
+    manager: &SegmentManager,
+    req: &AdaptiveWindowQuery,
+    cols: ColumnIndices,
+    minute_idx: u64,
+    min_eid: u64,
+    max_eid: u64,
+    extra_eids: &[u64],
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+) -> RedDBResult<Option<Vec<EdgePoint>>> {
+    let mut pts = Vec::new();
+    let mut visit = |raw_id: u64| -> RedDBResult<bool> {
+        let Some(entity) = manager
+            .try_get(EntityId::new(raw_id), SCAN_READ_LIMIT_BYTES)
+            .map_err(RedDBError::from)?
+        else {
+            return Ok(true);
+        };
+        if !entity_is_visible(&entity, snapshot) {
+            return Ok(true);
+        }
+        let ts = match extract_entity_ts_if_matching(&entity, req, cols) {
+            Ok(Some(ts)) => ts,
+            Ok(None) => return Ok(true),
+            Err(()) => return Ok(false),
+        };
+        if ts / ADAPTIVE_SEGMENT_NS != minute_idx {
+            return Ok(true);
+        }
+        let Some((n, value_kind)) = (match req.kind {
+            AdaptiveWindowKind::Numeric => extract_entity_numeric_i64(&entity, req, cols),
+            AdaptiveWindowKind::DenseHll { .. } => extract_entity_hll_edge_i64(&entity, req, cols)
+                .map(|n| (n, NumericValueKind::Integer)),
+        }) else {
+            return Ok(false);
+        };
+        pts.push(EdgePoint {
+            ts_ns: ts,
+            value: n,
+            value_kind,
+        });
+        Ok(true)
+    };
+    for raw_id in min_eid..=max_eid {
+        if !visit(raw_id)? {
+            return Ok(None);
+        }
+    }
+    for &raw_id in extra_eids {
+        if raw_id >= min_eid && raw_id <= max_eid {
+            continue;
+        }
+        if !visit(raw_id)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(pts))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refill_minutes_from_source(
+    region: &mut CachedRegion,
+    manager: &SegmentManager,
+    req: &AdaptiveWindowQuery,
+    cols: ColumnIndices,
+    missing_full: &HashSet<u64>,
+    missing_edges: &HashSet<u64>,
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+) -> RedDBResult<bool> {
+    for &m in missing_full {
+        region.slot_mut(m).reset_for_minute(m);
+    }
+    for &m in missing_edges {
+        region.edge_minutes.insert(m, Vec::new());
+    }
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+    let mut seen = 0u64;
+    let mut cancelled = false;
+    let mut abort = false;
+
+    manager
+        .try_for_each_entity(SCAN_READ_LIMIT_BYTES, |entity| {
+            if cancel.is_active() && (seen & 1023) == 0 && cancel.check().is_err() {
+                cancelled = true;
+                return false;
+            }
+            seen += 1;
+            if !entity_is_visible(entity, snapshot) {
+                return true;
+            }
+            let ts = match extract_entity_ts_if_matching(entity, req, cols) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => return true,
+                Err(()) => {
+                    abort = true;
+                    return false;
+                }
+            };
+            let m = ts / ADAPTIVE_SEGMENT_NS;
+            let want_full = missing_full.contains(&m);
+            let want_edge = missing_edges.contains(&m);
+            if !want_full && !want_edge {
+                return true;
+            }
+            if want_full {
+                let slot = region.slot_mut(m);
+                slot.record_eid_build(entity.id.raw());
+                match &mut slot.payload {
+                    RingPayload::Numeric(num) => {
+                        let Some((n, is_float)) = extract_entity_numeric_i64(entity, req, cols)
+                        else {
+                            abort = true;
+                            return false;
+                        };
+                        if !num.push(n, is_float) {
+                            abort = true;
+                            return false;
+                        }
+                    }
+                    RingPayload::Hll { rows, hll } => {
+                        if !add_entity_hll_value(hll, entity, req, cols) {
+                            abort = true;
+                            return false;
+                        }
+                        *rows += 1;
+                    }
+                }
+            }
+            if want_edge {
+                let Some((n, value_kind)) = (match req.kind {
+                    AdaptiveWindowKind::Numeric => extract_entity_numeric_i64(entity, req, cols),
+                    AdaptiveWindowKind::DenseHll { .. } => {
+                        extract_entity_hll_edge_i64(entity, req, cols)
+                            .map(|n| (n, NumericValueKind::Integer))
+                    }
+                }) else {
+                    abort = true;
+                    return false;
+                };
+                if let Some(vec) = region.edge_minutes.get_mut(&m) {
+                    vec.push(EdgePoint {
+                        ts_ns: ts,
+                        value: n,
+                        value_kind,
+                    });
+                }
+            }
+            true
+        })
+        .map_err(RedDBError::from)?;
+
+    if cancelled {
+        cancel.check()?;
+    }
+    Ok(!abort)
+}
+
+fn combine_window(
+    region: &CachedRegion,
+    req: &AdaptiveWindowQuery,
+    decomp: WindowDecomposition,
+) -> RedDBResult<Option<AdaptiveWindowValue>> {
+    match region.kind {
+        AdaptiveWindowKind::Numeric => {
+            let mut acc = NumericWindowValue::empty();
+            for m in decomp.first_full_min..decomp.last_full_min {
+                let slot = region.slot(m);
+                if !slot.valid || slot.minute_idx != m {
+                    return Ok(None);
+                }
+                let RingPayload::Numeric(bucket) = &slot.payload else {
+                    return Ok(None);
+                };
+                if !acc.merge(bucket) {
+                    return Ok(None);
+                }
+            }
+            for edge_min in [decomp.left_edge_min, decomp.right_edge_min]
+                .into_iter()
+                .flatten()
+            {
+                let Some(pts) = region.edge_minutes.get(&edge_min) else {
+                    return Ok(None);
+                };
+                for pt in pts {
+                    if pt.ts_ns >= req.start_ns
+                        && pt.ts_ns < req.end_ns
+                        && !acc.push(pt.value, pt.value_kind)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some(AdaptiveWindowValue::Numeric(acc)))
+        }
+        AdaptiveWindowKind::DenseHll { precision } => {
+            let mut merged = HyperLogLog::with_precision(precision)
+                .ok_or_else(|| RedDBError::Query(format!("invalid HLL precision {precision}")))?;
+            for m in decomp.first_full_min..decomp.last_full_min {
+                let slot = region.slot(m);
+                if !slot.valid || slot.minute_idx != m {
+                    return Ok(None);
+                }
+                let RingPayload::Hll { hll, .. } = &slot.payload else {
+                    return Ok(None);
+                };
+                merged.merge(hll);
+            }
+            for edge_min in [decomp.left_edge_min, decomp.right_edge_min]
+                .into_iter()
+                .flatten()
+            {
+                let Some(pts) = region.edge_minutes.get(&edge_min) else {
+                    return Ok(None);
+                };
+                for pt in pts {
+                    if pt.ts_ns >= req.start_ns && pt.ts_ns < req.end_ns {
+                        if let Ok(u) = u64::try_from(pt.value) {
+                            merged.add_u64_decimal(u);
+                        } else {
+                            merged.add(pt.value.to_string().as_bytes());
+                        }
+                    }
+                }
+            }
+            Ok(Some(AdaptiveWindowValue::Hll(HllWindowValue::from_hll(
+                &merged,
+            ))))
+        }
+    }
+}
+
+/// Evaluate a moving-window query under the active `AdaptiveRegionConfig`
+/// (`Off` / `Shadow` / `OptIn`).
+///
+/// Returns `Ok(None)` when the underlying rows contain unsupported values
+/// (e.g. floats/NULLs in numeric mode) so SQL callers can fall back seamlessly
+/// to the general aggregate executor.
+pub fn evaluate_window(
+    db: &RedDB,
+    req: &AdaptiveWindowQuery,
+) -> RedDBResult<Option<AdaptiveWindowOutcome>> {
+    let store = db.store();
+    let Some(manager) = store.get_collection(&req.table) else {
+        return Ok(None);
+    };
+    let engine = engine_for_store(&store);
+    let config = resolve_config(&store, &engine);
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let snapshot_mgr = db
+        .runtime
+        .get()
+        .and_then(|w| w.upgrade())
+        .map(|rt| rt.snapshot_manager().clone());
+
+    // Reference / Off mode: completely bypass adaptive regions with 0 slots
+    // and 0 shadow checks.
+    if config.mode == AdaptiveRegionMode::Off {
+        let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
+            return Ok(None);
+        };
+        return Ok(Some(AdaptiveWindowOutcome {
+            value: raw,
+            window: [req.start_ns, req.end_ns],
+            served: "raw",
+            shadow: None,
+            fallback: false,
+            source_revision_confirmed: true,
+            slots: 0,
+            bytes: 0,
+        }));
+    }
+
+    // Strict fail-closed eligibility gate.
+    if !eligibility_check(db, req, &config) {
+        inc(&engine.counters.fallbacks, &GLOBAL_COUNTERS.fallbacks);
+        let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
+            return Ok(None);
+        };
+        let mut st = engine.state.lock();
+        let outcome = AdaptiveWindowOutcome {
+            value: raw,
+            window: [req.start_ns, req.end_ns],
+            served: "raw",
+            shadow: None,
+            fallback: true,
+            source_revision_confirmed: false,
+            slots: st.slots.len(),
+            bytes: st.bytes_used,
+        };
+        st.last_query = Some(outcome.clone());
+        return Ok(Some(outcome));
+    }
+
+    let key = RegionKey {
+        table: req.table.clone(),
+        manager_ptr: Arc::as_ptr(&manager) as usize,
+        tenant: req.tenant.clone(),
+        ts_column: req.ts_column.clone(),
+        series_column: req.series_column.clone(),
+        series_value: req.series_value.clone(),
+        value_column: req.value_column.clone(),
+        kind: req.kind,
+    };
+    let decomp = decompose_window(req.start_ns, req.end_ns);
+
+    // Step 1: Under short lock, observe tick + check whether a cached slot
+    // already exists or whether this observation satisfies 3-of-8 admission.
+    // All series visited within the same moving window `[start_ns, end_ns)`
+    // share the same step tick; advancing the window (or re-querying the same
+    // region within the same window) advances the step tick by 1.
+    // Remove the cached slot temporarily so we NEVER hold the mutex during
+    // source scans!
+    inc(&engine.counters.observations, &GLOBAL_COUNTERS.observations);
+    let (tick, existing_slot, admitted_now) = {
+        let mut st = engine.state.lock();
+        let win = (req.start_ns, req.end_ns);
+        let already_observed_this_tick = st
+            .observers
+            .get(&key)
+            .is_some_and(|obs| obs.last_tick == st.tick && st.tick > 0);
+        if st.tick == 0 || st.last_window != Some(win) || already_observed_this_tick {
+            st.tick = st.tick.saturating_add(1);
+            st.last_window = Some(win);
+        }
+        let tick = st.tick;
+        st.evict_for_budget(config.slots, config.bytes_cap, &engine.counters);
+        let obs = st.observers.entry(key.clone()).or_default();
+        let qualified = obs.observe_and_check(tick);
+        st.enforce_observer_cap();
+
+        let existing = st.slots.remove(&key).filter(|region| {
+            region
+                .manager_weak
+                .upgrade()
+                .is_some_and(|m| Arc::ptr_eq(&m, &manager))
+        });
+        st.recompute_bytes();
+        let existing_is_none = existing.is_none();
+        (
+            tick,
+            existing,
+            existing_is_none && qualified && config.slots > 0,
+        )
+    };
+
+    // Step 2: Outside any lock, evaluate candidate (sync existing OR build
+    // newly admitted region).
+    let mut candidate_region: Option<CachedRegion> = None;
+    let mut candidate_value: Option<AdaptiveWindowValue> = None;
+    let mut used_fallback = false;
+    let mut revision_confirmed = true;
+
+    if let Some(mut region) = existing_slot {
+        region.last_used_tick = tick;
+        match sync_and_evaluate_region(
+            &store,
+            &mut region,
+            &manager,
+            req,
+            decomp,
+            snapshot.as_ref(),
+            snapshot_mgr.as_deref(),
+            &engine.counters,
+        )? {
+            Some(val) => {
+                candidate_value = Some(val);
+                candidate_region = Some(region);
+            }
+            None => {
+                // Revision/journal uncertain or backing rotated: rebuild
+                // cleanly once before falling back.
+                if let Some(built) = build_region_from_source(
+                    &store,
+                    &manager,
+                    req,
+                    decomp,
+                    tick,
+                    snapshot.as_ref(),
+                    snapshot_mgr.as_deref(),
+                )? {
+                    if let Some(val) = combine_window(&built.region, req, decomp)? {
+                        candidate_value = Some(val);
+                        candidate_region = Some(built.region);
+                    } else {
+                        used_fallback = true;
+                        revision_confirmed = false;
+                    }
+                } else {
+                    used_fallback = true;
+                    revision_confirmed = false;
+                }
+            }
+        }
+    } else if admitted_now {
+        if let Some(built) = build_region_from_source(
+            &store,
+            &manager,
+            req,
+            decomp,
+            tick,
+            snapshot.as_ref(),
+            snapshot_mgr.as_deref(),
+        )? {
+            let hll_sparse_blocked = matches!(req.kind, AdaptiveWindowKind::DenseHll { .. })
+                && built.full_minute_rows < config.hll_min_rows;
+            if hll_sparse_blocked {
+                inc(
+                    &engine.counters.hll_sparse_skips,
+                    &GLOBAL_COUNTERS.hll_sparse_skips,
+                );
+            } else if built.region.estimated_bytes() <= config.bytes_cap {
+                if let Some(val) = combine_window(&built.region, req, decomp)? {
+                    inc(&engine.counters.admissions, &GLOBAL_COUNTERS.admissions);
+                    candidate_value = Some(val);
+                    candidate_region = Some(built.region);
+                }
+            }
+        } else {
+            used_fallback = true;
+            revision_confirmed = false;
+        }
+    }
+
+    // Step 3: Re-insert cached region under short lock and enforce strict
+    // slot + byte budgets.
+    let (active_slots, bytes_used) = {
+        let mut st = engine.state.lock();
+        if let Some(region) = candidate_region {
+            if region.estimated_bytes() <= config.bytes_cap && config.slots > 0 {
+                st.slots.insert(key, region);
+                st.recompute_bytes();
+                st.evict_for_budget(config.slots, config.bytes_cap, &engine.counters);
+            }
+        }
+        (st.slots.len(), st.bytes_used)
+    };
+
+    // Step 4: Finalize according to `Shadow` vs `OptIn`.
+    let outcome = match config.mode {
+        AdaptiveRegionMode::Off => unreachable!(),
+        AdaptiveRegionMode::Shadow => {
+            let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
+                return Ok(None);
+            };
+            if let Some(ref shadow_val) = candidate_value {
+                inc(
+                    &engine.counters.shadow_checks,
+                    &GLOBAL_COUNTERS.shadow_checks,
+                );
+                if *shadow_val != raw {
+                    inc(
+                        &engine.counters.shadow_divergences,
+                        &GLOBAL_COUNTERS.shadow_divergences,
+                    );
+                }
+            }
+            if used_fallback {
+                inc(&engine.counters.fallbacks, &GLOBAL_COUNTERS.fallbacks);
+            }
+            AdaptiveWindowOutcome {
+                value: raw,
+                window: [req.start_ns, req.end_ns],
+                served: "raw",
+                shadow: candidate_value,
+                fallback: used_fallback,
+                source_revision_confirmed: revision_confirmed,
+                slots: active_slots,
+                bytes: bytes_used,
+            }
+        }
+        AdaptiveRegionMode::OptIn => {
+            if let Some(val) = candidate_value {
+                inc(&engine.counters.hits, &GLOBAL_COUNTERS.hits);
+                if matches!(req.kind, AdaptiveWindowKind::DenseHll { .. }) {
+                    inc(&engine.counters.hll_hits, &GLOBAL_COUNTERS.hll_hits);
+                }
+                AdaptiveWindowOutcome {
+                    value: val,
+                    window: [req.start_ns, req.end_ns],
+                    served: "candidate",
+                    shadow: None,
+                    fallback: false,
+                    source_revision_confirmed: true,
+                    slots: active_slots,
+                    bytes: bytes_used,
+                }
+            } else {
+                if used_fallback {
+                    inc(&engine.counters.fallbacks, &GLOBAL_COUNTERS.fallbacks);
+                }
+                let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
+                    return Ok(None);
+                };
+                AdaptiveWindowOutcome {
+                    value: raw,
+                    window: [req.start_ns, req.end_ns],
+                    served: "raw",
+                    shadow: None,
+                    fallback: used_fallback,
+                    source_revision_confirmed: revision_confirmed,
+                    slots: active_slots,
+                    bytes: bytes_used,
+                }
+            }
+        }
+    };
+
+    engine.state.lock().last_query = Some(outcome.clone());
+    Ok(Some(outcome))
+}
+
+/// Encode a byte slice as lowercase hexadecimal without external crate dependencies.
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Evaluate a storage `HyperLogLog` merge + bit-trick finalizer probe across
+/// two unsigned integer streams (`B-78b`), returning precision, estimate,
+/// lowercase hex raw registers, and BLAKE3 register digest.
+pub fn evaluate_hll_merge_probe(
+    a_items: &[u64],
+    b_items: &[u64],
+    precision: u8,
+) -> Option<crate::serde_json::Value> {
+    let mut a = HyperLogLog::with_precision(precision)?;
+    let mut b = HyperLogLog::with_precision(precision)?;
+    for &item in a_items {
+        a.add_u64_decimal(item);
+    }
+    for &item in b_items {
+        b.add_u64_decimal(item);
+    }
+    a.merge(&b);
+    let estimate = a.count();
+    let digest = a.register_digest_hex();
+    let registers_hex = encode_hex_lower(a.as_bytes());
+    Some(crate::serde_json::json!({
+        "precision": precision,
+        "estimate": estimate,
+        "digest": digest,
+        "registers_hex": registers_hex,
+    }))
+}
