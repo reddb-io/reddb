@@ -8298,6 +8298,17 @@ impl LiveClusterCoordinator {
                             res
                         }
                         RouteDecision::Forward { ref hint } => {
+                            if !is_write && !local_only {
+                                if let Some(isolation) =
+                                    Self::active_cluster_snapshot_isolation(runtime)
+                                {
+                                    return Err(self.reject_cluster_snapshot_read(
+                                        connection_id,
+                                        isolation,
+                                        &collection,
+                                    ));
+                                }
+                            }
                             let forwarded = if is_eligible_single_key_read {
                                 if let Some(sf_key) =
                                     build_sf_key(hint.range_id().value(), hint.epoch().value())
@@ -8615,6 +8626,27 @@ impl LiveClusterCoordinator {
                     self.require_complete_local_collection(&collection)?;
                     return Ok(None);
                 }
+                // B-109b pre-execution fail-closed gate: distributed scatter reads
+                // do not propagate a common MVCC snapshot cut across remote peers,
+                // so REPEATABLE READ / SERIALIZABLE must fail closed before either
+                // local or remote legs run (never silently downgrading to fresh peer
+                // snapshots).
+                if !local_only {
+                    if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+                        let has_remote_owner = self
+                            .catalog
+                            .read()
+                            .ranges_for(&coll_id)
+                            .any(|range| range.owner() != &self.local_identity);
+                        if has_remote_owner {
+                            return Err(self.reject_cluster_snapshot_read(
+                                connection_id,
+                                isolation,
+                                &collection,
+                            ));
+                        }
+                    }
+                }
                 let res = self.execute_scatter_read(
                     &coll_id,
                     sql,
@@ -8677,6 +8709,41 @@ impl LiveClusterCoordinator {
                 Ok(Some(res))
             }
         }
+    }
+
+    /// Returns the active snapshot-level isolation (`REPEATABLE READ` / `SNAPSHOT`
+    /// or `SERIALIZABLE`) when the current connection is inside an explicit
+    /// transaction that requires a consistent multi-statement MVCC snapshot cut.
+    fn active_cluster_snapshot_isolation(
+        runtime: &RedDBRuntime,
+    ) -> Option<crate::storage::transaction::IsolationLevel> {
+        use crate::storage::transaction::IsolationLevel;
+        match runtime.transaction_characteristics() {
+            Some((iso @ (IsolationLevel::SnapshotIsolation | IsolationLevel::Serializable), _)) => {
+                Some(iso)
+            }
+            _ => None,
+        }
+    }
+
+    /// Pre-execution fail-closed rejection for `REPEATABLE READ` / `SERIALIZABLE`
+    /// reads that require scanning or forwarding to remote cluster owners without
+    /// a distributed MVCC snapshot cut (`B-109b`). Transitions the transaction to
+    /// abort-only so there is no silent downgrade or continuation.
+    fn reject_cluster_snapshot_read(
+        &self,
+        connection_id: u64,
+        isolation: crate::storage::transaction::IsolationLevel,
+        collection: &str,
+    ) -> RedDBError {
+        let label = match isolation {
+            crate::storage::transaction::IsolationLevel::Serializable => "SERIALIZABLE",
+            _ => "REPEATABLE READ",
+        };
+        self.txn_aborted.lock().insert(connection_id);
+        RedDBError::InvalidOperation(format!(
+            "unsupported in cluster transaction: {label} read on distributed collection `{collection}` across remote/sharded owners requires a distributed MVCC snapshot cut; use READ COMMITTED or autocommit"
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10274,6 +10341,21 @@ impl LiveClusterCoordinator {
                 strip_hidden_scatter_sort_columns(&mut single, sort_plan.as_ref());
                 single.result.pre_serialized_json = None;
                 return Ok(single);
+            }
+
+            // B-109b replanning fail-closed guard: even if range ownership shifted
+            // to a remote peer between pre-execution check and a scatter retry
+            // round, never dispatch remote peer legs under REPEATABLE READ or
+            // SERIALIZABLE without a distributed MVCC snapshot cut.
+            if !local_only {
+                if let Some(isolation) = Self::active_cluster_snapshot_isolation(runtime) {
+                    let connection_id = crate::runtime::execution_context::current_connection_id();
+                    return Err(self.reject_cluster_snapshot_read(
+                        connection_id,
+                        isolation,
+                        coll_name,
+                    ));
+                }
             }
 
             // Overlap remote peer gRPC scans with the local storage scan:
@@ -31603,8 +31685,10 @@ mod tests {
                 exec(0, "COMMIT").expect_err("COMMIT after aborted savepoint write must fail");
                 exec(0, "ROLLBACK").expect("rollback sp");
 
-                // Read-only explicit BEGIN ... SELECT / KV GET ... COMMIT stays 100% supported on owner.
-                exec(0, "BEGIN").expect("begin ro");
+                // Read-only explicit READ COMMITTED BEGIN ... SELECT / KV GET ... COMMIT
+                // stays 100% supported across all 3 owners (REPEATABLE READ / SERIALIZABLE
+                // fail closed under B-109b).
+                exec(0, "BEGIN ISOLATION LEVEL READ COMMITTED").expect("begin ro");
                 let ro_kv = exec(0, "KV GET bench_kv.overwrite_1").expect("ro kv get");
                 assert_eq!(
                     ro_kv.result.records[0]
@@ -36439,6 +36523,332 @@ mod tests {
             })
             .await
             .expect("join b113");
+
+            for i in 0..3 {
+                coords[i].clear_mirror_shippers();
+                sups[i].stop();
+                servers[i].abort();
+                rts[i].detach_cluster_coordinator();
+            }
+            for s in servers {
+                let _ = s.await;
+            }
+            for rt in &rts {
+                rt.graceful_shutdown(true).expect("graceful shutdown");
+            }
+            drop(coords);
+            drop(sups);
+            drop(rts);
+        });
+        cluster_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn b109b_cluster_3n_repeatable_read_and_serializable_fail_closed_without_downgrade() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_paths: Vec<PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("b109b_node_{i}.rdb")))
+            .collect();
+
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(6)
+            .enable_all()
+            .build()
+            .expect("build scoped cluster runtime");
+        cluster_rt.block_on(async {
+            let n_ranges: u16 = 3;
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+
+            let listeners: Vec<std::net::TcpListener> = (0..3)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                .collect();
+            let addrs: Vec<String> = listeners
+                .iter()
+                .map(|l| l.local_addr().expect("addr").to_string())
+                .collect();
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let node_ids = ["n1", "n2", "n3"];
+            let sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::new();
+            let mut coords = Vec::new();
+            let mut sups = Vec::new();
+            let mut servers = Vec::new();
+
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    &db_paths[i],
+                ))
+                .expect("open persistent rt");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable result cache");
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        FailoverProfile::AGGRESSIVE,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let coord = LiveClusterCoordinator::new(
+                    ClusterConfig::new(
+                        "b109b-3n",
+                        node_ids[i],
+                        &urls[i],
+                        "",
+                        "",
+                        cluster_peers.clone(),
+                    ),
+                    Arc::clone(&sup),
+                );
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach");
+                rt.attach_cluster_coordinator(Arc::clone(&coord));
+                let srv = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = srv.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+
+            let collections: [(&str, &str, &str); 2] = [
+                (
+                    "b109b_orders",
+                    "CREATE TABLE b109b_orders (id INT PRIMARY KEY, grp INT, score INT)",
+                    "id",
+                ),
+                (
+                    "b109b_docs",
+                    "CREATE COLLECTION b109b_docs KIND document",
+                    DOCUMENT_SHARD_COLUMN,
+                ),
+            ];
+            for (coll, create_sql, shard_col) in collections {
+                for rt in &rts {
+                    let _guard = LocalExecGuard::enter();
+                    rt.execute_query(create_sql).expect("create collection");
+                }
+                let coll_id = CollectionId::new(coll).unwrap();
+                let ranges: Vec<WireRangeOwnership> = (0..3)
+                    .map(|idx| {
+                        let lo = if idx == 0 {
+                            RangeBound::Min
+                        } else {
+                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                        };
+                        let hi = if idx == 2 {
+                            RangeBound::Max
+                        } else {
+                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                        };
+                        let m1 = (idx + 1) % 3;
+                        let m2 = (idx + 2) % 3;
+                        let range = RangeOwnership::establish(
+                            coll_id.clone(),
+                            RangeId::new((idx + 1) as u64),
+                            ShardKeyMode::Hash,
+                            RangeBounds::new(lo, hi).expect("bounds"),
+                            node_identity_for_id(node_ids[idx]),
+                            [
+                                node_identity_for_id(node_ids[m1]),
+                                node_identity_for_id(node_ids[m2]),
+                            ],
+                            PlacementMetadata::with_replication_factor(3),
+                        );
+                        WireRangeOwnership::from_range(&range)
+                    })
+                    .collect();
+                let ev = ClusterCatalogEvent::EstablishCollection {
+                    collection: coll.into(),
+                    shard_column: shard_col.into(),
+                    shard_key_mode: "hash".into(),
+                    ranges,
+                    time_bucket_ns: None,
+                };
+                for c in &coords {
+                    c.apply_catalog_event(ev.clone());
+                    c.known_ddl_sqls
+                        .write()
+                        .insert(coll.into(), (create_sql.into(), shard_col.into()));
+                }
+            }
+
+            let rts_bg = rts.clone();
+            let coords_bg = coords.clone();
+            tokio::task::spawn_blocking(move || {
+                let reg = PreparedRegistry::new();
+                let exec = |node: usize, sql: &str| {
+                    QueryRequestExecutor::new(&rts_bg[node], &reg)
+                        .execute(QueryRequest::sql(sql, vec![]))
+                };
+                let wait_mirrors = |coll: &str| {
+                    for rid in 1..=3u64 {
+                        let max_lsn = coords_bg
+                            .iter()
+                            .map(|c| c.local_range_applied_lsn(coll, rid))
+                            .max()
+                            .unwrap_or(0);
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < deadline
+                            && coords_bg
+                                .iter()
+                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                };
+
+                // Seed rows across all 3 range owners via autocommit.
+                for id in 1i64..=12 {
+                    exec(
+                        (id as usize) % 3,
+                        &format!(
+                            "INSERT INTO b109b_orders (id, grp, score) VALUES ({id}, {}, {})",
+                            id % 3,
+                            id * 10
+                        ),
+                    )
+                    .expect("seed order");
+                    exec(
+                        (id as usize) % 3,
+                        &format!(
+                            r#"INSERT INTO b109b_docs DOCUMENT VALUES ({{"id": "d{id}", "doc_id": {id}, "score": {}}})"#,
+                            id * 10
+                        ),
+                    )
+                    .expect("seed doc");
+                }
+                wait_mirrors("b109b_orders");
+                wait_mirrors("b109b_docs");
+
+                // Find one key owned remotely from node 0 for remote SingleKeyOp verification.
+                let orders_cid = CollectionId::new("b109b_orders").unwrap();
+                let remote_id_for_node0 = (1i64..=12)
+                    .find(|id| {
+                        let key = id.to_string().into_bytes();
+                        let routed = RoutedRequest::new(
+                            orders_cid.clone(),
+                            key,
+                            RequestOperation::SafePointOp,
+                        );
+                        matches!(
+                            coords_bg[0].catalog.read().plan_route(
+                                &coords_bg[0].local_identity,
+                                &routed,
+                                &coords_bg[0].routing_policy()
+                            ),
+                            RouteDecision::Forward { .. }
+                        )
+                    })
+                    .expect("at least one key must be remote from node 0");
+
+                let scatter_queries = [
+                    "SELECT id, score FROM b109b_orders ORDER BY id ASC",
+                    "SELECT COUNT(*) AS c FROM b109b_orders",
+                    "SELECT grp, COUNT(*) AS c, SUM(score) AS s FROM b109b_orders GROUP BY grp ORDER BY grp ASC",
+                    "SELECT doc_id, score FROM b109b_docs ORDER BY score DESC, doc_id ASC LIMIT 5",
+                ];
+
+                // 1. Every REPEATABLE READ, bare BEGIN, and SERIALIZABLE scatter read
+                //    must fail closed across all 3 ingress nodes without silent downgrade.
+                for ingress in 0..3usize {
+                    for (begin_sql, expected_label) in [
+                        ("BEGIN ISOLATION LEVEL REPEATABLE READ", "repeatable read"),
+                        ("BEGIN", "repeatable read"),
+                        ("BEGIN ISOLATION LEVEL SERIALIZABLE", "serializable"),
+                    ] {
+                        for sql in scatter_queries {
+                            exec(ingress, begin_sql).expect("begin");
+                            let err = exec(ingress, sql).expect_err(&format!(
+                                "expected fail-closed on ingress={ingress} `{begin_sql}` `{sql}`"
+                            ));
+                            let msg = err.to_string().to_ascii_lowercase();
+                            assert!(
+                                msg.contains("unsupported") && msg.contains(expected_label),
+                                "unexpected fail-closed error for ingress={ingress} `{begin_sql}` `{sql}`: {err}"
+                            );
+                            let commit_err = exec(ingress, "COMMIT")
+                                .expect_err("COMMIT must fail abort-only after rejected snapshot read");
+                            assert!(
+                                commit_err.to_string().to_ascii_lowercase().contains("aborted"),
+                                "expected abort-only COMMIT error, got: {commit_err}"
+                            );
+                            exec(ingress, "ROLLBACK").expect("rollback");
+                        }
+                    }
+                }
+
+                // 2. Remote-owned SingleKeyOp point read under REPEATABLE READ / SERIALIZABLE
+                //    must fail closed (redirecting with reason=transaction or rejecting as
+                //    unsupported) rather than silently taking a fresh peer snapshot.
+                let remote_point_sql =
+                    format!("SELECT id, score FROM b109b_orders WHERE id = {remote_id_for_node0}");
+                for begin_sql in [
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                    "BEGIN ISOLATION LEVEL SERIALIZABLE",
+                ] {
+                    exec(0, begin_sql).expect("begin remote point");
+                    let err = exec(0, &remote_point_sql)
+                        .expect_err("remote point read under RR/SERIALIZABLE must fail closed");
+                    assert!(
+                        matches!(err, RedDBError::MovedRedirect(_))
+                            || err.to_string().to_ascii_lowercase().contains("unsupported"),
+                        "unexpected remote point error: {err}"
+                    );
+                    exec(0, "ROLLBACK").expect("rollback remote point");
+                }
+
+                // 3. Positive controls: autocommit AND READ COMMITTED stay 100% green
+                //    across all 3 ingress nodes for SELECT, COUNT(*), GROUP BY, and DOCUMENT.
+                for ingress in 0..3usize {
+                    let auto_cnt = exec(ingress, "SELECT COUNT(*) AS c FROM b109b_orders")
+                        .expect("autocommit count");
+                    assert_eq!(auto_cnt.result.records[0].get("c"), Some(&Value::Integer(12)));
+
+                    exec(ingress, "BEGIN ISOLATION LEVEL READ COMMITTED").expect("begin rc");
+                    let rc_sel = exec(ingress, scatter_queries[0]).expect("rc select");
+                    assert_eq!(rc_sel.result.records.len(), 12);
+                    let rc_cnt = exec(ingress, scatter_queries[1]).expect("rc count");
+                    assert_eq!(rc_cnt.result.records[0].get("c"), Some(&Value::Integer(12)));
+                    let rc_grp = exec(ingress, scatter_queries[2]).expect("rc group by");
+                    assert_eq!(rc_grp.result.records.len(), 3);
+                    let rc_doc = exec(ingress, scatter_queries[3]).expect("rc doc select");
+                    assert_eq!(rc_doc.result.records.len(), 5);
+                    exec(ingress, "COMMIT").expect("commit rc");
+                }
+            })
+            .await
+            .expect("join b109b");
 
             for i in 0..3 {
                 coords[i].clear_mirror_shippers();

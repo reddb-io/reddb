@@ -2732,10 +2732,12 @@ impl RuntimeEntityPort for RedDBRuntime {
                 }
 
                 let create = || -> RedDBResult<crate::storage::EntityId> {
-                    Ok(builder.save_with_mvcc(
-                        self.current_xid().or_else(|| self.graph_insert_xid()),
-                        self.vcs_writer_epoch(&input.collection)?,
-                    )?)
+                    let xmin = self
+                        .current_xid()
+                        .or_else(|| self.graph_insert_xid())
+                        .unwrap_or_else(|| self.snapshot_manager().allocate_committed_xid());
+                    Ok(builder
+                        .save_with_mvcc(Some(xmin), self.vcs_writer_epoch(&input.collection)?)?)
                 };
                 let id = if self.vcs_is_versioned(&input.collection)?
                     || self.needs_constraint_publication(&input.collection)

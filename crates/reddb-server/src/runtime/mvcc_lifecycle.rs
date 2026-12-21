@@ -421,28 +421,40 @@ impl RedDBRuntime {
         query: &InsertQuery,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        if matches!(
-            query.entity_type,
-            InsertEntityType::Node
-                | InsertEntityType::Edge
-                | InsertEntityType::Vector
-                | InsertEntityType::Document
-        ) && (self.vcs_is_versioned(&query.table)? || self.has_graph_contract(&query.table))
+        // Always wrap DOCUMENT autocommit inserts in `with_versioned_graph_insert`
+        // so single-row and multi-row inserts share ONE commit-boundary MVCC XID
+        // (`xmin > 0`, published atomically after WAL commit) instead of leaving
+        // `xmin = 0` (`XID_NONE`) visible to concurrent `REPEATABLE READ` snapshots.
+        let is_document_insert = matches!(query.entity_type, InsertEntityType::Document)
+            || (matches!(query.entity_type, InsertEntityType::Row)
+                && self
+                    .inner
+                    .db
+                    .snapshot()
+                    .collection_contract_arc(&query.table)
+                    .is_some_and(|c| {
+                        c.declared_model == crate::catalog::CollectionModel::Document
+                    }));
+        if is_document_insert
+            || (matches!(
+                query.entity_type,
+                InsertEntityType::Node | InsertEntityType::Edge | InsertEntityType::Vector
+            ) && (self.vcs_is_versioned(&query.table)?
+                || self.has_graph_contract(&query.table)))
         {
             self.with_versioned_graph_insert(f)
         } else {
-            // Batch multi-row autocommit INSERTs for TimeSeries and Document
-            // models into a single atomic WAL commit instead of issuing one
-            // fsync per row (table rows already use `bulk_insert`).
+            // Batch multi-row autocommit INSERTs for TimeSeries models into a
+            // single atomic WAL commit instead of issuing one fsync per row
+            // (table rows already use `bulk_insert`).
             let batch_multi_row_wal = (query.values.len() > 1 || query.value_exprs.len() > 1)
-                && (matches!(query.entity_type, InsertEntityType::Document)
-                    || (matches!(query.entity_type, InsertEntityType::Row)
-                        && self
-                            .inner
-                            .db
-                            .snapshot()
-                            .collection_contract_arc(&query.table)
-                            .is_some_and(|c| c.declared_model.is_timeseries())));
+                && matches!(query.entity_type, InsertEntityType::Row)
+                && self
+                    .inner
+                    .db
+                    .snapshot()
+                    .collection_contract_arc(&query.table)
+                    .is_some_and(|c| c.declared_model.is_timeseries());
             self.with_deferred_store_wal_for_dml(
                 self.insert_may_emit_events(query) || batch_multi_row_wal,
                 f,
@@ -1570,5 +1582,263 @@ pub(crate) struct ChunkCheckpoints(bool);
 impl Drop for ChunkCheckpoints {
     fn drop(&mut self) {
         CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+mod b109a_document_mvcc_tests {
+    use super::*;
+    use crate::application::entity::CreateDocumentInput;
+    use crate::application::ports::RuntimeEntityPort;
+    use crate::runtime::execution_context::{
+        clear_current_connection_id, set_current_connection_id,
+    };
+    use reddb_types::Value;
+
+    struct ConnGuard(u64);
+    impl ConnGuard {
+        fn enter(conn_id: u64) -> Self {
+            let prev = current_connection_id();
+            set_current_connection_id(conn_id);
+            Self(prev)
+        }
+    }
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            if self.0 == 0 {
+                clear_current_connection_id();
+            } else {
+                set_current_connection_id(self.0);
+            }
+        }
+    }
+
+    fn exec_conn(rt: &RedDBRuntime, conn_id: u64, sql: &str) -> RuntimeQueryResult {
+        let _guard = ConnGuard::enter(conn_id);
+        rt.execute_query(sql)
+            .unwrap_or_else(|e| panic!("conn={conn_id} sql=`{sql}` failed: {e}"))
+    }
+
+    fn doc_tuples(res: &RuntimeQueryResult) -> Vec<(i64, i64)> {
+        res.result
+            .records
+            .iter()
+            .map(|r| {
+                let doc_id = match r.get("doc_id") {
+                    Some(Value::Integer(n)) => *n,
+                    Some(Value::UnsignedInteger(n)) => *n as i64,
+                    other => panic!("unexpected doc_id: {other:?}"),
+                };
+                let score = match r.get("score") {
+                    Some(Value::Integer(n)) => *n,
+                    Some(Value::UnsignedInteger(n)) => *n as i64,
+                    other => panic!("unexpected score: {other:?}"),
+                };
+                (doc_id, score)
+            })
+            .collect()
+    }
+
+    fn verify_rr_cycle(rt: &RedDBRuntime, insert_id: i64, update_id: i64, delete_id: i64) {
+        let full_sql = "SELECT doc_id, score FROM b109_docs ORDER BY score DESC, doc_id ASC";
+        let page_sql =
+            "SELECT doc_id, score FROM b109_docs ORDER BY score DESC, doc_id ASC LIMIT 10 OFFSET 5";
+
+        // Reader on conn 20 opens a REPEATABLE READ snapshot and captures baseline reads.
+        exec_conn(rt, 20, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        let rr_full_before = doc_tuples(&exec_conn(rt, 20, full_sql));
+        let rr_page_before = doc_tuples(&exec_conn(rt, 20, page_sql));
+        assert!(
+            rr_full_before.iter().any(|(d, _)| *d == 0),
+            "legacy xmin=0 document must remain readable inside REPEATABLE READ"
+        );
+        assert!(
+            rr_full_before.iter().any(|(d, _)| *d == update_id),
+            "target update doc must exist before mutations"
+        );
+        assert!(
+            rr_full_before.iter().any(|(d, _)| *d == delete_id),
+            "target delete doc must exist before mutations"
+        );
+        assert!(
+            !rr_full_before.iter().any(|(d, _)| *d == insert_id),
+            "new insert doc must not exist before concurrent insert"
+        );
+
+        // Writer on conn 10 executes concurrent autocommit single-row INSERT,
+        // multi-row INSERT, direct EntityPort::create_document, UPDATE, and DELETE.
+        exec_conn(
+            rt,
+            10,
+            &format!(
+                r#"INSERT INTO b109_docs DOCUMENT VALUES ({{"doc_id": {insert_id}, "score": 9999}})"#
+            ),
+        );
+        let batch_a = insert_id + 100;
+        let batch_b = insert_id + 101;
+        exec_conn(
+            rt,
+            10,
+            &format!(
+                r#"INSERT INTO b109_docs DOCUMENT VALUES ({{"doc_id": {batch_a}, "score": 9998}}), ({{"doc_id": {batch_b}, "score": 9997}})"#
+            ),
+        );
+        let api_id = insert_id + 200;
+        let api_out = {
+            let _g = ConnGuard::enter(10);
+            rt.create_document(CreateDocumentInput {
+                collection: "b109_docs".to_string(),
+                body: crate::json!({"doc_id": api_id, "score": 9996}),
+                metadata: Vec::new(),
+                node_links: Vec::new(),
+                vector_links: Vec::new(),
+            })
+            .expect("direct create_document")
+        };
+        assert!(
+            api_out.entity.as_ref().is_some_and(|e| e.xmin > 0),
+            "direct create_document must stamp non-zero xmin"
+        );
+        exec_conn(
+            rt,
+            10,
+            &format!("UPDATE b109_docs SET score = 8888 WHERE doc_id = {update_id}"),
+        );
+        exec_conn(
+            rt,
+            10,
+            &format!("DELETE FROM b109_docs WHERE doc_id = {delete_id}"),
+        );
+
+        // Verify all rows of the multi-row autocommit INSERT share ONE non-zero xmin.
+        {
+            let mgr = rt
+                .db()
+                .store()
+                .get_collection("b109_docs")
+                .expect("collection");
+            let mut batch_xmins = Vec::new();
+            mgr.for_each_entity(|e| {
+                if let crate::storage::EntityData::Row(ref row) = e.data {
+                    if let Some(ref named) = row.named {
+                        if let Some(Value::Json(raw)) = named.get("body") {
+                            if let Some(Value::Integer(did)) =
+                                crate::document_body::read_body_field(raw, "doc_id")
+                            {
+                                if did == batch_a || did == batch_b {
+                                    batch_xmins.push(e.xmin);
+                                }
+                                if did == insert_id {
+                                    assert!(e.xmin > 0, "autocommit doc must have xmin > 0");
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            });
+            assert_eq!(batch_xmins.len(), 2, "both multi-row docs must exist");
+            assert!(batch_xmins[0] > 0, "multi-row xmin must be non-zero");
+            assert_eq!(
+                batch_xmins[0], batch_xmins[1],
+                "multi-row autocommit DOCUMENT insert must share one single commit-boundary xmin"
+            );
+        }
+
+        // Reader on conn 20 MUST still see bit-for-bit identical full & paginated tuples!
+        let rr_full_after = doc_tuples(&exec_conn(rt, 20, full_sql));
+        let rr_page_after = doc_tuples(&exec_conn(rt, 20, page_sql));
+        assert_eq!(
+            rr_full_after, rr_full_before,
+            "REPEATABLE READ full DOCUMENT scan must isolate concurrent INSERT/UPDATE/DELETE"
+        );
+        assert_eq!(
+            rr_page_after, rr_page_before,
+            "REPEATABLE READ paginated DOCUMENT scan must isolate concurrent INSERT/UPDATE/DELETE"
+        );
+
+        // Autocommit control on conn 10 sees every mutation immediately.
+        let auto_full = doc_tuples(&exec_conn(rt, 10, full_sql));
+        assert!(auto_full.contains(&(insert_id, 9999)));
+        assert!(auto_full.contains(&(batch_a, 9998)));
+        assert!(auto_full.contains(&(batch_b, 9997)));
+        assert!(auto_full.contains(&(api_id, 9996)));
+        assert!(auto_full.contains(&(update_id, 8888)));
+        assert!(!auto_full.iter().any(|(d, _)| *d == delete_id));
+        assert!(auto_full.iter().any(|(d, _)| *d == 0));
+
+        // After COMMIT, conn 20 sees the exact same post-mutation state as autocommit.
+        exec_conn(rt, 20, "COMMIT");
+        let post_commit_full = doc_tuples(&exec_conn(rt, 20, full_sql));
+        assert_eq!(
+            post_commit_full, auto_full,
+            "post-COMMIT DOCUMENT read must observe all committed mutations"
+        );
+    }
+
+    #[test]
+    fn b109a_document_repeatable_read_isolates_concurrent_insert_update_delete_resident_and_reopened(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b109a_docs.rdb");
+
+        {
+            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
+                .expect("open persistent rt");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query("CREATE COLLECTION b109_docs KIND document")
+                .expect("create document collection");
+
+            // Seed 40 baseline documents (1..=40) via multi-row autocommit INSERT.
+            let values = (1i64..=40)
+                .map(|i| {
+                    let score = ((i * 37) % 100) + 10;
+                    format!(r#"({{"doc_id": {i}, "score": {score}}})"#)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            exec_conn(
+                &rt,
+                10,
+                &format!("INSERT INTO b109_docs DOCUMENT VALUES {values}"),
+            );
+
+            // Inject a legacy pre-MVCC `xmin = 0` document directly via RowBuilder::save()
+            // to guarantee legacy `.rdb` entities with `xmin = 0` stay 100% readable.
+            let legacy_body = crate::document_body::serialize_document_body(
+                &crate::json!({"doc_id": 0, "score": 5}),
+                rt.binary_document_body_enabled(),
+            )
+            .expect("serialize legacy body");
+            let legacy_id = rt
+                .db()
+                .row("b109_docs", vec![("body", Value::Json(legacy_body))])
+                .save()
+                .expect("insert legacy xmin=0 doc");
+            let legacy_entity = rt
+                .db()
+                .store()
+                .get("b109_docs", legacy_id)
+                .expect("legacy entity");
+            assert_eq!(legacy_entity.xmin, 0, "legacy control must have xmin == 0");
+
+            // Phase 1: Resident DOCUMENT collection RR isolation (INSERT 41, UPDATE 35, DELETE 16).
+            verify_rr_cycle(&rt, 41, 35, 16);
+
+            // Checkpoint & flush to persistent `.rdb` before cold reopen.
+            rt.checkpoint().expect("checkpoint b109a");
+            rt.graceful_shutdown(true).expect("shutdown");
+        }
+
+        // Phase 2: Cold reopen persistent `.rdb` — verify backed/reopened RR isolation + legacy xmin=0!
+        {
+            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
+                .expect("reopen persistent rt");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            verify_rr_cycle(&rt, 51, 34, 15);
+            rt.graceful_shutdown(true).expect("shutdown reopened");
+        }
     }
 }
