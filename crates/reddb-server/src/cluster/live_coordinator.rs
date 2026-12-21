@@ -30692,7 +30692,10 @@ mod tests {
                     "",
                     "",
                     cluster_peers.clone(),
-                ),
+                )
+                // Each node is seeded independently before the catalog is installed.
+                // Keep automatic repairs out of the exact per-owner pruning counts.
+                .with_failover_unreachable_ms(60_000),
                 Arc::clone(&sup),
             );
             coord
