@@ -8,6 +8,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  MAX_UNPACKED_PACKAGE_BYTES,
   PLATFORMS,
   addonAssetName,
   buildPackages,
@@ -215,4 +216,40 @@ test('dependency injection removes disabled stale platforms and preserves other 
   assert.equal(deps.keep, '^1.0.0')
   assert.equal(deps[packageName(disabled)], undefined)
   for (const p of selected) assert.equal(deps[packageName(p)], '2.3.4')
+})
+
+test('buildPackages enforces unpacked size budget across binary, addon, and manifest', () => {
+  assert.equal(MAX_UNPACKED_PACKAGE_BYTES, 95 * 1024 * 1024)
+  const linux = PLATFORMS.find((p) => p.key === 'linux-x64')
+  const assets = stageAssets([linux.asset, addonAssetName(linux)], {
+    bodies: {
+      [linux.asset]: Buffer.alloc(600, 0x61),
+      [addonAssetName(linux)]: Buffer.alloc(500, 0x62),
+    },
+  })
+
+  // Passes cleanly when combined binary + addon + package.json fits within the budget.
+  const okOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-ok-'))
+  const dirs = buildPackages({
+    version: '9.9.9',
+    assetsDir: assets,
+    outDir: okOut,
+    platforms: [linux],
+    maxUnpackedBytes: 4096,
+  })
+  assert.equal(dirs.length, 1)
+
+  // Fails closed with an actionable diagnostic before writing an oversized package.
+  const failOut = mkdtempSync(path.join(tmpdir(), 'reddb-size-fail-'))
+  assert.throws(
+    () => buildPackages({
+      version: '9.9.9',
+      assetsDir: assets,
+      outDir: failOut,
+      platforms: [linux],
+      maxUnpackedBytes: 1000,
+    }),
+    /unpacked size budget exceeded for @reddb-io\/red-linux-x64: .*exceeds max 1000 bytes/,
+  )
+  assert.equal(existsSync(path.join(failOut, 'red-linux-x64')), false)
 })

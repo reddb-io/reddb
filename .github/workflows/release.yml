@@ -788,6 +788,10 @@ jobs:
           OUT="reddb-node-${{ matrix.asset_name }}.node"
           (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }})
           cp "drivers/node/target/${{ matrix.target }}/release/${LIB}" "${OUT}"
+          if [[ "${{ matrix.target }}" == *linux* ]]; then
+            strip --strip-unneeded "${OUT}"
+          fi
+          ls -lh "${OUT}"
           node -e '
             const { Engine } = require(require("path").resolve(process.argv[1]))
             const e = Engine.open()
@@ -838,6 +842,31 @@ jobs:
             chmod +x "$binary"
           fi
           REDDB_BINARY_PATH="$binary" node --test drivers/js/test/native-engine.e2e.test.mjs
+
+      - name: Verify npm platform package unpacked size budget (< 95 MiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$GITHUB_WORKSPACE/red-${{ matrix.asset_name }}"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            binary+='.exe'
+          fi
+          addon="$GITHUB_WORKSPACE/reddb-node-${{ matrix.asset_name }}.node"
+          node -e '
+            const fs = require("node:fs")
+            const path = require("node:path")
+            const maxBytes = 95 * 1024 * 1024
+            const [binPath, addonPath] = process.argv.slice(1)
+            const binSize = fs.statSync(binPath).size
+            const addonSize = fs.statSync(addonPath).size
+            const total = binSize + addonSize
+            const mb = (n) => `${(n / (1024 * 1024)).toFixed(2)} MiB`
+            console.log(`Unpacked npm payload: ${path.basename(binPath)}=${mb(binSize)} + ${path.basename(addonPath)}=${mb(addonSize)} => total=${mb(total)} (budget ${mb(maxBytes)})`)
+            if (total > maxBytes) {
+              console.error(`ERROR: unpacked platform payload (${mb(total)}) exceeds ${mb(maxBytes)} budget`)
+              process.exit(1)
+            }
+          ' "$binary" "$addon"
 
   artifact-sizes:
     # Images are measured separately by digest after signing.
