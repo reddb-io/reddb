@@ -511,7 +511,11 @@ pub struct UnifiedStore {
     /// Physical metadata and native header publication take it too (#2376).
     /// Reentrant because embedded checkpoint calls the snapshot encoder while
     /// holding the barrier, and storage maintenance may nest those calls.
-    pub(crate) vault_publication_lock: parking_lot::ReentrantMutex<()>,
+    pub(crate) vault_publication_lock: publication_fence::PublicationFence,
+    /// Latched `true` once persistent L2 result-cache epoch tracking has been
+    /// activated (`epoch != 0`), keeping epoch-marker WAL writes globally
+    /// ordered under the exclusive barrier.
+    pub(super) result_cache_epoch_active: std::sync::atomic::AtomicBool,
     row_publications: row_publication::RowPublicationQueue,
     /// Live-only vault rows excluded from a reentrant WAL-full compaction.
     pub(crate) pending_vault_versions: RwLock<std::collections::HashSet<EntityId>>,
@@ -638,6 +642,7 @@ struct ConfigReads {
 mod impl_vault_import;
 mod key_index;
 mod keyed_write;
+pub(crate) mod publication_fence;
 mod range_cursor;
 pub(crate) use range_cursor::RangeCursor;
 mod result_cache_epoch;

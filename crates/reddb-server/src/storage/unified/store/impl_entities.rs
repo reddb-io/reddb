@@ -1201,7 +1201,7 @@ impl UnifiedStore {
         }
         // A transaction can begin after checkpoint visibility is frozen.
         // Fence the entire row batch, including its captured or committed WAL.
-        let _publication = self.vault_publication_lock.lock();
+        let mut publication = Some(self.lock_publication_for_collection(collection));
         // REDDB_BULK_TIMING=1 prints a per-call breakdown of the bulk
         // insert path to stderr. Off by default — used by the reddb
         // benchmark harness to locate ingest bottlenecks.
@@ -1463,7 +1463,7 @@ impl UnifiedStore {
         };
         let wal_result = match pending_grouped {
             Ok(Some(mut pending)) => {
-                drop(_publication);
+                drop(publication.take());
                 let res = self.complete_grouped_actions_with_resident(&mut pending, &actions, true);
                 drop(pending);
                 res
@@ -1474,7 +1474,9 @@ impl UnifiedStore {
         if let Err(error) = wal_result {
             // Rows are already installed in the resident segment. A failed
             // WAL publication must not leave a successful-looking scan.
-            let _rollback_publication = self.vault_publication_lock.lock();
+            let _rollback_publication = publication
+                .is_none()
+                .then(|| self.lock_publication_for_collection(collection));
             for id in &ids {
                 self.apply_replayed_action(
                     &StoreWalAction::DeleteEntityRecord {
@@ -1583,7 +1585,7 @@ impl UnifiedStore {
             self.ensure_entity_format_supported(entity)?;
         }
         let collection = Self::canonical_collection(collection);
-        let publication = self.vault_publication_lock.lock();
+        let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
@@ -1772,7 +1774,7 @@ impl UnifiedStore {
         super::config_keys::validate_config_entity(collection, &entity)?;
         self.ensure_entity_format_supported(&entity)?;
         // Include the WAL append in the checkpoint publication fence.
-        let mut publication = Some(self.vault_publication_lock.lock());
+        let mut publication = Some(self.lock_publication_for_collection(collection));
         let manager = self.get_or_create_collection(collection);
         let mut entity = entity;
         entity.canonicalize_system_collection_names();
@@ -1893,7 +1895,7 @@ impl UnifiedStore {
                 }
                 Ok(None) => {
                     if let Err(error) = self.finish_paged_write(actions) {
-                        let _publication = self.vault_publication_lock.lock();
+                        debug_assert!(self.vault_publication_lock.is_owned_by_current_thread());
                         self.apply_replayed_action(
                             &StoreWalAction::DeleteEntityRecord {
                                 collection: collection.to_string(),
@@ -1905,7 +1907,7 @@ impl UnifiedStore {
                     }
                 }
                 Err(error) => {
-                    let _publication = self.vault_publication_lock.lock();
+                    debug_assert!(self.vault_publication_lock.is_owned_by_current_thread());
                     self.apply_replayed_action(
                         &StoreWalAction::DeleteEntityRecord {
                             collection: collection.to_string(),
@@ -2526,7 +2528,7 @@ impl UnifiedStore {
     /// Delete an entity
     pub fn delete(&self, collection: &str, id: EntityId) -> Result<bool, StoreError> {
         let collection = Self::canonical_collection(collection);
-        let publication = self.vault_publication_lock.lock();
+        let publication = self.lock_publication_for_collection(collection);
         // Invalidate entity cache (read-lock probe; no write lock when cold).
         self.resident.entity_cache.remove(id.raw());
         let manager = self

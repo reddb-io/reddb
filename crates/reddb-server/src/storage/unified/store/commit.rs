@@ -4811,12 +4811,114 @@ impl UnifiedStore {
         self.config.durability_mode
     }
 
+    fn single_collection_for_wal_actions(actions: &[StoreWalAction]) -> Option<&str> {
+        let mut target: Option<&str> = None;
+        for action in actions {
+            let collection = match action {
+                StoreWalAction::UpsertEntityRecord { collection, .. }
+                | StoreWalAction::DeleteEntityRecord { collection, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. } => {
+                    Self::canonical_collection(collection)
+                }
+                StoreWalAction::CreateCollection { .. }
+                | StoreWalAction::DropCollection { .. }
+                | StoreWalAction::RefreshCollection { .. }
+                | StoreWalAction::SetAuxMetadata { .. } => return None,
+            };
+            match target {
+                None => target = Some(collection),
+                Some(existing) if existing == collection => {}
+                Some(_) => return None,
+            }
+        }
+        target
+    }
+
+    /// True when single-collection writes to `collection` can run under a
+    /// shared global barrier + per-collection stripe fence (`B-106`) instead
+    /// of serializing behind the global exclusive publication lock.
+    pub(crate) fn can_use_collection_publication_fence(&self, collection: &str) -> bool {
+        let collection = Self::canonical_collection(collection);
+        if self.commit.is_none()
+            || self.config.embedded_wal_path.is_some()
+            || self.is_read_only()
+            || collection.starts_with("red.")
+            || Self::deferred_store_wal_capture_active()
+            || !matches!(
+                self.effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+            )
+        {
+            return false;
+        }
+        if self.result_cache_epoch_active.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.result_cache_epoch().is_some() {
+            self.result_cache_epoch_active
+                .store(true, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    /// Acquire either the per-collection shared publication fence (when eligible
+    /// for concurrent multi-collection writes) or the global exclusive barrier.
+    pub(crate) fn lock_publication_for_collection(
+        &self,
+        collection: &str,
+    ) -> super::publication_fence::PublicationFenceGuard<'_> {
+        let collection = Self::canonical_collection(collection);
+        if self
+            .vault_publication_lock
+            .is_exclusively_owned_by_current_thread()
+        {
+            return self.vault_publication_lock.lock();
+        }
+        if self
+            .vault_publication_lock
+            .is_shared_owned_by_current_thread()
+        {
+            return self.vault_publication_lock.lock_collection(collection);
+        }
+        if !self.can_use_collection_publication_fence(collection) {
+            return self.vault_publication_lock.lock();
+        }
+        let guard = self.vault_publication_lock.lock_collection(collection);
+        // Re-check dynamic conditions under the shared global barrier: both
+        // `ensure_result_cache_epoch()` and `set_live_durability()` acquire the
+        // exclusive global barrier, so if the predicate holds here it remains
+        // invariant for the full lifetime of `guard`.
+        if guard.is_exclusive() || self.can_use_collection_publication_fence(collection) {
+            return guard;
+        }
+        drop(guard);
+        self.vault_publication_lock.lock()
+    }
+
+    fn lock_publication_for_actions(
+        &self,
+        actions: &[StoreWalAction],
+    ) -> super::publication_fence::PublicationFenceGuard<'_> {
+        if let Some(collection) = Self::single_collection_for_wal_actions(actions) {
+            self.lock_publication_for_collection(collection)
+        } else {
+            self.vault_publication_lock.lock()
+        }
+    }
+
     /// Update the live store durability mode without restarting the store.
     pub fn set_live_durability(
         &self,
         mode: DurabilityMode,
         window_ms: Option<u64>,
     ) -> Result<(), StoreError> {
+        // Hold the global exclusive publication fence across live durability
+        // mode transitions so no in-flight shared per-collection writer can
+        // observe a mid-operation switch to `DurabilityMode::Strict`.
+        let _publication = self.vault_publication_lock.lock();
         if let Some(commit) = &self.commit {
             commit
                 .set_live_durability(mode, window_ms)
@@ -5369,9 +5471,22 @@ impl UnifiedStore {
         if self.config.embedded_wal_path.is_some() {
             return self.append_embedded_store_wal_actions_with_resident(&actions, true);
         }
-        let _publication = self.vault_publication_lock.lock();
+        if actions.is_empty()
+            && self.commit.is_some()
+            && matches!(
+                effective_mode,
+                DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+            )
+        {
+            return Ok(());
+        }
+        let _publication = self.lock_publication_for_actions(&actions);
         let mut actions = actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
+        if epoch_guard.is_some() {
+            self.result_cache_epoch_active
+                .store(true, Ordering::Release);
+        }
         let mut references = super::checkpoint_wal::CheckpointWalBatch::default();
         let result = match self.effective_durability_mode() {
             DurabilityMode::Strict => {
@@ -5734,9 +5849,13 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
-        let _publication = self.vault_publication_lock.lock();
+        let _publication = self.lock_publication_for_actions(actions);
         let mut actions_vec = actions.to_vec();
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
+        if epoch_guard.is_some() {
+            self.result_cache_epoch_active
+                .store(true, Ordering::Release);
+        }
         let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms, references) =
             commit
                 .enqueue_paged_actions(&actions_vec, track)
@@ -5831,12 +5950,16 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
-        let _publication = self.vault_publication_lock.lock();
+        let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
             &prepared.collection,
             &mut extra_actions,
         )?;
+        if epoch_guard.is_some() {
+            self.result_cache_epoch_active
+                .store(true, Ordering::Release);
+        }
         let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms, references) =
             commit
                 .enqueue_preframed_paged_action(prepared, &extra_actions, track)
@@ -5884,12 +6007,16 @@ impl UnifiedStore {
         }
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
-        let _publication = self.vault_publication_lock.lock();
+        let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
             &prepared.collection,
             &mut extra_actions,
         )?;
+        if epoch_guard.is_some() {
+            self.result_cache_epoch_active
+                .store(true, Ordering::Release);
+        }
         let mut references = super::checkpoint_wal::CheckpointWalBatch::default();
         let result = match self.effective_durability_mode() {
             DurabilityMode::Strict => {
@@ -10896,5 +11023,287 @@ mod bounded_wal_replay_tests {
             cnt.result.records[0].get("c"),
             Some(&reddb_types::Value::Integer(100))
         );
+    }
+
+    #[test]
+    fn b106_multi_collection_parallel_writes_eligibility_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b106_parallel.rdb");
+        let mut config =
+            UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
+        config.wal_lanes = Some(4);
+        let store =
+            Arc::new(UnifiedStore::open_with_config(&db_path, config.clone()).expect("open"));
+
+        // Pick 4 collections that map to distinct collection stripes on 64-bit.
+        let mut cols = Vec::new();
+        let mut stripes = std::collections::HashSet::new();
+        for idx in 0..10_000 {
+            let name = format!("b106_tbl_{idx}");
+            let stripe = super::super::publication_fence::collection_stripe_index(&name);
+            if cfg!(not(target_pointer_width = "64")) || stripes.insert(stripe) {
+                store.create_collection(&name).expect("create collection");
+                cols.push(name);
+                if cols.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(cols.len(), 4);
+
+        // Eligibility checks: user collections use shared fence, system collections stay exclusive.
+        assert!(store.can_use_collection_publication_fence(&cols[0]));
+        assert!(!store.can_use_collection_publication_fence("red.system.config"));
+        {
+            let shared_guard = store.lock_publication_for_collection(&cols[0]);
+            assert!(!shared_guard.is_exclusive());
+            assert!(store.vault_publication_lock.is_owned_by_current_thread());
+            assert!(!store
+                .vault_publication_lock
+                .is_exclusively_owned_by_current_thread());
+        }
+        {
+            let sys_guard = store.lock_publication_for_collection("red.system.config");
+            assert!(sys_guard.is_exclusive());
+            assert!(store
+                .vault_publication_lock
+                .is_exclusively_owned_by_current_thread());
+        }
+
+        // Strict durability flips eligibility off under exclusive barrier and back on cleanly.
+        store
+            .set_live_durability(DurabilityMode::Strict, None)
+            .expect("switch to strict");
+        assert!(!store.can_use_collection_publication_fence(&cols[0]));
+        store
+            .set_live_durability(DurabilityMode::WalDurableGrouped, None)
+            .expect("switch back to grouped");
+        assert!(store.can_use_collection_publication_fence(&cols[0]));
+
+        // Parallel writers across 4 collections (2 threads per collection) using
+        // insert_auto, bulk_insert, and delete concurrently.
+        const THREADS_PER_COL: usize = 2;
+        const SINGLE_ROWS: usize = 25;
+        const BULK_ROWS: usize = 20;
+        let start_barrier = Arc::new(std::sync::Barrier::new(cols.len() * THREADS_PER_COL));
+        std::thread::scope(|scope| {
+            for (c_idx, col) in cols.iter().enumerate() {
+                for t_idx in 0..THREADS_PER_COL {
+                    let store = Arc::clone(&store);
+                    let col = col.clone();
+                    let barrier = Arc::clone(&start_barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut ephemeral_ids = Vec::new();
+                        for r in 0..SINGLE_ROWS {
+                            let row = UnifiedEntity::table_row(
+                                EntityId::new(0),
+                                col.as_str(),
+                                0,
+                                vec![
+                                    Value::Integer(c_idx as i64),
+                                    Value::Integer(t_idx as i64),
+                                    Value::Integer(r as i64),
+                                ],
+                            );
+                            let id = store.insert_auto(&col, row).expect("insert_auto");
+                            if r % 5 == 0 {
+                                ephemeral_ids.push(id);
+                            }
+                        }
+                        for id in ephemeral_ids {
+                            assert!(store.delete(&col, id).expect("delete"));
+                        }
+                        let bulk: Vec<UnifiedEntity> = (0..BULK_ROWS)
+                            .map(|r| {
+                                UnifiedEntity::table_row(
+                                    EntityId::new(0),
+                                    col.as_str(),
+                                    0,
+                                    vec![
+                                        Value::Integer(c_idx as i64),
+                                        Value::Integer(t_idx as i64),
+                                        Value::Integer((1000 + r) as i64),
+                                    ],
+                                )
+                            })
+                            .collect();
+                        let bulk_ids = store.bulk_insert(&col, bulk).expect("bulk_insert");
+                        assert_eq!(bulk_ids.len(), BULK_ROWS);
+                    });
+                }
+            }
+        });
+
+        let expected_per_col = THREADS_PER_COL * ((SINGLE_ROWS - (SINGLE_ROWS / 5)) + BULK_ROWS);
+        for col in &cols {
+            let mgr = store.get_collection(col).expect("collection exists");
+            assert_eq!(
+                mgr.count(),
+                expected_per_col,
+                "live row count mismatch before reopen for {col}"
+            );
+        }
+
+        // Activating result-cache epoch tracking must flip eligibility to exclusive cleanly.
+        assert_eq!(
+            store.ensure_result_cache_epoch().expect("activate epoch"),
+            1
+        );
+        assert!(
+            !store.can_use_collection_publication_fence(&cols[0]),
+            "active result-cache epoch must serialize writes globally"
+        );
+        assert!(store
+            .lock_publication_for_collection(&cols[0])
+            .is_exclusive());
+
+        drop(store);
+        let reopened = UnifiedStore::open_with_config(&db_path, config).expect("reopen");
+        assert!(
+            !reopened.can_use_collection_publication_fence(&cols[0]),
+            "reopened store with active result-cache epoch must remain exclusive"
+        );
+        for col in &cols {
+            let mgr = reopened.get_collection(col).expect("reopened collection");
+            assert_eq!(
+                mgr.count(),
+                expected_per_col,
+                "recovered row count mismatch after reopen for {col}"
+            );
+        }
+    }
+
+    #[test]
+    fn b106_multi_collection_writes_with_concurrent_checkpoints_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b106_ckpt.rdb");
+        let mut opts = crate::RedDBOptions::persistent(&db_path);
+        opts.durability_mode = DurabilityMode::WalDurableGrouped;
+        opts.wal_lanes = Some(4);
+        let rt = Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect("open runtime"));
+
+        let tables = ["b106_orders", "b106_payments", "b106_ledger", "b106_events"];
+        const SEED_ROWS: i64 = 16;
+        const UPDATES_PER_TABLE: i64 = 20;
+        const INSERTS_PER_TABLE: i64 = 20;
+
+        for tbl in &tables {
+            rt.execute_query(&format!(
+                "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, val INTEGER, note TEXT)"
+            ))
+            .expect("create table");
+            for id in 1..=SEED_ROWS {
+                rt.execute_query(&format!(
+                    "INSERT INTO {tbl} (id, val, note) VALUES ({id}, 0, 'seed')"
+                ))
+                .expect("seed insert");
+            }
+        }
+        rt.flush().expect("initial checkpoint");
+        assert!(
+            rt.db()
+                .store()
+                .can_use_collection_publication_fence(tables[0]),
+            "default paged RedDBRuntime must use shared per-collection publication fence"
+        );
+
+        let stop_ckpt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ckpt_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start_barrier = Arc::new(std::sync::Barrier::new(tables.len() + 1));
+
+        std::thread::scope(|scope| {
+            let ckpt_rt = Arc::clone(&rt);
+            let ckpt_stop = Arc::clone(&stop_ckpt);
+            let ckpt_count = Arc::clone(&ckpt_runs);
+            let ckpt_barrier = Arc::clone(&start_barrier);
+            let ckpt_handle = scope.spawn(move || {
+                ckpt_barrier.wait();
+                while !ckpt_stop.load(Ordering::Acquire) {
+                    ckpt_rt.flush().expect("concurrent checkpoint flush");
+                    ckpt_count.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+
+            let mut workers = Vec::new();
+            for &tbl in &tables {
+                let worker_rt = Arc::clone(&rt);
+                let barrier = Arc::clone(&start_barrier);
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let update_sql = format!("UPDATE {tbl} SET val = $1 WHERE id = $2");
+                    for step in 1..=UPDATES_PER_TABLE {
+                        let target_id = ((step - 1) % SEED_ROWS) + 1;
+                        let _res = worker_rt
+                            .execute_query_with_params(
+                                &update_sql,
+                                &[Value::Integer(step * 10), Value::Integer(target_id)],
+                            )
+                            .expect("fast param update under concurrent checkpoint");
+                    }
+                    for extra in 1..=INSERTS_PER_TABLE {
+                        let new_id = SEED_ROWS + extra;
+                        worker_rt
+                            .execute_query(&format!(
+                                "INSERT INTO {tbl} (id, val, note) VALUES ({new_id}, {extra}, 'new')"
+                            ))
+                            .expect("insert under concurrent checkpoint");
+                    }
+                }));
+            }
+
+            for w in workers {
+                w.join().expect("writer thread");
+            }
+            stop_ckpt.store(true, Ordering::Release);
+            ckpt_handle.join().expect("checkpoint thread");
+        });
+
+        assert!(
+            ckpt_runs.load(Ordering::Relaxed) >= 1,
+            "expected at least one concurrent checkpoint during multi-collection writes"
+        );
+        rt.flush().expect("final checkpoint");
+        drop(rt);
+
+        // Verify page integrity and exact recovered row counts/values across all 4 tables.
+        let report = crate::storage::compact::scrub_paged(&db_path).expect("scrub_paged");
+        assert!(
+            report.trees.findings.is_empty(),
+            "scrub_paged reported findings: {:?}",
+            report.trees.findings
+        );
+        assert!(
+            report.trees.trees_verified >= tables.len() as u64,
+            "expected at least {} scrubbed trees, got {}",
+            tables.len(),
+            report.trees.trees_verified
+        );
+        assert_eq!(
+            report.unclassified_pages, 0,
+            "scrub_paged found unclassified pages"
+        );
+
+        let reopened = crate::RedDBRuntime::with_options(opts).expect("reopen runtime");
+        for tbl in &tables {
+            let cnt = reopened
+                .execute_query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
+                .expect("count reopened table");
+            assert_eq!(
+                cnt.result.records[0].get("c"),
+                Some(&Value::Integer(SEED_ROWS + INSERTS_PER_TABLE)),
+                "row count mismatch after reopen for {tbl}"
+            );
+            // Verify last updated value on id=1 (updated at step=1 and step=17 -> 170).
+            let row = reopened
+                .execute_query(&format!("SELECT val FROM {tbl} WHERE id = 1"))
+                .expect("select updated row");
+            assert_eq!(
+                row.result.records[0].get("val"),
+                Some(&Value::Integer(170)),
+                "updated value mismatch after reopen for {tbl}"
+            );
+        }
     }
 }

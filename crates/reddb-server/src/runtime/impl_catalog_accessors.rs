@@ -307,7 +307,7 @@ impl RedDBRuntime {
                     let retired_btrees = btree_checkpoint.publish(&deferred);
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.replayed_names.lock().clear();
-                    parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                    publication.unlock_fair();
                     if !already_owned {
                         store.record_publication_lock_timings(
                             lock_wait_us,

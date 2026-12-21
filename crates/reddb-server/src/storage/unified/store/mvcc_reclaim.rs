@@ -147,7 +147,7 @@ impl UnifiedStore {
     /// the load lasted and their backlog grew without bound. A short wait is
     /// enough to take a turn between statements; a checkpoint holding the
     /// fence for longer still makes the tick give up until the next one.
-    fn maintenance_fence(&self) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
+    fn maintenance_fence(&self) -> Option<super::publication_fence::PublicationFenceGuard<'_>> {
         self.vault_publication_lock
             .try_lock_for(MAINTENANCE_FENCE_WAIT)
     }
@@ -416,12 +416,12 @@ impl UnifiedStore {
 
             let Some(manager) = self.get_collection(&cursor.collection) else {
                 cursor.invalidated = true;
-                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                publication.unlock_fair();
                 break;
             };
             if !Arc::ptr_eq(&manager, &cursor.manager) {
                 cursor.invalidated = true;
-                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                publication.unlock_fair();
                 break;
             }
             let allowance = self.maintenance_allowance(&cursor.collection);
@@ -429,14 +429,14 @@ impl UnifiedStore {
                 // The pass ends here: the caller moves on to the next collection
                 // and comes back to this one after the checkpoint.
                 cursor.waits_for_checkpoint = true;
-                parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                publication.unlock_fair();
                 break;
             }
             let slice_reclaim_budget = reclaim_left.min(allowance).min(RECLAIM_DELETE_BATCH_MAX);
             let slice_cutoff = match cutoff(&cursor.collection) {
                 Ok(c) => c,
                 Err(err) => {
-                    parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                    publication.unlock_fair();
                     return Err(err);
                 }
             };
@@ -624,7 +624,7 @@ impl UnifiedStore {
             // Fair handoff: if any foreground writer is parked on
             // `vault_publication_lock`, hand ownership directly to it instead
             // of allowing the next slice's `try_lock` to barge ahead.
-            parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+            publication.unlock_fair();
             #[cfg(test)]
             slice_test_hooks::run_between_slices(slice_index);
         }

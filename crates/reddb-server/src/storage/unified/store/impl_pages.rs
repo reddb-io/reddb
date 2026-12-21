@@ -1776,7 +1776,8 @@ impl UnifiedStore {
             test_fail_versioned_update_phase: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             test_require_deferred_publication_fence: std::sync::atomic::AtomicBool::new(false),
-            vault_publication_lock: parking_lot::ReentrantMutex::new(()),
+            vault_publication_lock: super::publication_fence::PublicationFence::new(),
+            result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         }
@@ -1853,6 +1854,11 @@ impl UnifiedStore {
         let catalog = store.load_from_pages(None)?;
         StoreCommitCoordinator::replay_read_only(&store, &wal_path).map_err(StoreError::Io)?;
         store.load_result_cache_epoch()?;
+        if store.result_cache_epoch().is_some() {
+            store
+                .result_cache_epoch_active
+                .store(true, Ordering::Release);
+        }
         store.require_normalized_red_config_keys()?;
         store.report_retired_collections(path);
         let pending_drops = store.legacy_pending_collection_drops()?.unwrap_or_default();
@@ -2043,7 +2049,8 @@ impl UnifiedStore {
             test_fail_versioned_update_phase: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             test_require_deferred_publication_fence: std::sync::atomic::AtomicBool::new(false),
-            vault_publication_lock: parking_lot::ReentrantMutex::new(()),
+            vault_publication_lock: super::publication_fence::PublicationFence::new(),
+            result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         };
@@ -2070,6 +2077,11 @@ impl UnifiedStore {
             commit.replay_into(&store).map_err(StoreError::Io)?;
         }
         store.load_result_cache_epoch()?;
+        if store.result_cache_epoch().is_some() {
+            store
+                .result_cache_epoch_active
+                .store(true, Ordering::Release);
+        }
         let normalized_config_keys = store.normalize_red_config_keys()?;
         if normalized_config_keys > 0 {
             tracing::warn!(
