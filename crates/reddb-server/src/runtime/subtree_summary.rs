@@ -216,7 +216,7 @@ impl NumericSum {
                     Value::Float(v as f64)
                 }
             }
-            Self::Float(v) => reddb_engine::query::runtime::aggregation::sum_f64_to_value(v),
+            Self::Float(v) => Value::Float(v),
         }
     }
 

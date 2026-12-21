@@ -22,8 +22,10 @@ use reddb_engine::query::runtime::aggregate_results::{
     finish_aggregate_results_with_host, AggregateGroupRef, AggregateResultContext, AggregateResults,
 };
 use reddb_engine::query::runtime::aggregation::{
-    aggregate_argument_key, array_agg_order_keys, build_aggregate_group_key, sum_f64_to_value,
-    AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot, SlottedAggState,
+    add_exact_sum_float, add_exact_sum_int, add_exact_sum_value, aggregate_argument_key,
+    aggregate_output_name, array_agg_order_keys, build_aggregate_group_key, exact_sum_to_value,
+    merge_exact_sum, AggregateGroupKey, AggregateHost, CompiledAggPlan, GroupKeyPart, ProjSlot,
+    SlottedAggState,
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
@@ -369,6 +371,11 @@ pub(super) fn execute_aggregate_query(
             });
     if !filter_touches_masked {
         if let Some(index_store) = index_store {
+            if let Some(result) =
+                try_execute_btree_subtree_range_agg(db, query, index_store, exists)?
+            {
+                return Ok(result);
+            }
             if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
                 let groups_rows = indexed.groups_rows;
                 if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
@@ -2643,6 +2650,49 @@ mod agg_spill_codec {
         }
         Ok(v)
     }
+    fn w_vec_i128<W: Write>(w: &mut W, v: &[i128]) -> std::io::Result<usize> {
+        w.write_all(&(v.len() as u32).to_le_bytes())?;
+        let mut t = 4;
+        for &n in v {
+            w.write_all(&n.to_le_bytes())?;
+            t += 16;
+        }
+        Ok(t)
+    }
+    fn r_vec_i128<R: Read>(
+        r: &mut R,
+        budget: &mut SpillDecodeBudget,
+    ) -> std::io::Result<Vec<i128>> {
+        let n = r_len(r)?;
+        budget.charge_elements::<i128>(n)?;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut b = [0u8; 16];
+            r.read_exact(&mut b)?;
+            v.push(i128::from_le_bytes(b));
+        }
+        Ok(v)
+    }
+    fn w_vec_bool<W: Write>(w: &mut W, v: &[bool]) -> std::io::Result<usize> {
+        w.write_all(&(v.len() as u32).to_le_bytes())?;
+        let mut t = 4;
+        for &b in v {
+            t += w_u8(w, u8::from(b))?;
+        }
+        Ok(t)
+    }
+    fn r_vec_bool<R: Read>(
+        r: &mut R,
+        budget: &mut SpillDecodeBudget,
+    ) -> std::io::Result<Vec<bool>> {
+        let n = r_len(r)?;
+        budget.charge_elements::<bool>(n)?;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(r_u8(r)? != 0);
+        }
+        Ok(v)
+    }
     fn w_vec_option_val<W: Write>(w: &mut W, v: &[Option<Value>]) -> std::io::Result<usize> {
         w.write_all(&(v.len() as u32).to_le_bytes())?;
         let mut t = 4;
@@ -3030,6 +3080,8 @@ mod agg_spill_codec {
             let s = &self.state;
             t += w_u64(w, s.count).map_err(SpillError::Io)?;
             t += w_vec_f64(w, &s.sums).map_err(SpillError::Io)?;
+            t += w_vec_i128(w, &s.sum_ints).map_err(SpillError::Io)?;
+            t += w_vec_bool(w, &s.sum_has_float).map_err(SpillError::Io)?;
             t += w_vec_u64(w, &s.sum_agg_counts).map_err(SpillError::Io)?;
             t += w_vec_f64(w, &s.sum_squares).map_err(SpillError::Io)?;
             t += w_vec_u64(w, &s.count_only).map_err(SpillError::Io)?;
@@ -3077,6 +3129,8 @@ mod agg_spill_codec {
                 state: SlottedAggState {
                     count: r_u64(r).map_err(SpillError::Io)?,
                     sums: r_vec_f64(r, budget).map_err(SpillError::Io)?,
+                    sum_ints: r_vec_i128(r, budget).map_err(SpillError::Io)?,
+                    sum_has_float: r_vec_bool(r, budget).map_err(SpillError::Io)?,
                     sum_agg_counts: r_vec_u64(r, budget).map_err(SpillError::Io)?,
                     sum_squares: r_vec_f64(r, budget).map_err(SpillError::Io)?,
                     count_only: r_vec_u64(r, budget).map_err(SpillError::Io)?,
@@ -3248,15 +3302,17 @@ const RADIX_AGG_BITS: u32 = 7;
 const RADIX_AGG_PARTITIONS: usize = 1 << RADIX_AGG_BITS;
 const RADIX_AGG_MIN_ROWS: usize = 65_536;
 
-/// Inline numeric aggregate accumulator — avoids per-group heap `Vec`
-/// allocations (pointer chasing in DRAM) for the common case of <= 4 numeric
-/// aggregates (`COUNT`, `SUM`, `AVG`), falling back to boxed vectors only when
-/// a query requests more than 4 numeric slots.
+/// Exact `i128` + `f64` inline numeric aggregate accumulator — avoids per-group
+/// heap `Vec` allocations for the common case of <= 4 numeric aggregates
+/// (`COUNT`, `SUM`, `AVG`), preserving exact `> 2^53` integers and floating-point
+/// result types, and falling back to boxed vectors only when > 4 slots are needed.
 struct FastNumericGroupState {
     rows: u64,
     sums: [f64; INLINE_NUMERIC_SLOTS],
+    sum_ints: [i128; INLINE_NUMERIC_SLOTS],
+    has_float: [bool; INLINE_NUMERIC_SLOTS],
     counts: [u64; INLINE_NUMERIC_SLOTS],
-    extra: Option<Box<(Vec<f64>, Vec<u64>)>>,
+    extra: Option<Box<(Vec<f64>, Vec<i128>, Vec<bool>, Vec<u64>)>>,
 }
 
 impl FastNumericGroupState {
@@ -3264,55 +3320,141 @@ impl FastNumericGroupState {
     fn new(numeric_slots: usize) -> Self {
         let extra = if numeric_slots > INLINE_NUMERIC_SLOTS {
             let extra_len = numeric_slots - INLINE_NUMERIC_SLOTS;
-            Some(Box::new((vec![0.0; extra_len], vec![0u64; extra_len])))
+            Some(Box::new((
+                vec![0.0; extra_len],
+                vec![0i128; extra_len],
+                vec![false; extra_len],
+                vec![0u64; extra_len],
+            )))
         } else {
             None
         };
         Self {
             rows: 0,
             sums: [0.0; INLINE_NUMERIC_SLOTS],
+            sum_ints: [0; INLINE_NUMERIC_SLOTS],
+            has_float: [false; INLINE_NUMERIC_SLOTS],
             counts: [0; INLINE_NUMERIC_SLOTS],
             extra,
         }
     }
 
     #[inline]
-    fn add_slot(&mut self, slot: usize, num: f64) {
+    fn add_slot_value(&mut self, slot: usize, value: &Value) {
         if slot < INLINE_NUMERIC_SLOTS {
-            self.sums[slot] += num;
+            if add_exact_sum_value(
+                &mut self.sums[slot],
+                &mut self.sum_ints[slot],
+                &mut self.has_float[slot],
+                value,
+            )
+            .is_some()
+            {
+                self.counts[slot] += 1;
+            }
+        } else if let Some(extra) = self.extra.as_mut() {
+            let idx = slot - INLINE_NUMERIC_SLOTS;
+            if idx < extra.0.len()
+                && add_exact_sum_value(
+                    &mut extra.0[idx],
+                    &mut extra.1[idx],
+                    &mut extra.2[idx],
+                    value,
+                )
+                .is_some()
+            {
+                extra.3[idx] += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_slot_int(&mut self, slot: usize, val: i128) {
+        if slot < INLINE_NUMERIC_SLOTS {
+            add_exact_sum_int(
+                &mut self.sums[slot],
+                &mut self.sum_ints[slot],
+                &mut self.has_float[slot],
+                val,
+            );
             self.counts[slot] += 1;
         } else if let Some(extra) = self.extra.as_mut() {
             let idx = slot - INLINE_NUMERIC_SLOTS;
-            if let Some(sum) = extra.0.get_mut(idx) {
-                *sum += num;
-            }
-            if let Some(cnt) = extra.1.get_mut(idx) {
-                *cnt += 1;
+            if idx < extra.0.len() {
+                add_exact_sum_int(&mut extra.0[idx], &mut extra.1[idx], &mut extra.2[idx], val);
+                extra.3[idx] += 1;
             }
         }
     }
 
     #[inline]
-    fn slot_sum(&self, slot: usize) -> f64 {
+    fn add_slot_float(&mut self, slot: usize, val: f64) {
         if slot < INLINE_NUMERIC_SLOTS {
-            self.sums[slot]
-        } else {
-            self.extra
-                .as_ref()
-                .and_then(|extra| extra.0.get(slot - INLINE_NUMERIC_SLOTS).copied())
-                .unwrap_or_default()
+            add_exact_sum_float(
+                &mut self.sums[slot],
+                self.sum_ints[slot],
+                &mut self.has_float[slot],
+                val,
+            );
+            self.counts[slot] += 1;
+        } else if let Some(extra) = self.extra.as_mut() {
+            let idx = slot - INLINE_NUMERIC_SLOTS;
+            if idx < extra.0.len() {
+                add_exact_sum_float(&mut extra.0[idx], extra.1[idx], &mut extra.2[idx], val);
+                extra.3[idx] += 1;
+            }
         }
     }
 
     #[inline]
-    fn slot_count(&self, slot: usize) -> u64 {
+    fn slot_exact_sum(&self, slot: usize) -> Value {
         if slot < INLINE_NUMERIC_SLOTS {
-            self.counts[slot]
+            if self.counts[slot] == 0 {
+                Value::Null
+            } else {
+                exact_sum_to_value(self.sums[slot], self.sum_ints[slot], self.has_float[slot])
+            }
+        } else if let Some(extra) = self.extra.as_ref() {
+            let idx = slot - INLINE_NUMERIC_SLOTS;
+            if extra.3.get(idx).copied().unwrap_or(0) == 0 {
+                Value::Null
+            } else {
+                exact_sum_to_value(extra.0[idx], extra.1[idx], extra.2[idx])
+            }
         } else {
-            self.extra
-                .as_ref()
-                .and_then(|extra| extra.1.get(slot - INLINE_NUMERIC_SLOTS).copied())
-                .unwrap_or(0)
+            Value::Null
+        }
+    }
+
+    #[inline]
+    fn slot_avg_value(&self, slot: usize) -> Value {
+        if slot < INLINE_NUMERIC_SLOTS {
+            let count = self.counts[slot];
+            if count == 0 {
+                Value::Null
+            } else {
+                let total = if self.has_float[slot] {
+                    self.sums[slot]
+                } else {
+                    self.sum_ints[slot] as f64
+                };
+                Value::Float(total / count as f64)
+            }
+        } else if let Some(extra) = self.extra.as_ref() {
+            let idx = slot - INLINE_NUMERIC_SLOTS;
+            let count = extra.3.get(idx).copied().unwrap_or(0);
+            if count == 0 {
+                Value::Null
+            } else {
+                let total = if extra.2[idx] {
+                    extra.0[idx]
+                } else {
+                    extra.1[idx] as f64
+                };
+                Value::Float(total / count as f64)
+            }
+        } else {
+            Value::Null
         }
     }
 
@@ -3320,15 +3462,27 @@ impl FastNumericGroupState {
     fn merge(&mut self, other: Self) {
         self.rows += other.rows;
         for i in 0..INLINE_NUMERIC_SLOTS {
-            self.sums[i] += other.sums[i];
+            merge_exact_sum(
+                &mut self.sums[i],
+                &mut self.sum_ints[i],
+                &mut self.has_float[i],
+                other.sums[i],
+                other.sum_ints[i],
+                other.has_float[i],
+            );
             self.counts[i] += other.counts[i];
         }
         if let (Some(dst), Some(src)) = (self.extra.as_mut(), other.extra) {
-            for (d, s) in dst.0.iter_mut().zip(src.0.into_iter()) {
-                *d += s;
-            }
-            for (d, s) in dst.1.iter_mut().zip(src.1.into_iter()) {
-                *d += s;
+            for idx in 0..dst.0.len().min(src.0.len()) {
+                merge_exact_sum(
+                    &mut dst.0[idx],
+                    &mut dst.1[idx],
+                    &mut dst.2[idx],
+                    src.0[idx],
+                    src.1[idx],
+                    src.2[idx],
+                );
+                dst.3[idx] += src.3[idx];
             }
         }
     }
@@ -3344,7 +3498,9 @@ struct FastNumericGroupAccumulator {
 struct RadixAggEntry {
     key: SingleGroupKey,
     vals: [f64; INLINE_NUMERIC_SLOTS],
+    int_vals: [i128; INLINE_NUMERIC_SLOTS],
     valid_mask: u8,
+    float_mask: u8,
 }
 
 struct RadixScatterAccumulator {
@@ -3653,6 +3809,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         let mut agg_col_names = [""; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
         let mut agg_col_indices =
             [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
+        let mut slot_is_float = [false; INLINE_NUMERIC_SLOTS];
+        let contract = db.collection_contract(table_name);
         let mut agg_accessors: Vec<(usize, &FastEntityAccessor)> =
             Vec::with_capacity(numeric_slots);
         for output in &outputs {
@@ -3668,6 +3826,28 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     }
                     agg_col_names[*slot] = accessor.name.as_str();
                     agg_col_indices[*slot] = accessor.schema_idx.map(usize::from);
+                    if let Some(c) = contract.as_ref() {
+                        if let Some(col) = c
+                            .declared_columns
+                            .iter()
+                            .find(|col| col.name == accessor.name)
+                        {
+                            let dt = col.data_type.trim().to_ascii_lowercase();
+                            if matches!(
+                                dt.as_str(),
+                                "float"
+                                    | "double"
+                                    | "real"
+                                    | "float32"
+                                    | "float64"
+                                    | "double precision"
+                                    | "decimal"
+                                    | "numeric"
+                            ) {
+                                slot_is_float[*slot] = true;
+                            }
+                        }
+                    }
                     agg_accessors.push((*slot, accessor));
                 }
                 FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
@@ -3742,6 +3922,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     let mut elastic_table = FastSingleGroupTable::new(
                         manager.count().min(max_groups).min(1024),
                         numeric_slots,
+                        slot_is_float,
                         max_groups,
                         hasher.clone(),
                     );
@@ -3811,6 +3992,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                             FastAggOutput::Sum { slot, .. } => {
                                                 if state.counts[*slot] == 0 {
                                                     Value::Null
+                                                } else if slot_is_float[*slot] {
+                                                    Value::Float(state.sums[*slot] as f64)
                                                 } else if let Ok(n) = i64::try_from(state.sums[*slot])
                                                 {
                                                     Value::Integer(n)
@@ -3923,6 +4106,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         let mut table = FastSingleGroupTable::new(
             manager.count().min(max_groups).min(1024),
             numeric_slots,
+            slot_is_float,
             max_groups,
             hasher,
         );
@@ -3970,15 +4154,22 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                             bail = true;
                             return false;
                         };
-                        let mut agg_vals =
-                            [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
+                        let mut agg_cows: [Option<std::borrow::Cow<'_, Value>>;
+                            reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS] =
+                            Default::default();
                         for &(slot, accessor) in &agg_accessors {
-                            if let Some(v) = accessor.get_value(entity) {
-                                agg_vals[slot] = super::aggregate_value_to_f64(v.as_ref());
-                            }
+                            agg_cows[slot] = accessor.get_value(entity);
                         }
-                        match table.update_value_group(group_val.as_ref(), &agg_vals, numeric_slots)
-                        {
+                        let mut agg_refs =
+                            [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
+                        for (slot, val) in agg_cows.iter().enumerate().take(numeric_slots) {
+                            agg_refs[slot] = val.as_deref();
+                        }
+                        match table.update_value_group_exact(
+                            group_val.as_ref(),
+                            &agg_refs,
+                            numeric_slots,
+                        ) {
                             Ok(true) => true,
                             Ok(false) => {
                                 bail = true;
@@ -4043,6 +4234,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 let mut table = FastSingleGroupTable::new(
                     manager.count().min(max_groups).min(1024),
                     numeric_slots,
+                    [false; INLINE_NUMERIC_SLOTS],
                     max_groups,
                     hasher,
                 );
@@ -4072,12 +4264,16 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         bail = true;
                         return false;
                     }
-                    let mut agg_vals =
+                    let mut agg_refs =
                         [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
                     for &(slot, col_idx) in &agg_cols {
-                        agg_vals[slot] = super::aggregate_value_to_f64(&row.columns[col_idx]);
+                        agg_refs[slot] = Some(&row.columns[col_idx]);
                     }
-                    match table.update_value_group(&row.columns[g_idx], &agg_vals, numeric_slots) {
+                    match table.update_value_group_exact(
+                        &row.columns[g_idx],
+                        &agg_refs,
+                        numeric_slots,
+                    ) {
                         Ok(true) => true,
                         Ok(false) => {
                             bail = true;
@@ -4157,15 +4353,42 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 let hash = hasher.hash_val(&key);
                 let partition = (hash >> (64 - RADIX_AGG_BITS)) as usize;
                 let mut vals = [0.0f64; INLINE_NUMERIC_SLOTS];
+                let mut int_vals = [0i128; INLINE_NUMERIC_SLOTS];
                 let mut valid_mask = 0u8;
+                let mut float_mask = 0u8;
                 for output in &outputs {
                     match output {
                         FastAggOutput::Sum { slot, accessor, .. }
                         | FastAggOutput::Avg { slot, accessor, .. } => {
                             if let Some(v) = accessor.get_value(entity) {
-                                if let Some(num) = super::aggregate_value_to_f64(v.as_ref()) {
-                                    vals[*slot] = num;
-                                    valid_mask |= 1u8 << *slot;
+                                match v.as_ref() {
+                                    Value::Integer(n) | Value::BigInt(n) => {
+                                        int_vals[*slot] = i128::from(*n);
+                                        vals[*slot] = *n as f64;
+                                        valid_mask |= 1u8 << *slot;
+                                    }
+                                    Value::UnsignedInteger(u) => {
+                                        int_vals[*slot] = i128::from(*u);
+                                        vals[*slot] = *u as f64;
+                                        valid_mask |= 1u8 << *slot;
+                                    }
+                                    Value::Boolean(b) => {
+                                        let n = i128::from(*b);
+                                        int_vals[*slot] = n;
+                                        vals[*slot] = n as f64;
+                                        valid_mask |= 1u8 << *slot;
+                                    }
+                                    Value::Float(f) => {
+                                        vals[*slot] = *f;
+                                        valid_mask |= 1u8 << *slot;
+                                        float_mask |= 1u8 << *slot;
+                                    }
+                                    Value::Decimal(raw) => {
+                                        vals[*slot] = reddb_types::types::decimal_to_f64(*raw);
+                                        valid_mask |= 1u8 << *slot;
+                                        float_mask |= 1u8 << *slot;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -4177,7 +4400,9 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     RadixAggEntry {
                         key,
                         vals,
+                        int_vals,
                         valid_mask,
+                        float_mask,
                     },
                 );
             },
@@ -4239,8 +4464,11 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                 let mut mask = entry.valid_mask;
                                 while mask != 0 {
                                     let slot = mask.trailing_zeros() as usize;
-                                    state.sums[slot] += entry.vals[slot];
-                                    state.counts[slot] += 1;
+                                    if (entry.float_mask & (1u8 << slot)) != 0 {
+                                        state.add_slot_float(slot, entry.vals[slot]);
+                                    } else {
+                                        state.add_slot_int(slot, entry.int_vals[slot]);
+                                    }
                                     mask &= mask - 1;
                                 }
                             }
@@ -4259,21 +4487,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                     FastAggOutput::CountStar { .. } => {
                                         Value::Integer(state.rows as i64)
                                     }
-                                    FastAggOutput::Sum { slot, .. } => {
-                                        if state.counts[*slot] == 0 {
-                                            Value::Null
-                                        } else {
-                                            sum_f64_to_value(state.sums[*slot])
-                                        }
-                                    }
-                                    FastAggOutput::Avg { slot, .. } => {
-                                        let count = state.counts[*slot];
-                                        if count == 0 {
-                                            Value::Null
-                                        } else {
-                                            Value::Float(state.sums[*slot] / count as f64)
-                                        }
-                                    }
+                                    FastAggOutput::Sum { slot, .. } => state.slot_exact_sum(*slot),
+                                    FastAggOutput::Avg { slot, .. } => state.slot_avg_value(*slot),
                                 };
                             }
                             out.push(UnifiedRecord::with_schema(
@@ -4351,15 +4566,42 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 let hash = hasher.hash_val(&key);
                 let partition = (hash >> (64 - RADIX_AGG_BITS)) as usize;
                 let mut vals = [0.0f64; INLINE_NUMERIC_SLOTS];
+                let mut int_vals = [0i128; INLINE_NUMERIC_SLOTS];
                 let mut valid_mask = 0u8;
+                let mut float_mask = 0u8;
                 for output in &outputs {
                     match output {
                         FastAggOutput::Sum { slot, accessor, .. }
                         | FastAggOutput::Avg { slot, accessor, .. } => {
                             if let Some(v) = accessor.get_value(entity) {
-                                if let Some(num) = super::aggregate_value_to_f64(v.as_ref()) {
-                                    vals[*slot] = num;
-                                    valid_mask |= 1u8 << *slot;
+                                match v.as_ref() {
+                                    Value::Integer(n) | Value::BigInt(n) => {
+                                        int_vals[*slot] = i128::from(*n);
+                                        vals[*slot] = *n as f64;
+                                        valid_mask |= 1u8 << *slot;
+                                    }
+                                    Value::UnsignedInteger(u) => {
+                                        int_vals[*slot] = i128::from(*u);
+                                        vals[*slot] = *u as f64;
+                                        valid_mask |= 1u8 << *slot;
+                                    }
+                                    Value::Boolean(b) => {
+                                        let n = i128::from(*b);
+                                        int_vals[*slot] = n;
+                                        vals[*slot] = n as f64;
+                                        valid_mask |= 1u8 << *slot;
+                                    }
+                                    Value::Float(f) => {
+                                        vals[*slot] = *f;
+                                        valid_mask |= 1u8 << *slot;
+                                        float_mask |= 1u8 << *slot;
+                                    }
+                                    Value::Decimal(raw) => {
+                                        vals[*slot] = reddb_types::types::decimal_to_f64(*raw);
+                                        valid_mask |= 1u8 << *slot;
+                                        float_mask |= 1u8 << *slot;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -4371,7 +4613,9 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     RadixAggEntry {
                         key,
                         vals,
+                        int_vals,
                         valid_mask,
+                        float_mask,
                     },
                 );
             },
@@ -4431,8 +4675,11 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                 let mut mask = entry.valid_mask;
                                 while mask != 0 {
                                     let slot = mask.trailing_zeros() as usize;
-                                    state.sums[slot] += entry.vals[slot];
-                                    state.counts[slot] += 1;
+                                    if (entry.float_mask & (1u8 << slot)) != 0 {
+                                        state.add_slot_float(slot, entry.vals[slot]);
+                                    } else {
+                                        state.add_slot_int(slot, entry.int_vals[slot]);
+                                    }
                                     mask &= mask - 1;
                                 }
                             }
@@ -4495,10 +4742,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         let Some(value) = accessor.get_value(entity) else {
                             continue;
                         };
-                        let Some(num) = super::aggregate_value_to_f64(value.as_ref()) else {
-                            continue;
-                        };
-                        group.add_slot(*slot, num);
+                        group.add_slot_value(*slot, value.as_ref());
                     }
                     FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
                 }
@@ -4559,10 +4803,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                             let Some(value) = accessor.get_value(entity) else {
                                 continue;
                             };
-                            let Some(num) = super::aggregate_value_to_f64(value.as_ref()) else {
-                                continue;
-                            };
-                            group.add_slot(*slot, num);
+                            group.add_slot_value(*slot, value.as_ref());
                         }
                         FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
                     }
@@ -4605,21 +4846,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     .take()
                     .unwrap_or_else(|| values[col_idx].clone()),
                 FastAggOutput::CountStar { .. } => Value::Integer(state.rows as i64),
-                FastAggOutput::Sum { slot, .. } => {
-                    if state.slot_count(*slot) == 0 {
-                        Value::Null
-                    } else {
-                        sum_f64_to_value(state.slot_sum(*slot))
-                    }
-                }
-                FastAggOutput::Avg { slot, .. } => {
-                    let count = state.slot_count(*slot);
-                    if count == 0 {
-                        Value::Null
-                    } else {
-                        Value::Float(state.slot_sum(*slot) / count as f64)
-                    }
-                }
+                FastAggOutput::Sum { slot, .. } => state.slot_exact_sum(*slot),
+                FastAggOutput::Avg { slot, .. } => state.slot_avg_value(*slot),
             };
         }
         values
@@ -4803,6 +5031,398 @@ fn try_execute_covering_btree_ordered_agg(
             .map(|output| output.output_name().to_string())
             .collect(),
         records,
+        stats: Default::default(),
+        pre_serialized_json: None,
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum SubtreeAggOutputKind {
+    CountStar,
+    CountCol,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+fn declared_col_matches_bound_family(data_type: &str, value: &Value) -> bool {
+    use reddb_types::CanonicalKeyFamily;
+    let Some(key) = reddb_types::value_to_canonical_key(value) else {
+        return false;
+    };
+    let dt = data_type.trim().to_ascii_lowercase();
+    match key.family() {
+        CanonicalKeyFamily::Integer => matches!(
+            dt.as_str(),
+            "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int64" | "int32"
+        ),
+        CanonicalKeyFamily::UnsignedInteger => matches!(
+            dt.as_str(),
+            "uint" | "uint64" | "uint32" | "unsigned" | "unsigned integer"
+        ),
+        CanonicalKeyFamily::Float => matches!(
+            dt.as_str(),
+            "float" | "double" | "real" | "float32" | "float64" | "double precision"
+        ),
+        CanonicalKeyFamily::Text => matches!(dt.as_str(), "text" | "varchar" | "string" | "char"),
+        _ => false,
+    }
+}
+
+/// Extract a closed inclusive single-column range predicate (`BETWEEN`, `>= AND <=`,
+/// or `=`) suitable for covering BTREE subtree range aggregation (`B-74b`).
+///
+/// Fails closed (`None`) on any compound predicate touching a second column,
+/// strict inequality, `OR`/`NOT`/`LIKE`/`IS NULL`, non-comparable bounds, or
+/// mixed canonical families.
+fn extract_subtree_inclusive_range(
+    filter: &Filter,
+    table_name: &str,
+    table_alias: &str,
+) -> Option<(String, Option<Value>, Option<Value>)> {
+    use reddb_rql::ast::CompareOp;
+
+    let match_table_col = |field: &FieldRef| -> Option<String> {
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        if !table.is_empty() && table != table_name && table != table_alias {
+            return None;
+        }
+        Some(column.clone())
+    };
+
+    match filter {
+        Filter::Between { field, low, high } => {
+            if matches!(low, Value::Null) || matches!(high, Value::Null) {
+                return None;
+            }
+            let col = match_table_col(field)?;
+            Some((col, Some(low.clone()), Some(high.clone())))
+        }
+        Filter::Compare { field, op, value } => {
+            if matches!(value, Value::Null) {
+                return None;
+            }
+            let col = match_table_col(field)?;
+            match op {
+                CompareOp::Ge => Some((col, Some(value.clone()), None)),
+                CompareOp::Le => Some((col, None, Some(value.clone()))),
+                CompareOp::Eq => Some((col, Some(value.clone()), Some(value.clone()))),
+                _ => None,
+            }
+        }
+        Filter::And(left, right) => {
+            let (l_col, l_low, l_high) =
+                extract_subtree_inclusive_range(left, table_name, table_alias)?;
+            let (r_col, r_low, r_high) =
+                extract_subtree_inclusive_range(right, table_name, table_alias)?;
+            if l_col != r_col {
+                return None;
+            }
+            let merged_low = match (l_low, r_low) {
+                (None, other) | (other, None) => other,
+                (Some(a), Some(b)) => {
+                    let ka = reddb_types::value_to_canonical_key(&a)?;
+                    let kb = reddb_types::value_to_canonical_key(&b)?;
+                    if ka.family() != kb.family() {
+                        return None;
+                    }
+                    Some(if ka >= kb { a } else { b })
+                }
+            };
+            let merged_high = match (l_high, r_high) {
+                (None, other) | (other, None) => other,
+                (Some(a), Some(b)) => {
+                    let ka = reddb_types::value_to_canonical_key(&a)?;
+                    let kb = reddb_types::value_to_canonical_key(&b)?;
+                    if ka.family() != kb.family() {
+                        return None;
+                    }
+                    Some(if ka <= kb { a } else { b })
+                }
+            };
+            Some((l_col, merged_low, merged_high))
+        }
+        _ => None,
+    }
+}
+
+/// Opt-in SQL execution of ungrouped range numeric aggregates (`COUNT(*)`,
+/// `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`) over an
+/// EXISTING covering paged BTREE index using the pure in-RAM adjunct subtree
+/// summary (`B-74b`).
+///
+/// Strictly **default-OFF** (`REDDB_BTREE_SUBTREE_SUMMARY=1` opt-in). Never
+/// creates indexes, never writes to disk, and fails closed to stock SQL
+/// execution on any unsupported shape, active transaction, RLS/TTL/masking/
+/// moderation/VCS/secret/snapshot policy, or summary fallback reason.
+fn try_execute_btree_subtree_range_agg(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &IndexStore,
+    exists: Option<&ExistsEvaluator<'_>>,
+) -> RedDBResult<Option<UnifiedResult>> {
+    use crate::runtime::paged_btree_index::{
+        as_slices, btree_subtree_summary_enabled, encode_prefix_between_bounds,
+        subtree_summary::{NumericOrderedValue, SubtreeSummaryConfig},
+        SubtreeRangeAggRequest,
+    };
+    use reddb_rql::ast::TableSource;
+
+    if !btree_subtree_summary_enabled() {
+        return Ok(None);
+    }
+    if exists.is_some()
+        || !matches!(query.source, None | Some(TableSource::Name(_)))
+        || query.as_of.is_some()
+        || query.expand.is_some()
+        || query.sessionize.is_some()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || !query.grouping_sets.is_empty()
+        || query.limit_param.is_some()
+        || query.offset_param.is_some()
+        || query.limit == Some(0)
+        || query.offset.is_some_and(|o| o > 0)
+        || !query.order_by.is_empty()
+        || !effective_table_group_by_exprs(query).is_empty()
+        || effective_table_having_filter(query).is_some()
+        || crate::runtime::function_budget::stored_function_active()
+    {
+        return Ok(None);
+    }
+
+    let Some(filter) = super::bound_table_filter(db, query) else {
+        return Ok(None);
+    };
+
+    let table_name = query.table.as_str();
+    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+    let Some(contract) = db.collection_contract(table_name) else {
+        return Ok(None);
+    };
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || contract.declared_columns.is_empty()
+        || contract
+            .declared_columns
+            .iter()
+            .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
+    {
+        return Ok(None);
+    }
+
+    let Some((range_col, Some(low_val), Some(high_val))) =
+        extract_subtree_inclusive_range(&filter, table_name, table_alias)
+    else {
+        return Ok(None);
+    };
+    let Some(range_decl) = contract
+        .declared_columns
+        .iter()
+        .find(|col| col.name == range_col)
+    else {
+        return Ok(None);
+    };
+    if !declared_col_matches_bound_family(&range_decl.data_type, &low_val)
+        || !declared_col_matches_bound_family(&range_decl.data_type, &high_val)
+    {
+        return Ok(None);
+    }
+    let (Some(low_key), Some(high_key)) = (
+        reddb_types::value_to_canonical_key(&low_val),
+        reddb_types::value_to_canonical_key(&high_val),
+    ) else {
+        return Ok(None);
+    };
+    if low_key.family() != high_key.family() || low_key > high_key {
+        return Ok(None);
+    }
+
+    let projections = effective_table_projections(query);
+    if projections.is_empty() {
+        return Ok(None);
+    }
+    let mut outputs: Vec<(String, SubtreeAggOutputKind)> = Vec::with_capacity(projections.len());
+    let mut agg_col: Option<String> = None;
+    let mut need_sum = false;
+    let mut need_extremes = false;
+    for projection in &projections {
+        let Projection::Function(func, args) = projection else {
+            return Ok(None);
+        };
+        if aggregate_filter_projection(args).is_some() {
+            return Ok(None);
+        }
+        let func_name = base_function_name(func);
+        let Some(col_key) = aggregate_argument_key(args) else {
+            return Ok(None);
+        };
+        let output_name = aggregate_output_name(projection, func_name, &col_key);
+        let kind = match func_name {
+            "COUNT" if projection_is_count_star(args) => SubtreeAggOutputKind::CountStar,
+            "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => {
+                let Some((field, col_name)) = projection_simple_field_arg(args) else {
+                    return Ok(None);
+                };
+                if let FieldRef::TableColumn { table, .. } = &field {
+                    if !table.is_empty() && table != table_name && table != table_alias {
+                        return Ok(None);
+                    }
+                }
+                if !contract
+                    .declared_columns
+                    .iter()
+                    .any(|col| col.name == col_name)
+                {
+                    return Ok(None);
+                }
+                if let Some(existing) = agg_col.as_deref() {
+                    if existing != col_name {
+                        return Ok(None);
+                    }
+                } else {
+                    agg_col = Some(col_name);
+                }
+                match func_name {
+                    "COUNT" => SubtreeAggOutputKind::CountCol,
+                    "SUM" => {
+                        need_sum = true;
+                        SubtreeAggOutputKind::Sum
+                    }
+                    "AVG" => {
+                        need_sum = true;
+                        SubtreeAggOutputKind::Avg
+                    }
+                    "MIN" => {
+                        need_extremes = true;
+                        SubtreeAggOutputKind::Min
+                    }
+                    "MAX" => {
+                        need_extremes = true;
+                        SubtreeAggOutputKind::Max
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        outputs.push((output_name, kind));
+    }
+
+    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
+    // VCS versioning, AS OF, SSI read-set tracking, active transactions, or
+    // concurrent writers.
+    if crate::runtime::masking::active_table_has_masking(table_name)
+        || db.collection_has_timed_visibility(table_name)
+    {
+        return Ok(None);
+    }
+    let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) else {
+        return Ok(None);
+    };
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    if rt.is_rls_enabled(table_name)
+        || rt
+            .collection_moderate_policy(table_name)
+            .is_some_and(|p| p.sync_gate)
+        || rt.vcs_is_versioned(table_name).unwrap_or(true)
+        || rt.current_xid().is_some()
+        || rt.inner.transaction_state.has_active_transactions()
+        || !super::runtime_indexes_queryable(table_name, index_store)
+        || index_store.indexed_mutation_active_for(table_name)
+        || !index_store
+            .await_insert_publications(table_name, snapshot.as_ref().map(|ctx| &ctx.snapshot))
+        || snapshot.as_ref().is_some_and(|ctx| {
+            ctx.branch.is_some()
+                || ctx.serializable_reader.is_some()
+                || !ctx.own_xids.is_empty()
+                || ctx
+                    .manager
+                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
+                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
+                    ctx, table_name,
+                )
+                || ctx
+                    .manager
+                    .real_writer_of_began_after(&ctx.snapshot, table_name)
+        })
+    {
+        return Ok(None);
+    }
+
+    let Some((lower_owned, upper_owned)) =
+        encode_prefix_between_bounds(Some(&low_val), Some(&high_val))
+    else {
+        return Ok(None);
+    };
+    let agg_col_name = agg_col.as_deref().unwrap_or(range_col.as_str());
+    let req = SubtreeRangeAggRequest {
+        table: table_name,
+        index_name: None,
+        range_col: Some(range_col.as_str()),
+        agg_col: agg_col_name,
+        lower: as_slices(&lower_owned),
+        upper: as_slices(&upper_owned),
+        need_extremes,
+        need_sum,
+        config: SubtreeSummaryConfig::default(),
+    };
+
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    cancel.check()?;
+
+    let Ok(res) = index_store.paged_btree_subtree_range_agg(&rt, &req, &cancel)? else {
+        return Ok(None);
+    };
+    if !res.telemetry.used_summary {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    crate::runtime::paged_btree_index::record_last_subtree_agg_telemetry(res.telemetry);
+
+    let mut schema_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(outputs.len());
+    let mut output_slots: Vec<usize> = Vec::with_capacity(outputs.len());
+    for (name, _) in &outputs {
+        if let Some(pos) = schema_names
+            .iter()
+            .position(|existing| existing.as_ref() == name.as_str())
+        {
+            output_slots.push(pos);
+        } else {
+            output_slots.push(schema_names.len());
+            schema_names.push(std::sync::Arc::from(name.as_str()));
+        }
+    }
+    let output_schema = std::sync::Arc::new(schema_names);
+    let mut values = vec![Value::Null; output_schema.len()];
+    for ((_, kind), &slot) in outputs.iter().zip(output_slots.iter()) {
+        values[slot] = match kind {
+            SubtreeAggOutputKind::CountStar => Value::Integer(res.summary.count as i64),
+            SubtreeAggOutputKind::CountCol => Value::Integer(res.summary.non_null_count as i64),
+            SubtreeAggOutputKind::Sum => {
+                if res.summary.non_null_count == 0 {
+                    Value::Null
+                } else {
+                    res.summary.sum.to_value()
+                }
+            }
+            SubtreeAggOutputKind::Avg => res.summary.avg().map_or(Value::Null, Value::Float),
+            SubtreeAggOutputKind::Min => res
+                .summary
+                .min
+                .map_or(Value::Null, NumericOrderedValue::to_value),
+            SubtreeAggOutputKind::Max => res
+                .summary
+                .max
+                .map_or(Value::Null, NumericOrderedValue::to_value),
+        };
+    }
+
+    Ok(Some(UnifiedResult {
+        columns: outputs.into_iter().map(|(name, _)| name).collect(),
+        records: vec![UnifiedRecord::with_schema(output_schema, values)],
         stats: Default::default(),
         pre_serialized_json: None,
     }))
@@ -5650,6 +6270,7 @@ struct FastSingleGroupTable {
     int_groups: crate::runtime::fast_hash::FastHashMap<i64, FastNumericGroupState>,
     other_groups: crate::runtime::fast_hash::FastHashMap<SingleGroupKey, FastNumericGroupState>,
     numeric_slots: usize,
+    slot_is_float: [bool; INLINE_NUMERIC_SLOTS],
     max_groups: usize,
 }
 
@@ -5657,6 +6278,7 @@ impl FastSingleGroupTable {
     fn new(
         capacity_hint: usize,
         numeric_slots: usize,
+        slot_is_float: [bool; INLINE_NUMERIC_SLOTS],
         max_groups: usize,
         hasher: crate::runtime::fast_hash::SeededFastBuildHasher,
     ) -> Self {
@@ -5668,6 +6290,7 @@ impl FastSingleGroupTable {
             int_groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
             other_groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
             numeric_slots,
+            slot_is_float,
             max_groups,
         }
     }
@@ -5677,28 +6300,62 @@ impl FastSingleGroupTable {
         self.text_groups.len() + self.int_groups.len() + self.other_groups.len()
     }
 
+    /// Accumulate projected `f64` aggregate values from backed leaf scans.
+    ///
+    /// Returns `false` (requesting clean fallback to the exact `Value` path) if a
+    /// non-float-declared slot encounters a fractional, non-finite, or `>= 2^52`
+    /// value where IEEE-754 `f64` could round exact 64-bit integers (`B-90a`).
     #[inline]
-    fn accumulate_state(
+    fn accumulate_projected_f64(
         state: &mut FastNumericGroupState,
         agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
+        slot_is_float: &[bool; INLINE_NUMERIC_SLOTS],
+        agg_slot_count: usize,
+    ) -> bool {
+        const EXACT_INT_F64_BAIL_THRESHOLD: f64 = 4_503_599_627_370_496.0; // 2^52
+        for (slot, val) in agg_values.iter().enumerate().take(agg_slot_count) {
+            if let Some(num) = *val {
+                if !slot_is_float[slot]
+                    && (!num.is_finite()
+                        || num.fract() != 0.0
+                        || num.abs() >= EXACT_INT_F64_BAIL_THRESHOLD)
+                {
+                    return false;
+                }
+            }
+        }
+        state.rows += 1;
+        for (slot, val) in agg_values.iter().enumerate().take(agg_slot_count) {
+            if let Some(num) = *val {
+                if slot_is_float[slot] {
+                    state.add_slot_float(slot, num);
+                } else {
+                    state.add_slot_int(slot, num as i128);
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn accumulate_exact_values(
+        state: &mut FastNumericGroupState,
+        agg_values: &[Option<&Value>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
         agg_slot_count: usize,
     ) {
         state.rows += 1;
         for (slot, val) in agg_values.iter().enumerate().take(agg_slot_count) {
-            if let Some(num) = *val {
-                state.sums[slot] += num;
-                state.counts[slot] += 1;
+            if let Some(v) = *val {
+                state.add_slot_value(slot, v);
             }
         }
     }
 
     #[inline]
-    fn update_other(
+    fn get_or_insert_other(
         &mut self,
         key: SingleGroupKey,
-        agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
-        agg_slot_count: usize,
-    ) -> Result<(), RedDBError> {
+    ) -> Result<&mut FastNumericGroupState, RedDBError> {
         let next_len = self.len() + 1;
         let state = match self.other_groups.entry(key) {
             std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
@@ -5711,8 +6368,59 @@ impl FastSingleGroupTable {
                 vac.insert(FastNumericGroupState::new(self.numeric_slots))
             }
         };
-        Self::accumulate_state(state, agg_values, agg_slot_count);
-        Ok(())
+        Ok(state)
+    }
+
+    #[inline]
+    fn get_or_insert_borrowed_group(
+        &mut self,
+        group: reddb_file::native_value::BorrowedGroupValue<'_>,
+    ) -> Result<Option<&mut FastNumericGroupState>, RedDBError> {
+        use reddb_file::native_value::BorrowedGroupValue;
+        match group {
+            BorrowedGroupValue::Text(s) => {
+                if self.text_groups.contains_key(s) {
+                    return Ok(self.text_groups.get_mut(s));
+                }
+                crate::runtime::materialization_limit::check(
+                    "aggregation",
+                    self.len() + 1,
+                    self.max_groups,
+                )?;
+                Ok(Some(
+                    self.text_groups
+                        .entry(std::sync::Arc::from(s))
+                        .or_insert_with(|| FastNumericGroupState::new(self.numeric_slots)),
+                ))
+            }
+            BorrowedGroupValue::Int(n) => {
+                if self.int_groups.contains_key(&n) {
+                    return Ok(self.int_groups.get_mut(&n));
+                }
+                crate::runtime::materialization_limit::check(
+                    "aggregation",
+                    self.len() + 1,
+                    self.max_groups,
+                )?;
+                Ok(Some(self.int_groups.entry(n).or_insert_with(|| {
+                    FastNumericGroupState::new(self.numeric_slots)
+                })))
+            }
+            BorrowedGroupValue::Null => Ok(Some(self.get_or_insert_other(SingleGroupKey::Null)?)),
+            BorrowedGroupValue::Bool(b) => {
+                Ok(Some(self.get_or_insert_other(SingleGroupKey::Bool(b))?))
+            }
+            BorrowedGroupValue::BigInt(n) => {
+                Ok(Some(self.get_or_insert_other(SingleGroupKey::BigInt(n))?))
+            }
+            BorrowedGroupValue::UInt(u) => {
+                Ok(Some(self.get_or_insert_other(SingleGroupKey::UInt(u))?))
+            }
+            BorrowedGroupValue::Uuid(u) => {
+                Ok(Some(self.get_or_insert_other(SingleGroupKey::Uuid(u))?))
+            }
+            BorrowedGroupValue::Unsupported => Ok(None),
+        }
     }
 
     #[inline]
@@ -5722,71 +6430,23 @@ impl FastSingleGroupTable {
         agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
         agg_slot_count: usize,
     ) -> Result<bool, RedDBError> {
-        use reddb_file::native_value::BorrowedGroupValue;
-        match group {
-            BorrowedGroupValue::Text(s) => {
-                if let Some(state) = self.text_groups.get_mut(s) {
-                    Self::accumulate_state(state, agg_values, agg_slot_count);
-                    return Ok(true);
-                }
-                crate::runtime::materialization_limit::check(
-                    "aggregation",
-                    self.len() + 1,
-                    self.max_groups,
-                )?;
-                let state = self
-                    .text_groups
-                    .entry(std::sync::Arc::from(s))
-                    .or_insert_with(|| FastNumericGroupState::new(self.numeric_slots));
-                Self::accumulate_state(state, agg_values, agg_slot_count);
-                Ok(true)
-            }
-            BorrowedGroupValue::Int(n) => {
-                if let Some(state) = self.int_groups.get_mut(&n) {
-                    Self::accumulate_state(state, agg_values, agg_slot_count);
-                    return Ok(true);
-                }
-                crate::runtime::materialization_limit::check(
-                    "aggregation",
-                    self.len() + 1,
-                    self.max_groups,
-                )?;
-                let state = self
-                    .int_groups
-                    .entry(n)
-                    .or_insert_with(|| FastNumericGroupState::new(self.numeric_slots));
-                Self::accumulate_state(state, agg_values, agg_slot_count);
-                Ok(true)
-            }
-            BorrowedGroupValue::Null => {
-                self.update_other(SingleGroupKey::Null, agg_values, agg_slot_count)?;
-                Ok(true)
-            }
-            BorrowedGroupValue::Bool(b) => {
-                self.update_other(SingleGroupKey::Bool(b), agg_values, agg_slot_count)?;
-                Ok(true)
-            }
-            BorrowedGroupValue::BigInt(n) => {
-                self.update_other(SingleGroupKey::BigInt(n), agg_values, agg_slot_count)?;
-                Ok(true)
-            }
-            BorrowedGroupValue::UInt(u) => {
-                self.update_other(SingleGroupKey::UInt(u), agg_values, agg_slot_count)?;
-                Ok(true)
-            }
-            BorrowedGroupValue::Uuid(u) => {
-                self.update_other(SingleGroupKey::Uuid(u), agg_values, agg_slot_count)?;
-                Ok(true)
-            }
-            BorrowedGroupValue::Unsupported => Ok(false),
-        }
+        let slot_is_float = self.slot_is_float;
+        let Some(state) = self.get_or_insert_borrowed_group(group)? else {
+            return Ok(false);
+        };
+        Ok(Self::accumulate_projected_f64(
+            state,
+            agg_values,
+            &slot_is_float,
+            agg_slot_count,
+        ))
     }
 
     #[inline]
-    fn update_value_group(
+    fn update_value_group_exact(
         &mut self,
         value: &Value,
-        agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
+        agg_values: &[Option<&Value>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
         agg_slot_count: usize,
     ) -> Result<bool, RedDBError> {
         use reddb_file::native_value::BorrowedGroupValue;
@@ -5800,7 +6460,11 @@ impl FastSingleGroupTable {
             Value::Text(s) => BorrowedGroupValue::Text(s.as_ref()),
             _ => return Ok(false),
         };
-        self.update_borrowed_group(borrowed, agg_values, agg_slot_count)
+        let Some(state) = self.get_or_insert_borrowed_group(borrowed)? else {
+            return Ok(false);
+        };
+        Self::accumulate_exact_values(state, agg_values, agg_slot_count);
+        Ok(true)
     }
 
     fn materialize_values(
@@ -5818,21 +6482,8 @@ impl FastSingleGroupTable {
                     group_val.take().unwrap_or_else(|| values[col_idx].clone())
                 }
                 FastAggOutput::CountStar { .. } => Value::Integer(state.rows as i64),
-                FastAggOutput::Sum { slot, .. } => {
-                    if state.counts[*slot] == 0 {
-                        Value::Null
-                    } else {
-                        sum_f64_to_value(state.sums[*slot])
-                    }
-                }
-                FastAggOutput::Avg { slot, .. } => {
-                    let count = state.counts[*slot];
-                    if count == 0 {
-                        Value::Null
-                    } else {
-                        Value::Float(state.sums[*slot] / count as f64)
-                    }
-                }
+                FastAggOutput::Sum { slot, .. } => state.slot_exact_sum(*slot),
+                FastAggOutput::Avg { slot, .. } => state.slot_avg_value(*slot),
             };
         }
         values
@@ -9316,5 +9967,688 @@ mod indexed_aggregate_tests {
             .expect("spawn")
             .join()
             .expect("join");
+    }
+}
+
+#[cfg(test)]
+mod b90a_exact_sum_tests {
+    use super::*;
+    use crate::runtime::query_exec::document_scan::{
+        borrowed_doc_scan_override_lock, ScopedBorrowedDocScanOverride,
+    };
+    use crate::storage::query::executors::agg_spill::{Mergeable, SpillCodec};
+    use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+    use reddb_engine::query::runtime::aggregation::aggregate_projection_result_with_host;
+
+    fn open_persistent(path: &std::path::Path) -> RedDBRuntime {
+        let options = RedDBOptions::persistent(path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("storage profile");
+        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options.clone())
+        })
+        .expect("open paged runtime")
+    }
+
+    #[test]
+    fn b90a_document_and_table_exact_sum_2_53_plus_1_and_float_preservation() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b90a.rdb");
+        let big_base: i64 = 9_007_199_254_740_992; // 2^53
+        let expected_pos: i64 = 9_007_199_254_740_993; // 2^53 + 1
+        let expected_neg: i64 = -9_007_199_254_740_993;
+
+        let verify_queries = |rt: &RedDBRuntime, phase: &str| {
+            // 1. DOCUMENT GROUP BY SUM — both borrowed scan ON and OFF
+            for borrowed in [true, false] {
+                let _guard = ScopedBorrowedDocScanOverride::force(borrowed);
+                let res = rt
+                    .execute_query(
+                        "SELECT grp, SUM(amount) AS total FROM docs GROUP BY grp ORDER BY grp",
+                    )
+                    .expect("doc group by sum");
+                let by_grp: std::collections::BTreeMap<String, Value> = res
+                    .result
+                    .records
+                    .iter()
+                    .map(|r| {
+                        let g = match r.get("grp") {
+                            Some(Value::Text(s)) => s.to_string(),
+                            other => panic!("{phase} borrowed={borrowed}: bad grp {other:?}"),
+                        };
+                        let total = r.get("total").cloned().unwrap_or(Value::Null);
+                        (g, total)
+                    })
+                    .collect();
+                assert_eq!(
+                    by_grp.get("big"),
+                    Some(&Value::Integer(expected_pos)),
+                    "{phase} borrowed={borrowed}: doc SUM(2^53 + 1) must be exact i64"
+                );
+                assert_eq!(
+                    by_grp.get("neg"),
+                    Some(&Value::Integer(expected_neg)),
+                    "{phase} borrowed={borrowed}: doc SUM(-(2^53 + 1)) must be exact i64"
+                );
+                assert_eq!(
+                    by_grp.get("flt"),
+                    Some(&Value::Float(4.0)),
+                    "{phase} borrowed={borrowed}: doc SUM(1.5 + 2.5) must stay Value::Float(4.0)"
+                );
+                assert_eq!(
+                    by_grp.get("mix"),
+                    Some(&Value::Float(3.0)),
+                    "{phase} borrowed={borrowed}: doc SUM(1 + 2.0) must stay Value::Float(3.0)"
+                );
+                assert_eq!(
+                    by_grp.get("nulls"),
+                    Some(&Value::Null),
+                    "{phase} borrowed={borrowed}: doc SUM(NULL) must be Value::Null"
+                );
+
+                // Ungrouped DOCUMENT SUM
+                let scalar = rt
+                    .execute_query("SELECT SUM(amount) AS total FROM docs WHERE grp = 'big'")
+                    .expect("doc ungrouped sum");
+                assert_eq!(
+                    scalar.result.records[0].get("total"),
+                    Some(&Value::Integer(expected_pos)),
+                    "{phase} borrowed={borrowed}: doc ungrouped SUM(2^53 + 1)"
+                );
+            }
+
+            // 2. TABLE GROUP BY SUM (resident fast path, backed projected bail, covering BTREE, pushdown, generic)
+            let tbl_res = rt
+                .execute_query(
+                    "SELECT grp, SUM(amount) AS total, SUM(fval) AS ftotal \
+                     FROM tbl GROUP BY grp ORDER BY grp",
+                )
+                .expect("table group by sum");
+            let tbl_by_grp: std::collections::BTreeMap<String, (Value, Value)> = tbl_res
+                .result
+                .records
+                .iter()
+                .map(|r| {
+                    let g = match r.get("grp") {
+                        Some(Value::Text(s)) => s.to_string(),
+                        other => panic!("{phase}: bad table grp {other:?}"),
+                    };
+                    (
+                        g,
+                        (
+                            r.get("total").cloned().unwrap_or(Value::Null),
+                            r.get("ftotal").cloned().unwrap_or(Value::Null),
+                        ),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                tbl_by_grp.get("big"),
+                Some(&(Value::Integer(expected_pos), Value::Float(4.0))),
+                "{phase}: table GROUP BY exact 2^53+1 and Float(4.0)"
+            );
+            assert_eq!(
+                tbl_by_grp.get("neg"),
+                Some(&(Value::Integer(expected_neg), Value::Float(2.0))),
+                "{phase}: table GROUP BY exact -(2^53+1) and Float(2.0)"
+            );
+            assert_eq!(
+                tbl_by_grp.get("nulls"),
+                Some(&(Value::Null, Value::Null)),
+                "{phase}: table GROUP BY all-NULL"
+            );
+
+            // Single-slot covering BTREE ordered GROUP BY (one numeric slot per covering index)
+            let cov_int = rt
+                .execute_query(
+                    "SELECT grp, SUM(amount) AS total FROM tbl GROUP BY grp ORDER BY grp LIMIT 10",
+                )
+                .expect("covering int group by");
+            let cov_big = cov_int
+                .result
+                .records
+                .iter()
+                .find(|r| r.get("grp") == Some(&Value::text("big")))
+                .and_then(|r| r.get("total"));
+            assert_eq!(
+                cov_big,
+                Some(&Value::Integer(expected_pos)),
+                "{phase}: covering BTREE SUM(2^53+1)"
+            );
+
+            let cov_flt = rt
+                .execute_query(
+                    "SELECT grp, SUM(fval) AS ftotal FROM tbl GROUP BY grp ORDER BY grp LIMIT 10",
+                )
+                .expect("covering float group by");
+            let cov_flt_big = cov_flt
+                .result
+                .records
+                .iter()
+                .find(|r| r.get("grp") == Some(&Value::text("big")))
+                .and_then(|r| r.get("ftotal"));
+            assert_eq!(
+                cov_flt_big,
+                Some(&Value::Float(4.0)),
+                "{phase}: covering BTREE SUM(1.5 + 2.5) must stay Float(4.0)"
+            );
+        };
+
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query("CREATE DOCUMENT docs")
+                .expect("create docs");
+            rt.execute_query(&format!(
+                "INSERT INTO docs DOCUMENT VALUES ({{\"grp\":\"big\",\"amount\":{big_base}}})"
+            ))
+            .expect("ins doc big1");
+            rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"big\",\"amount\":1})")
+                .expect("ins doc big2");
+            rt.execute_query(&format!(
+                "INSERT INTO docs DOCUMENT VALUES ({{\"grp\":\"neg\",\"amount\":-{big_base}}})"
+            ))
+            .expect("ins doc neg1");
+            rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"neg\",\"amount\":-1})")
+                .expect("ins doc neg2");
+            rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"flt\",\"amount\":1.5})")
+                .expect("ins doc flt1");
+            rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"flt\",\"amount\":2.5})")
+                .expect("ins doc flt2");
+            rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"mix\",\"amount\":1})")
+                .expect("ins doc mix1");
+            rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"mix\",\"amount\":1.5})")
+                .expect("ins doc mix2");
+            rt.execute_query("INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"mix\",\"amount\":0.5})")
+                .expect("ins doc mix3");
+            rt.execute_query(
+                "INSERT INTO docs DOCUMENT VALUES ({\"grp\":\"nulls\",\"amount\":null})",
+            )
+            .expect("ins doc null");
+
+            rt.execute_query(
+                "CREATE TABLE tbl (id INT PRIMARY KEY, grp TEXT, amount BIGINT, fval DOUBLE)",
+            )
+            .expect("create tbl");
+            rt.execute_query("CREATE INDEX idx_tbl_grp_amt ON tbl (grp, amount) USING BTREE")
+                .expect("idx amt");
+            rt.execute_query("CREATE INDEX idx_tbl_grp_fval ON tbl (grp, fval) USING BTREE")
+                .expect("idx fval");
+            rt.execute_query(&format!(
+                "INSERT INTO tbl (id, grp, amount, fval) VALUES \
+                 (1, 'big', {big_base}, 1.5), \
+                 (2, 'big', 1, 2.5), \
+                 (3, 'neg', -{big_base}, 0.5), \
+                 (4, 'neg', -1, 1.5), \
+                 (5, 'nulls', NULL, NULL)"
+            ))
+            .expect("insert tbl");
+
+            verify_queries(&rt, "resident");
+            rt.checkpoint().expect("checkpoint");
+            verify_queries(&rt, "post-checkpoint");
+        }
+
+        // Cold reopen from disk
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            verify_queries(&rt, "cold-reopen");
+        }
+    }
+
+    #[test]
+    fn b90a_spill_codec_round_trip_preserves_exact_int_and_float_sum() {
+        let projections = [
+            Projection::Function("SUM".into(), vec![Projection::Column("amount".into())]),
+            Projection::Function("SUM".into(), vec![Projection::Column("fval".into())]),
+            Projection::Function("AVG".into(), vec![Projection::Column("amount".into())]),
+        ];
+        let plan = CompiledAggPlan::compile(&projections).expect("plan");
+
+        let make_group = |int_vals: &[i64], flt_vals: &[f64]| {
+            let mut state = SlottedAggState::new(&plan);
+            for (&iv, &fv) in int_vals.iter().zip(flt_vals.iter()) {
+                state.count += 1;
+                state.accumulate(
+                    &NativeAggregateHost,
+                    &plan.proj_slots[0],
+                    Value::Integer(iv),
+                );
+                state.accumulate(&NativeAggregateHost, &plan.proj_slots[1], Value::Float(fv));
+            }
+            AggregateGroup {
+                group_values: vec![Value::text("g1")],
+                state,
+            }
+        };
+
+        let g1 = make_group(&[9_007_199_254_740_992, 1], &[1.5, 2.5]);
+        let g2 = make_group(&[2], &[0.0]);
+
+        let mut buf = Vec::new();
+        g1.encode(&mut buf).expect("encode g1");
+        g2.encode(&mut buf).expect("encode g2");
+
+        let mut cursor = std::io::Cursor::new(buf);
+        let mut d1 = AggregateGroup::decode(&mut cursor)
+            .expect("decode g1")
+            .expect("some g1");
+        let d2 = AggregateGroup::decode(&mut cursor)
+            .expect("decode g2")
+            .expect("some g2");
+        assert!(AggregateGroup::decode(&mut cursor).expect("eof").is_none());
+
+        // Verify g1 alone after spill decode
+        assert_eq!(
+            aggregate_projection_result_with_host(
+                &NativeAggregateHost,
+                &projections[0],
+                &d1.state,
+                &plan
+            )
+            .map(|(_, v)| v),
+            Some(Value::Integer(9_007_199_254_740_993))
+        );
+        assert_eq!(
+            aggregate_projection_result_with_host(
+                &NativeAggregateHost,
+                &projections[1],
+                &d1.state,
+                &plan
+            )
+            .map(|(_, v)| v),
+            Some(Value::Float(4.0))
+        );
+
+        // Merge d2 into d1 and confirm exact odd integer 2^53 + 3 and Float(4.0)
+        d1.merge(d2);
+        assert_eq!(
+            aggregate_projection_result_with_host(
+                &NativeAggregateHost,
+                &projections[0],
+                &d1.state,
+                &plan
+            )
+            .map(|(_, v)| v),
+            Some(Value::Integer(9_007_199_254_740_995))
+        );
+        assert_eq!(
+            aggregate_projection_result_with_host(
+                &NativeAggregateHost,
+                &projections[1],
+                &d1.state,
+                &plan
+            )
+            .map(|(_, v)| v),
+            Some(Value::Float(4.0))
+        );
+    }
+}
+
+#[cfg(test)]
+mod b74b_subtree_range_agg_tests {
+    use crate::runtime::paged_btree_index::{
+        btree_subtree_summary_enabled, subtree_summary_agg_override_lock,
+        take_last_subtree_agg_telemetry, ScopedSubtreeSummaryAggOverride,
+    };
+    use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+    use reddb_types::Value;
+
+    fn open_persistent(path: &std::path::Path) -> RedDBRuntime {
+        let options = RedDBOptions::persistent(path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("storage profile");
+        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options.clone())
+        })
+        .expect("open paged runtime")
+    }
+
+    fn seed_sales(rt: &RedDBRuntime, table: &str, rows: usize) {
+        rt.execute_query(&format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, bucket INT, amount BIGINT)"
+        ))
+        .expect("create table");
+        rt.execute_query(&format!(
+            "CREATE INDEX idx_{table}_bucket_amount ON {table} (bucket, amount) USING BTREE"
+        ))
+        .expect("create covering index");
+        // Unrelated index with same agg_col but different leading column to ensure
+        // `range_col` matching never picks the wrong index.
+        rt.execute_query(&format!(
+            "CREATE INDEX idx_{table}_id_amount ON {table} (id, amount) USING BTREE"
+        ))
+        .expect("create unrelated index");
+
+        let chunk = 500usize;
+        let mut start = 0usize;
+        while start < rows {
+            let end = (start + chunk).min(rows);
+            let mut sql = format!("INSERT INTO {table} (id, bucket, amount) VALUES ");
+            for i in start..end {
+                if i > start {
+                    sql.push(',');
+                }
+                let bucket = (i % 150) as i64;
+                if i % 19 == 0 {
+                    sql.push_str(&format!("({}, {bucket}, NULL)", i + 1));
+                } else {
+                    let amount = (i as i64) * 7 + 3;
+                    sql.push_str(&format!("({}, {bucket}, {amount})", i + 1));
+                }
+            }
+            rt.execute_query(&sql).expect("batch insert");
+            start = end;
+        }
+        rt.checkpoint().expect("checkpoint");
+    }
+
+    fn snapshot_row_values(rt: &RedDBRuntime, sql: &str) -> (Vec<String>, Vec<Value>) {
+        let res = rt.execute_query(sql).expect("query");
+        assert_eq!(res.result.records.len(), 1, "scalar aggregate 1 row: {sql}");
+        let rec = &res.result.records[0];
+        let cols = res.result.columns.clone();
+        let vals = cols
+            .iter()
+            .map(|c| rec.get(c).cloned().unwrap_or(Value::Null))
+            .collect();
+        (cols, vals)
+    }
+
+    fn rdb_file_fingerprint(db_path: &std::path::Path) -> (usize, [u8; 32]) {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(db_path).expect("read rdb file");
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        (bytes.len(), digest)
+    }
+
+    #[test]
+    fn b74b_opt_in_default_off_and_interior_leaf_skip_parity() {
+        let _lock = subtree_summary_agg_override_lock();
+        if std::env::var_os("REDDB_BTREE_SUBTREE_SUMMARY").is_none() {
+            assert!(
+                !btree_subtree_summary_enabled(),
+                "B-74b subtree summary SQL wiring must remain default-OFF"
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b74b_parity.rdb");
+
+        let queries = [
+            "SELECT COUNT(*), COUNT(amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount) \
+             FROM sales WHERE bucket BETWEEN 15 AND 135",
+            "SELECT COUNT(*) AS c_all, SUM(amount) AS total, MIN(amount) AS lo, MAX(amount) AS hi \
+             FROM sales WHERE bucket >= 15 AND bucket <= 135",
+            "SELECT COUNT(*) FROM sales WHERE bucket BETWEEN 15 AND 135",
+            "SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 42",
+        ];
+
+        // 1. Seed, checkpoint, record default-OFF stock baselines, then close cleanly
+        let mut baselines = Vec::with_capacity(queries.len());
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            seed_sales(&rt, "sales", 3_000);
+
+            let _off = ScopedSubtreeSummaryAggOverride::force(false);
+            for sql in queries {
+                let _ = take_last_subtree_agg_telemetry();
+                baselines.push(snapshot_row_values(&rt, sql));
+                assert!(
+                    take_last_subtree_agg_telemetry().is_none(),
+                    "default-OFF must never engage subtree summary: {sql}"
+                );
+            }
+        }
+
+        // Snapshot `.rdb` bytes after clean close before enabling opt-in in-RAM summary
+        let disk_before = rdb_file_fingerprint(&db_path);
+
+        // 2. Cold reopen with opt-in ON: verify interior leaves skipped, exact parity,
+        //    small-group fallback for point range (`bucket = 42`), and 0-byte disk diff
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            let _on = ScopedSubtreeSummaryAggOverride::force(true);
+            for (idx, sql) in queries.iter().enumerate() {
+                let _ = take_last_subtree_agg_telemetry();
+                let got = snapshot_row_values(&rt, sql);
+                if idx < 3 {
+                    let telem = take_last_subtree_agg_telemetry()
+                        .unwrap_or_else(|| panic!("expected subtree summary telemetry for: {sql}"));
+                    assert!(telem.used_summary, "summary must be used: {sql}");
+                    assert!(
+                        telem.leaves_skipped > 0,
+                        "wide range must skip interior leaves at default span_capacity=512 (got {telem:?})"
+                    );
+                } else {
+                    // Single bucket (~20 rows <= 2 spans) falls back via SmallGroup cleanly
+                    assert!(
+                        take_last_subtree_agg_telemetry().is_none(),
+                        "narrow <=2-span range should fall back cleanly via SmallGroup: {sql}"
+                    );
+                }
+                assert_eq!(
+                    got, baselines[idx],
+                    "bit-for-bit parity mismatch for: {sql}"
+                );
+            }
+        }
+
+        let disk_after = rdb_file_fingerprint(&db_path);
+        assert_eq!(
+            disk_before, disk_after,
+            "pure in-RAM subtree summary must write 0 bytes to the .rdb file"
+        );
+    }
+
+    #[test]
+    fn b74b_mutations_deferred_delete_exact_sum_and_cold_reopen() {
+        let _lock = subtree_summary_agg_override_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b74b_mut.rdb");
+        let sql =
+            "SELECT COUNT(*), COUNT(amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount) \
+                   FROM mut_sales WHERE bucket BETWEEN 15 AND 135";
+
+        let assert_parity = |rt: &RedDBRuntime, label: &str| {
+            let expected = {
+                let _off = ScopedSubtreeSummaryAggOverride::force(false);
+                snapshot_row_values(rt, sql)
+            };
+            let got = {
+                let _on = ScopedSubtreeSummaryAggOverride::force(true);
+                let _ = take_last_subtree_agg_telemetry();
+                let row = snapshot_row_values(rt, sql);
+                let telem = take_last_subtree_agg_telemetry()
+                    .unwrap_or_else(|| panic!("{label}: expected summary hit"));
+                assert!(telem.used_summary, "{label}: used_summary");
+                row
+            };
+            assert_eq!(got, expected, "{label}: summary vs stock parity");
+            got
+        };
+
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            seed_sales(&rt, "mut_sales", 2_500);
+
+            // Warm summary
+            assert_parity(&rt, "initial");
+
+            // Insert 2^53 + 1 exact integer into interior bucket
+            rt.execute_query(
+                "INSERT INTO mut_sales (id, bucket, amount) VALUES (90001, 60, 9007199254740993)",
+            )
+            .expect("insert 2^53+1");
+            let after_big = assert_parity(&rt, "after-2^53+1-insert");
+            assert!(
+                matches!(after_big.1[2], Value::Integer(n) if n > 9_007_199_254_740_993),
+                "SUM must preserve exact >2^53 integer, got {:?}",
+                after_big.1[2]
+            );
+
+            // Update value & move bucket out of range
+            rt.execute_query("UPDATE mut_sales SET amount = 123456 WHERE id = 200")
+                .expect("update amount");
+            rt.execute_query("UPDATE mut_sales SET bucket = 5 WHERE id = 201")
+                .expect("move bucket out");
+            assert_parity(&rt, "after-updates");
+
+            // Delete rows inside range (deferred delete non-resurrection)
+            rt.execute_query("DELETE FROM mut_sales WHERE id IN (202, 203, 204, 90001)")
+                .expect("delete rows");
+            assert_parity(&rt, "after-deletes");
+
+            // Float SUM preservation (`1.5 + 2.5 -> Value::Float(whole)`) via subtree summary
+            // across >= 3 leaf spans at default span_capacity=512
+            rt.execute_query(
+                "CREATE TABLE flt_sales (id INT PRIMARY KEY, bucket INT, amount DOUBLE)",
+            )
+            .expect("create flt");
+            rt.execute_query("CREATE INDEX idx_flt ON flt_sales (bucket, amount) USING BTREE")
+                .expect("idx flt");
+            for batch in 0..4usize {
+                let mut sql = String::from("INSERT INTO flt_sales (id, bucket, amount) VALUES ");
+                for j in 0..500usize {
+                    let i = batch * 500 + j;
+                    if j > 0 {
+                        sql.push(',');
+                    }
+                    let bucket = (i / 20) as i64; // 100 buckets, 20 rows/bucket (10 pairs of 1.5 + 2.5 = 40.0/bucket)
+                    let amt = if i % 2 == 0 { "1.5" } else { "2.5" };
+                    sql.push_str(&format!("({}, {bucket}, {amt})", i + 1));
+                }
+                rt.execute_query(&sql).expect("ins flt batch");
+            }
+            rt.checkpoint().expect("checkpoint flt");
+            {
+                let _on = ScopedSubtreeSummaryAggOverride::force(true);
+                let _ = take_last_subtree_agg_telemetry();
+                let (_, vals) = snapshot_row_values(
+                    &rt,
+                    "SELECT SUM(amount) FROM flt_sales WHERE bucket BETWEEN 10 AND 89",
+                );
+                let telem = take_last_subtree_agg_telemetry().expect("float summary telemetry");
+                assert!(telem.used_summary && telem.leaves_skipped > 0);
+                // 80 buckets * 10 pairs * (1.5 + 2.5) = 3200.0 (exact whole float)
+                assert_eq!(
+                    vals[0],
+                    Value::Float(3200.0),
+                    "subtree summary SUM(1.5 + 2.5) must stay Value::Float(3200.0)"
+                );
+            }
+
+            rt.checkpoint().expect("final checkpoint");
+        }
+
+        // Cold reopen: adjunct summary MUST NOT be persisted; lazily rebuilds on opt-in query
+        let disk_before_reopen = rdb_file_fingerprint(&db_path);
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            assert!(
+                !rt.paged_btree_has_subtree_summary("mut_sales", "idx_mut_sales_bucket_amount"),
+                "adjunct summary must not be persisted on reopen"
+            );
+            assert_parity(&rt, "cold-reopen");
+            assert!(
+                rt.paged_btree_has_subtree_summary("mut_sales", "idx_mut_sales_bucket_amount"),
+                "summary should lazily attach in RAM after opt-in query"
+            );
+        }
+        let disk_after_reopen = rdb_file_fingerprint(&db_path);
+        assert_eq!(
+            disk_before_reopen, disk_after_reopen,
+            "cold reopen + opt-in summary read + clean close must write 0 bytes to the .rdb file"
+        );
+    }
+
+    #[test]
+    fn b74b_fail_closed_gates_active_tx_and_unsupported_predicates() {
+        let _lock = subtree_summary_agg_override_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b74b_gates.rdb");
+        let rt = open_persistent(&db_path);
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        seed_sales(&rt, "gate_sales", 2_000);
+
+        let base_sql =
+            "SELECT COUNT(*), SUM(amount) FROM gate_sales WHERE bucket BETWEEN 15 AND 135";
+
+        let _on = ScopedSubtreeSummaryAggOverride::force(true);
+
+        // Warm summary first
+        let _ = take_last_subtree_agg_telemetry();
+        let pre_tx = snapshot_row_values(&rt, base_sql);
+        assert!(take_last_subtree_agg_telemetry().is_some_and(|t| t.used_summary));
+
+        // 1. Active transaction must fail closed and reflect uncommitted writes
+        rt.execute_query("BEGIN").expect("begin");
+        rt.execute_query("INSERT INTO gate_sales (id, bucket, amount) VALUES (99001, 50, 1000000)")
+            .expect("tx insert");
+        let _ = take_last_subtree_agg_telemetry();
+        let in_tx = snapshot_row_values(&rt, base_sql);
+        assert!(
+            take_last_subtree_agg_telemetry().is_none(),
+            "active transaction must fail closed to stock scan"
+        );
+        assert_ne!(
+            in_tx.1, pre_tx.1,
+            "in-tx query must observe uncommitted insert"
+        );
+        rt.execute_query("ROLLBACK").expect("rollback");
+
+        // After rollback, summary answers again with exact pre-tx answer
+        let _ = take_last_subtree_agg_telemetry();
+        let post_rb = snapshot_row_values(&rt, base_sql);
+        assert_eq!(post_rb, pre_tx);
+        assert!(take_last_subtree_agg_telemetry().is_some_and(|t| t.used_summary));
+
+        // 2. Unsupported predicates must fail closed cleanly with exact stock parity
+        let fallback_queries = [
+            "SELECT COUNT(*), SUM(amount) FROM gate_sales WHERE bucket > 15 AND bucket < 135",
+            "SELECT COUNT(*), SUM(amount) FROM gate_sales WHERE bucket BETWEEN 135 AND 15",
+            "SELECT COUNT(*), SUM(amount) FROM gate_sales WHERE bucket BETWEEN 15 AND 135 AND id > 10",
+            "SELECT COUNT(*), SUM(amount) FROM gate_sales WHERE bucket BETWEEN 15 AND 135 LIMIT 0",
+        ];
+        for sql in fallback_queries {
+            let _ = take_last_subtree_agg_telemetry();
+            let got_on = rt.execute_query(sql).expect("fallback on");
+            assert!(
+                take_last_subtree_agg_telemetry().is_none(),
+                "unsupported shape must fail closed: {sql}"
+            );
+            let got_off = {
+                let _off = ScopedSubtreeSummaryAggOverride::force(false);
+                rt.execute_query(sql).expect("fallback off")
+            };
+            assert_eq!(
+                got_on.result.records.len(),
+                got_off.result.records.len(),
+                "row count parity: {sql}"
+            );
+            if let (Some(a), Some(b)) = (
+                got_on.result.records.first(),
+                got_off.result.records.first(),
+            ) {
+                for col in &got_off.result.columns {
+                    assert_eq!(a.get(col), b.get(col), "col {col} parity: {sql}");
+                }
+            }
+        }
     }
 }

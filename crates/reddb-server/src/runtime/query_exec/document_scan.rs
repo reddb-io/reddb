@@ -41,7 +41,8 @@ use std::sync::{Arc, OnceLock};
 use reddb_engine::catalog::CollectionModel;
 use reddb_engine::query::planning::aggregation::AggregateGroupBinding;
 use reddb_engine::query::runtime::aggregation::{
-    build_aggregate_group_key, AggregateGroupKey, CompiledAggPlan, ProjSlot, SlottedAggState,
+    add_exact_sum_float, add_exact_sum_int, build_aggregate_group_key, AggregateGroupKey,
+    CompiledAggPlan, ProjSlot, SlottedAggState,
 };
 use reddb_engine::query::runtime::field_resolution::{
     parse_runtime_document_path, resolve_runtime_document_json_path,
@@ -580,6 +581,13 @@ fn classify_doc_field(
     })
 }
 
+/// Exact numeric input extracted from a borrowed or owned document field for `SUM` / `AVG`.
+#[derive(Debug, Clone, Copy)]
+enum DocSumInput {
+    Int(i128),
+    Float(f64),
+}
+
 /// Zero-copy value produced by resolving a [`DocFieldSource`] against a borrowed
 /// V14 document envelope and single-pass `RDOC` offset array.
 #[derive(Debug)]
@@ -601,11 +609,39 @@ impl<'a> ResolvedDocValue<'a> {
     }
 
     #[inline]
-    fn to_aggregate_f64(self, body: &[u8]) -> Result<Option<f64>, DocBodyError> {
+    fn to_exact_sum_input(self, body: &[u8]) -> Result<Option<DocSumInput>, DocBodyError> {
+        let from_value = |v: &Value| match v {
+            Value::Integer(n) | Value::BigInt(n) => Some(DocSumInput::Int(i128::from(*n))),
+            Value::UnsignedInteger(u) => Some(DocSumInput::Int(i128::from(*u))),
+            Value::Boolean(b) => Some(DocSumInput::Int(i128::from(*b))),
+            Value::Float(f) => Some(DocSumInput::Float(*f)),
+            Value::Decimal(raw) => {
+                Some(DocSumInput::Float(reddb_types::types::decimal_to_f64(*raw)))
+            }
+            _ => None,
+        };
         match self {
             Self::Absent | Self::BailSecret => Ok(None),
-            Self::Borrowed(b) => b.to_aggregate_f64(body),
-            Self::Owned(v) => Ok(super::aggregate_value_to_f64(&v)),
+            Self::Owned(v) => Ok(from_value(&v)),
+            Self::Borrowed(b) => match b {
+                BorrowedDocValue::Integer(n) | BorrowedDocValue::BigInt(n) => {
+                    Ok(Some(DocSumInput::Int(i128::from(n))))
+                }
+                BorrowedDocValue::UnsignedInteger(u) => Ok(Some(DocSumInput::Int(i128::from(u)))),
+                BorrowedDocValue::Bool(b) => Ok(Some(DocSumInput::Int(i128::from(b)))),
+                BorrowedDocValue::Float(f) => Ok(Some(DocSumInput::Float(f))),
+                BorrowedDocValue::Null
+                | BorrowedDocValue::Text(_)
+                | BorrowedDocValue::Json(_)
+                | BorrowedDocValue::Secret { .. } => Ok(None),
+                BorrowedDocValue::Other { offset } => {
+                    let v = decode_value_at_offset(body, offset)?;
+                    Ok(match &v {
+                        Value::DecimalText(s) => s.parse::<f64>().ok().map(DocSumInput::Float),
+                        other => from_value(other),
+                    })
+                }
+            },
         }
     }
 
@@ -2649,8 +2685,21 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                     if matches!(resolved, ResolvedDocValue::BailSecret) {
                         return Err(None);
                     }
-                    if let Some(n) = resolved.to_aggregate_f64(doc.body).map_err(|_| None)? {
-                        state.sums[*slot_idx] += n;
+                    if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
+                        match input {
+                            DocSumInput::Int(v) => add_exact_sum_int(
+                                &mut state.sums[*slot_idx],
+                                &mut state.sum_ints[*slot_idx],
+                                &mut state.sum_has_float[*slot_idx],
+                                v,
+                            ),
+                            DocSumInput::Float(f) => add_exact_sum_float(
+                                &mut state.sums[*slot_idx],
+                                state.sum_ints[*slot_idx],
+                                &mut state.sum_has_float[*slot_idx],
+                                f,
+                            ),
+                        }
                         state.sum_agg_counts[*slot_idx] += 1;
                     }
                 }
@@ -2660,8 +2709,27 @@ pub(super) fn try_accumulate_paged_document_aggregate(
                     if matches!(resolved, ResolvedDocValue::BailSecret) {
                         return Err(None);
                     }
-                    if let Some(n) = resolved.to_aggregate_f64(doc.body).map_err(|_| None)? {
-                        state.sums[*slot_idx] += n;
+                    if let Some(input) = resolved.to_exact_sum_input(doc.body).map_err(|_| None)? {
+                        let n = match input {
+                            DocSumInput::Int(v) => {
+                                add_exact_sum_int(
+                                    &mut state.sums[*slot_idx],
+                                    &mut state.sum_ints[*slot_idx],
+                                    &mut state.sum_has_float[*slot_idx],
+                                    v,
+                                );
+                                v as f64
+                            }
+                            DocSumInput::Float(f) => {
+                                add_exact_sum_float(
+                                    &mut state.sums[*slot_idx],
+                                    state.sum_ints[*slot_idx],
+                                    &mut state.sum_has_float[*slot_idx],
+                                    f,
+                                );
+                                f
+                            }
+                        };
                         state.sum_agg_counts[*slot_idx] += 1;
                         state.sum_squares[*slot_idx] += n * n;
                     }

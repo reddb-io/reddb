@@ -40,13 +40,23 @@ enum Slot {
     CountStar { count: u64 },
     /// `COUNT(col)` — non-NULL inputs only.
     CountColumn { count: u64 },
-    /// `SUM(col)` — running f64 sum, ignoring NULLs. We track
-    /// `seen_any` so we can return NULL for an entirely-NULL group
-    /// (matching SQL semantics) instead of `0.0`.
-    Sum { sum: f64, seen_any: bool },
-    /// `AVG(col)` — `(sum, count)` finalised at emission. Same
+    /// `SUM(col)` — exact `i128` integer sum with floating-point promotion,
+    /// ignoring NULLs. We track `seen_any` so we can return NULL for an
+    /// entirely-NULL group (matching SQL semantics) instead of `0`.
+    Sum {
+        sum: f64,
+        sum_int: i128,
+        has_float: bool,
+        seen_any: bool,
+    },
+    /// `AVG(col)` — exact `(sum, count)` finalised at emission. Same
     /// "all-NULL → NULL" semantics as SUM.
-    Avg { sum: f64, count: u64 },
+    Avg {
+        sum: f64,
+        sum_int: i128,
+        has_float: bool,
+        count: u64,
+    },
     /// `MIN(col)` — running extremum, type-preserving. We compare
     /// via the canonical key encoding so types stay consistent
     /// across the scan (no implicit numeric coercion that the
@@ -63,9 +73,16 @@ impl Slot {
             AggregateOp::CountColumn => Slot::CountColumn { count: 0 },
             AggregateOp::Sum => Slot::Sum {
                 sum: 0.0,
+                sum_int: 0,
+                has_float: false,
                 seen_any: false,
             },
-            AggregateOp::Avg => Slot::Avg { sum: 0.0, count: 0 },
+            AggregateOp::Avg => Slot::Avg {
+                sum: 0.0,
+                sum_int: 0,
+                has_float: false,
+                count: 0,
+            },
             AggregateOp::Min => Slot::Min { current: None },
             AggregateOp::Max => Slot::Max { current: None },
         }
@@ -104,18 +121,34 @@ impl GroupAccumulator {
                         }
                     }
                 }
-                Slot::Sum { sum, seen_any } => {
+                Slot::Sum {
+                    sum,
+                    sum_int,
+                    has_float,
+                    seen_any,
+                } => {
                     if let Some(v) = inputs.get(expr.input_index) {
-                        if let Some(n) = super::super::aggregate_value_to_f64(v) {
-                            *sum += n;
+                        if reddb_engine::query::runtime::aggregation::add_exact_sum_value(
+                            sum, sum_int, has_float, v,
+                        )
+                        .is_some()
+                        {
                             *seen_any = true;
                         }
                     }
                 }
-                Slot::Avg { sum, count } => {
+                Slot::Avg {
+                    sum,
+                    sum_int,
+                    has_float,
+                    count,
+                } => {
                     if let Some(v) = inputs.get(expr.input_index) {
-                        if let Some(n) = super::super::aggregate_value_to_f64(v) {
-                            *sum += n;
+                        if reddb_engine::query::runtime::aggregation::add_exact_sum_value(
+                            sum, sum_int, has_float, v,
+                        )
+                        .is_some()
+                        {
                             *count += 1;
                         }
                     }
@@ -141,30 +174,35 @@ impl GroupAccumulator {
         note_materialized();
         self.slots.into_iter().map(|slot| match slot {
             Slot::CountStar { count } | Slot::CountColumn { count } => Value::Integer(count as i64),
-            Slot::Sum { sum, seen_any } => {
+            Slot::Sum {
+                sum,
+                sum_int,
+                has_float,
+                seen_any,
+            } => {
                 if seen_any {
-                    sum_f64_to_value(sum)
+                    reddb_engine::query::runtime::aggregation::exact_sum_to_value(
+                        sum, sum_int, has_float,
+                    )
                 } else {
                     Value::Null
                 }
             }
-            Slot::Avg { sum, count } => {
+            Slot::Avg {
+                sum,
+                sum_int,
+                has_float,
+                count,
+            } => {
                 if count == 0 {
                     Value::Null
                 } else {
-                    Value::Float(sum / count as f64)
+                    let total = if has_float { sum } else { sum_int as f64 };
+                    Value::Float(total / count as f64)
                 }
             }
             Slot::Min { current } | Slot::Max { current } => current.unwrap_or(Value::Null),
         })
-    }
-}
-
-fn sum_f64_to_value(f: f64) -> Value {
-    if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
-        Value::Integer(f as i64)
-    } else {
-        Value::Float(f)
     }
 }
 
