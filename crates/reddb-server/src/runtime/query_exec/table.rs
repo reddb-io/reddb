@@ -183,13 +183,13 @@ fn cmp_streaming_top_k_key(
     ascending: bool,
     nulls_first: bool,
 ) -> std::cmp::Ordering {
-    let ord = reddb_engine::query::runtime::ordering::compare_runtime_optional_values(
+    let directed = reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
         &|_| None,
         left_val,
         right_val,
+        ascending,
         nulls_first,
     );
-    let directed = if ascending { ord } else { ord.reverse() };
     directed.then_with(|| left_seq.cmp(&right_seq))
 }
 
@@ -299,9 +299,7 @@ fn try_scan_hypertable_filtered_top_k_records(
     }
 
     let first_clause = &query.order_by[0];
-    // In `ordering.rs`, `nulls_first` is applied before reversing for DESC:
-    // NULLs sort first in the final output iff `ascending == nulls_first`.
-    let effective_nulls_first = first_clause.ascending == first_clause.nulls_first;
+    let effective_nulls_first = first_clause.nulls_first;
     if first_clause.expr.is_some() || first_clause.ascending || effective_nulls_first {
         return Ok(None);
     }
@@ -705,9 +703,7 @@ fn try_scan_unfiltered_top_k_records(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let ascending = clause.ascending;
     let nulls_first = clause.nulls_first;
-    // In `ordering.rs`, `nulls_first` is applied before reversing for DESC:
-    // NULLs sort first in the final output iff `ascending == nulls_first`.
-    let effective_nulls_first = ascending == nulls_first;
+    let effective_nulls_first = nulls_first;
 
     let run_streaming_pass = |time_filter: Option<
         reddb_engine::storage::metadata_codec::SealedTimeFilter<'_>,
@@ -1167,12 +1163,76 @@ pub(crate) struct RuntimeTableExecutionContext<'a> {
     pub(crate) candidate_ids: Option<&'a [EntityId]>,
 }
 
+fn resolve_order_by_projection_aliases<'a>(
+    order_by: &'a [OrderByClause],
+    projections: &[Projection],
+    table_name: &str,
+    table_alias: &str,
+) -> std::borrow::Cow<'a, [OrderByClause]> {
+    if order_by.is_empty()
+        || !projections
+            .iter()
+            .any(|p| matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_))))
+    {
+        return std::borrow::Cow::Borrowed(order_by);
+    }
+    let mut rewritten: Option<Vec<OrderByClause>> = None;
+    for (idx, clause) in order_by.iter().enumerate() {
+        if clause.expr.is_some() {
+            continue;
+        }
+        let FieldRef::TableColumn { table, column } = &clause.field else {
+            continue;
+        };
+        if !table.is_empty() {
+            continue;
+        }
+        let replacement = projections.iter().find_map(|proj| match proj {
+            Projection::Alias(src, alias) if alias == column && !src.starts_with("LIT:") => {
+                let field = match src.split_once('.') {
+                    Some((head, tail))
+                        if !tail.contains('.') && (head == table_name || head == table_alias) =>
+                    {
+                        FieldRef::TableColumn {
+                            table: head.to_string(),
+                            column: tail.to_string(),
+                        }
+                    }
+                    _ => FieldRef::TableColumn {
+                        table: String::new(),
+                        column: src.clone(),
+                    },
+                };
+                Some(field)
+            }
+            Projection::Field(src_field, Some(alias)) if alias == column => Some(src_field.clone()),
+            _ => None,
+        });
+        if let Some(field) = replacement {
+            let clauses = rewritten.get_or_insert_with(|| order_by.to_vec());
+            clauses[idx].field = field;
+        }
+    }
+    match rewritten {
+        Some(clauses) => std::borrow::Cow::Owned(clauses),
+        None => std::borrow::Cow::Borrowed(order_by),
+    }
+}
+
 fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
     if cols.is_empty() {
         return false;
     }
     let original_len = cols.len();
-    for clause in &query.order_by {
+    let effective_projections = effective_table_projections(query);
+    let table_alias = query.alias.as_deref().unwrap_or(query.table.as_str());
+    let resolved_order_by = resolve_order_by_projection_aliases(
+        &query.order_by,
+        &effective_projections,
+        query.table.as_str(),
+        table_alias,
+    );
+    for clause in resolved_order_by.iter() {
         if let Some(expr) = &clause.expr {
             let mut referenced = std::collections::BTreeSet::new();
             crate::runtime::authz::policy_columns::collect_expr_columns(
@@ -1200,7 +1260,10 @@ fn project_added_order_by_columns(
     table_alias: &str,
     has_added_order_by_columns: bool,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
-    if !has_added_order_by_columns {
+    let has_aliases = effective_projections
+        .iter()
+        .any(|p| matches!(p, Projection::Alias(_, _) | Projection::Field(_, Some(_))));
+    if !has_added_order_by_columns && !has_aliases {
         return Ok(records);
     }
     records
@@ -1231,10 +1294,16 @@ fn finish_ordered_index_records(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     if !query.order_by.is_empty() && !index_order_satisfied {
         crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+        let resolved_order_by = resolve_order_by_projection_aliases(
+            &query.order_by,
+            effective_projections,
+            table_name,
+            table_alias,
+        );
         super::super::join_filter::try_sort_or_top_k_records_with_db(
             Some(db),
             &mut records,
-            &query.order_by,
+            &resolved_order_by,
             query.offset,
             query.limit,
             Some(table_name),
@@ -3026,10 +3095,16 @@ fn execute_runtime_canonical_table_query_inner(
 
             if !query.order_by.is_empty() {
                 crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+                let resolved_order_by = resolve_order_by_projection_aliases(
+                    &query.order_by,
+                    &effective_projections,
+                    table_name,
+                    table_alias,
+                );
                 super::super::join_filter::try_sort_records_by_order_by_with_db(
                     Some(db),
                     &mut records,
-                    &query.order_by,
+                    &resolved_order_by,
                     Some(table_name),
                     Some(table_alias),
                 )?;
@@ -3655,10 +3730,16 @@ fn execute_runtime_canonical_table_query_inner(
         if !query.order_by.is_empty() {
             // Issue #769 — cap the materialized sort buffer.
             crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+            let resolved_order_by = resolve_order_by_projection_aliases(
+                &query.order_by,
+                &effective_projections,
+                table_name,
+                table_alias,
+            );
             super::super::join_filter::try_sort_or_top_k_records_with_db(
                 Some(db),
                 &mut records,
-                &query.order_by,
+                &resolved_order_by,
                 query.offset,
                 query.limit,
                 Some(table_name),
@@ -3777,10 +3858,16 @@ fn execute_runtime_canonical_table_query_inner(
         if !query.order_by.is_empty() && !streaming_top_k_ordered {
             // Issue #769 — cap the materialized sort buffer.
             crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+            let resolved_order_by = resolve_order_by_projection_aliases(
+                &query.order_by,
+                &effective_projections,
+                table_name,
+                table_alias,
+            );
             super::super::join_filter::try_sort_or_top_k_records_with_db(
                 Some(db),
                 &mut records,
-                &query.order_by,
+                &resolved_order_by,
                 query.offset,
                 query.limit,
                 Some(table_name),
@@ -4036,7 +4123,10 @@ fn materialize_order_by_computed_keys(
         .filter(|projection| {
             matches!(
                 projection,
-                Projection::Function(..) | Projection::Expression(..)
+                Projection::Function(..)
+                    | Projection::Expression(..)
+                    | Projection::Alias(..)
+                    | Projection::Field(_, Some(_))
             ) && referenced
                 .iter()
                 .any(|name| *name == projection_name(projection))
@@ -4075,7 +4165,11 @@ pub(crate) fn execute_runtime_canonical_table_node(
     context: &RuntimeTableExecutionContext<'_>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     reddb_engine::query::runtime::table_plan::execute_table_plan_with_host(
-        &RuntimeTablePlanHost { db, context },
+        &RuntimeTablePlanHost {
+            db,
+            context,
+            window_applied: std::cell::Cell::new(false),
+        },
         node,
         context.query,
     )
@@ -4084,6 +4178,7 @@ pub(crate) fn execute_runtime_canonical_table_node(
 struct RuntimeTablePlanHost<'a, 'b> {
     db: &'a RedDB,
     context: &'a RuntimeTableExecutionContext<'b>,
+    window_applied: std::cell::Cell<bool>,
 }
 impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePlanHost<'_, '_> {
     type Error = RedDBError;
@@ -4484,23 +4579,50 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
             // ORDER BY before sorting, so the sort finds the column instead
             // of resolving it to None and leaving rows unordered.
             let effective_projections = effective_table_projections(context.query);
+            let resolved_order_by = resolve_order_by_projection_aliases(
+                &context.query.order_by,
+                &effective_projections,
+                context.table_name,
+                context.table_alias,
+            );
             let document_projection = node.operator == "document_sort"
                 || runtime_projections_use_document_path(&effective_projections, context.query);
             let entity_projection = node.operator == "entity_sort";
             materialize_order_by_computed_keys(
                 db,
                 records,
-                &context.query.order_by,
+                &resolved_order_by,
                 &effective_projections,
                 context.table_name,
                 context.table_alias,
                 document_projection,
                 entity_projection,
             );
+            let order_references_window = effective_projections.iter().any(|p| {
+                matches!(p, Projection::Window { .. })
+                    && resolved_order_by.iter().any(|c| {
+                        c.expr.is_none()
+                            && matches!(
+                                &c.field,
+                                FieldRef::TableColumn { table, column }
+                                    if table.is_empty() && column == &projection_name(p)
+                            )
+                    })
+            });
+            if order_references_window {
+                crate::runtime::window_phase::apply(
+                    Some(db),
+                    records,
+                    &effective_projections,
+                    Some(context.table_name),
+                    Some(context.table_alias),
+                )?;
+                self.window_applied.set(true);
+            }
             super::super::join_filter::try_sort_or_top_k_records_with_db(
                 Some(db),
                 records,
-                &context.query.order_by,
+                &resolved_order_by,
                 context.query.offset,
                 context.query.limit,
                 Some(context.table_name),
@@ -4531,13 +4653,15 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         // alias; the `Projection::Window` arm in
         // `project_runtime_record_with_db` then reads that column
         // back like any other field.
-        crate::runtime::window_phase::apply(
-            Some(db),
-            &mut records,
-            &effective_projections,
-            Some(context.table_name),
-            Some(context.table_alias),
-        )?;
+        if !self.window_applied.get() {
+            crate::runtime::window_phase::apply(
+                Some(db),
+                &mut records,
+                &effective_projections,
+                Some(context.table_name),
+                Some(context.table_alias),
+            )?;
+        }
         records
             .iter()
             .map(|record| {
@@ -6631,5 +6755,496 @@ mod tests {
             0,
             "all candidate workspaces must be released"
         );
+    }
+
+    #[test]
+    fn b107_desc_nulls_first_last_and_default_plain_topk_btree_group_window_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b107_desc_nulls.rdb");
+        let opts = crate::RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        let verify_all = |rt: &crate::runtime::RedDBRuntime, phase: &str| {
+            let single = |sql: &str, col: &str| -> Value {
+                let res = rt.execute_query(sql).expect(sql);
+                assert_eq!(res.result.records.len(), 1, "{phase}: {sql}");
+                res.result.records[0]
+                    .get(col)
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            let col_vals = |sql: &str, col: &str| -> Vec<Value> {
+                let res = rt.execute_query(sql).expect(sql);
+                res.result
+                    .records
+                    .iter()
+                    .map(|r| r.get(col).cloned().unwrap_or(Value::Null))
+                    .collect()
+            };
+
+            // 1. Plain 4-row table: DESC/ASC x NULLS LAST / NULLS FIRST / default
+            assert_eq!(
+                single(
+                    "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS LAST LIMIT 1",
+                    "amount"
+                ),
+                Value::BigInt(23),
+                "{phase}: DESC NULLS LAST LIMIT 1"
+            );
+            assert_eq!(
+                single(
+                    "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS FIRST LIMIT 1",
+                    "amount"
+                ),
+                Value::Null,
+                "{phase}: DESC NULLS FIRST LIMIT 1"
+            );
+            assert_eq!(
+                single(
+                    "SELECT amount FROM b107_orders ORDER BY amount DESC LIMIT 1",
+                    "amount"
+                ),
+                Value::Null,
+                "{phase}: DESC default (NULLS FIRST) LIMIT 1"
+            );
+            assert_eq!(
+                single(
+                    "SELECT amount FROM b107_orders ORDER BY amount ASC NULLS LAST LIMIT 1",
+                    "amount"
+                ),
+                Value::BigInt(10),
+                "{phase}: ASC NULLS LAST LIMIT 1"
+            );
+            assert_eq!(
+                single(
+                    "SELECT amount FROM b107_orders ORDER BY amount ASC LIMIT 1",
+                    "amount"
+                ),
+                Value::BigInt(10),
+                "{phase}: ASC default (NULLS LAST) LIMIT 1"
+            );
+            assert_eq!(
+                single(
+                    "SELECT amount FROM b107_orders ORDER BY amount ASC NULLS FIRST LIMIT 1",
+                    "amount"
+                ),
+                Value::Null,
+                "{phase}: ASC NULLS FIRST LIMIT 1"
+            );
+            assert_eq!(
+                col_vals(
+                    "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS LAST",
+                    "amount"
+                ),
+                vec![
+                    Value::BigInt(23),
+                    Value::BigInt(18),
+                    Value::BigInt(10),
+                    Value::Null
+                ],
+                "{phase}: full DESC NULLS LAST"
+            );
+            assert_eq!(
+                col_vals(
+                    "SELECT amount FROM b107_orders ORDER BY amount DESC NULLS FIRST",
+                    "amount"
+                ),
+                vec![
+                    Value::Null,
+                    Value::BigInt(23),
+                    Value::BigInt(18),
+                    Value::BigInt(10)
+                ],
+                "{phase}: full DESC NULLS FIRST"
+            );
+
+            // 2. Top-K quickselect & streaming Top-K path (> 50 rows, LIMIT 2)
+            assert_eq!(
+                col_vals(
+                    "SELECT amount FROM b107_big ORDER BY amount DESC NULLS LAST LIMIT 2",
+                    "amount"
+                ),
+                vec![Value::BigInt(560), Value::BigInt(550)],
+                "{phase}: big Top-K DESC NULLS LAST"
+            );
+            assert_eq!(
+                col_vals(
+                    "SELECT amount FROM b107_big ORDER BY amount DESC NULLS FIRST LIMIT 2",
+                    "amount"
+                ),
+                vec![Value::Null, Value::Null],
+                "{phase}: big Top-K DESC NULLS FIRST"
+            );
+            assert_eq!(
+                col_vals(
+                    "SELECT amount FROM b107_big ORDER BY amount ASC NULLS LAST LIMIT 2",
+                    "amount"
+                ),
+                vec![Value::BigInt(10), Value::BigInt(20)],
+                "{phase}: big Top-K ASC NULLS LAST"
+            );
+            assert_eq!(
+                col_vals(
+                    "SELECT amount FROM b107_big ORDER BY amount ASC NULLS FIRST LIMIT 2",
+                    "amount"
+                ),
+                vec![Value::Null, Value::Null],
+                "{phase}: big Top-K ASC NULLS FIRST"
+            );
+
+            // 3. GROUP BY SUM(amount) DESC NULLS LAST / FIRST + alias + NULL group key
+            let grp_last = rt
+                .execute_query(
+                    "SELECT bucket, SUM(amount) AS s FROM b107_orders \
+                     GROUP BY bucket ORDER BY SUM(amount) DESC NULLS LAST, bucket ASC LIMIT 1",
+                )
+                .expect("group sum desc nulls last");
+            assert_eq!(
+                (
+                    grp_last.result.records[0].get("bucket"),
+                    grp_last.result.records[0].get("s")
+                ),
+                (Some(&Value::Integer(2)), Some(&Value::Integer(33))),
+                "{phase}: GROUP BY SUM DESC NULLS LAST"
+            );
+
+            let grp_alias_last = rt
+                .execute_query(
+                    "SELECT bucket, SUM(amount) AS s FROM b107_orders \
+                     GROUP BY bucket ORDER BY s DESC NULLS LAST, bucket ASC LIMIT 1",
+                )
+                .expect("group sum alias desc nulls last");
+            assert_eq!(
+                (
+                    grp_alias_last.result.records[0].get("bucket"),
+                    grp_alias_last.result.records[0].get("s")
+                ),
+                (Some(&Value::Integer(2)), Some(&Value::Integer(33))),
+                "{phase}: GROUP BY alias DESC NULLS LAST"
+            );
+
+            let grp_first = rt
+                .execute_query(
+                    "SELECT bucket, SUM(amount) AS s FROM b107_orders \
+                     GROUP BY bucket ORDER BY SUM(amount) DESC NULLS FIRST, bucket ASC LIMIT 1",
+                )
+                .expect("group sum desc nulls first");
+            assert_eq!(
+                (
+                    grp_first.result.records[0].get("bucket"),
+                    grp_first.result.records[0].get("s")
+                ),
+                (Some(&Value::Integer(1)), Some(&Value::Null)),
+                "{phase}: GROUP BY SUM DESC NULLS FIRST"
+            );
+
+            // GROUP BY nullable key DESC NULLS LAST vs DESC NULLS FIRST
+            assert_eq!(
+                col_vals(
+                    "SELECT grp, COUNT(*) AS c FROM b107_null_grp \
+                     GROUP BY grp ORDER BY grp DESC NULLS LAST",
+                    "grp"
+                ),
+                vec![Value::Integer(20), Value::Integer(10), Value::Null],
+                "{phase}: GROUP BY key DESC NULLS LAST"
+            );
+            assert_eq!(
+                col_vals(
+                    "SELECT grp, COUNT(*) AS c FROM b107_null_grp \
+                     GROUP BY grp ORDER BY grp DESC NULLS FIRST",
+                    "grp"
+                ),
+                vec![Value::Null, Value::Integer(20), Value::Integer(10)],
+                "{phase}: GROUP BY key DESC NULLS FIRST"
+            );
+
+            // 4. Window function OVER (ORDER BY amount DESC NULLS LAST / FIRST)
+            let win_last = rt
+                .execute_query(
+                    "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS LAST) AS rn \
+                     FROM b107_orders ORDER BY rn ASC",
+                )
+                .expect("window desc nulls last");
+            let win_ids_last: Vec<Value> = win_last
+                .result
+                .records
+                .iter()
+                .map(|r| r.get("doc_id").cloned().unwrap_or(Value::Null))
+                .collect();
+            assert_eq!(
+                win_ids_last,
+                vec![
+                    Value::Integer(2),
+                    Value::Integer(4),
+                    Value::Integer(3),
+                    Value::Integer(1)
+                ],
+                "{phase}: window DESC NULLS LAST"
+            );
+            let win_first = rt
+                .execute_query(
+                    "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY amount DESC NULLS FIRST) AS rn \
+                     FROM b107_orders ORDER BY rn ASC",
+                )
+                .expect("window desc nulls first");
+            let win_ids_first: Vec<Value> = win_first
+                .result
+                .records
+                .iter()
+                .map(|r| r.get("doc_id").cloned().unwrap_or(Value::Null))
+                .collect();
+            assert_eq!(
+                win_ids_first,
+                vec![
+                    Value::Integer(1),
+                    Value::Integer(2),
+                    Value::Integer(4),
+                    Value::Integer(3)
+                ],
+                "{phase}: window DESC NULLS FIRST"
+            );
+        };
+
+        // Phase 1: resident without index, then with BTREE(amount), then checkpointed.
+        {
+            let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query(
+                "CREATE TABLE b107_orders (doc_id INT PRIMARY KEY, score INT, bucket INT, amount BIGINT)",
+            )
+            .expect("create b107_orders");
+            rt.execute_query(
+                "INSERT INTO b107_orders (doc_id, score, bucket, amount) VALUES \
+                 (1, 10, 1, NULL), (2, 40, 2, 23), (3, 20, 2, 10), (4, 30, 3, 18)",
+            )
+            .expect("seed b107_orders");
+
+            rt.execute_query("CREATE TABLE b107_big (id INT PRIMARY KEY, amount BIGINT)")
+                .expect("create b107_big");
+            let mut big_vals = Vec::with_capacity(64);
+            for i in 1..=56i64 {
+                big_vals.push(format!("({i}, {})", i * 10));
+            }
+            for i in 57..=64i64 {
+                big_vals.push(format!("({i}, NULL)"));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO b107_big (id, amount) VALUES {}",
+                big_vals.join(",")
+            ))
+            .expect("seed b107_big");
+
+            rt.execute_query("CREATE TABLE b107_null_grp (id INT PRIMARY KEY, grp INT, v INT)")
+                .expect("create b107_null_grp");
+            rt.execute_query(
+                "INSERT INTO b107_null_grp (id, grp, v) VALUES \
+                 (1, NULL, 5), (2, 10, 1), (3, 20, 2), (4, NULL, 7)",
+            )
+            .expect("seed b107_null_grp");
+
+            verify_all(&rt, "resident_noindex");
+
+            rt.execute_query("CREATE INDEX idx_b107_amt ON b107_orders (amount) USING BTREE")
+                .expect("create btree on b107_orders");
+            rt.execute_query("CREATE INDEX idx_b107_big_amt ON b107_big (amount) USING BTREE")
+                .expect("create btree on b107_big");
+            rt.execute_query("CREATE INDEX idx_b107_grp_v ON b107_null_grp (grp, v) USING BTREE")
+                .expect("create covering btree on b107_null_grp");
+
+            verify_all(&rt, "resident_btree");
+
+            rt.checkpoint().expect("checkpoint");
+            verify_all(&rt, "backed_btree");
+        }
+
+        // Phase 2: cold reopen from disk.
+        {
+            let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            verify_all(&rt, "reopen_btree");
+        }
+    }
+
+    #[test]
+    fn b107_standalone_order_by_output_alias_and_source_col_resident_filtered_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b107_alias_order.rdb");
+        let opts = crate::RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        let verify_alias_queries = |rt: &crate::runtime::RedDBRuntime, phase: &str| {
+            let doc_ids = |sql: &str| -> Vec<i64> {
+                let res = rt.execute_query(sql).expect(sql);
+                res.result
+                    .records
+                    .iter()
+                    .map(|r| match r.get("doc_id") {
+                        Some(Value::Integer(n)) => *n,
+                        other => {
+                            panic!("{phase}: expected Integer doc_id for `{sql}`, got {other:?}")
+                        }
+                    })
+                    .collect()
+            };
+
+            // 1. Unaliased control
+            assert_eq!(
+                doc_ids(
+                    "SELECT doc_id, score FROM b107_docs ORDER BY score DESC, doc_id ASC LIMIT 2"
+                ),
+                vec![2, 4],
+                "{phase}: plain ORDER BY score DESC"
+            );
+            assert_eq!(
+                doc_ids("SELECT doc_id FROM b107_docs ORDER BY score DESC, doc_id ASC LIMIT 2"),
+                vec![2, 4],
+                "{phase}: non-projected ORDER BY score DESC"
+            );
+
+            // 2. ORDER BY source column on aliased projection (must preserve alias output column!)
+            let src_res = rt
+                .execute_query(
+                    "SELECT doc_id, score AS ord_score FROM b107_docs \
+                     ORDER BY score DESC, doc_id ASC LIMIT 2",
+                )
+                .expect("order by source col on aliased projection");
+            assert_eq!(src_res.result.columns, vec!["doc_id", "ord_score"]);
+            assert_eq!(
+                src_res.result.records[0].get("doc_id"),
+                Some(&Value::Integer(2)),
+                "{phase}: source col row 0"
+            );
+            assert_eq!(
+                src_res.result.records[0].get("ord_score"),
+                Some(&Value::Integer(40)),
+                "{phase}: source col ord_score 0"
+            );
+            assert_eq!(
+                src_res.result.records[1].get("doc_id"),
+                Some(&Value::Integer(4)),
+                "{phase}: source col row 1"
+            );
+
+            // 3. ORDER BY output alias (unfiltered)
+            let alias_res = rt
+                .execute_query(
+                    "SELECT doc_id, score AS ord_score FROM b107_docs \
+                     ORDER BY ord_score DESC, doc_id ASC LIMIT 2",
+                )
+                .expect("order by output alias unfiltered");
+            assert_eq!(alias_res.result.columns, vec!["doc_id", "ord_score"]);
+            assert_eq!(
+                alias_res.result.records[0].get("doc_id"),
+                Some(&Value::Integer(2)),
+                "{phase}: output alias row 0"
+            );
+            assert_eq!(
+                alias_res.result.records[0].get("ord_score"),
+                Some(&Value::Integer(40)),
+                "{phase}: output alias ord_score 0"
+            );
+            assert_eq!(
+                alias_res.result.records[1].get("doc_id"),
+                Some(&Value::Integer(4)),
+                "{phase}: output alias row 1"
+            );
+            assert_eq!(
+                alias_res.result.records[1].get("ord_score"),
+                Some(&Value::Integer(30)),
+                "{phase}: output alias ord_score 1"
+            );
+
+            // 4. ORDER BY output alias (filtered WHERE clause)
+            let filt_res = rt
+                .execute_query(
+                    "SELECT doc_id, score AS ord_score FROM b107_docs \
+                     WHERE bucket >= 1 ORDER BY ord_score DESC, doc_id ASC LIMIT 2",
+                )
+                .expect("order by output alias filtered");
+            assert_eq!(filt_res.result.columns, vec!["doc_id", "ord_score"]);
+            assert_eq!(
+                filt_res.result.records[0].get("doc_id"),
+                Some(&Value::Integer(2)),
+                "{phase}: filtered output alias row 0"
+            );
+            assert_eq!(
+                filt_res.result.records[1].get("doc_id"),
+                Some(&Value::Integer(4)),
+                "{phase}: filtered output alias row 1"
+            );
+
+            // 5. ORDER BY output alias with NULLS LAST / FIRST
+            let null_alias_res = rt
+                .execute_query(
+                    "SELECT doc_id, amount AS ord_amt FROM b107_docs \
+                     ORDER BY ord_amt DESC NULLS LAST LIMIT 1",
+                )
+                .expect("order by nullable output alias DESC NULLS LAST");
+            assert_eq!(
+                null_alias_res.result.records[0].get("doc_id"),
+                Some(&Value::Integer(2)),
+                "{phase}: nullable output alias DESC NULLS LAST"
+            );
+            assert_eq!(
+                null_alias_res.result.records[0].get("ord_amt"),
+                Some(&Value::BigInt(23)),
+                "{phase}: nullable output alias value"
+            );
+
+            // 6. Computed expression alias in ORDER BY
+            let expr_res = rt
+                .execute_query(
+                    "SELECT doc_id, score + 1 AS ord_score FROM b107_docs \
+                     ORDER BY ord_score DESC, doc_id ASC LIMIT 2",
+                )
+                .expect("order by computed expression alias");
+            assert_eq!(
+                expr_res.result.records[0].get("doc_id"),
+                Some(&Value::Integer(2)),
+                "{phase}: computed alias row 0"
+            );
+            assert_eq!(
+                expr_res.result.records[1].get("doc_id"),
+                Some(&Value::Integer(4)),
+                "{phase}: computed alias row 1"
+            );
+        };
+
+        {
+            let rt = crate::runtime::RedDBRuntime::with_options(opts.clone()).expect("open");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query(
+                "CREATE TABLE b107_docs (doc_id INT PRIMARY KEY, score INT, bucket INT, amount BIGINT)",
+            )
+            .expect("create b107_docs");
+            rt.execute_query(
+                "INSERT INTO b107_docs (doc_id, score, bucket, amount) VALUES \
+                 (1, 10, 1, NULL), (2, 40, 2, 23), (3, 20, 2, 10), (4, 30, 3, 18)",
+            )
+            .expect("seed b107_docs");
+
+            verify_alias_queries(&rt, "resident_noindex");
+
+            rt.execute_query("CREATE INDEX idx_b107_score ON b107_docs (score) USING BTREE")
+                .expect("create score btree");
+            verify_alias_queries(&rt, "resident_btree");
+
+            rt.checkpoint().expect("checkpoint");
+            verify_alias_queries(&rt, "backed_btree");
+        }
+
+        {
+            let rt = crate::runtime::RedDBRuntime::with_options(opts).expect("reopen");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            verify_alias_queries(&rt, "reopen_btree");
+        }
     }
 }

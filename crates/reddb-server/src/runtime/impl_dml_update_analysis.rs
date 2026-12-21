@@ -249,14 +249,11 @@ pub(super) fn ordered_update_target_ids(
             let ordering = compare_update_order_values(
                 keys[left.key_offset + position].as_ref(),
                 keys[right.key_offset + position].as_ref(),
+                clause.ascending,
                 clause.nulls_first,
             );
             if ordering != Ordering::Equal {
-                return if clause.ascending {
-                    ordering
-                } else {
-                    ordering.reverse()
-                };
+                return ordering;
             }
         }
         left.logical_id.cmp(&right.logical_id)
@@ -272,6 +269,7 @@ pub(super) fn ordered_update_target_ids(
 pub(super) fn compare_update_order_values(
     left: Option<&Value>,
     right: Option<&Value>,
+    ascending: bool,
     nulls_first: bool,
 ) -> Ordering {
     match (left, right) {
@@ -290,8 +288,28 @@ pub(super) fn compare_update_order_values(
                 Ordering::Less
             }
         }
+        (Some(Value::Null), Some(Value::Null)) => Ordering::Equal,
+        (Some(Value::Null), Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), Some(Value::Null)) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
         (Some(left), Some(right)) => {
-            crate::storage::query::value_compare::total_compare_values(left, right)
+            let ord = crate::storage::query::value_compare::total_compare_values(left, right);
+            if ascending {
+                ord
+            } else {
+                ord.reverse()
+            }
         }
     }
 }

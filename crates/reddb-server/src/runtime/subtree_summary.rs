@@ -1675,7 +1675,7 @@ impl SubtreeSummaryTree {
             Some(_) => return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow)),
         };
 
-        let effective_nulls_first = if ascending { nulls_first } else { !nulls_first };
+        let effective_nulls_first = nulls_first;
         let mut total_leaves_skipped = 0usize;
         let mut total_leaves_visited = 0usize;
         let mut total_repaired_extreme = 0usize;

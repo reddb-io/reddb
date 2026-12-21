@@ -118,19 +118,16 @@ pub fn try_compare_runtime_order_with_host<H: FallibleOrderingHost>(
                 host.try_resolve_field(right, &clause.field, table_name, table_alias)?,
             )
         };
-        let ordering = compare_runtime_optional_values(
+        let ordering = compare_runtime_optional_values_directed(
             &|value| host.secret_query_input(value),
             left_value.as_ref(),
             right_value.as_ref(),
+            clause.ascending,
             clause.nulls_first,
         );
 
         if ordering != Ordering::Equal {
-            return Ok(if clause.ascending {
-                ordering
-            } else {
-                ordering.reverse()
-            });
+            return Ok(ordering);
         }
     }
 
@@ -222,20 +219,26 @@ pub fn try_sort_records_by_order_by_with_host<H: FallibleOrderingHost>(
             let rk = &keys_flat[lb + j];
             let ord = match (&lk.abbrev, &rk.abbrev, &lk.value, &rk.value) {
                 (Some(la_a), Some(ra), Some(Value::Text(ls)), Some(Value::Text(rs))) => {
-                    match la_a.cmp(ra) {
+                    let cmp = match la_a.cmp(ra) {
                         Ordering::Equal => ls.as_ref().cmp(rs.as_ref()),
                         other => other,
+                    };
+                    if clause.ascending {
+                        cmp
+                    } else {
+                        cmp.reverse()
                     }
                 }
-                _ => compare_runtime_optional_values(
+                _ => compare_runtime_optional_values_directed(
                     &|value| host.secret_query_input(value),
                     lk.value.as_ref(),
                     rk.value.as_ref(),
+                    clause.ascending,
                     clause.nulls_first,
                 ),
             };
             if ord != Ordering::Equal {
-                return if clause.ascending { ord } else { ord.reverse() };
+                return ord;
             }
         }
         Ordering::Equal
@@ -394,20 +397,26 @@ pub fn try_top_k_records_by_order_by_with_host<H: FallibleOrderingHost>(
             let rk = &keys_flat[lb + j];
             let ord = match (&lk.abbrev, &rk.abbrev, &lk.value, &rk.value) {
                 (Some(la_a), Some(ra), Some(Value::Text(ls)), Some(Value::Text(rs))) => {
-                    match la_a.cmp(ra) {
+                    let cmp = match la_a.cmp(ra) {
                         Ordering::Equal => ls.as_ref().cmp(rs.as_ref()),
                         other => other,
+                    };
+                    if clause.ascending {
+                        cmp
+                    } else {
+                        cmp.reverse()
                     }
                 }
-                _ => compare_runtime_optional_values(
+                _ => compare_runtime_optional_values_directed(
                     &|value| host.secret_query_input(value),
                     lk.value.as_ref(),
                     rk.value.as_ref(),
+                    clause.ascending,
                     clause.nulls_first,
                 ),
             };
             if ord != Ordering::Equal {
-                return if clause.ascending { ord } else { ord.reverse() };
+                return ord;
             }
         }
         Ordering::Equal
@@ -428,6 +437,55 @@ pub fn try_top_k_records_by_order_by_with_host<H: FallibleOrderingHost>(
     }
     *records = out;
     Ok(())
+}
+
+pub fn compare_runtime_optional_values_directed(
+    secret_input: &impl Fn(Value) -> Option<Value>,
+    left: Option<&Value>,
+    right: Option<&Value>,
+    ascending: bool,
+    nulls_first: bool,
+) -> Ordering {
+    match (left, right) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), None) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(Value::Null), Some(Value::Null)) => Ordering::Equal,
+        (Some(Value::Null), Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), Some(Value::Null)) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(left), Some(right)) => {
+            let ord = runtime_partial_cmp(left, right, secret_input).unwrap_or(Ordering::Equal);
+            if ascending {
+                ord
+            } else {
+                ord.reverse()
+            }
+        }
+    }
 }
 
 pub fn compare_runtime_optional_values(

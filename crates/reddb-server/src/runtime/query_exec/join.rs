@@ -1028,17 +1028,16 @@ fn aggregate_join_records(
     if !output.order.is_empty() {
         records.sort_by(|(_, left), (_, right)| {
             for ((left, right), clause) in left.iter().zip(right).zip(&query.order_by) {
-                let order = compare_runtime_optional_values(
-                    Some(left),
-                    Some(right),
-                    clause.nulls_first == clause.ascending,
-                );
+                let order =
+                    reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
+                        &crate::runtime::execution_context::secret_query_input,
+                        Some(left),
+                        Some(right),
+                        clause.ascending,
+                        clause.nulls_first,
+                    );
                 if order != Ordering::Equal {
-                    return if clause.ascending {
-                        order
-                    } else {
-                        order.reverse()
-                    };
+                    return order;
                 }
             }
             Ordering::Equal
@@ -3093,13 +3092,16 @@ fn try_execute_direct_table_join_aggregate(
     if !order_srcs.is_empty() {
         rows.sort_by(|left, right| {
             for &(FastOrderSrc::OutSlot(slot), ascending, nulls_first) in &order_srcs {
-                let ord = compare_runtime_optional_values(
-                    Some(&left[slot]),
-                    Some(&right[slot]),
-                    nulls_first == ascending,
-                );
+                let ord =
+                    reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
+                        &crate::runtime::execution_context::secret_query_input,
+                        Some(&left[slot]),
+                        Some(&right[slot]),
+                        ascending,
+                        nulls_first,
+                    );
                 if ord != Ordering::Equal {
-                    return if ascending { ord } else { ord.reverse() };
+                    return ord;
                 }
             }
             Ordering::Equal
@@ -3575,17 +3577,16 @@ pub(crate) fn compare_runtime_join_order_with_db(
                 ),
             )
         };
-        let ordering = compare_runtime_optional_values(
-            left_value.as_ref(),
-            right_value.as_ref(),
-            clause.nulls_first,
-        );
+        let ordering =
+            reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
+                &crate::runtime::execution_context::secret_query_input,
+                left_value.as_ref(),
+                right_value.as_ref(),
+                clause.ascending,
+                clause.nulls_first,
+            );
         if ordering != Ordering::Equal {
-            return if clause.ascending {
-                ordering
-            } else {
-                ordering.reverse()
-            };
+            return ordering;
         }
     }
 

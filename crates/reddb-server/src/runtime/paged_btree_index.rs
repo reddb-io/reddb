@@ -3955,11 +3955,7 @@ impl IndexStore {
 
         let max_col_pos = agg_col_positions.iter().copied().max().unwrap_or(0);
         let agg_slot_count = req.agg_cols.len();
-        let effective_nulls_first = if req.ascending {
-            req.nulls_first
-        } else {
-            !req.nulls_first
-        };
+        let effective_nulls_first = req.nulls_first;
         let mut postings_visited: u64 = 0;
 
         let aggregate_null_group = |postings_visited: &mut u64| -> crate::RedDBResult<
