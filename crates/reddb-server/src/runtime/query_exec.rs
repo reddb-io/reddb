@@ -296,8 +296,8 @@ fn execute_runtime_table_query_materialized_with_exists(
     // rows older than `now - retention_duration_ms` after the scan
     // assembles them, before the result reaches the caller. No-op for
     // collections without a retention policy on the contract.
-    let contract = db.collection_contract(query.table.as_str());
-    crate::runtime::retention_filter::apply(&mut records, contract.as_ref());
+    let contract = db.collection_contract_arc(query.table.as_str());
+    crate::runtime::retention_filter::apply(&mut records, contract.as_deref());
     // Issue #585 slice 8 — SESSIONIZE post-scan operator. Annotates
     // each row with `session_id` (opaque base32) based on the
     // (actor_col, gap_ms, order_col) supplied either explicitly on
@@ -306,7 +306,7 @@ fn execute_runtime_table_query_materialized_with_exists(
     // "MissingSessionKey: …")` when neither side supplies the
     // required fields.
     if let Some(clause) = query.sessionize.as_ref() {
-        crate::runtime::sessionize::apply(&mut records, contract.as_ref(), clause)?;
+        crate::runtime::sessionize::apply(&mut records, contract.as_deref(), clause)?;
     }
     let columns = projected_columns(&records, &effective_projections);
 

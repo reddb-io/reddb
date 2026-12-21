@@ -562,7 +562,7 @@ impl<'a> QueryRequestExecutor<'a> {
             .collect::<Vec<_>>();
         let (statement, statement_kind) = match request.source {
             QuerySource::Sql(sql) => {
-                check_session_read_only_sql(&sql, None)?;
+                check_session_read_only_sql_with_params(&sql, None, params.len())?;
                 // Single-pass batch INSERT fast path (`B-114a`): parse strict
                 // literal `INSERT INTO t (...) VALUES (...), (...)` ONCE during
                 // bind instead of running full `parse_multi` here and then
@@ -582,7 +582,7 @@ impl<'a> QueryRequestExecutor<'a> {
                     TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
                     ((true, false), Some(Box::new(parsed)))
                 } else {
-                    (commit_statement_kind(&sql, None)?, None)
+                    (commit_statement_kind(&sql, None, params.len())?, None)
                 };
                 if kind.0 {
                     self.runtime
@@ -619,7 +619,7 @@ impl<'a> QueryRequestExecutor<'a> {
                             .ok_or_else(|| RedDBError::Query("prepared bind failed".to_string()))?
                     }
                 };
-                let kind = commit_statement_kind(&prepared.sql, Some(&expr))?;
+                let kind = commit_statement_kind(&prepared.sql, Some(&expr), params.len())?;
                 check_session_read_only_sql(&prepared.sql, Some(&expr))?;
                 if kind.0 {
                     self.runtime
@@ -647,7 +647,9 @@ impl<'a> QueryRequestExecutor<'a> {
     /// materialized-read admission alive until their last owner drops.
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
         match &bound.statement {
-            BoundStatement::Sql { sql, .. } => check_session_read_only_sql(sql, None)?,
+            BoundStatement::Sql { sql, params, .. } => {
+                check_session_read_only_sql_with_params(sql, None, params.len())?
+            }
             BoundStatement::Prepared { sql, expr, .. } => {
                 check_session_read_only_sql(sql, Some(expr.as_ref()))?
             }
@@ -789,7 +791,7 @@ impl<'a> QueryRequestExecutor<'a> {
         sql: &str,
         commit_policy: Option<crate::replication::CommitPolicy>,
     ) -> RedDBResult<()> {
-        if !commit_statement_kind(sql, None)?.0 {
+        if !commit_statement_kind(sql, None, 0)?.0 {
             return Ok(());
         }
         self.runtime
@@ -800,14 +802,18 @@ impl<'a> QueryRequestExecutor<'a> {
 
 // Durability cannot rely on the first token: comments and WITHIN wrappers
 // must have the same contract as the statement that the runtime executes.
-fn commit_statement_kind(sql: &str, prepared: Option<&QueryExpr>) -> RedDBResult<(bool, bool)> {
+fn commit_statement_kind(
+    sql: &str,
+    prepared: Option<&QueryExpr>,
+    parameter_count: usize,
+) -> RedDBResult<(bool, bool)> {
     let mut inner = sql;
     while let Some((_, statement)) =
         super::within_clause::try_strip_within_prefix(inner).map_err(RedDBError::Query)?
     {
         inner = statement;
     }
-    if prepared.is_none() && is_strict_simple_pk_select(inner) {
+    if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok((false, false));
     }
     if prepared.is_none() && super::impl_fast_path::is_strict_fast_literal_batch_insert(inner) {
@@ -849,6 +855,14 @@ pub(crate) fn check_session_read_only_sql(
     sql: &str,
     prepared: Option<&QueryExpr>,
 ) -> RedDBResult<()> {
+    check_session_read_only_sql_with_params(sql, prepared, 0)
+}
+
+fn check_session_read_only_sql_with_params(
+    sql: &str,
+    prepared: Option<&QueryExpr>,
+    parameter_count: usize,
+) -> RedDBResult<()> {
     if !super::execution_context::session_read_only_active() {
         return Ok(());
     }
@@ -863,7 +877,7 @@ pub(crate) fn check_session_read_only_sql(
             "cannot switch to read-write mode in a read-only session".to_string(),
         ));
     }
-    if prepared.is_none() && is_strict_simple_pk_select(inner) {
+    if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok(());
     }
     let parsed = if prepared.is_some() {
@@ -1012,7 +1026,7 @@ fn is_read_only_query_expr(expr: &QueryExpr) -> bool {
 /// Strictly restricted, zero-allocation classifier for canonical single-table
 /// PK equality `SELECT` statements (`M-14` Read Scaling):
 ///
-/// `SELECT (* | <col> [, <col>]*) FROM <table> WHERE <col> = (<i64> | $<n>)`
+/// `SELECT (* | <col> [, <col>]*) FROM <table> WHERE <col> = (<i64> | $<n> | ?)`
 ///
 /// Guarantees soundness by construction:
 /// - Rejects comments (`--`, `/*`), quotes, parentheses (functions/subqueries),
@@ -1022,12 +1036,12 @@ fn is_read_only_query_expr(expr: &QueryExpr) -> bool {
 /// - Any unrecognized, complex, or invalid input returns `false` and falls
 ///   through cleanly to full `parse_multi` classification with 100% parity.
 #[inline]
-fn is_strict_simple_pk_select(sql: &str) -> bool {
-    parse_strict_simple_pk_select(sql).is_some()
+fn is_strict_simple_pk_select(sql: &str, parameter_count: usize) -> bool {
+    parse_strict_simple_pk_select(sql, parameter_count).is_some()
 }
 
 #[inline]
-fn parse_strict_simple_pk_select(sql: &str) -> Option<()> {
+fn parse_strict_simple_pk_select(sql: &str, parameter_count: usize) -> Option<()> {
     let body = sql.trim();
     let bytes = body.as_bytes();
     if bytes.len() < 16 {
@@ -1044,7 +1058,17 @@ fn parse_strict_simple_pk_select(sql: &str) -> Option<()> {
         let ok = b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'_' | b' ' | b'\t' | b'\r' | b'\n' | b',' | b'.' | b'*' | b'=' | b'-' | b'$'
+                b'_' | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b','
+                    | b'.'
+                    | b'*'
+                    | b'='
+                    | b'-'
+                    | b'$'
+                    | b'?'
             );
         if !ok {
             return None;
@@ -1142,7 +1166,7 @@ fn parse_strict_simple_pk_select(sql: &str) -> Option<()> {
         return None;
     }
 
-    // 4. `WHERE <col_or_qual> = (<signed_i64> | $<pos_digits>)`
+    // 4. `WHERE <col_or_qual> = (<signed_i64> | $<pos_digits> | ?)`
     let kw_where = read_ident(&mut pos)?;
     if !kw_where.eq_ignore_ascii_case("WHERE") {
         return None;
@@ -1164,8 +1188,11 @@ fn parse_strict_simple_pk_select(sql: &str) -> Option<()> {
     }
     skip_ws(&mut pos);
 
-    // 5. RHS: either `$<1..>` positional placeholder or valid `i64` integer literal.
-    if bytes.get(pos) == Some(&b'$') {
+    // 5. Only a single binding can supply an anonymous RHS. Other arities
+    // go through the parser and binder for their usual diagnostics.
+    if bytes.get(pos) == Some(&b'?') && parameter_count == 1 {
+        pos += 1;
+    } else if bytes.get(pos) == Some(&b'$') {
         pos += 1;
         let start = pos;
         while pos < bytes.len() && bytes[pos].is_ascii_digit() {
@@ -1328,11 +1355,11 @@ mod fast_classify_tests {
         ];
         for sql in should_fast_accept {
             assert!(
-                is_strict_simple_pk_select(sql),
+                is_strict_simple_pk_select(sql, 0),
                 "expected fast accept for: {sql}"
             );
             assert_eq!(
-                commit_statement_kind(sql, None).expect("fast kind"),
+                commit_statement_kind(sql, None, 0).expect("fast kind"),
                 slow_commit_statement_kind(sql).expect("slow kind"),
                 "oracle mismatch for: {sql}"
             );
@@ -1344,9 +1371,9 @@ mod fast_classify_tests {
 
         // Wrapped in WITHIN prefix: still strips WITHIN first, then classifies cleanly!
         let within_sql = "WITHIN TENANT 'acme' SELECT id, amount FROM m14_orders WHERE id = 7";
-        assert!(!is_strict_simple_pk_select(within_sql));
+        assert!(!is_strict_simple_pk_select(within_sql, 0));
         assert_eq!(
-            commit_statement_kind(within_sql, None).expect("within fast"),
+            commit_statement_kind(within_sql, None, 0).expect("within fast"),
             slow_commit_statement_kind(within_sql).expect("within slow")
         );
 
@@ -1380,11 +1407,11 @@ mod fast_classify_tests {
         ];
         for sql in must_reject_to_full_parser {
             assert!(
-                !is_strict_simple_pk_select(sql),
+                !is_strict_simple_pk_select(sql, 0),
                 "must reject to full parser: {sql}"
             );
             assert_eq!(
-                commit_statement_kind(sql, None).expect("fast fallback"),
+                commit_statement_kind(sql, None, 0).expect("fast fallback"),
                 slow_commit_statement_kind(sql).expect("slow oracle"),
                 "fallback oracle mismatch for: {sql}"
             );
@@ -1443,8 +1470,8 @@ mod fast_classify_tests {
         let executor = QueryRequestExecutor::new(&runtime, &prepared);
         let inline_sql = "SELECT id, tag, payload FROM m14_ovf WHERE id = 3";
         let overflow_sql = "SELECT id, tag, payload FROM m14_ovf WHERE id = 12";
-        assert!(is_strict_simple_pk_select(inline_sql));
-        assert!(is_strict_simple_pk_select(overflow_sql));
+        assert!(is_strict_simple_pk_select(inline_sql, 0));
+        assert!(is_strict_simple_pk_select(overflow_sql, 0));
 
         // Warm both inline and overflow paths once.
         let warm_inline = executor
@@ -1529,7 +1556,7 @@ mod fast_classify_tests {
         ];
         for sql in valid_batches {
             assert_eq!(
-                commit_statement_kind(sql, None).expect("fast kind"),
+                commit_statement_kind(sql, None, 0).expect("fast kind"),
                 slow_commit_statement_kind(sql).expect("slow oracle"),
                 "valid batch oracle mismatch: {sql}"
             );
@@ -1548,7 +1575,7 @@ mod fast_classify_tests {
         for sql in non_strict {
             assert!(!is_strict_fast_literal_batch_insert(sql));
             assert_eq!(
-                commit_statement_kind(sql, None).expect("fallback kind"),
+                commit_statement_kind(sql, None, 0).expect("fallback kind"),
                 slow_commit_statement_kind(sql).expect("slow oracle"),
                 "fallback oracle mismatch: {sql}"
             );
@@ -1720,6 +1747,89 @@ mod fast_classify_tests {
             ro_count.result.records[0].get("n"),
             Some(&Value::Integer(0))
         );
+    }
+
+    #[test]
+    fn b123_question_mark_is_only_a_complete_single_bound_rhs() {
+        for sql in [
+            "SELECT id FROM items WHERE id=?",
+            " SELECT * FROM items WHERE items.id = ? ",
+        ] {
+            assert!(is_strict_simple_pk_select(sql, 1));
+            assert!(!is_strict_simple_pk_select(sql, 0));
+            assert!(!is_strict_simple_pk_select(sql, 2));
+            assert!(matches!(parse_multi(sql), Ok(QueryExpr::Table(_))));
+            assert_eq!(
+                commit_statement_kind(sql, None, 1).unwrap(),
+                slow_commit_statement_kind(sql).unwrap()
+            );
+        }
+        for suffix in [
+            "?",
+            "1",
+            " + 1",
+            " AND id = ?",
+            ";",
+            "; DELETE FROM items",
+            " -- note",
+            " FOR UPDATE",
+        ] {
+            let sql = format!("SELECT id FROM items WHERE id = ?{suffix}");
+            assert!(!is_strict_simple_pk_select(&sql, 1), "{sql}");
+            assert_eq!(
+                commit_statement_kind(&sql, None, 1).unwrap(),
+                slow_commit_statement_kind(&sql).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn b123_bound_point_reads_preserve_masking_read_only_and_binding_errors() {
+        use super::super::execution_context::{self, SessionReadOnlyGuard};
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE point_items (id INT PRIMARY KEY, note TEXT MASKED WITH REDACT)",
+            "INSERT INTO point_items (id, note) VALUES (1, 'private')",
+        ] {
+            runtime.execute_query(sql).unwrap();
+        }
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        struct ClearIdentity;
+        impl Drop for ClearIdentity {
+            fn drop(&mut self) {
+                execution_context::clear_current_auth_identity();
+            }
+        }
+        let _identity = ClearIdentity;
+        execution_context::set_current_auth_identity("reader".into(), crate::auth::Role::Read);
+        let _read_only = SessionReadOnlyGuard::install(true);
+        for (rhs, params) in [
+            ("1", vec![]),
+            ("$1", vec![ParamValue::Int64(1)]),
+            ("?", vec![ParamValue::Int64(1)]),
+        ] {
+            let sql = format!("SELECT id, note FROM point_items WHERE id = {rhs}");
+            let result = executor.execute(QueryRequest::sql(sql, params)).unwrap();
+            assert_eq!(result.result.records.len(), 1);
+            assert_eq!(result.result.records[0].get("id"), Some(&Value::Integer(1)));
+            assert_eq!(
+                result.result.records[0].get("note"),
+                Some(&Value::text("REDACTED"))
+            );
+        }
+        for values in [vec![], vec![ParamValue::Int64(1), ParamValue::Int64(2)]] {
+            let sql = "SELECT id FROM point_items WHERE id = ?";
+            assert!(executor.execute(QueryRequest::sql(sql, values)).is_err());
+        }
+        assert!(matches!(
+            executor.execute(QueryRequest::sql(
+                "DELETE FROM point_items WHERE id = ?",
+                vec![ParamValue::Int64(1)]
+            )),
+            Err(RedDBError::ReadOnly(_))
+        ));
     }
 
     #[test]

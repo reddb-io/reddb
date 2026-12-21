@@ -949,6 +949,43 @@ pub(super) fn indexed_table_records(
     entity_ids: &[EntityId],
     columns: &[String],
     limit: usize,
+    matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
+) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches)
+}
+
+// Feed either source through the same MVCC resolution, masking, residual
+// filter and projection. A finite window must stop at the same accepted row.
+fn visit_index_candidates(
+    manager: &crate::storage::unified::SegmentManager,
+    ids: &[EntityId],
+    rows: Option<&[UnifiedEntity]>,
+    mut visit: impl FnMut(usize, &UnifiedEntity) -> bool,
+) -> RedDBResult<()> {
+    if let Some(rows) = rows {
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        for (position, row) in rows.iter().enumerate() {
+            if position % 1024 == 0 && cancel.is_active() {
+                cancel.check()?;
+            }
+            debug_assert_eq!(ids[position], row.id);
+            if !visit(position, row) {
+                break;
+            }
+        }
+    } else {
+        manager.try_for_each_id(ids, usize::MAX, visit)?;
+    }
+    Ok(())
+}
+
+fn indexed_table_records_from_rows(
+    db: &RedDB,
+    table: &str,
+    entity_ids: &[EntityId],
+    rows: Option<&[UnifiedEntity]>,
+    columns: &[String],
+    limit: usize,
     mut matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     if limit == 0 {
@@ -1047,29 +1084,34 @@ pub(super) fn indexed_table_records(
         for (position, id) in entity_ids.iter().enumerate() {
             let mut found = false;
             let mut unresolved = None;
-            manager.try_for_each_id(std::slice::from_ref(id), usize::MAX, |_, entity| {
-                found = true;
-                if resolver.resolve_read_candidate(entity).is_some() {
-                    if matches!(entity.kind, EntityKind::TableRow { .. }) {
-                        let logical_id = entity.logical_id();
-                        if !seen_logical_ids.insert(logical_id) {
-                            return true;
+            visit_index_candidates(
+                &manager,
+                std::slice::from_ref(id),
+                rows.map(|rows| &rows[position..=position]),
+                |_, entity| {
+                    found = true;
+                    if resolver.resolve_read_candidate(entity).is_some() {
+                        if matches!(entity.kind, EntityKind::TableRow { .. }) {
+                            let logical_id = entity.logical_id();
+                            if !seen_logical_ids.insert(logical_id) {
+                                return true;
+                            }
                         }
-                    }
-                    match consume_visible(position, entity) {
-                        Ok(keep_scanning) => keep_scanning,
-                        Err(error) => {
-                            failure = Some(error);
-                            false
+                        match consume_visible(position, entity) {
+                            Ok(keep_scanning) => keep_scanning,
+                            Err(error) => {
+                                failure = Some(error);
+                                false
+                            }
                         }
+                    } else if matches!(entity.kind, EntityKind::TableRow { .. }) {
+                        unresolved = Some(entity.logical_id());
+                        true
+                    } else {
+                        true
                     }
-                } else if matches!(entity.kind, EntityKind::TableRow { .. }) {
-                    unresolved = Some(entity.logical_id());
-                    true
-                } else {
-                    true
-                }
-            })?;
+                },
+            )?;
             if let Some(error) = failure.take() {
                 return Err(error);
             }
@@ -1093,7 +1135,7 @@ pub(super) fn indexed_table_records(
     } else {
         let mut found = vec![false; entity_ids.len()];
         let mut unresolved = Vec::<(usize, EntityId, bool)>::new();
-        manager.try_for_each_id(entity_ids, usize::MAX, |position, entity| {
+        visit_index_candidates(&manager, entity_ids, rows, |position, entity| {
             found[position] = true;
             if resolver.resolve_read_candidate(entity).is_some() {
                 if matches!(entity.kind, EntityKind::TableRow { .. }) {
@@ -2389,8 +2431,13 @@ fn execute_runtime_canonical_table_query_inner(
             } else {
                 None
             };
-        let (paged_result, paged_order_satisfied) =
-            idx_store.paged_btree_lookup_for_query(&query.table, filter, &query.order_by)?;
+        let mut validated = None;
+        let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_with_rows(
+            &query.table,
+            filter,
+            &query.order_by,
+            matches!(filter, Filter::Between { .. }).then_some(&mut validated),
+        )?;
         let uses_paged_range = paged_result.is_some();
         let sorted_res = match paged_result {
             Some(ids) => Some(ids),
@@ -2470,10 +2517,11 @@ fn execute_runtime_canonical_table_query_inner(
                     usize::MAX
                 };
 
-            let Some(records) = indexed_table_records(
+            let Some(records) = indexed_table_records_from_rows(
                 db,
                 &query.table,
                 &entity_ids,
+                validated.as_ref().map(|batch| batch.rows.as_slice()),
                 &explicit_cols,
                 limit,
                 |entity| {
