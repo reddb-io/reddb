@@ -212,18 +212,44 @@ struct MetadataExpiryIndex {
     by_entity: HashMap<EntityId, u64>,
 }
 
-/// `RwLock<MetadataExpiryIndex>` paired with a lock-free `AtomicUsize` count
-/// synchronized automatically on every write-guard drop so hot point-read
-/// paths check `scheduled_metadata_expiry_count() == 0` with zero locks (`M-14`).
+/// `RwLock<MetadataExpiryIndex>` paired with lock-free atomics synchronized
+/// automatically on every write-guard drop so hot point-read paths check
+/// `has_any_metadata_expiry_versions()` with zero locks (`M-14`, `B-95`).
+///
+/// `historical_retained` is stored with `Release` BEFORE `count` drops to `0`
+/// on guard drop so lock-free readers checking `count != 0 || historical_retained`
+/// can never observe a transient `(0, false)` window during a concurrent sweep.
 #[derive(Default)]
 struct TrackedMetadataExpiry {
     inner: RwLock<MetadataExpiryIndex>,
     count: AtomicUsize,
+    historical_retained: AtomicBool,
 }
 
 struct TrackedMetadataExpiryWriteGuard<'a> {
     guard: parking_lot::RwLockWriteGuard<'a, MetadataExpiryIndex>,
     count: &'a AtomicUsize,
+    historical_retained: &'a AtomicBool,
+}
+
+impl TrackedMetadataExpiryWriteGuard<'_> {
+    #[inline]
+    fn replace(&mut self, entity_id: EntityId, deadline_ms: Option<u64>) {
+        let had_previous = self.guard.replace_inner(entity_id, deadline_ms);
+        if deadline_ms.is_none() && had_previous {
+            self.historical_retained.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn mark_historical_retained(&self) {
+        self.historical_retained.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn replace_all(&mut self, entries: &[(u64, EntityId)]) {
+        self.guard.replace_all(entries);
+    }
 }
 
 impl std::ops::Deref for TrackedMetadataExpiryWriteGuard<'_> {
@@ -260,6 +286,7 @@ impl TrackedMetadataExpiry {
         TrackedMetadataExpiryWriteGuard {
             guard: self.inner.write(),
             count: &self.count,
+            historical_retained: &self.historical_retained,
         }
     }
 
@@ -267,17 +294,26 @@ impl TrackedMetadataExpiry {
     fn scheduled_count(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
+
+    #[inline]
+    fn has_any_or_historical(&self) -> bool {
+        self.count.load(Ordering::Acquire) != 0 || self.historical_retained.load(Ordering::Acquire)
+    }
 }
 
 impl MetadataExpiryIndex {
-    fn replace(&mut self, entity_id: EntityId, deadline_ms: Option<u64>) {
-        if let Some(previous_ms) = self.by_entity.remove(&entity_id) {
+    fn replace_inner(&mut self, entity_id: EntityId, deadline_ms: Option<u64>) -> bool {
+        let had_previous = if let Some(previous_ms) = self.by_entity.remove(&entity_id) {
             self.by_deadline.remove(&(previous_ms, entity_id));
-        }
+            true
+        } else {
+            false
+        };
         if let Some(deadline_ms) = deadline_ms {
             self.by_deadline.insert((deadline_ms, entity_id));
             self.by_entity.insert(entity_id, deadline_ms);
         }
+        had_previous
     }
 
     fn expired(&self, now_ms: u64, limit: usize) -> Vec<EntityId> {
@@ -1804,17 +1840,23 @@ impl SegmentManager {
                 }
             }
             let mut expiries = Vec::new();
+            let mut saw_historical_expiry = false;
             for (id, meta) in &metadatas {
                 if let Some(entity) = by_id.get(id) {
-                    if entity.xmax == 0 {
-                        if let Some(deadline) = metadata_expiry_deadline_ms(entity, meta) {
+                    if let Some(deadline) = metadata_expiry_deadline_ms(entity, meta) {
+                        if entity.xmax == 0 {
                             expiries.push((*id, deadline));
+                        } else {
+                            saw_historical_expiry = true;
                         }
                     }
                 }
             }
-            if !expiries.is_empty() {
+            if !expiries.is_empty() || saw_historical_expiry {
                 let mut expiry_guard = self.metadata_expiry.write();
+                if saw_historical_expiry {
+                    expiry_guard.mark_historical_retained();
+                }
                 for (id, deadline) in expiries {
                     expiry_guard.replace(id, Some(deadline));
                 }
@@ -2982,11 +3024,17 @@ impl SegmentManager {
     pub fn set_metadata(&self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
         self.materialize_backing_entity(id)?;
         let entity = self.get(id).ok_or(SegmentError::NotFound(id))?;
-        let deadline_ms = (entity.xmax == 0)
-            .then(|| metadata_expiry_deadline_ms(&entity, &metadata))
-            .flatten();
+        let raw_deadline_ms = metadata_expiry_deadline_ms(&entity, &metadata);
         self.set_metadata_resident(id, metadata)?;
-        self.metadata_expiry.write().replace(id, deadline_ms);
+        let mut expiry = self.metadata_expiry.write();
+        if entity.xmax == 0 {
+            expiry.replace(id, raw_deadline_ms);
+        } else {
+            if raw_deadline_ms.is_some() {
+                expiry.mark_historical_retained();
+            }
+            expiry.replace(id, None);
+        }
         Ok(())
     }
 
@@ -3046,9 +3094,20 @@ impl SegmentManager {
         self.metadata_expiry.read().deadline_for(entity_id)
     }
 
-    /// Number of entities carrying a valid absolute or relative TTL deadline.
+    /// Number of live entities currently scheduled for TTL sweeping.
     pub fn scheduled_metadata_expiry_count(&self) -> usize {
         self.metadata_expiry.scheduled_count()
+    }
+
+    /// Lock-free check indicating whether this collection has ANY live scheduled
+    /// TTL expiry OR retains historical swept/MVCC-deleted TTL versions that may
+    /// still be visible to open snapshots (`B-95`).
+    ///
+    /// Read/count/projection/cluster fast-path shortcuts MUST gate on this
+    /// method rather than `scheduled_metadata_expiry_count() == 0`.
+    #[inline]
+    pub fn has_any_metadata_expiry_versions(&self) -> bool {
+        self.metadata_expiry.has_any_or_historical()
     }
 
     pub fn metadata_expiry_entries(&self) -> Vec<(u64, EntityId)> {
@@ -3088,10 +3147,16 @@ impl SegmentManager {
     /// Rebuild the volatile deadline projection while recovery is already
     /// decoding a persisted record. This does not materialize the entity.
     pub fn restore_metadata_expiry(&self, entity: &UnifiedEntity, metadata: Option<&Metadata>) {
-        let deadline_ms = (entity.xmax == 0)
-            .then(|| metadata.and_then(|value| metadata_expiry_deadline_ms(entity, value)))
-            .flatten();
-        self.metadata_expiry.write().replace(entity.id, deadline_ms);
+        let raw_deadline_ms = metadata.and_then(|value| metadata_expiry_deadline_ms(entity, value));
+        let mut expiry = self.metadata_expiry.write();
+        if entity.xmax == 0 {
+            expiry.replace(entity.id, raw_deadline_ms);
+        } else {
+            if raw_deadline_ms.is_some() {
+                expiry.mark_historical_retained();
+            }
+            expiry.replace(entity.id, None);
+        }
     }
 
     /// Check if growing segment should be sealed
@@ -6528,6 +6593,41 @@ mod tests {
             manager.metadata_expiry_deadline(EntityId::new(3)),
             Some(1_030)
         );
+    }
+
+    #[test]
+    fn b95_tracked_metadata_expiry_retains_historical_flag_on_unschedule_and_dead_restore() {
+        let manager = SegmentManager::new("b95_ttl_unit");
+        assert!(!manager.has_any_metadata_expiry_versions());
+        assert_eq!(manager.scheduled_metadata_expiry_count(), 0);
+
+        let mut entity = UnifiedEntity::table_row(EntityId::new(1), "b95_ttl_unit", 1, vec![]);
+        let mut meta = Metadata::new();
+        meta.set("_expires_at", MetadataValue::Int(1_000));
+        manager.insert(entity.clone()).expect("insert entity");
+        manager
+            .set_metadata(entity.id, meta.clone())
+            .expect("set expiry metadata");
+        assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
+        assert!(manager.has_any_metadata_expiry_versions());
+
+        // Sweeper unschedules the expired row: live scheduled count drops to 0 so
+        // it is never re-swept, while `has_any_metadata_expiry_versions()` stays
+        // true so open snapshots cannot short-circuit TTL checks.
+        manager.remove_metadata_expiry_batch(&[EntityId::new(1)]);
+        assert_eq!(manager.scheduled_metadata_expiry_count(), 0);
+        assert!(manager.has_any_metadata_expiry_versions());
+        assert!(manager.expired_metadata_ids(2_000, 16).is_empty());
+
+        // Cold recovery of a dead (`xmax != 0`) row carrying a TTL deadline also
+        // keeps `scheduled_metadata_expiry_count == 0` while marking
+        // `has_any_metadata_expiry_versions() == true`.
+        let reopened = SegmentManager::new("b95_ttl_reopen");
+        assert!(!reopened.has_any_metadata_expiry_versions());
+        entity.xmax = 34;
+        reopened.restore_metadata_expiry(&entity, Some(&meta));
+        assert_eq!(reopened.scheduled_metadata_expiry_count(), 0);
+        assert!(reopened.has_any_metadata_expiry_versions());
     }
 
     #[test]

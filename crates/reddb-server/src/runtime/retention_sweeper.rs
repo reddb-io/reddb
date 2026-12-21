@@ -1059,6 +1059,360 @@ mod tests {
     }
 
     #[test]
+    fn b95_table_and_hypertable_snapshot_never_resurrects_swept_ttl_across_resident_paged_overlay()
+    {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use reddb_types::Value;
+
+        #[derive(Clone, Copy, Debug)]
+        enum StorageLayout {
+            Resident,
+            Paged,
+            PagedOverlay,
+        }
+
+        let single_int = |rt: &RedDBRuntime, sql: &str, col: &str| -> i64 {
+            let res = rt
+                .execute_query(sql)
+                .unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+            match res.result.records.first().and_then(|r| r.get(col)) {
+                Some(Value::Integer(n)) => *n,
+                Some(Value::BigInt(n)) => *n,
+                Some(Value::UnsignedInteger(n)) => *n as i64,
+                other => panic!("unexpected `{col}` for `{sql}`: {other:?}"),
+            }
+        };
+
+        for is_hypertable in [false, true] {
+            for layout in [
+                StorageLayout::Resident,
+                StorageLayout::Paged,
+                StorageLayout::PagedOverlay,
+            ] {
+                for begin_sql in ["BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let path = dir.path().join("b95_ttl.rdb");
+                    let opts = match layout {
+                        StorageLayout::Resident => crate::api::RedDBOptions::persistent(&path)
+                            .with_bounded_disk_residency(false),
+                        StorageLayout::Paged | StorageLayout::PagedOverlay => {
+                            crate::api::RedDBOptions::persistent(&path)
+                                .with_bounded_disk_residency(true)
+                        }
+                    };
+                    let mut rt = RedDBRuntime::with_options(opts).expect("open rt");
+                    drop(rt.background_tasks.take());
+                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                        .expect("disable cache");
+
+                    let coll = "b95_items";
+                    if is_hypertable {
+                        rt.execute_query(&format!(
+                            "CREATE HYPERTABLE {coll} TIME_COLUMN ts CHUNK_INTERVAL '10s'"
+                        ))
+                        .expect("create hypertable");
+                    } else {
+                        rt.execute_query(&format!(
+                            "CREATE TABLE {coll} (id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, grp INTEGER NOT NULL, val INTEGER NOT NULL)"
+                        ))
+                        .expect("create table");
+                    }
+
+                    // Seed 4,096 live rows (val = 0..4095) in chunks so resident,
+                    // paged B-tree leaves, and paged+overlay paths are all exercised.
+                    for chunk in 0..16i64 {
+                        let base = chunk * 256;
+                        let vals: Vec<String> = (0..256i64)
+                            .map(|off| {
+                                let id = base + off;
+                                let ts = 1_700_000_000_000_000_000i64 + id * 1_000_000;
+                                format!("({id}, {ts}, {}, {id})", id % 8)
+                            })
+                            .collect();
+                        rt.execute_query(&format!(
+                            "INSERT INTO {coll} (id, ts, grp, val) VALUES {}",
+                            vals.join(",")
+                        ))
+                        .expect("insert live batch");
+                    }
+
+                    // For PagedOverlay: checkpoint the 4,096 base rows first, then
+                    // insert the expired sentinel into the dirty resident overlay.
+                    if matches!(layout, StorageLayout::PagedOverlay) {
+                        rt.checkpoint().expect("checkpoint base before overlay");
+                    }
+
+                    // Insert 1 already-expired sentinel row (val = 999999, WITH EXPIRES AT 1000).
+                    rt.execute_query(&format!(
+                        "INSERT INTO {coll} (id, ts, grp, val) VALUES (999999, 1700000099999000000, 0, 999999) WITH EXPIRES AT 1000"
+                    ))
+                    .expect("insert expired sentinel");
+
+                    // For pure Paged: checkpoint AFTER inserting the expired sentinel so
+                    // the sentinel itself lives on a cold paged B-tree leaf.
+                    if matches!(layout, StorageLayout::Paged) {
+                        rt.checkpoint().expect("checkpoint paged with sentinel");
+                    }
+
+                    let check_snapshot_reads = |phase: &str| {
+                        // 1. GROUP BY SUM(cnt) == 4096 and MAX(val) == 4095 (NEVER 999999!)
+                        let gb = rt
+                            .execute_query(&format!(
+                                "SELECT grp, COUNT(*) AS n, MAX(val) AS mx FROM {coll} GROUP BY grp ORDER BY grp ASC"
+                            ))
+                            .expect("group by");
+                        let mut total_n = 0i64;
+                        let mut global_mx = i64::MIN;
+                        for rec in &gb.result.records {
+                            let n = match rec.get("n") {
+                                Some(Value::Integer(v)) => *v,
+                                other => panic!("{phase} unexpected n={other:?}"),
+                            };
+                            let mx = match rec.get("mx") {
+                                Some(Value::Integer(v)) => *v,
+                                other => panic!("{phase} unexpected mx={other:?}"),
+                            };
+                            total_n += n;
+                            global_mx = global_mx.max(mx);
+                        }
+                        assert_eq!(
+                            total_n, 4_096,
+                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` GROUP BY count resurrected sentinel"
+                        );
+                        assert_eq!(
+                            global_mx, 4_095,
+                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` GROUP BY max resurrected 999999"
+                        );
+
+                        // 2. Top-10 ORDER BY val DESC LIMIT 10 starts at 4095 (NEVER 999999!)
+                        let top10 = rt
+                            .execute_query(&format!(
+                                "SELECT val FROM {coll} ORDER BY val DESC LIMIT 10"
+                            ))
+                            .expect("top 10");
+                        assert_eq!(top10.result.records.len(), 10);
+                        assert_eq!(
+                            top10.result.records[0].get("val"),
+                            Some(&Value::Integer(4_095)),
+                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` Top-10 resurrected sentinel"
+                        );
+
+                        // 3. Sentinel point SELECT is strictly empty
+                        let sent = rt
+                            .execute_query(&format!("SELECT id, val FROM {coll} WHERE id = 999999"))
+                            .expect("sentinel select");
+                        assert!(
+                            sent.result.records.is_empty(),
+                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` sentinel SELECT resurrected row"
+                        );
+
+                        // 4. COUNT(*) == 4096
+                        assert_eq!(
+                            single_int(&rt, &format!("SELECT COUNT(*) AS n FROM {coll}"), "n"),
+                            4_096,
+                            "{phase} is_ht={is_hypertable} layout={layout:?} tx=`{begin_sql}` COUNT(*) resurrected sentinel"
+                        );
+                    };
+
+                    // Session A opens snapshot BEFORE sweep.
+                    set_current_connection_id(101);
+                    rt.execute_query(begin_sql).expect("begin session A");
+                    check_snapshot_reads("pre-sweep");
+
+                    // Session B sweeps the expired sentinel (drops scheduled_metadata_expiry_count 1 -> 0).
+                    set_current_connection_id(202);
+                    let swept1 = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000);
+                    assert_eq!(swept1, 1, "first sweep must sweep the 1 expired sentinel");
+                    let mgr = rt
+                        .db()
+                        .store()
+                        .get_collection(coll)
+                        .expect("collection manager");
+                    assert_eq!(
+                        mgr.scheduled_metadata_expiry_count(),
+                        0,
+                        "swept row must leave live sweep schedule"
+                    );
+                    assert!(
+                        mgr.has_any_metadata_expiry_versions(),
+                        "historical TTL guard must remain armed after sweep"
+                    );
+                    // Negative control: second sweep MUST NOT re-sweep the same row!
+                    let swept2 = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000);
+                    assert_eq!(
+                        swept2, 0,
+                        "sweeper must NOT re-sweep already-swept row twice"
+                    );
+
+                    // Session A re-reads inside the EXACT SAME snapshot: ZERO resurrection!
+                    set_current_connection_id(101);
+                    check_snapshot_reads("post-sweep-same-snapshot");
+                    rt.execute_query("COMMIT").expect("commit session A");
+                    clear_current_connection_id();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b95_cold_reopen_retains_historical_ttl_guard_and_kv_list_snapshot_parity() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b95_reopen_kv.rdb");
+        let opts = crate::api::RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
+
+        {
+            let mut rt = RedDBRuntime::with_options(opts.clone()).expect("open rt");
+            drop(rt.background_tasks.take());
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query("CREATE KV b95_kv").expect("create kv");
+            rt.execute_query("KV PUT b95_kv.live = 'ok'")
+                .expect("put live");
+            rt.execute_query("KV PUT b95_kv.expired = 'ghost' EXPIRE 1ms")
+                .expect("put expired");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+
+            // Session A starts snapshot before sweep; KV LIST must hide `expired`.
+            set_current_connection_id(301);
+            rt.execute_query("BEGIN").expect("begin kv session A");
+            let pre = rt.execute_query("KV LIST b95_kv").expect("kv list pre");
+            assert_eq!(pre.result.records.len(), 1);
+
+            // Session B sweeps expired KV key (`scheduled_metadata_expiry_count` 1 -> 0).
+            set_current_connection_id(302);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 10_000;
+            let swept = rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, now_ms);
+            assert_eq!(swept, 1, "sweep must remove expired kv row");
+            assert_eq!(
+                rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, now_ms),
+                0,
+                "sweeper must not re-sweep kv row"
+            );
+
+            // Session A re-reads KV LIST inside the SAME snapshot: `expired` MUST NOT resurrect!
+            set_current_connection_id(301);
+            let post = rt.execute_query("KV LIST b95_kv").expect("kv list post");
+            assert_eq!(
+                post.result.records.len(),
+                1,
+                "KV LIST inside open snapshot must not resurrect swept TTL key"
+            );
+            rt.execute_query("COMMIT").expect("commit kv session A");
+            clear_current_connection_id();
+
+            // Persist a paged table with 256 live rows + 1 unswept expired TTL row,
+            // checkpoint, cold reopen, and verify post-reopen REPEATABLE READ + sweep
+            // never resurrects the sentinel.
+            rt.execute_query("CREATE TABLE b95_reopen_tbl (id INTEGER PRIMARY KEY, val INTEGER)")
+                .expect("create reopen tbl");
+            let mut batch = String::from("INSERT INTO b95_reopen_tbl (id, val) VALUES ");
+            for i in 1..=256 {
+                if i > 1 {
+                    batch.push_str(", ");
+                }
+                batch.push_str(&format!("({i}, {i})"));
+            }
+            rt.execute_query(&batch).expect("seed reopen live rows");
+            rt.execute_query(
+                "INSERT INTO b95_reopen_tbl (id, val) VALUES (999999, 999999) WITH EXPIRES AT 1000",
+            )
+            .expect("insert expired sentinel row");
+            rt.checkpoint().expect("checkpoint paged table");
+        }
+
+        let mut reopened = RedDBRuntime::with_options(opts).expect("cold paged reopen");
+        drop(reopened.background_tasks.take());
+        reopened
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache after reopen");
+        let mgr = reopened
+            .db()
+            .store()
+            .get_collection("b95_reopen_tbl")
+            .expect("reopened paged table");
+        assert_eq!(mgr.scheduled_metadata_expiry_count(), 1);
+        assert!(mgr.has_any_metadata_expiry_versions());
+
+        set_current_connection_id(303);
+        reopened
+            .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .expect("begin post-reopen repeatable read");
+        assert_eq!(row_count(&reopened, "b95_reopen_tbl"), 256);
+        let pre_sentinel = reopened
+            .execute_query("SELECT id FROM b95_reopen_tbl WHERE val = 999999")
+            .expect("pre sentinel");
+        assert!(pre_sentinel.result.records.is_empty());
+
+        set_current_connection_id(304);
+        assert_eq!(
+            reopened.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000),
+            1
+        );
+        assert_eq!(
+            reopened.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000),
+            0
+        );
+        assert_eq!(mgr.scheduled_metadata_expiry_count(), 0);
+        assert!(
+            mgr.has_any_metadata_expiry_versions(),
+            "post-reopen sweep must retain historical TTL guard"
+        );
+
+        set_current_connection_id(303);
+        assert_eq!(row_count(&reopened, "b95_reopen_tbl"), 256);
+        let post_sentinel = reopened
+            .execute_query("SELECT id FROM b95_reopen_tbl WHERE val = 999999")
+            .expect("post sentinel");
+        assert!(
+            post_sentinel.result.records.is_empty(),
+            "cold-reopened REPEATABLE READ snapshot must not resurrect swept TTL sentinel"
+        );
+        reopened
+            .execute_query("COMMIT")
+            .expect("commit post-reopen");
+        clear_current_connection_id();
+        drop(reopened);
+
+        // Resident snapshot cold reopen with an already-swept (`xmax != 0`) TTL row must
+        // also preserve `has_any_metadata_expiry_versions() == true` while `scheduled == 0`.
+        let resident_path = dir.path().join("b95_reopen_resident.rdb");
+        let resident_opts =
+            crate::api::RedDBOptions::persistent(&resident_path).with_bounded_disk_residency(false);
+        {
+            let mut rt = RedDBRuntime::with_options(resident_opts.clone()).expect("open resident");
+            drop(rt.background_tasks.take());
+            rt.execute_query("CREATE TABLE b95_res_tbl (id INTEGER PRIMARY KEY)")
+                .expect("create res tbl");
+            rt.execute_query("INSERT INTO b95_res_tbl (id) VALUES (1) WITH EXPIRES AT 1000")
+                .expect("insert res expired");
+            assert_eq!(
+                rt.sweep_individual_ttl_tick_at(DEFAULT_SWEEPER_BATCH, 1_000),
+                1
+            );
+            rt.checkpoint().expect("checkpoint resident swept row");
+        }
+        let resident_reopened =
+            RedDBRuntime::with_options(resident_opts).expect("cold resident reopen");
+        let res_mgr = resident_reopened
+            .db()
+            .store()
+            .get_collection("b95_res_tbl")
+            .expect("reopened resident table");
+        assert_eq!(res_mgr.scheduled_metadata_expiry_count(), 0);
+        assert!(
+            res_mgr.has_any_metadata_expiry_versions(),
+            "resident cold reopen with persisted dead TTL row must retain historical TTL guard"
+        );
+        assert_eq!(row_count(&resident_reopened, "b95_res_tbl"), 0);
+    }
+
+    #[test]
     fn forget_removes_bookkeeping() {
         let mut state = RetentionSweeperState::new();
         state.record_tick("events", 10, 0, 1);

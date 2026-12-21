@@ -10687,7 +10687,7 @@ impl LiveClusterCoordinator {
         let Some(coll) = store.get_collection(coll_name) else {
             return BloomShadowProposal::ProposedPrunable;
         };
-        if coll.scheduled_metadata_expiry_count() > 0 {
+        if coll.has_any_metadata_expiry_versions() {
             return BloomShadowProposal::UncertainInclude;
         }
         let col_lc = eq_col.to_ascii_lowercase();
@@ -10922,7 +10922,7 @@ impl LiveClusterCoordinator {
         let Some(coll) = store.get_collection(coll_id.as_str()) else {
             return Ok(Some(BTreeMap::new()));
         };
-        if coll.scheduled_metadata_expiry_count() > 0 {
+        if coll.has_any_metadata_expiry_versions() {
             return Ok(None);
         }
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
@@ -11265,7 +11265,7 @@ impl LiveClusterCoordinator {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(Some(BTreeMap::new()));
         };
-        if coll.scheduled_metadata_expiry_count() > 0 {
+        if coll.has_any_metadata_expiry_versions() {
             return Ok(None);
         }
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;
@@ -11522,7 +11522,7 @@ impl LiveClusterCoordinator {
                 return Ok(0);
             }
             if shard_col != DOCUMENT_SHARD_COLUMN
-                && coll.scheduled_metadata_expiry_count() == 0
+                && !coll.has_any_metadata_expiry_versions()
                 && self.can_use_direct_storage_scan(runtime, coll_id, None)
             {
                 let mut count = 0u64;
@@ -11671,7 +11671,7 @@ impl LiveClusterCoordinator {
         let Some(coll) = store.get_collection(coll_id.as_str()) else {
             return Ok(Some(0));
         };
-        if coll.scheduled_metadata_expiry_count() > 0 {
+        if coll.has_any_metadata_expiry_versions() {
             return Ok(None);
         }
         let (snapshot_ctx, _retention) = runtime.native_read_snapshot()?;

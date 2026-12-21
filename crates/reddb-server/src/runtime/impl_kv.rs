@@ -1539,7 +1539,7 @@ impl<'a> KvAtomicOps<'a> {
                 (snapshot, Some(retention))
             };
         let has_scheduled_expiry = !manager.metadata_expiry_projection_ready()
-            || manager.scheduled_metadata_expiry_count() > 0;
+            || manager.has_any_metadata_expiry_versions();
         let now_ms = current_unix_ms_u64();
         let budget_active = super::function_budget::active();
         if budget_active {
