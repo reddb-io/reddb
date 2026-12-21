@@ -679,6 +679,9 @@ pub struct GrowingSegment {
     /// Count of tombstoned entities that are still resident.
     dead_resident_count: usize,
 
+    /// Monotonic maximum `(xmin, xmax)` observed across all entities stored or
+    /// stamped in this segment. Enables O(1) resident XID floor recovery (`B-72c`).
+    max_observed_xid: u64,
     /// Epoch counter for lock-free reads of `flat_entities`.
     ///
     /// Updated with `Release` ordering after every flat-mode insert so that
@@ -999,8 +1002,20 @@ impl GrowingSegment {
             memory_bytes: AtomicU64::new(0),
             dead_entity_bytes: 0,
             dead_resident_count: 0,
+            max_observed_xid: 0,
             published_flat_len: AtomicUsize::new(0),
         }
+    }
+
+    /// Monotonic upper bound of `(xmin, xmax)` across all entities in this segment.
+    #[inline]
+    pub fn max_observed_xid(&self) -> u64 {
+        self.max_observed_xid
+    }
+
+    #[inline]
+    fn observe_entity_xid(&mut self, entity: &UnifiedEntity) {
+        self.max_observed_xid = self.max_observed_xid.max(entity.xmin).max(entity.xmax);
     }
 
     pub(super) fn sequence_id_next(&self) -> u64 {
@@ -1220,6 +1235,7 @@ impl GrowingSegment {
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
         let old = self.update_existing_entity_in_place(entity)?;
+        self.observe_entity_xid(entity);
         self.reindex_for_update(&old, entity, Some(modified_columns));
         self.update_col_zones_from_entity(entity);
         if let Some(metadata) = metadata {
@@ -1235,6 +1251,7 @@ impl GrowingSegment {
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
         let old = self.update_existing_entity_in_place(entity)?;
+        self.observe_entity_xid(entity);
         self.reindex_for_update(&old, entity, None);
         self.update_col_zones_from_entity(entity);
         if let Some(metadata) = metadata {
@@ -1304,6 +1321,7 @@ impl GrowingSegment {
             self.row_count.add(slot);
         }
         let postimage = slot.clone();
+        self.max_observed_xid = self.max_observed_xid.max(stamp);
         if let Some(idx) = flat_idx {
             if let Some(hdr) = self.flat_headers.get_mut(idx) {
                 hdr.xmax = updated_xmax;
@@ -1348,6 +1366,7 @@ impl GrowingSegment {
             self.row_count.rows -= u64::from(old_included);
             self.row_count.add(slot);
         }
+        self.max_observed_xid = self.max_observed_xid.max(stamp);
         if let Some(idx) = flat_idx {
             if let Some(hdr) = self.flat_headers.get_mut(idx) {
                 hdr.xmax = updated_xmax;
@@ -1691,6 +1710,367 @@ impl GrowingSegment {
         Ok(id)
     }
 
+    /// Bulk private snapshot adoption (`B-72c`): adopts a collection chunk under
+    /// one exclusive lock, populating contiguous ascending ID runs directly into
+    /// `flat_entities` + `flat_headers` (and falling back to pre-reserved
+    /// `HashMap` storage for arbitrary/fragmented ID orders) while accumulating
+    /// columnar zone summaries with zero per-cell `String` allocations.
+    pub(crate) fn adopt_snapshot_batch(
+        &mut self,
+        entities: Vec<UnifiedEntity>,
+        metadatas: Vec<(EntityId, Metadata)>,
+    ) {
+        if entities.is_empty() {
+            return;
+        }
+        let n = entities.len();
+        let has_deleted = !self.deleted.is_empty();
+        let fresh_segment =
+            self.flat_entities.is_empty() && self.entities.is_empty() && !has_deleted;
+
+        // Detect homogeneous primary schema from the first positional row so we
+        // can skip linear schema scans (`"key"`, `"kind"`, `"__moderation_status"`)
+        // on every row that shares that schema via `Arc::ptr_eq`.
+        let primary_schema = match &entities[0].data {
+            EntityData::Row(row) if row.named.is_none() => row.schema.clone(),
+            _ => None,
+        };
+        let primary_has_key_or_kind = primary_schema
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|c| c == "key" || c == "kind"));
+        let primary_has_moderation = primary_schema.as_ref().is_some_and(|s| {
+            s.iter()
+                .any(|c| c == super::visibility::MODERATION_STATUS_FIELD)
+        });
+        let can_skip_key_lookup_on_primary = fresh_segment && !primary_has_key_or_kind;
+        let can_skip_moderation_on_primary = !primary_has_moderation;
+
+        if !self.track_checkpoint_mutations {
+            self.checkpoint_revision = self
+                .checkpoint_revision
+                .checked_add(n as u64)
+                .expect("segment mutation counter must not overflow");
+            self.checkpoint_mutation_floor = self.checkpoint_revision;
+        } else if n > CHECKPOINT_MUTATIONS_MAX {
+            let new_rev = self
+                .checkpoint_revision
+                .checked_add(n as u64)
+                .expect("segment mutation counter must not overflow");
+            let keep_start = n - CHECKPOINT_MUTATIONS_MAX;
+            let floor_rev = new_rev - CHECKPOINT_MUTATIONS_MAX as u64;
+            self.checkpoint_revision = new_rev;
+            self.checkpoint_mutation_floor = self.checkpoint_mutation_floor.max(floor_rev);
+            self.checkpoint_mutations.clear();
+            self.checkpoint_latest_mutations.clear();
+            self.checkpoint_mutations.reserve(CHECKPOINT_MUTATIONS_MAX);
+            self.checkpoint_latest_mutations
+                .reserve(CHECKPOINT_MUTATIONS_MAX);
+            for (offset, entity) in entities[keep_start..].iter().enumerate() {
+                let rev = floor_rev + offset as u64 + 1;
+                self.checkpoint_latest_mutations.insert(entity.id, rev);
+                self.checkpoint_mutations.push_back((rev, entity.id));
+            }
+        } else {
+            for entity in &entities {
+                self.mark_checkpoint_entity_dirty(entity.id);
+            }
+        }
+
+        let indexes = self.unique_key_lookup.get_mut();
+        if !indexes.is_empty() {
+            for index in indexes.iter_mut() {
+                for entity in &entities {
+                    index.insert(entity);
+                }
+            }
+            self.unique_key_lookup_bytes.store(
+                indexes
+                    .iter()
+                    .map(|index| index.memory_bytes() as u64)
+                    .sum(),
+                Ordering::Relaxed,
+            );
+        }
+
+        let mut indexed = 0usize;
+        for run in
+            entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
+        {
+            let kind = run[0].kind.storage_type();
+            self.observe_graph_kind(&run[0].kind);
+            if matches!(
+                run[0].kind,
+                EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
+            ) {
+                if let Some(index) = self.graph_read_index.get_mut() {
+                    for entity in run {
+                        index.insert(entity);
+                    }
+                    self.graph_read_index_bytes
+                        .store(index.memory_bytes(), Ordering::Relaxed);
+                }
+            }
+            self.record_kind_batch(kind, run, &entities[..indexed]);
+            indexed += run.len();
+        }
+
+        // Check whether a fresh segment can adopt the batch straight into flat
+        // SoA storage (single contiguous run or <= FLAT_ID_RUNS_MAX sorted runs).
+        let can_adopt_flat = fresh_segment && {
+            let mut prev = entities[0].id.raw();
+            let mut gaps = 0usize;
+            let mut ascending = true;
+            for entity in &entities[1..] {
+                let cur = entity.id.raw();
+                if cur <= prev {
+                    ascending = false;
+                    break;
+                }
+                if cur != prev.wrapping_add(1) {
+                    gaps += 1;
+                    if gaps > FLAT_ID_RUNS_MAX {
+                        ascending = false;
+                        break;
+                    }
+                }
+                prev = cur;
+            }
+            ascending
+        };
+
+        let mut columnar_zones: Vec<Option<ColZone>> = primary_schema
+            .as_ref()
+            .map_or_else(Vec::new, |s| vec![None; s.len()]);
+        let mut columnar_schema: Option<std::sync::Arc<Vec<String>>> = primary_schema;
+        let mut named_zones: HashMap<String, ColZone> = HashMap::new();
+        let mut batch_bytes = 0usize;
+        let mut max_seq = 0u64;
+        let mut max_xid = self.max_observed_xid;
+
+        let mut accumulate_entity_meta =
+            |entity: &UnifiedEntity,
+             row_count: &mut RowCount,
+             key_lookup: &mut Option<SegmentKeyLookup>,
+             cross_fwd: &mut HashMap<EntityId, Vec<(EntityId, RefType)>>,
+             cross_rev: &mut HashMap<EntityId, Vec<(EntityId, RefType)>>| {
+                max_seq = max_seq.max(entity.sequence_id);
+                max_xid = max_xid.max(entity.xmin).max(entity.xmax);
+                batch_bytes += Self::estimate_entity_size(entity);
+                for cross_ref in entity.cross_refs() {
+                    cross_fwd
+                        .entry(cross_ref.source)
+                        .or_default()
+                        .push((cross_ref.target, cross_ref.ref_type));
+                    cross_rev
+                        .entry(cross_ref.target)
+                        .or_default()
+                        .push((cross_ref.source, cross_ref.ref_type));
+                }
+                let mut matches_primary = false;
+                if let EntityData::Row(row) = &entity.data {
+                    if row.named.is_none() && !row.columns.is_empty() {
+                        if let Some(ref schema) = row.schema {
+                            if columnar_schema.is_none() {
+                                columnar_zones = vec![None; row.columns.len()];
+                                columnar_schema = Some(std::sync::Arc::clone(schema));
+                            }
+                            if columnar_schema
+                                .as_ref()
+                                .is_some_and(|primary| std::sync::Arc::ptr_eq(primary, schema))
+                                && row.columns.len() == columnar_zones.len()
+                            {
+                                matches_primary = true;
+                                for (ci, val) in row.columns.iter().enumerate() {
+                                    if !matches!(val, Value::Null) {
+                                        match &mut columnar_zones[ci] {
+                                            Some(zone) => zone.update(val),
+                                            None => {
+                                                columnar_zones[ci] = Some(ColZone::new(val.clone()))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !matches_primary {
+                        for (col, val) in row.iter_fields() {
+                            if !matches!(val, Value::Null) {
+                                if let Some(zone) = named_zones.get_mut(col) {
+                                    zone.update(val);
+                                } else {
+                                    named_zones.insert(col.to_owned(), ColZone::new(val.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches_primary && can_skip_moderation_on_primary {
+                    if !row_count.unavailable {
+                        if !matches!(entity.kind, EntityKind::TableRow { .. })
+                            || entity.branch_version().is_some()
+                        {
+                            row_count.unavailable = true;
+                        } else {
+                            row_count.rows += u64::from(entity.xmax == 0);
+                            for xid in [entity.xmin, entity.xmax] {
+                                if xid != 0 {
+                                    row_count.min_xid =
+                                        Some(row_count.min_xid.map_or(xid, |min| min.min(xid)));
+                                    row_count.max_xid = row_count.max_xid.max(xid);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    row_count.add(entity);
+                }
+                if !(matches_primary && can_skip_key_lookup_on_primary) {
+                    if let Some(index) = key_lookup.as_mut() {
+                        index.insert(entity);
+                    }
+                }
+            };
+
+        if can_adopt_flat {
+            self.use_flat = true;
+            self.base_entity_id = entities[0].id.raw();
+            self.flat_main_len = 0;
+            self.flat_runs.clear();
+            self.flat_tail_run_idx = None;
+            self.flat_entities.reserve_exact(n);
+            self.flat_headers.reserve_exact(n);
+
+            let mut cur_run_base = entities[0].id.raw();
+            let mut cur_run_offset = 0usize;
+            let mut cur_run_len = 0usize;
+            let mut in_main = true;
+
+            for entity in entities {
+                let raw = entity.id.raw();
+                if cur_run_len > 0 && raw != cur_run_base.wrapping_add(cur_run_len as u64) {
+                    if in_main {
+                        self.flat_main_len = cur_run_len;
+                        in_main = false;
+                    } else {
+                        self.flat_runs.push(FlatIdRun {
+                            base_entity_id: cur_run_base,
+                            flat_offset: cur_run_offset,
+                            len: cur_run_len,
+                        });
+                    }
+                    cur_run_base = raw;
+                    cur_run_offset = self.flat_entities.len();
+                    cur_run_len = 0;
+                }
+                accumulate_entity_meta(
+                    &entity,
+                    &mut self.row_count,
+                    &mut self.key_lookup,
+                    &mut self.cross_ref_forward,
+                    &mut self.cross_ref_reverse,
+                );
+                self.flat_headers.push(FlatRowHeader::from_entity(&entity));
+                self.flat_entities.push(entity);
+                cur_run_len += 1;
+            }
+            if in_main {
+                self.flat_main_len = cur_run_len;
+            } else {
+                self.flat_runs.push(FlatIdRun {
+                    base_entity_id: cur_run_base,
+                    flat_offset: cur_run_offset,
+                    len: cur_run_len,
+                });
+                self.flat_tail_run_idx = Some(self.flat_runs.len() - 1);
+            }
+            self.published_flat_len
+                .store(self.flat_entities.len(), Ordering::Release);
+        } else {
+            self.entities.reserve(n);
+            self.hash_scan_ids.reserve(n);
+            for entity in entities {
+                let id = entity.id;
+                if (has_deleted && self.deleted.contains_key(&id)) || self.flat_index(id).is_some()
+                {
+                    self.row_count.unavailable = true;
+                }
+                accumulate_entity_meta(
+                    &entity,
+                    &mut self.row_count,
+                    &mut self.key_lookup,
+                    &mut self.cross_ref_forward,
+                    &mut self.cross_ref_reverse,
+                );
+                self.hash_scan_ids.push(id);
+                if let Some(old) = self.entities.insert(id, entity) {
+                    self.row_count.remove(&old);
+                }
+            }
+        }
+
+        self.max_observed_xid = max_xid;
+        let next_seq = max_seq.saturating_add(1);
+        if self.sequence.load(Ordering::Relaxed) < next_seq {
+            self.sequence.store(next_seq, Ordering::Relaxed);
+        }
+
+        if !columnar_zones.is_empty() {
+            let schema = columnar_schema.as_ref();
+            for (ci, maybe_zone) in columnar_zones.into_iter().enumerate() {
+                let Some(batch_zone) = maybe_zone else {
+                    continue;
+                };
+                let Some(col_name) = schema.and_then(|s| s.get(ci)) else {
+                    continue;
+                };
+                let previous = self
+                    .col_zones
+                    .get(col_name)
+                    .map_or(0, ColZone::payload_bytes);
+                let zone = self
+                    .col_zones
+                    .entry(col_name.clone())
+                    .and_modify(|z| {
+                        z.update(&batch_zone.min);
+                        z.update(&batch_zone.max);
+                    })
+                    .or_insert(batch_zone);
+                self.zone_payload_bytes = self
+                    .zone_payload_bytes
+                    .saturating_sub(previous)
+                    .saturating_add(zone.payload_bytes());
+            }
+        }
+        for (col_name, batch_zone) in named_zones {
+            let previous = self
+                .col_zones
+                .get(&col_name)
+                .map_or(0, ColZone::payload_bytes);
+            let zone = self
+                .col_zones
+                .entry(col_name)
+                .and_modify(|z| {
+                    z.update(&batch_zone.min);
+                    z.update(&batch_zone.max);
+                })
+                .or_insert(batch_zone);
+            self.zone_payload_bytes = self
+                .zone_payload_bytes
+                .saturating_sub(previous)
+                .saturating_add(zone.payload_bytes());
+        }
+
+        for (id, metadata) in metadatas {
+            if !metadata.is_empty() {
+                self.metadata.set_all(id, &metadata);
+            }
+        }
+
+        self.add_memory(batch_bytes);
+        self.publish_count();
+    }
+
     /// Take an entity from another segment, preserving its identity.
     ///
     /// Unlike `insert`, this keeps `sequence_id` — the merged segment is the
@@ -1795,22 +2175,18 @@ impl GrowingSegment {
         if matches!(value, Value::Null) {
             return;
         }
-        match self.col_zones.entry(column.to_string()) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let before = entry.get().payload_bytes();
-                entry.get_mut().update(value);
-                self.zone_payload_bytes = self
-                    .zone_payload_bytes
-                    .saturating_sub(before)
-                    .saturating_add(entry.get().payload_bytes());
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let zone = ColZone::new(value.clone());
-                self.zone_payload_bytes =
-                    self.zone_payload_bytes.saturating_add(zone.payload_bytes());
-                entry.insert(zone);
-            }
+        if let Some(zone) = self.col_zones.get_mut(column) {
+            let before = zone.payload_bytes();
+            zone.update(value);
+            self.zone_payload_bytes = self
+                .zone_payload_bytes
+                .saturating_sub(before)
+                .saturating_add(zone.payload_bytes());
+            return;
         }
+        let zone = ColZone::new(value.clone());
+        self.zone_payload_bytes = self.zone_payload_bytes.saturating_add(zone.payload_bytes());
+        self.col_zones.insert(column.to_owned(), zone);
     }
 
     fn update_col_zones_from_entity(&mut self, entity: &UnifiedEntity) {
@@ -1975,6 +2351,7 @@ impl GrowingSegment {
 
     /// Index an entity
     fn index_entity(&mut self, entity: &UnifiedEntity, in_hash_map: bool) {
+        self.observe_entity_xid(entity);
         // Low-level callers can reuse a flat slot or a tombstone. Their ID
         // then hides multiple physical bodies from the ordinary iterator.
         if self.deleted.contains_key(&entity.id) || self.flat_index(entity.id).is_some() {
@@ -2528,6 +2905,7 @@ impl GrowingSegment {
                 self.row_count.unavailable = true;
             }
             self.row_count.add(entity);
+            self.max_observed_xid = self.max_observed_xid.max(entity.xmin).max(entity.xmax);
         }
         // Batch checkpoint dirty-ID tracking: when a bulk batch exceeds
         // `CHECKPOINT_MUTATIONS_MAX`, evicting the excess entries one-by-one

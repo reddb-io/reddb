@@ -563,9 +563,395 @@ pub fn read_entity_binary_with_budget(
     )
 }
 
+#[cfg(feature = "full")]
+const MAX_SNAPSHOT_DECODE_SCHEMAS: usize = 16;
+
+#[cfg(feature = "full")]
+struct CachedInternedRowSchema {
+    ref_names_ptr: *const u8,
+    ref_names_len: usize,
+    wire_offsets: Vec<u32>,
+    dst_slots: Vec<usize>,
+    schema: std::sync::Arc<Vec<String>>,
+}
+
+/// Per-collection decode cache used during private snapshot recovery (`B-72c`).
+///
+/// Reuses one shared `Arc<str>` table name and decodes interned/named row
+/// records directly into columnar `RowData` (avoiding per-row `Box<HashMap>`,
+/// cloned column-name `String`s, and post-load column permutation passes) while
+/// preserving exact `RowData { named }` semantics for `red.*` / `red_*`
+/// internal collections and dynamic/duplicate-key edge cases.
+#[cfg(feature = "full")]
+#[derive(Default)]
+pub(super) struct SnapshotRowDecodeContext {
+    preserve_named_rows: bool,
+    cached_table: Option<(String, std::sync::Arc<str>)>,
+    declared_schema: Option<std::sync::Arc<Vec<String>>>,
+    cached_interned_schemas: Vec<CachedInternedRowSchema>,
+    fallback_named_schemas: Vec<std::sync::Arc<Vec<String>>>,
+}
+
+#[cfg(not(feature = "full"))]
+#[derive(Default)]
+pub(super) struct SnapshotRowDecodeContext;
+
+#[cfg(feature = "full")]
+impl SnapshotRowDecodeContext {
+    pub(super) fn reset_collection(
+        &mut self,
+        canonical_collection: &str,
+        declared_schema: Option<std::sync::Arc<Vec<String>>>,
+    ) {
+        self.preserve_named_rows =
+            canonical_collection.starts_with("red_") || canonical_collection.starts_with("red.");
+        self.cached_table = Some((
+            canonical_collection.to_owned(),
+            std::sync::Arc::<str>::from(canonical_collection),
+        ));
+        self.declared_schema = declared_schema;
+        self.cached_interned_schemas.clear();
+        self.fallback_named_schemas.clear();
+    }
+
+    #[inline]
+    fn table_name_arc(&mut self, canonical: &str) -> std::sync::Arc<str> {
+        if let Some((ref cached_name, ref arc)) = self.cached_table {
+            if cached_name == canonical {
+                return std::sync::Arc::clone(arc);
+            }
+        }
+        let arc: std::sync::Arc<str> = canonical.into();
+        self.cached_table = Some((canonical.to_owned(), std::sync::Arc::clone(&arc)));
+        arc
+    }
+
+    fn resolve_schema_and_dst_slots(
+        &mut self,
+        names: &[&str],
+    ) -> Option<(std::sync::Arc<Vec<String>>, Vec<usize>)> {
+        let count = names.len();
+        if count == 0 {
+            return None;
+        }
+        // Check uniqueness of wire field names so duplicate keys always retain
+        // HashMap last-key-wins semantics.
+        for i in 0..count {
+            for j in (i + 1)..count {
+                if names[i] == names[j] {
+                    return None;
+                }
+            }
+        }
+        if let Some(ref declared) = self.declared_schema {
+            if declared.len() == count {
+                let mut dst_slots = Vec::with_capacity(count);
+                let mut matched = true;
+                for &name in names {
+                    if let Some(slot) = declared.iter().position(|col| col == name) {
+                        dst_slots.push(slot);
+                    } else {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    return Some((std::sync::Arc::clone(declared), dst_slots));
+                }
+            }
+        }
+        for existing in &self.fallback_named_schemas {
+            if existing.len() != count {
+                continue;
+            }
+            let mut dst_slots = Vec::with_capacity(count);
+            let mut matched = true;
+            for &name in names {
+                if let Some(slot) = existing.iter().position(|col| col == name) {
+                    dst_slots.push(slot);
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some((std::sync::Arc::clone(existing), dst_slots));
+            }
+        }
+        if self.fallback_named_schemas.len() >= MAX_SNAPSHOT_DECODE_SCHEMAS {
+            return None;
+        }
+        let mut sorted: Vec<String> = names.iter().map(|&s| s.to_owned()).collect();
+        sorted.sort_unstable();
+        let mut dst_slots = Vec::with_capacity(count);
+        for &name in names {
+            let slot = sorted
+                .binary_search_by(|candidate| candidate.as_str().cmp(name))
+                .ok()?;
+            dst_slots.push(slot);
+        }
+        let schema = std::sync::Arc::new(sorted);
+        self.fallback_named_schemas
+            .push(std::sync::Arc::clone(&schema));
+        Some((schema, dst_slots))
+    }
+
+    fn compact_fallback_named_row(
+        &mut self,
+        mut props: HashMap<String, reddb_types::Value>,
+    ) -> RowData {
+        if self.preserve_named_rows || props.is_empty() {
+            return RowData {
+                columns: Vec::new(),
+                named: Some(Box::new(props)),
+                schema: None,
+            };
+        }
+        let count = props.len();
+        let target_schema = self
+            .declared_schema
+            .as_ref()
+            .filter(|s| s.len() == count && s.iter().all(|col| props.contains_key(col)))
+            .cloned()
+            .or_else(|| {
+                self.fallback_named_schemas
+                    .iter()
+                    .find(|s| s.len() == count && s.iter().all(|col| props.contains_key(col)))
+                    .cloned()
+            })
+            .or_else(|| {
+                if self.fallback_named_schemas.len() >= MAX_SNAPSHOT_DECODE_SCHEMAS {
+                    return None;
+                }
+                let mut names: Vec<String> = props.keys().cloned().collect();
+                names.sort_unstable();
+                let schema = std::sync::Arc::new(names);
+                self.fallback_named_schemas
+                    .push(std::sync::Arc::clone(&schema));
+                Some(schema)
+            });
+        if let Some(schema) = target_schema {
+            let mut columns = Vec::with_capacity(count);
+            for col in schema.iter() {
+                if let Some(value) = props.remove(col) {
+                    columns.push(value);
+                } else {
+                    return RowData {
+                        columns: Vec::new(),
+                        named: Some(Box::new(props)),
+                        schema: None,
+                    };
+                }
+            }
+            return RowData {
+                columns,
+                named: None,
+                schema: Some(schema),
+            };
+        }
+        RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(props)),
+            schema: None,
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+#[inline]
+fn reference_name_at<'a>(ref_names: &'a [u8], offset: u32) -> RdbFileResult<&'a str> {
+    let mut at = offset as usize;
+    let bytes = NativeReader::new(ref_names, &mut at).bytes()?;
+    std::str::from_utf8(bytes).map_err(invalid)
+}
+
+#[cfg(feature = "full")]
+fn read_interned_row_data_with_context(
+    reader: &mut NativeReader<'_, '_>,
+    ctx: &mut SnapshotRowDecodeContext,
+) -> RdbFileResult<RowData> {
+    if ctx.preserve_named_rows {
+        return Ok(RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(read_interned_properties(reader)?)),
+            schema: None,
+        });
+    }
+    let count = reader.count(2)?;
+    if count == 0 {
+        return Ok(RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(HashMap::new())),
+            schema: None,
+        });
+    }
+    let ref_names = reader.reference_names();
+    let ref_ptr = ref_names.as_ptr();
+    let ref_len = ref_names.len();
+    if let Some(cached_idx) = ctx.cached_interned_schemas.iter().position(|entry| {
+        entry.ref_names_ptr == ref_ptr
+            && entry.ref_names_len == ref_len
+            && entry.wire_offsets.len() == count
+    }) {
+        let mut columns = vec![reddb_types::Value::Null; count];
+        for i in 0..count {
+            let offset = reader.variable_u32()?;
+            let cached = &ctx.cached_interned_schemas[cached_idx];
+            if offset == cached.wire_offsets[i] {
+                columns[cached.dst_slots[i]] = reader.value()?;
+            } else {
+                let mut props = HashMap::with_capacity(count);
+                for prev in 0..i {
+                    let dst = cached.dst_slots[prev];
+                    let name = cached.schema[dst].clone();
+                    let val = std::mem::replace(&mut columns[dst], reddb_types::Value::Null);
+                    props.insert(name, val);
+                }
+                let cur_name = reference_name_at(ref_names, offset)?.to_owned();
+                let cur_val = reader.value()?;
+                props.insert(cur_name, cur_val);
+                for _ in (i + 1)..count {
+                    let key = reader.reference_name()?.to_owned();
+                    let val = reader.value()?;
+                    props.insert(key, val);
+                }
+                return Ok(ctx.compact_fallback_named_row(props));
+            }
+        }
+        let schema = std::sync::Arc::clone(&ctx.cached_interned_schemas[cached_idx].schema);
+        return Ok(RowData {
+            columns,
+            named: None,
+            schema: Some(schema),
+        });
+    }
+
+    let mut offsets = Vec::with_capacity(count);
+    let mut names = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        let offset = reader.variable_u32()?;
+        let name = reference_name_at(ref_names, offset)?;
+        let value = reader.value()?;
+        offsets.push(offset);
+        names.push(name);
+        values.push(value);
+    }
+
+    if let Some((schema, dst_slots)) = ctx.resolve_schema_and_dst_slots(&names) {
+        let mut columns = vec![reddb_types::Value::Null; count];
+        for (i, value) in values.into_iter().enumerate() {
+            columns[dst_slots[i]] = value;
+        }
+        if ctx.cached_interned_schemas.len() < MAX_SNAPSHOT_DECODE_SCHEMAS {
+            ctx.cached_interned_schemas.push(CachedInternedRowSchema {
+                ref_names_ptr: ref_ptr,
+                ref_names_len: ref_len,
+                wire_offsets: offsets,
+                dst_slots,
+                schema: std::sync::Arc::clone(&schema),
+            });
+        }
+        return Ok(RowData {
+            columns,
+            named: None,
+            schema: Some(schema),
+        });
+    }
+
+    let mut props = HashMap::with_capacity(count);
+    for (name, value) in names.into_iter().zip(values) {
+        props.insert(name.to_owned(), value);
+    }
+    Ok(RowData {
+        columns: Vec::new(),
+        named: Some(Box::new(props)),
+        schema: None,
+    })
+}
+
+#[cfg(feature = "full")]
+fn read_named_row_data_with_context(
+    reader: &mut NativeReader<'_, '_>,
+    ctx: &mut SnapshotRowDecodeContext,
+) -> RdbFileResult<RowData> {
+    if ctx.preserve_named_rows {
+        return Ok(RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(read_properties(reader)?)),
+            schema: None,
+        });
+    }
+    let count = reader.count(2)?;
+    if count == 0 {
+        return Ok(RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(HashMap::new())),
+            schema: None,
+        });
+    }
+    if let Some(declared) = ctx.declared_schema.as_ref().filter(|s| s.len() == count) {
+        let mut columns = vec![reddb_types::Value::Null; count];
+        let mut filled = vec![false; count];
+        let mut mismatch = None;
+        for i in 0..count {
+            let raw = reader.bytes()?;
+            let name = std::str::from_utf8(raw).map_err(invalid)?;
+            let value = reader.value()?;
+            if let Some(slot) = declared.iter().position(|col| col == name) {
+                if !filled[slot] {
+                    filled[slot] = true;
+                    columns[slot] = value;
+                    continue;
+                }
+            }
+            mismatch = Some((i, name.to_owned(), value));
+            break;
+        }
+        if let Some((i, cur_name, cur_val)) = mismatch {
+            let mut props = HashMap::with_capacity(count);
+            for (slot, was_filled) in filled.into_iter().enumerate() {
+                if was_filled {
+                    let val = std::mem::replace(&mut columns[slot], reddb_types::Value::Null);
+                    props.insert(declared[slot].clone(), val);
+                }
+            }
+            props.insert(cur_name, cur_val);
+            for _ in (i + 1)..count {
+                props.insert(reader.string()?, reader.value()?);
+            }
+            return Ok(ctx.compact_fallback_named_row(props));
+        }
+        return Ok(RowData {
+            columns,
+            named: None,
+            schema: Some(std::sync::Arc::clone(declared)),
+        });
+    }
+    let props = read_properties(reader)?;
+    Ok(ctx.compact_fallback_named_row(props))
+}
+
 pub(super) fn read_entity_from_reader(
     reader: &mut NativeReader<'_, '_>,
     format_version: u32,
+) -> RdbFileResult<UnifiedEntity> {
+    read_entity_from_reader_inner(reader, format_version, None)
+}
+
+#[cfg(feature = "full")]
+pub(super) fn read_entity_from_reader_with_context(
+    reader: &mut NativeReader<'_, '_>,
+    format_version: u32,
+    ctx: &mut SnapshotRowDecodeContext,
+) -> RdbFileResult<UnifiedEntity> {
+    read_entity_from_reader_inner(reader, format_version, Some(ctx))
+}
+
+fn read_entity_from_reader_inner(
+    reader: &mut NativeReader<'_, '_>,
+    format_version: u32,
+    mut snapshot_ctx: Option<&mut SnapshotRowDecodeContext>,
 ) -> RdbFileResult<UnifiedEntity> {
     let id = EntityId::new(reader.variable_u64()?);
     let kind = match reader.byte()? {
@@ -575,8 +961,16 @@ pub(super) fn read_entity_from_reader(
             let name = std::str::from_utf8(bytes).map_err(invalid)?;
             let table = super::system_collection_names::canonical_or_self(name);
             reader.reserve_bytes(table.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
+            #[cfg(feature = "full")]
+            let table_arc = if let Some(ctx) = snapshot_ctx.as_deref_mut() {
+                ctx.table_name_arc(table)
+            } else {
+                table.into()
+            };
+            #[cfg(not(feature = "full"))]
+            let table_arc: std::sync::Arc<str> = table.into();
             EntityKind::TableRow {
-                table: table.into(),
+                table: table_arc,
                 row_id: reader.variable_u64()?,
             }
         }
@@ -614,8 +1008,16 @@ pub(super) fn read_entity_from_reader(
             let name = reader.reference_name()?;
             let table = super::system_collection_names::canonical_or_self(name);
             reader.reserve_bytes(table.len().saturating_add(2 * std::mem::size_of::<usize>()))?;
+            #[cfg(feature = "full")]
+            let table_arc = if let Some(ctx) = snapshot_ctx.as_deref_mut() {
+                ctx.table_name_arc(table)
+            } else {
+                table.into()
+            };
+            #[cfg(not(feature = "full"))]
+            let table_arc: std::sync::Arc<str> = table.into();
             EntityKind::TableRow {
-                table: table.into(),
+                table: table_arc,
                 row_id: reader.variable_u64()?,
             }
         }
@@ -686,16 +1088,48 @@ pub(super) fn read_entity_from_reader(
             max_attempts: 3,
             acked: false,
         })),
-        6 => EntityData::Row(RowData {
-            columns: Vec::new(),
-            named: Some(Box::new(read_properties(reader)?)),
-            schema: None,
-        }),
-        7 => EntityData::Row(RowData {
-            columns: Vec::new(),
-            named: Some(Box::new(read_interned_properties(reader)?)),
-            schema: None,
-        }),
+        6 => {
+            #[cfg(feature = "full")]
+            if let Some(ctx) = snapshot_ctx.as_deref_mut() {
+                EntityData::Row(read_named_row_data_with_context(reader, ctx)?)
+            } else {
+                EntityData::Row(RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(read_properties(reader)?)),
+                    schema: None,
+                })
+            }
+            #[cfg(not(feature = "full"))]
+            {
+                let _ = &mut snapshot_ctx;
+                EntityData::Row(RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(read_properties(reader)?)),
+                    schema: None,
+                })
+            }
+        }
+        7 => {
+            #[cfg(feature = "full")]
+            if let Some(ctx) = snapshot_ctx.as_deref_mut() {
+                EntityData::Row(read_interned_row_data_with_context(reader, ctx)?)
+            } else {
+                EntityData::Row(RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(read_interned_properties(reader)?)),
+                    schema: None,
+                })
+            }
+            #[cfg(not(feature = "full"))]
+            {
+                let _ = &mut snapshot_ctx;
+                EntityData::Row(RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(read_interned_properties(reader)?)),
+                    schema: None,
+                })
+            }
+        }
         8 => EntityData::Node(Box::new(NodeData::with_properties(
             read_interned_properties(reader)?,
         ))),
