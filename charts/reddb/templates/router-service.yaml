@@ -1,0 +1,34 @@
+{{- include "reddb.validateMode" . -}}
+{{- if .Values.router.enabled -}}
+# Stateless Router Client Service — exposes client-facing RedWire & HTTP ONLY
+# with sessionAffinity: None. Internal gRPC (55055) is NEVER exposed here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "reddb.router.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "reddb.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+    reddb.io/service-role: client
+  {{- with .Values.router.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.router.service.type }}
+  sessionAffinity: {{ default "None" .Values.router.service.sessionAffinity }}
+  ports:
+    - name: wire
+      port: {{ .Values.router.service.wirePort }}
+      targetPort: wire
+      protocol: TCP
+      appProtocol: tcp
+    - name: http
+      port: {{ .Values.router.service.httpPort }}
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+  selector:
+    {{- include "reddb.router.selectorLabels" . | nindent 4 }}
+{{- end }}

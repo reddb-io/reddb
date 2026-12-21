@@ -1448,6 +1448,18 @@ impl RemoteRouter {
             match endpoint.query_envelope_or_moved(sql, params).await {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(moved)) => {
+                    // NEVER auto-retry a MOVED redirect whose reason is
+                    // "transaction": replaying a transactional query on another
+                    // node outside its active transaction violates atomicity.
+                    if moved.reason.trim().eq_ignore_ascii_case("transaction") {
+                        return Err(ClientError::new(
+                            ErrorCode::Protocol,
+                            format!(
+                                "MOVED (transaction) is non-retryable (owner {})",
+                                moved.owner_addr
+                            ),
+                        ));
+                    }
                     let next_owner = {
                         let mut state = self.state.lock().await;
                         let updated = state

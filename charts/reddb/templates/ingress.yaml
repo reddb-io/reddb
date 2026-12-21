@@ -2,9 +2,12 @@
 {{- $primarySvc := include "reddb.primary.fullname" . -}}
 {{- $replicaSvc := include "reddb.replica.fullname" . -}}
 {{- $clusterSvc := include "reddb.cluster.fullname" . -}}
+{{- $routerSvc := include "reddb.router.fullname" . -}}
 {{- $primaryPort := .Values.primary.service.httpPort -}}
 {{- $replicaPort := .Values.replica.service.httpPort -}}
 {{- $clusterPort := .Values.cluster.service.httpPort -}}
+{{- $routerPort := .Values.router.service.httpPort -}}
+{{- $routerEnabled := .Values.router.enabled -}}
 {{- $mode := .Values.mode -}}
 # Client HTTP Ingress ONLY — targets client Services and NEVER exposes private headless/gRPC ports.
 apiVersion: networking.k8s.io/v1
@@ -37,7 +40,10 @@ spec:
           {{- end }}
           {{- $svcName := ternary $clusterSvc $primarySvc (eq $mode "cluster") -}}
           {{- $svcPort := ternary $clusterPort $primaryPort (eq $mode "cluster") -}}
-          {{- if and (eq .backend "replica") (eq $mode "primary-replica") (gt (int $.Values.replica.replicaCount) 0) }}
+          {{- if $routerEnabled }}
+          {{- $svcName = $routerSvc -}}
+          {{- $svcPort = $routerPort -}}
+          {{- else if and (eq .backend "replica") (eq $mode "primary-replica") (gt (int $.Values.replica.replicaCount) 0) }}
           {{- $svcName = $replicaSvc -}}
           {{- $svcPort = $replicaPort -}}
           {{- else if eq .backend "cluster" }}

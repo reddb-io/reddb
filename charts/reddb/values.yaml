@@ -479,6 +479,53 @@ cluster:
     type: RollingUpdate
 
 # -----------------------------------------------------------------------------
+# Optional stateless router tier (`red server --role router`, zero PVC)
+#   - Disabled by default (`router.enabled: false`).
+#   - When enabled in sharded cluster mode, deploys a stateless
+#     Deployment + Client Service (+ optional HPA/PDB) that terminates client
+#     RedWire/HTTP traffic and forwards over authenticated private gRPC (55055)
+#     while keeping data StatefulSet pods strictly private ClusterIP.
+# -----------------------------------------------------------------------------
+router:
+  enabled: false
+  replicaCount: 2
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+  service:
+    type: ClusterIP
+    sessionAffinity: None
+    annotations: {}
+    wirePort: 5050
+    httpPort: 5000
+
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: ""
+
+  topologyPollMs: 2000
+  rpcTimeoutMs: 10000
+
+  nodeSelector: {}
+  tolerations: []
+  allowedHostnames: []
+  nodeAffinity: {}
+  podAntiAffinityPreset: soft
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+  terminationGracePeriodSeconds: 30
+
+# -----------------------------------------------------------------------------
 # Probes — native HTTP GET probes against /health/{startup,live,ready}.
 # -----------------------------------------------------------------------------
 probes:

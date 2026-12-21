@@ -1,0 +1,2357 @@
+//! Stateless cluster router (`--role router` / `REDDB_NODE_ROLE=router`, `B-118e`).
+//!
+//! Structurally never constructs [`crate::runtime::RedDBRuntime`], never opens a
+//! `.rdb` file, never writes WAL or Raft state, and requires zero local PVC.
+//!
+//! Instead, it:
+//! 1. Watches cluster topology from seed data nodes over private gRPC (`55055`)
+//!    authenticated with mandatory `REDDB_SUPERVISOR_SHARED_SECRET` (fail-closed).
+//! 2. Exposes client-facing RedWire (`5050`) and HTTP (`5000`: `/health/live`,
+//!    `/health/startup`, `/health/ready`, `/health`, `/cluster/topology`,
+//!    `POST /query`, and `/kv/{collection}/{key}`).
+//! 3. Routes single-key and general queries directly to the target range owner
+//!    (or a healthy `hot_mirror_states` replica when `read_only` is set) over
+//!    private gRPC `55055` (`ForwardQuery`), keeping data pods strictly private.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use parking_lot::{Mutex, RwLock};
+use reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient;
+use reddb_grpc_proto::supervisor::{
+    ClusterForwardReply, ClusterForwardRequest, ClusterTopologyRange, ClusterTopologyReply,
+    ClusterTopologyRequest,
+};
+use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, Filter, KvCommand, QueryExpr};
+use reddb_types::Value;
+use reddb_wire::query_with_params::{
+    decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_PARAMS,
+};
+use reddb_wire::redwire::{
+    build_hello_ack_frame, choose_hello_minor_version, read_frame_async, write_frame_async, Frame,
+    Hello, MessageKind, RedWireIoError, FEATURE_READ_ONLY, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
+};
+use reddb_wire::routing::hash_shard_key_to_slot;
+use reddb_wire::{decode_moved_redirect, MovedRedirect};
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Channel, Endpoint};
+use tonic::Request;
+
+use crate::cluster::live_coordinator::{parse_cluster_peers, ClusterPeerInfo};
+use ::serde_json::{self, json, Value as JsonValue};
+
+const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
+const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
+const ROUTER_REDWIRE_FEATURES: u32 = FEATURE_PARAMS | FEATURE_READ_ONLY;
+
+/// Configuration for a zero-storage stateless router process (`--role router`).
+#[derive(Debug, Clone)]
+pub struct StatelessRouterConfig {
+    pub node_id: String,
+    pub seed_peers: Vec<ClusterPeerInfo>,
+    pub shared_secret: Option<String>,
+    pub inventory_id: Option<String>,
+    pub http_bind_addr: String,
+    pub wire_bind_addr: String,
+    pub topology_poll_interval: Duration,
+    pub rpc_timeout: Duration,
+}
+
+impl StatelessRouterConfig {
+    /// Validate fail-closed startup requirements.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.node_id.trim().is_empty() {
+            return Err("stateless router requires non-empty node_id".to_string());
+        }
+        if !self
+            .seed_peers
+            .iter()
+            .any(|p| !p.is_witness && !p.grpc_addr.trim().is_empty())
+        {
+            return Err(
+                "stateless router requires at least one seed data peer via REDDB_CLUSTER_PEERS or REDDB_SUPERVISOR_PEERS"
+                    .to_string(),
+            );
+        }
+        if self.shared_secret.as_deref().is_none_or(|secret| {
+            secret.trim().is_empty() || MetadataValue::try_from(format!("Bearer {secret}")).is_err()
+        }) {
+            return Err(
+                "stateless router requires REDDB_SUPERVISOR_SHARED_SECRET (fail-closed)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Build configuration from environment variables and explicit CLI bind overrides.
+    pub fn from_env(
+        default_node_id: &str,
+        http_bind_addr: String,
+        wire_bind_addr: String,
+    ) -> Result<Self, String> {
+        let node_id = std::env::var("REDDB_NODE_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("REDDB_CLUSTER_NODE_ID")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .unwrap_or_else(|| default_node_id.to_string());
+
+        let peers_raw = std::env::var("REDDB_CLUSTER_PEERS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("REDDB_SUPERVISOR_PEERS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .unwrap_or_default();
+        let seed_peers = if peers_raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_cluster_peers(&peers_raw)?
+        };
+
+        let shared_secret = std::env::var("REDDB_SUPERVISOR_SHARED_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let inventory_id = std::env::var("REDDB_CLUSTER_INVENTORY_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let poll_ms = std::env::var("REDDB_ROUTER_TOPOLOGY_POLL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v >= 100)
+            .unwrap_or(DEFAULT_TOPOLOGY_POLL_MS);
+
+        let rpc_timeout_ms = std::env::var("REDDB_ROUTER_RPC_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v >= 100)
+            .unwrap_or(DEFAULT_RPC_TIMEOUT_MS);
+
+        let cfg = Self {
+            node_id,
+            seed_peers,
+            shared_secret,
+            inventory_id,
+            http_bind_addr,
+            wire_bind_addr,
+            topology_poll_interval: Duration::from_millis(poll_ms),
+            rpc_timeout: Duration::from_millis(rpc_timeout_ms),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// Typed errors surfaced by [`StatelessRouterNode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatelessRouterError {
+    Unauthorized,
+    ReadOnly(String),
+    Moved(MovedRedirect),
+    Unavailable(String),
+    Upstream(String),
+    InvalidRequest(String),
+}
+
+impl std::fmt::Display for StatelessRouterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("authentication required"),
+            Self::ReadOnly(msg) => write!(f, "read-only: {msg}"),
+            Self::Moved(m) => write!(f, "MOVED {} ({})", m.owner_addr, m.reason),
+            Self::Unavailable(msg) => write!(f, "router unavailable: {msg}"),
+            Self::Upstream(msg) => write!(f, "upstream error: {msg}"),
+            Self::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StatelessRouterError {}
+
+/// Resolved private gRPC target for one forwarded query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedPeerTarget {
+    pub node_id: String,
+    pub grpc_addr: String,
+    pub is_mirror: bool,
+    pub collection: String,
+    pub expected_range_id: u64,
+    pub expected_epoch: u64,
+    pub read_preference: String,
+}
+
+// Only AuthWhoAmI on a configured data seed can supply this identity. Never
+// trust a client-supplied username, role or tenant, or use the supervisor
+// credential as a client credential.
+#[derive(Clone, Default)]
+struct Caller {
+    username: String,
+    tenant: String,
+    role: Option<crate::auth::Role>,
+}
+
+impl Caller {
+    fn from_whoami(value: &JsonValue, presented: bool) -> Result<Self, StatelessRouterError> {
+        use StatelessRouterError::Unauthorized;
+        if value.get("denied").and_then(JsonValue::as_bool) == Some(true) {
+            return Err(Unauthorized);
+        }
+        if !presented && value["authenticated"] == false && value["auth_method"] == "anonymous" {
+            return Ok(Self::default());
+        }
+        if !presented || value["authenticated"] != true {
+            return Err(Unauthorized);
+        }
+        let username = value["username"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or(Unauthorized)?;
+        let role = value["role"]
+            .as_str()
+            .and_then(crate::auth::Role::from_str)
+            .ok_or(Unauthorized)?;
+        let tenant = match value.get("tenant_id") {
+            None => String::new(),
+            Some(JsonValue::String(tenant)) if !tenant.is_empty() => tenant.clone(),
+            _ => return Err(Unauthorized),
+        };
+        Ok(Self {
+            username: username.to_owned(),
+            tenant,
+            role: Some(role),
+        })
+    }
+}
+
+/// Zero-storage stateless router runtime.
+pub struct StatelessRouterNode {
+    config: StatelessRouterConfig,
+    topology: RwLock<Option<ClusterTopologyReply>>,
+    channels: Mutex<HashMap<String, Channel>>,
+    rr: AtomicUsize,
+    ready: AtomicBool,
+}
+
+impl StatelessRouterNode {
+    /// Construct a validated stateless router node without opening any files.
+    pub fn new(config: StatelessRouterConfig) -> Result<Arc<Self>, String> {
+        config.validate()?;
+        Ok(Arc::new(Self {
+            config,
+            topology: RwLock::new(None),
+            channels: Mutex::new(HashMap::new()),
+            rr: AtomicUsize::new(0),
+            ready: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn config(&self) -> &StatelessRouterConfig {
+        &self.config
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn topology_snapshot(&self) -> Option<ClusterTopologyReply> {
+        self.topology.read().clone().filter(|_| self.is_ready())
+    }
+
+    fn decorate_outbound<T>(&self, message: T) -> Request<T> {
+        let mut req = Request::new(message);
+        if let Some(id) = &self.config.inventory_id {
+            if let Ok(val) = MetadataValue::try_from(id.as_str()) {
+                req.metadata_mut().insert("x-reddb-inventory", val);
+            }
+        }
+        if let Some(secret) = &self.config.shared_secret {
+            if let Ok(mut val) = MetadataValue::try_from(format!("Bearer {secret}")) {
+                val.set_sensitive(true);
+                req.metadata_mut().insert("authorization", val);
+            }
+        }
+        if let Ok(node_val) = MetadataValue::try_from(self.config.node_id.as_str()) {
+            req.metadata_mut().insert("x-reddb-node-id", node_val);
+        }
+        req
+    }
+
+    async fn peer_channel(&self, raw_addr: &str) -> Result<Channel, String> {
+        let addr = normalize_grpc_addr(raw_addr);
+        if let Some(existing) = self.channels.lock().get(&addr).cloned() {
+            return Ok(existing);
+        }
+        let endpoint = Endpoint::from_shared(addr.clone())
+            .map_err(|err| format!("invalid peer gRPC address '{addr}': {err}"))?
+            .connect_timeout(self.config.rpc_timeout)
+            .timeout(self.config.rpc_timeout);
+        let channel = endpoint
+            .connect()
+            .await
+            .map_err(|err| format!("connect peer gRPC '{addr}': {err}"))?;
+        self.channels.lock().insert(addr, channel.clone());
+        Ok(channel)
+    }
+
+    async fn authenticate(&self, token: Option<&str>) -> Result<Caller, StatelessRouterError> {
+        use reddb_grpc_proto::{red_db_client::RedDbClient, Empty};
+        use StatelessRouterError::Unauthorized;
+        for seed in self.config.seed_peers.iter().filter(|p| !p.is_witness) {
+            let Ok(channel) = self.peer_channel(&seed.grpc_addr).await else {
+                continue;
+            };
+            let mut req = Request::new(Empty {});
+            if let Some(token) = token {
+                if token.trim().is_empty() {
+                    return Err(Unauthorized);
+                }
+                let mut value =
+                    MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| Unauthorized)?;
+                value.set_sensitive(true);
+                req.metadata_mut().insert("authorization", value);
+            }
+            let mut client = RedDbClient::new(channel);
+            match client.auth_who_am_i(req).await {
+                Ok(reply) => {
+                    let reply = reply.into_inner();
+                    if !reply.ok {
+                        return Err(Unauthorized);
+                    }
+                    let identity =
+                        serde_json::from_str(&reply.payload).map_err(|_| Unauthorized)?;
+                    return Caller::from_whoami(&identity, token.is_some());
+                }
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                    ) =>
+                {
+                    self.evict_channel(&seed.grpc_addr);
+                }
+                Err(_) => return Err(Unauthorized),
+            }
+        }
+        Err(StatelessRouterError::Unavailable(
+            "no authentication seed available".into(),
+        ))
+    }
+
+    async fn http_caller(&self, headers: &HeaderMap) -> Result<Caller, StatelessRouterError> {
+        use StatelessRouterError::Unauthorized;
+        for name in [
+            "x-reddb-read-only",
+            "x-reddb-allow-primary-fallback",
+            "x-reddb-max-lag-ms",
+        ] {
+            if headers.contains_key(name)
+                && (headers.get_all(name).iter().count() != 1
+                    || if name == "x-reddb-max-lag-ms" {
+                        header_u64(headers, name).is_none()
+                    } else {
+                        header_bool(headers, name).is_none()
+                    })
+            {
+                return Err(StatelessRouterError::InvalidRequest(format!(
+                    "invalid {name} header"
+                )));
+            }
+        }
+        let token = match (headers.get("authorization"), headers.get("x-reddb-token")) {
+            (Some(header), None) => {
+                let (method, value) = header
+                    .to_str()
+                    .map_err(|_| Unauthorized)?
+                    .split_once(' ')
+                    .ok_or(Unauthorized)?;
+                if !method.eq_ignore_ascii_case("bearer") {
+                    return Err(Unauthorized);
+                }
+                Some(value.trim())
+            }
+            (None, Some(header)) => Some(header.to_str().map_err(|_| Unauthorized)?),
+            (None, None) => None,
+            _ => return Err(Unauthorized),
+        };
+        self.authenticate(token).await
+    }
+
+    fn evict_channel(&self, raw_addr: &str) {
+        let addr = normalize_grpc_addr(raw_addr);
+        self.channels.lock().remove(&addr);
+    }
+
+    /// Poll `GetClusterTopology` from the first reachable seed/known data node
+    /// over private gRPC `55055` and publish the refreshed snapshot.
+    pub async fn refresh_topology(&self) -> Result<ClusterTopologyReply, String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(current) = self.topology.read().as_ref() {
+            for peer in &current.peers {
+                if !peer.is_witness && !peer.grpc_addr.trim().is_empty() {
+                    let norm = normalize_grpc_addr(&peer.grpc_addr);
+                    if !candidates.contains(&norm) {
+                        candidates.push(norm);
+                    }
+                }
+            }
+        }
+        for seed in &self.config.seed_peers {
+            if !seed.is_witness && !seed.grpc_addr.trim().is_empty() {
+                let norm = normalize_grpc_addr(&seed.grpc_addr);
+                if !candidates.contains(&norm) {
+                    candidates.push(norm);
+                }
+            }
+        }
+
+        let mut last_err = "no data seed peers configured".to_string();
+        for addr in candidates {
+            let channel = match self.peer_channel(&addr).await {
+                Ok(ch) => ch,
+                Err(err) => {
+                    last_err = err;
+                    continue;
+                }
+            };
+            let mut client = RedDbSupervisorClient::new(channel);
+            let req = self.decorate_outbound(ClusterTopologyRequest {
+                collection: String::new(),
+            });
+            match tokio::time::timeout(self.config.rpc_timeout, client.get_cluster_topology(req))
+                .await
+            {
+                Ok(Ok(resp)) => {
+                    let reply = resp.into_inner();
+                    *self.topology.write() = Some(reply.clone());
+                    self.ready.store(true, Ordering::Release);
+                    return Ok(reply);
+                }
+                Ok(Err(status)) => {
+                    self.evict_channel(&addr);
+                    last_err = format!("{addr}: {status}");
+                }
+                Err(_) => {
+                    self.evict_channel(&addr);
+                    last_err = format!("{addr}: get_cluster_topology timed out");
+                }
+            }
+        }
+
+        self.ready.store(false, Ordering::Release);
+        Err(format!("cluster topology refresh failed: {last_err}"))
+    }
+
+    /// Spawn the background topology watcher loop.
+    pub fn spawn_topology_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let router = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(router.config.topology_poll_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(err) = router.refresh_topology().await {
+                    tracing::warn!(
+                        target: "reddb::cluster::stateless_router",
+                        node_id = %router.config.node_id,
+                        error = %err,
+                        "stateless router topology poll failed"
+                    );
+                }
+            }
+        })
+    }
+
+    /// Resolve the private gRPC `55055` target data node for a query.
+    pub fn select_target(
+        &self,
+        collection: Option<&str>,
+        shard_key: Option<&[u8]>,
+        read_only: bool,
+        max_lag_ms: Option<u64>,
+        allow_primary_fallback: bool,
+    ) -> Result<RoutedPeerTarget, StatelessRouterError> {
+        let current = self.topology.read();
+        let snapshot = current
+            .as_ref()
+            .filter(|_| self.is_ready())
+            .ok_or_else(|| {
+                StatelessRouterError::Unavailable("cluster topology not yet loaded".to_string())
+            })?;
+
+        if let (Some(coll), Some(key)) = (collection.filter(|c| !c.is_empty()), shard_key) {
+            let slot = u32::from(hash_shard_key_to_slot(key));
+            if let Some(range) = snapshot.ranges.iter().find(|r| {
+                r.collection == coll
+                    && r.shard_key_mode == "hash"
+                    && slot >= r.slot_start
+                    && slot < r.slot_end
+            }) {
+                return self.select_target_from_range(
+                    snapshot,
+                    range,
+                    read_only,
+                    max_lag_ms,
+                    allow_primary_fallback,
+                );
+            }
+        }
+
+        // General / unkeyed SQL: pick a healthy mirror peer on read-only (when
+        // present) or a data peer (preferring leader for writes).
+        if read_only {
+            let healthy_mirrors: Vec<(String, String)> = snapshot
+                .ranges
+                .iter()
+                .filter(|r| collection.is_none_or(|name| name == r.collection))
+                .flat_map(|r| r.hot_mirror_states.iter())
+                .filter(|m| {
+                    m.healthy
+                        && !m.grpc_addr.trim().is_empty()
+                        && max_lag_ms.is_none_or(|limit| m.lag_ms <= limit)
+                })
+                .map(|m| (m.node_id.clone(), normalize_grpc_addr(&m.grpc_addr)))
+                .collect();
+            if !healthy_mirrors.is_empty() {
+                let idx = self.rr.fetch_add(1, Ordering::Relaxed) % healthy_mirrors.len();
+                let (node_id, grpc_addr) = healthy_mirrors[idx].clone();
+                let read_preference = if max_lag_ms.is_some() {
+                    "mirror_bounded".to_string()
+                } else {
+                    "mirror_only".to_string()
+                };
+                return Ok(RoutedPeerTarget {
+                    node_id,
+                    grpc_addr,
+                    is_mirror: true,
+                    collection: collection.unwrap_or_default().to_string(),
+                    expected_range_id: 0,
+                    expected_epoch: 0,
+                    read_preference,
+                });
+            }
+            if !allow_primary_fallback {
+                return Err(StatelessRouterError::ReadOnly(
+                    "no healthy lag-eligible hot mirror available and allowPrimaryFallback=false"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let data_peers: Vec<(String, String)> = snapshot
+            .peers
+            .iter()
+            .filter(|p| !p.is_witness && !p.grpc_addr.trim().is_empty())
+            .map(|p| (p.node_id.clone(), normalize_grpc_addr(&p.grpc_addr)))
+            .collect();
+        if data_peers.is_empty() {
+            return Err(StatelessRouterError::Unavailable(
+                "no live data peers in cluster topology".to_string(),
+            ));
+        }
+
+        if !read_only && !snapshot.supervisor_leader_addr.trim().is_empty() {
+            let leader_addr = normalize_grpc_addr(&snapshot.supervisor_leader_addr);
+            if let Some((node_id, grpc_addr)) = data_peers
+                .iter()
+                .find(|(id, addr)| id == &snapshot.supervisor_leader_id || addr == &leader_addr)
+            {
+                return Ok(RoutedPeerTarget {
+                    node_id: node_id.clone(),
+                    grpc_addr: grpc_addr.clone(),
+                    is_mirror: false,
+                    collection: collection.unwrap_or_default().to_string(),
+                    expected_range_id: 0,
+                    expected_epoch: 0,
+                    read_preference: "owner_strong".to_string(),
+                });
+            }
+        }
+
+        let idx = self.rr.fetch_add(1, Ordering::Relaxed) % data_peers.len();
+        let (node_id, grpc_addr) = data_peers[idx].clone();
+        Ok(RoutedPeerTarget {
+            node_id,
+            grpc_addr,
+            is_mirror: false,
+            collection: collection.unwrap_or_default().to_string(),
+            expected_range_id: 0,
+            expected_epoch: 0,
+            read_preference: "owner_strong".to_string(),
+        })
+    }
+
+    fn select_target_from_range(
+        &self,
+        snapshot: &ClusterTopologyReply,
+        range: &ClusterTopologyRange,
+        read_only: bool,
+        max_lag_ms: Option<u64>,
+        allow_primary_fallback: bool,
+    ) -> Result<RoutedPeerTarget, StatelessRouterError> {
+        if read_only {
+            let eligible_mirrors: Vec<(String, String)> = range
+                .hot_mirror_states
+                .iter()
+                .filter(|m| {
+                    m.healthy
+                        && !m.grpc_addr.trim().is_empty()
+                        && max_lag_ms.is_none_or(|limit| m.lag_ms <= limit)
+                })
+                .map(|m| (m.node_id.clone(), normalize_grpc_addr(&m.grpc_addr)))
+                .collect();
+            if !eligible_mirrors.is_empty() {
+                let idx = self.rr.fetch_add(1, Ordering::Relaxed) % eligible_mirrors.len();
+                let (node_id, grpc_addr) = eligible_mirrors[idx].clone();
+                let read_preference = if max_lag_ms.is_some() {
+                    "mirror_bounded".to_string()
+                } else {
+                    "mirror_only".to_string()
+                };
+                return Ok(RoutedPeerTarget {
+                    node_id,
+                    grpc_addr,
+                    is_mirror: true,
+                    collection: range.collection.clone(),
+                    expected_range_id: range.range_id,
+                    expected_epoch: range.ownership_epoch,
+                    read_preference,
+                });
+            }
+            if !allow_primary_fallback {
+                return Err(StatelessRouterError::ReadOnly(format!(
+                    "no healthy hot mirror for collection '{}' range {} and allowPrimaryFallback=false",
+                    range.collection, range.range_id
+                )));
+            }
+        }
+
+        let owner_addr = if !range.owner_grpc_addr.trim().is_empty() {
+            normalize_grpc_addr(&range.owner_grpc_addr)
+        } else if let Some(peer) = snapshot
+            .peers
+            .iter()
+            .find(|p| p.node_id == range.owner_id && !p.grpc_addr.trim().is_empty())
+        {
+            normalize_grpc_addr(&peer.grpc_addr)
+        } else {
+            return Err(StatelessRouterError::Unavailable(format!(
+                "owner '{}' for collection '{}' range {} has no gRPC address",
+                range.owner_id, range.collection, range.range_id
+            )));
+        };
+
+        Ok(RoutedPeerTarget {
+            node_id: range.owner_id.clone(),
+            grpc_addr: owner_addr,
+            is_mirror: false,
+            collection: range.collection.clone(),
+            expected_range_id: range.range_id,
+            expected_epoch: range.ownership_epoch,
+            read_preference: "owner_strong".to_string(),
+        })
+    }
+
+    /// Forward a SQL query over private authenticated gRPC `55055`.
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_sql(
+        &self,
+        caller: &Caller,
+        sql: &str,
+        params_json: Vec<u8>,
+        commit_policy: Option<&str>,
+        collection: Option<&str>,
+        shard_key: Option<&[u8]>,
+        read_only: bool,
+        max_lag_ms: Option<u64>,
+        allow_primary_fallback: bool,
+    ) -> Result<ClusterForwardReply, StatelessRouterError> {
+        let commit_policy = commit_policy
+            .map(|policy| {
+                crate::replication::CommitPolicy::parse_strict(policy)
+                    .map(|p| p.detail_label())
+                    .ok_or_else(|| {
+                        StatelessRouterError::InvalidRequest("invalid commit policy".into())
+                    })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let read_only = read_only || caller.role.is_some_and(|role| !role.can_write());
+        if read_only && !is_read_only_allowed_sql(sql) {
+            return Err(StatelessRouterError::ReadOnly(
+                "mutating or read-write statement rejected on read-only router session".to_string(),
+            ));
+        }
+
+        if !self.is_ready() {
+            self.refresh_topology()
+                .await
+                .map_err(StatelessRouterError::Unavailable)?;
+        }
+
+        // Keep the parsed expression across a MOVED but resolve the key against
+        // the current catalog on each attempt. Never infer a key from raw SQL text.
+        let statement = parse_routing_statement(sql, &params_json);
+        if matches!(statement, Some(QueryExpr::TransactionControl(_))) {
+            return Err(StatelessRouterError::InvalidRequest(
+                "transactions require a connection to a data node".into(),
+            ));
+        }
+        let resolve = || {
+            let inferred = statement
+                .as_ref()
+                .and_then(|expr| routing_key(expr, self.topology.read().as_ref()?));
+            let (collection, shard_key) = match &inferred {
+                Some((name, key)) => (Some(name.as_str()), Some(key.as_slice())),
+                None => (collection, shard_key),
+            };
+            self.select_target(
+                collection,
+                shard_key,
+                read_only,
+                max_lag_ms,
+                allow_primary_fallback,
+            )
+        };
+        let mut target = resolve()?;
+
+        for attempt in 0..2 {
+            let channel = self
+                .peer_channel(&target.grpc_addr)
+                .await
+                .map_err(StatelessRouterError::Unavailable)?;
+            let mut client = RedDbSupervisorClient::new(channel);
+            let req = ClusterForwardRequest {
+                sql: sql.to_string(),
+                params_json: params_json.clone(),
+                commit_policy: commit_policy.clone(),
+                hop: 1,
+                collection: target.collection.clone(),
+                expected_range_id: target.expected_range_id,
+                expected_epoch: target.expected_epoch,
+                local_only: false,
+                principal: caller.username.clone(),
+                tenant: caller.tenant.clone(),
+                role: caller
+                    .role
+                    .map(|role| role.as_str().to_owned())
+                    .unwrap_or_default(),
+                principal_tenant: caller.tenant.clone(),
+                read_only,
+                anonymous_request: caller.role.is_none(),
+                read_preference: target.read_preference.clone(),
+                max_lag_ms: max_lag_ms.unwrap_or(0),
+            };
+            let reply = match tokio::time::timeout(
+                self.config.rpc_timeout,
+                client.forward_query(self.decorate_outbound(req)),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => resp.into_inner(),
+                Ok(Err(status)) => {
+                    self.evict_channel(&target.grpc_addr);
+                    return Err(StatelessRouterError::Unavailable(format!(
+                        "forward_query to {} failed: {status}",
+                        target.grpc_addr
+                    )));
+                }
+                Err(_) => {
+                    self.evict_channel(&target.grpc_addr);
+                    return Err(StatelessRouterError::Unavailable(format!(
+                        "forward_query to {} timed out",
+                        target.grpc_addr
+                    )));
+                }
+            };
+
+            if reply.ok {
+                return Ok(reply);
+            }
+
+            if !reply.moved_json.is_empty() {
+                if let Ok(moved) = decode_moved_redirect(&reply.moved_json) {
+                    // NEVER auto-retry a MOVED redirect whose reason is "transaction".
+                    if moved.reason.trim().eq_ignore_ascii_case("transaction")
+                        || attempt >= 1
+                        || !is_read_only_allowed_sql(sql)
+                    {
+                        return Err(StatelessRouterError::Moved(MovedRedirect {
+                            owner_addr: String::new(),
+                            ..moved
+                        }));
+                    }
+                    self.refresh_topology()
+                        .await
+                        .map_err(StatelessRouterError::Unavailable)?;
+                    target = resolve()?;
+                    continue;
+                }
+            }
+
+            if reply.error.to_ascii_lowercase().contains("read-only")
+                || reply.error.to_ascii_lowercase().contains("read only")
+            {
+                return Err(StatelessRouterError::ReadOnly(reply.error));
+            }
+            return Err(StatelessRouterError::Upstream(if reply.error.is_empty() {
+                "upstream data node rejected forwarded query".to_string()
+            } else {
+                reply.error
+            }));
+        }
+
+        Err(StatelessRouterError::Unavailable(
+            "router forwarding retry budget exhausted".to_string(),
+        ))
+    }
+
+    /// Build the axum HTTP router for client traffic + Kubernetes health probes.
+    pub fn build_http_router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route("/health/live", get(http_health_live))
+            .route("/health/startup", get(http_health_live))
+            .route("/health/ready", get(http_health_ready))
+            .route("/health", get(http_health_ready))
+            .route("/cluster/topology", get(http_cluster_topology))
+            .route("/query", post(http_query))
+            .route(
+                "/kv/{collection}/{key}",
+                get(http_kv_get).put(http_kv_put).delete(http_kv_delete),
+            )
+            .with_state(Arc::clone(self))
+    }
+
+    /// Serve the stateless HTTP surface on a pre-bound `TcpListener`.
+    pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
+        let app = self.build_http_router();
+        axum::serve(listener, app)
+            .await
+            .map_err(|err| format!("stateless router HTTP server: {err}"))
+    }
+
+    /// Serve the stateless RedWire v1 surface on a pre-bound `TcpListener`.
+    pub async fn serve_redwire(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
+        loop {
+            let (socket, peer) = listener
+                .accept()
+                .await
+                .map_err(|err| format!("stateless router RedWire accept: {err}"))?;
+            let _ = socket.set_nodelay(true);
+            let router = Arc::clone(&self);
+            tokio::spawn(async move {
+                if let Err(err) = handle_redwire_connection(router, socket, peer).await {
+                    tracing::debug!(
+                        target: "reddb::cluster::stateless_router",
+                        peer = %peer,
+                        error = %err,
+                        "stateless router RedWire session closed"
+                    );
+                }
+            });
+        }
+    }
+}
+
+fn normalize_grpc_addr(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn is_read_only_allowed_sql(sql: &str) -> bool {
+    let _guard = crate::runtime::execution_context::SessionReadOnlyGuard::install(true);
+    crate::runtime::query_request::check_session_read_only_sql(sql, None).is_ok()
+}
+
+// A router has no local schema or execution runtime. Only route shapes whose
+// single hash key is unambiguous. The data coordinator handles all other SQL.
+fn parse_routing_statement(sql: &str, params_json: &[u8]) -> Option<QueryExpr> {
+    let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
+    if params_json.is_empty() || matches!(parsed, QueryExpr::TransactionControl(_)) {
+        return Some(parsed);
+    }
+    let json: Vec<JsonValue> = serde_json::from_slice(params_json).ok()?;
+    let params = json
+        .into_iter()
+        .map(|v| {
+            Some(match v {
+                JsonValue::Null => Value::Null,
+                JsonValue::Bool(v) => Value::Boolean(v),
+                JsonValue::String(v) => Value::text(v),
+                JsonValue::Number(v) => v
+                    .as_i64()
+                    .map(Value::Integer)
+                    .or_else(|| v.as_u64().map(Value::UnsignedInteger))
+                    .or_else(|| v.as_f64().map(Value::Float))?,
+                _ => return None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    crate::storage::query::user_params::bind(&parsed, &params).ok()
+}
+
+fn routing_key(
+    statement: &QueryExpr,
+    topology: &ClusterTopologyReply,
+) -> Option<(String, Vec<u8>)> {
+    use crate::cluster::live_coordinator::value_to_shard_key_bytes;
+    fn matches_column(field: &FieldRef, name: &str) -> bool {
+        matches!(field, FieldRef::TableColumn { column, .. } if column.eq_ignore_ascii_case(name))
+    }
+    fn equality<'a>(expr: &'a Expr, column: &str) -> Option<&'a Value> {
+        match expr {
+            Expr::BinaryOp {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } => match (&**lhs, &**rhs) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. })
+                | (Expr::Literal { value, .. }, Expr::Column { field, .. })
+                    if matches_column(field, column) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            },
+            Expr::BinaryOp {
+                op: BinOp::And,
+                lhs,
+                rhs,
+                ..
+            } => equality(lhs, column).or_else(|| equality(rhs, column)),
+            _ => None,
+        }
+    }
+    fn filter_key<'a>(filter: &'a Filter, column: &str) -> Option<&'a Value> {
+        match filter {
+            Filter::Compare {
+                field,
+                op: CompareOp::Eq,
+                value,
+            } if matches_column(field, column) => Some(value),
+            Filter::And(lhs, rhs) => filter_key(lhs, column).or_else(|| filter_key(rhs, column)),
+            _ => None,
+        }
+    }
+    let column = |name: &str| {
+        topology
+            .ranges
+            .iter()
+            .find(|r| {
+                r.collection == name && r.shard_key_mode == "hash" && !r.shard_column.is_empty()
+            })
+            .map(|r| r.shard_column.as_str())
+    };
+    let point = |name: &str, expr: Option<&Expr>, filter: Option<&Filter>| {
+        let col = column(name)?;
+        let value = match expr {
+            Some(expr) => equality(expr, col)?,
+            None => filter_key(filter?, col)?,
+        };
+        (!matches!(value, Value::Null)).then(|| (name.to_owned(), value_to_shard_key_bytes(value)))
+    };
+    match statement {
+        QueryExpr::Table(q) => point(&q.table, q.where_expr.as_ref(), q.filter.as_ref()),
+        QueryExpr::Update(q) if q.source.is_none() => {
+            point(&q.table, q.where_expr.as_ref(), q.filter.as_ref())
+        }
+        QueryExpr::Delete(q) => point(&q.table, q.where_expr.as_ref(), q.filter.as_ref()),
+        QueryExpr::Insert(q) if q.source.is_none() => {
+            let col = column(&q.table)?;
+            let idx = if q.columns.is_empty() {
+                0
+            } else {
+                q.columns.iter().position(|v| v.eq_ignore_ascii_case(col))?
+            };
+            let value = match q.values.as_slice() {
+                [row] => row.get(idx)?,
+                [] if q.value_exprs.len() == 1 => match q.value_exprs[0].get(idx)? {
+                    Expr::Literal { value, .. } => value,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            (!matches!(value, Value::Null))
+                .then(|| (q.table.clone(), value_to_shard_key_bytes(value)))
+        }
+        QueryExpr::KvCommand(
+            KvCommand::Get {
+                collection, key, ..
+            }
+            | KvCommand::Put {
+                collection, key, ..
+            }
+            | KvCommand::Delete {
+                collection, key, ..
+            }
+            | KvCommand::Incr {
+                collection, key, ..
+            }
+            | KvCommand::Cas {
+                collection, key, ..
+            },
+        ) => Some((collection.clone(), key.as_bytes().to_vec())),
+        _ => None,
+    }
+}
+
+fn topology_reply_to_json(reply: &ClusterTopologyReply) -> JsonValue {
+    let peers: Vec<JsonValue> = reply
+        .peers
+        .iter()
+        .map(|p| {
+            json!({
+                "node_id": p.node_id,
+                "is_witness": p.is_witness,
+            })
+        })
+        .collect();
+    let ranges: Vec<JsonValue> = reply
+        .ranges
+        .iter()
+        .map(|r| {
+            let mirror_states: Vec<JsonValue> = r
+                .hot_mirror_states
+                .iter()
+                .map(|m| {
+                    json!({
+                        "node_id": m.node_id,
+                        "applied_lsn": m.applied_lsn,
+                        "lag_ms": m.lag_ms,
+                        "healthy": m.healthy,
+                    })
+                })
+                .collect();
+            json!({
+                "collection": r.collection,
+                "range_id": r.range_id,
+                "shard_key_mode": r.shard_key_mode,
+                "slot_start": r.slot_start,
+                "slot_end": r.slot_end,
+                "owner_id": r.owner_id,
+                "hot_mirror_replicas": r.hot_mirror_replicas,
+                "hot_mirror_states": mirror_states,
+                "owner_applied_lsn": r.owner_applied_lsn,
+                "ownership_epoch": r.ownership_epoch,
+                "catalog_version": r.catalog_version,
+                "shard_column": r.shard_column,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "role": "router",
+        "cluster_id": reply.cluster_id,
+        "supervisor_term": reply.supervisor_term,
+        "catalog_version": reply.catalog_version,
+        "supervisor_leader_id": reply.supervisor_leader_id,
+        "peers": peers,
+        "ranges": ranges,
+    })
+}
+
+fn forward_reply_to_json(reply: &ClusterForwardReply) -> JsonValue {
+    let rows: Vec<JsonValue> = if reply.rows_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_slice(&reply.rows_json).unwrap_or_default()
+    };
+    let columns: Vec<String> = rows
+        .first()
+        .and_then(JsonValue::as_object)
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
+    json!({
+        "ok": true,
+        "statement": reply.statement_type,
+        "affected": reply.affected,
+        "affected_rows": reply.affected,
+        "columns": columns,
+        "rows": rows,
+        "bookmark": if reply.bookmark.is_empty() { JsonValue::Null } else { JsonValue::String(reply.bookmark.clone()) },
+    })
+}
+
+fn json_body(value: JsonValue) -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        value.to_string(),
+    )
+}
+
+fn router_error_response(err: StatelessRouterError) -> Response {
+    match err {
+        StatelessRouterError::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            json_body(
+                json!({"ok":false,"error_code":"unauthorized","error":"authentication required"}),
+            ),
+        )
+            .into_response(),
+        StatelessRouterError::ReadOnly(msg) => (
+            StatusCode::FORBIDDEN,
+            json_body(json!({ "ok": false, "error_code": "read_only", "error": msg })),
+        )
+            .into_response(),
+        StatelessRouterError::Moved(moved) => (
+            StatusCode::MISDIRECTED_REQUEST,
+            json_body(json!({
+                "ok": false,
+                "error_code": "moved",
+                "error": moved.reason,
+                "collection": moved.collection,
+                "range_id": moved.range_id,
+                "slot": moved.slot,
+                "ownership_epoch": moved.ownership_epoch,
+                "catalog_version": moved.catalog_version,
+                "reason": moved.reason,
+            })),
+        )
+            .into_response(),
+        StatelessRouterError::Unavailable(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json_body(
+                json!({ "ok": false, "error_code": "unavailable", "error": "cluster unavailable" }),
+            ),
+        )
+            .into_response(),
+        StatelessRouterError::InvalidRequest(msg) => (
+            StatusCode::BAD_REQUEST,
+            json_body(json!({ "ok": false, "error_code": "invalid_request", "error": msg })),
+        )
+            .into_response(),
+        StatelessRouterError::Upstream(msg) => (
+            StatusCode::BAD_REQUEST,
+            json_body(json!({ "ok": false, "error_code": "engine_error", "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+fn header_bool(headers: &HeaderMap, name: &str) -> Option<bool> {
+    let raw = headers.get(name)?.to_str().ok()?.trim();
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok()
+}
+
+async fn http_health_live(State(router): State<Arc<StatelessRouterNode>>) -> Response {
+    (
+        StatusCode::OK,
+        json_body(json!({
+            "ok": true,
+            "live": true,
+            "role": "router",
+            "stateless": true,
+            "node_id": router.config.node_id,
+        })),
+    )
+        .into_response()
+}
+
+async fn http_health_ready(State(router): State<Arc<StatelessRouterNode>>) -> Response {
+    if router.is_ready() {
+        (
+            StatusCode::OK,
+            json_body(json!({
+                "ok": true,
+                "ready": true,
+                "role": "router",
+                "stateless": true,
+                "node_id": router.config.node_id,
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json_body(json!({
+                "ok": false,
+                "ready": false,
+                "role": "router",
+                "stateless": true,
+                "reason": "awaiting initial cluster topology",
+            })),
+        )
+            .into_response()
+    }
+}
+
+async fn http_cluster_topology(State(router): State<Arc<StatelessRouterNode>>) -> Response {
+    match router.topology_snapshot() {
+        Some(reply) => (StatusCode::OK, json_body(topology_reply_to_json(&reply))).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json_body(json!({
+                "ok": false,
+                "error_code": "unavailable",
+                "error": "cluster topology not yet loaded",
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpQueryPayload {
+    query: String,
+    #[serde(default)]
+    params: Option<Vec<JsonValue>>,
+    #[serde(default)]
+    commit_policy: Option<String>,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    shard_key: Option<String>,
+}
+
+async fn http_query(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let body = match serde_json::from_slice::<HttpQueryPayload>(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(err.to_string()))
+        }
+    };
+    let caller = match router.http_caller(&headers).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
+    let max_lag_ms = header_u64(&headers, "x-reddb-max-lag-ms");
+    let allow_primary_fallback =
+        header_bool(&headers, "x-reddb-allow-primary-fallback").unwrap_or(false);
+    let params_json = match body.params {
+        Some(params) if !params.is_empty() => serde_json::to_vec(&params).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    match router
+        .forward_sql(
+            &caller,
+            &body.query,
+            params_json,
+            body.commit_policy.as_deref(),
+            body.collection.as_deref(),
+            body.shard_key.as_deref().map(str::as_bytes),
+            read_only,
+            max_lag_ms,
+            allow_primary_fallback,
+        )
+        .await
+    {
+        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Err(err) => router_error_response(err),
+    }
+}
+
+fn validate_kv_ident(ident: &str) -> Result<(), StatelessRouterError> {
+    if ident.is_empty()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return Err(StatelessRouterError::InvalidRequest(format!(
+            "invalid KV identifier '{ident}'"
+        )));
+    }
+    Ok(())
+}
+
+async fn http_kv_get(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path((collection, key)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
+        return router_error_response(err);
+    }
+    let caller = match router.http_caller(&headers).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
+    let max_lag_ms = header_u64(&headers, "x-reddb-max-lag-ms");
+    let allow_primary_fallback =
+        header_bool(&headers, "x-reddb-allow-primary-fallback").unwrap_or(false);
+    let sql = format!("KV GET \"{collection}\".'{key}'");
+    match router
+        .forward_sql(
+            &caller,
+            &sql,
+            Vec::new(),
+            None,
+            Some(&collection),
+            Some(key.as_bytes()),
+            read_only,
+            max_lag_ms,
+            allow_primary_fallback,
+        )
+        .await
+    {
+        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Err(err) => router_error_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpKvPutPayload {
+    value: JsonValue,
+}
+
+async fn http_kv_put(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path((collection, key)): Path<(String, String)>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let body = match serde_json::from_slice::<HttpKvPutPayload>(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return router_error_response(StatelessRouterError::InvalidRequest(err.to_string()))
+        }
+    };
+    if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
+        return router_error_response(err);
+    }
+    let caller = match router.http_caller(&headers).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
+    let literal = match &body.value {
+        JsonValue::String(s) => format!("'{}'", s.replace('\'', "''")),
+        other => other.to_string(),
+    };
+    let sql = format!("KV PUT \"{collection}\".'{key}' = {literal}");
+    match router
+        .forward_sql(
+            &caller,
+            &sql,
+            Vec::new(),
+            None,
+            Some(&collection),
+            Some(key.as_bytes()),
+            read_only,
+            None,
+            true,
+        )
+        .await
+    {
+        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Err(err) => router_error_response(err),
+    }
+}
+
+async fn http_kv_delete(
+    State(router): State<Arc<StatelessRouterNode>>,
+    Path((collection, key)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
+        return router_error_response(err);
+    }
+    let caller = match router.http_caller(&headers).await {
+        Ok(caller) => caller,
+        Err(err) => return router_error_response(err),
+    };
+    let read_only = header_bool(&headers, "x-reddb-read-only").unwrap_or(false);
+    let sql = format!("KV DELETE \"{collection}\".'{key}'");
+    match router
+        .forward_sql(
+            &caller,
+            &sql,
+            Vec::new(),
+            None,
+            Some(&collection),
+            Some(key.as_bytes()),
+            read_only,
+            None,
+            true,
+        )
+        .await
+    {
+        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Err(err) => router_error_response(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateless RedWire v1 session handler
+// ---------------------------------------------------------------------------
+
+async fn read_redwire_frame(socket: &mut TcpStream) -> Result<Option<Frame>, String> {
+    match read_frame_async(socket).await {
+        Ok(frame) => Ok(Some(frame)),
+        Err(RedWireIoError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(err) => Err(format!("read RedWire frame: {err}")),
+    }
+}
+
+async fn write_redwire_frame(socket: &mut TcpStream, frame: &Frame) -> Result<(), String> {
+    write_frame_async(socket, frame)
+        .await
+        .map_err(|err| format!("write RedWire frame: {err}"))
+}
+
+fn redwire_param_to_json(param: &RedWireParamValue) -> JsonValue {
+    match param {
+        RedWireParamValue::Null => JsonValue::Null,
+        RedWireParamValue::Bool(b) => JsonValue::Bool(*b),
+        RedWireParamValue::Int(i) => JsonValue::Number((*i).into()),
+        RedWireParamValue::Float(f) => serde_json::Number::from_f64(*f)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        RedWireParamValue::Text(s) => JsonValue::String(s.clone()),
+        RedWireParamValue::Bytes(b) => JsonValue::Array(
+            b.iter()
+                .map(|byte| JsonValue::Number((*byte).into()))
+                .collect(),
+        ),
+        RedWireParamValue::Vector(v) => JsonValue::Array(
+            v.iter()
+                .map(|f| {
+                    serde_json::Number::from_f64(f64::from(*f))
+                        .map(JsonValue::Number)
+                        .unwrap_or(JsonValue::Null)
+                })
+                .collect(),
+        ),
+        RedWireParamValue::Json(raw) => serde_json::from_slice(raw)
+            .unwrap_or_else(|_| JsonValue::String(String::from_utf8_lossy(raw).into_owned())),
+        RedWireParamValue::Timestamp(ns) => JsonValue::Number((*ns).into()),
+        RedWireParamValue::Uuid(bytes) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            JsonValue::String(hex)
+        }
+    }
+}
+
+async fn handle_redwire_connection(
+    router: Arc<StatelessRouterNode>,
+    mut socket: TcpStream,
+    _peer: SocketAddr,
+) -> Result<(), String> {
+    let mut preamble = [0u8; 2];
+    socket
+        .read_exact(&mut preamble)
+        .await
+        .map_err(|err| format!("read RedWire preamble: {err}"))?;
+    if preamble[0] != REDWIRE_MAGIC || preamble[1] != MAX_KNOWN_MINOR_VERSION {
+        return Err(format!(
+            "unsupported RedWire preamble {:02x} {:02x}",
+            preamble[0], preamble[1]
+        ));
+    }
+
+    let Some(hello_frame) = read_redwire_frame(&mut socket).await? else {
+        return Ok(());
+    };
+    if hello_frame.kind != MessageKind::Hello {
+        return Err(format!(
+            "expected RedWire Hello, got {:?}",
+            hello_frame.kind
+        ));
+    }
+    let hello = Hello::from_payload(&hello_frame.payload)
+        .map_err(|err| format!("parse RedWire Hello: {err}"))?;
+    let session_read_only = hello.read_only || (hello.features & FEATURE_READ_ONLY) != 0;
+
+    let version = choose_hello_minor_version(&hello.versions)
+        .ok_or_else(|| "no supported RedWire version".to_string())?;
+    let Some(method) = hello
+        .auth_methods
+        .iter()
+        .map(String::as_str)
+        .find(|method| matches!(*method, "anonymous" | "bearer"))
+    else {
+        let failure = reddb_wire::redwire::build_auth_fail_frame(
+            hello_frame.correlation_id,
+            "unsupported authentication method",
+        )
+        .map_err(|err| err.to_string())?;
+        return write_redwire_frame(&mut socket, &failure).await;
+    };
+    let ack = build_hello_ack_frame(
+        hello_frame.correlation_id,
+        version,
+        method,
+        ROUTER_REDWIRE_FEATURES,
+        None,
+    )
+    .map_err(|err| err.to_string())?;
+    write_redwire_frame(&mut socket, &ack).await?;
+
+    let Some(auth_frame) = read_redwire_frame(&mut socket).await? else {
+        return Ok(());
+    };
+    if auth_frame.kind != MessageKind::AuthResponse {
+        return Err(format!(
+            "expected RedWire AuthResponse, got {:?}",
+            auth_frame.kind
+        ));
+    }
+    let token = match method {
+        "bearer" => {
+            reddb_wire::redwire::handshake::parse_auth_response_bearer_token(&auth_frame.payload)
+                .map(Some)
+        }
+        _ if auth_frame.payload.is_empty() => Ok(None),
+        _ => Err("unexpected authentication payload".to_string()),
+    };
+    let result = match token {
+        Ok(token) => router.authenticate(token.as_deref()).await,
+        Err(_) => Err(StatelessRouterError::Unauthorized),
+    };
+    let Ok(caller) = result else {
+        let failure = reddb_wire::redwire::build_auth_fail_frame(
+            auth_frame.correlation_id,
+            "authentication failed",
+        )
+        .map_err(|err| err.to_string())?;
+        return write_redwire_frame(&mut socket, &failure).await;
+    };
+    let auth_ok_body = reddb_wire::redwire::build_auth_ok_payload(
+        &format!("router-{}", router.config.node_id),
+        if caller.role.is_some() {
+            &caller.username
+        } else {
+            "anonymous"
+        },
+        if session_read_only {
+            "read"
+        } else {
+            caller.role.map(|r| r.as_str()).unwrap_or("write")
+        },
+        ROUTER_REDWIRE_FEATURES,
+    );
+    write_redwire_frame(
+        &mut socket,
+        &Frame::new(MessageKind::AuthOk, auth_frame.correlation_id, auth_ok_body),
+    )
+    .await?;
+
+    while let Some(frame) = read_redwire_frame(&mut socket).await? {
+        match frame.kind {
+            MessageKind::Bye => return Ok(()),
+            MessageKind::Ping => {
+                write_redwire_frame(
+                    &mut socket,
+                    &Frame::new(MessageKind::Pong, frame.correlation_id, Vec::new()),
+                )
+                .await?;
+            }
+            MessageKind::Query | MessageKind::QueryWithParams => {
+                let (sql, params_json, commit_policy) =
+                    if frame.kind == MessageKind::QueryWithParams {
+                        match decode_query_with_params_request(&frame.payload) {
+                            Ok(req) => {
+                                let pj = if req.params.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    let vals: Vec<JsonValue> =
+                                        req.params.iter().map(redwire_param_to_json).collect();
+                                    serde_json::to_vec(&vals).unwrap_or_default()
+                                };
+                                (req.sql, pj, req.options.commit_policy)
+                            }
+                            Err(err) => {
+                                let err_frame = Frame::new(
+                                    MessageKind::Error,
+                                    frame.correlation_id,
+                                    format!("invalid QueryWithParams payload: {err}").into_bytes(),
+                                );
+                                write_redwire_frame(&mut socket, &err_frame).await?;
+                                continue;
+                            }
+                        }
+                    } else {
+                        match String::from_utf8(frame.payload) {
+                            Ok(s) => (s, Vec::new(), None),
+                            Err(err) => {
+                                let err_frame = Frame::new(
+                                    MessageKind::Error,
+                                    frame.correlation_id,
+                                    format!("invalid UTF-8 query: {err}").into_bytes(),
+                                );
+                                write_redwire_frame(&mut socket, &err_frame).await?;
+                                continue;
+                            }
+                        }
+                    };
+
+                let reply_frame = match router
+                    .forward_sql(
+                        &caller,
+                        &sql,
+                        params_json,
+                        commit_policy.as_deref(),
+                        None,
+                        None,
+                        session_read_only,
+                        None,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        let body =
+                            serde_json::to_vec(&forward_reply_to_json(&reply)).unwrap_or_default();
+                        Frame::new(MessageKind::Result, frame.correlation_id, body)
+                    }
+                    Err(StatelessRouterError::Moved(moved)) => {
+                        let body = reddb_wire::encode_moved_redirect(&moved);
+                        Frame::new(MessageKind::MovedRedirect, frame.correlation_id, body)
+                    }
+                    Err(StatelessRouterError::ReadOnly(msg)) => {
+                        let body = serde_json::to_vec(&json!({
+                            "code": "READ_ONLY",
+                            "message": format!("read-only: {msg}"),
+                        }))
+                        .unwrap_or_default();
+                        Frame::new(MessageKind::Error, frame.correlation_id, body)
+                    }
+                    Err(StatelessRouterError::Unavailable(_)) => Frame::new(
+                        MessageKind::Error,
+                        frame.correlation_id,
+                        b"cluster unavailable".to_vec(),
+                    ),
+                    Err(err) => Frame::new(
+                        MessageKind::Error,
+                        frame.correlation_id,
+                        err.to_string().into_bytes(),
+                    ),
+                };
+                write_redwire_frame(&mut socket, &reply_frame).await?;
+            }
+            other => {
+                let err_frame = Frame::new(
+                    MessageKind::Error,
+                    frame.correlation_id,
+                    format!("stateless router does not support frame kind {other:?}").into_bytes(),
+                );
+                write_redwire_frame(&mut socket, &err_frame).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
+        RedDbSupervisor, RedDbSupervisorServer,
+    };
+    use reddb_grpc_proto::supervisor::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{Response as TonicResponse, Status, Streaming};
+
+    struct MockDataNode {
+        node_id: String,
+        expected_secret: String,
+        topology: Arc<RwLock<ClusterTopologyReply>>,
+        recorded_forwards: Arc<Mutex<Vec<ClusterForwardRequest>>>,
+        moved_reason: Option<String>,
+    }
+
+    #[tonic::async_trait]
+    impl RedDbSupervisor for MockDataNode {
+        type ReplicateRangeStreamStream = ReceiverStream<Result<ClusterRangeStreamAck, Status>>;
+
+        async fn get_cluster_topology(
+            &self,
+            req: Request<ClusterTopologyRequest>,
+        ) -> Result<TonicResponse<ClusterTopologyReply>, Status> {
+            let auth = req
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != format!("Bearer {}", self.expected_secret) {
+                return Err(Status::permission_denied("invalid supervisor secret"));
+            }
+            Ok(TonicResponse::new(self.topology.read().clone()))
+        }
+        async fn forward_query(
+            &self,
+            req: Request<ClusterForwardRequest>,
+        ) -> Result<TonicResponse<ClusterForwardReply>, Status> {
+            let auth = req
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != format!("Bearer {}", self.expected_secret) {
+                return Err(Status::permission_denied("invalid supervisor secret"));
+            }
+            let body = req.into_inner();
+            self.recorded_forwards.lock().push(body.clone());
+            if let Some(reason) = &self.moved_reason {
+                let moved = MovedRedirect {
+                    slot: Some(5554),
+                    collection: "orders".to_string(),
+                    range_id: 1,
+                    owner_addr: "127.0.0.1:59999".to_string(),
+                    ownership_epoch: 9,
+                    catalog_version: 9,
+                    reason: reason.clone(),
+                };
+                return Ok(TonicResponse::new(ClusterForwardReply {
+                    ok: false,
+                    moved_json: reddb_wire::encode_moved_redirect(&moved),
+                    error: format!("MOVED {}", moved.owner_addr),
+                    ..Default::default()
+                }));
+            }
+            let rows = serde_json::to_vec(&vec![json!({
+                "served_by": self.node_id,
+                "read_only": body.read_only,
+                "read_preference": body.read_preference,
+                "sql": body.sql,
+            })])
+            .unwrap();
+            Ok(TonicResponse::new(ClusterForwardReply {
+                ok: true,
+                statement_type: "SELECT".to_string(),
+                affected: 0,
+                rows_json: rows,
+                bookmark: String::new(),
+                error: String::new(),
+                moved_json: Vec::new(),
+                served_ranges: vec![body.expected_range_id],
+            }))
+        }
+        async fn request_vote(
+            &self,
+            _: Request<SupervisorVoteRequest>,
+        ) -> Result<TonicResponse<SupervisorVoteReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn heartbeat(
+            &self,
+            _: Request<SupervisorHeartbeatRequest>,
+        ) -> Result<TonicResponse<SupervisorHeartbeatReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn exchange_signals(
+            &self,
+            _: Request<SupervisorSignalFrame>,
+        ) -> Result<TonicResponse<SupervisorSignalReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn propose_control_plane_entry(
+            &self,
+            _: Request<SupervisorControlPlaneProposal>,
+        ) -> Result<TonicResponse<SupervisorControlPlaneReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn coordinated_switchover(
+            &self,
+            _: Request<SupervisorSwitchoverRequest>,
+        ) -> Result<TonicResponse<SupervisorSwitchoverReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn supervisor_status(
+            &self,
+            _: Request<SupervisorStatusRequest>,
+        ) -> Result<TonicResponse<SupervisorStatusReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn replicate_range_batch(
+            &self,
+            _: Request<ClusterRangeBatchRequest>,
+        ) -> Result<TonicResponse<ClusterRangeBatchReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn recover_range_wal(
+            &self,
+            _: Request<ClusterRangeWalRequest>,
+        ) -> Result<TonicResponse<ClusterRangeWalReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn replicate_range_ddl(
+            &self,
+            _: Request<ClusterDdlSyncRequest>,
+        ) -> Result<TonicResponse<ClusterDdlSyncReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn forward_bulk_insert(
+            &self,
+            _: Request<ClusterBulkForwardRequest>,
+        ) -> Result<TonicResponse<ClusterBulkForwardReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn backfill_range(
+            &self,
+            _: Request<ClusterBackfillRangeRequest>,
+        ) -> Result<TonicResponse<ClusterBackfillRangeReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn transfer_range(
+            &self,
+            _: Request<ClusterBackfillRangeRequest>,
+        ) -> Result<TonicResponse<ClusterBackfillRangeReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn store_archive_shard(
+            &self,
+            _: Request<ClusterArchiveShardStoreRequest>,
+        ) -> Result<TonicResponse<ClusterArchiveShardStoreReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn fetch_archive_shard(
+            &self,
+            _: Request<ClusterArchiveShardFetchRequest>,
+        ) -> Result<TonicResponse<ClusterArchiveShardFetchReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn delete_archive_shard(
+            &self,
+            _: Request<ClusterArchiveShardDeleteRequest>,
+        ) -> Result<TonicResponse<ClusterArchiveShardDeleteReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn export_range_archive(
+            &self,
+            _: Request<ClusterExportRangeArchiveRequest>,
+        ) -> Result<TonicResponse<ClusterExportRangeArchiveReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn replicate_range_stream(
+            &self,
+            _: Request<Streaming<ClusterRangeStreamFrame>>,
+        ) -> Result<TonicResponse<Self::ReplicateRangeStreamStream>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+    }
+
+    async fn spawn_mock_data_node(
+        node_id: &str,
+        secret: &str,
+        topology: Arc<RwLock<ClusterTopologyReply>>,
+        moved_reason: Option<String>,
+    ) -> (String, Arc<Mutex<Vec<ClusterForwardRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = format!("http://{}", listener.local_addr().expect("addr"));
+        let forwards = Arc::new(Mutex::new(Vec::new()));
+        let svc = MockDataNode {
+            node_id: node_id.to_string(),
+            expected_secret: secret.to_string(),
+            topology,
+            recorded_forwards: Arc::clone(&forwards),
+            moved_reason,
+        };
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(RedDbSupervisorServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (addr, forwards)
+    }
+
+    #[test]
+    fn b118e_routes_bound_point_queries_without_guessing_scatter_keys() {
+        let topology = ClusterTopologyReply {
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let key = |sql: &str, params: &[u8]| {
+            let expr = parse_routing_statement(sql, params).expect(sql);
+            routing_key(&expr, &topology)
+        };
+        let expected = Some(("orders".into(), b"42".to_vec()));
+        assert_eq!(key("SELECT * FROM orders WHERE id = $1", b"[42]"), expected);
+        assert_eq!(
+            key("SELECT * FROM orders WHERE 42 = id AND price > 0", b""),
+            expected
+        );
+        assert_eq!(
+            key("INSERT INTO orders (price, id) VALUES (9, 42)", b""),
+            expected
+        );
+        assert_eq!(key("DELETE FROM orders WHERE id = 42", b""), expected);
+        assert_eq!(
+            key("KV GET orders.sample", b""),
+            Some(("orders".into(), b"sample".to_vec()))
+        );
+        assert_eq!(
+            key("SELECT * FROM orders WHERE id = 1 OR id = 2", b""),
+            None
+        );
+        assert_eq!(key("INSERT INTO orders (id) VALUES (1), (2)", b""), None);
+        assert_eq!(key("SELECT * FROM orders WHERE price = 42", b""), None);
+    }
+
+    #[test]
+    fn b118e_stateless_router_rejects_missing_supervisor_secret_fail_closed() {
+        let cfg = StatelessRouterConfig {
+            node_id: "router-0".to_string(),
+            seed_peers: vec![ClusterPeerInfo::data(
+                "node-0",
+                "http://127.0.0.1:55055",
+                "",
+                "",
+            )],
+            shared_secret: None,
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".to_string(),
+            wire_bind_addr: "127.0.0.1:0".to_string(),
+            topology_poll_interval: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let err = StatelessRouterNode::new(cfg)
+            .err()
+            .expect("missing REDDB_SUPERVISOR_SHARED_SECRET must fail closed");
+        assert!(err.contains("REDDB_SUPERVISOR_SHARED_SECRET"), "err={err}");
+
+        // Missing seeds also fails closed.
+        let no_seeds = StatelessRouterConfig {
+            node_id: "router-0".to_string(),
+            seed_peers: Vec::new(),
+            shared_secret: Some("s3cr3t".to_string()),
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".to_string(),
+            wire_bind_addr: "127.0.0.1:0".to_string(),
+            topology_poll_interval: Duration::from_secs(2),
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let err = StatelessRouterNode::new(no_seeds)
+            .err()
+            .expect("missing seeds must fail closed");
+        assert!(err.contains("REDDB_CLUSTER_PEERS"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn b118e_stateless_router_watches_topology_and_routes_owner_and_hot_mirror_read_only() {
+        let secret = "b118e-shared-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+
+        let (owner_addr, owner_forwards) =
+            spawn_mock_data_node("node-owner", secret, Arc::clone(&shared_topo), None).await;
+        let (mirror_addr, mirror_forwards) =
+            spawn_mock_data_node("node-mirror", secret, Arc::clone(&shared_topo), None).await;
+
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "test-cluster".to_string(),
+            supervisor_term: 3,
+            catalog_version: 5,
+            supervisor_leader_id: "node-owner".to_string(),
+            supervisor_leader_addr: owner_addr.clone(),
+            peers: vec![
+                ClusterPeerEndpoint {
+                    node_id: "node-owner".to_string(),
+                    grpc_addr: owner_addr.clone(),
+                    http_addr: "http://192.0.2.1:5000".to_string(),
+                    redwire_addr: "192.0.2.1:5050".to_string(),
+                    is_witness: false,
+                },
+                ClusterPeerEndpoint {
+                    node_id: "node-mirror".to_string(),
+                    grpc_addr: mirror_addr.clone(),
+                    http_addr: "http://192.0.2.2:5000".to_string(),
+                    redwire_addr: "192.0.2.2:5050".to_string(),
+                    is_witness: false,
+                },
+            ],
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".to_string(),
+                range_id: 1,
+                shard_key_mode: "hash".to_string(),
+                slot_start: 0,
+                slot_end: 16_384,
+                owner_id: "node-owner".to_string(),
+                owner_grpc_addr: owner_addr.clone(),
+                owner_http_addr: "http://192.0.2.1:5000".to_string(),
+                owner_redwire_addr: "192.0.2.1:5050".to_string(),
+                hot_mirror_replicas: vec!["node-mirror".to_string()],
+                ownership_epoch: 2,
+                catalog_version: 5,
+                shard_column: "id".to_string(),
+                hot_mirror_states: vec![ClusterTopologyMirror {
+                    node_id: "node-mirror".to_string(),
+                    grpc_addr: mirror_addr.clone(),
+                    http_addr: "http://192.0.2.2:5000".to_string(),
+                    redwire_addr: "192.0.2.2:5050".to_string(),
+                    applied_lsn: 100,
+                    lag_ms: 8,
+                    healthy: true,
+                }],
+                owner_applied_lsn: 100,
+            }],
+        };
+
+        // 1. Wrong secret is rejected by data node!
+        let bad_router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-bad".to_string(),
+            seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
+            shared_secret: Some("wrong-secret".to_string()),
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".to_string(),
+            wire_bind_addr: "127.0.0.1:0".to_string(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct");
+        assert!(bad_router.refresh_topology().await.is_err());
+        assert!(!bad_router.is_ready());
+
+        // A real in-memory data service verifies clients. Only the two
+        // supervisor endpoints below own ranges in the mock topology.
+        let auth_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth_addr = format!("http://{}", auth_listener.local_addr().unwrap());
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: false,
+            ..Default::default()
+        }));
+        let token = auth
+            .bootstrap("router-test", "test-password")
+            .unwrap()
+            .api_key
+            .key;
+        let data = crate::grpc::RedDBGrpcServer::with_options(
+            crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
+                .unwrap(),
+            crate::grpc::GrpcServerOptions::default(),
+            auth,
+        );
+        tokio::spawn(async move {
+            data.serve_on(auth_listener).await.unwrap();
+        });
+
+        // 2. Valid secret boots zero-storage router, loads topology, flips ready.
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-0".to_string(),
+            seed_peers: vec![
+                ClusterPeerInfo::data("auth", auth_addr, "", ""),
+                ClusterPeerInfo::data("node-owner", &owner_addr, "", ""),
+            ],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".to_string(),
+            wire_bind_addr: "127.0.0.1:0".to_string(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct");
+        assert!(!router.is_ready());
+        let topo = router.refresh_topology().await.expect("refresh topology");
+        assert!(router.is_ready());
+        assert_eq!(topo.cluster_id, "test-cluster");
+        let public_topology = topology_reply_to_json(&topo).to_string();
+        assert!(!public_topology.contains("_addr"));
+        assert!(!public_topology.contains("192.0.2."));
+        assert!(matches!(
+            router.authenticate(Some("invalid")).await,
+            Err(StatelessRouterError::Unauthorized)
+        ));
+
+        // 3. Read-write query routes to range owner; read-only query routes to healthy hot mirror!
+        let rw_reply = router
+            .forward_sql(
+                &Caller::default(),
+                "INSERT INTO orders VALUES (1)",
+                Vec::new(),
+                Some("quorum"),
+                None,
+                None,
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect("rw forward");
+        assert!(rw_reply.ok);
+        assert_eq!(owner_forwards.lock()[0].expected_range_id, 1);
+        assert_eq!(owner_forwards.lock()[0].commit_policy, "quorum");
+        assert_eq!(owner_forwards.lock().len(), 1);
+        assert_eq!(mirror_forwards.lock().len(), 0);
+
+        let ro_reply = router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT * FROM orders",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"tenant-1"),
+                true,
+                Some(50),
+                false,
+            )
+            .await
+            .expect("ro forward to mirror");
+        assert!(ro_reply.ok);
+        let rows: Vec<JsonValue> = serde_json::from_slice(&ro_reply.rows_json).unwrap();
+        assert_eq!(rows[0]["served_by"], "node-mirror");
+        assert_eq!(rows[0]["read_only"], true);
+        assert_eq!(rows[0]["read_preference"], "mirror_bounded");
+        assert_eq!(owner_forwards.lock().len(), 1, "RO read must not hit owner");
+        assert_eq!(mirror_forwards.lock().len(), 1);
+
+        // 4. Write on read-only fails closed locally without touching owner!
+        let ro_write_err = router
+            .forward_sql(
+                &Caller::default(),
+                "INSERT INTO orders VALUES (2)",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"tenant-1"),
+                true,
+                None,
+                false,
+            )
+            .await
+            .expect_err("write on read-only must fail closed");
+        assert!(matches!(ro_write_err, StatelessRouterError::ReadOnly(_)));
+        assert_eq!(owner_forwards.lock().len(), 1);
+
+        // 5. RedWire client listener forwards Hello.read_only=true to hot mirror and rejects writes!
+        let wire_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind wire");
+        let wire_addr = wire_listener.local_addr().expect("wire addr");
+        let wire_router = Arc::clone(&router);
+        let wire_task = tokio::spawn(async move {
+            let _ = wire_router.serve_redwire(wire_listener).await;
+        });
+
+        let mut sock = TcpStream::connect(wire_addr).await.expect("connect wire");
+        sock.write_all(&[REDWIRE_MAGIC, MAX_KNOWN_MINOR_VERSION])
+            .await
+            .unwrap();
+        let hello = Frame::new(
+            MessageKind::Hello,
+            1,
+            serde_json::to_vec(&json!({
+                "versions": [1],
+                "auth_methods": ["anonymous"],
+                "features": FEATURE_READ_ONLY,
+                "read_only": true,
+                "client_name": "b118e-test"
+            }))
+            .unwrap(),
+        );
+        write_redwire_frame(&mut sock, &hello).await.unwrap();
+        let ack = read_redwire_frame(&mut sock).await.unwrap().unwrap();
+        assert_eq!(ack.kind, MessageKind::HelloAck);
+        write_redwire_frame(
+            &mut sock,
+            &Frame::new(MessageKind::AuthResponse, 2, Vec::new()),
+        )
+        .await
+        .unwrap();
+        let auth_ok = read_redwire_frame(&mut sock).await.unwrap().unwrap();
+        assert_eq!(auth_ok.kind, MessageKind::AuthOk);
+
+        // SELECT routes to hot mirror over private gRPC!
+        write_redwire_frame(
+            &mut sock,
+            &Frame::new(
+                MessageKind::Query,
+                3,
+                b"SELECT * FROM orders WHERE id = 42".to_vec(),
+            ),
+        )
+        .await
+        .unwrap();
+        let qres = read_redwire_frame(&mut sock).await.unwrap().unwrap();
+        assert_eq!(qres.kind, MessageKind::Result);
+        let qjson: JsonValue = serde_json::from_slice(&qres.payload).unwrap();
+        assert_eq!(qjson["rows"][0]["served_by"], "node-mirror");
+        assert_eq!(qjson["rows"][0]["read_only"], true);
+        assert_eq!(mirror_forwards.lock().last().unwrap().expected_range_id, 1);
+
+        // INSERT on read-only RedWire session returns READ_ONLY Error without touching owner!
+        write_redwire_frame(
+            &mut sock,
+            &Frame::new(
+                MessageKind::Query,
+                4,
+                b"INSERT INTO orders VALUES (9)".to_vec(),
+            ),
+        )
+        .await
+        .unwrap();
+        let err_frame = read_redwire_frame(&mut sock).await.unwrap().unwrap();
+        assert_eq!(err_frame.kind, MessageKind::Error);
+        let err_text = String::from_utf8_lossy(&err_frame.payload);
+        assert!(err_text.contains("READ_ONLY"), "err_text={err_text}");
+        assert_eq!(owner_forwards.lock().len(), 1);
+
+        wire_task.abort();
+
+        // The HTTP caller is resolved through the real data-node auth service.
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers.insert("x-reddb-read-only", "true".parse().unwrap());
+        let response = http_kv_get(
+            State(router.clone()),
+            Path(("orders".into(), "tenant-1".into())),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let last = mirror_forwards.lock().last().unwrap().clone();
+        assert!(matches!(
+            parse_routing_statement(&last.sql, &last.params_json),
+            Some(QueryExpr::KvCommand(KvCommand::Get { collection, key, .. }))
+                if collection == "orders" && key == "tenant-1"
+        ));
+        assert_eq!(last.principal, "router-test");
+        assert_eq!(last.role, "admin");
+        assert!(!last.anonymous_request);
+        assert!(last.read_only);
+        let forwarded = mirror_forwards.lock().len();
+        headers.insert("authorization", "Bearer invalid".parse().unwrap());
+        let denied = http_kv_get(
+            State(router.clone()),
+            Path(("orders".into(), "tenant-1".into())),
+            headers,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(mirror_forwards.lock().len(), forwarded);
+
+        // A topology update removes the only healthy mirror. The next
+        // read-only request must fail without dialing the primary.
+        shared_topo.write().ranges[0].hot_mirror_states[0].healthy = false;
+        let watcher = router.spawn_topology_watcher();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while router
+                .select_target(Some("orders"), Some(b"tenant-1"), true, None, false)
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher did not apply updated mirror state");
+        watcher.abort();
+        assert_eq!(owner_forwards.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn b118e_stateless_router_moved_transaction_is_terminal_and_non_retryable() {
+        let secret = "b118e-tx-secret";
+        let shared_topo = Arc::new(RwLock::new(ClusterTopologyReply::default()));
+        let (owner_addr, owner_forwards) = spawn_mock_data_node(
+            "node-owner",
+            secret,
+            Arc::clone(&shared_topo),
+            Some("transaction".to_string()),
+        )
+        .await;
+
+        *shared_topo.write() = ClusterTopologyReply {
+            cluster_id: "tx-cluster".to_string(),
+            supervisor_term: 1,
+            catalog_version: 1,
+            supervisor_leader_id: "node-owner".to_string(),
+            supervisor_leader_addr: owner_addr.clone(),
+            peers: vec![ClusterPeerEndpoint {
+                node_id: "node-owner".to_string(),
+                grpc_addr: owner_addr.clone(),
+                http_addr: "http://192.0.2.1:5000".to_string(),
+                redwire_addr: "192.0.2.1:5050".to_string(),
+                is_witness: false,
+            }],
+            ranges: vec![ClusterTopologyRange {
+                collection: "orders".to_string(),
+                range_id: 1,
+                shard_key_mode: "hash".to_string(),
+                slot_start: 0,
+                slot_end: 16_384,
+                owner_id: "node-owner".to_string(),
+                owner_grpc_addr: owner_addr.clone(),
+                owner_http_addr: "http://192.0.2.1:5000".to_string(),
+                owner_redwire_addr: "192.0.2.1:5050".to_string(),
+                hot_mirror_replicas: Vec::new(),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".to_string(),
+                hot_mirror_states: Vec::new(),
+                owner_applied_lsn: 10,
+            }],
+        };
+
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router-tx".to_string(),
+            seed_peers: vec![ClusterPeerInfo::data("node-owner", &owner_addr, "", "")],
+            shared_secret: Some(secret.to_string()),
+            inventory_id: None,
+            http_bind_addr: "127.0.0.1:0".to_string(),
+            wire_bind_addr: "127.0.0.1:0".to_string(),
+            topology_poll_interval: Duration::from_secs(10),
+            rpc_timeout: Duration::from_secs(3),
+        })
+        .expect("construct");
+        router.refresh_topology().await.expect("refresh");
+
+        let err = router
+            .forward_sql(
+                &Caller::default(),
+                "SELECT 1",
+                Vec::new(),
+                None,
+                Some("orders"),
+                Some(b"orders:1001"),
+                false,
+                None,
+                true,
+            )
+            .await
+            .expect_err("MOVED reason=transaction must be terminal");
+        assert!(
+            matches!(err, StatelessRouterError::Moved(ref m) if m.reason == "transaction"),
+            "unexpected err: {err:?}"
+        );
+        assert_eq!(
+            owner_forwards.lock().len(),
+            1,
+            "MOVED reason=transaction must NEVER be retried"
+        );
+    }
+}

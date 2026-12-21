@@ -421,6 +421,9 @@ pub fn run_server(config: ServerCommandConfig) -> Result<(), String> {
     if config.role == "witness" {
         return run_witness_server(config);
     }
+    if config.role == "router" {
+        return run_stateless_router_server(config);
+    }
     let Some(shape) = ServerShape::detect(&config) else {
         return Err("at least one server bind address must be configured".to_string());
     };
@@ -960,6 +963,62 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
     tokio_runtime
         .block_on(witness_server.serve_on(listener))
         .map_err(|err| format!("witness gRPC server: {err}"))
+}
+
+/// Boot a zero-storage stateless cluster router (`--role router` / `REDDB_NODE_ROLE=router`, `B-118e`).
+///
+/// Structurally never constructs [`RedDBRuntime`], never opens a `.rdb` file,
+/// never writes WAL/Raft state, and exposes client-facing HTTP (`5000`) +
+/// RedWire (`5050`) backed by authenticated private gRPC `55055` forwarding.
+fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String> {
+    let http_bind_addr = config
+        .http_bind_addr
+        .clone()
+        .unwrap_or_else(|| ServerTransport::Http.default_bind_addr().to_string());
+    let wire_bind_addr = config
+        .wire_bind_addr
+        .clone()
+        .unwrap_or_else(|| ServerTransport::Wire.default_bind_addr().to_string());
+    let default_node_id = format!("router-{}", std::process::id());
+    let router_cfg = crate::cluster::StatelessRouterConfig::from_env(
+        &default_node_id,
+        http_bind_addr.clone(),
+        wire_bind_addr.clone(),
+    )?;
+    let router = crate::cluster::StatelessRouterNode::new(router_cfg)?;
+
+    let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(config.workers.unwrap_or(2).clamp(1, 8))
+        .build()
+        .map_err(|err| format!("stateless router tokio runtime: {err}"))?;
+
+    tokio_runtime.block_on(async move {
+        let http_listener = tokio::net::TcpListener::bind(&http_bind_addr)
+            .await
+            .map_err(|err| format!("bind stateless router HTTP {http_bind_addr}: {err}"))?;
+        let wire_listener = tokio::net::TcpListener::bind(&wire_bind_addr)
+            .await
+            .map_err(|err| format!("bind stateless router RedWire {wire_bind_addr}: {err}"))?;
+
+        // The watcher polls immediately. Serve liveness while waiting for seeds.
+        let _watcher = router.spawn_topology_watcher();
+
+        tracing::info!(
+            target: "reddb::cluster::stateless_router",
+            node_id = %router.config().node_id,
+            http = %http_bind_addr,
+            wire = %wire_bind_addr,
+            "stateless cluster router online (zero local storage)"
+        );
+
+        let http_router = Arc::clone(&router);
+        let wire_router = Arc::clone(&router);
+        tokio::select! {
+            res = http_router.serve_http(http_listener) => res,
+            res = wire_router.serve_redwire(wire_listener) => res,
+        }
+    })
 }
 
 fn require_supervisor_secret(

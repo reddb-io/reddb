@@ -20,6 +20,12 @@ Cluster client Service ({{ .Values.cluster.replicaCount }} pod(s), RF={{ .Values
 
 Private internal cluster gRPC (headless Service, NEVER exposed to clients):
   {{ include "reddb.cluster.headless" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.cluster.service.grpcPort }}
+{{- if .Values.router.enabled }}
+
+Stateless Router Client Service (zero-PVC Deployment — data pods stay strictly private):
+  Wire: red://{{ include "reddb.router.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.router.service.wirePort }}
+  HTTP: http://{{ include "reddb.router.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.router.service.httpPort }}
+{{- end }}
 {{- else }}
 Primary (writer) client Service:
   Wire: red://{{ include "reddb.primary.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.primary.service.wirePort }}

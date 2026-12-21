@@ -17,7 +17,7 @@ require() {
 assert_grep() {
   local pattern="$1"
   local file="$2"
-  if ! grep -qE "$pattern" "$file"; then
+  if ! grep -qE -- "$pattern" "$file"; then
     echo "expected pattern not found in ${file}: ${pattern}" >&2
     exit 1
   fi
@@ -26,7 +26,7 @@ assert_grep() {
 assert_not_grep() {
   local pattern="$1"
   local file="$2"
-  if grep -qE "$pattern" "$file"; then
+  if grep -qE -- "$pattern" "$file"; then
     echo "unexpected pattern found in ${file}: ${pattern}" >&2
     exit 1
   fi
@@ -57,6 +57,7 @@ helm lint "${CHART}" -f "${CHART}/ci/standalone-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/primary-replica-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/serverless-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml"
+helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.autoscaling.enabled=true
 
 helm template smoke "${CHART}" --namespace reddb-test >"${TMP}/standalone.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
@@ -68,6 +69,15 @@ helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/serverless-values.yaml" >"${TMP}/serverless.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" >"${TMP}/cluster.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set router.enabled=true \
+  --set router.autoscaling.enabled=true \
+  --set ingress.enabled=true \
+  --set 'ingress.hosts[0].host=reddb.example.com' \
+  --set 'ingress.hosts[0].paths[0].path=/' \
+  --set 'ingress.hosts[0].paths[0].backend=cluster' \
+  --set cluster.service.type=LoadBalancer >"${TMP}/cluster-router.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set pgWire.enabled=true \
@@ -106,7 +116,7 @@ assert_grep 'name: RED_CLUSTER_HA_INTENT' "${TMP}/cluster.yaml"
 assert_grep 'smoke-reddb-cluster-0=http://smoke-reddb-cluster-0.smoke-reddb-cluster-headless.reddb-test.svc.cluster.local:55055' "${TMP}/cluster.yaml"
 
 # Optional PGWire + explicit REDDB_MEMORY_BUDGET
-assert_grep -- '--pg-bind' "${TMP}/cluster-pgwire.yaml"
+assert_grep '--pg-bind' "${TMP}/cluster-pgwire.yaml"
 assert_grep '0.0.0.0:5432' "${TMP}/cluster-pgwire.yaml"
 assert_grep 'name: pgwire' "${TMP}/cluster-pgwire.yaml"
 assert_grep 'name: REDDB_MEMORY_BUDGET' "${TMP}/cluster-pgwire.yaml"
@@ -147,6 +157,27 @@ assert_template_fails 'internal gRPC/replication services must never be exposed 
   --set 'ingress.hosts[0].host=reddb.example.com' \
   --set 'ingress.hosts[0].paths[0].path=/' \
   --set 'ingress.hosts[0].paths[0].backend=grpc'
+
+# --- Optional stateless router tier (`B-118e`) --------------------------------
+# Disabled by default in cluster mode:
+assert_not_grep 'app.kubernetes.io/component: router' "${TMP}/cluster.yaml"
+# Enabled in cluster-router: zero-PVC Deployment, HPA, --role router, REDDB_SUPERVISOR_SHARED_SECRET
+assert_grep 'kind: Deployment' "${TMP}/cluster-router.yaml"
+assert_grep 'kind: HorizontalPodAutoscaler' "${TMP}/cluster-router.yaml"
+assert_grep 'name: smoke-reddb-router' "${TMP}/cluster-router.yaml"
+assert_grep 'value: "router"' "${TMP}/cluster-router.yaml"
+assert_grep '--role' "${TMP}/cluster-router.yaml"
+# Fail-closed gates: router rejected on standalone and without REDDB_SUPERVISOR_SHARED_SECRET
+assert_template_fails 'router.enabled=true is only supported in mode=cluster' \
+  --set mode=standalone \
+  --set router.enabled=true
+assert_template_fails 'router.enabled=true is only supported in mode=cluster' \
+  -f "${CHART}/ci/primary-replica-values.yaml" --set router.enabled=true
+assert_template_fails 'router.enabled=true requires REDDB_SUPERVISOR_SHARED_SECRET' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set router.enabled=true \
+  --set supervisor.sharedSecret.required=false \
+  --set supervisor.sharedSecret.autoGenerate=false
 
 # --- Cluster bootstrap contract (issue #1234) ---------------------------------
 # Symmetric cluster members are non-owners: they must never receive auth
@@ -299,11 +330,48 @@ def check_k8s_docs(label: str, path: pathlib.Path, require_anti_affinity: bool =
                     )
 
 
-# Validate all 4 rendered Helm topologies
+# Validate all 4 rendered Helm topologies + optional stateless router tier (`B-118e`)
 check_k8s_docs("helm:standalone", tmp_dir / "standalone.yaml")
 check_k8s_docs("helm:serverless", tmp_dir / "serverless.yaml")
 check_k8s_docs("helm:primary-replica", tmp_dir / "primary-replica.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
 check_k8s_docs("helm:cluster", tmp_dir / "cluster.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
+check_k8s_docs("helm:cluster-router", tmp_dir / "cluster-router.yaml", require_anti_affinity=False, require_pdb=True, require_supervisor_secret=True, expect_kind="Deployment")
+
+# Verify cluster-router keeps data Service strictly ClusterIP and grants router -> data 55055 via podSelector only
+router_docs = [d for d in yaml.safe_load_all((tmp_dir / "cluster-router.yaml").read_text(encoding="utf-8")) if d]
+data_svc = [d for d in router_docs if d.get("kind") == "Service" and d.get("metadata", {}).get("name") == "smoke-reddb-cluster"]
+assert data_svc and data_svc[0]["spec"]["type"] == "ClusterIP", f"data cluster Service must be forced ClusterIP when router.enabled=true: {data_svc}"
+router_dep = [d for d in router_docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "smoke-reddb-router"]
+assert router_dep, "missing Deployment/smoke-reddb-router"
+router_pod = router_dep[0]["spec"]["template"]["spec"]
+assert not any("persistentVolumeClaim" in v for v in router_pod.get("volumes", [])), "router must have zero PVCs"
+ingress_backends = [
+    path["backend"]["service"]["name"]
+    for d in router_docs if d.get("kind") == "Ingress"
+    for rule in d["spec"]["rules"] for path in rule["http"]["paths"]
+]
+assert ingress_backends == ["smoke-reddb-router"], f"ingress bypasses router: {ingress_backends}"
+router_hpa = [d for d in router_docs if d.get("kind") == "HorizontalPodAutoscaler" and d.get("metadata", {}).get("name") == "smoke-reddb-router"]
+assert router_hpa, "missing HorizontalPodAutoscaler/smoke-reddb-router"
+assert "replicas" not in router_dep[0]["spec"], "HPA must manage replica count"
+assert router_hpa[0]["spec"]["scaleTargetRef"]["name"] == "smoke-reddb-router"
+router_svc = next(d for d in router_docs if d["kind"] == "Service" and d["metadata"]["name"] == "smoke-reddb-router")
+assert {p["port"] for p in router_svc["spec"]["ports"]} == {5000, 5050}
+assert router_svc["spec"]["selector"] == router_dep[0]["spec"]["selector"]["matchLabels"]
+assert data_svc[0]["spec"]["selector"]["app.kubernetes.io/component"] == "cluster"
+assert any(e["name"] == "REDDB_SUPERVISOR_SHARED_SECRET" and "secretKeyRef" in e["valueFrom"]
+           for e in router_pod["containers"][0]["env"]), "missing router supervisor Secret reference"
+cluster_np = [d for d in router_docs if d.get("kind") == "NetworkPolicy" and d.get("metadata", {}).get("name") == "smoke-reddb-cluster"]
+assert cluster_np, "missing NetworkPolicy/smoke-reddb-cluster"
+for rule in cluster_np[0]["spec"]["ingress"]:
+    ports = {p["port"] for p in rule["ports"]}
+    if ports.intersection({5000, 5050}):
+        assert all(source["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "cluster"
+                   for source in rule["from"]), f"direct access to data client ports: {rule}"
+grpc_rules = [r for r in cluster_np[0]["spec"]["ingress"] if any(p.get("port") == 55055 for p in r.get("ports", []))]
+assert grpc_rules and any((p.get("podSelector") or {}).get("matchLabels", {}).get("app.kubernetes.io/component") == "router" for p in grpc_rules[0].get("from", [])), (
+    f"cluster NetworkPolicy must allow router pods on 55055: {grpc_rules}"
+)
 
 # Validate composable placement.allowedHostnames / affinity.nodeAffinity + required podAntiAffinity (`B-110b`)
 def check_composable_affinity(label: str, path: pathlib.Path, expected_exprs_by_component: dict[str, tuple[str, list[str]]]):

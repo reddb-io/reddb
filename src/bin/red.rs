@@ -5099,8 +5099,11 @@ fn resolve_storage_profile(
     flags: &HashMap<String, FlagValue>,
     role: &str,
 ) -> Result<reddb::storage::StorageProfileSelection, String> {
-    let forced_role =
-        matches!(role, "standalone" | "primary" | "replica" | "witness").then(|| role);
+    let forced_role = matches!(
+        role,
+        "standalone" | "primary" | "replica" | "witness" | "router"
+    )
+    .then(|| role);
     Ok(resolve_operational_bootstrap_without_topology_env(flags, forced_role)?.storage_profile)
 }
 
