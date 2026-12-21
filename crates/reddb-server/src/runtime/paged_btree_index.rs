@@ -1,5 +1,8 @@
 //! Ordered secondary pages for scalar and fixed-arity composite BTREE indexes.
 
+#[path = "subtree_summary.rs"]
+pub(crate) mod subtree_summary;
+
 use super::index_store::{
     index_field_value, index_field_value_from, IndexMethodKind, IndexStore, RegisteredIndex,
 };
@@ -362,6 +365,9 @@ pub(super) struct RuntimeBtreeIndex {
     /// proving that 100% of entities in the immutable published `data_root` emitted
     /// a valid non-`SCAN_REQUIRED` posting in `index_root` (`B-71b`).
     certified_complete_root: parking_lot::RwLock<Option<(u32, u32, bool)>>,
+    /// Strictly in-RAM opt-in adjunct subtree aggregation summary (`B-74a`).
+    /// `None` by default (`0 B` overhead until explicitly attached). Never persisted.
+    subtree_summary: parking_lot::Mutex<Option<subtree_summary::SubtreeSummaryTree>>,
 }
 
 /// Attempts of a range read without the publication lock before it takes it.
@@ -390,6 +396,12 @@ struct OverlayBtree {
     omitted_rows: BTreeSet<EntityId>,
     revision: u64,
     touched: std::collections::HashMap<EntityId, (u64, Option<Vec<u8>>)>,
+    /// Bounded circular delta ring (`1,024` entries, ~8 KiB lazily allocated on
+    /// first write) recording modified `EntityId`s for O(Δ) repair-on-read (`B-74a`).
+    delta_ring: subtree_summary::OverlayDeltaRing,
+    /// First-touch pre-image relative to the immutable published `base_root`
+    /// for each dirty `EntityId` in the current generation (`B-74a`).
+    base_prior_keys: std::collections::HashMap<EntityId, subtree_summary::BasePriorKey>,
     /// Bytes held, kept current by every change: memory accounting asks on
     /// every statement and must not walk the overlay to answer.
     bytes: usize,
@@ -408,7 +420,32 @@ const OVERLAY_REVISION_BYTES: usize = std::mem::size_of::<u64>();
 const OVERLAY_ID_BYTES: usize = std::mem::size_of::<EntityId>();
 
 impl OverlayBtree {
+    fn record_base_prior(&mut self, entity_id: EntityId, prior: subtree_summary::BasePriorKey) {
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            self.base_prior_keys.entry(entity_id)
+        {
+            self.bytes += OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES + prior.heap_bytes();
+            slot.insert(prior);
+        }
+    }
+
+    fn release_base_prior(&mut self, entity_id: EntityId) {
+        if let Some(prior) = self.base_prior_keys.remove(&entity_id) {
+            self.release(OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES + prior.heap_bytes());
+        }
+    }
+
     fn insert(&mut self, key: Vec<u8>, entity_id: EntityId) {
+        self.insert_with_prior(key, entity_id, subtree_summary::BasePriorKey::Absent);
+    }
+
+    fn insert_with_prior(
+        &mut self,
+        key: Vec<u8>,
+        entity_id: EntityId,
+        prior: subtree_summary::BasePriorKey,
+    ) {
+        self.record_base_prior(entity_id, prior);
         self.remove_current(entity_id);
         if key.as_slice() == [SCAN_REQUIRED] {
             if self.scan_required.insert(entity_id) {
@@ -440,6 +477,7 @@ impl OverlayBtree {
     }
 
     fn mark_omitted(&mut self, entity_id: EntityId) {
+        self.record_base_prior(entity_id, subtree_summary::BasePriorKey::Unknown);
         self.remove_current(entity_id);
         if self.omitted_rows.insert(entity_id) {
             self.bytes += OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES;
@@ -485,6 +523,11 @@ impl OverlayBtree {
     }
 
     fn remove(&mut self, entity_id: EntityId) {
+        self.remove_with_prior(entity_id, subtree_summary::BasePriorKey::Unknown);
+    }
+
+    fn remove_with_prior(&mut self, entity_id: EntityId, prior: subtree_summary::BasePriorKey) {
+        self.record_base_prior(entity_id, prior);
         self.remove_current(entity_id);
         self.touch(entity_id, None);
     }
@@ -495,6 +538,7 @@ impl OverlayBtree {
             .checked_add(1)
             .expect("B-tree overlay revision exhausted");
         self.bytes += OVERLAY_ROW_BYTES + OVERLAY_REVISION_BYTES;
+        self.delta_ring.record(self.revision, id);
         self.touched.insert(id, (self.revision, key));
     }
 
@@ -517,6 +561,7 @@ impl OverlayBtree {
                 self,
                 Self {
                     revision: cut,
+                    delta_ring: subtree_summary::OverlayDeltaRing::at_revision(cut),
                     ..Default::default()
                 },
             ));
@@ -524,10 +569,28 @@ impl OverlayBtree {
         *self.last_broad_range.get_mut() = 0;
         let mut touched = std::mem::take(&mut self.touched);
         touched.retain(|id, (revision, key)| {
-            if *revision > cut || kept.is_some_and(|rows| rows.contains(id)) {
+            if *revision > cut {
+                // An earlier `<= cut` write to `id` may have been published into
+                // the new base root, so its base pre-image is no longer proven.
+                let old_heap = if let Some(prior) = self.base_prior_keys.get_mut(id) {
+                    let heap = prior.heap_bytes();
+                    *prior = subtree_summary::BasePriorKey::Unknown;
+                    heap
+                } else {
+                    0
+                };
+                if old_heap > 0 {
+                    self.release(old_heap);
+                }
+                return true;
+            }
+            if kept.is_some_and(|rows| rows.contains(id)) {
+                // Deferred rows were NOT published into the new base root:
+                // preserve their original `base_prior_keys` intact!
                 return true;
             }
             self.release_touch(*id, key.as_deref());
+            self.release_base_prior(*id);
             false
         });
         self.touched = touched;
@@ -535,7 +598,7 @@ impl OverlayBtree {
     }
 
     fn memory_bytes(&self) -> u64 {
-        self.bytes as u64
+        (self.bytes + self.delta_ring.memory_bytes()) as u64
     }
 
     /// The same total, recounted from the entries.
@@ -553,8 +616,15 @@ impl OverlayBtree {
                 key.as_ref().map_or(0, Vec::len) + OVERLAY_ROW_BYTES + OVERLAY_REVISION_BYTES
             })
             .sum::<usize>();
+        let priors = self
+            .base_prior_keys
+            .values()
+            .map(|prior| OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES + prior.heap_bytes())
+            .sum::<usize>();
         (postings
             + touched
+            + priors
+            + self.delta_ring.memory_bytes()
             + (self.scan_required.len() + self.omitted_rows.len())
                 * (OVERLAY_ID_BYTES + OVERLAY_ROW_BYTES)) as u64
     }
@@ -1439,6 +1509,11 @@ impl RuntimeBtreeIndex {
                 .as_ref()
                 .map_or(0, |schema| schema.iter().map(|name| name.len() + 24).sum())) as u64
             + self.overlay.read().memory_bytes()
+            + self
+                .subtree_summary
+                .lock()
+                .as_ref()
+                .map_or(0, |tree| tree.memory_bytes() as u64)
     }
 
     fn overlay_insert(
@@ -1543,7 +1618,7 @@ impl RuntimeBtreeIndex {
         entity_id: EntityId,
         fields: &[(String, Value)],
     ) -> Result<(), String> {
-        let Some(_key) = self
+        let Some(old_key) = self
             .projection
             .project_fields(fields)
             .map_err(|error| error.to_string())?
@@ -1553,7 +1628,9 @@ impl RuntimeBtreeIndex {
             // installed by `overlay_update` above those hooks.
             return Ok(());
         };
-        self.overlay.write().remove(entity_id);
+        self.overlay
+            .write()
+            .remove_with_prior(entity_id, subtree_summary::BasePriorKey::Known(old_key));
         Ok(())
     }
 
@@ -1575,9 +1652,12 @@ impl RuntimeBtreeIndex {
             return Ok(());
         }
         let mut overlay = self.overlay.write();
-        let _ = old_key;
+        let prior = old_key.map_or(
+            subtree_summary::BasePriorKey::Unknown,
+            subtree_summary::BasePriorKey::Known,
+        );
         if let Some(key) = new_key {
-            overlay.insert(key, entity_id);
+            overlay.insert_with_prior(key, entity_id, prior);
         } else {
             overlay.mark_omitted(entity_id);
         }
@@ -2578,7 +2658,13 @@ impl BtreeCheckpoint {
                     &provider.collection,
                 );
                 provider.generation.fetch_add(1, Ordering::AcqRel);
-                provider.overlay.write().retire_through(cut, rows)
+                let old_summary = provider.subtree_summary.lock().take();
+                let old_overlay = provider.overlay.write().retire_through(cut, rows);
+                if old_overlay.is_some() || old_summary.is_some() {
+                    Some((old_overlay, old_summary))
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>()
     }
@@ -4179,9 +4265,459 @@ impl IndexStore {
         record_covering_btree_hit(postings_visited);
         Ok(Some(results))
     }
+
+    /// Opt-in range numeric aggregation over an EXISTING covering paged BTREE
+    /// index using the pure in-RAM adjunct subtree summary (`B-74a`).
+    ///
+    /// Never creates indexes automatically, never writes to disk, never holds
+    /// `overlay.read()` across tree scans, and fails closed cleanly on active
+    /// transactions, ring overflow, high churn, generation mismatch, incomplete
+    /// coverage, missing base pre-images, or unsupported types.
+    pub(crate) fn paged_btree_subtree_range_agg(
+        &self,
+        runtime: &RedDBRuntime,
+        req: &SubtreeRangeAggRequest<'_>,
+        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+    ) -> crate::RedDBResult<
+        Result<subtree_summary::SubtreeAggResult, subtree_summary::SubtreeFallbackReason>,
+    > {
+        use subtree_summary::{
+            BasePriorKey, NumericSummaryCell, SubtreeAggResult, SubtreeAggTelemetry,
+            SubtreeFallbackReason, SubtreeSummaryTree,
+        };
+
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+        }
+
+        // Locate matching EXISTING covering paged BTREE index containing `req.agg_col`.
+        let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
+            let guard = self.paged_btrees.read();
+            let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
+                .values()
+                .filter(|provider| {
+                    provider.collection == req.table
+                        && req.index_name.is_none_or(|wanted| provider.name == wanted)
+                })
+                .filter_map(|provider| {
+                    if provider
+                        .projection
+                        .uuid_columns
+                        .iter()
+                        .any(|u| u == req.agg_col)
+                    {
+                        return None;
+                    }
+                    let pos = provider
+                        .projection
+                        .columns
+                        .iter()
+                        .position(|c| c == req.agg_col)?;
+                    Some((Arc::clone(provider), pos))
+                })
+                .collect();
+            candidates.sort_by(|(l, _), (r, _)| {
+                l.projection
+                    .columns
+                    .len()
+                    .cmp(&r.projection.columns.len())
+                    .then_with(|| l.name.cmp(&r.name))
+            });
+            candidates.into_iter().next()
+        };
+        let Some((provider, agg_col_pos)) = chosen else {
+            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+        };
+
+        if runtime.inner.transaction_state.has_active_transactions()
+            || self.indexed_mutation_active_for(req.table)
+        {
+            return Ok(Err(SubtreeFallbackReason::ActiveTransaction));
+        }
+
+        let store = runtime.db().store();
+        let Some(manager) = store.get_collection(req.table) else {
+            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+        };
+
+        let mut_gen0 = self.indexed_mutation_generation_for(req.table);
+        let gen0 = provider.generation.load(Ordering::Acquire);
+
+        let Some(index) = store.secondary_index_unfenced(
+            &provider.collection,
+            &provider.name,
+            &provider.identity,
+        ) else {
+            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+        };
+        let Some(data_root) = manager.backing_root_page() else {
+            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+        };
+        let Some(backing_source) = manager.backing_source() else {
+            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+        };
+        if !index.covers_source(backing_source.as_ref()) {
+            return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+        }
+        let Some(base_rows) = manager.backing_count_at_root(data_root) else {
+            return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+        };
+        if provider.generation.load(Ordering::Acquire) != gen0 {
+            return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+        }
+
+        let read_limit = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
+            .unwrap_or(usize::MAX)
+            .clamp(1, 16 * 1024 * 1024);
+        let snapshot_manager = runtime.inner.transaction_state.snapshot_manager();
+        if !provider.ensure_base_certified_complete(
+            &index,
+            backing_source.as_ref(),
+            store.format_version(),
+            read_limit,
+            &snapshot_manager,
+            data_root,
+            base_rows,
+            cancel,
+        )? {
+            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+        }
+
+        let index_root = index.root_page_id();
+
+        // Check whether a matching cached subtree summary already exists for
+        // `(gen0, index_root, agg_col_pos, span_capacity)`.
+        let cached_applied_rev: Option<u64> = {
+            let guard = provider.subtree_summary.lock();
+            guard.as_ref().and_then(|tree| {
+                (tree.generation() == gen0
+                    && tree.root_page_id() == index_root
+                    && tree.agg_col_pos() == agg_col_pos
+                    && tree.span_capacity() == req.config.span_capacity)
+                    .then_some(tree.applied_revision())
+            })
+        };
+
+        // Reconcile one dirty EntityId against MVCC visibility + live projection
+        // completely outside `overlay` and `subtree_summary` locks.
+        let reconcile_entity = |eid: EntityId,
+                                key_opt: &Option<Vec<u8>>|
+         -> crate::RedDBResult<
+            Result<Option<Vec<u8>>, SubtreeFallbackReason>,
+        > {
+            let entity = manager
+                .try_get(eid, read_limit)
+                .map_err(crate::RedDBError::from)?;
+            let visible_entity = entity.as_ref().filter(|e| {
+                let xmin_ok = e.xmin == 0
+                    || (!snapshot_manager.is_aborted(e.xmin)
+                        && !snapshot_manager.is_active(e.xmin));
+                let xmax_ok = e.xmax == 0 || snapshot_manager.is_aborted(e.xmax);
+                xmin_ok && xmax_ok
+            });
+            match (key_opt, visible_entity) {
+                (Some(key), Some(e)) => {
+                    let mut buf = [0u8; SECONDARY_KEY_BYTES_MAX];
+                    match provider.projection.project(e, &mut buf) {
+                        Ok(Some(len)) if &buf[..len] == key.as_slice() => Ok(Ok(Some(key.clone()))),
+                        _ => Ok(Err(SubtreeFallbackReason::ActiveTransaction)),
+                    }
+                }
+                (Some(_), None) => Ok(Ok(None)),
+                (None, None) => Ok(Ok(None)),
+                (None, Some(_)) => Ok(Err(SubtreeFallbackReason::ActiveTransaction)),
+            }
+        };
+
+        // Take a short `overlay.read()` snapshot (never held across tree build/repair).
+        enum OverlayPlan {
+            Repair {
+                rev0: u64,
+                deltas: Vec<(EntityId, Option<Vec<u8>>, BasePriorKey)>,
+            },
+            Build {
+                rev0: u64,
+                touched_seed: std::collections::HashMap<EntityId, Option<Vec<u8>>>,
+            },
+        }
+
+        let plan = {
+            let overlay = provider.overlay.read();
+            if !overlay.scan_required.is_empty() || !overlay.omitted_rows.is_empty() {
+                return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
+            }
+            let rev0 = overlay.revision;
+            if let Some(applied_rev) = cached_applied_rev {
+                match overlay.delta_ring.coalesced_ids_since(applied_rev) {
+                    Some(ids) => {
+                        if overlay.touched.len() > req.config.max_overlay_churn {
+                            return Ok(Err(SubtreeFallbackReason::ChurnGate));
+                        }
+                        let mut deltas = Vec::with_capacity(ids.len());
+                        for eid in ids {
+                            if let Some((_, key_opt)) = overlay.touched.get(&eid) {
+                                let prior = overlay
+                                    .base_prior_keys
+                                    .get(&eid)
+                                    .cloned()
+                                    .unwrap_or(BasePriorKey::Unknown);
+                                deltas.push((eid, key_opt.clone(), prior));
+                            }
+                        }
+                        OverlayPlan::Repair { rev0, deltas }
+                    }
+                    None => {
+                        drop(overlay);
+                        *provider.subtree_summary.lock() = None;
+                        return Ok(Err(SubtreeFallbackReason::RingOverflow));
+                    }
+                }
+            } else {
+                if overlay.touched.len() > req.config.max_overlay_churn {
+                    return Ok(Err(SubtreeFallbackReason::ChurnGate));
+                }
+                let touched_seed = overlay
+                    .touched
+                    .iter()
+                    .map(|(&id, (_, key_opt))| (id, key_opt.clone()))
+                    .collect();
+                OverlayPlan::Build { rev0, touched_seed }
+            }
+        };
+
+        let (rev0, repaired_rows) = match plan {
+            OverlayPlan::Repair { rev0, mut deltas } => {
+                for (eid, key_opt, _) in &mut deltas {
+                    match reconcile_entity(*eid, key_opt)? {
+                        Ok(resolved) => *key_opt = resolved,
+                        Err(reason) => return Ok(Err(reason)),
+                    }
+                }
+                let mut guard = provider.subtree_summary.lock();
+                let Some(tree) = guard.as_mut() else {
+                    return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+                };
+                if tree.generation() != gen0 || tree.root_page_id() != index_root {
+                    *guard = None;
+                    return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+                }
+                match tree.apply_repair_batch(rev0, &deltas) {
+                    Ok(repaired) => (rev0, repaired),
+                    Err(reason) => {
+                        *guard = None;
+                        return Ok(Err(reason));
+                    }
+                }
+            }
+            OverlayPlan::Build {
+                rev0,
+                mut touched_seed,
+            } => {
+                for (&eid, key_opt) in &mut touched_seed {
+                    match reconcile_entity(eid, key_opt)? {
+                        Ok(resolved) => *key_opt = resolved,
+                        Err(reason) => return Ok(Err(reason)),
+                    }
+                }
+                let Some(built) = SubtreeSummaryTree::build(
+                    &index,
+                    gen0,
+                    agg_col_pos,
+                    rev0,
+                    &touched_seed,
+                    req.config,
+                )
+                .map_err(crate::RedDBError::from)?
+                else {
+                    return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                };
+                if provider.generation.load(Ordering::Acquire) != gen0 {
+                    return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+                }
+                *provider.subtree_summary.lock() = Some(built);
+                (rev0, 0)
+            }
+        };
+
+        let result = if !admits_a_key(req.lower, req.upper) {
+            SubtreeAggResult {
+                summary: NumericSummaryCell::default(),
+                telemetry: SubtreeAggTelemetry {
+                    repaired_rows,
+                    used_summary: true,
+                    ..Default::default()
+                },
+            }
+        } else {
+            let mut guard = provider.subtree_summary.lock();
+            let Some(tree) = guard.as_mut() else {
+                return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+            };
+            if tree.generation() != gen0 || tree.root_page_id() != index_root {
+                *guard = None;
+                return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+            }
+            let Some(res) = tree
+                .query_range(
+                    &index,
+                    req.lower,
+                    req.upper,
+                    req.need_extremes,
+                    req.need_sum,
+                    repaired_rows,
+                )
+                .map_err(crate::RedDBError::from)?
+            else {
+                return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+            };
+            res
+        };
+
+        let linearizable = provider.generation.load(Ordering::Acquire) == gen0
+            && provider.overlay.read().revision == rev0
+            && self.indexed_mutation_generation_for(req.table) == mut_gen0
+            && !runtime.inner.transaction_state.has_active_transactions();
+        if !linearizable {
+            return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+        }
+
+        Ok(Ok(result))
+    }
+
+    pub(crate) fn paged_btree_has_subtree_summary(
+        &self,
+        collection: &str,
+        index_name: &str,
+    ) -> bool {
+        self.paged_btrees
+            .read()
+            .get(&(collection.to_string(), index_name.to_string()))
+            .is_some_and(|provider| provider.subtree_summary.lock().is_some())
+    }
+}
+
+/// Request descriptor for opt-in adjunct subtree range aggregation (`B-74a`).
+pub(crate) struct SubtreeRangeAggRequest<'a> {
+    pub(crate) table: &'a str,
+    pub(crate) index_name: Option<&'a str>,
+    pub(crate) agg_col: &'a str,
+    pub(crate) lower: Bound<&'a [u8]>,
+    pub(crate) upper: Bound<&'a [u8]>,
+    pub(crate) need_extremes: bool,
+    pub(crate) need_sum: bool,
+    pub(crate) config: subtree_summary::SubtreeSummaryConfig,
+}
+
+/// Encode an inclusive leading-column `BETWEEN low AND high` predicate into
+/// ordered secondary-key bounds suitable for single-column OR composite
+/// covering paged BTREE indexes (`[encode(low), successor(encode(high)))`).
+pub(crate) fn encode_prefix_between_bounds(
+    low: Option<&Value>,
+    high: Option<&Value>,
+) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    let lower = match low {
+        None => Unbounded,
+        Some(v) => Included(encode_bound(v)?),
+    };
+    let upper = match high {
+        None => Unbounded,
+        Some(v) => {
+            let encoded = encode_bound(v)?;
+            successor(encoded).map(Excluded).unwrap_or(Unbounded)
+        }
+    };
+    Some((lower, upper))
 }
 
 impl RedDBRuntime {
+    /// Opt-in range numeric aggregation over an EXISTING covering paged BTREE
+    /// index backed by a pure in-RAM adjunct subtree summary (`B-74a`).
+    ///
+    /// Never creates indexes automatically and never persists bytes to disk.
+    /// Returns `Ok(None)` when the summary fails closed so callers fall back
+    /// cleanly to standard SQL execution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_btree_subtree_range_agg_json(
+        &self,
+        table: &str,
+        index_name: Option<&str>,
+        agg_col: &str,
+        low: Option<&Value>,
+        high: Option<&Value>,
+        need_extremes: bool,
+        need_sum: bool,
+        span_capacity: Option<usize>,
+    ) -> crate::RedDBResult<Option<crate::serde_json::Value>> {
+        let Some((lower_owned, upper_owned)) = encode_prefix_between_bounds(low, high) else {
+            return Ok(None);
+        };
+        let mut config = subtree_summary::SubtreeSummaryConfig::default();
+        if let Some(cap) = span_capacity {
+            config.span_capacity = cap.max(1);
+        }
+        let req = SubtreeRangeAggRequest {
+            table,
+            index_name,
+            agg_col,
+            lower: as_slices(&lower_owned),
+            upper: as_slices(&upper_owned),
+            need_extremes,
+            need_sum,
+            config,
+        };
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        match self
+            .index_store_ref()
+            .paged_btree_subtree_range_agg(self, &req, &cancel)?
+        {
+            Ok(res) => {
+                let sum_val = if res.summary.non_null_count == 0 {
+                    Value::Null
+                } else {
+                    res.summary.sum.to_value()
+                };
+                let avg_val = res.summary.avg().map_or(Value::Null, Value::Float);
+                let min_val = res
+                    .summary
+                    .min
+                    .map_or(Value::Null, subtree_summary::NumericOrderedValue::to_value);
+                let max_val = res
+                    .summary
+                    .max
+                    .map_or(Value::Null, subtree_summary::NumericOrderedValue::to_value);
+                let telemetry = crate::serde_json::json!({
+                    "leaves_total": res.telemetry.leaves_total,
+                    "leaves_visited": res.telemetry.leaves_visited,
+                    "leaves_skipped": res.telemetry.leaves_skipped,
+                    "repaired_rows": res.telemetry.repaired_rows,
+                    "repaired_extreme_leaves": res.telemetry.repaired_extreme_leaves,
+                    "used_summary": res.telemetry.used_summary,
+                    "fallback_reason": res.telemetry.fallback_reason.map(|r| r.as_str()),
+                });
+                Ok(Some(crate::serde_json::json!({
+                    "count": res.summary.count,
+                    "non_null_count": res.summary.non_null_count,
+                    "sum": sum_val.to_json(),
+                    "avg": avg_val.to_json(),
+                    "min": min_val.to_json(),
+                    "max": max_val.to_json(),
+                    "telemetry": telemetry,
+                })))
+            }
+            Err(reason) => {
+                let _ = reason.as_str();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Returns whether an in-RAM adjunct subtree summary is currently attached
+    /// to `(table, index_name)`. Always `false` immediately after open/reopen.
+    pub fn paged_btree_has_subtree_summary(&self, table: &str, index_name: &str) -> bool {
+        self.index_store_ref()
+            .paged_btree_has_subtree_summary(table, index_name)
+    }
+
     pub(super) fn prepare_paged_btree(
         &self,
         index: &RegisteredIndex,
@@ -4262,6 +4798,7 @@ impl RedDBRuntime {
                 overlay: parking_lot::RwLock::new(overlay),
                 generation: AtomicU64::new(0),
                 certified_complete_root: parking_lot::RwLock::new(None),
+                subtree_summary: parking_lot::Mutex::new(None),
             }),
         );
         if index.columns.len() >= 2 {
@@ -7423,5 +7960,912 @@ mod tests {
         );
         assert_eq!(ov_hits, 0, "oversized dirty overlay must bail via CostGate");
         assert_eq!(ov_skip, Some(super::CoveringBtreeSkipReason::CostGate));
+    }
+
+    fn b74a_sql_oracle(
+        runtime: &RedDBRuntime,
+        table: &str,
+        lo: Option<i64>,
+        hi: Option<i64>,
+    ) -> (u64, u64, Value, Value, Value, Value) {
+        let where_clause = match (lo, hi) {
+            (Some(l), Some(h)) => format!(" WHERE bucket BETWEEN {l} AND {h}"),
+            (Some(l), None) => format!(" WHERE bucket >= {l}"),
+            (None, Some(h)) => format!(" WHERE bucket <= {h}"),
+            (None, None) => String::new(),
+        };
+        let sql = format!(
+            "SELECT COUNT(*) AS cnt, COUNT(amount) AS nn, SUM(amount) AS s, AVG(amount) AS a, MIN(amount) AS mn, MAX(amount) AS mx FROM {table}{where_clause}"
+        );
+        let result = runtime.execute_query(&sql).expect("sql oracle");
+        assert_eq!(result.result.records.len(), 1);
+        let row = &result.result.records[0];
+        let count = match row.get("cnt").unwrap_or(&Value::Null) {
+            Value::Integer(n) => *n as u64,
+            Value::BigInt(n) => *n as u64,
+            Value::UnsignedInteger(n) => *n,
+            other => panic!("unexpected COUNT(*) value: {other:?}"),
+        };
+        let non_null = match row.get("nn").unwrap_or(&Value::Null) {
+            Value::Integer(n) => *n as u64,
+            Value::BigInt(n) => *n as u64,
+            Value::UnsignedInteger(n) => *n,
+            other => panic!("unexpected COUNT(amount) value: {other:?}"),
+        };
+        (
+            count,
+            non_null,
+            row.get("s").cloned().unwrap_or(Value::Null),
+            row.get("a").cloned().unwrap_or(Value::Null),
+            row.get("mn").cloned().unwrap_or(Value::Null),
+            row.get("mx").cloned().unwrap_or(Value::Null),
+        )
+    }
+
+    fn b74a_assert_summary_matches_oracle(
+        runtime: &RedDBRuntime,
+        table: &str,
+        index_name: &str,
+        lo: Option<i64>,
+        hi: Option<i64>,
+        span_capacity: usize,
+    ) -> super::subtree_summary::SubtreeAggResult {
+        let low_val = lo.map(Value::Integer);
+        let high_val = hi.map(Value::Integer);
+        let (lower_owned, upper_owned) =
+            super::encode_prefix_between_bounds(low_val.as_ref(), high_val.as_ref())
+                .expect("encode bounds");
+        let req = super::SubtreeRangeAggRequest {
+            table,
+            index_name: Some(index_name),
+            agg_col: "amount",
+            lower: super::as_slices(&lower_owned),
+            upper: super::as_slices(&upper_owned),
+            need_extremes: true,
+            need_sum: true,
+            config: super::subtree_summary::SubtreeSummaryConfig {
+                span_capacity,
+                ..Default::default()
+            },
+        };
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        let res = runtime
+            .index_store_ref()
+            .paged_btree_subtree_range_agg(runtime, &req, &cancel)
+            .expect("subtree range agg call")
+            .expect("subtree summary should answer");
+
+        let (o_cnt, o_nn, o_sum, o_avg, o_min, o_max) = b74a_sql_oracle(runtime, table, lo, hi);
+        assert_eq!(
+            res.summary.count, o_cnt,
+            "COUNT(*) mismatch for {lo:?}..={hi:?}"
+        );
+        assert_eq!(
+            res.summary.non_null_count, o_nn,
+            "COUNT(amount) mismatch for {lo:?}..={hi:?}"
+        );
+        let got_sum = if res.summary.non_null_count == 0 {
+            Value::Null
+        } else {
+            res.summary.sum.to_value()
+        };
+        match (&got_sum, &o_sum) {
+            (Value::Float(a), Value::Float(b)) => {
+                assert!((a - b).abs() < 1e-6, "SUM float mismatch: {a} vs {b}");
+            }
+            _ => assert_eq!(got_sum, o_sum, "SUM mismatch for {lo:?}..={hi:?}"),
+        }
+        let got_avg = res.summary.avg().map_or(Value::Null, Value::Float);
+        match (&got_avg, &o_avg) {
+            (Value::Float(a), Value::Float(b)) => {
+                assert!((a - b).abs() < 1e-6, "AVG mismatch: {a} vs {b}");
+            }
+            _ => assert_eq!(got_avg, o_avg, "AVG mismatch for {lo:?}..={hi:?}"),
+        }
+        let got_min = res.summary.min.map_or(
+            Value::Null,
+            super::subtree_summary::NumericOrderedValue::to_value,
+        );
+        let got_max = res.summary.max.map_or(
+            Value::Null,
+            super::subtree_summary::NumericOrderedValue::to_value,
+        );
+        assert_eq!(got_min, o_min, "MIN mismatch for {lo:?}..={hi:?}");
+        assert_eq!(got_max, o_max, "MAX mismatch for {lo:?}..={hi:?}");
+        res
+    }
+
+    #[test]
+    fn b74a_multi_leaf_between_exact_parity_and_leaf_skip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("b74a_multi_leaf.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let runtime = open(&options);
+
+        runtime
+            .execute_query("CREATE TABLE b74a_metrics (id INTEGER, bucket INTEGER, amount INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query(
+                "CREATE INDEX idx_b74a_bucket_amount ON b74a_metrics (bucket, amount) USING BTREE",
+            )
+            .expect("create index");
+
+        // 4,500 rows across 150 buckets (30 rows/bucket, mix of positive, negative, and NULL).
+        let mut id = 1i64;
+        for bucket_start in (0..150i64).step_by(5) {
+            let mut vals = Vec::with_capacity(150);
+            for bucket in bucket_start..(bucket_start + 5) {
+                for j in 0..30i64 {
+                    if (bucket + j) % 19 == 0 {
+                        vals.push(format!("({id},{bucket},NULL)"));
+                    } else {
+                        let amount = ((bucket * 37 + j * 13) % 500) - 120;
+                        vals.push(format!("({id},{bucket},{amount})"));
+                    }
+                    id += 1;
+                }
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b74a_metrics (id, bucket, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("batch insert");
+        }
+        runtime.flush().expect("checkpoint");
+        assert!(
+            !runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"),
+            "adjunct subtree summary must be strictly opt-in (None by default)"
+        );
+
+        // 1. Default 512-row leaf spans (~9 leaves): wide BETWEEN skips >= 5 interior leaves
+        //    and visits <= 2 boundary leaves!
+        let wide_default = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_metrics",
+            "idx_b74a_bucket_amount",
+            Some(15),
+            Some(135),
+            512,
+        );
+        assert!(wide_default.telemetry.used_summary);
+        assert!(
+            wide_default.telemetry.leaves_skipped >= 5,
+            "expected >= 5 skipped leaves, got {:?}",
+            wide_default.telemetry
+        );
+        assert!(
+            wide_default.telemetry.leaves_visited <= 2,
+            "expected <= 2 boundary leaves visited, got {:?}",
+            wide_default.telemetry
+        );
+        assert!(runtime.paged_btree_has_subtree_summary("b74a_metrics", "idx_b74a_bucket_amount"));
+
+        // 2. Small-group skip (<= 2 covered spans at span_capacity = 512) falls back to direct scan.
+        let small = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_metrics",
+            "idx_b74a_bucket_amount",
+            Some(50),
+            Some(51),
+            512,
+        );
+        assert!(!small.telemetry.used_summary);
+        assert_eq!(
+            small.telemetry.fallback_reason,
+            Some(super::subtree_summary::SubtreeFallbackReason::SmallGroup)
+        );
+        assert_eq!(small.telemetry.leaves_skipped, 0);
+
+        // 3. Finer 64-row leaf spans (~70 leaves): wide BETWEEN skips >= 40 leaves & visits <= 2!
+        let wide_64 = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_metrics",
+            "idx_b74a_bucket_amount",
+            Some(20),
+            Some(125),
+            64,
+        );
+        assert!(wide_64.telemetry.used_summary);
+        assert!(wide_64.telemetry.leaves_skipped >= 40);
+        assert!(wide_64.telemetry.leaves_visited <= 2);
+
+        // 4. Full unbounded range skips 100% of leaves (`leaves_visited == 0`)!
+        let full = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_metrics",
+            "idx_b74a_bucket_amount",
+            None,
+            None,
+            64,
+        );
+        assert!(full.telemetry.used_summary);
+        assert_eq!(full.telemetry.leaves_visited, 0);
+        assert_eq!(full.telemetry.leaves_skipped, full.telemetry.leaves_total);
+
+        // 5. Inverted empty range returns 0 cleanly.
+        let empty = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_metrics",
+            "idx_b74a_bucket_amount",
+            Some(120),
+            Some(30),
+            64,
+        );
+        assert_eq!(empty.summary.count, 0);
+        assert_eq!(empty.summary.non_null_count, 0);
+
+        // 6. Public JSON helper returns exact matching fields & telemetry.
+        let json = runtime
+            .paged_btree_subtree_range_agg_json(
+                "b74a_metrics",
+                Some("idx_b74a_bucket_amount"),
+                "amount",
+                Some(&Value::Integer(20)),
+                Some(&Value::Integer(125)),
+                true,
+                true,
+                Some(64),
+            )
+            .expect("json call")
+            .expect("json result");
+        assert_eq!(json["count"].as_u64(), Some(wide_64.summary.count));
+        assert_eq!(
+            json["non_null_count"].as_u64(),
+            Some(wide_64.summary.non_null_count)
+        );
+        assert_eq!(json["telemetry"]["used_summary"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn b74a_repair_on_read_insert_update_delete_extremes_nulls_and_mixed_types() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("b74a_repair.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let runtime = open(&options);
+
+        runtime
+            .execute_query("CREATE TABLE b74a_rw (id INTEGER, bucket INTEGER, amount INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_b74a_rw ON b74a_rw (bucket, amount) USING BTREE")
+            .expect("create index");
+
+        // 1,200 base rows across buckets 1..=120 (10 rows/bucket), plus unique extreme markers
+        // in interior bucket 60 (`-99999` and `+99999`).
+        let mut id = 1i64;
+        for chunk in (1..=120i64).step_by(10) {
+            let mut vals = Vec::with_capacity(100);
+            for bucket in chunk..(chunk + 10) {
+                for j in 0..10i64 {
+                    let amount = if bucket == 60 && j == 0 {
+                        -99_999
+                    } else if bucket == 60 && j == 9 {
+                        99_999
+                    } else {
+                        bucket * 10 + j
+                    };
+                    vals.push(format!("({id},{bucket},{amount})"));
+                    id += 1;
+                }
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b74a_rw (id, bucket, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert");
+        }
+        runtime.flush().expect("checkpoint");
+
+        // Prime the adjunct subtree summary (`span_capacity = 64` -> ~19 leaves).
+        let base = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_rw",
+            "idx_b74a_rw",
+            Some(15),
+            Some(105),
+            64,
+        );
+        assert!(base.telemetry.used_summary);
+        assert!(base.telemetry.leaves_skipped >= 10);
+        assert_eq!(base.telemetry.repaired_rows, 0);
+
+        // 1. Live INSERTs (inside range, before first leaf, after last leaf, and NULL).
+        runtime
+            .execute_query(
+                "INSERT INTO b74a_rw (id, bucket, amount) VALUES \
+                 (5001, 55, 4242), (5002, -5, 777), (5003, 500, 888), (5004, 55, NULL)",
+            )
+            .expect("live inserts");
+        let after_ins = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_rw",
+            "idx_b74a_rw",
+            Some(15),
+            Some(105),
+            64,
+        );
+        assert!(after_ins.telemetry.used_summary);
+        assert_eq!(after_ins.telemetry.repaired_rows, 4);
+
+        // Also check full range including out-of-base-bounds rows `-5` and `500`.
+        let full_after_ins =
+            b74a_assert_summary_matches_oracle(&runtime, "b74a_rw", "idx_b74a_rw", None, None, 64);
+        assert_eq!(full_after_ins.telemetry.repaired_rows, 0);
+
+        // 2. Live UPDATEs: same-bucket amount change + cross-span bucket move out of range
+        //    + cross-span move into range.
+        runtime
+            .execute_query("UPDATE b74a_rw SET amount = 12345 WHERE bucket = 50 AND amount = 500")
+            .expect("update same span");
+        runtime
+            .execute_query("UPDATE b74a_rw SET bucket = 200 WHERE bucket = 40 AND amount = 401")
+            .expect("update move out");
+        runtime
+            .execute_query(
+                "UPDATE b74a_rw SET bucket = 45, amount = -7777 WHERE bucket = 2 AND amount = 21",
+            )
+            .expect("update move in");
+        let after_upd = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_rw",
+            "idx_b74a_rw",
+            Some(15),
+            Some(105),
+            64,
+        );
+        assert!(after_upd.telemetry.used_summary);
+        assert!(after_upd.telemetry.repaired_rows >= 3);
+
+        // 3. DELETE the unique MIN (`-99999`) AND unique MAX (`+99999`) inside interior bucket 60
+        //    -> triggers targeted single-leaf extreme repair (`repaired_extreme_leaves > 0`)!
+        runtime
+            .execute_query("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = -99999")
+            .expect("delete min");
+        runtime
+            .execute_query("DELETE FROM b74a_rw WHERE bucket = 60 AND amount = 99999")
+            .expect("delete max");
+        let after_del_extremes = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_rw",
+            "idx_b74a_rw",
+            Some(15),
+            Some(105),
+            64,
+        );
+        assert!(after_del_extremes.telemetry.used_summary);
+        assert_eq!(after_del_extremes.telemetry.repaired_rows, 2);
+        assert!(
+            after_del_extremes.telemetry.repaired_extreme_leaves >= 1,
+            "deleting interior MIN/MAX must trigger targeted leaf extreme repair: {:?}",
+            after_del_extremes.telemetry
+        );
+
+        // 4. Rolled-back transaction INSERT must NEVER be counted after ROLLBACK.
+        runtime.execute_query("BEGIN").expect("begin");
+        runtime
+            .execute_query("INSERT INTO b74a_rw (id, bucket, amount) VALUES (9001, 55, 555555)")
+            .expect("tx insert");
+        runtime.execute_query("ROLLBACK").expect("rollback");
+        let after_rollback = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_rw",
+            "idx_b74a_rw",
+            Some(15),
+            Some(105),
+            64,
+        );
+        assert_eq!(
+            after_rollback.summary.count,
+            after_del_extremes.summary.count
+        );
+        assert_eq!(after_rollback.summary.sum, after_del_extremes.summary.sum);
+
+        // 5. Float table: deleting a large float triggers targeted exact leaf sum recompute
+        //    with zero cancellation drift!
+        runtime
+            .execute_query("CREATE TABLE b74a_flt (id INTEGER, bucket INTEGER, amount FLOAT)")
+            .expect("create float table");
+        runtime
+            .execute_query("CREATE INDEX idx_b74a_flt ON b74a_flt (bucket, amount) USING BTREE")
+            .expect("create float index");
+        let mut fid = 1i64;
+        for chunk in (1..=60i64).step_by(10) {
+            let mut vals = Vec::with_capacity(100);
+            for bucket in chunk..(chunk + 10) {
+                for j in 0..10i64 {
+                    let amount = if bucket == 30 && j == 0 {
+                        1.0e12_f64
+                    } else {
+                        (bucket as f64) * 0.25 + (j as f64) * 0.125
+                    };
+                    vals.push(format!("({fid},{bucket},{amount})"));
+                    fid += 1;
+                }
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b74a_flt (id, bucket, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("float insert");
+        }
+        runtime.flush().expect("float checkpoint");
+        let _ = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_flt",
+            "idx_b74a_flt",
+            Some(5),
+            Some(55),
+            64,
+        );
+        runtime
+            .execute_query("DELETE FROM b74a_flt WHERE bucket = 30 AND amount > 1000000.0")
+            .expect("delete huge float");
+        let flt_after = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_flt",
+            "idx_b74a_flt",
+            Some(5),
+            Some(55),
+            64,
+        );
+        assert!(flt_after.telemetry.used_summary);
+        assert!(
+            flt_after.telemetry.repaired_extreme_leaves >= 1,
+            "deleting float must trigger targeted leaf sum recompute"
+        );
+    }
+
+    #[test]
+    fn b74a_deferred_delete_revision_le_cut_never_resurrects() {
+        use super::subtree_summary::{BasePriorKey, SubtreeSummaryConfig, SubtreeSummaryTree};
+        use crate::storage::unified::hash_index::DeferredRows;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("b74a_deferred.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let runtime = open(&options);
+
+        runtime
+            .execute_query("CREATE TABLE b74a_def (id INTEGER, bucket INTEGER, amount INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_b74a_def ON b74a_def (bucket, amount) USING BTREE")
+            .expect("create index");
+
+        let mut id = 1i64;
+        for chunk in (0..60i64).step_by(10) {
+            let mut vals = Vec::with_capacity(100);
+            for bucket in chunk..(chunk + 10) {
+                for j in 0..10i64 {
+                    let amount = bucket * 100 + j + 1;
+                    vals.push(format!("({id},{bucket},{amount})"));
+                    id += 1;
+                }
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b74a_def (id, bucket, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert");
+        }
+        runtime.flush().expect("checkpoint");
+
+        // Fetch the published SecondaryIndexRead and pick a real interior base posting as victim.
+        let provider = runtime
+            .index_store_ref()
+            .paged_btrees
+            .read()
+            .get(&("b74a_def".to_string(), "idx_b74a_def".to_string()))
+            .cloned()
+            .expect("provider");
+        let index = runtime
+            .db()
+            .store()
+            .secondary_index_unfenced(&provider.collection, &provider.name, &provider.identity)
+            .expect("published index");
+
+        let mut all_base: Vec<(Vec<u8>, EntityId, i64)> = Vec::new();
+        index
+            .try_for_each(|key, eid| {
+                let Some(super::subtree_summary::NumericOrderedValue::Integer(amt)) =
+                    super::subtree_summary::decode_ordered_numeric_column(key, 1).expect("decode")
+                else {
+                    panic!("expected integer amount");
+                };
+                all_base.push((key.to_vec(), eid, amt));
+                Ok(())
+            })
+            .expect("scan base");
+        assert_eq!(all_base.len(), 600);
+
+        // Simulate a deferred DELETE at `rev <= cut` plus a newer INSERT at `rev > cut`:
+        // `base_root` STILL contains `victim` because the checkpoint deferred it!
+        let (victim_key, victim_id, victim_amount) = all_base[300].clone();
+        let (second_victim_key, second_victim_id, second_victim_amount) = all_base[350].clone();
+        let mut overlay = super::OverlayBtree::default();
+        overlay.remove_with_prior(victim_id, BasePriorKey::Known(victim_key.clone()));
+        let cut = overlay.revision;
+
+        // Also record a post-cut live insert (`rev > cut`) with key for `(bucket=30, amount=7777)`.
+        let new_eid = EntityId::new(999_999);
+        let new_key = provider
+            .projection
+            .project_fields(&[
+                ("bucket".to_string(), Value::Integer(30)),
+                ("amount".to_string(), Value::Integer(7777)),
+            ])
+            .expect("project")
+            .expect("key");
+        overlay.insert_with_prior(new_key.clone(), new_eid, BasePriorKey::Absent);
+
+        let deferred_set: std::collections::HashSet<EntityId> =
+            std::iter::once(victim_id).collect();
+        assert!(overlay
+            .retire_through(cut, DeferredRows::Rows(&deferred_set))
+            .is_none());
+        assert_eq!(
+            overlay.memory_bytes(),
+            overlay.recounted_bytes(),
+            "memory accounting must remain exact after deferred retire_through"
+        );
+        // Verify P0 precondition: victim has `revision <= cut`, `key == None`, and preserved `Known` prior!
+        let (victim_rev, victim_entry) = &overlay.touched[&victim_id];
+        assert!(*victim_rev <= cut);
+        assert!(victim_entry.is_none());
+        assert_eq!(
+            overlay.base_prior_keys.get(&victim_id),
+            Some(&BasePriorKey::Known(victim_key))
+        );
+
+        // Seed fresh SubtreeSummaryTree for new generation `gen = 1` using ALL retained `overlay.touched`!
+        let touched_seed: std::collections::HashMap<EntityId, Option<Vec<u8>>> = overlay
+            .touched
+            .iter()
+            .map(|(&eid, (_, k))| (eid, k.clone()))
+            .collect();
+        let config = SubtreeSummaryConfig {
+            span_capacity: 64,
+            ..Default::default()
+        };
+        let mut tree =
+            SubtreeSummaryTree::build(&index, 1, 1, overlay.revision, &touched_seed, config)
+                .expect("build")
+                .expect("tree");
+
+        let expected_count = (all_base.len() as u64) - 1 + 1; // - victim + new_eid
+        let expected_sum: i128 = all_base
+            .iter()
+            .map(|(_, _, a)| i128::from(*a))
+            .sum::<i128>()
+            - i128::from(victim_amount)
+            + 7777;
+        let res = tree
+            .query_range(&index, super::Unbounded, super::Unbounded, true, true, 0)
+            .expect("query")
+            .expect("result");
+        assert!(res.telemetry.used_summary);
+        assert_eq!(
+            res.summary.count, expected_count,
+            "CRITICAL P0: deferred DELETE with rev <= cut MUST NOT resurrect!"
+        );
+        assert_eq!(
+            res.summary.sum,
+            super::subtree_summary::NumericSum::Int(expected_sum)
+        );
+
+        // Now apply a SECOND delete in the new generation via repair-on-read and verify
+        // victim STILL never resurrects!
+        overlay.remove_with_prior(second_victim_id, BasePriorKey::Known(second_victim_key));
+        let ids = overlay
+            .delta_ring
+            .coalesced_ids_since(tree.applied_revision())
+            .expect("ring ids");
+        assert_eq!(ids, vec![second_victim_id]);
+        let deltas: Vec<_> = ids
+            .into_iter()
+            .map(|eid| {
+                let (_, key_opt) = &overlay.touched[&eid];
+                let prior = overlay.base_prior_keys[&eid].clone();
+                (eid, key_opt.clone(), prior)
+            })
+            .collect();
+        let repaired = tree
+            .apply_repair_batch(overlay.revision, &deltas)
+            .expect("repair");
+        assert_eq!(repaired, 1);
+        let res2 = tree
+            .query_range(
+                &index,
+                super::Unbounded,
+                super::Unbounded,
+                true,
+                true,
+                repaired,
+            )
+            .expect("query2")
+            .expect("result2");
+        assert_eq!(res2.summary.count, expected_count - 1);
+        assert_eq!(
+            res2.summary.sum,
+            super::subtree_summary::NumericSum::Int(
+                expected_sum - i128::from(second_victim_amount)
+            )
+        );
+    }
+
+    #[test]
+    fn b74a_ring_overflow_generation_bump_reopen_invalidation_and_zero_disk_diff() {
+        use super::subtree_summary::{
+            OverlayDeltaRing, SubtreeFallbackReason, SubtreeSummaryConfig,
+            OVERLAY_DELTA_RING_CAPACITY,
+        };
+
+        // 1. Exact ring boundary unit check: 1,024 revisions succeed, 1,025th overflows (`None`).
+        let mut ring = OverlayDeltaRing::default();
+        for rev in 1..=(OVERLAY_DELTA_RING_CAPACITY as u64) {
+            ring.record(rev, EntityId::new(rev % 37));
+        }
+        let ids_ok = ring
+            .coalesced_ids_since(0)
+            .expect("exact capacity 1024 must succeed");
+        assert_eq!(ids_ok.len(), 37);
+        ring.record((OVERLAY_DELTA_RING_CAPACITY as u64) + 1, EntityId::new(99));
+        assert!(
+            ring.coalesced_ids_since(0).is_none(),
+            "1,025th revision must fail closed with None"
+        );
+
+        // 2. End-to-end runtime check: ring overflow, generation bump, reopen invalidation,
+        //    and byte-for-byte 0 disk diff!
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b74a_lifecycle.rdb");
+        let options = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let runtime = open(&options);
+
+        runtime
+            .execute_query("CREATE TABLE b74a_life (id INTEGER, bucket INTEGER, amount INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_b74a_life ON b74a_life (bucket, amount) USING BTREE")
+            .expect("create index");
+
+        let mut id = 1i64;
+        for chunk in (0..60i64).step_by(10) {
+            let mut vals = Vec::with_capacity(100);
+            for bucket in chunk..(chunk + 10) {
+                for j in 0..10i64 {
+                    vals.push(format!("({id},{bucket},{})", bucket * 10 + j));
+                    id += 1;
+                }
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b74a_life (id, bucket, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert");
+        }
+        runtime.flush().expect("checkpoint 1");
+
+        // Prime subtree summary.
+        let r0 = b74a_assert_summary_matches_oracle(
+            &runtime,
+            "b74a_life",
+            "idx_b74a_life",
+            Some(5),
+            Some(55),
+            64,
+        );
+        assert!(r0.telemetry.used_summary);
+        assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
+
+        // Overrun the 1,024-entry ring by updating the SAME row 1,025 times
+        // (keeps `overlay.touched.len() == 1` under churn gate while overflowing ring!).
+        for step in 0..1_025i64 {
+            runtime
+                .execute_query(&format!(
+                    "UPDATE b74a_life SET amount = {} WHERE id = 1",
+                    10_000 + step
+                ))
+                .expect("overflow update");
+        }
+        let (lower_owned, upper_owned) = super::encode_prefix_between_bounds(
+            Some(&Value::Integer(5)),
+            Some(&Value::Integer(55)),
+        )
+        .expect("bounds");
+        let req = super::SubtreeRangeAggRequest {
+            table: "b74a_life",
+            index_name: Some("idx_b74a_life"),
+            agg_col: "amount",
+            lower: super::as_slices(&lower_owned),
+            upper: super::as_slices(&upper_owned),
+            need_extremes: true,
+            need_sum: true,
+            config: SubtreeSummaryConfig {
+                span_capacity: 64,
+                ..Default::default()
+            },
+        };
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        let overflow_err = runtime
+            .index_store_ref()
+            .paged_btree_subtree_range_agg(&runtime, &req, &cancel)
+            .expect("call")
+            .expect_err("must fail closed on ring overflow");
+        assert_eq!(overflow_err, SubtreeFallbackReason::RingOverflow);
+        assert!(
+            !runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
+            "ring overflow must evict stale summary"
+        );
+
+        // With default churn limit (512 < 1,026 MVCC versions), rebuild fails closed with ChurnGate.
+        let churn_err = runtime
+            .index_store_ref()
+            .paged_btree_subtree_range_agg(&runtime, &req, &cancel)
+            .expect("call")
+            .expect_err("must fail closed on churn gate");
+        assert_eq!(churn_err, SubtreeFallbackReason::ChurnGate);
+
+        // With churn budget covering the burst, rebuild succeeds and matches SQL oracle.
+        let mut high_churn_req = req;
+        high_churn_req.config.max_overlay_churn = 4_096;
+        let rebuilt = runtime
+            .index_store_ref()
+            .paged_btree_subtree_range_agg(&runtime, &high_churn_req, &cancel)
+            .expect("call")
+            .expect("rebuild should succeed");
+        assert!(rebuilt.telemetry.used_summary);
+        let (o_cnt, o_nn, o_sum, _, o_min, o_max) =
+            b74a_sql_oracle(&runtime, "b74a_life", Some(5), Some(55));
+        assert_eq!(rebuilt.summary.count, o_cnt);
+        assert_eq!(rebuilt.summary.non_null_count, o_nn);
+        assert_eq!(rebuilt.summary.sum.to_value(), o_sum);
+        assert_eq!(
+            rebuilt.summary.min.map_or(
+                Value::Null,
+                super::subtree_summary::NumericOrderedValue::to_value
+            ),
+            o_min
+        );
+        assert_eq!(
+            rebuilt.summary.max.map_or(
+                Value::Null,
+                super::subtree_summary::NumericOrderedValue::to_value
+            ),
+            o_max
+        );
+        assert!(runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
+
+        // Checkpoint bumps generation -> immediately clears in-RAM summary!
+        runtime.flush().expect("checkpoint 2");
+        assert!(
+            !runtime.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
+            "checkpoint generation bump must invalidate cached subtree summary"
+        );
+        drop(runtime);
+
+        // Capture exact `.rdb` bytes on disk before read-only reopen + subtree summary attachment.
+        let bytes_before = std::fs::read(&db_path).expect("read rdb before");
+
+        let runtime2 = open(&options);
+        assert!(
+            !runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"),
+            "fresh reopen must start with zero attached subtree summary"
+        );
+        let after_reopen = b74a_assert_summary_matches_oracle(
+            &runtime2,
+            "b74a_life",
+            "idx_b74a_life",
+            Some(5),
+            Some(55),
+            64,
+        );
+        assert!(after_reopen.telemetry.used_summary);
+        assert!(after_reopen.telemetry.leaves_skipped >= 4);
+        assert!(runtime2.paged_btree_has_subtree_summary("b74a_life", "idx_b74a_life"));
+        drop(runtime2);
+
+        // Verify ZERO persisted bytes written to `.rdb` by attaching/querying the subtree summary!
+        let bytes_after = std::fs::read(&db_path).expect("read rdb after");
+        assert_eq!(
+            bytes_before, bytes_after,
+            "adjunct subtree summary must be strictly in-RAM with 0 disk bytes written"
+        );
+    }
+
+    #[test]
+    fn b74a_duplicate_boundary_keys_stay_strictly_disjoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("b74a_dups.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let runtime = open(&options);
+
+        runtime
+            .execute_query("CREATE TABLE b74a_dup (id INTEGER, bucket INTEGER, amount INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_b74a_dup ON b74a_dup (bucket, amount) USING BTREE")
+            .expect("create index");
+
+        // 1,000 rows where every 25 rows share the EXACT same `(bucket, amount)` key,
+        // intentionally straddling 64-row span capacities!
+        let mut id = 1i64;
+        for group in (0..40i64).step_by(4) {
+            let mut vals = Vec::with_capacity(100);
+            for g in group..(group + 4) {
+                for _ in 0..25 {
+                    vals.push(format!("({id},{g},{})", g * 7));
+                    id += 1;
+                }
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b74a_dup (id, bucket, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert dups");
+        }
+        runtime.flush().expect("checkpoint");
+
+        for (lo, hi) in [(0, 39), (3, 35), (8, 28), (12, 24), (1, 10)] {
+            let r = b74a_assert_summary_matches_oracle(
+                &runtime,
+                "b74a_dup",
+                "idx_b74a_dup",
+                Some(lo),
+                Some(hi),
+                64,
+            );
+            assert!(
+                r.telemetry.used_summary,
+                "range {lo}..={hi} should use summary"
+            );
+        }
+
+        // Delete & update rows with duplicated keys and re-verify exact parity!
+        runtime
+            .execute_query("DELETE FROM b74a_dup WHERE id IN (51, 52, 126, 251, 501)")
+            .expect("delete dups");
+        runtime
+            .execute_query("UPDATE b74a_dup SET amount = 999 WHERE id IN (76, 301)")
+            .expect("update dups");
+
+        for (lo, hi) in [(0, 39), (2, 36), (5, 30), (10, 25)] {
+            let _ = b74a_assert_summary_matches_oracle(
+                &runtime,
+                "b74a_dup",
+                "idx_b74a_dup",
+                Some(lo),
+                Some(hi),
+                64,
+            );
+        }
     }
 }
