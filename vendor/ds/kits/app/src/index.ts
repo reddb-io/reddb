@@ -233,6 +233,8 @@ export {
 } from "./composites/product-quickview.variants";
 export {
   commandPalette,
+  COMMAND_PALETTE_SIZES,
+  type CommandPaletteSize,
   type CommandPaletteVariants,
 } from "./composites/command-palette.variants";
 export {
@@ -258,6 +260,8 @@ export {
 } from "./composites/toolbar.variants";
 export {
   sidebarNavigation,
+  SIDEBAR_NAVIGATION_SIZES,
+  type SidebarNavigationSize,
   type SidebarNavigationVariants,
 } from "./composites/sidebar-navigation.variants";
 export {
@@ -514,7 +518,7 @@ export { default as ErrorBoundary } from "./composites/ErrorBoundary.svelte";
 
 export { default as ShortcutHelp } from "./composites/ShortcutHelp.svelte";
 
-export type { WorkspaceTab } from "./core/workspace-tabs";
+export type { WorkspaceTab, WorkspaceTabsSize } from "./core/workspace-tabs";
 export type { ReviewChange, ReviewState } from "./core/change-review";
 export type { ShortcutGroup, ShortcutCommand } from "./core/shortcut-help";
 
@@ -529,5 +533,6 @@ export { default as SettingsSection } from "./composites/SettingsSection.svelte"
 export { default as SettingsOverview } from "./composites/SettingsOverview.svelte";
 export { default as FilterPanel } from "./composites/FilterPanel.svelte";
 export { default as InspectorPanel } from "./composites/InspectorPanel.svelte";
+export { INSPECTOR_PANEL_SIZES, type InspectorPanelSize } from "./composites/settings.variants";
 export { matchesSetting, toggleSections } from "./core/settings";
 export type { FilterCriterion, FilterGroup } from "./core/contracts/filterpanel";

@@ -1,0 +1,19 @@
+{
+  "debt": [
+    {
+      "file": "react/src/ParallaxScene.tsx",
+      "count": 2,
+      "reason": "Older cross-component descendant selector debt; migrate to composition context or explicit child contract."
+    },
+    {
+      "file": "src/composites/editorial-article.variants.ts",
+      "count": 3,
+      "reason": "Older cross-component descendant selector debt; migrate to composition context or explicit child contract."
+    },
+    {
+      "file": "src/primitives/ParallaxScene.svelte",
+      "count": 2,
+      "reason": "Older cross-component descendant selector debt; migrate to composition context or explicit child contract."
+    }
+  ]
+}

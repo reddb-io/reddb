@@ -1,5 +1,7 @@
 import { tv, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
+import { INSPECTOR_PANEL_SPEC_SIZE_OPTIONS, inspectorPanelSpec } from "./inspector-panel.spec-recipe";
+
 export const settingsSection = tv({
   slots: {
     root: "min-w-0 rounded-lg border border-muted",
@@ -22,12 +24,24 @@ export const settingsOverview = tv({
   },
 }, typeRoleMerge);
 
+/**
+ * InspectorPanel from its Spec (the ground, the header's layout, inset, gap and rule,
+ * the actions' gap and the details' inset at each size), plus what only the web draws:
+ * the scrolling region around the panel, and the header that sticks over the details
+ * and casts the scroll shadow once a row has passed under it. The Spec's `root` is the
+ * panel's ground, the section inside the scrolling region.
+ */
 export const inspectorPanel = tv({
+  extend: inspectorPanelSpec,
   slots: {
-    root: "h-full min-h-0 min-w-0",
-    section: "min-w-0 bg-background",
-    header: "sticky top-0 z-[var(--reddb-layer-sticky)] flex flex-wrap items-start justify-between bg-background gap-[var(--reddb-spatial-gap-md)] border-b border-muted p-[var(--reddb-spatial-inset-md)]",
-    identity: "min-w-0 flex-1",
-    actions: "flex items-center gap-[var(--reddb-spatial-gap-sm)]",
+    // The header casts the scroll shadow once one detail row has passed under it.
+    scroll: "h-full min-h-0 min-w-0 [--reddb-scroll-shadow-range:var(--reddb-spatial-row-md)]",
+    // The page ground, which GPUI's `canvas` (the Spec's `base`) draws.
+    root: "bg-background",
+    header: "reddb-scroll-shadow sticky top-0 z-[var(--reddb-layer-sticky)] bg-background",
   },
 }, typeRoleMerge);
+
+/** InspectorPanel's sizes, from its Component Spec. */
+export const INSPECTOR_PANEL_SIZES = INSPECTOR_PANEL_SPEC_SIZE_OPTIONS;
+export type InspectorPanelSize = (typeof INSPECTOR_PANEL_SIZES)[number];

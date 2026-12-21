@@ -11,12 +11,12 @@ SELECT value FROM links WHERE key = 'start';</code></pre>
 
 <h2 id="settings">Settings and secrets</h2>
 <p>Use a specialized key–value profile when the value represents application policy or a credential.</p>
-<h3 class="text-body font-bold" id="config">Config</h3>
+<h3 id="config">Config</h3>
 <p>Use <code>PUT CONFIG</code> and <code>GET CONFIG</code> to change and read a named setting. Workers can read a shared retry limit without copying it into every job.</p>
 <pre><code class="language-sql">CREATE CONFIG mail_settings;
 PUT CONFIG mail_settings retry_limit = 3;
 GET CONFIG mail_settings retry_limit;</code></pre>
-<h3 class="text-body font-bold" id="vault">Vault</h3>
+<h3 id="vault">Vault</h3>
 <p>Keep credentials in an <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/deployment/first-boot.md">enabled, unsealed vault</a>. The caller needs permission to manage secrets. Use a disposable token when trying the example.</p>
 <pre><code class="language-sql">CREATE VAULT mail_secrets;
 VAULT PUT mail_secrets.provider_token = 'example-only';</code></pre>

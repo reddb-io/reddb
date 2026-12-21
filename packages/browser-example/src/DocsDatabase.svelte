@@ -1,8 +1,6 @@
 <script lang="ts">
-  import { FileInput } from '@reddb-io/design-system/base'
+  import { AlertDialog, Button, FileInput } from '@reddb-io/design-system/base'
   import { label, select } from '@reddb-io/design-system/base/recipes'
-  import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
-  import AlertDialog from '../vendor/docs-ds/kits/base/dist/src/AlertDialog.svelte'
   import * as engine from './docs-engine'
   let { busy = $bindable(false), changed, openExplorer }: {
     busy: boolean; changed: (deleted?: string, lastFile?: boolean) => void; openExplorer: () => void

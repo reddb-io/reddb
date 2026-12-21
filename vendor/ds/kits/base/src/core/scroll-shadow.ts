@@ -11,6 +11,9 @@
  * begin to pass under the header. Without scroll timelines (Firefox) the same
  * keyframe runs paused at `--reddb-scroll-progress`, which this also sets from
  * the scroll position.
+ *
+ * A table whose rows take no Density role sets no range; this measures its
+ * first row instead and sets that on the scroller.
  */
 export function scrollShadow(scroller: HTMLElement): () => void {
   const view = scroller.ownerDocument.defaultView;
@@ -18,11 +21,19 @@ export function scrollShadow(scroller: HTMLElement): () => void {
   const timeline = view.CSS?.supports?.("animation-timeline: scroll()") ?? false;
   let start = 0;
   let range = Number.NaN;
+  let measuredRow = false;
 
   const measure = () => {
     const header = scroller.querySelector<HTMLElement>(".reddb-scroll-shadow");
     // The range is the header's (it inherits the scroller's when it sets none).
+    if (measuredRow) scroller.style.removeProperty("--reddb-scroll-shadow-range");
     range = Number.parseFloat(view.getComputedStyle(header ?? scroller).getPropertyValue("--reddb-scroll-shadow-range"));
+    const row = range > 0 || !header ? undefined : firstRow(header);
+    measuredRow = Boolean(row);
+    if (row) {
+      range = row.getBoundingClientRect().height;
+      scroller.style.setProperty("--reddb-scroll-shadow-range", `${range}px`);
+    }
     start = header ? restingTop(scroller, header) : 0;
     if (start > 0) scroller.style.setProperty("--reddb-scroll-shadow-start", `${start}px`);
     else scroller.style.removeProperty("--reddb-scroll-shadow-start");
@@ -46,7 +57,13 @@ export function scrollShadow(scroller: HTMLElement): () => void {
     scroller.removeEventListener("scroll", update);
     scroller.style.removeProperty("--reddb-scroll-shadow-start");
     scroller.style.removeProperty("--reddb-scroll-progress");
+    if (measuredRow) scroller.style.removeProperty("--reddb-scroll-shadow-range");
   };
+}
+
+/** The first row a table header's rows pass under, to measure as the range. */
+function firstRow(header: HTMLElement): HTMLElement | undefined {
+  return header.tagName === "THEAD" ? header.closest("table")?.tBodies[0]?.rows[0] : undefined;
 }
 
 /**

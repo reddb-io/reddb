@@ -19,6 +19,9 @@ export const treeViewSpec = tv(
         sm: {
           row: "min-h-[var(--reddb-spatial-row-sm)]",
         },
+        md: {
+          row: "min-h-[var(--reddb-spatial-row-md)]",
+        },
       },
     },
     defaultVariants: {
@@ -30,4 +33,4 @@ export const treeViewSpec = tv(
 
 export type TreeViewSpecVariants = VariantProps<typeof treeViewSpec>;
 
-export const TREE_VIEW_SPEC_SIZE_OPTIONS = ["2xs", "xs", "sm"] as const;
+export const TREE_VIEW_SPEC_SIZE_OPTIONS = ["2xs", "xs", "sm", "md"] as const;

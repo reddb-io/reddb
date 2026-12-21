@@ -1,3 +1,4 @@
+import { linkSpec } from "./link.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
@@ -28,8 +29,11 @@ const HIT_AREA = [
  * error (DESIGN.md, "Interactive states").
  */
 export const link = tv({
+  // The Spec owns the ink; the web keeps the underline, its hover weight, the
+  // hit area and the focus ring.
+  extend: linkSpec,
   base: [
-    "text-foreground underline decoration-current underline-offset-[var(--reddb-spatial-gap-sm)]",
+    "underline decoration-current underline-offset-[var(--reddb-spatial-gap-sm)]",
     "hover:decoration-2",
     HIT_AREA,
     "focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",

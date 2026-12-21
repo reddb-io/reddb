@@ -17,6 +17,7 @@ export const codeBlockSpec = tv(
         false: {},
         true: {
           root: "rounded-none border-0",
+          pre: "p-0",
         },
       },
     },

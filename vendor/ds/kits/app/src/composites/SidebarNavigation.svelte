@@ -15,9 +15,9 @@
     class?: string;
   }
 
-  const { label, items, currentId, toolbar, toolbarLabel = "Sidebar actions", class: className, ...rest }: Props = $props();
+  const { label, items, currentId, size = "md", toolbar, toolbarLabel = "Sidebar actions", class: className, ...rest }: Props = $props();
   const resolvedItems = $derived(navigationItems(items, currentId));
-  const styles = $derived(sidebarNavigation());
+  const styles = $derived(sidebarNavigation({ size }));
   let root = $state<HTMLElement>();
   // The selected surface glides from the destination it left to the new one
   // on the motion level's settle spring; calm and reduced motion swap at once.
@@ -41,7 +41,7 @@
   {/if}
   {#each navigationSections(resolvedItems) as section}
   {#if section.title}<div class={styles.heading()}>{section.title}</div>{/if}
-  <ul aria-label={section.title} class={sidebarNavigation({ grouped: !!section.title }).list()}>
+  <ul aria-label={section.title} class={sidebarNavigation({ grouped: !!section.title, size }).list()}>
     {#each section.items as item (item.id)}
       <li>
         {#snippet glyph()}

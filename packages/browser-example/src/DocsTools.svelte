@@ -1,13 +1,11 @@
 <script lang="ts">
-  import { Input } from '@reddb-io/design-system/base'
+  import { Button, Input } from '@reddb-io/design-system/base'
   import { label, select } from '@reddb-io/design-system/base/recipes'
   import { onMount, tick, type ComponentProps } from 'svelte'
   import { List, Terminal } from '@lucide/svelte'
-  import BottomNavigation from '../vendor/docs-ds/kits/app/dist/src/composites/BottomNavigation.svelte'
-  import DeveloperPanel from '../vendor/docs-ds/kits/data/dist/src/DeveloperPanel.svelte'
-  import DeveloperRequestInspector from '../vendor/docs-ds/kits/data/dist/src/DeveloperRequestInspector.svelte'
-  import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
-  import type { DeveloperRequest } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
+  import { BottomNavigation } from '@reddb-io/design-system/app'
+  import DeveloperPanel from '@reddb-io/design-system/data/DeveloperPanel'
+  import DeveloperRequestInspector from '@reddb-io/design-system/data/DeveloperRequestInspector'
   import DocsDatabase from './DocsDatabase.svelte'
   import DocsExplorer from './DocsExplorer.svelte'
   import { analyzeGraph, type Rows, type Result, type NativeType } from './docs-graph'
@@ -20,9 +18,10 @@
   import { bindRouteLab, openRouteLab } from './route-lab'
 
   import CodeField from '@reddb-io/design-system/data/CodeField'
-  import { colorQueries } from './docs-query-colors'
   import { sqlGrammar } from './sql-grammar'
-  import type { RequestPhase } from '../vendor/docs-ds/kits/data/dist/src/developer-panel'
+
+  type DeveloperRequest = ComponentProps<typeof DeveloperRequestInspector>['requests'][number]
+  type RequestPhase = NonNullable<DeveloperRequest['phases']>[number]
 
   let { navigation, showInline }: { navigation?: Pick<ComponentProps<typeof BottomNavigation>, 'items' | 'label' | 'currentId'>
     showInline: (example?: string, value?: Result) => void } = $props()
@@ -341,7 +340,7 @@
   function openExample(figure: HTMLElement, button: HTMLButtonElement) {
     if (busy) return
     sql = figure.querySelector('code')!.textContent ?? ''
-    title = figure.querySelector('figcaption span')?.textContent?.replace('›_', '').trim() || 'Example'
+    title = figure.querySelector('figcaption span')?.textContent?.trim() || 'Example'
     mode = figure.dataset.graph || ['fareHistory', 'coordinates'].includes(figure.dataset.example!) ? figure.dataset.example! : ''
     if (button.dataset.from && button.dataset.to) {
       preset = figure.dataset.example === 'cityTrips'
@@ -428,7 +427,7 @@
 <div class="tools-edge" class:has-dock={navigation} bind:this={toolsEdge}>
 <div class="panel-space" data-color-scheme="dark" class:collapsed={!consoleOpen} id="docs-console-space">
 {#key panelVersion}
-<DeveloperPanel contained label="Developer Console" bind:open={consoleOpen} onopenchange={restoreDockFocus}
+<DeveloperPanel class="pointer-events-auto" contained label="Developer Console" bind:open={consoleOpen} onopenchange={restoreDockFocus}
   contexts={[{ value: 'requests', label: 'Queries' }, { value: 'database', label: 'Local database' }]}>
   {#snippet contextContent({ value })}
     {#if value === 'requests'}
@@ -477,7 +476,7 @@
           </form>
         {/if}
         {#if storageNote}<p role="status">{storageNote}</p>{/if}
-        <div class="query-history" use:colorQueries>
+        <div class="query-history">
           <DeveloperRequestInspector requests={shown} onrequestschange={() => save([])}>
             {#snippet requestActions(request)}{#if (request as Entry).mode !== 'fare-transaction'}<Button size="sm" variant="secondary" onclick={() => editEntry(request)}>Edit query</Button>{/if}{/snippet}
           </DeveloperRequestInspector>

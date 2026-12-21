@@ -19,7 +19,7 @@ export interface MenubarContract {
      * to `true`.
      */
     loop?: boolean;
-/** Distance, in pixels, between an open menu and its trigger. Defaults to `8`. */
+/** Distance, in pixels, between an open menu and its trigger. Defaults to the region's `gap-md`, so it follows Density. */
     sideOffset?: number;
 /**
      * Safe distance, in pixels, kept between an open menu and the viewport edges. Defaults to `8`.

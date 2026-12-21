@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
+  import { Button } from '@reddb-io/design-system/base'
   import type { Result, NativeType } from './docs-graph'
   import type { GeoMapGeography } from '../../../vendor/ds/kits/data/src/geo-map'
   let { result, inspect }: { result?: Result; inspect: (type: NativeType, key: string | number) => void } = $props()

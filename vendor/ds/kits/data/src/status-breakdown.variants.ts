@@ -15,7 +15,7 @@ export const statusBreakdown = tv({
     root: "wrap-break-word",
     heading: "m-0",
     track: "h-[var(--reddb-spatial-gap-md)]",
-    segment: "h-full min-w-0 border-e border-background transition-[transform,flex-grow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] last:border-e-0",
+    segment: "h-full min-w-0 border-e border-background transition-[transform,flex-grow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-spring-gentle)] last:border-e-0",
     list: "m-0 [&>li]:min-w-0 [&>li]:max-w-full list-none gap-y-[var(--reddb-spatial-gap-sm)] p-0",
     item: "max-w-full [&>span]:min-w-0 transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] aria-pressed:font-medium aria-pressed:outline-2 aria-pressed:outline-foreground",
     swatch: "size-[var(--reddb-spatial-gap-sm)] shrink-0 rounded-full",

@@ -6,6 +6,7 @@
   import { formatChartNumber, type ChartCurve, type ChartNumberFormat, type ChartSize } from "./chart";
   import { timeSeriesDatasets } from "./time-series";
   import { metricStatistics } from "./metric";
+  import { metricChart, metricChartPlotSize } from "./metric-chart.variants";
 
   interface Props extends MetricChartContract {
     /** Reports opening and closing the expanded view. */
@@ -42,6 +43,8 @@
     onhiddenserieschange?.(hiddenSeries);
   }
   function openDetails(): void { expanded = true; onexpandedchange?.(true); }
+  const resolvedSize = $derived(size ?? (presentation === "summary" ? "sm" : "md"));
+  const styles = $derived(metricChart({ size: resolvedSize }));
 </script>
 
 {#snippet seriesCell({ row, column, text }: TableCellContext)}
@@ -52,31 +55,31 @@
   {:else}{text}{/if}
 {/snippet}
 
-<section data-metric-chart data-metric-presentation={presentation} aria-label={label}
-  class={`flex min-w-0 flex-col gap-[var(--reddb-spatial-layout-gap-sm)] rounded-lg border border-muted bg-elevation-raised-surface p-[var(--reddb-spatial-inset-md)] text-foreground ${className}`}>
-  <div class="flex min-w-0 items-start justify-between gap-[var(--reddb-spatial-gap-md)]">
-    <div class="min-w-0">
-      <p class="m-0 text-caption text-ink-muted">{label}</p>
-      <p data-metric-value class="m-0 text-title numeric">{reading(headline)}</p>
-      {#if description}<p class="m-0 text-caption text-ink-muted">{description}</p>{/if}
+<section data-metric-chart data-metric-presentation={presentation} data-size={resolvedSize} aria-label={label}
+  class={styles.root({ class: className })}>
+  <div class={styles.header()}>
+    <div class={styles.identity()}>
+      <p class={styles.label()}>{label}</p>
+      <p data-metric-value class={styles.value()}>{reading(headline)}</p>
+      {#if description}<p class={styles.description()}>{description}</p>{/if}
     </div>
-    <div class="flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)]">
+    <div class={styles.actions()}>
       {#if detailHref}<Button href={detailHref} variant="ghost" size="sm">{detailLabel}</Button>{/if}
       {#if expandable}<Button variant="ghost" size="sm" aria-label={`Expand ${label}`} title={`Expand ${label}`} onclick={openDetails}>{#if expandIcon}<Icon icon={expandIcon} size="sm" />{:else}Expand{/if}</Button>{/if}
     </div>
   </div>
-  <TimeSeries {palette} {data} {timeRange} bind:activeX {onactivexchange} {label} {layout} {readout} {variant} {curve} {format} {formatX} {height} size={size ?? (presentation === "summary" ? "sm" : "md")}
+  <TimeSeries {palette} {data} {timeRange} bind:activeX {onactivexchange} {label} {layout} {readout} {variant} {curve} {format} {formatX} {height} size={metricChartPlotSize(resolvedSize)}
     presentation={presentation === "summary" ? "minimal" : "full"} interactive={presentation === "full"}
-    bind:hiddenSeries {onhiddenserieschange} class="p-0" />
+    bind:hiddenSeries {onhiddenserieschange} class="p-0 rounded-none" />
   {#if presentation === "summary"}
-    <div data-metric-legend class="grid gap-[var(--reddb-spatial-gap-sm)]" aria-label={`${label} series`}>
+    <div data-metric-legend class={styles.legend()} aria-label={`${label} series`}>
       {#each statistics as row (row.id)}
         <button type="button" aria-pressed={!hiddenSeries.includes(row.id)} data-metric-series={row.id}
-          class={quietControl({ ink: "foreground", class: "flex min-w-0 min-h-[var(--reddb-spatial-control-height-sm)] items-center gap-[var(--reddb-spatial-gap-md)] rounded-md text-caption" })}
+          class={quietControl({ ink: "foreground", class: styles.legendItem() })}
           onclick={() => toggle(row.id)}>
           <span aria-hidden="true" class={`size-[var(--reddb-spatial-gap-md)] shrink-0 rounded-full border border-current ${hiddenSeries.includes(row.id) ? "bg-transparent" : "bg-current"}`} style:color={row.paint}></span>
           <span class={`min-w-0 flex-1 text-start ${hiddenSeries.includes(row.id) ? "text-ink-muted" : ""}`}>{row.label}</span>
-          <span class="shrink-0 text-ink-muted numeric">{reading(row[aggregate])}</span>
+          <span class={styles.legendValue()}>{reading(row[aggregate])}</span>
         </button>
       {/each}
       {#if statistics.length === 0}<p class="m-0 text-caption text-ink-muted">No samples in this period.</p>{/if}

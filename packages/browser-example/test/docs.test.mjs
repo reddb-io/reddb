@@ -637,6 +637,7 @@ test('collection tour and type index lead to the corresponding examples', async 
     const seen = new Set()
     const glyphs = new Set()
     for (let i = 0; i < 8; i++) {
+      assert.ok(await tour.locator('[data-code-block] code').isVisible())
       const link = tour.getByRole('link')
       seen.add(await link.evaluate(a => a.href))
       glyphs.add(await tour.locator('[role=group] svg').first().innerHTML())
@@ -666,7 +667,7 @@ test('collection tour and type index lead to the corresponding examples', async 
         const pair = page.locator('.reader-pair').filter({ has: heading })
         assert.equal(await pair.count(), 1, link)
         assert.ok(await pair.locator('mark[data-highlight]').count(), link)
-        assert.ok(await pair.locator('code.language-sql').count(), link)
+        assert.ok(await pair.locator('[data-code-block][data-language=sql] code').count(), link)
       }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), path)
     }
@@ -705,7 +706,7 @@ test('multi-statement type examples work in an empty scratch database', async ()
     await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async () => {}, async db => {
       async function run(id) {
         const pair = page.locator('.reader-pair').filter({ has: page.locator('#' + id) })
-        const sql = await pair.locator('code.language-sql').innerText()
+        const sql = await pair.locator('[data-code-block][data-language=sql] code').innerText()
         const rows = []
         for (const statement of sql.split(';').map(part => part.trim()).filter(Boolean)) {
           const result = await db.query(statement)
@@ -1610,23 +1611,27 @@ test('the expanded directory extends an existing flight database while preservin
 test('SQL is highlighted in the static guides, reference and runnable examples', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
-    const sql = page.locator('article pre code.language-sql')
+    const sql = page.locator('article [data-code-block][data-language=sql] code')
     for (const path of [...collectionArticles, 'guide/queues/']) {
       await page.goto(url + path)
-      for (const block of await sql.all()) assert.ok(await block.locator('.sql-keyword').count() > 0, path)
-      assert.equal(await page.locator('article pre code:not(.language-sql) [class^="sql-"]').count(), 0, path)
+      for (const block of await sql.all()) assert.ok(await block.locator('[data-code-token=keyword]').count() > 0, path)
+      assert.equal(await page.locator('article [data-code-block]:not([data-language=sql]) [data-code-token]').count(), 0, path)
     }
     await page.goto(url + collectionRoot + 'graphs/')
     const graph = sql.filter({ hasText: 'CREATE GRAPH' })
     const colors = []
     for (const [kind, value] of [['keyword', 'GRAPH'], ['string', "'app'"], ['number', '12']]) {
-      const span = graph.locator('.sql-' + kind).filter({ hasText: new RegExp('^' + value + '$') }).first()
+      const span = graph.locator('[data-code-token=' + kind + ']').filter({ hasText: new RegExp('^' + value + '$') }).first()
       colors.push(await span.evaluate(el => getComputedStyle(el).color))
     }
     assert.equal(new Set(colors).size, 3)
+    await page.goto(url + 'reference/')
+    assert.ok(await sql.filter({ hasText: 'total >= 20000' }).count())
+    await page.goto(url + 'guide/postgresql/')
+    assert.ok(await page.locator('[data-code-block] code').filter({ hasText: 'Scan(&value)' }).count())
     await page.goto(url + 'types/geo/')
-    assert.ok(await page.locator('article .reader-examples > pre code.language-sql .sql-keyword').count() > 0)
-    assert.ok(await page.locator('figure[data-example] code .sql-keyword').count() > 0)
+    assert.ok(await page.locator('article .reader-examples > [data-code-block][data-language=sql] code [data-code-token=keyword]').count() > 0)
+    assert.ok(await page.locator('figure[data-example] code [data-code-token=keyword]').count() > 0)
   } finally { await page.close() }
 })
 
@@ -1637,8 +1642,8 @@ test('editing a route keeps the displayed SQL highlighted', async () => {
     await page.getByRole('combobox', { name: 'Algorithm', exact: true }).selectOption('dijkstra')
     const code = page.locator('[data-route-lab] pre code')
     assert.match(await code.textContent(), /'dijkstra'/)
-    assert.ok((await code.locator('.sql-string').allTextContents()).includes("'dijkstra'"))
-    assert.ok((await code.locator('.sql-keyword').allTextContents()).includes('SELECT'))
+    assert.ok((await code.locator('[data-code-token=string]').allTextContents()).includes("'dijkstra'"))
+    assert.ok((await code.locator('[data-code-token=keyword]').allTextContents()).includes('SELECT'))
   } finally { await page.close() }
 })
 
@@ -1892,6 +1897,35 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     assert.equal((await call('GET', 'notes/1')).status, 404)
     await page.getByRole('button', { name: 'Unpublish' }).click()
     assert.equal((await call('GET', 'notes')).status, 404)
+  } finally { await page.close() }
+})
+
+test('public controls use Expressive, tools use Tactile and both honor reduced motion', async () => {
+  const page = await browser.newPage({ reducedMotion: 'no-preference' })
+  try {
+    const motion = locator => locator.evaluate(element => {
+      const style = getComputedStyle(element)
+      return ['press-scale', 'hover-lift', 'slide-duration'].map(name =>
+        parseFloat(style.getPropertyValue('--reddb-motion-' + name)))
+    })
+    const search = page.getByRole('button', { name: 'Search docs', exact: true })
+    await page.goto(url)
+    assert.equal(await page.locator('body').getAttribute('data-motion'), 'expressive')
+    const expressive = await motion(search)
+    assert.ok(expressive[0] < 1 && expressive[1] < 0 && expressive[2] > 0)
+    const y = (await search.boundingBox()).y
+    await search.hover()
+    await search.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
+    assert.ok((await search.boundingBox()).y < y)
+    await page.goto(url + 'guide/collection-models/')
+    const rail = page.locator('[data-sidebar-rail]')
+    const tools = page.locator('#docs-tools [data-motion=tactile]')
+    assert.deepEqual(await motion(rail), expressive)
+    assert.deepEqual(await motion(search), expressive)
+    const tactile = await motion(tools)
+    assert.ok(tactile[0] > expressive[0] && tactile[0] < 1)
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    for (const control of [search, rail, tools]) assert.deepEqual(await motion(control), [1, 0, 0])
   } finally { await page.close() }
 })
 

@@ -3,11 +3,12 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { highlightSql, sqlGrammar } from '../packages/browser-example/src/sql-grammar.ts';
+import { designSystemAssets } from '../packages/docs-site/design-system-assets.mjs';
+import { sqlGrammar } from '../packages/browser-example/src/sql-grammar.ts';
 
 const site = new URL('../docs/site/', import.meta.url);
 
-test('SQL highlighting preserves executable text and escapes literal HTML', () => {
+test('the SQL grammar preserves executable text including literal HTML', () => {
   const sql = "select r.from, 'O''Hare <T1> & Gate', 1.5e-2 -- WHERE\n/* LIMIT 5 */";
   const tokens = sqlGrammar.tokenize(sql);
   assert.equal(tokens.map(token => token.value).join(''), sql);
@@ -15,15 +16,14 @@ test('SQL highlighting preserves executable text and escapes literal HTML', () =
     ['keyword', 'select'], ['string', "'O''Hare <T1> & Gate'"], ['number', '1.5e-2'],
     ['comment', '-- WHERE'], ['comment', '/* LIMIT 5 */'],
   ]);
-  assert.ok(highlightSql(sql).includes("O''Hare &lt;T1&gt; &amp; Gate"));
 });
 
 test('the static documentation uses the pinned design system release', async () => {
-  const vendor = new URL('vendor/design-system/', site);
-  const receipt = JSON.parse(await readFile(new URL('receipt.json', vendor), 'utf8'));
-  for (const [file, entry] of Object.entries(receipt.files)) {
-    const bytes = await readFile(new URL(file, vendor));
-    assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256, file);
+  const vendor = new URL('../vendor/ds/', import.meta.url);
+  const receipt = JSON.parse(await readFile(new URL('design-system.receipt.json', vendor), 'utf8'));
+  for (const [file, source] of Object.entries(designSystemAssets)) {
+    const bytes = await readFile(new URL(source, vendor));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), receipt.files[source], file);
   }
 });
 

@@ -7,6 +7,7 @@
   import Icon from "./Icon.svelte";
   import { sanitizeCollapsibleStyle } from "./collapsible.style";
   import { disclosure } from "./disclosure.variants";
+  import { UnfoldTracker } from "./core/unfold";
   import { getQuietDefaults } from "./quiet-defaults";
   import { isQuiet, disclosureDefaultVariant } from "./core/quiet-defaults";
 
@@ -36,6 +37,11 @@
   const uid = $props.id();
   const triggerId = `${uid}-trigger`;
   const styles = $derived(disclosure({ variant }));
+  // A panel opened after it was seen closed unfolds; one open on first render appears as it is.
+  const unfolds = new UnfoldTracker();
+  const unfold = $derived(unfolds.update(["panel"], open ? ["panel"] : []).size > 0);
+  // Read on every change, not only while the panel is drawn, so a closed state is seen.
+  $effect.pre(() => void unfold);
 
   function update(next: boolean): void {
     open = next;
@@ -73,6 +79,7 @@
           style={sanitizeCollapsibleStyle(props.style)}
           role="region"
           aria-labelledby={triggerId}
+          data-unfold={unfold || undefined}
           class={styles.content({ class: contentClass })}
         >
           {@render children?.()}

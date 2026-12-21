@@ -48,7 +48,7 @@
     side?: Side;
     /** Preferred alignment of the menu along the selected side. Defaults to `start`. */
     align?: Align;
-    /** Distance in pixels between the trigger and the menu. Defaults to `8`. */
+    /** Distance in pixels between the trigger and the menu. Defaults to the region's `gap-md`, so it follows Density. */
     sideOffset?: number;
     /** Safe distance in pixels kept between the menu and the viewport edges. Defaults to `8`. */
     collisionPadding?: number;
@@ -74,7 +74,7 @@
     size: ownSize,
     side = "bottom",
     align = "start",
-    sideOffset = 8,
+    sideOffset,
     collisionPadding = 8,
     trigger,
     toolbarItem = false,
@@ -103,7 +103,7 @@
   {/if}
   <span class={slots.label()}>{item.label}</span>
   {#if item.shortcut !== undefined}
-    <span class={slots.shortcut()}><Kbd keys={item.shortcut} size="sm" /></span>
+    <span class={slots.shortcut()}><Kbd keys={item.shortcut} size="xs" /></span>
   {/if}
   {#if item.checked}
     <span data-menu-item-check aria-hidden="true" class={slots.check()}><Icon icon="check" size="text" aria-hidden="true" /></span>
@@ -141,7 +141,7 @@
       id={contentId}
       {side}
       {align}
-      {sideOffset}
+      sideOffset={sideOffset ?? portal.gap}
       avoidCollisions={true}
       {collisionPadding}
       loop={true}

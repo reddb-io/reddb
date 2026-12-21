@@ -1,6 +1,6 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
-  import { dashboardPeriodPicker } from "./dashboard-period.variants";
+  import { dashboardPeriodFilter, dashboardPeriodPicker } from "./dashboard-period.variants";
   import { Button, ControlGroup, Popover, Field, Icon, RangeCalendar, TimeField, Tooltip } from "@reddb-io/design-system/base";
   import { searchSelect } from "@reddb-io/design-system/base/recipes";
   import { parseDate, type DateValue } from "@internationalized/date";
@@ -10,7 +10,7 @@
     /** Reports a completed calendar selection, relative shortcut or field clear. */
     onvaluechange: (value: DashboardPeriod | null) => void;
   }
-  let { label, value, precision = "day", hourCycle = 24, presets = periodPresets, labels, placeholder = "Entire period", customLabel = "Choose dates…", referenceDate, reportClock, onvaluechange }: Props = $props();
+  let { label, size, value, precision = "day", hourCycle = 24, presets = periodPresets, labels, placeholder = "Entire period", customLabel = "Choose dates…", referenceDate, reportClock, onvaluechange }: Props = $props();
   let preferred = $state<12 | 24>();
   const displayCycle = $derived(preferred ?? hourCycle);
   const cycles = [12, 24] as const;
@@ -30,6 +30,7 @@
   const pending = $derived(!last && first);
   const bounds = $derived(periodBounds(first?.toString(), last?.toString()));
   const field = searchSelect();
+  const frame = $derived(dashboardPeriodFilter({ size }));
   const summary = $derived(periodSummary({ label, value, labels, placeholder, hourCycle: displayCycle }));
   function show() {
     const custom = periodCalendarRange(value, reportClock);
@@ -67,7 +68,7 @@
 <Field {label}>
   {#snippet children(control)}
     <div class={field.row()}>
-      <Popover triggerId={control.id} triggerLabel={`${summary}, ${label}`} contentLabel={customLabel} triggerClass={field.trigger()}
+      <Popover triggerId={control.id} triggerLabel={`${summary}, ${label}`} contentLabel={customLabel} {size} triggerClass={field.trigger({ class: frame.trigger() })}
         trapFocus={false} {open} onopenchange={next => { if (next) show(); else open = false; }}
         class={styles.panel()}>
         {#snippet trigger()}
@@ -133,7 +134,7 @@
         {/if}
       </Popover>
       {#if value}
-        <Button variant="ghost" class={field.clear()} aria-label={`Clear ${label}`} onclick={() => { document.getElementById(control.id)?.focus(); onvaluechange(null); }}>
+        <Button variant="ghost" {size} class={field.clear()} aria-label={`Clear ${label}`} onclick={() => { document.getElementById(control.id)?.focus(); onvaluechange(null); }}>
           <Icon icon="x" size="text" />
         </Button>
       {/if}

@@ -1,8 +1,10 @@
 <!--
   Responsive 12-column Bento grid for high-density real-time dashboards and
-  fullscreen TV/NOC wallboards (3-way Svelte × React × GPUI parity).
+  fullscreen TV/NOC wallboards (3-way Svelte × React × GPUI parity). Tiles
+  added, removed or reordered slide to their new places (`layoutFlip`).
 -->
 <script lang="ts">
+  import { layoutFlip } from "@reddb-io/design-system/base/recipes";
   import { dashboardContainer, dashboardTracks } from "./dashboard-grid";
   import type { Snippet } from "svelte";
   import { chartPresetStyleVars, type ChartColorPreset } from "./core/chart-color";
@@ -56,6 +58,7 @@
     role="region"
     aria-label={label}
     class={dashboardGrid({ size: step, dense, class: [dashboardTracks[columns], className] })}
+    {@attach layoutFlip}
   >
     {@render children?.()}
   </div>

@@ -22,7 +22,7 @@
     explorerTableColumns,
   } from "./table-explorer";
   import { explorerClasses as styles } from "./diff-explorer.variants";
-  import { tableExplorerClasses as chrome } from "./table-appearance";
+  import { tableExplorer } from "./table-explorer.variants";
   import type { TableExplorerContract } from "./core/contracts/tableexplorer";
   interface Props extends TableExplorerContract {
     /** Called when the person retries after a failed load. */
@@ -49,9 +49,14 @@
     errorMessage,
     retryLabel = "Retry",
     loadingRows = 5,
+    size = "md",
     onretry,
     class: className = "",
   }: Props = $props();
+  const chrome = $derived.by(() => {
+    const parts = tableExplorer({ size });
+    return { root: parts.root(), toolbar: parts.toolbar(), filters: parts.filters(), filter: parts.filter(), grid: parts.grid(), table: parts.table(), footer: parts.footer() };
+  });
   // The toolbar and footer stay; only the grid follows the state.
   const message = $derived(errorMessage ?? "Could not load rows."),
     view = $derived(collectionView(collectionState, rows.length));
@@ -225,7 +230,8 @@
       >
     {:else}<DataTable
         caption={label}
-        class="font-code"
+        class={chrome.table}
+        {size}
         containerClass={chrome.grid}
         captionHidden
         columns={gridColumns}

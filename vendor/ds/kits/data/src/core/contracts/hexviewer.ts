@@ -1,4 +1,5 @@
 import type { HexInput } from "../../hex";
+import type { HexViewerSize } from "../../hex-viewer.variants";
 /** Portable HexViewer properties shared by native adapters. */
 export interface HexViewerContract {
     /**
@@ -14,4 +15,6 @@ export interface HexViewerContract {
     bytesPerRow?: number;
     /** Accessible name for the byte table. */
     label?: string;
+    /** The row height on the Density row roles: `xs` (default) a code line, `sm` row-2xs, `md` row-xs, `lg` row-sm. */
+    size?: HexViewerSize;
 }

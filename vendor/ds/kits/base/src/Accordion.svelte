@@ -7,6 +7,7 @@
   import Icon from "./Icon.svelte";
   import { sanitizeCollapsibleStyle } from "./collapsible.style";
   import { accordion, type AccordionItem } from "./accordion.variants";
+  import { UnfoldTracker } from "./core/unfold";
 
   interface Props extends AccordionContract {
     /** Called with the expanded item values after each change. */
@@ -41,6 +42,11 @@
   const styles = accordion();
 
   const current = $derived(value ?? []);
+  // A section opened after it was seen closed unfolds; one open on first render appears as it is.
+  const unfolds = new UnfoldTracker();
+  const unfolding = $derived(unfolds.update(items.map((item) => item.value), current));
+  // Read on every change, not only while a section is drawn, so a closed state is seen.
+  $effect.pre(() => void unfolding);
 
   function update(next: string[]): void {
     const normalized = multiple ? next : next.slice(-1);
@@ -88,6 +94,7 @@
             id={contentId}
             role="region"
             aria-labelledby={triggerId}
+            data-unfold={unfolding.has(item.value) || undefined}
             class={styles.content({ class: contentClass })}
           >
             {@render children?.({ value: item.value })}

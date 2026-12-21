@@ -136,7 +136,7 @@
 
       <Bits.Portal to={portal.container}>
         <Bits.Content
-          sideOffset={8}
+          sideOffset={portal.gap}
           collisionPadding={8}
           avoidCollisions={true}
           {...portal.attributes}

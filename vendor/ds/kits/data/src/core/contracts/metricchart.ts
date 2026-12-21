@@ -2,7 +2,8 @@ import type { ChartPalette } from "../chart-color";
 import type { ChartTimestamp, ChartTimeRange } from "../../chart";
 import type { IconGlyph } from "@reddb-io/design-system/base";
 import type { TimeSeriesDataset, TimeSeriesVariant } from "../../time-series";
-import type { ChartCurve, ChartNumberFormat, ChartSize, ChartLayout, ChartReadout } from "../../chart";
+import type { ChartCurve, ChartNumberFormat, ChartLayout, ChartReadout } from "../../chart";
+import type { MetricChartSize } from "../../metric-chart.variants";
 /** Portable MetricChart properties shared by native adapters. */
 export interface MetricChartContract {
   /** Dataset-id color tokens shared by summary, detail and legend. */
@@ -34,8 +35,8 @@ export interface MetricChartContract {
     curve?: ChartCurve;
     /** `summary` omits axes and grid; `full` includes axes and sample exploration. */
     presentation?: "summary" | "full";
-    /** Shared Density-relative plot height. Defaults to `sm` for summaries and `md` for full charts. */
-    size?: ChartSize;
+    /** The card's inset and rhythm and the plot's height, relative to Density: `xs` is a dense tile, `sm` the summary's default with a three-row plot, `md` the full chart's default with six rows, `lg` a headline chart on the lg inset with ten rows. */
+    size?: MetricChartSize;
     /** Explicit plot height in pixels, shared with other charts when supplied. */
     height?: number;
     /** Optional application-owned detail destination, rendered as a native Explore link. */

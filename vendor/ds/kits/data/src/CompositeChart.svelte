@@ -7,7 +7,7 @@
   import { Button, Dialog } from "@reddb-io/design-system/base";
   import type { CompositeChartContract } from "./core/contracts/compositechart";
   import { resolveCompositeChart } from "./core/composite-chart";
-  import { compositeChart } from "./composite-chart.variants";
+  import { compositeChart, compositePlotSize } from "./composite-chart.variants";
   import Panel from "./internal/CompositeChartPanel.svelte";
   interface Props extends CompositeChartContract {
     /** Reports legend visibility changes from either presentation. */
@@ -25,7 +25,7 @@
     size, height, loading = "lazy", onhiddenserieschange, onexpandedchange, class: className = "" }: Props = $props();
   const styles = compositeChart();
   const model = $derived(resolveCompositeChart(data, orientation, primaryAxis, secondaryAxis, references, timeRange, { categoryLabelAngle, palette, columnMode, barPadding, strokeWidth, dataLabels, showTotals }));
-  const panel = $derived({ model, label, layoutMode: layout, readoutMode: readout, orientation, primaryAxis, secondaryAxis, formatX, presentation, legend, interactive, hiddenSeries, activeX, size, height, loading });
+  const panel = $derived({ model, label, layoutMode: layout, readoutMode: readout, orientation, primaryAxis, secondaryAxis, formatX, presentation, legend, interactive, hiddenSeries, activeX, size: compositePlotSize(size), height, loading });
   function inspect(value: number | null): void { activeX = value; onactivexchange?.(value); }
   function toggle(id: string): void {
     hiddenSeries = hiddenSeries.includes(id) ? hiddenSeries.filter(value => value !== id) : [...hiddenSeries, id];

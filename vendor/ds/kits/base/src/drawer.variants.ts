@@ -1,5 +1,7 @@
+import { dialogFrame } from "./dialog.variants";
+import { drawerSpec } from "./drawer.spec-recipe";
 import { tv, type VariantProps } from "./tv";
-import { dialog } from "./dialog.variants";
+import { typeRoleMerge } from "./type-roles";
 
 export const DRAWER_SIDES = ["top", "right", "bottom", "left"] as const;
 export type DrawerSide = (typeof DRAWER_SIDES)[number];
@@ -32,10 +34,13 @@ const SIDE: Record<DrawerSide, string> = {
 
 /** Dialog appearance specialized into an edge-anchored surface. */
 export const drawer = tv({
+  // The Spec owns Dialog's surface, edge, rhythm and body copy, square at the
+  // edge; the web keeps Dialog's modal frame, the edge it pins and the slide.
+  extend: drawerSpec,
   base: [
-    dialog(),
+    dialogFrame,
     // An over-tall sheet scrolls inside the viewport instead of running past it.
-    "fixed m-0 max-h-full overflow-y-auto rounded-none",
+    "fixed m-0 max-h-full overflow-y-auto",
     // `display` and `overlay` change discretely, so the panel stays painted in
     // the top layer until its slide out has finished: the settle spring's felt
     // duration × tempo, as every leaving surface (0 at calm).
@@ -44,6 +49,6 @@ export const drawer = tv({
   ].join(" "),
   variants: { side: SIDE },
   defaultVariants: { side: "right" },
-});
+}, typeRoleMerge);
 
 export type DrawerVariants = VariantProps<typeof drawer>;

@@ -1,10 +1,12 @@
+import { skeletonSpec } from "./skeleton.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 
+// The Spec holds the text line, the rectangle and the circle on the muted
+// surface; the web keeps the circle's fixed size and each silhouette's grid.
 const SHAPE = {
-  // One text line: the 3xs control height, 16px at comfortable, as before.
-  text: "h-[var(--reddb-spatial-control-height-3xs)] w-full rounded-md",
-  rectangle: "min-h-[var(--reddb-spatial-control-height-lg)] w-full rounded-md",
-  circle: "aspect-square size-12 rounded-full",
+  text: "",
+  rectangle: "",
+  circle: "aspect-square size-12",
   table: "grid w-full overflow-hidden",
   kpi: "grid w-full overflow-hidden",
   bar: "grid w-full overflow-hidden",
@@ -25,12 +27,12 @@ const SHAPE = {
 } as const;
 
 export const skeleton = tv({
+  extend: skeletonSpec,
   base: "relative min-w-0",
   variants: {
     shape: SHAPE,
     animated: { true: "motion-safe:animate-pulse reddb-activity-loop motion-reduce:opacity-75", false: "" },
   },
-  compoundVariants: [{ shape: ["text", "rectangle", "circle"], class: "bg-muted" }],
   defaultVariants: { shape: "text", animated: true },
 });
 

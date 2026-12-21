@@ -13,9 +13,9 @@
     <label class="{{control:label}}">Targets <select class="{{control:select}}" name="targets" required><option value="CIA,FCO">Rome · CIA or FCO</option><option>FCO</option><option>CIA</option><option>LIS</option><option>MAD</option></select></label>
     <label class="{{control:label}}">LIS → FCO fare (cents) <input class="{{control:input}}" name="direct" type="number" min="0" max="1000000" step="1" required value="16000"></label>
   </fieldset>
-  <figure class="example"><figcaption>Native directed path query</figcaption><pre><code class="language-sql">SELECT * FROM directed_path_edges(
+  <figure class="example"><figcaption>Native directed path query</figcaption><div data-route-preview><pre><code class="language-sql">SELECT * FROM directed_path_edges(
   flight_network, 'bfs', '["LIS"]', '["CIA","FCO"]'
-) ORDER BY step</code></pre><div data-color-scheme="dark"><span>RedDB · private in-memory graph</span><button class="{{control:primary}}" type="submit" disabled>Run path query</button></div></figure>
+) ORDER BY step</code></pre></div><div class="example-actions"><span>RedDB · private in-memory graph</span><button class="{{control:primary}}" type="submit" disabled>Run path query</button></div></figure>
 </form>
 <h2 id="compare">Compare the algorithms</h2>
 <p>Keep both Rome airports as targets. Predict the sequence of airport codes for each algorithm, then run BFS and Dijkstra. In the drawer choose <strong>Table view</strong>. Which edge IDs did each query select? Sum the returned weights. Why can two queries for Rome end at different airports?</p>

@@ -1,0 +1,5 @@
+{
+  "name": "marketing",
+  "audience": "*",
+  "parents": ["base"]
+}

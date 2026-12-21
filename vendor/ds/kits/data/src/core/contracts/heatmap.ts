@@ -2,6 +2,7 @@ import type { ColorToken } from "../chart-color";
 import type { ChartSeries } from "../../chart";
 import type { ChartLoading } from "../../chart-loading";
 import type { HeatmapPoint } from "../heatmap";
+import type { HeatmapSize } from "../../heatmap.variants";
 /** Portable Heatmap properties shared by native adapters. */
 export interface HeatmapContract {
     /**
@@ -26,7 +27,9 @@ export interface HeatmapContract {
          * the container sets that width, and the chart never widens its container.
          */
     width?: number;
-    /** Fixed drawing height in px. Omitted, five rows of the Density's control height. */
+    /** The calendar's height in md controls, relative to Density: `"xs"` three, `"sm"` four, `"md"` (default) five, `"lg"` seven. */
+    size?: HeatmapSize;
+    /** Fixed drawing height in px, over `size`. Omitted, the size's rows of the Density's control height. */
     height?: number;
     /**
          * When LayerChart loads: `lazy` (default) once the figure nears the viewport, `eager` as soon as

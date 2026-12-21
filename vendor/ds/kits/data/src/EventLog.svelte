@@ -155,6 +155,7 @@
     unit={EVENT_LOG_ROW_UNITS[size]}
     visibleRows={6}
     {fill}
+    scrollShadow
     class={visual.scroll()}
     {emptyLabel}
     >{#snippet children(event)}{#if layout === "line"}<div data-event-id={event.id} {...rowProps(event.id)} {...arrival(event.id)} onclick={onselect ? () => onselect(event.id) : undefined} class={visual.line({ selectable, selected: event.id === selected, last: event.id === lastId })}>

@@ -75,6 +75,7 @@ export * from "./radio-group.variants";
 export * from "./rating.variants";
 export * from "./reveal.variants";
 export { scrollProgress, scrollShadow } from "./core/scroll-shadow";
+export { LAYOUT_STAGGER_STEPS, layoutFlip, planLayoutMoves, type LayoutMove } from "./core/layout-flip";
 export * from "./scroll-area.variants";
 export * from "./search-select.variants";
 export * from "./section-heading.variants";
@@ -138,4 +139,5 @@ export {
   type SettleSpring,
   type SpringBox,
 } from "./core/spring-retarget";
+export { RUBBER_BAND_GIVE, RUBBER_BAND_REACH, rubberBand, rubberBandReach, snapBack } from "./core/rubber-band";
 export * from "./expandable-toolbar.variants";

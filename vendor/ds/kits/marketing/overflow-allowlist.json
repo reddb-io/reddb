@@ -1,0 +1,13 @@
+{
+  "$comment": "kit-lint rule 9: files that break opaque tokens anywhere with wrap-anywhere, each with the token it breaks. Prose wraps whole words with wrap-break-word. An entry whose file breaks nothing anywhere fails as stale.",
+  "allow": [
+    {
+      "file": "src/composites/TechnicalList.svelte",
+      "reason": "Each item's code is a command or identifier, an opaque token in a narrow column."
+    },
+    {
+      "file": "react/src/TechnicalList.tsx",
+      "reason": "React adapter of TechnicalList: each item's code is a command or identifier."
+    }
+  ]
+}

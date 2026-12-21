@@ -27,7 +27,7 @@
     onvaluechange,
     size = "md",
     loop = true,
-    sideOffset = 8,
+    sideOffset,
     collisionPadding = 8,
     class: className,
   }: Props = $props();
@@ -81,7 +81,7 @@
           <Bits.Portal to={portal.container}>
             <Bits.Content
               id={contentId}
-              {sideOffset}
+              sideOffset={sideOffset ?? portal.gap}
               avoidCollisions={true}
               {collisionPadding}
               loop={true}

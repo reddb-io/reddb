@@ -3,7 +3,8 @@ import type { ChartPalette } from "../chart-color";
 import type { ColorToken } from "../chart-color";
 import type { ChartTimestamp, ChartTimeRange } from "../../chart";
 import type { TimeSeriesPoint, TimeSeriesDataset, TimeSeriesVariant } from "../../time-series";
-import type { ChartNumberFormat, ChartCurve, ChartSeries, ChartSize, ChartLayout, ChartReadout, ChartHeight } from "../../chart";
+import type { ChartNumberFormat, ChartCurve, ChartSeries, ChartLayout, ChartReadout, ChartHeight } from "../../chart";
+import type { TimeSeriesSize } from "../../time-series.variants";
 import type { ChartLoading } from "../../chart-loading";
 import type {
   VizEventAnnotation,
@@ -33,8 +34,8 @@ export interface TimeSeriesContract {
     curve?: ChartCurve;
     /** `full` includes axes and a grid; `minimal` keeps only the plotted marks and removes their gutters. */
     presentation?: "full" | "minimal";
-    /** Shared Density-relative plot height: three, six or ten control rows. An explicit `height` wins. Omitted, keeps the simple/interactive default. */
-    size?: ChartSize;
+    /** The chart's size, relative to Density: `xs` a compact tile with a three-row plot and a tighter legend and readout, `sm` three rows, `md` six and `lg` ten. An explicit `height` wins. Omitted, keeps the simple/interactive default rows with `md`'s legend and readout. */
+    size?: TimeSeriesSize;
     /** Stable dataset ids hidden from the plot. Bindable so a summary and its expanded view can share visibility. */
     hiddenSeries?: readonly string[];
     /** Renders a value-axis tick. Defaults to a locale-free number of at most two decimals. */

@@ -9,17 +9,22 @@ import { typeRoleMerge } from "./type-roles";
  */
 export const dialogParts = tv({ extend: dialogSpec }, typeRoleMerge);
 
+/**
+ * The modal frame the web adds to a Spec's surface: a column while open, the
+ * overlay shadow, the scrim behind it. A Drawer shares it on its own Spec.
+ */
+export const dialogFrame = [
+  // The open surface is a column, on which the Spec's `lg` gap spaces its parts.
+  "open:flex open:flex-col",
+  "m-auto w-full shadow-elevation-overlay",
+  "focus:outline-hidden",
+  "backdrop:bg-scrim/60",
+  // Entrance and exit (presence) belong to the Tokens Layer's motion rules.
+].join(" ");
+
 /** Token-only modal surface appearance; behavior remains in Dialog.svelte. */
 export const dialog = tv({
-  base: [
-    dialogParts().root(),
-    // The open surface is a column, on which the Spec's `lg` gap spaces its parts.
-    "open:flex open:flex-col",
-    "m-auto w-full shadow-elevation-overlay",
-    "focus:outline-hidden",
-    "backdrop:bg-scrim/60",
-    // Entrance and exit (presence) belong to the Tokens Layer's motion rules.
-  ].join(" "),
+  base: [dialogParts().root(), dialogFrame].join(" "),
   variants: {
     size: {
       sm: "max-w-sm",
@@ -29,7 +34,7 @@ export const dialog = tv({
     },
   },
   defaultVariants: { size: "md" },
-});
+}, typeRoleMerge);
 
 /** The standard close control, pinned to the surface's top trailing corner. */
 export const dialogClose = tv({

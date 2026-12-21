@@ -1,5 +1,6 @@
 import type { ChartTimestamp, ChartTimeRange } from "../../chart";
-import type { ChartSize, ChartLayout, ChartReadout, ChartHeight } from "../../chart";
+import type { ChartLayout, ChartReadout, ChartHeight } from "../../chart";
+import type { CompositeChartSize } from "../../composite-chart.variants";
 import type { ChartLoading } from "../../chart-loading";
 import type { CompositeOptions, CompositeAxis, CompositeChartSeries, CompositeReference, CompositeX } from "../composite-chart";
 
@@ -44,8 +45,8 @@ export interface CompositeChartContract extends CompositeOptions {
   expandLabel?: string;
   /** Visible label for returning from the maximized view. */
   restoreLabel?: string;
-  /** Density-relative plot height of three, six or ten rows. Omitted, roomy uses ten rows and dense uses six; auto adapts to container width. An explicit height wins. */
-  size?: ChartSize;
+  /** Plot height in md controls, relative to Density: `"xs"` and `"sm"` three rows, `"md"` six, `"lg"` ten. Omitted, roomy uses ten rows and dense uses six; auto adapts to container width. An explicit height wins. */
+  size?: CompositeChartSize;
   /** Drawing height in pixels, or `fill` to consume a bounded parent panel while accounting for legend/readout chrome. The maximized drawing always fills its available region. */
   height?: ChartHeight;
   /** Load the drawing near the viewport, or eagerly on mount. SSR retains the named, Density-sized placeholder. */

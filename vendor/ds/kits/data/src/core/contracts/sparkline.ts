@@ -1,6 +1,7 @@
 import type { ColorToken } from "../chart-color";
 import type { ChartCurve, ChartSeries, SparklineVariant } from "../../chart";
 import type { ChartLoading } from "../../chart-loading";
+import type { SparklineSize } from "../../sparkline.variants";
 /** Portable Sparkline properties shared by native adapters. */
 export interface SparklineContract {
     /**
@@ -22,7 +23,12 @@ export interface SparklineContract {
     curve?: ChartCurve;
     /** Drawing width in px. Omitted, fills its container; an explicit width keeps a fixed drawing. */
     width?: number;
-    /** Fixed drawing height in px. Omitted, one and a half rows of the Density's control height. */
+    /**
+         * The drawing's height in md control rows of the current Density: `xs` one, for a table
+         * cell; `sm` one and a quarter; `md` (default) one and a half; `lg` two.
+         */
+    size?: SparklineSize;
+    /** Fixed drawing height in px, over `size`. */
     height?: number;
     /**
          * When LayerChart loads: `lazy` (default) once the figure nears the viewport, `eager` as soon as

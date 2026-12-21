@@ -11,6 +11,7 @@
 
 <script lang="ts">
   import { createModalController } from "./core/modal";
+  import { morphPresentation } from "./core/morph";
   import { CONTROL_SIZE_CONTEXT } from "./core/control-size";
   import type { DialogContract } from "./core/contracts/dialog";
   import { setContext, untrack, type Snippet } from "svelte";
@@ -51,6 +52,7 @@
     onopenchange,
     dismissible = true,
     size = "md",
+    morphFrom,
     class: className,
     ...rest
   }: Props = $props();
@@ -89,6 +91,15 @@
     const wanted = open;
     const lifecycle = controller;
     untrack(() => lifecycle?.sync(wanted));
+  });
+
+  // Opening out of `morphFrom`: measured once the surface is shown above.
+  // Closing stops it; the exit runs from where it is.
+  $effect(() => {
+    const surface = dialog;
+    if (!open || !surface || !controller) return;
+    const from = untrack(() => morphFrom);
+    if (from) return untrack(() => morphPresentation(surface, from));
   });
 
 </script>

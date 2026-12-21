@@ -1,37 +1,20 @@
 @import 'tailwindcss' source(none);
-@import '../vendor/docs-ds/packages/theme/dist/theme.css';
-@import '../vendor/docs-ds/packages/theme/dist/theme-base.css';
-@import '../vendor/docs-ds/packages/theme/dist/theme-application.css';
-@import '../vendor/docs-ds/packages/theme/dist/scheme-light.css';
+@import '../../../vendor/ds/tokens/tokens.css';
+@import '../../../vendor/ds/theme/theme.css';
+@import '../../../vendor/ds/theme/theme-base.css';
+@import '../../../vendor/ds/theme/theme-application.css';
+@import '../../../vendor/ds/theme/scheme-light.css';
 @import '../../../vendor/ds/theme/scheme-dark.css';
-@import '../vendor/docs-ds/packages/tokens/dist/density-comfortable.css';
-@import '../vendor/docs-ds/packages/tokens/dist/density-tiny.css';
+@import '../../../vendor/ds/tokens/density-comfortable.css';
+@import '../../../vendor/ds/tokens/density-tiny.css';
 @import '../../../vendor/ds/tokens/density-compact.css';
 @import '../../../vendor/ds/tokens/density-spacious.css';
 @source './DocsNavigation.svelte';
+@source './DocsTools.svelte';
 @source './RestLab.svelte';
 @source './CollectionTour.svelte';
-@source '../../../vendor/ds/kits/base/src/{Carousel,Card,Link,Callout,Disclosure}.svelte';
-@source '../../../vendor/ds/kits/base/src/{carousel,card,link,editorial,disclosure}.{variants,spec-recipe}.ts';
-@source '../../../vendor/ds/kits/base/src/{Input,Field,Textarea,CodeBlock,ToggleGroup}.svelte';
-@source '../../../vendor/ds/kits/base/src/{input,field,textarea,code-block,toggle-group,select,checkbox,progress,meter,label,file-input}*.ts';
-@source '../../../vendor/ds/kits/base/src/heading.{variants,spec-recipe}.ts';
-@source '../../../vendor/ds/kits/app/src/composites/sidebar-*.{variants,spec-recipe}.ts';
-@source '../../../vendor/ds/kits/app/src/composites/Sidebar*.svelte';
-@source '../../../vendor/ds/kits/base/src/Heading.svelte';
-@source '../vendor/docs-ds/kits';
-@source '../../../vendor/ds/kits/data/src/CodeField.svelte';
-@source '../../../vendor/ds/kits/data/src/TimeSeries.svelte';
-@source '../../../vendor/ds/kits/data/src/chart.variants.ts';
-@source '../../../vendor/ds/kits/data/src/chart-tooltip.variants.ts';
-@source '../../../vendor/ds/kits/data/src/chart-layout.variants.ts';
-@source '../../../vendor/ds/kits/data/src/geo-map.variants.ts';
-@source '../../../vendor/ds/kits/data/src/PanZoomViewport.svelte';
-@source '../../../vendor/ds/kits/data/src/pan-zoom.variants.ts';
-@source '../../../vendor/ds/kits/data/src/GeoMap.svelte';
-@source '../../../vendor/ds/kits/data/src/TreeView.svelte';
-@source '../../../vendor/ds/kits/data/src/tree-view.{variants,spec-recipe}.ts';
-@source '../../../vendor/ds/kits/base/src/description-list.appearance.ts';
+@source '../../../vendor/ds/kits/{base,app,data}/src';
+@source '../../../vendor/ds/kits/marketing/src/composites/{Banner.svelte,banner*.ts}';
 
 :host { font: 1rem/1.45 var(--reddb-font-family-sans); --tw-border-style: solid; }
 .tools-root {
@@ -49,9 +32,6 @@
   --surface: var(--reddb-color-elevation-raised-surface);
   color: var(--reddb-color-foreground);
 }
-[data-developer-panel] { max-height: 100%; pointer-events: auto; }
-[data-developer-panel]:has([role="separator"]) { height: min(42dvh, 22rem); }
-[data-developer-panel][data-maximized="true"] { height: 100%; }
 .console-controls, .tools-form, .explorer-controls, .view-toolbar { border-bottom: 1px solid var(--edge); }
 .query-console { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .query-history { flex: 1 0 8rem; min-height: 0; overflow: hidden; font: .76rem/1.3 var(--mono); }
@@ -65,14 +45,8 @@
 .cloud-ask summary { cursor: pointer; }
 .cloud-ask pre { white-space: pre-wrap; }
 .tools-form { padding: var(--gap) var(--inset); }
-.tools-form :has(> [data-code-highlight]) { min-height: 0; }
 .tools-form > .tools-row { margin-top: .25rem; }
 .tools-form button[type="submit"] { margin-inline-start: auto; }
-.query-history ::highlight(docs-sql-keyword), .tools-form [data-token-kind="keyword"] { color: #f8a7c4; }
-.query-history ::highlight(docs-sql-string), .tools-form [data-token-kind="string"] { color: #9fe1bd; }
-.query-history ::highlight(docs-sql-number), .tools-form [data-token-kind="number"] { color: #f4bc84; }
-.query-history ::highlight(docs-sql-type), .tools-form [data-token-kind="type"] { color: #9fcaff; }
-.query-history ::highlight(docs-sql-comment), .tools-form [data-token-kind="comment"] { color: #a7b2c3; }
 .db-stats { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin: 0; padding-bottom: .5rem; border-bottom: 1px solid var(--edge); }
 .db-stats dt { color: var(--reddb-color-ink-muted); }
 .db-stats dd { margin: 0; font: 600 .8rem/1.5 var(--mono); }

@@ -2,17 +2,29 @@
 
 Edit the landing page and reader content in [pages/](pages/). The [site builder](../packages/docs-site/build.mjs) combines the templates with selected type and algorithm references from [legacy/](legacy/). The archive also supplies the contract matrices and the public `/llms.txt` reference.
 
-The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing page and reader default to Comfortable. Articles use the design system's Marketing theme and the default reading width of its Prose component. Only reader pages include the Developer Console and Explore data action. These tools default to Tiny.
+## Design system
+
+The reader, landing page and browser playground share the [Svelte kits](../vendor/ds/) pinned in the [design system manifest](../design-system.manifest.json). For an upgrade, update the pin and run the matching producer's `ds-sync` from the repository root. The browser build checks the receipt. The site builder copies [static assets](../packages/docs-site/design-system-assets.mjs) from the same files for offline use. Import components through `@reddb-io/design-system` subpaths. Keep the separately sourced consent banner under its own receipt.
+
+Use Comfortable density and Expressive motion for the public site. The console, explorer and REST tool use Tactile motion. The console and explorer default to Tiny density. The kit honors reduced motion. Only reader pages include the Developer Console and Explore data action.
+
+The article pattern uses `Prose` at its default reading width inside a semantic `article`. We use the Marketing theme for reading and Application for navigation and example columns. It has no separate `data-theme="article"` selector. Leave headings unstyled in source. The [editorial renderer](../packages/browser-example/src/DocsEditorial.svelte) gives direct `h3` subheads the bold body role because the standard prose recipe gives both `h2` and `h3` the heading role.
+
+Keep page layout in the site styles. The reader owns the two columns, the sticky contents list, the no-script navigation and the width of the explorer drawer. LayerChart draws inside a shadow root, so the explorer supplies the missing path and axis styles there. Use kit props and snippets for controls. Avoid styling child elements inside a component or observing its DOM.
 
 The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. Compact uses the `railWidth` prop to fit the longest section names. The kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
 
-The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/v2026.12.69/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
+The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/main/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
 
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
 Describe current behavior without RedDB release numbers or release-specific introductions. Use the stable image tag `:latest` in Docker exercises. Reserve `{{serverVersion}}` for link destinations that must match the published server, such as the license and Compose files.
 
-Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder highlights them with the playground’s SQL grammar.
+## Composing a guide
+
+Open with the problem and the decision the reader needs to make. Use an `h2` for each task and an `h3` for a choice within it. In a collection guide, keep the decision and any explanatory callout in the main column. Put the code immediately after the explanation. The builder pairs them on wide screens and preserves that order on phones. See [Graphs](pages/collections/graphs.html) for a comparison of hop count and cost.
+
+Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder renders `CodeBlock` with the same grammar as the playground’s `CodeField`. The static view has no toolbar, so it works before JavaScript loads. Keep lines short enough to read in the example column.
 
 ## Emphasis and notes
 

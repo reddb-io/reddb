@@ -1,4 +1,5 @@
 import type { SummaryColumn } from "./core/contracts/summarytable";
+import { summaryTable } from "./summary-table.variants";
 
 export type SummaryTier = "narrow" | "medium" | "wide";
 
@@ -22,7 +23,11 @@ export function observeSummary(node: HTMLElement, update: (tier: SummaryTier) =>
   return () => observer.disconnect();
 }
 
+/**
+ * The Spec's root (summary-table.spec.json) as the container the column tiers query,
+ * and the fixed, unwrapped table they lay out. The size is DataTable's row height.
+ */
 export const summaryStyles = {
-  root: "@container/summary min-w-0",
+  root: summaryTable(),
   table: "table-fixed whitespace-nowrap",
 };

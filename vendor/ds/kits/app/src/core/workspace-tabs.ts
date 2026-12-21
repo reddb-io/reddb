@@ -14,6 +14,15 @@ export interface WorkspaceTab {
   /** Prevent selection and closing. */
   disabled?: boolean;
 }
+/** The tab row's sizes, from its Component Spec. */
+export type WorkspaceTabsSize = "xs" | "sm" | "md" | "lg";
+/**
+ * The Button size of a tab's close cell and the new-document action: a step below the
+ * tab, so the button and the cell's 2px rail fit in the row.
+ */
+export function workspaceTabsControlSize(size: WorkspaceTabsSize = "md"): "2xs" | "xs" | "sm" | "md" {
+  return ({ xs: "2xs", sm: "xs", md: "sm", lg: "md" } as const)[size];
+}
 export function workspaceTabs(
   items: readonly WorkspaceTab[],
 ): readonly WorkspaceTab[] {

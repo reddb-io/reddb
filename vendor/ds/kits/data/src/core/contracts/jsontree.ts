@@ -1,3 +1,5 @@
+import type { JsonTreeSize } from "../../json-tree.variants";
+
 /** Portable JsonTree properties shared by native adapters. */
 export interface JsonTreeContract {
     /** JSON-compatible caller-owned value to inspect. */
@@ -11,4 +13,6 @@ export interface JsonTreeContract {
     expanded?: readonly string[];
     /** The selected node's dotted path. */
     selected?: string | null;
+    /** The rows' height, relative to Density: `"xs"` (default) the dense `2xs` TreeView row, `"sm"` its `xs` row, `"md"` its `sm` row, `"lg"` its `md` row. */
+    size?: JsonTreeSize;
 }

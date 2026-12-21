@@ -7,7 +7,7 @@ import { resolve } from 'node:path'
 export async function writeSearchIndex(pages, output) {
   const { index, errors } = await pagefind.createIndex({
     rootSelector: 'article', forceLanguage: 'en', writePlayground: false,
-    excludeSelectors: ['.reference-list', '.example > div'],
+    excludeSelectors: ['.reference-list', '.example-actions'],
   })
   const catalog = []
   try {

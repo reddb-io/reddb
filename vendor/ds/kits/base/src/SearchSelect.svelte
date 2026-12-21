@@ -187,7 +187,7 @@
             {/snippet}
           </Popover.Trigger>
           <Popover.Portal to={portal.container}>
-            <Popover.Content {...portal.attributes} aria-label={label} sideOffset={8} collisionPadding={8} align="start" trapFocus={false} customAnchor={anchor}
+            <Popover.Content {...portal.attributes} aria-label={label} sideOffset={portal.gap} collisionPadding={8} align="start" trapFocus={false} customAnchor={anchor}
               onCloseAutoFocus={(event) => { if (tabExit || focusMovedOutside(anchor, "[data-search-select-surface]")) event.preventDefault(); tabExit = false; }}
               class={popover({ class: styles.content({ class: contentClass }) })} data-search-select-surface data-search-select-owner={control.id}>
               {#if multiple}

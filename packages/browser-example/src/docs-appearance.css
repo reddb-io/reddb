@@ -3,13 +3,15 @@
 @import '../../../vendor/ds/theme/theme.css';
 @import '../../../vendor/ds/theme/theme-base.css';
 @import '../../../vendor/ds/theme/theme-application.css';
-@import '../vendor/docs-ds/packages/theme/dist/theme-marketing.css';
+@import '../../../vendor/ds/theme/theme-marketing.css';
 @import '../../../vendor/ds/theme/scheme-light.css';
 @import '../../../vendor/ds/theme/scheme-dark.css';
 @import '../../../vendor/ds/tokens/density-tiny.css';
 @import '../../../vendor/ds/tokens/density-compact.css';
 @source './QuickPreferences.svelte';
 @source './DocsSearch.svelte';
+@source './DocsEditorial.svelte';
+@source '../../../vendor/ds/kits/base/src/{CodeBlock.svelte,code-block.variants.ts,code-block.spec-recipe.ts}';
 @source '../../../vendor/ds/kits/app/src/composites/{CommandPalette.svelte,command-palette.variants.ts}';
 @source '../../../vendor/ds/kits/base/src/{Dialog,Field,Kbd,Label}.svelte';
 @source '../../../vendor/ds/kits/base/src/{dialog,field,kbd,combobox,quiet-control}.{variants,spec-recipe}.ts';

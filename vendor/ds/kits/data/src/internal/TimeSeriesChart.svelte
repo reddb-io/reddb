@@ -47,6 +47,9 @@
   const areas = $derived(timeSeriesAreas(plotDatasets, plotSamples));
   const interpolation = $derived(curve === "smooth" ? curveMonotoneX : curveLinear);
   const dateTicks = $derived(timeSeriesAxisTicks(samples, domain, width - padding.left - padding.right, formatX));
+  // React and GPUI ask the value scale for floor(h / 50) ticks, at least two; LayerChart's own
+  // defaults round that count on the axis and fix the grid at four.
+  const valueTickCount = $derived(Math.max(2, Math.floor((height - padding.top - padding.bottom) / 50)));
   const cursorPixel = $derived(cursor === undefined ? undefined : (+cursor - domain[0]) / (domain[1] - domain[0]) * (width - padding.left - padding.right));
 </script>
 
@@ -66,7 +69,7 @@
   {padding}
 >
   <Svg>
-    {#if presentation === "full"}<Grid y />{/if}
+    {#if presentation === "full"}<Grid y yTicks={valueTickCount} />{/if}
     <defs><clipPath id={clipId}><rect y={-overhang} width={Math.max(1, width - padding.left - padding.right)} height={Math.max(1, height - padding.top - padding.bottom) + 2 * overhang} /></clipPath></defs>
     <g clip-path={`url(#${clipId})`}>
     {#each plotDatasets as dataset (dataset.id)}
@@ -100,7 +103,7 @@
     {/if}
     </g>
     {#if presentation === "full"}
-      <Axis placement="left" {format} tickLength={VALUE_TICK_GAP_PX} tickMarks={false} />
+      <Axis placement="left" {format} ticks={valueTickCount} tickLength={VALUE_TICK_GAP_PX} tickMarks={false} />
       <Axis
         placement="bottom"
         ticks={dateTicks}

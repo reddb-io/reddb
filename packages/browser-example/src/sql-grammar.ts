@@ -43,10 +43,3 @@ export const sqlGrammar: CodeFieldGrammar = {
     return tokens;
   },
 };
-
-export function highlightSql(source: string): string {
-  return sqlGrammar.tokenize(source).map(({ kind, value }) => {
-    const text = value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-    return kind === "text" ? text : `<span class="sql-${kind}">${text}</span>`;
-  }).join("");
-}

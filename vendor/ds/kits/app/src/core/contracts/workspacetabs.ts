@@ -1,10 +1,12 @@
-import type { WorkspaceTab } from "../workspace-tabs";
+import type { WorkspaceTab, WorkspaceTabsSize } from "../workspace-tabs";
 /** Caller-owned document tabs; no persistence or close decision is inferred. */
 export interface WorkspaceTabsContract {
   /** Accessible name for the workspace tablist. */
   label: string;
   /** Documents in display order, with stable unique ids. */
   items: readonly WorkspaceTab[];
+  /** Tab row size relative to Density: `md` (default) is a workspace's row, `sm` and `xs` a tool window's denser strip, `lg` a touch-first workspace. */
+  size?: WorkspaceTabsSize;
   /** Selected document; absent or removed selections fall back to the first enabled item. */
   selected?: string | null;
   /** Additional classes on each panel for bounded application layouts. */

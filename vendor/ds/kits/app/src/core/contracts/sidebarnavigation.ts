@@ -1,4 +1,5 @@
 import type { ApplicationNavigationItem } from "../../composites/navigation.behavior";
+import type { SidebarNavigationSize } from "../../composites/sidebar-navigation.variants";
 
 /** Portable SidebarNavigation properties shared by native adapters. */
 export interface SidebarNavigationContract {
@@ -12,6 +13,8 @@ export interface SidebarNavigationContract {
      * the settle spring; calm, reduced motion and a destination out of sight swap at once.
      */
     currentId: string;
+/** Row size relative to Density: `md` (default) is a sidebar's row, `sm` and `xs` a tool window's denser list, `lg` a touch-first sidebar. */
+    size?: SidebarNavigationSize;
 /** Accessible name for the contextual action group. */
     toolbarLabel?: string;
 }

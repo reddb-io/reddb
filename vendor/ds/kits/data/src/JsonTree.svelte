@@ -2,12 +2,14 @@
 <script module lang="ts">
   export { buildJsonTree, dottedPath } from "./viewer-tree";
   export type { ViewerTreeNode } from "./viewer-tree";
+  export type { JsonTreeSize } from "./json-tree.variants";
 </script>
 
 <script lang="ts">
   import type { JsonTreeContract } from "./core/contracts/jsontree";
   import TreeView from "./TreeView.svelte";
   import { buildJsonTree } from "./viewer-tree";
+  import { JSON_TREE_ROW_SIZE, jsonTree } from "./json-tree.variants";
 
   interface Props extends JsonTreeContract {
     /** Reports the expanded paths after a node opens or closes. */
@@ -25,6 +27,7 @@
     onexpandedchange,
     selected,
     onselectedchange,
+    size = "xs",
     class: className = "",
   }: Props = $props();
 
@@ -40,11 +43,11 @@
   const nodes = $derived(buildJsonTree(value));
 </script>
 
-<div data-json-tree class={className}>
+<div data-json-tree class={jsonTree({ size, class: className })}>
   <TreeView
     {label}
     {nodes}
-    size="2xs"
+    size={JSON_TREE_ROW_SIZE[size]}
     {expanded}
     onexpandedchange={reportExpanded}
     {selected}

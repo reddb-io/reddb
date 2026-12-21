@@ -1,6 +1,7 @@
 import type { PieSlice } from "../circular-chart";
 import type { ChartPalette } from "../chart-color";
-import type { ChartHeight, ChartSize, ChartLayout } from "../../chart";
+import type { ChartHeight, ChartLayout } from "../../chart";
+import type { CircularChartSize } from "../../circular-chart.variants";
 /** Portable pie chart contract, with independently controlled selection. */
 export interface PieChartContract {
   /** Nonnegative contributions with unique stable ids. */
@@ -23,8 +24,8 @@ export interface PieChartContract {
   labels?: "none" | "value" | "percent";
   /** Shared compact or roomy chart chrome; defaults to roomy. */
   layout?: ChartLayout;
-  /** Density-relative plot height. Omitted, roomy uses ten rows and dense uses six; an explicit size wins. */
-  size?: ChartSize;
+  /** Plot height in md controls, relative to Density: `"xs"` and `"sm"` three rows, `"md"` six, `"lg"` ten. Omitted, roomy uses ten rows and dense uses six; an explicit size wins. */
+  size?: CircularChartSize;
   /** Plot height in pixels, or fill for a bounded parent. */
   height?: ChartHeight;
   /** Offers the viewport-filling expanded chart. Defaults to true. */

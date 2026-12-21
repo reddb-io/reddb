@@ -1,28 +1,43 @@
 import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
+
+import { workspaceTabsSpec } from "./composites/workspace-tabs.spec-recipe";
+
+/**
+ * WorkspaceTabs from its Spec (the header band, each size's tab height, inset, gap and
+ * type, the status ink, the panel and the empty line), plus what only the web draws: the
+ * scrolling grid that pairs each tab with its close cell, the selected fill, the 2px
+ * rail and divider each pair shares, and the close button's width at each size.
+ */
 export const workspaceTabsAppearance = tv(
   {
+    extend: workspaceTabsSpec,
     slots: {
-      root: "@container/workspace-tabs w-full flex min-h-0 flex-col min-w-0 text-foreground",
-      header: "flex min-w-0 shrink-0 border-b border-elevation-base-border bg-elevation-sunken-surface",
+      root: "@container/workspace-tabs",
+      header: "",
       create: "shrink-0 self-center mx-[var(--reddb-spatial-inset-sm)]",
       frame: "grid min-w-0 max-w-full overflow-x-auto",
       list: "col-span-full row-start-1 grid min-w-0 grid-cols-subgrid",
+      // The Spec's min height includes the rail, as GPUI's row does.
       trigger:
-        "relative flex min-h-[var(--reddb-spatial-control-height-md)] max-w-[calc(var(--reddb-spatial-control-height-md)*8)] min-w-[var(--reddb-spatial-target-min)] items-center justify-start gap-[var(--reddb-spatial-gap-sm)] rounded-t-[var(--reddb-radius-sm)] border-e border-e-elevation-base-border border-b-2 border-b-transparent px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-body text-start whitespace-nowrap transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] aria-selected:border-foreground aria-selected:bg-state-selected aria-selected:font-medium disabled:opacity-50",
-      status: "inline-flex shrink-0 items-center text-caption text-ink-muted",
+        "relative max-w-[calc(var(--reddb-spatial-control-height-md)*8)] rounded-t-[var(--reddb-radius-sm)] border-e border-e-elevation-base-border border-b-2 border-b-transparent text-start whitespace-nowrap transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] active:scale-[var(--reddb-motion-press-scale)] aria-selected:border-foreground aria-selected:bg-state-selected aria-selected:font-medium disabled:opacity-50",
+      status: "",
       // A closable tab is two neighbouring grid cells, the trigger and its
       // close cell, so the two targets never share a hit area. The close cell
       // continues the tab's selected fill, bottom edge and divider.
       close:
         "row-start-1 flex items-center self-stretch border-e border-e-elevation-base-border border-b-2 border-b-transparent data-[selected]:border-b-foreground data-[selected]:bg-state-selected",
-      closeButton:
-        "w-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-target-min)]",
-      panel:
-        "min-h-0 min-w-0 flex-1 p-[var(--reddb-spatial-inset-md)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-      empty: "m-0 p-[var(--reddb-spatial-inset-md)] text-body text-ink-muted",
+      closeButton: "min-w-[var(--reddb-spatial-target-min)]",
+      panel: "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+      empty: "m-0",
     },
     variants: {
+      size: {
+        xs: { closeButton: "w-[var(--reddb-spatial-control-height-2xs)]" },
+        sm: { closeButton: "w-[var(--reddb-spatial-control-height-xs)]" },
+        md: { closeButton: "w-[var(--reddb-spatial-control-height-sm)]" },
+        lg: { closeButton: "w-[var(--reddb-spatial-control-height-md)]" },
+      },
       withClose: {
         true: {
           trigger: "rounded-e-none border-e-0",
