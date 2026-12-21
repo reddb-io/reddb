@@ -485,10 +485,11 @@ pub use spill::{
     SPILL_FILE_HEADER_LEN, SPILL_FILE_MAGIC, SPILL_FILE_VERSION_V1, SPILL_FILE_VERSION_V2,
 };
 pub use store_wal::{
-    decode_store_wal_action_frame, encode_store_wal_action_frame,
-    encode_store_wal_action_frame_ref, store_wal_entity_record_count,
-    visit_store_wal_entity_records, write_bulk_upsert_action_header, StoreWalActionFrame,
-    StoreWalActionFrameRef, STORE_WAL_ACTION_VERSION,
+    decode_store_wal_action_frame, decode_store_wal_tx_batch_slices, encode_store_wal_action_frame,
+    encode_store_wal_action_frame_ref, encode_store_wal_tx_batch, encode_store_wal_tx_batch_slices,
+    is_store_wal_tx_batch_envelope, store_wal_entity_record_count, visit_store_wal_entity_records,
+    write_bulk_upsert_action_header, StoreWalActionFrame, StoreWalActionFrameRef,
+    STORE_WAL_ACTION_VERSION, STORE_WAL_TX_BATCH_MAGIC, STORE_WAL_TX_BATCH_VERSION,
 };
 pub use table_def::{decode_table_def, encode_table_def, TABLE_DEF_MAGIC};
 pub use transaction_wal::{

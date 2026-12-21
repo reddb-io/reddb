@@ -99,12 +99,28 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
             None => ResidentStore::new(),
         };
         for payload in file.read_wal_payloads().map_err(file_error)? {
-            let action = StoreWalAction::decode(&payload).map_err(StoreError::Io)?;
-            resident.apply_replayed_action(
-                &action,
-                reddb_file::STORE_VERSION_CURRENT,
-                manager_config,
-            )?;
+            if reddb_file::is_store_wal_tx_batch_envelope(&payload) {
+                let slices = reddb_file::decode_store_wal_tx_batch_slices(&payload)
+                    .map_err(StoreError::Io)?;
+                let mut actions = Vec::with_capacity(slices.len());
+                for slice in slices {
+                    actions.push(StoreWalAction::decode(slice).map_err(StoreError::Io)?);
+                }
+                for action in &actions {
+                    resident.apply_replayed_action(
+                        action,
+                        reddb_file::STORE_VERSION_CURRENT,
+                        manager_config,
+                    )?;
+                }
+            } else {
+                let action = StoreWalAction::decode(&payload).map_err(StoreError::Io)?;
+                resident.apply_replayed_action(
+                    &action,
+                    reddb_file::STORE_VERSION_CURRENT,
+                    manager_config,
+                )?;
+            }
         }
         Ok(resident)
     }
@@ -118,7 +134,12 @@ impl<F: VfsFile> EmbeddedResidentStore<F> {
         if actions.is_empty() {
             return Ok(());
         }
-        let payloads: Vec<_> = actions.iter().map(StoreWalAction::encode).collect();
+        let payloads = if actions.len() == 1 {
+            vec![actions[0].encode()]
+        } else {
+            let encoded: Vec<_> = actions.iter().map(StoreWalAction::encode).collect();
+            vec![reddb_file::encode_store_wal_tx_batch(&encoded).map_err(StoreError::Io)?]
+        };
         let encoded_len =
             EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).map_err(file_error)?;
 
