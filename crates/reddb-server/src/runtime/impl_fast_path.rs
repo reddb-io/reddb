@@ -4793,7 +4793,7 @@ impl RedDBRuntime {
         // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
         let persist_res = {
-            let publication = store.vault_publication_lock.lock();
+            let publication = store.lock_publication_for_collection(&plan.table);
             match store.install_versioned_table_row_update_enqueued_with_cold_hint(
                 &plan.table,
                 old_version,
