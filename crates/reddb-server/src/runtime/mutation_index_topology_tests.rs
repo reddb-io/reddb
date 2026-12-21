@@ -497,8 +497,10 @@ fn failed_autocommit_update_preserves_preimage_after_restart() {
         let path = directory.path().join("update-recovery.rdb");
         let mut options = crate::RedDBOptions::persistent(&path);
         if phase == 4 {
+            // Zero linger bypasses the row publication queue and its failure hook.
             options = options
                 .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_group_commit_window_ms(1)
                 .with_bounded_disk_residency(true)
                 .with_memory_budget(1 << 30);
         }
@@ -1424,7 +1426,14 @@ fn rollback_backfill_with_gc(savepoint: bool) {
             .expect("resume builder");
     }));
     let (completed_early, reclaimed) = std::thread::scope(|scope| {
-        let ddl = scope.spawn(|| create_index(&runtime, COLLECTION, "mutation_lookup", true));
+        let ddl = scope.spawn(|| {
+            // Connection 0 owns the pending UPDATE. CREATE INDEX must run
+            // outside that transaction to reach the backfill hook.
+            super::mvcc::set_current_connection_id(89006);
+            let result = create_index(&runtime, COLLECTION, "mutation_lookup", true);
+            super::mvcc::clear_current_connection_id();
+            result
+        });
         snapshot_receive
             .recv_timeout(TIMEOUT)
             .expect("builder paused");
