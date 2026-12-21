@@ -12,7 +12,7 @@ const SQL_KEYWORDS = new Set(
 );
 
 const SQL_TYPES = new Set(
-  "int integer bigint float double decimal boolean text date timestamp money currency country2 country3 geopoint".split(" "),
+  "int integer bigint float double decimal boolean text date timestamp money currency country2 country3 geopoint ipaddr port".split(" "),
 );
 
 export const sqlGrammar: CodeFieldGrammar = {

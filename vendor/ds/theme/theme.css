@@ -230,6 +230,12 @@
   --color-state-strong: var(--reddb-color-state-strong);
   --color-state-subtle: var(--reddb-color-state-subtle);
   --color-surface-muted: var(--reddb-color-surface-muted);
+  --color-syntax-comment: var(--reddb-color-syntax-comment);
+  --color-syntax-function: var(--reddb-color-syntax-function);
+  --color-syntax-keyword: var(--reddb-color-syntax-keyword);
+  --color-syntax-number: var(--reddb-color-syntax-number);
+  --color-syntax-string: var(--reddb-color-syntax-string);
+  --color-syntax-type: var(--reddb-color-syntax-type);
   --color-teal-400: var(--reddb-color-teal-400);
   --color-teal-600: var(--reddb-color-teal-600);
   --color-violet-400: var(--reddb-color-violet-400);

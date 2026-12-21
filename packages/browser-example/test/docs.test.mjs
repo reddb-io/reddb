@@ -1646,12 +1646,12 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
     }
     await page.goto(url + collectionRoot + 'graphs/')
     const graph = sql.filter({ hasText: 'CREATE GRAPH' })
-    const colors = []
+    const colors = [await graph.evaluate(el => getComputedStyle(el).color)]
     for (const [kind, value] of [['keyword', 'GRAPH'], ['string', "'app'"], ['number', '12']]) {
       const span = graph.locator('[data-code-token=' + kind + ']').filter({ hasText: new RegExp('^' + value + '$') }).first()
       colors.push(await span.evaluate(el => getComputedStyle(el).color))
     }
-    assert.equal(new Set(colors).size, 3)
+    assert.equal(new Set(colors).size, 4)
     await page.goto(url + 'reference/')
     assert.ok(await sql.filter({ hasText: 'total >= 20000' }).count())
     await page.goto(url + 'guide/postgresql/')
@@ -1659,6 +1659,23 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
     await page.goto(url + 'types/geo/')
     assert.ok(await page.locator('article .reader-examples > [data-code-block][data-language=sql] code [data-code-token=keyword]').count() > 0)
     assert.ok(await page.locator('figure[data-example] code [data-code-token=keyword]').count() > 0)
+  } finally { await page.close() }
+})
+
+test('Tables SQL distinguishes every token kind from plain text in both schemes', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false })
+  try {
+    await page.goto(url + collectionRoot + 'tables/')
+    const code = page.locator('article [data-code-block][data-language=sql] code').filter({ hasText: 'CREATE TABLE services' })
+    assert.deepEqual(await code.locator('[data-code-token=type]').allTextContents(), ['TEXT', 'IPADDR', 'PORT', 'IPADDR'])
+    for (const scheme of ['light', 'dark']) {
+      const colors = await code.evaluate((block, scheme) => {
+        document.body.dataset.colorScheme = scheme
+        const kinds = ['text', 'keyword', 'type', 'string', 'number', 'comment']
+        return kinds.map(kind => getComputedStyle(block.querySelector('[data-code-token=' + kind + ']')).color)
+      }, scheme)
+      assert.equal(new Set(colors).size, colors.length, scheme + ' ' + colors.join(', '))
+    }
   } finally { await page.close() }
 })
 
@@ -1670,7 +1687,8 @@ test('editing a route keeps the displayed SQL highlighted', async () => {
     const code = page.locator('[data-route-lab] pre code')
     assert.match(await code.textContent(), /'dijkstra'/)
     assert.ok((await code.locator('[data-code-token=string]').allTextContents()).includes("'dijkstra'"))
-    assert.ok((await code.locator('[data-code-token=keyword]').allTextContents()).includes('SELECT'))
+    const select = code.locator('[data-code-token=keyword]').filter({ hasText: /^SELECT$/ })
+    assert.notEqual(await select.first().evaluate(el => getComputedStyle(el).color), await code.evaluate(el => getComputedStyle(el).color))
   } finally { await page.close() }
 })
 
@@ -2321,7 +2339,8 @@ test('reader controls, editable results, recovery and independent tabs', async (
   assert.equal(await list.getByRole('button').count(), 1)
   await page.getByRole('button', { name: 'Edit query' }).click()
   assert.equal(await page.getByLabel('SQL editor').inputValue(), 'SELECT 6 * 7 AS edited')
-  assert.ok(await page.locator('.tools-form [data-token-kind=keyword]').count() > 0)
+  const tokenColor = kind => page.locator('.tools-form [data-token-kind=' + kind + ']').first().evaluate(el => getComputedStyle(el).color)
+  assert.notEqual(await tokenColor('keyword'), await tokenColor('text'))
 
   const other = await context.newPage()
   await other.goto(url + 'guide/collection-models/airports/')

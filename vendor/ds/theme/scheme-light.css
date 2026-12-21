@@ -96,6 +96,12 @@
   --reddb-color-state-selected: var(--reddb-scheme-not-light, var(--reddb-theme-state-selected-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-state-selected-dark));
   --reddb-color-state-strong: var(--reddb-scheme-not-light, var(--reddb-theme-state-strong-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-state-strong-dark));
   --reddb-color-state-subtle: var(--reddb-scheme-not-light, var(--reddb-theme-state-subtle-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-state-subtle-dark));
+  --reddb-color-syntax-comment: var(--reddb-scheme-not-light, var(--reddb-theme-ink-muted-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-muted-dark));
+  --reddb-color-syntax-function: var(--reddb-scheme-not-light, var(--reddb-theme-series-4-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-4-text-dark));
+  --reddb-color-syntax-keyword: var(--reddb-scheme-not-light, var(--reddb-theme-series-6-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-6-text-dark));
+  --reddb-color-syntax-number: var(--reddb-scheme-not-light, var(--reddb-theme-series-2-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-2-text-dark));
+  --reddb-color-syntax-string: var(--reddb-scheme-not-light, var(--reddb-theme-series-3-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-3-text-dark));
+  --reddb-color-syntax-type: var(--reddb-scheme-not-light, var(--reddb-theme-series-1-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-1-text-dark));
   --reddb-shadow-elevation-base: var(--reddb-scheme-not-light, var(--reddb-theme-elevation-base-shadow-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-elevation-base-shadow-dark));
   --reddb-shadow-elevation-overlay: var(--reddb-scheme-not-light, var(--reddb-theme-elevation-overlay-shadow-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-elevation-overlay-shadow-dark));
   --reddb-shadow-elevation-raised: var(--reddb-scheme-not-light, var(--reddb-theme-elevation-raised-shadow-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-elevation-raised-shadow-dark));

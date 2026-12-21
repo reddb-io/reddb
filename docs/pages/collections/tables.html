@@ -9,12 +9,21 @@
 <p>Keep independently searchable properties in separate columns. An address can host several services, so the service name identifies the row and the host can appear many times.</p>
 <aside data-note="info" title="Service endpoints"><p>Store an address and port separately to find every service on a host. <a href="{{page:types/network}}">IPADDR and PORT</a> validate each part on write.</p></aside>
 <pre><code class="language-sql">CREATE TABLE services (
-  name TEXT PRIMARY KEY, host IPADDR, port PORT
+  name TEXT PRIMARY KEY,
+  host IPADDR,
+  listen_port PORT
 );
-INSERT INTO services (name, host, port)
-VALUES ('billing', '192.0.2.15', 443);
-SELECT name, port FROM services
-WHERE host = CAST('192.0.2.15' AS IPADDR);</code></pre>
+
+INSERT INTO services
+  (name, host, listen_port)
+VALUES
+  ('api', '192.0.2.15', 443);
+
+-- Match any port on this host.
+SELECT name, listen_port
+FROM services
+WHERE host =
+  CAST('192.0.2.15' AS IPADDR);</code></pre>
 
 <h2 id="changes">Keep a history of changes</h2>
 <p>Update a row when readers need only its current state. To preserve every change, add a row per event to an <code>APPEND ONLY</code> table with fixed columns or write to a <a href="{{page:collections/streams}}">stream</a>. For hash-chained records, see the <a href="{{page:collections/catalog}}#expiration">ledger profile</a>.</p>
