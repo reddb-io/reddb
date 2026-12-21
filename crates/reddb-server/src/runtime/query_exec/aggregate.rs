@@ -1019,10 +1019,13 @@ fn aggregate_rows(
             .is_none_or(|ctx| ctx.serializable_reader.is_none()))
     .then(|| db.hypertables().get(table_name))
     .flatten();
-    let time_filter = effective_filter
-        .as_ref()
-        .zip(hypertable.as_ref())
-        .and_then(|(filter, spec)| super::helpers::sealed_time_filter(spec, query, filter));
+    let time_filter = effective_filter.as_ref().zip(hypertable.as_ref()).and_then(
+        |(filter, spec)| {
+            super::super::impl_timeseries::hypertable_block_cache::pruning_time_filter_for_query(
+                spec, query, filter,
+            )
+        },
+    );
     let agg_mask_schema = table_masked.then(|| manager.column_schema()).flatten();
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
@@ -1381,40 +1384,361 @@ fn aggregate_rows(
                     }
                 }
                 if !bitmap_handled && !doc_agg_handled {
-                    crate::runtime::function_budget::try_scan_result(
-                        |visit| {
-                            if let Some(mut compare) = integer_equality {
-                                let mut check = |entity: &crate::storage::UnifiedEntity| {
-                                    let matched = compare(entity);
-                                    if matched == Some(false) || !visible(entity) {
-                                        return true;
-                                    }
-                                    filter_proven.set(matched == Some(true));
-                                    visit(entity)
+                    use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
+
+                    let fence_spec = hypertable.as_ref().filter(|_| {
+                        !table_masked
+                            && !crate::runtime::function_budget::stored_function_active()
+                            && db
+                                .collection_contract(table_name)
+                                .is_none_or(|c| c.retention_duration_ms.is_none())
+                            && snapshot
+                                .as_ref()
+                                .is_none_or(|ctx| ctx.branch.is_none() && ctx.own_xids.is_empty())
+                            && observed.is_none()
+                            && integer_equality.is_none()
+                            && manager.has_backing()
+                    });
+                    let mut fence_handled = false;
+                    let mut should_learn_fence = false;
+                    if let (Some(spec), Some(filter)) = (fence_spec, effective_filter.as_ref()) {
+                        if let Some(window_opt) = ht_cache::necessary_i64_time_window(
+                            filter,
+                            &spec.time_column,
+                            table_alias,
+                        ) {
+                            let mut cb_err: Option<RedDBError> = None;
+                            let run_result = manager.try_with_pinned_backing(|view| {
+                                let Some(fence) = ht_cache::lookup_cached_fence(
+                                    table_name,
+                                    &spec.time_column,
+                                    view,
+                                ) else {
+                                    should_learn_fence = true;
+                                    return Ok(false);
                                 };
-                                return manager.try_for_each_entity_observed(
+                                let resident_ids = view.resident_identities();
+                                let resident_set: std::collections::HashSet<
+                                    crate::storage::EntityId,
+                                > = resident_ids.iter().copied().collect();
+                                let (spans, total_blocks, skipped_blocks) = match window_opt {
+                                    None => (Vec::new(), fence.blocks.len(), fence.blocks.len()),
+                                    Some((low_ts, high_ts)) => {
+                                        let Some(plan) = ht_cache::plan_windowed_block_spans(
+                                            &fence, low_ts, high_ts,
+                                        ) else {
+                                            return Ok(false);
+                                        };
+                                        (plan.spans, plan.total_blocks, plan.skipped_blocks)
+                                    }
+                                };
+                                let cancel =
+                                    crate::runtime::query_budget::QueryCancellationHandle::capture(
+                                    );
+                                let mut seen = 0u32;
+                                let mut res_idx = 0usize;
+                                let mut stopped_early = false;
+
+                                #[allow(clippy::too_many_arguments)]
+                                fn flush_residents<V, C>(
+                                    db: &RedDB,
+                                    table_name: &str,
+                                    manager: &crate::storage::unified::SegmentManager,
+                                    view: &reddb_engine::storage::manager::PinnedBackingView<'_>,
+                                    resident_ids: &[crate::storage::EntityId],
+                                    limit_id: Option<crate::storage::EntityId>,
+                                    res_idx: &mut usize,
+                                    seen: &mut u32,
+                                    stopped_early: &mut bool,
+                                    cb_err: &mut Option<RedDBError>,
+                                    cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+                                    visible: &V,
+                                    consume: &mut C,
+                                ) -> Result<bool, reddb_engine::storage::error::StoreError>
+                                where
+                                    V: Fn(&crate::storage::UnifiedEntity) -> bool,
+                                    C: FnMut(&crate::storage::UnifiedEntity) -> RedDBResult<bool>,
+                                {
+                                    while *res_idx < resident_ids.len() {
+                                        let rid = resident_ids[*res_idx];
+                                        if limit_id.is_some_and(|lim| rid >= lim) {
+                                            break;
+                                        }
+                                        *res_idx += 1;
+                                        let mut ok = true;
+                                        view.visit_resident(rid, usize::MAX, |entity| {
+                                            *seen = seen.wrapping_add(1);
+                                            if cancel.is_active() && (*seen & 255) == 0 {
+                                                if let Err(err) = cancel.check() {
+                                                    *cb_err = Some(err);
+                                                    ok = false;
+                                                    return false;
+                                                }
+                                            }
+                                            if let Err(err) =
+                                                crate::runtime::query_budget::charge(1)
+                                            {
+                                                *cb_err = Some(err);
+                                                ok = false;
+                                                return false;
+                                            }
+                                            if !visible(entity)
+                                                || !db.entity_visible_in_collection_at_read(
+                                                    table_name, manager, entity,
+                                                )
+                                            {
+                                                return true;
+                                            }
+                                            match consume(entity) {
+                                                Ok(true) => true,
+                                                Ok(false) => {
+                                                    *stopped_early = true;
+                                                    false
+                                                }
+                                                Err(err) => {
+                                                    *cb_err = Some(err);
+                                                    ok = false;
+                                                    false
+                                                }
+                                            }
+                                        })?;
+                                        if !ok {
+                                            return Ok(false);
+                                        }
+                                        if *stopped_early {
+                                            return Ok(true);
+                                        }
+                                    }
+                                    Ok(true)
+                                }
+
+                                let mut seeks_used = 0usize;
+                                for (span_idx, &(first_id, last_id)) in spans.iter().enumerate() {
+                                    let Some(mut cursor) =
+                                        view.source().cursor_from_id(first_id.raw())
+                                    else {
+                                        if span_idx == 0 && res_idx == 0 {
+                                            return Ok(false);
+                                        }
+                                        cb_err = Some(RedDBError::Internal(
+                                            "hypertable block cursor unavailable mid-scan"
+                                                .to_string(),
+                                        ));
+                                        return Ok(false);
+                                    };
+                                    seeks_used = span_idx + 1;
+                                    while let Some(id) = cursor.peek_id()? {
+                                        if id > last_id {
+                                            break;
+                                        }
+                                        if view.is_removed(id) || resident_set.contains(&id) {
+                                            cursor.skip_record()?;
+                                            continue;
+                                        }
+                                        if !flush_residents(
+                                            db,
+                                            table_name,
+                                            &manager,
+                                            view,
+                                            &resident_ids,
+                                            Some(id),
+                                            &mut res_idx,
+                                            &mut seen,
+                                            &mut stopped_early,
+                                            &mut cb_err,
+                                            &cancel,
+                                            &visible,
+                                            &mut consume,
+                                        )? {
+                                            return Ok(false);
+                                        }
+                                        if stopped_early {
+                                            ht_cache::note_agg_admitted(
+                                                total_blocks,
+                                                skipped_blocks,
+                                                seeks_used,
+                                            );
+                                            return Ok(true);
+                                        }
+                                        let Some(record) = cursor.next_record(usize::MAX)? else {
+                                            break;
+                                        };
+                                        seen = seen.wrapping_add(1);
+                                        if cancel.is_active() && (seen & 255) == 0 {
+                                            if let Err(err) = cancel.check() {
+                                                cb_err = Some(err);
+                                                return Ok(false);
+                                            }
+                                        }
+                                        if let Err(err) = crate::runtime::query_budget::charge(1) {
+                                            cb_err = Some(err);
+                                            return Ok(false);
+                                        }
+                                        let entity =
+                                            view.decode_base_record(&record, usize::MAX)?;
+                                        if !visible(&entity)
+                                            || !db.entity_visible_in_collection_at_read(
+                                                table_name, &manager, &entity,
+                                            )
+                                        {
+                                            continue;
+                                        }
+                                        match consume(&entity) {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                ht_cache::note_agg_admitted(
+                                                    total_blocks,
+                                                    skipped_blocks,
+                                                    seeks_used,
+                                                );
+                                                return Ok(true);
+                                            }
+                                            Err(err) => {
+                                                cb_err = Some(err);
+                                                return Ok(false);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !flush_residents(
+                                    db,
+                                    table_name,
+                                    &manager,
+                                    view,
+                                    &resident_ids,
+                                    None,
+                                    &mut res_idx,
+                                    &mut seen,
+                                    &mut stopped_early,
+                                    &mut cb_err,
+                                    &cancel,
+                                    &visible,
+                                    &mut consume,
+                                )? {
+                                    return Ok(false);
+                                }
+                                ht_cache::note_agg_admitted(
+                                    total_blocks,
+                                    skipped_blocks,
+                                    seeks_used,
+                                );
+                                Ok(true)
+                            });
+                            if let Some(err) = cb_err {
+                                return Err(err);
+                            }
+                            if run_result?.unwrap_or(false) {
+                                fence_handled = true;
+                            }
+                        }
+                    }
+                    if !fence_handled {
+                        let learn_meta = if should_learn_fence {
+                            fence_spec.and_then(|spec| {
+                                manager
+                                    .try_with_pinned_backing(|view| {
+                                        Ok(view.resident_identities().is_empty().then_some((
+                                            view.total_entities(),
+                                            view.backing_revision(),
+                                        )))
+                                    })
+                                    .ok()
+                                    .flatten()
+                                    .flatten()
+                                    .map(|(expected_total, start_rev)| {
+                                        (
+                                            spec.time_column.as_str(),
+                                            expected_total,
+                                            start_rev,
+                                            ht_cache::HypertableFenceLearner::new(
+                                                &spec.time_column,
+                                            ),
+                                        )
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        let mut learn_state = learn_meta;
+                        let mut scan_stopped_early = false;
+                        crate::runtime::function_budget::try_scan_result(
+                            |visit| {
+                                if let Some(mut compare) = integer_equality {
+                                    let mut check = |entity: &crate::storage::UnifiedEntity| {
+                                        let matched = compare(entity);
+                                        if matched == Some(false) || !visible(entity) {
+                                            return true;
+                                        }
+                                        filter_proven.set(matched == Some(true));
+                                        visit(entity)
+                                    };
+                                    return manager.try_for_each_entity_observed(
+                                        usize::MAX,
+                                        observed.as_mut(),
+                                        time_filter,
+                                        &mut check,
+                                    );
+                                }
+                                if let Some((_, _, _, ref mut learner)) = learn_state {
+                                    // Learn physical block fences inline BEFORE applying
+                                    // visibility or WHERE so every physical row is covered.
+                                    return manager.try_for_each_entity_observed(
+                                        usize::MAX,
+                                        observed.as_mut(),
+                                        time_filter,
+                                        |entity| {
+                                            learner.observe(entity);
+                                            if !visible(entity) {
+                                                return true;
+                                            }
+                                            let keep_going = visit(entity);
+                                            if !keep_going {
+                                                scan_stopped_early = true;
+                                            }
+                                            keep_going
+                                        },
+                                    );
+                                }
+                                manager.try_for_each_entity_observed(
                                     usize::MAX,
                                     observed.as_mut(),
                                     time_filter,
-                                    &mut check,
-                                );
-                            }
-                            manager.try_for_each_entity_observed(
-                                usize::MAX,
-                                observed.as_mut(),
-                                time_filter,
-                                |entity| !visible(entity) || visit(entity),
-                            )
-                        },
-                        |entity| {
-                            if db.entity_visible_in_collection_at_read(table_name, &manager, entity)
+                                    |entity| !visible(entity) || visit(entity),
+                                )
+                            },
+                            |entity| {
+                                if db.entity_visible_in_collection_at_read(
+                                    table_name, &manager, entity,
+                                ) {
+                                    consume(entity)
+                                } else {
+                                    Ok(true)
+                                }
+                            },
+                        )?;
+                        if !scan_stopped_early {
+                            if let Some((time_col, expected_total, start_rev, learner)) =
+                                learn_state
                             {
-                                consume(entity)
-                            } else {
-                                Ok(true)
+                                let _ = manager.try_with_pinned_backing(|view| {
+                                    if view.backing_revision() == start_rev
+                                        && view.total_entities() == expected_total
+                                        && view.resident_identities().is_empty()
+                                    {
+                                        let min_live = manager.count() as u64;
+                                        if let Some(fence) =
+                                            learner.finish_in_range(min_live, expected_total)
+                                        {
+                                            ht_cache::store_cached_fence(
+                                                table_name, time_col, view, fence, true,
+                                            );
+                                        }
+                                    }
+                                    Ok(())
+                                });
                             }
-                        },
-                    )?;
+                        }
+                    }
                 }
             }
         }

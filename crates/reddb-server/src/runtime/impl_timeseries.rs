@@ -2113,6 +2113,565 @@ fn current_unix_ms() -> u128 {
         .as_millis()
 }
 
+/// Generation-keyed 256-row physical block fences for backed Hypertables (`B-79b`).
+///
+/// - Zero eager write/append tax: fences are learned inline during the first
+///   eligible scan or lazily on the first Top-K query.
+/// - Stores ONLY copied value-type cut metadata (never holds an `Arc` or `Weak`
+///   reference to `backing.source`, because `Arc::get_mut` requires both
+///   `strong_count == 1` and `weak_count == 0`), so `backing_is_free() == true`
+///   and incremental delta checkpoints remain completely unimpeded.
+/// - Strictly uses `i64` timestamps (never `f64`) so nanosecond timestamps
+///   around `1.7e18` never suffer precision loss.
+pub(crate) mod hypertable_block_cache {
+    use crate::storage::query::planner::hypertable_pruning::{
+        necessary_time_bounds, pruning_time_filter, NecessaryTimeBounds,
+    };
+    use crate::storage::timeseries::HypertableSpec;
+    use crate::storage::unified::ts_block_summary::TS_BLOCK_ROWS;
+    use crate::storage::{EntityData, EntityId, UnifiedEntity};
+    use parking_lot::Mutex;
+    use reddb_engine::storage::error::StoreError;
+    use reddb_engine::storage::manager::PinnedBackingView;
+    use reddb_engine::storage::metadata_codec::SealedTimeFilter;
+    use reddb_rql::ast::{Filter, TableQuery};
+    use reddb_types::Value;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock};
+
+    const MAX_CACHED_FENCES: usize = 64;
+    const MIN_BLOCKS_FOR_SKIP: usize = 4;
+    const TOPK_AUTO_DISABLE_MIN_BLOCKS: usize = 8;
+    const TOPK_AUTO_DISABLE_STREAK: u32 = 2;
+
+    /// Compact 32-byte physical block summary covering up to `TS_BLOCK_ROWS`
+    /// contiguous physical records in a backed Hypertable base tree.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct PhysicalTimeBlock {
+        pub first_id: EntityId,
+        pub last_id: EntityId,
+        pub min_ts: i64,
+        pub max_ts: i64,
+        pub prefix_max_ts: i64,
+        pub row_count: u16,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct HypertableBlockFence {
+        pub blocks: Vec<PhysicalTimeBlock>,
+        pub total_rows: u64,
+        top_k_low_prune_streak: AtomicU32,
+        top_k_auto_disabled: AtomicBool,
+    }
+
+    impl HypertableBlockFence {
+        pub(crate) fn is_top_k_auto_disabled(&self) -> bool {
+            self.top_k_auto_disabled.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn record_top_k_selectivity(&self, blocks_skipped: usize) -> bool {
+            let total = self.blocks.len();
+            if total < TOPK_AUTO_DISABLE_MIN_BLOCKS {
+                return false;
+            }
+            if blocks_skipped.saturating_mul(4) < total {
+                let streak = self.top_k_low_prune_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                if streak >= TOPK_AUTO_DISABLE_STREAK {
+                    self.top_k_auto_disabled.store(true, Ordering::Relaxed);
+                    TELEMETRY.topk_auto_disabled.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            } else {
+                self.top_k_low_prune_streak.store(0, Ordering::Relaxed);
+            }
+            false
+        }
+    }
+
+    /// Copied value-type cache identity for one immutable backed Hypertable cut.
+    /// Never holds `Arc` or `Weak` references to `backing.source`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct HypertableFenceKey {
+        source_addr: usize,
+        table_name: String,
+        time_column: String,
+        backing_root_page: u32,
+        backing_revision: u64,
+        total_entities: u64,
+        sealed_image: (u32, [u8; 32]),
+    }
+
+    impl HypertableFenceKey {
+        fn from_view(
+            table_name: &str,
+            time_column: &str,
+            view: &PinnedBackingView<'_>,
+        ) -> Option<Self> {
+            let sealed_image = view.source().sealed_primary_image()?;
+            Some(Self {
+                source_addr: Arc::as_ptr(view.source()) as *const () as usize,
+                table_name: table_name.to_string(),
+                time_column: time_column.to_string(),
+                backing_root_page: view.root_page(),
+                backing_revision: view.backing_revision(),
+                total_entities: view.total_entities(),
+                sealed_image,
+            })
+        }
+    }
+
+    struct CachedFenceEntry {
+        key: HypertableFenceKey,
+        fence: Arc<HypertableBlockFence>,
+    }
+
+    static FENCE_CACHE: LazyLock<Mutex<Vec<CachedFenceEntry>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+
+    #[derive(Default)]
+    struct TelemetryCounters {
+        agg_fences_learned: AtomicU64,
+        agg_fence_admitted: AtomicU64,
+        agg_fence_rejected_selectivity: AtomicU64,
+        agg_blocks_total: AtomicU64,
+        agg_blocks_skipped: AtomicU64,
+        agg_cursor_seeks: AtomicU64,
+        topk_fences_learned: AtomicU64,
+        topk_admitted: AtomicU64,
+        topk_blocks_total: AtomicU64,
+        topk_blocks_skipped: AtomicU64,
+        topk_early_stops: AtomicU64,
+        topk_auto_disabled: AtomicU64,
+    }
+
+    static TELEMETRY: TelemetryCounters = TelemetryCounters {
+        agg_fences_learned: AtomicU64::new(0),
+        agg_fence_admitted: AtomicU64::new(0),
+        agg_fence_rejected_selectivity: AtomicU64::new(0),
+        agg_blocks_total: AtomicU64::new(0),
+        agg_blocks_skipped: AtomicU64::new(0),
+        agg_cursor_seeks: AtomicU64::new(0),
+        topk_fences_learned: AtomicU64::new(0),
+        topk_admitted: AtomicU64::new(0),
+        topk_blocks_total: AtomicU64::new(0),
+        topk_blocks_skipped: AtomicU64::new(0),
+        topk_early_stops: AtomicU64::new(0),
+        topk_auto_disabled: AtomicU64::new(0),
+    };
+
+    #[cfg(test)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct TelemetrySnapshot {
+        pub agg_fences_learned: u64,
+        pub agg_fence_admitted: u64,
+        pub agg_fence_rejected_selectivity: u64,
+        pub agg_blocks_total: u64,
+        pub agg_blocks_skipped: u64,
+        pub agg_cursor_seeks: u64,
+        pub topk_fences_learned: u64,
+        pub topk_admitted: u64,
+        pub topk_blocks_total: u64,
+        pub topk_blocks_skipped: u64,
+        pub topk_early_stops: u64,
+        pub topk_auto_disabled: u64,
+    }
+
+    #[cfg(test)]
+    pub(crate) fn telemetry_snapshot() -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            agg_fences_learned: TELEMETRY.agg_fences_learned.load(Ordering::Relaxed),
+            agg_fence_admitted: TELEMETRY.agg_fence_admitted.load(Ordering::Relaxed),
+            agg_fence_rejected_selectivity: TELEMETRY
+                .agg_fence_rejected_selectivity
+                .load(Ordering::Relaxed),
+            agg_blocks_total: TELEMETRY.agg_blocks_total.load(Ordering::Relaxed),
+            agg_blocks_skipped: TELEMETRY.agg_blocks_skipped.load(Ordering::Relaxed),
+            agg_cursor_seeks: TELEMETRY.agg_cursor_seeks.load(Ordering::Relaxed),
+            topk_fences_learned: TELEMETRY.topk_fences_learned.load(Ordering::Relaxed),
+            topk_admitted: TELEMETRY.topk_admitted.load(Ordering::Relaxed),
+            topk_blocks_total: TELEMETRY.topk_blocks_total.load(Ordering::Relaxed),
+            topk_blocks_skipped: TELEMETRY.topk_blocks_skipped.load(Ordering::Relaxed),
+            topk_early_stops: TELEMETRY.topk_early_stops.load(Ordering::Relaxed),
+            topk_auto_disabled: TELEMETRY.topk_auto_disabled.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn note_agg_admitted(total_blocks: usize, skipped_blocks: usize, seeks: usize) {
+        TELEMETRY.agg_fence_admitted.fetch_add(1, Ordering::Relaxed);
+        TELEMETRY
+            .agg_blocks_total
+            .fetch_add(total_blocks as u64, Ordering::Relaxed);
+        TELEMETRY
+            .agg_blocks_skipped
+            .fetch_add(skipped_blocks as u64, Ordering::Relaxed);
+        TELEMETRY
+            .agg_cursor_seeks
+            .fetch_add(seeks as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_agg_rejected_selectivity() {
+        TELEMETRY
+            .agg_fence_rejected_selectivity
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_topk_run(total_blocks: usize, skipped_blocks: usize, early_stopped: bool) {
+        TELEMETRY.topk_admitted.fetch_add(1, Ordering::Relaxed);
+        TELEMETRY
+            .topk_blocks_total
+            .fetch_add(total_blocks as u64, Ordering::Relaxed);
+        TELEMETRY
+            .topk_blocks_skipped
+            .fetch_add(skipped_blocks as u64, Ordering::Relaxed);
+        if early_stopped {
+            TELEMETRY.topk_early_stops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Derive a pruning-only [`SealedTimeFilter`] from `WHERE` (safe whenever
+    /// callers re-evaluate the full residual predicate on surviving rows).
+    pub(crate) fn pruning_time_filter_for_query<'a>(
+        spec: &'a HypertableSpec,
+        query: &TableQuery,
+        filter: &Filter,
+    ) -> Option<SealedTimeFilter<'a>> {
+        if crate::runtime::function_budget::stored_function_active() {
+            return None;
+        }
+        let col = spec.time_column.as_str();
+        if matches!(
+            col,
+            "rid"
+                | "entity_id"
+                | "rcreated_at"
+                | "created_at"
+                | "rupdated_at"
+                | "updated_at"
+                | "red_sequence_id"
+                | "rcollection"
+                | "red_collection"
+                | "rkind"
+                | "red_kind"
+                | "row_id"
+        ) || col.contains('.')
+            || col
+                .strip_prefix('c')
+                .is_some_and(|s| s.parse::<usize>().is_ok())
+        {
+            return None;
+        }
+        let alias = query.alias.as_deref().unwrap_or(&query.table);
+        pruning_time_filter(spec, alias, filter).map(|pf| pf.filter)
+    }
+
+    /// Extract exact `i64` inclusive `[low, high]` necessary time bounds from
+    /// `filter` for block skipping. Returns `Some(None)` if the bounds are
+    /// proven empty (`low > high` or completely outside `i64`), `Some(Some((lo, hi)))`
+    /// for a non-empty `i64` window, or `None` when no safe time bound exists.
+    pub(crate) fn necessary_i64_time_window(
+        filter: &Filter,
+        time_column: &str,
+        qualifier: &str,
+    ) -> Option<Option<(i64, i64)>> {
+        let NecessaryTimeBounds { low, high, .. } =
+            necessary_time_bounds(filter, time_column, qualifier)?;
+        if low > high || high < i128::from(i64::MIN) || low > i128::from(i64::MAX) {
+            return Some(None);
+        }
+        let lo = low.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let hi = high.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        Some(Some((lo, hi)))
+    }
+
+    /// Strictly extract an exact `i64` timestamp from `entity` without ever
+    /// converting through `f64` (preserving exact ±1 ns fidelity at `1.7e18`).
+    #[inline]
+    pub(crate) fn extract_exact_i64_timestamp(
+        entity: &UnifiedEntity,
+        time_column: &str,
+    ) -> Option<i64> {
+        match &entity.data {
+            EntityData::Row(row) => match row.get_field(time_column)? {
+                Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) | Value::Duration(n) => {
+                    Some(*n)
+                }
+                Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
+                _ => None,
+            },
+            EntityData::TimeSeries(point) => {
+                if time_column == "timestamp" || time_column == "ts" {
+                    i64::try_from(point.timestamp_ns).ok()
+                } else {
+                    match point.fields.get(time_column)? {
+                        Value::Integer(n)
+                        | Value::BigInt(n)
+                        | Value::Timestamp(n)
+                        | Value::Duration(n) => Some(*n),
+                        Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Inline 256-row physical block learner used during the first eligible scan.
+    pub(crate) struct HypertableFenceLearner<'a> {
+        time_column: &'a str,
+        blocks: Vec<PhysicalTimeBlock>,
+        cur_first_id: Option<EntityId>,
+        cur_last_id: EntityId,
+        cur_min_ts: i64,
+        cur_max_ts: i64,
+        cur_count: u16,
+        prefix_max_ts: i64,
+        prev_id: Option<EntityId>,
+        total_rows: u64,
+        valid: bool,
+    }
+
+    impl<'a> HypertableFenceLearner<'a> {
+        pub(crate) fn new(time_column: &'a str) -> Self {
+            Self {
+                time_column,
+                blocks: Vec::new(),
+                cur_first_id: None,
+                cur_last_id: EntityId::new(0),
+                cur_min_ts: i64::MAX,
+                cur_max_ts: i64::MIN,
+                cur_count: 0,
+                prefix_max_ts: i64::MIN,
+                prev_id: None,
+                total_rows: 0,
+                valid: true,
+            }
+        }
+
+        #[inline]
+        pub(crate) fn observe(&mut self, entity: &UnifiedEntity) {
+            if !self.valid {
+                return;
+            }
+            if let Some(prev) = self.prev_id {
+                if entity.id <= prev {
+                    self.valid = false;
+                    return;
+                }
+            }
+            let Some(ts) = extract_exact_i64_timestamp(entity, self.time_column) else {
+                self.valid = false;
+                return;
+            };
+            self.prev_id = Some(entity.id);
+            self.total_rows = self.total_rows.saturating_add(1);
+            if self.cur_first_id.is_none() {
+                self.cur_first_id = Some(entity.id);
+                self.cur_min_ts = ts;
+                self.cur_max_ts = ts;
+            } else {
+                if ts < self.cur_min_ts {
+                    self.cur_min_ts = ts;
+                }
+                if ts > self.cur_max_ts {
+                    self.cur_max_ts = ts;
+                }
+            }
+            self.cur_last_id = entity.id;
+            self.cur_count = self.cur_count.saturating_add(1);
+            if usize::from(self.cur_count) >= TS_BLOCK_ROWS {
+                self.flush_block();
+            }
+        }
+
+        fn flush_block(&mut self) {
+            if let Some(first_id) = self.cur_first_id.take() {
+                let block = PhysicalTimeBlock {
+                    first_id,
+                    last_id: self.cur_last_id,
+                    min_ts: self.cur_min_ts,
+                    max_ts: self.cur_max_ts,
+                    prefix_max_ts: self.prefix_max_ts,
+                    row_count: self.cur_count,
+                };
+                if block.max_ts > self.prefix_max_ts {
+                    self.prefix_max_ts = block.max_ts;
+                }
+                self.blocks.push(block);
+                self.cur_min_ts = i64::MAX;
+                self.cur_max_ts = i64::MIN;
+                self.cur_count = 0;
+            }
+        }
+
+        pub(crate) fn total_rows(&self) -> u64 {
+            self.total_rows
+        }
+
+        pub(crate) fn finish(self, expected_rows: u64) -> Option<HypertableBlockFence> {
+            self.finish_in_range(expected_rows, expected_rows)
+        }
+
+        pub(crate) fn finish_in_range(
+            mut self,
+            min_rows: u64,
+            max_rows: u64,
+        ) -> Option<HypertableBlockFence> {
+            if !self.valid
+                || self.total_rows < min_rows
+                || self.total_rows > max_rows
+                || self.total_rows == 0
+            {
+                return None;
+            }
+            self.flush_block();
+            if self.blocks.is_empty() {
+                return None;
+            }
+            Some(HypertableBlockFence {
+                blocks: self.blocks,
+                total_rows: self.total_rows,
+                top_k_low_prune_streak: AtomicU32::new(0),
+                top_k_auto_disabled: AtomicBool::new(false),
+            })
+        }
+    }
+
+    pub(crate) fn lookup_cached_fence(
+        table_name: &str,
+        time_column: &str,
+        view: &PinnedBackingView<'_>,
+    ) -> Option<Arc<HypertableBlockFence>> {
+        let key = HypertableFenceKey::from_view(table_name, time_column, view)?;
+        let cache = FENCE_CACHE.lock();
+        cache.iter().find_map(|entry| {
+            if entry.key == key {
+                Some(Arc::clone(&entry.fence))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn store_cached_fence(
+        table_name: &str,
+        time_column: &str,
+        view: &PinnedBackingView<'_>,
+        fence: HypertableBlockFence,
+        from_agg: bool,
+    ) -> Arc<HypertableBlockFence> {
+        let arc = Arc::new(fence);
+        let Some(key) = HypertableFenceKey::from_view(table_name, time_column, view) else {
+            return arc;
+        };
+        let mut cache = FENCE_CACHE.lock();
+        cache.retain(|entry| {
+            !(entry.key == key
+                || (entry.key.source_addr == key.source_addr
+                    && entry.key.table_name == key.table_name
+                    && entry.key.time_column == key.time_column))
+        });
+        if cache.len() >= MAX_CACHED_FENCES {
+            cache.remove(0);
+        }
+        cache.push(CachedFenceEntry {
+            key,
+            fence: Arc::clone(&arc),
+        });
+        if from_agg {
+            TELEMETRY.agg_fences_learned.fetch_add(1, Ordering::Relaxed);
+        } else {
+            TELEMETRY
+                .topk_fences_learned
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        arc
+    }
+
+    /// Lazily build a [`HypertableBlockFence`] from an immutable pinned backing
+    /// base tree (zero eager write tax; called on cache miss for Top-K).
+    pub(crate) fn get_or_build_fence_for_topk(
+        table_name: &str,
+        time_column: &str,
+        view: &PinnedBackingView<'_>,
+    ) -> Result<Option<Arc<HypertableBlockFence>>, StoreError> {
+        if let Some(existing) = lookup_cached_fence(table_name, time_column, view) {
+            return Ok(Some(existing));
+        }
+        let mut cursor = view.source().cursor()?;
+        let mut learner = HypertableFenceLearner::new(time_column);
+        while let Some(record) = cursor.next_record(usize::MAX)? {
+            let entity = view.decode_base_record(&record, usize::MAX)?;
+            learner.observe(&entity);
+            if !learner.valid {
+                return Ok(None);
+            }
+        }
+        let Some(fence) = learner.finish(view.total_entities()) else {
+            return Ok(None);
+        };
+        Ok(Some(store_cached_fence(
+            table_name,
+            time_column,
+            view,
+            fence,
+            false,
+        )))
+    }
+
+    /// Coalesced physical ID ranges selected by a time window `[low_ts, high_ts]`.
+    pub(crate) struct WindowedBlockPlan {
+        pub spans: Vec<(EntityId, EntityId)>,
+        pub total_blocks: usize,
+        pub intersected_blocks: usize,
+        pub skipped_blocks: usize,
+    }
+
+    /// Pre-committed admission gate (`4 * intersected <= 3 * total`) and
+    /// adjacent-block range coalescing for windowed `GROUP BY` scans.
+    pub(crate) fn plan_windowed_block_spans(
+        fence: &HypertableBlockFence,
+        low_ts: i64,
+        high_ts: i64,
+    ) -> Option<WindowedBlockPlan> {
+        let total_blocks = fence.blocks.len();
+        if total_blocks < MIN_BLOCKS_FOR_SKIP {
+            return None;
+        }
+        let mut intersected_blocks = 0usize;
+        for block in &fence.blocks {
+            if block.max_ts >= low_ts && block.min_ts <= high_ts {
+                intersected_blocks += 1;
+            }
+        }
+        if intersected_blocks.saturating_mul(4) > total_blocks.saturating_mul(3) {
+            note_agg_rejected_selectivity();
+            return None;
+        }
+        let mut spans: Vec<(EntityId, EntityId)> = Vec::new();
+        let mut in_span: Option<(EntityId, EntityId)> = None;
+        for block in &fence.blocks {
+            if block.max_ts >= low_ts && block.min_ts <= high_ts {
+                match in_span {
+                    Some((first, _)) => in_span = Some((first, block.last_id)),
+                    None => in_span = Some((block.first_id, block.last_id)),
+                }
+            } else if let Some(span) = in_span.take() {
+                spans.push(span);
+            }
+        }
+        if let Some(span) = in_span {
+            spans.push(span);
+        }
+        Some(WindowedBlockPlan {
+            spans,
+            total_blocks,
+            intersected_blocks,
+            skipped_blocks: total_blocks.saturating_sub(intersected_blocks),
+        })
+    }
+}
+
 #[cfg(test)]
 mod hydration_tests {
     use super::*;
@@ -3548,6 +4107,513 @@ mod hydration_tests {
         assert_eq!(
             cand["value"], ref_hll["value"],
             "dense HLL candidate == raw HLL"
+        );
+    }
+
+    #[test]
+    fn b79b_hypertable_filtered_top10_matches_oracle_chronological_late_shuffle_ties_overlay_and_reopen(
+    ) {
+        use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b79b_top10.rdb");
+        let make_opts = || {
+            let mut opts =
+                crate::api::RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
+            opts.bounded_disk_residency = true;
+            opts
+        };
+
+        const BASE_NS: i64 = 1_700_000_000_000_000_000;
+        let run_oracle = |rows: &[(i64, u32, i64)], dev: u32, k: usize| -> Vec<(i64, i64)> {
+            let mut m: Vec<(i64, i64)> = rows
+                .iter()
+                .filter(|&&(_, d, _)| d == dev)
+                .map(|&(ts, _, v)| (ts, v))
+                .collect();
+            m.sort_by(|a, b| b.0.cmp(&a.0));
+            m.truncate(k);
+            m
+        };
+        let extract_pairs = |res: &crate::runtime::RuntimeQueryResult| -> Vec<(i64, i64)> {
+            res.result
+                .records
+                .iter()
+                .map(|r| {
+                    let ts = match r.get("ts") {
+                        Some(Value::Integer(n))
+                        | Some(Value::BigInt(n))
+                        | Some(Value::Timestamp(n)) => *n,
+                        other => panic!("expected integer ts, got {other:?}"),
+                    };
+                    let val = match r.get("metric_val") {
+                        Some(Value::Integer(n)) | Some(Value::BigInt(n)) => *n,
+                        other => panic!("expected integer metric_val, got {other:?}"),
+                    };
+                    (ts, val)
+                })
+                .collect()
+        };
+
+        // 1. Chronological + 5% late-arrival + uniform-shuffle hypertables (2,600 rows = 11 blocks).
+        let mut chrono_rows: Vec<(i64, u32, i64)> = Vec::new();
+        let mut late_rows: Vec<(i64, u32, i64)> = Vec::new();
+        let mut shuffle_rows: Vec<(i64, u32, i64)> = Vec::new();
+        for i in 0..2_600usize {
+            let row = (BASE_NS + (i as i64) * 1_000_000, (i % 16) as u32, i as i64);
+            chrono_rows.push(row);
+            late_rows.push(row);
+            shuffle_rows.push(row);
+        }
+        // 5% late arrivals
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 20..late_rows.len() {
+            if i % 20 == 0 {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let back = 1 + (rng as usize % i.min(400));
+                late_rows.swap(i, i - back);
+            }
+        }
+        // Uniform Fisher-Yates shuffle
+        let mut srng = 0xD1B5_4A32_D192_ED03u64;
+        for i in (1..shuffle_rows.len()).rev() {
+            srng = srng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = (srng as usize) % (i + 1);
+            shuffle_rows.swap(i, j);
+        }
+
+        let seed_ht = |rt: &RedDBRuntime, name: &str, rows: &[(i64, u32, i64)]| {
+            rt.execute_query(&format!(
+                "CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '10s'"
+            ))
+            .expect("create hypertable");
+            for chunk in rows.chunks(250) {
+                let vals = chunk
+                    .iter()
+                    .map(|(ts, d, v)| format!("({ts}, {d}, {v})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO {name} (ts, device_id, metric_val) VALUES {vals}"
+                ))
+                .expect("bulk insert hypertable");
+            }
+        };
+
+        {
+            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            seed_ht(&rt, "ht_chrono", &chrono_rows);
+            seed_ht(&rt, "ht_late", &late_rows);
+            seed_ht(&rt, "ht_shuf", &shuffle_rows);
+
+            // Exact ties spanning block boundaries.
+            let mut tie_rows = Vec::new();
+            for i in 0..1_200usize {
+                let ts = if i >= 900 {
+                    BASE_NS + 999_000_000
+                } else {
+                    BASE_NS + (i as i64) * 1_000
+                };
+                tie_rows.push((ts, (i % 4) as u32, i as i64));
+            }
+            seed_ht(&rt, "ht_ties", &tie_rows);
+
+            // Checkpoint to paged backing storage.
+            rt.checkpoint().expect("checkpoint");
+            assert!(
+                rt.db()
+                    .store()
+                    .get_collection("ht_chrono")
+                    .unwrap()
+                    .has_backing(),
+                "ht_chrono must be backed after checkpoint"
+            );
+
+            // Verify chronological Top-10 skips blocks and matches oracle for all 16 devices.
+            let before = ht_cache::telemetry_snapshot();
+            for dev in 0..16u32 {
+                let res = rt
+                    .execute_query(&format!(
+                        "SELECT ts, metric_val FROM ht_chrono WHERE device_id = {dev} ORDER BY ts DESC LIMIT 10"
+                    ))
+                    .expect("chrono top10");
+                assert_eq!(extract_pairs(&res), run_oracle(&chrono_rows, dev, 10));
+            }
+            let after_chrono = ht_cache::telemetry_snapshot();
+            assert!(
+                after_chrono.topk_admitted > before.topk_admitted,
+                "chronological Top-10 must admit block-skipping"
+            );
+            assert!(
+                after_chrono.topk_blocks_skipped > before.topk_blocks_skipped,
+                "chronological Top-10 must skip occluded blocks"
+            );
+            assert!(
+                after_chrono.topk_early_stops > before.topk_early_stops,
+                "chronological Top-10 must prefix early-stop"
+            );
+
+            // Verify 5% late arrivals match oracle for all 16 devices.
+            for dev in 0..16u32 {
+                let res = rt
+                    .execute_query(&format!(
+                        "SELECT ts, metric_val FROM ht_late WHERE device_id = {dev} ORDER BY ts DESC LIMIT 10"
+                    ))
+                    .expect("late top10");
+                assert_eq!(extract_pairs(&res), run_oracle(&late_rows, dev, 10));
+            }
+
+            // Verify uniform shuffle auto-disables and preserves exact parity.
+            let before_shuf = ht_cache::telemetry_snapshot();
+            for dev in 0..6u32 {
+                let res = rt
+                    .execute_query(&format!(
+                        "SELECT ts, metric_val FROM ht_shuf WHERE device_id = {dev} ORDER BY ts DESC LIMIT 10"
+                    ))
+                    .expect("shuffle top10");
+                assert_eq!(extract_pairs(&res), run_oracle(&shuffle_rows, dev, 10));
+            }
+            let after_shuf = ht_cache::telemetry_snapshot();
+            assert!(
+                after_shuf.topk_auto_disabled > before_shuf.topk_auto_disabled,
+                "uniform shuffle must trigger Top-K auto-disable"
+            );
+
+            // Verify exact ts ties across block boundaries with secondary tie-breaker.
+            let tie_res = rt
+                .execute_query(
+                    "SELECT ts, metric_val FROM ht_ties WHERE device_id = 1 ORDER BY ts DESC, metric_val ASC LIMIT 10",
+                )
+                .expect("tie top10");
+            let mut expected_ties: Vec<(i64, i64)> = tie_rows
+                .iter()
+                .filter(|&&(_, d, _)| d == 1)
+                .map(|&(ts, _, v)| (ts, v))
+                .collect();
+            expected_ties.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            expected_ties.truncate(10);
+            assert_eq!(extract_pairs(&tie_res), expected_ties);
+
+            // Sparse window (< K rows).
+            let sparse_res = rt
+                .execute_query(&format!(
+                    "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 3 AND ts >= {} ORDER BY ts DESC LIMIT 10",
+                    BASE_NS + 2_570 * 1_000_000
+                ))
+                .expect("sparse window top10");
+            let expected_sparse: Vec<(i64, i64)> = chrono_rows
+                .iter()
+                .filter(|&&(ts, d, _)| d == 3 && ts >= BASE_NS + 2_570 * 1_000_000)
+                .map(|&(ts, _, v)| (ts, v))
+                .rev()
+                .collect();
+            assert!(expected_sparse.len() < 10);
+            assert_eq!(extract_pairs(&sparse_res), expected_sparse);
+
+            // Dirty overlay write AFTER checkpoint (uncheckpointed new latest row!) must appear first.
+            let overlay_ts = BASE_NS + 9_999_000_000;
+            rt.execute_query(&format!(
+                "INSERT INTO ht_chrono (ts, device_id, metric_val) VALUES ({overlay_ts}, 7, 999999)"
+            ))
+            .expect("insert overlay row");
+            chrono_rows.push((overlay_ts, 7, 999_999));
+            let overlay_res = rt
+                .execute_query(
+                    "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 7 ORDER BY ts DESC LIMIT 10",
+                )
+                .expect("overlay top10");
+            assert_eq!(extract_pairs(&overlay_res), run_oracle(&chrono_rows, 7, 10));
+            assert_eq!(extract_pairs(&overlay_res)[0], (overlay_ts, 999_999));
+
+            rt.checkpoint().expect("checkpoint before reopen");
+        }
+
+        // Cold reopen: exact Top-10 parity and zero leaked strong refs to backing.source!
+        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        let reopened_res = rt
+            .execute_query(
+                "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 7 ORDER BY ts DESC LIMIT 10",
+            )
+            .expect("reopen top10");
+        assert_eq!(
+            extract_pairs(&reopened_res),
+            run_oracle(&chrono_rows, 7, 10)
+        );
+        assert!(
+            rt.db()
+                .store()
+                .get_collection("ht_chrono")
+                .unwrap()
+                .backing_is_free(),
+            "hypertable block cache must never hold strong references to backing.source"
+        );
+    }
+
+    #[test]
+    fn b79b_two_device_same_ts_sealed_count_negative_control() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b79b_sealed_neg.rdb");
+        let mut opts =
+            crate::api::RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
+        opts.bounded_disk_residency = true;
+
+        let rt = RedDBRuntime::with_options(opts).expect("open");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE HYPERTABLE neg_ht TIME_COLUMN ts CHUNK_INTERVAL '10s'")
+            .expect("create");
+        let base = 1_700_000_000_000_000_000i64;
+        for i in 0..100i64 {
+            let ts = base + i * 1_000_000_000;
+            rt.execute_query(&format!(
+                "INSERT INTO neg_ht (ts, device_id, metric_val) VALUES ({ts}, 1, 10), ({ts}, 2, 20)"
+            ))
+            .expect("insert pair");
+        }
+        rt.checkpoint().expect("checkpoint");
+
+        // Two devices share identical timestamps in [t1, t2): COUNT(*) with device_id = 1
+        // MUST return 20 (never 40!).
+        let t1 = base + 20 * 1_000_000_000;
+        let t2 = base + 40 * 1_000_000_000;
+        let res = rt
+            .execute_query(&format!(
+                "SELECT COUNT(*) AS n FROM neg_ht WHERE device_id = 1 AND ts >= {t1} AND ts < {t2}"
+            ))
+            .expect("count");
+        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(20)));
+    }
+
+    #[test]
+    fn b79b_hypertable_windowed_group_by_exact_sql_parity_and_selectivity_gate() {
+        use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b79b_agg.rdb");
+        let make_opts = || {
+            let mut opts =
+                crate::api::RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
+            opts.bounded_disk_residency = true;
+            opts
+        };
+
+        const BASE_NS: i64 = 1_700_000_000_000_000_000;
+        let extract_groups =
+            |res: &crate::runtime::RuntimeQueryResult| -> Vec<(i64, i64, u64, i64, i64)> {
+                let mut out: Vec<(i64, i64, u64, i64, i64)> = res
+                    .result
+                    .records
+                    .iter()
+                    .map(|r| {
+                        let dev = match r.get("device_id") {
+                            Some(Value::Integer(n)) => *n,
+                            other => panic!("device_id: {other:?}"),
+                        };
+                        let n = match r.get("n") {
+                            Some(Value::Integer(v)) => *v,
+                            other => panic!("n: {other:?}"),
+                        };
+                        let avg_bits = match r.get("avg_v") {
+                            Some(Value::Float(f)) => f.to_bits(),
+                            other => panic!("avg_v: {other:?}"),
+                        };
+                        let min_v = match r.get("min_v") {
+                            Some(Value::Integer(v)) => *v,
+                            other => panic!("min_v: {other:?}"),
+                        };
+                        let max_v = match r.get("max_v") {
+                            Some(Value::Integer(v)) => *v,
+                            other => panic!("max_v: {other:?}"),
+                        };
+                        (dev, n, avg_bits, min_v, max_v)
+                    })
+                    .collect();
+                out.sort_by_key(|t| t.0);
+                out
+            };
+
+        // 16 devices, 3,200 rows (13 blocks), nanosecond precision boundaries including +/- 1 ns.
+        let t_lo = BASE_NS + 1_000_000_000;
+        let t_hi = BASE_NS + 1_800_000_000;
+        let mut rows: Vec<(i64, i64, i64)> = Vec::new();
+        for i in 0..3_200i64 {
+            let ts = BASE_NS + i * 1_000_000;
+            rows.push((ts, i % 16, (i * 17) % 10_000 - 5_000));
+        }
+        // Boundary precision test points at exact +/- 1 ns around t_lo and t_hi (fails if compared via f64!).
+        rows.push((t_lo - 1, 0, 77_777));
+        rows.push((t_lo, 0, 111));
+        rows.push((t_hi, 0, 222));
+        rows.push((t_hi + 1, 0, 88_888));
+
+        let compute_oracle =
+            |data: &[(i64, i64, i64)], lo: i64, hi: i64| -> Vec<(i64, i64, u64, i64, i64)> {
+                let mut by_dev: std::collections::BTreeMap<i64, (i64, f64, i64, i64)> =
+                    std::collections::BTreeMap::new();
+                for &(ts, dev, val) in data {
+                    if ts >= lo && ts <= hi {
+                        let e = by_dev.entry(dev).or_insert((0, 0.0, val, val));
+                        e.0 += 1;
+                        e.1 += val as f64;
+                        if val < e.2 {
+                            e.2 = val;
+                        }
+                        if val > e.3 {
+                            e.3 = val;
+                        }
+                    }
+                }
+                by_dev
+                    .into_iter()
+                    .map(|(dev, (n, sum, mn, mx))| (dev, n, (sum / n as f64).to_bits(), mn, mx))
+                    .collect()
+            };
+
+        let narrow_sql = format!(
+            "SELECT device_id, COUNT(*) AS n, AVG(metric_val) AS avg_v, MIN(metric_val) AS min_v, MAX(metric_val) AS max_v \
+             FROM ht_agg WHERE ts >= {t_lo} AND ts <= {t_hi} GROUP BY device_id"
+        );
+        let wide_lo = BASE_NS + 100_000_000;
+        let wide_hi = BASE_NS + 3_100_000_000;
+        let wide_sql = format!(
+            "SELECT device_id, COUNT(*) AS n, AVG(metric_val) AS avg_v, MIN(metric_val) AS min_v, MAX(metric_val) AS max_v \
+             FROM ht_agg WHERE ts >= {wide_lo} AND ts <= {wide_hi} GROUP BY device_id"
+        );
+
+        {
+            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt.execute_query("CREATE HYPERTABLE ht_agg TIME_COLUMN ts CHUNK_INTERVAL '10s'")
+                .expect("create");
+            for chunk in rows.chunks(250) {
+                let vals = chunk
+                    .iter()
+                    .map(|(ts, d, v)| format!("({ts}, {d}, {v})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO ht_agg (ts, device_id, metric_val) VALUES {vals}"
+                ))
+                .expect("insert");
+            }
+            // Also test xmax != 0 dead MVCC versions surviving in backing tree!
+            rt.execute_query("ALTER TABLE ht_agg SET APPEND_ONLY = false")
+                .expect("disable append_only");
+            rt.execute_query(&format!(
+                "DELETE FROM ht_agg WHERE ts = {t_lo} AND device_id = 0 AND metric_val = 111"
+            ))
+            .expect("delete one boundary row");
+            rows.retain(|&(ts, d, v)| !(ts == t_lo && d == 0 && v == 111));
+
+            // Mixed-type timestamp fallback table (must NEVER corrupt fence or drop rows).
+            rt.execute_query("CREATE HYPERTABLE ht_mixed TIME_COLUMN ts CHUNK_INTERVAL '10s'")
+                .expect("create mixed");
+            rt.execute_query(&format!(
+                "INSERT INTO ht_mixed (ts, device_id, metric_val) VALUES ({t_lo}, 1, 10), ('not-an-int', 1, 20)"
+            ))
+            .expect("insert mixed");
+
+            rt.checkpoint().expect("checkpoint");
+
+            let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
+            let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
+
+            // Read #1: learns block fence inline during canonical scan.
+            let t0 = ht_cache::telemetry_snapshot();
+            let r1 = rt.execute_query(&narrow_sql).expect("agg read 1");
+            let t1 = ht_cache::telemetry_snapshot();
+            assert_eq!(
+                extract_groups(&r1),
+                expected_narrow,
+                "read #1 exact bit-level parity"
+            );
+            assert!(
+                t1.agg_fences_learned > t0.agg_fences_learned,
+                "first eligible windowed GROUP BY must learn block fence inline"
+            );
+
+            // Read #2: admits block-skipping cursor (<= 75% blocks intersected) and matches read #1 bit-for-bit!
+            let r2 = rt.execute_query(&narrow_sql).expect("agg read 2");
+            let t2 = ht_cache::telemetry_snapshot();
+            assert_eq!(
+                extract_groups(&r2),
+                expected_narrow,
+                "read #2 exact bit-level parity"
+            );
+            assert!(
+                t2.agg_fence_admitted > t1.agg_fence_admitted,
+                "second windowed GROUP BY must admit block skipping"
+            );
+            assert!(
+                t2.agg_blocks_skipped > t1.agg_blocks_skipped,
+                "narrow window must skip out-of-window blocks"
+            );
+
+            // Wide window (> 75% blocks): selectivity gate MUST reject block-skipping and still match bit-for-bit!
+            let r_wide = rt.execute_query(&wide_sql).expect("agg wide");
+            let t3 = ht_cache::telemetry_snapshot();
+            assert_eq!(
+                extract_groups(&r_wide),
+                expected_wide,
+                "wide window exact parity"
+            );
+            assert!(
+                t3.agg_fence_rejected_selectivity > t2.agg_fence_rejected_selectivity,
+                "wide window > 75% blocks must be rejected by pre-committed selectivity gate"
+            );
+
+            // Post-checkpoint dirty overlay write inside [t_lo, t_hi] must still admit block-skipping
+            // via the ascending EntityId 2-way merge and match the exact oracle bit-for-bit!
+            let overlay_ts = t_lo + 123_456;
+            rt.execute_query(&format!(
+                "INSERT INTO ht_agg (ts, device_id, metric_val) VALUES ({overlay_ts}, 5, 4242)"
+            ))
+            .expect("insert overlay agg row");
+            rows.push((overlay_ts, 5, 4242));
+            let expected_narrow_overlay = compute_oracle(&rows, t_lo, t_hi);
+            let r_overlay = rt.execute_query(&narrow_sql).expect("agg overlay");
+            let t4 = ht_cache::telemetry_snapshot();
+            assert_eq!(
+                extract_groups(&r_overlay),
+                expected_narrow_overlay,
+                "post-checkpoint overlay write exact bit-level parity"
+            );
+            assert!(
+                t4.agg_fence_admitted > t3.agg_fence_admitted,
+                "post-checkpoint overlay write must still admit block skipping"
+            );
+            rt.checkpoint().expect("checkpoint before reopen");
+
+            // Mixed-type timestamp collection falls back cleanly without failing.
+            let mixed = rt
+                .execute_query("SELECT COUNT(*) AS n FROM ht_mixed")
+                .expect("mixed count");
+            assert_eq!(mixed.result.records[0].get("n"), Some(&Value::Integer(2)));
+        }
+
+        // Cold reopen: learns fresh fence on read #1, admits on read #2, bit-exact parity + backing_is_free!
+        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
+        let ro1 = rt.execute_query(&narrow_sql).expect("reopen read 1");
+        let ro2 = rt.execute_query(&narrow_sql).expect("reopen read 2");
+        assert_eq!(extract_groups(&ro1), expected_narrow);
+        assert_eq!(extract_groups(&ro2), expected_narrow);
+        assert!(
+            rt.db()
+                .store()
+                .get_collection("ht_agg")
+                .unwrap()
+                .backing_is_free(),
+            "hypertable block cache must never retain backing.source after queries"
         );
     }
 }
