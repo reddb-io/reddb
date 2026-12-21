@@ -204,6 +204,187 @@ pub fn kept_scan_bounds(kept: &[ChunkMeta]) -> Option<(u64, u64)> {
     Some((lo, hi))
 }
 
+/// Necessary (sound superset) temporal bounds derived from a `WHERE` filter
+/// strictly for chunk/block **pruning** (`B-79a`).
+///
+/// Unlike [`sealed_time_filter`] — which proves that every row inside the
+/// returned `[start_ns, end_ns]` interval satisfies the entire `WHERE` clause
+/// without row re-evaluation — [`NecessaryTimeBounds`] only proves that rows
+/// *outside* `[low, high]` cannot satisfy `WHERE`.
+///
+/// Whenever `residual_required` is `true`, callers **MUST** re-evaluate the
+/// full `WHERE` predicate on every surviving row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NecessaryTimeBounds {
+    pub low: i128,
+    pub high: i128,
+    pub residual_required: bool,
+}
+
+/// Pruning-only native time window paired with its mandatory residual-check flag.
+#[derive(Clone, Copy)]
+pub struct PruningTimeFilter<'a> {
+    pub filter: SealedTimeFilter<'a>,
+    pub residual_required: bool,
+}
+
+/// Derive necessary temporal bounds for chunk/block pruning WITH explicit
+/// residual-predicate tracking (`B-79a`).
+///
+/// - For `AND(lhs, rhs)`: intersects known time bounds whenever **either** side
+///   yields a necessary time bound (so `device_id = d AND ts >= t` extracts
+///   `ts >= t` with `residual_required = true`).
+/// - For `OR(lhs, rhs)`: returns the union hull **only** when **both** branches
+///   yield safe time bounds, and always marks `residual_required = true`.
+/// - Never alters [`sealed_time_filter`] / [`integer_time_bounds`], which remain
+///   strict exact-sufficiency proofs for sealed aggregate reductions.
+pub fn necessary_time_bounds(
+    filter: &Filter,
+    column: &str,
+    qualifier: &str,
+) -> Option<NecessaryTimeBounds> {
+    let is_time_column = |field: &FieldRef| match field {
+        FieldRef::TableColumn {
+            table,
+            column: field,
+        } => field == column && (table.is_empty() || table == qualifier),
+        _ => false,
+    };
+    let integer = |value: &Value| match value {
+        Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) | Value::Duration(n) => {
+            Some(i128::from(*n))
+        }
+        Value::UnsignedInteger(n) => Some(i128::from(*n)),
+        _ => None,
+    };
+    match filter {
+        Filter::Compare { field, op, value } => {
+            if !is_time_column(field) {
+                return None;
+            }
+            let value = integer(value)?;
+            match op {
+                CompareOp::Eq => Some(NecessaryTimeBounds {
+                    low: value,
+                    high: value,
+                    residual_required: false,
+                }),
+                CompareOp::Ne => None,
+                CompareOp::Lt => Some(NecessaryTimeBounds {
+                    low: i128::MIN,
+                    high: value - 1,
+                    residual_required: false,
+                }),
+                CompareOp::Le => Some(NecessaryTimeBounds {
+                    low: i128::MIN,
+                    high: value,
+                    residual_required: false,
+                }),
+                CompareOp::Gt => Some(NecessaryTimeBounds {
+                    low: value + 1,
+                    high: i128::MAX,
+                    residual_required: false,
+                }),
+                CompareOp::Ge => Some(NecessaryTimeBounds {
+                    low: value,
+                    high: i128::MAX,
+                    residual_required: false,
+                }),
+            }
+        }
+        Filter::Between { field, low, high } => {
+            if !is_time_column(field) {
+                return None;
+            }
+            Some(NecessaryTimeBounds {
+                low: integer(low)?,
+                high: integer(high)?,
+                residual_required: false,
+            })
+        }
+        Filter::In { field, values } => {
+            if !is_time_column(field) || values.is_empty() {
+                return None;
+            }
+            let mut min_v = i128::MAX;
+            let mut max_v = i128::MIN;
+            for value in values {
+                let v = integer(value)?;
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            Some(NecessaryTimeBounds {
+                low: min_v,
+                high: max_v,
+                residual_required: values.len() > 1,
+            })
+        }
+        Filter::And(a, b) => {
+            let lhs = necessary_time_bounds(a, column, qualifier);
+            let rhs = necessary_time_bounds(b, column, qualifier);
+            match (lhs, rhs) {
+                (Some(ab), Some(bb)) => Some(NecessaryTimeBounds {
+                    low: ab.low.max(bb.low),
+                    high: ab.high.min(bb.high),
+                    residual_required: ab.residual_required || bb.residual_required,
+                }),
+                (Some(ab), None) => Some(NecessaryTimeBounds {
+                    low: ab.low,
+                    high: ab.high,
+                    residual_required: true,
+                }),
+                (None, Some(bb)) => Some(NecessaryTimeBounds {
+                    low: bb.low,
+                    high: bb.high,
+                    residual_required: true,
+                }),
+                (None, None) => None,
+            }
+        }
+        Filter::Or(a, b) => {
+            let ab = necessary_time_bounds(a, column, qualifier)?;
+            let bb = necessary_time_bounds(b, column, qualifier)?;
+            Some(NecessaryTimeBounds {
+                low: ab.low.min(bb.low),
+                high: ab.high.max(bb.high),
+                residual_required: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Derive a pruning-only native block window from [`necessary_time_bounds`].
+///
+/// Callers MUST NOT use this for predicate-free sealed aggregate reductions
+/// whenever `residual_required` is `true` — use [`sealed_time_filter`] for
+/// exact-sufficiency proofs.
+pub fn pruning_time_filter<'a>(
+    spec: &'a HypertableSpec,
+    qualifier: &str,
+    filter: &Filter,
+) -> Option<PruningTimeFilter<'a>> {
+    let bounds = necessary_time_bounds(filter, &spec.time_column, qualifier)?;
+    if bounds.low <= 0 && bounds.high >= i128::from(u64::MAX) {
+        return None;
+    }
+    let low = bounds.low.max(0);
+    let high = bounds.high.min(i128::from(u64::MAX));
+    let (start_ns, end_ns) = if low > high {
+        (1, 0)
+    } else {
+        (u64::try_from(low).ok()?, u64::try_from(high).ok()?)
+    };
+    Some(PruningTimeFilter {
+        filter: SealedTimeFilter {
+            column: Some(&spec.time_column),
+            start_ns,
+            end_ns,
+        },
+        residual_required: bounds.residual_required,
+    })
+}
+
 /// Derive a conservative native block window from exact integer comparisons.
 /// Use the predicate itself so that an old or incomplete chunk registry
 /// cannot exclude a row that actually satisfies WHERE.
@@ -396,6 +577,166 @@ mod tests {
     fn scan_bounds_span_kept_chunks() {
         let kept = vec![chunk("metrics", 100, 200), chunk("metrics", 200, 300)];
         assert_eq!(kept_scan_bounds(&kept), Some((100, 300)));
+    }
+
+    fn device_eq(dev: &str) -> Filter {
+        Filter::Compare {
+            field: FieldRef::column("metrics", "device_id"),
+            op: CompareOp::Eq,
+            value: Value::text(dev),
+        }
+    }
+
+    #[test]
+    fn b79a_necessary_time_bounds_extracts_partial_and_keeps_sealed_strict() {
+        let s = spec();
+        // `device_id = 'd1' AND ts >= 100` MUST yield a pruning bound with
+        // `residual_required = true`, while strict `sealed_time_filter` MUST
+        // return `None` so sealed COUNT(*)/SUM never drops `device_id = 'd1'`!
+        let filter_rhs = Filter::And(
+            Box::new(device_eq("d1")),
+            Box::new(ts_compare(CompareOp::Ge, 100)),
+        );
+        let bounds_rhs =
+            necessary_time_bounds(&filter_rhs, "ts", "metrics").expect("pruning bounds");
+        assert_eq!(
+            bounds_rhs,
+            NecessaryTimeBounds {
+                low: 100,
+                high: i128::MAX,
+                residual_required: true,
+            }
+        );
+        let pf = pruning_time_filter(&s, "metrics", &filter_rhs).expect("pruning filter");
+        assert_eq!(pf.filter.start_ns, 100);
+        assert_eq!(pf.filter.end_ns, u64::MAX);
+        assert!(pf.residual_required);
+        assert!(
+            sealed_time_filter(&s, "metrics", &filter_rhs).is_none(),
+            "strict sealed_time_filter must reject compound non-time predicate"
+        );
+
+        // Symmetric order (`ts BETWEEN 100 AND 250 AND device_id = 'd1'`).
+        let filter_lhs = Filter::And(
+            Box::new(Filter::Between {
+                field: FieldRef::column("metrics", "ts"),
+                low: Value::Integer(100),
+                high: Value::Integer(250),
+            }),
+            Box::new(device_eq("d1")),
+        );
+        let bounds_lhs =
+            necessary_time_bounds(&filter_lhs, "ts", "metrics").expect("lhs pruning bounds");
+        assert_eq!(
+            bounds_lhs,
+            NecessaryTimeBounds {
+                low: 100,
+                high: 250,
+                residual_required: true,
+            }
+        );
+        assert!(sealed_time_filter(&s, "metrics", &filter_lhs).is_none());
+
+        // Pure time conjunction keeps `residual_required = false` and still matches `sealed_time_filter`.
+        let pure_time = Filter::And(
+            Box::new(ts_compare(CompareOp::Ge, 100)),
+            Box::new(ts_compare(CompareOp::Le, 250)),
+        );
+        let pure_bounds = necessary_time_bounds(&pure_time, "ts", "metrics").expect("pure bounds");
+        assert_eq!(
+            pure_bounds,
+            NecessaryTimeBounds {
+                low: 100,
+                high: 250,
+                residual_required: false,
+            }
+        );
+        assert!(sealed_time_filter(&s, "metrics", &pure_time).is_some());
+    }
+
+    #[test]
+    fn b79a_necessary_time_bounds_or_unpruned_unless_all_branches_bounded() {
+        let s = spec();
+        // Unknown OR branch (`ts >= 100 OR device_id = 'd1'`) MUST stay unpruned.
+        let unsafe_or = Filter::Or(
+            Box::new(ts_compare(CompareOp::Ge, 100)),
+            Box::new(device_eq("d1")),
+        );
+        assert!(necessary_time_bounds(&unsafe_or, "ts", "metrics").is_none());
+        assert!(pruning_time_filter(&s, "metrics", &unsafe_or).is_none());
+        assert!(sealed_time_filter(&s, "metrics", &unsafe_or).is_none());
+
+        // Both OR branches have time bounds -> union hull with mandatory residual re-check.
+        let safe_or = Filter::Or(
+            Box::new(Filter::And(
+                Box::new(device_eq("d1")),
+                Box::new(Filter::Between {
+                    field: FieldRef::column("metrics", "ts"),
+                    low: Value::Integer(100),
+                    high: Value::Integer(200),
+                }),
+            )),
+            Box::new(Filter::And(
+                Box::new(device_eq("d2")),
+                Box::new(Filter::Between {
+                    field: FieldRef::column("metrics", "ts"),
+                    low: Value::Integer(300),
+                    high: Value::Integer(400),
+                }),
+            )),
+        );
+        let bounds = necessary_time_bounds(&safe_or, "ts", "metrics").expect("union hull");
+        assert_eq!(
+            bounds,
+            NecessaryTimeBounds {
+                low: 100,
+                high: 400,
+                residual_required: true,
+            }
+        );
+        assert!(sealed_time_filter(&s, "metrics", &safe_or).is_none());
+    }
+
+    #[test]
+    fn b79a_two_device_same_ts_sealed_safety_proof() {
+        // Two devices share identical timestamps inside [100, 200).
+        // A sealed reduction for `WHERE device_id = 'd1' AND ts >= 100 AND ts < 200`
+        // MUST NOT treat the window as exact (otherwise it would count device 'd2' too),
+        // while pruning CAN safely drop chunks outside [100, 199].
+        let s = spec();
+        let rows = [
+            ("d1", 50i64),
+            ("d2", 50i64),
+            ("d1", 120i64),
+            ("d2", 120i64),
+            ("d1", 180i64),
+            ("d2", 180i64),
+            ("d1", 250i64),
+            ("d2", 250i64),
+        ];
+        let filter = Filter::And(
+            Box::new(device_eq("d1")),
+            Box::new(Filter::And(
+                Box::new(ts_compare(CompareOp::Ge, 100)),
+                Box::new(ts_compare(CompareOp::Lt, 200)),
+            )),
+        );
+        // 1. Sealed exact reduction must decline.
+        assert!(sealed_time_filter(&s, "metrics", &filter).is_none());
+        // 2. Pruning window keeps [100, 199] and demands residual re-evaluation.
+        let pf = pruning_time_filter(&s, "metrics", &filter).expect("pruning window");
+        assert_eq!((pf.filter.start_ns, pf.filter.end_ns), (100, 199));
+        assert!(pf.residual_required);
+        // 3. Applying pruning + mandatory residual check yields exact count = 2 (not 4!).
+        let pruned_with_residual = rows
+            .iter()
+            .filter(|&&(_, ts)| {
+                let ts_u = u64::try_from(ts).unwrap();
+                ts_u >= pf.filter.start_ns && ts_u <= pf.filter.end_ns
+            })
+            .filter(|&&(dev, _)| dev == "d1")
+            .count();
+        assert_eq!(pruned_with_residual, 2);
     }
 
     // ---------------------------------------------------------------
