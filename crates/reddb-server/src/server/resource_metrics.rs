@@ -1264,6 +1264,179 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     let _ = writeln!(body, "# TYPE reddb_ts_clock_count_proof_bytes gauge");
     let _ = writeln!(body, "reddb_ts_clock_count_proof_bytes {tsc_proof_bytes}");
 
+    let ts_adapt =
+        crate::storage::timeseries::adaptive_regions::global_metrics_snapshot(&runtime.db());
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_mode Active mode for opt-in TimeSeries adaptive moving-window regions (0=off, 1=shadow, 2=opt_in)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_adaptive_regions_mode gauge");
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_mode {}",
+        ts_adapt.config.mode.metric_value()
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_active_slots Number of active adaptive moving-window region slots currently cached."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_adaptive_regions_active_slots gauge");
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_active_slots {}",
+        ts_adapt.active_slots
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_bytes Estimated resident bytes used by cached adaptive moving-window regions."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_adaptive_regions_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_bytes {}",
+        ts_adapt.bytes_used
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_observations_total Cumulative moving-window region observations."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_observations_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_observations_total {}",
+        ts_adapt.observations
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_admissions_total Cumulative adaptive moving-window regions admitted under 3-of-8 recency-2 gating."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_admissions_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_admissions_total {}",
+        ts_adapt.admissions
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_evictions_total Cumulative adaptive moving-window region LRU evictions under slot or byte budgets."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_evictions_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_evictions_total {}",
+        ts_adapt.evictions
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_hits_total Cumulative moving-window queries served from adaptive regions in opt_in mode."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_adaptive_regions_hits_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_hits_total {}",
+        ts_adapt.hits
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_fallbacks_total Cumulative moving-window queries that fell back safely to raw scan."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_fallbacks_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_fallbacks_total {}",
+        ts_adapt.fallbacks
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_shadow_checks_total Cumulative shadow-mode candidate vs raw moving-window comparisons."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_shadow_checks_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_shadow_checks_total {}",
+        ts_adapt.shadow_checks
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_shadow_divergences_total Cumulative shadow-mode divergences between adaptive region candidate and raw scan."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_shadow_divergences_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_shadow_divergences_total {}",
+        ts_adapt.shadow_divergences
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_suffix_updates_total Cumulative incremental O(delta) suffix-append updates applied to cached rings."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_suffix_updates_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_suffix_updates_total {}",
+        ts_adapt.suffix_updates
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_destructive_rebuilds_total Cumulative targeted minute rebuilds triggered by destructive UPDATE/DELETE mutations."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_destructive_rebuilds_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_destructive_rebuilds_total {}",
+        ts_adapt.destructive_rebuilds
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_hll_hits_total Cumulative opt-in dense HyperLogLog moving-window hits."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_hll_hits_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_hll_hits_total {}",
+        ts_adapt.hll_hits
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_adaptive_regions_hll_sparse_skips_total Cumulative dense HyperLogLog admission skips below hll_min_rows sparse threshold."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_adaptive_regions_hll_sparse_skips_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_adaptive_regions_hll_sparse_skips_total {}",
+        ts_adapt.hll_sparse_skips
+    );
+
     let dbm = crate::storage::doc_bitmap_cache::doc_bitmap_cache_stats_snapshot();
     let dbm_bytes = runtime.db().doc_bitmap_cache_bytes_in_use();
     let dbm_entries = runtime.db().doc_bitmap_cache_entries();
@@ -3285,5 +3458,60 @@ mod tests {
         assert!(body.contains("reddb_checkpoint_phase_ms_last{phase=\"sparse_postings\"} "));
         assert!(body.contains("reddb_checkpoint_sparse_posting_trees_total{mode=\"bulk\"} "));
         assert!(body.contains("reddb_checkpoint_sparse_posting_trees_total{mode=\"sorted\"} "));
+    }
+
+    #[test]
+    fn b78_runtime_exports_ts_adaptive_regions_live_metrics() {
+        const BASE: u64 = 1_797_721_200_000_000_000;
+        const MIN: u64 = 60_000_000_000;
+
+        let runtime = RedDBRuntime::in_memory().expect("in_memory");
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        runtime
+            .execute_query("CREATE TABLE m_ts (series INT, ts BIGINT, val BIGINT)")
+            .expect("create");
+        for m in 0u64..3 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO m_ts (series, ts, val) VALUES (0, {}, {})",
+                    BASE + m * MIN + 1_000_000_000,
+                    m + 10
+                ))
+                .expect("seed");
+        }
+        runtime
+            .execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
+            .expect("opt_in");
+        for step in 0u64..4 {
+            let lo = BASE + step * 15_000_000_000;
+            let hi = lo + 2 * MIN;
+            runtime
+                .execute_query(&format!(
+                    "SELECT COUNT(*), SUM(val) FROM m_ts WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
+                ))
+                .expect("query");
+        }
+
+        let mut body = String::new();
+        render_resource_metrics(&mut body, &runtime);
+        assert_eq!(
+            parse_prometheus_u64(&body, "reddb_ts_adaptive_regions_mode"),
+            2
+        );
+        assert!(parse_prometheus_u64(&body, "reddb_ts_adaptive_regions_active_slots") >= 1);
+        assert!(parse_prometheus_u64(&body, "reddb_ts_adaptive_regions_bytes") > 0);
+        assert!(parse_prometheus_u64(&body, "reddb_ts_adaptive_regions_observations_total") >= 4);
+        assert!(parse_prometheus_u64(&body, "reddb_ts_adaptive_regions_admissions_total") >= 1);
+        assert!(parse_prometheus_u64(&body, "reddb_ts_adaptive_regions_hits_total") >= 1);
+        assert!(body.contains("reddb_ts_adaptive_regions_evictions_total "));
+        assert!(body.contains("reddb_ts_adaptive_regions_fallbacks_total "));
+        assert!(body.contains("reddb_ts_adaptive_regions_shadow_checks_total "));
+        assert!(body.contains("reddb_ts_adaptive_regions_shadow_divergences_total "));
+        assert!(body.contains("reddb_ts_adaptive_regions_suffix_updates_total "));
+        assert!(body.contains("reddb_ts_adaptive_regions_destructive_rebuilds_total "));
+        assert!(body.contains("reddb_ts_adaptive_regions_hll_hits_total "));
+        assert!(body.contains("reddb_ts_adaptive_regions_hll_sparse_skips_total "));
     }
 }

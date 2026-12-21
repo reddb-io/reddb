@@ -2947,4 +2947,607 @@ mod hydration_tests {
             );
         }
     }
+
+    fn b78_parse_json_scalar(rt: &RedDBRuntime, sql: &str) -> crate::serde_json::Value {
+        let res = rt.execute_query(sql).expect(sql);
+        let val = res.result.records[0].get("j").expect("scalar column `j`");
+        match val {
+            Value::Text(s) => crate::serde_json::from_str(s.as_ref()).expect("valid JSON scalar"),
+            other => panic!("expected JSON text scalar for `{sql}`, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn b78_default_off_reference_mode_has_zero_slots_and_zero_shadow() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query("CREATE TABLE ts_ref (series INT, ts BIGINT, val BIGINT, user_id BIGINT)")
+            .expect("create table");
+        const BASE: u64 = 1_797_721_200_000_000_000;
+        for i in 0u64..120 {
+            let ts = BASE + i * 1_000_000_000;
+            rt.execute_query(&format!(
+                "INSERT INTO ts_ref (series, ts, val, user_id) VALUES (0, {ts}, {}, {})",
+                (i % 17) + 1,
+                i % 30
+            ))
+            .expect("insert");
+        }
+
+        for step in 0u64..5 {
+            let lo = BASE + step * 15_000_000_000;
+            let hi = lo + 60_000_000_000;
+            let out = b78_parse_json_scalar(
+                &rt,
+                &format!(
+                    "SELECT TS_ADAPTIVE_WINDOW('ts_ref', 'ts', 'series', 0, 'val', {lo}, {hi}) AS j"
+                ),
+            );
+            assert_eq!(out["served"].as_str(), Some("raw"));
+            assert_eq!(out["shadow"], crate::serde_json::Value::Null);
+            assert_eq!(out["slots"].as_u64(), Some(0));
+            assert_eq!(out["bytes"].as_u64(), Some(0));
+            assert_eq!(out["value"]["n"].as_u64(), Some(60));
+        }
+
+        let stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+        assert_eq!(stats["mode"].as_str(), Some("off"));
+        assert_eq!(stats["arm"].as_str(), Some("reference"));
+        assert_eq!(stats["active_slots"].as_u64(), Some(0));
+        assert_eq!(stats["bytes_used"].as_u64(), Some(0));
+        assert_eq!(stats["shadow_checks"].as_u64(), Some(0));
+        assert_eq!(stats["hits"].as_u64(), Some(0));
+
+        // Exact COUNT(DISTINCT) must return exact cardinality (30) untouched.
+        let cd = rt
+            .execute_query(&format!(
+                "SELECT COUNT(DISTINCT user_id) AS d FROM ts_ref WHERE series = 0 AND ts >= {BASE} AND ts < {}",
+                BASE + 120_000_000_000
+            ))
+            .expect("exact count distinct");
+        assert_eq!(cd.result.records[0].get("d"), Some(&Value::Integer(30)));
+    }
+
+    #[test]
+    fn b78_admission_3_of_8_recency_2_and_explore_and_pairs_controls() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
+            .expect("opt_in");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2")
+            .expect("slots=2");
+        rt.execute_query("CREATE TABLE ts_adm (series INT, ts BIGINT, val BIGINT)")
+            .expect("create");
+
+        const BASE: u64 = 1_797_721_200_000_000_000;
+        const MIN: u64 = 60_000_000_000;
+        for s in 0..8i64 {
+            for m in 0..5u64 {
+                let ts = BASE + m * MIN + 5_000_000_000;
+                rt.execute_query(&format!(
+                    "INSERT INTO ts_adm (series, ts, val) VALUES ({s}, {ts}, {})",
+                    s * 10 + m as i64 + 1
+                ))
+                .expect("seed");
+            }
+        }
+
+        // Control 1: pairs-only visits (each series visited only 2 consecutive steps -> NEVER admitted).
+        for step in 0u64..8 {
+            let pair = ((step / 2) * 2) as i64;
+            let lo = BASE + step * 15_000_000_000;
+            let hi = lo + 3 * MIN;
+            for s in [pair, pair + 1] {
+                let out = b78_parse_json_scalar(
+                    &rt,
+                    &format!(
+                        "SELECT TS_ADAPTIVE_WINDOW('ts_adm', 'ts', 'series', {s}, 'val', {lo}, {hi}) AS j"
+                    ),
+                );
+                assert_eq!(
+                    out["served"].as_str(),
+                    Some("raw"),
+                    "pairs control must not admit"
+                );
+            }
+        }
+        let pair_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+        assert_eq!(pair_stats["admissions"].as_u64(), Some(0));
+        assert_eq!(pair_stats["hits"].as_u64(), Some(0));
+
+        // Control 2: stable (0, 1) + exploratory series changing every 2 steps.
+        // Only (0, 1) must be admitted on step 2 (3rd tick), exploratory series NEVER admitted!
+        rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
+            .expect("reset");
+        for step in 0u64..8 {
+            let lo = BASE + step * 15_000_000_000;
+            let hi = lo + 3 * MIN;
+            let explore = 2 + (step / 2) as i64;
+            for s in [0i64, 1, explore] {
+                let out = b78_parse_json_scalar(
+                    &rt,
+                    &format!(
+                        "SELECT TS_ADAPTIVE_WINDOW('ts_adm', 'ts', 'series', {s}, 'val', {lo}, {hi}) AS j"
+                    ),
+                );
+                if s <= 1 && step >= 2 {
+                    assert_eq!(
+                        out["served"].as_str(),
+                        Some("candidate"),
+                        "series {s} step {step}"
+                    );
+                } else {
+                    assert_eq!(
+                        out["served"].as_str(),
+                        Some("raw"),
+                        "series {s} step {step}"
+                    );
+                }
+            }
+        }
+        let exp_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+        assert_eq!(exp_stats["admissions"].as_u64(), Some(2));
+        assert_eq!(exp_stats["active_slots"].as_u64(), Some(2));
+        assert!(exp_stats["hits"].as_u64().unwrap() >= 12);
+    }
+
+    #[test]
+    fn b78_steady_late_arrivals_and_mutable_corrections_exact_parity_all_three_sources() {
+        const BASE: u64 = 1_797_721_200_000_000_000;
+        const MIN: u64 = 60_000_000_000;
+        const STEP: u64 = 15_000_000_000;
+        const WIN: u64 = 5 * MIN;
+
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+
+        // Source 1: CREATE TIMESERIES (native columns timestamp, metric, value).
+        rt.execute_query("CREATE TIMESERIES ts_native")
+            .expect("ts_native");
+        // Source 2: CREATE HYPERTABLE (append-only + late arrivals).
+        rt.execute_query("CREATE HYPERTABLE ts_hyper TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+            .expect("ts_hyper");
+        // Source 3: Mutable CREATE TABLE (supports late arrivals + UPDATE + DELETE).
+        rt.execute_query(
+            "CREATE TABLE ts_mutable (id INT PRIMARY KEY, series INT, ts BIGINT, val BIGINT)",
+        )
+        .expect("ts_mutable");
+
+        // Seed 6 minutes across 2 series (4 rows/min per series = 15s apart).
+        let mut id = 1i64;
+        for m in 0u64..6 {
+            for q in 0u64..4 {
+                let ts = BASE + m * MIN + q * STEP + 1_000_000_000;
+                for s in 0i64..2 {
+                    let v = (m as i64 * 100) + (q as i64 * 10) + s + 5;
+                    rt.execute_query(&format!(
+                        "INSERT INTO ts_native (timestamp, metric, value) VALUES ({ts}, 's{s}', {v})"
+                    ))
+                    .expect("seed native");
+                    rt.execute_query(&format!(
+                        "INSERT INTO ts_hyper (series, ts, val) VALUES ({s}, {ts}, {v})"
+                    ))
+                    .expect("seed hyper");
+                    rt.execute_query(&format!(
+                        "INSERT INTO ts_mutable (id, series, ts, val) VALUES ({id}, {s}, {ts}, {v})"
+                    ))
+                    .expect("seed mutable");
+                    id += 1;
+                }
+            }
+        }
+
+        // Verify shadow mode (0 divergences!) and candidate opt_in mode exact parity with raw SQL
+        // across steady advances, late arrivals, and mutable UPDATE/DELETE corrections!
+        for mode in ["shadow", "opt_in"] {
+            rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
+                .expect("reset");
+            rt.execute_query(&format!(
+                "SET CONFIG runtime.timeseries.adaptive_regions.mode = '{mode}'"
+            ))
+            .expect("set mode");
+            rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 6")
+                .expect("set slots");
+
+            for step in 0u64..8 {
+                let lo = BASE + step * STEP;
+                let hi = lo + WIN;
+
+                // On step 4: inject late arrivals into minute 2 across all 3 sources!
+                if step == 4 {
+                    let late_ts = BASE + 2 * MIN + 3_000_000_000;
+                    rt.execute_query(&format!(
+                        "INSERT INTO ts_native (timestamp, metric, value) VALUES ({late_ts}, 's0', 77)"
+                    ))
+                    .expect("late native");
+                    rt.execute_query(&format!(
+                        "INSERT INTO ts_hyper (series, ts, val) VALUES (0, {late_ts}, 77)"
+                    ))
+                    .expect("late hyper");
+                    rt.execute_query(&format!(
+                        "INSERT INTO ts_mutable (id, series, ts, val) VALUES ({id}, 0, {late_ts}, 77)"
+                    ))
+                    .expect("late mutable");
+                    id += 1;
+                }
+
+                // On step 6: apply destructive UPDATE + DELETE corrections on mutable table!
+                if step == 6 && mode == "shadow" {
+                    rt.execute_query("UPDATE ts_mutable SET val = val + 50 WHERE id = 17")
+                        .expect("update mutable");
+                    rt.execute_query("DELETE FROM ts_mutable WHERE id = 19")
+                        .expect("delete mutable");
+                } else if step == 6 && mode == "opt_in" {
+                    rt.execute_query("UPDATE ts_mutable SET val = val + 25 WHERE id = 21")
+                        .expect("update mutable 2");
+                    rt.execute_query("DELETE FROM ts_mutable WHERE id = 23")
+                        .expect("delete mutable 2");
+                }
+
+                let native_sql = format!(
+                    "SELECT COUNT(*) AS n, SUM(value) AS s, MIN(value) AS mn, MAX(value) AS mx, AVG(value) AS av \
+                     FROM ts_native WHERE metric = 's0' AND timestamp >= {lo} AND timestamp < {hi}"
+                );
+                let hyper_sql = format!(
+                    "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS mn, MAX(val) AS mx, AVG(val) AS av \
+                     FROM ts_hyper WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
+                );
+                let mutable_sql = format!(
+                    "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS mn, MAX(val) AS mx, AVG(val) AS av \
+                     FROM ts_mutable WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
+                );
+
+                let r_native = rt
+                    .execute_query(&native_sql)
+                    .expect("native sql")
+                    .result
+                    .records[0]
+                    .clone();
+                let r_hyper = rt
+                    .execute_query(&hyper_sql)
+                    .expect("hyper sql")
+                    .result
+                    .records[0]
+                    .clone();
+                let r_mutable = rt
+                    .execute_query(&mutable_sql)
+                    .expect("mutable sql")
+                    .result
+                    .records[0]
+                    .clone();
+
+                assert_eq!(r_native.get("n"), r_hyper.get("n"));
+                assert_eq!(r_native.get("s"), r_hyper.get("s"));
+                assert_eq!(r_native.get("av"), r_hyper.get("av"));
+                // Native TimeSeries stores `value` as Float while Hypertable BIGINT is Integer.
+                let as_f64 = |v: Option<&Value>| match v {
+                    Some(Value::Integer(n)) => Some(*n as f64),
+                    Some(Value::Float(f)) => Some(*f),
+                    _ => None,
+                };
+                assert_eq!(as_f64(r_native.get("mn")), as_f64(r_hyper.get("mn")));
+                assert_eq!(as_f64(r_native.get("mx")), as_f64(r_hyper.get("mx")));
+                assert!(r_mutable.get("n").is_some());
+            }
+
+            let stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+            assert_eq!(
+                stats["shadow_divergences"].as_u64(),
+                Some(0),
+                "0 divergences in mode={mode}: {stats}"
+            );
+            if mode == "shadow" {
+                assert!(
+                    stats["shadow_checks"].as_u64().unwrap() > 0,
+                    "shadow mode must evaluate candidates: {stats}"
+                );
+                assert_eq!(
+                    stats["hits"].as_u64(),
+                    Some(0),
+                    "shadow mode must never serve candidate"
+                );
+            } else {
+                assert!(
+                    stats["hits"].as_u64().unwrap() > 0,
+                    "opt_in mode must serve admitted windows: {stats}"
+                );
+                assert!(
+                    stats["suffix_updates"].as_u64().unwrap() > 0,
+                    "late arrival must trigger suffix append: {stats}"
+                );
+                assert!(
+                    stats["destructive_rebuilds"].as_u64().unwrap() > 0,
+                    "UPDATE/DELETE must trigger targeted minute rebuild: {stats}"
+                );
+            }
+        }
+
+        // Cross-check final window of `ts_mutable` in `opt_in` vs `off` (raw reference).
+        let final_lo = BASE + 7 * STEP;
+        let final_hi = final_lo + WIN;
+        let check_sql = format!(
+            "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS mn, MAX(val) AS mx, AVG(val) AS av \
+             FROM ts_mutable WHERE series = 0 AND ts >= {final_lo} AND ts < {final_hi}"
+        );
+        let opt_in_row = rt
+            .execute_query(&check_sql)
+            .expect("opt_in final")
+            .result
+            .records[0]
+            .clone();
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'off'")
+            .expect("off");
+        let raw_row = rt
+            .execute_query(&check_sql)
+            .expect("raw final")
+            .result
+            .records[0]
+            .clone();
+        for col in ["n", "s", "mn", "mx", "av"] {
+            assert_eq!(
+                opt_in_row.get(col),
+                raw_row.get(col),
+                "opt_in must match raw SQL exactly on `{col}` after late+UPDATE+DELETE"
+            );
+        }
+    }
+
+    #[test]
+    fn b78_strict_fallback_controls_ttl_active_txn_non_integer_and_budget_eviction() {
+        const BASE: u64 = 1_797_721_200_000_000_000;
+        const MIN: u64 = 60_000_000_000;
+
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
+            .expect("opt_in");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2")
+            .expect("slots=2");
+
+        // 1. Collection with default TTL must ALWAYS fail closed (`fallback = true`, `served = "raw"`).
+        rt.execute_query("CREATE TIMESERIES ts_ttl RETENTION 1h")
+            .expect("create ts_ttl");
+        rt.execute_query(&format!(
+            "INSERT INTO ts_ttl (timestamp, metric, value) VALUES ({BASE}, 's0', 10)"
+        ))
+        .expect("insert ttl");
+        for step in 0u64..4 {
+            let lo = BASE + step * 10_000_000_000;
+            let hi = lo + 2 * MIN;
+            let out = b78_parse_json_scalar(
+                &rt,
+                &format!(
+                    "SELECT TS_ADAPTIVE_WINDOW('ts_ttl', 'timestamp', 'metric', 's0', 'value', {lo}, {hi}) AS j"
+                ),
+            );
+            assert_eq!(out["served"].as_str(), Some("raw"));
+            assert_eq!(out["fallback"].as_bool(), Some(true));
+            assert_eq!(out["source_revision_confirmed"].as_bool(), Some(false));
+        }
+
+        // 2. Active explicit BEGIN transaction must ALWAYS fail closed (`fallback = true`).
+        rt.execute_query("CREATE TABLE ts_tx (series INT, ts BIGINT, val BIGINT)")
+            .expect("create ts_tx");
+        for s in 0..3i64 {
+            for m in 0u64..3 {
+                rt.execute_query(&format!(
+                    "INSERT INTO ts_tx (series, ts, val) VALUES ({s}, {}, {})",
+                    BASE + m * MIN + 1_000_000_000,
+                    s + 10
+                ))
+                .expect("seed tx");
+            }
+        }
+        rt.execute_query("BEGIN").expect("begin");
+        let tx_out = b78_parse_json_scalar(
+            &rt,
+            &format!(
+                "SELECT TS_ADAPTIVE_WINDOW('ts_tx', 'ts', 'series', 0, 'val', {BASE}, {}) AS j",
+                BASE + 3 * MIN
+            ),
+        );
+        assert_eq!(tx_out["served"].as_str(), Some("raw"));
+        assert_eq!(tx_out["fallback"].as_bool(), Some(true));
+        rt.execute_query("ROLLBACK").expect("rollback");
+
+        // 3. Non-integer (float) values fall back cleanly to general SQL aggregate executor.
+        rt.execute_query("CREATE TABLE ts_float (series INT, ts BIGINT, val DOUBLE)")
+            .expect("create float");
+        rt.execute_query(&format!(
+            "INSERT INTO ts_float (series, ts, val) VALUES (0, {BASE}, 1.25), (0, {}, 2.5)",
+            BASE + 1_000_000_000
+        ))
+        .expect("insert float");
+        let flt_res = rt
+            .execute_query(&format!(
+                "SELECT COUNT(*) AS n, SUM(val) AS s FROM ts_float WHERE series = 0 AND ts >= {BASE} AND ts < {}",
+                BASE + 2 * MIN
+            ))
+            .expect("float sql");
+        assert_eq!(flt_res.result.records[0].get("n"), Some(&Value::Integer(2)));
+        assert_eq!(
+            flt_res.result.records[0].get("s"),
+            Some(&Value::Float(3.75))
+        );
+
+        // 4. Bounded slot + bytes budget eviction (`2 -> 1` slots).
+        rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
+            .expect("reset");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2")
+            .expect("slots=2");
+        for step in 0u64..4 {
+            let lo = BASE + step * 5_000_000_000;
+            let hi = lo + 3 * MIN;
+            for s in 0..3i64 {
+                let _ = b78_parse_json_scalar(
+                    &rt,
+                    &format!(
+                        "SELECT TS_ADAPTIVE_WINDOW('ts_tx', 'ts', 'series', {s}, 'val', {lo}, {hi}) AS j"
+                    ),
+                );
+            }
+        }
+        let st2 = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+        assert!(st2["active_slots"].as_u64().unwrap() <= 2);
+        assert!(st2["evictions"].as_u64().unwrap() >= 1);
+
+        // Shrink budget to 1 slot -> must evict down to <= 1.
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.slots = 1")
+            .expect("slots=1");
+        let _ = b78_parse_json_scalar(
+            &rt,
+            &format!(
+                "SELECT TS_ADAPTIVE_WINDOW('ts_tx', 'ts', 'series', 0, 'val', {BASE}, {}) AS j",
+                BASE + 3 * MIN
+            ),
+        );
+        let st1 = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+        assert!(st1["active_slots"].as_u64().unwrap() <= 1);
+    }
+
+    #[test]
+    fn b78_opt_in_dense_hll_threshold_sparse_control_and_sql_merge_eval() {
+        const BASE: u64 = 1_797_721_200_000_000_000;
+        const MIN: u64 = 60_000_000_000;
+        const STEP: u64 = 15_000_000_000;
+
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+
+        // 1. SQL `TS_HLL_MERGE_EVAL` register-for-register parity across all 15 precisions p4..=18.
+        for p in 4u8..=18u8 {
+            let out = b78_parse_json_scalar(
+                &rt,
+                &format!("SELECT TS_HLL_MERGE_EVAL('[1,2,3,4,5]', '[4,5,6,7,8]', {p}) AS j"),
+            );
+            assert_eq!(out["precision"].as_u64(), Some(p as u64));
+            let reg_hex = out["registers_hex"].as_str().expect("registers_hex");
+            assert_eq!(reg_hex.len(), (1usize << p) * 2);
+            let mut expected =
+                crate::storage::primitives::HyperLogLog::with_precision(p).expect("hll");
+            for u in 1u64..=8u64 {
+                expected.add_u64_decimal(u);
+            }
+            assert_eq!(
+                reg_hex,
+                crate::storage::timeseries::adaptive_regions::encode_hex_lower(expected.as_bytes())
+            );
+            assert_eq!(
+                out["digest"].as_str(),
+                Some(expected.register_digest_hex().as_str())
+            );
+            assert_eq!(out["estimate"].as_u64(), Some(expected.count()));
+        }
+
+        // 2. HLL moving window requires explicit `hll_enabled = true` AND `>= hll_min_rows`.
+        rt.execute_query("CREATE TABLE ts_hll (series INT, ts BIGINT, user_id BIGINT)")
+            .expect("create ts_hll");
+        // Seed 60 rows (sparse < default 8,192 threshold).
+        for m in 0u64..3 {
+            let mut vals = Vec::new();
+            for i in 0u64..20 {
+                let ts = BASE + m * MIN + i * 1_000_000_000;
+                vals.push(format!("(0, {ts}, {})", m * 15 + i));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO ts_hll (series, ts, user_id) VALUES {}",
+                vals.join(",")
+            ))
+            .expect("seed sparse hll");
+        }
+
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
+            .expect("opt_in");
+        // With `hll_enabled = false` (default): must fail closed (`fallback = true`).
+        let disabled_out = b78_parse_json_scalar(
+            &rt,
+            &format!(
+                "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {BASE}, {}, 'hll') AS j",
+                BASE + 3 * MIN
+            ),
+        );
+        assert_eq!(disabled_out["served"].as_str(), Some("raw"));
+        assert_eq!(disabled_out["fallback"].as_bool(), Some(true));
+
+        // Enable HLL with default `hll_min_rows = 8192`: sparse 60 rows must be skipped (`hll_sparse_skips > 0`).
+        rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
+            .expect("reset");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.hll_enabled = true")
+            .expect("enable hll");
+        for step in 0u64..4 {
+            let lo = BASE + step * STEP;
+            let hi = lo + 2 * MIN;
+            let out = b78_parse_json_scalar(
+                &rt,
+                &format!(
+                    "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {lo}, {hi}, 'hll') AS j"
+                ),
+            );
+            assert_eq!(
+                out["served"].as_str(),
+                Some("raw"),
+                "sparse control must not admit HLL"
+            );
+        }
+        let sparse_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+        assert!(sparse_stats["hll_sparse_skips"].as_u64().unwrap() >= 1);
+        assert_eq!(sparse_stats["hll_hits"].as_u64(), Some(0));
+
+        // Dense HLL test: verify shadow (0 divergences) + opt_in candidate hit + exact digest match!
+        rt.execute_query("SELECT TS_ADAPTIVE_RESET()")
+            .expect("reset");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.hll_min_rows = 20")
+            .expect("lower min rows for unit test");
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'shadow'")
+            .expect("shadow");
+        for step in 0u64..5 {
+            let lo = BASE + step * STEP;
+            let hi = lo + 2 * MIN;
+            let out = b78_parse_json_scalar(
+                &rt,
+                &format!(
+                    "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {lo}, {hi}, 'hll') AS j"
+                ),
+            );
+            assert_eq!(out["served"].as_str(), Some("raw"));
+            if step >= 2 {
+                assert_eq!(
+                    out["shadow"], out["value"],
+                    "shadow HLL digest+estimate parity"
+                );
+            }
+        }
+        let shadow_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
+        assert!(shadow_stats["shadow_checks"].as_u64().unwrap() >= 3);
+        assert_eq!(shadow_stats["shadow_divergences"].as_u64(), Some(0));
+
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'")
+            .expect("opt_in");
+        let cand_lo = BASE + 5 * STEP;
+        let cand_hi = cand_lo + 2 * MIN;
+        let cand = b78_parse_json_scalar(
+            &rt,
+            &format!(
+                "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {cand_lo}, {cand_hi}, 'hll') AS j"
+            ),
+        );
+        assert_eq!(cand["served"].as_str(), Some("candidate"));
+        rt.execute_query("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'off'")
+            .expect("off");
+        let ref_hll = b78_parse_json_scalar(
+            &rt,
+            &format!(
+                "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {cand_lo}, {cand_hi}, 'hll') AS j"
+            ),
+        );
+        assert_eq!(
+            cand["value"], ref_hll["value"],
+            "dense HLL candidate == raw HLL"
+        );
+    }
 }

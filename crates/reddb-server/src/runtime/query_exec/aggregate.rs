@@ -864,6 +864,29 @@ fn aggregate_rows(
         }
     }
 
+    if !has_group_by
+        && !sensitive_query
+        && !table_masked
+        && count_projection_has_no_expiry
+        && runtime_plan.hidden_aggregates.is_empty()
+        && effective_table_having_filter(query).is_none()
+        && query.order_by.is_empty()
+        && query.expand.is_none()
+        && !crate::runtime::function_budget::stored_function_active()
+        && crate::storage::timeseries::adaptive_regions::current_config(db).mode
+            != crate::storage::timeseries::adaptive_regions::AdaptiveRegionMode::Off
+    {
+        if let Some(state) = adaptive_moving_window_state(
+            db,
+            query,
+            effective_filter.as_ref(),
+            &effective_projections,
+            &agg_plan,
+        )? {
+            return finish_scalar((state.count != 0).then_some(&state), None);
+        }
+    }
+
     if (columnar || (declared_table && declared_schema))
         && !has_group_by
         && !sensitive_query
@@ -4784,6 +4807,257 @@ fn columnar_range_state(
     if need_sum {
         state.sums.fill(sum);
         state.sum_agg_counts.fill(state.count);
+    }
+    Ok(Some(state))
+}
+
+/// Extract an optional series equality predicate plus an exact half-open
+/// nanosecond time interval `[start_ns, end_ns)` from a pure `AND` filter tree
+/// for opt-in adaptive moving-window acceleration (`B-78a`).
+#[allow(clippy::type_complexity)]
+fn extract_adaptive_window_predicates(
+    query: &TableQuery,
+    filter: &Filter,
+) -> Option<(
+    String,
+    u64,
+    u64,
+    Option<(
+        String,
+        crate::storage::timeseries::adaptive_regions::SeriesFilterValue,
+    )>,
+)> {
+    use crate::storage::timeseries::adaptive_regions::SeriesFilterValue;
+    use reddb_rql::ast::CompareOp;
+
+    fn collect_and<'a>(f: &'a Filter, out: &mut Vec<&'a Filter>) -> bool {
+        match f {
+            Filter::And(l, r) => collect_and(l, out) && collect_and(r, out),
+            Filter::Compare { .. } | Filter::Between { .. } => {
+                out.push(f);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    let resolve_col = |field: &FieldRef| -> Option<String> {
+        match field {
+            FieldRef::TableColumn { table, column }
+                if table.is_empty() || table == alias || table == &query.table =>
+            {
+                Some(column.clone())
+            }
+            _ => None,
+        }
+    };
+    let parse_ts = |v: &Value| -> Option<u64> {
+        match v {
+            Value::Integer(n) | Value::BigInt(n) => u64::try_from(*n).ok(),
+            Value::UnsignedInteger(n) => Some(*n),
+            _ => None,
+        }
+    };
+
+    let mut terms = Vec::new();
+    if !collect_and(filter, &mut terms) {
+        return None;
+    }
+
+    let mut ts_col: Option<String> = None;
+    let mut lower_ns: Option<u64> = None;
+    let mut upper_ns: Option<u64> = None;
+    let mut series_eq: Option<(String, SeriesFilterValue)> = None;
+
+    for term in terms {
+        match term {
+            Filter::Between { field, low, high } => {
+                let col = resolve_col(field)?;
+                if let Some(ref existing) = ts_col {
+                    if *existing != col {
+                        return None;
+                    }
+                } else {
+                    ts_col = Some(col);
+                }
+                let lo = parse_ts(low)?;
+                let hi = parse_ts(high)?.checked_add(1)?;
+                lower_ns = Some(lower_ns.map_or(lo, |cur| cur.max(lo)));
+                upper_ns = Some(upper_ns.map_or(hi, |cur| cur.min(hi)));
+            }
+            Filter::Compare { field, op, value } => {
+                let col = resolve_col(field)?;
+                match op {
+                    CompareOp::Eq => {
+                        if series_eq.is_some() {
+                            return None;
+                        }
+                        let sv = SeriesFilterValue::from_value(value)?;
+                        series_eq = Some((col, sv));
+                    }
+                    CompareOp::Ge => {
+                        if let Some(ref existing) = ts_col {
+                            if *existing != col {
+                                return None;
+                            }
+                        } else {
+                            ts_col = Some(col);
+                        }
+                        let lo = parse_ts(value)?;
+                        lower_ns = Some(lower_ns.map_or(lo, |cur| cur.max(lo)));
+                    }
+                    CompareOp::Gt => {
+                        if let Some(ref existing) = ts_col {
+                            if *existing != col {
+                                return None;
+                            }
+                        } else {
+                            ts_col = Some(col);
+                        }
+                        let lo = parse_ts(value)?.checked_add(1)?;
+                        lower_ns = Some(lower_ns.map_or(lo, |cur| cur.max(lo)));
+                    }
+                    CompareOp::Lt => {
+                        if let Some(ref existing) = ts_col {
+                            if *existing != col {
+                                return None;
+                            }
+                        } else {
+                            ts_col = Some(col);
+                        }
+                        let hi = parse_ts(value)?;
+                        upper_ns = Some(upper_ns.map_or(hi, |cur| cur.min(hi)));
+                    }
+                    CompareOp::Le => {
+                        if let Some(ref existing) = ts_col {
+                            if *existing != col {
+                                return None;
+                            }
+                        } else {
+                            ts_col = Some(col);
+                        }
+                        let hi = parse_ts(value)?.checked_add(1)?;
+                        upper_ns = Some(upper_ns.map_or(hi, |cur| cur.min(hi)));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let ts_col = ts_col?;
+    let start_ns = lower_ns?;
+    let end_ns = upper_ns?;
+    if end_ns <= start_ns {
+        return None;
+    }
+    if let Some((ref scol, _)) = series_eq {
+        if *scol == ts_col {
+            return None;
+        }
+    }
+    Some((ts_col, start_ns, end_ns, series_eq))
+}
+
+fn adaptive_moving_window_state(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: Option<&Filter>,
+    projections: &[Projection],
+    plan: &CompiledAggPlan,
+) -> RedDBResult<Option<SlottedAggState>> {
+    use crate::storage::timeseries::adaptive_regions::{
+        evaluate_window, AdaptiveWindowKind, AdaptiveWindowQuery, AdaptiveWindowValue,
+    };
+
+    let Some(filter) = filter else {
+        return Ok(None);
+    };
+    let Some((ts_column, start_ns, end_ns, series_eq)) =
+        extract_adaptive_window_predicates(query, filter)
+    else {
+        return Ok(None);
+    };
+
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    let mut common_value_col: Option<String> = None;
+    for projection in projections {
+        let Projection::Function(name, args) = projection else {
+            return Ok(None);
+        };
+        if aggregate_filter_projection(args).is_some() {
+            return Ok(None);
+        }
+        match base_function_name(name) {
+            "COUNT" if projection_is_count_star(args) => {}
+            "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => {
+                let Some((FieldRef::TableColumn { table, column }, _)) =
+                    projection_simple_field_arg(args)
+                else {
+                    return Ok(None);
+                };
+                if !table.is_empty() && table != alias && table != query.table {
+                    return Ok(None);
+                }
+                if let Some(ref existing) = common_value_col {
+                    if *existing != column {
+                        return Ok(None);
+                    }
+                } else {
+                    common_value_col = Some(column);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    let Some(value_column) = common_value_col else {
+        return Ok(None);
+    };
+
+    let (series_column, series_value) = match series_eq {
+        Some((c, v)) => (Some(c), Some(v)),
+        None => (None, None),
+    };
+    let req = AdaptiveWindowQuery {
+        table: query.table.clone(),
+        tenant: crate::runtime::impl_core::current_tenant(),
+        ts_column,
+        series_column,
+        series_value,
+        value_column,
+        start_ns,
+        end_ns,
+        kind: AdaptiveWindowKind::Numeric,
+    };
+    let Some(outcome) = evaluate_window(db, &req)? else {
+        return Ok(None);
+    };
+    let AdaptiveWindowValue::Numeric(num) = outcome.value else {
+        return Ok(None);
+    };
+
+    let mut state = SlottedAggState::new(plan);
+    state.count = num.n;
+    for slot in &plan.proj_slots {
+        match *slot {
+            ProjSlot::CountStar | ProjSlot::Shared => {}
+            ProjSlot::CountOnly(idx) => {
+                state.count_only[idx] = num.n;
+            }
+            ProjSlot::SumCount(idx) => {
+                state.sums[idx] = num.total as f64;
+                state.sum_agg_counts[idx] = num.n;
+            }
+            ProjSlot::Min(idx) => {
+                state.mins[idx] = num.minimum.map(|v| num.value_kind.to_value(v));
+            }
+            ProjSlot::Max(idx) => {
+                state.maxs[idx] = num.maximum.map(|v| num.value_kind.to_value(v));
+            }
+            _ => return Ok(None),
+        }
     }
     Ok(Some(state))
 }

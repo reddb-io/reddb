@@ -415,6 +415,15 @@ impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeE
         }
         if matches!(
             name,
+            "TS_ADAPTIVE_STATS" | "TS_ADAPTIVE_RESET" | "TS_ADAPTIVE_WINDOW" | "TS_HLL_MERGE_EVAL"
+        ) {
+            if let Some(db) = self.db {
+                return dispatch_ts_adaptive_function(db, name, args);
+            }
+            return None;
+        }
+        if matches!(
+            name,
             "LIST_HYPERTABLES" | "LIST_MODELS" | "SHOW_HYPERTABLES" | "SHOW_MODELS"
         ) {
             if let Some(db) = self.db {
@@ -1409,6 +1418,157 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                     .query_bucket(&ca_name, bucket_start, &alias)
                     .map_or(Value::Null, Value::Float),
             )
+        }
+        _ => None,
+    }
+}
+
+fn parse_u64_items_arg(arg: &Value) -> Option<Vec<u64>> {
+    match arg {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Integer(n) | Value::BigInt(n) => out.push(u64::try_from(*n).ok()?),
+                    Value::UnsignedInteger(n) => out.push(*n),
+                    Value::Text(s) => out.push(s.trim().parse::<u64>().ok()?),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        Value::Text(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "[]" {
+                return Some(Vec::new());
+            }
+            if trimmed.starts_with('[') {
+                let parsed: Vec<u64> = crate::serde_json::from_str(trimmed).ok()?;
+                return Some(parsed);
+            }
+            let mut out = Vec::new();
+            for part in trimmed.split(',') {
+                let tok = part.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                out.push(tok.parse::<u64>().ok()?);
+            }
+            Some(out)
+        }
+        Value::Null => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+pub(super) fn dispatch_ts_adaptive_function_public(
+    db: &RedDB,
+    name: &str,
+    args: &[Value],
+) -> Option<Value> {
+    dispatch_ts_adaptive_function(db, name, args)
+}
+
+fn dispatch_ts_adaptive_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
+    use crate::storage::timeseries::adaptive_regions::{
+        evaluate_hll_merge_probe, evaluate_window, reset_for_db, stats_snapshot_for_db,
+        AdaptiveWindowKind, AdaptiveWindowQuery, SeriesFilterValue, DEFAULT_DENSE_HLL_PRECISION,
+    };
+
+    match name {
+        "TS_ADAPTIVE_STATS" => {
+            let snap = stats_snapshot_for_db(db);
+            Some(Value::text(snap.to_json_value().to_string()))
+        }
+        "TS_ADAPTIVE_RESET" => {
+            reset_for_db(db);
+            if let Some(rt) = db.runtime.get().and_then(|w| w.upgrade()) {
+                rt.invalidate_result_cache();
+            }
+            Some(Value::Boolean(true))
+        }
+        "TS_ADAPTIVE_WINDOW" => {
+            // TS_ADAPTIVE_WINDOW(table, ts_col, series_col, series_val, val_col, start_ns, end_ns [, kind [, precision]])
+            let table = match args.first()? {
+                Value::Text(s) => s.to_string(),
+                _ => return Some(Value::Null),
+            };
+            let ts_column = match args.get(1)? {
+                Value::Text(s) => s.to_string(),
+                _ => return Some(Value::Null),
+            };
+            let (series_column, series_value) = match (args.get(2)?, args.get(3)?) {
+                (Value::Null, _) => (None, None),
+                (Value::Text(s), _) if s.is_empty() => (None, None),
+                (Value::Text(s), val) => {
+                    let Some(sv) = SeriesFilterValue::from_value(val) else {
+                        return Some(Value::Null);
+                    };
+                    (Some(s.to_string()), Some(sv))
+                }
+                _ => return Some(Value::Null),
+            };
+            let value_column = match args.get(4)? {
+                Value::Text(s) => s.to_string(),
+                _ => return Some(Value::Null),
+            };
+            let parse_u64 = |v: &Value| -> Option<u64> {
+                match v {
+                    Value::Integer(n) | Value::BigInt(n) => u64::try_from(*n).ok(),
+                    Value::UnsignedInteger(n) => Some(*n),
+                    _ => None,
+                }
+            };
+            let Some(start_ns) = args.get(5).and_then(parse_u64) else {
+                return Some(Value::Null);
+            };
+            let Some(end_ns) = args.get(6).and_then(parse_u64) else {
+                return Some(Value::Null);
+            };
+            let kind = match args.get(7) {
+                None | Some(Value::Null) => AdaptiveWindowKind::Numeric,
+                Some(Value::Text(k)) => match k.trim().to_ascii_lowercase().as_str() {
+                    "numeric" => AdaptiveWindowKind::Numeric,
+                    "hll" | "dense_hll" => {
+                        let precision = args
+                            .get(8)
+                            .and_then(parse_u64)
+                            .and_then(|p| u8::try_from(p).ok())
+                            .unwrap_or(DEFAULT_DENSE_HLL_PRECISION);
+                        AdaptiveWindowKind::DenseHll { precision }
+                    }
+                    _ => return Some(Value::Null),
+                },
+                _ => return Some(Value::Null),
+            };
+            let req = AdaptiveWindowQuery {
+                table,
+                tenant: crate::runtime::impl_core::current_tenant(),
+                ts_column,
+                series_column,
+                series_value,
+                value_column,
+                start_ns,
+                end_ns,
+                kind,
+            };
+            match evaluate_window(db, &req) {
+                Ok(Some(outcome)) => Some(Value::text(outcome.to_json_value().to_string())),
+                _ => Some(Value::Null),
+            }
+        }
+        "TS_HLL_MERGE_EVAL" => {
+            // TS_HLL_MERGE_EVAL(a_items, b_items, precision)
+            let a = parse_u64_items_arg(args.first()?)?;
+            let b = parse_u64_items_arg(args.get(1)?)?;
+            let precision = match args.get(2)? {
+                Value::Integer(n) | Value::BigInt(n) => u8::try_from(*n).ok()?,
+                Value::UnsignedInteger(n) => u8::try_from(*n).ok()?,
+                _ => return Some(Value::Null),
+            };
+            evaluate_hll_merge_probe(&a, &b, precision)
+                .map(|json| Value::text(json.to_string()))
+                .or(Some(Value::Null))
         }
         _ => None,
     }

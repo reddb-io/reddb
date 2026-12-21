@@ -58,19 +58,38 @@ impl HyperLogLog {
         }
     }
 
+    /// Add an unsigned 64-bit integer encoded as canonical unsigned decimal
+    /// ASCII without heap allocation (`B-78b`).
+    pub fn add_u64_decimal(&mut self, mut value: u64) {
+        let mut buf = [0u8; 20];
+        let mut idx = buf.len();
+        if value == 0 {
+            idx -= 1;
+            buf[idx] = b'0';
+        } else {
+            while value > 0 {
+                idx -= 1;
+                buf[idx] = b'0' + (value % 10) as u8;
+                value /= 10;
+            }
+        }
+        self.add(&buf[idx..]);
+    }
+
     /// Estimate the cardinality (number of distinct elements)
     pub fn count(&self) -> u64 {
         let m = self.registers.len() as f64;
         let alpha = 0.7213 / (1.0 + 1.079 / m);
 
-        // Harmonic mean of 2^(-register[i])
+        // Harmonic mean of 2^(-register[i]).
+        // For every u8 register value r in 0..=255, 2^(-r) is an exact normal
+        // IEEE-754 f64 with biased exponent (1023 - r) and zero mantissa
+        // (`B-78b`), bit-for-bit identical to `2.0f64.powi(-(r as i32))`.
         let mut sum = 0.0f64;
         let mut zeros = 0u32;
         for &reg in &self.registers {
-            sum += 2.0f64.powi(-(reg as i32));
-            if reg == 0 {
-                zeros += 1;
-            }
+            sum += f64::from_bits((1023u64 - u64::from(reg)) << 52);
+            zeros += u32::from(reg == 0);
         }
 
         let raw_estimate = alpha * m * m / sum;
@@ -91,28 +110,48 @@ impl HyperLogLog {
         raw_estimate as u64
     }
 
-    /// Merge another HLL into this one (union)
+    /// Merge another HLL into this one (union) using branchless byte-wise max
+    /// over equal-precision, equal-length register slices (`B-78b`).
     pub fn merge(&mut self, other: &HyperLogLog) {
-        if self.precision != other.precision {
+        if self.precision != other.precision || self.registers.len() != other.registers.len() {
             return;
         }
-        for (i, &other_reg) in other.registers.iter().enumerate() {
-            if other_reg > self.registers[i] {
-                self.registers[i] = other_reg;
-            }
+        for (dst, &src) in self.registers.iter_mut().zip(other.registers.iter()) {
+            *dst = (*dst).max(src);
         }
+    }
+
+    /// Merge a raw register slice into this HLL when lengths match (`B-78b`).
+    pub fn merge_registers(&mut self, other_registers: &[u8]) -> bool {
+        if self.registers.len() != other_registers.len() {
+            return false;
+        }
+        for (dst, &src) in self.registers.iter_mut().zip(other_registers.iter()) {
+            *dst = (*dst).max(src);
+        }
+        true
     }
 
     /// Create a merged HLL from two HLLs without modifying either
     pub fn merged(a: &HyperLogLog, b: &HyperLogLog) -> HyperLogLog {
         let mut result = HyperLogLog::with_precision(a.precision).unwrap_or_default();
-        if a.precision != b.precision {
+        if a.precision != b.precision || a.registers.len() != b.registers.len() {
             return result;
         }
-        for i in 0..a.registers.len() {
-            result.registers[i] = a.registers[i].max(b.registers[i]);
+        for ((dst, &lhs), &rhs) in result
+            .registers
+            .iter_mut()
+            .zip(a.registers.iter())
+            .zip(b.registers.iter())
+        {
+            *dst = lhs.max(rhs);
         }
         result
+    }
+
+    /// Deterministic BLAKE3 hex digest of the raw register array (`B-78b`).
+    pub fn register_digest_hex(&self) -> String {
+        blake3::hash(&self.registers).to_hex().to_string()
     }
 
     /// Clear the HLL
@@ -277,5 +316,111 @@ mod tests {
         // Should be around 16KB + struct overhead
         assert!(mem >= 16384);
         assert!(mem < 20000);
+    }
+
+    fn reference_hll_count(registers: &[u8]) -> u64 {
+        let m = registers.len() as f64;
+        let alpha = 0.7213 / (1.0 + 1.079 / m);
+        let mut sum = 0.0f64;
+        let mut zeros = 0u32;
+        for &reg in registers {
+            sum += 2.0f64.powi(-(reg as i32));
+            if reg == 0 {
+                zeros += 1;
+            }
+        }
+        let raw_estimate = alpha * m * m / sum;
+        if raw_estimate <= 2.5 * m && zeros > 0 {
+            return (m * (m / zeros as f64).ln()) as u64;
+        }
+        let two_pow_64 = 2.0f64.powi(64);
+        if raw_estimate > two_pow_64 / 30.0 {
+            return (-two_pow_64 * (1.0 - raw_estimate / two_pow_64).ln()) as u64;
+        }
+        raw_estimate as u64
+    }
+
+    #[test]
+    fn b78_hll_bit_trick_exact_all_256_register_values() {
+        for r in 0u8..=255u8 {
+            let bit_trick = f64::from_bits((1023u64 - u64::from(r)) << 52);
+            let reference = 2.0f64.powi(-(r as i32));
+            assert_eq!(
+                bit_trick.to_bits(),
+                reference.to_bits(),
+                "bit-trick mismatch for register value {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn b78_hll_register_and_estimate_parity_all_precisions_p4_to_p18() {
+        for p in MIN_PRECISION..=MAX_PRECISION {
+            // 1. Overlapping dense streams + multi-way merge parity against single-pass raw HLL.
+            let mut raw = HyperLogLog::with_precision(p).expect("raw");
+            let mut a = HyperLogLog::with_precision(p).expect("a");
+            let mut b = HyperLogLog::with_precision(p).expect("b");
+            let mut c = HyperLogLog::with_precision(p).expect("c");
+
+            for id in 0u64..1_200 {
+                a.add_u64_decimal(id);
+                raw.add(id.to_string().as_bytes());
+            }
+            for id in 600u64..2_000 {
+                b.add_u64_decimal(id);
+                raw.add(id.to_string().as_bytes());
+            }
+            for id in 1_800u64..2_400 {
+                c.add_u64_decimal(id);
+                raw.add(id.to_string().as_bytes());
+            }
+
+            let merged_ab = HyperLogLog::merged(&a, &b);
+            let mut merged_abc = merged_ab.clone();
+            merged_abc.merge(&c);
+            assert_eq!(merged_abc.as_bytes(), raw.as_bytes(), "precision {p}");
+            assert_eq!(
+                merged_abc.register_digest_hex(),
+                raw.register_digest_hex(),
+                "digest precision {p}"
+            );
+            assert_eq!(merged_abc.count(), reference_hll_count(raw.as_bytes()));
+
+            let mut via_slice = a.clone();
+            assert!(via_slice.merge_registers(b.as_bytes()));
+            assert!(via_slice.merge_registers(c.as_bytes()));
+            assert_eq!(via_slice.as_bytes(), raw.as_bytes());
+            assert_eq!(via_slice.count(), raw.count());
+
+            // 2. Sparse control (small linear-counting regime).
+            let mut sparse_raw = HyperLogLog::with_precision(p).expect("sparse raw");
+            let mut sparse_a = HyperLogLog::with_precision(p).expect("sparse a");
+            let mut sparse_b = HyperLogLog::with_precision(p).expect("sparse b");
+            for id in [0u64, 7, 42, 999_999] {
+                sparse_a.add_u64_decimal(id);
+                sparse_raw.add(id.to_string().as_bytes());
+            }
+            for id in [42u64, 123_456, u64::MAX] {
+                sparse_b.add_u64_decimal(id);
+                sparse_raw.add(id.to_string().as_bytes());
+            }
+            sparse_a.merge(&sparse_b);
+            assert_eq!(sparse_a.as_bytes(), sparse_raw.as_bytes());
+            assert_eq!(
+                sparse_a.count(),
+                reference_hll_count(sparse_raw.as_bytes()),
+                "sparse precision {p}"
+            );
+        }
+
+        // 3. Mismatched precision guard must leave receiver unchanged.
+        let mut p10 = HyperLogLog::with_precision(10).expect("p10");
+        p10.add_u64_decimal(12345);
+        let before = p10.as_bytes().to_vec();
+        let mut p12 = HyperLogLog::with_precision(12).expect("p12");
+        p12.add_u64_decimal(99999);
+        p10.merge(&p12);
+        assert_eq!(p10.as_bytes(), before.as_slice());
+        assert!(!p10.merge_registers(p12.as_bytes()));
     }
 }
