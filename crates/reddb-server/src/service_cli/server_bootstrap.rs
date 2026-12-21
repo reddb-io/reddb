@@ -810,6 +810,7 @@ fn attach_env_supervisor(
             } else {
                 None
             };
+            require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
             let supervisor =
                 crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
                     runtime.clone(),
@@ -852,6 +853,7 @@ fn attach_env_supervisor(
             false,
         ) {
             Ok(Some(sup_cfg)) => {
+                require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
                 let supervisor = crate::replication::supervisor::SupervisorNode::new_data(
                     runtime.clone(),
                     sup_cfg,
@@ -921,6 +923,15 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         true,
     )?
     .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
+    let no_auth = config.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
+    let preset = config.bootstrap.resolved_preset_for_options()?;
+    let auth_enabled = !no_auth
+        && (config.auth
+            || config.require_auth
+            || env_truthy("REDDB_AUTH")
+            || env_truthy("REDDB_REQUIRE_AUTH")
+            || matches!(preset.as_str(), PRESET_PRODUCTION | PRESET_CLOUD));
+    require_supervisor_secret(auth_enabled, &sup_cfg)?;
     let supervisor =
         crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
     let listener = TcpListener::bind(&bind_addr)
@@ -949,6 +960,21 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
     tokio_runtime
         .block_on(witness_server.serve_on(listener))
         .map_err(|err| format!("witness gRPC server: {err}"))
+}
+
+fn require_supervisor_secret(
+    auth_enabled: bool,
+    config: &crate::replication::supervisor::SupervisorConfig,
+) -> Result<(), String> {
+    if auth_enabled
+        && config
+            .shared_secret
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err("authenticated supervisor requires REDDB_SUPERVISOR_SHARED_SECRET".into());
+    }
+    Ok(())
 }
 
 /// Build the future that serves one bound transport for the node's lifetime.
@@ -1254,6 +1280,76 @@ fn apply_managed_cluster_default_timings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn b97_attach_unmanaged_supervisor(auth_enabled: bool) -> Result<RedDBGrpcServer, String> {
+        let mut options = RedDBOptions::in_memory();
+        options.auth.enabled = auth_enabled;
+        let auth_store = Arc::new(AuthStore::new(options.auth.clone()));
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let grpc = RedDBGrpcServer::with_options(
+            runtime.clone(),
+            GrpcServerOptions::default(),
+            auth_store,
+        );
+        attach_env_supervisor(grpc, &runtime, "127.0.0.1:55055", "", "")
+    }
+
+    #[test]
+    fn b97_auth_enabled_unmanaged_supervisor_without_secret_fails_startup() {
+        if crate::ran_with_test_env(&[
+            ("REDDB_SUPERVISOR_PEERS", "node-b=http://127.0.0.1:55056"),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", ""),
+            ("REDDB_TOPOLOGY", ""),
+            ("REDDB_CLUSTER_PEERS", ""),
+        ]) {
+            return;
+        }
+        let error = b97_attach_unmanaged_supervisor(true)
+            .err()
+            .expect("authenticated supervisor must fail closed");
+        assert!(error.contains("REDDB_SUPERVISOR_SHARED_SECRET"), "{error}");
+    }
+
+    #[test]
+    fn b97_auth_enabled_unmanaged_supervisor_with_secret_starts() {
+        if crate::ran_with_test_env(&[
+            ("REDDB_SUPERVISOR_PEERS", "node-b=http://127.0.0.1:55056"),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", "b97-test-secret"),
+            ("REDDB_TOPOLOGY", ""),
+            ("REDDB_CLUSTER_PEERS", ""),
+        ]) {
+            return;
+        }
+        assert!(b97_attach_unmanaged_supervisor(true).is_ok());
+    }
+
+    #[test]
+    fn b97_no_auth_unmanaged_supervisor_without_secret_starts() {
+        if crate::ran_with_test_env(&[
+            ("REDDB_SUPERVISOR_PEERS", "node-b=http://127.0.0.1:55056"),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", ""),
+            ("REDDB_TOPOLOGY", ""),
+            ("REDDB_CLUSTER_PEERS", ""),
+        ]) {
+            return;
+        }
+        assert!(b97_attach_unmanaged_supervisor(false).is_ok());
+    }
+
+    #[test]
+    fn b97_witness_secret_guard_preserves_explicit_no_auth() {
+        let config = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "witness-a",
+            "http://127.0.0.1:55055",
+            Vec::new(),
+            crate::replication::FailoverProfile::BALANCED,
+        );
+        assert!(require_supervisor_secret(true, &config).is_err());
+        assert!(require_supervisor_secret(false, &config).is_ok());
+        assert!(
+            require_supervisor_secret(true, &config.with_shared_secret("b97-test-secret")).is_ok()
+        );
+    }
 
     #[test]
     fn plaintext_listener_warnings_are_independent_of_parallel_tls() {
