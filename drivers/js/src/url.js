@@ -136,7 +136,7 @@ export function parseRedUrl(uri) {
  * accepted before `red://` existed. Returns the same `ParsedUri`
  * shape so downstream code is uniform.
  */
-export function parseLegacyUrl(uri) {
+export function parseLegacyUrl(uri, platform = process.platform) {
   if (uri === 'memory://' || uri === 'memory:') {
     return { kind: 'embedded', originalUri: uri }
   }
@@ -144,7 +144,10 @@ export function parseLegacyUrl(uri) {
     return { kind: 'embedded', path: 'tmp://', originalUri: uri }
   }
   if (uri.startsWith('file://')) {
-    const path = uri.slice('file://'.length)
+    let path = uri.slice('file://'.length)
+    // `file:///C:/x` is the standard form of `C:/x`. Elsewhere `/C:/x` is a
+    // valid absolute path, so only Windows drops the slash.
+    if (platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(path)) path = path.slice(1)
     if (!path) {
       throw new TypeError(`invalid file:// URI: missing path in '${uri}'`)
     }

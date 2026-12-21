@@ -243,6 +243,7 @@ other `QUERY_ERROR` propagates on the first attempt.
 | `memory://`                | Private RAM-backed database           |
 | `tmp://`                   | Private temporary `.rdb` removed on normal close |
 | `file:///absolute/path`    | Embedded engine, persisted to disk   |
+| `file:///C:/path`          | The same, for a Windows drive path   |
 
 Use `tmp://` for the temporary-file behavior previously used by `memory://`.
 Set `REDDB_MEMORY_BUDGET` to configure the engine's memory budget, for example `256MiB`.

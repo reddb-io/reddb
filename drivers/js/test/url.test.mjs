@@ -8,7 +8,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { parseUri } from '../src/url.js'
+import { parseLegacyUrl, parseUri } from '../src/url.js'
 import { uriToArgs } from '../src/index.js'
 
 test('memory and temporary URIs select distinct embedded modes', () => {
@@ -57,4 +57,31 @@ test('grpc:// and grpcs:// keep legacy host/port behaviour', () => {
 
 test('reds:// with empty host throws', () => {
   assert.throws(() => parseUri('reds://'))
+})
+
+test('file:///C:/ drops the slash before the drive letter on Windows only', () => {
+  for (const [uri, expected] of [
+    ['file:///C:/data/db.rdb', 'C:/data/db.rdb'],
+    ['file:///d:/data/db.rdb', 'd:/data/db.rdb'],
+    ['file:///C:\\data\\db.rdb', 'C:\\data\\db.rdb'],
+  ]) {
+    assert.equal(parseLegacyUrl(uri, 'win32').path, expected)
+    // `/C:/data` is an ordinary absolute path outside Windows.
+    assert.equal(parseLegacyUrl(uri, 'linux').path, uri.slice('file://'.length))
+  }
+})
+
+test('other file:// paths are unchanged on every platform', () => {
+  for (const uriPath of [
+    'C:/data/db.rdb',
+    'C:\\data\\db.rdb',
+    '/tmp/db.rdb',
+    '/C/db.rdb',
+    'server/share/db.rdb',
+    '//server/share/db.rdb',
+  ]) {
+    for (const platform of ['win32', 'linux', 'darwin']) {
+      assert.equal(parseLegacyUrl(`file://${uriPath}`, platform).path, uriPath)
+    }
+  }
 })
