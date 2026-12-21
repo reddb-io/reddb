@@ -37400,6 +37400,7 @@ mod tests {
     }
 
     fn with_scatter_order_cluster(
+        data_dir: Option<&std::path::Path>,
         run: impl FnOnce(
             Vec<RedDBRuntime>,
             Vec<Arc<LiveClusterCoordinator>>,
@@ -37412,14 +37413,7 @@ mod tests {
         };
         use crate::replication::FailoverProfile;
 
-        let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n0", "n1", "n2"];
-        let db_paths: Vec<PathBuf> = node_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| dir.path().join(format!("b104b_{id}_{i}.rdb")))
-            .collect();
-
         let cluster_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -37449,9 +37443,13 @@ mod tests {
             let mut sups = Vec::new();
             let mut servers = Vec::new();
             for (i, listener) in listeners.into_iter().enumerate() {
-                let rt =
-                    RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_paths[i]))
-                        .expect("open rt");
+                let rt = match data_dir {
+                    Some(dir) => RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                        dir.join(format!("{}.rdb", node_ids[i])),
+                    )),
+                    None => RedDBRuntime::in_memory(),
+                }
+                .expect("open scatter runtime");
                 rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                     .expect("disable cache");
                 let sup = SupervisorNode::new_data(
@@ -37591,7 +37589,8 @@ mod tests {
     fn b104b_distributed_order_by_hidden_sort_keys_and_desc_nulls_parity() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
-        with_scatter_order_cluster(|rts_bg, _| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        with_scatter_order_cluster(Some(dir.path()), |rts_bg, _| {
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 // Seed 36 rows with scrambled scores (and explicit NULLs on ids 34..=36)
@@ -39470,7 +39469,7 @@ mod tests {
     fn b122_3n_rf3_scatter_topk_pushdown_parity_and_leg_row_cap() {
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
-        with_scatter_order_cluster(|rts, coords| {
+        with_scatter_order_cluster(None, |rts, coords| {
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let exec = |node: usize, sql: &str| {
