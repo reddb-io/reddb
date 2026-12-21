@@ -1364,6 +1364,7 @@ impl RedDBRuntime {
                 "could not apply control_events.retention: {err}"
             );
         }
+        runtime.apply_execution_admission_reserve_config();
 
         // VCS ("Git for Data") — create the `red_*` metadata
         // collections on first boot. Idempotent: `get_or_create_collection`
@@ -2043,6 +2044,47 @@ impl RedDBRuntime {
         // Layer `red.config` over the environment-only settings the store
         // was built with.
         self.reload_login_settings();
+    }
+
+    /// Reload opt-in `B-84b` execution-admission analytics reserve settings from
+    /// `red.config` at boot (strictly default-OFF when unset or `0`).
+    pub(crate) fn apply_execution_admission_reserve_config(&self) {
+        use crate::transport::execution_admission::{
+            AnalyticsReservePolicy, ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY,
+            OLTP_RESERVED_SLOTS_CONFIG_KEY,
+        };
+        let store = self.inner.db.snapshot().store();
+        let parse_stored = |key: &str| -> usize {
+            match store.get_config(key) {
+                Some(val) => match AnalyticsReservePolicy::parse_config_value(key, &val) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "reddb::admission",
+                            "ignoring invalid persisted {key}: {err}"
+                        );
+                        0
+                    }
+                },
+                None => 0,
+            }
+        };
+        let policy = AnalyticsReservePolicy {
+            analytics_max_concurrency: parse_stored(ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY),
+            oltp_reserved_slots: parse_stored(OLTP_RESERVED_SLOTS_CONFIG_KEY),
+        };
+        if !policy.is_enabled() {
+            return;
+        }
+        if let Err(err) = self
+            .execution_admission()
+            .set_analytics_reserve_policy(policy)
+        {
+            tracing::warn!(
+                target: "reddb::admission",
+                "ignoring out-of-range persisted execution admission reserve policy: {err}"
+            );
+        }
     }
 
     fn persistent_credential_registry(

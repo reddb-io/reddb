@@ -1512,6 +1512,35 @@ impl RedDBRuntime {
                 } else {
                     None
                 };
+                let parsed_admission_reserve = if key
+                    == crate::transport::execution_admission::ANALYTICS_MAX_CONCURRENCY_CONFIG_KEY
+                {
+                    let val = crate::transport::execution_admission::AnalyticsReservePolicy::parse_config_value(key, value)
+                        .map_err(RedDBError::Query)?;
+                    let admission = self.execution_admission();
+                    let next = crate::transport::execution_admission::AnalyticsReservePolicy {
+                        analytics_max_concurrency: val,
+                        ..admission.analytics_reserve_policy()
+                    };
+                    next.validate_for_active_max(admission.active_max())
+                        .map_err(RedDBError::Query)?;
+                    Some((true, val))
+                } else if key
+                    == crate::transport::execution_admission::OLTP_RESERVED_SLOTS_CONFIG_KEY
+                {
+                    let val = crate::transport::execution_admission::AnalyticsReservePolicy::parse_config_value(key, value)
+                        .map_err(RedDBError::Query)?;
+                    let admission = self.execution_admission();
+                    let next = crate::transport::execution_admission::AnalyticsReservePolicy {
+                        oltp_reserved_slots: val,
+                        ..admission.analytics_reserve_policy()
+                    };
+                    next.validate_for_active_max(admission.active_max())
+                        .map_err(RedDBError::Query)?;
+                    Some((false, val))
+                } else {
+                    None
+                };
                 // The managed-config guardrail runs first: it owns the
                 // didactic error and the `config:write` control event for
                 // registry-managed keys. The generic capability gate below
@@ -1542,6 +1571,15 @@ impl RedDBRuntime {
                             store
                                 .set_live_durability(mode, window_ms)
                                 .map_err(RedDBError::from)?;
+                        }
+                        if let Some((is_analytics_max, val)) = parsed_admission_reserve {
+                            let admission = self.execution_admission();
+                            let applied = if is_analytics_max {
+                                admission.set_analytics_max_concurrency(val)
+                            } else {
+                                admission.set_oltp_reserved_slots(val)
+                            };
+                            applied.map_err(RedDBError::Query)?;
                         }
                         // Config changes can flip runtime behavior mid-session
                         // (auto_decrypt, auto_encrypt, etc.) — invalidate the
