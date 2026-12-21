@@ -685,7 +685,7 @@ impl StatelessRouterNode {
         read_only: bool,
         max_lag_ms: Option<u64>,
         allow_primary_fallback: bool,
-    ) -> Result<ClusterForwardReply, StatelessRouterError> {
+    ) -> Result<JsonValue, StatelessRouterError> {
         let commit_policy = commit_policy
             .map(|policy| {
                 crate::replication::CommitPolicy::parse_strict(policy)
@@ -786,7 +786,7 @@ impl StatelessRouterNode {
             };
 
             if reply.ok {
-                return Ok(reply);
+                return forward_reply_to_json(&reply);
             }
 
             if !reply.moved_json.is_empty() {
@@ -1075,26 +1075,26 @@ fn topology_reply_to_json(reply: &ClusterTopologyReply) -> JsonValue {
     })
 }
 
-fn forward_reply_to_json(reply: &ClusterForwardReply) -> JsonValue {
-    let rows: Vec<JsonValue> = if reply.rows_json.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_slice(&reply.rows_json).unwrap_or_default()
-    };
-    let columns: Vec<String> = rows
-        .first()
-        .and_then(JsonValue::as_object)
-        .map(|obj| obj.keys().cloned().collect())
-        .unwrap_or_default();
-    json!({
+// Match the coordinator's ForwardRows envelope. Use its column list even
+// when there are no rows, and never turn malformed replies into empty results.
+fn forward_reply_to_json(reply: &ClusterForwardReply) -> Result<JsonValue, StatelessRouterError> {
+    #[derive(Deserialize)]
+    struct ForwardRows {
+        columns: Vec<String>,
+        rows: Vec<serde_json::Map<String, JsonValue>>,
+    }
+    let data: ForwardRows = serde_json::from_slice(&reply.rows_json).map_err(|_| {
+        StatelessRouterError::Unavailable("invalid result from cluster peer".into())
+    })?;
+    Ok(json!({
         "ok": true,
         "statement": reply.statement_type,
         "affected": reply.affected,
         "affected_rows": reply.affected,
-        "columns": columns,
-        "rows": rows,
+        "columns": data.columns,
+        "rows": data.rows,
         "bookmark": if reply.bookmark.is_empty() { JsonValue::Null } else { JsonValue::String(reply.bookmark.clone()) },
-    })
+    }))
 }
 
 fn json_body(value: JsonValue) -> impl IntoResponse {
@@ -1273,7 +1273,7 @@ async fn http_query(
         )
         .await
     {
-        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Ok(reply) => (StatusCode::OK, json_body(reply)).into_response(),
         Err(err) => router_error_response(err),
     }
 }
@@ -1322,7 +1322,7 @@ async fn http_kv_get(
         )
         .await
     {
-        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Ok(reply) => (StatusCode::OK, json_body(reply)).into_response(),
         Err(err) => router_error_response(err),
     }
 }
@@ -1371,7 +1371,7 @@ async fn http_kv_put(
         )
         .await
     {
-        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Ok(reply) => (StatusCode::OK, json_body(reply)).into_response(),
         Err(err) => router_error_response(err),
     }
 }
@@ -1404,7 +1404,7 @@ async fn http_kv_delete(
         )
         .await
     {
-        Ok(reply) => (StatusCode::OK, json_body(forward_reply_to_json(&reply))).into_response(),
+        Ok(reply) => (StatusCode::OK, json_body(reply)).into_response(),
         Err(err) => router_error_response(err),
     }
 }
@@ -1628,8 +1628,7 @@ async fn handle_redwire_connection(
                     .await
                 {
                     Ok(reply) => {
-                        let body =
-                            serde_json::to_vec(&forward_reply_to_json(&reply)).unwrap_or_default();
+                        let body = serde_json::to_vec(&reply).map_err(|err| err.to_string())?;
                         Frame::new(MessageKind::Result, frame.correlation_id, body)
                     }
                     Err(StatelessRouterError::Moved(moved)) => {
@@ -1739,12 +1738,15 @@ mod tests {
                     ..Default::default()
                 }));
             }
-            let rows = serde_json::to_vec(&vec![json!({
-                "served_by": self.node_id,
-                "read_only": body.read_only,
-                "read_preference": body.read_preference,
-                "sql": body.sql,
-            })])
+            let rows = serde_json::to_vec(&json!({
+                "columns": ["served_by", "read_only", "read_preference", "sql"],
+                "rows": [{
+                    "served_by": self.node_id,
+                    "read_only": body.read_only,
+                    "read_preference": body.read_preference,
+                    "sql": body.sql,
+                }],
+            }))
             .unwrap();
             Ok(TonicResponse::new(ClusterForwardReply {
                 ok: true,
@@ -1885,6 +1887,29 @@ mod tests {
                 .await;
         });
         (addr, forwards)
+    }
+
+    #[test]
+    fn b118e_forwarded_results_preserve_columns_and_reject_broken_envelopes() {
+        let mut reply = ClusterForwardReply {
+            ok: true,
+            rows_json: br#"{"columns":["z","a"],"rows":[]}"#.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            forward_reply_to_json(&reply).unwrap()["columns"],
+            json!(["z", "a"])
+        );
+        reply.rows_json =
+            br#"{"columns":["probe"],"rows":[{"probe":1}],"unsigned":[[0,"probe"]]}"#.to_vec();
+        assert_eq!(
+            forward_reply_to_json(&reply).unwrap()["rows"][0]["probe"],
+            1
+        );
+        for bad in ["[]", "{}", "broken"] {
+            reply.rows_json = bad.as_bytes().to_vec();
+            assert!(forward_reply_to_json(&reply).is_err());
+        }
     }
 
     #[test]
@@ -2104,7 +2129,7 @@ mod tests {
             )
             .await
             .expect("rw forward");
-        assert!(rw_reply.ok);
+        assert_eq!(rw_reply["ok"], true);
         assert_eq!(owner_forwards.lock()[0].expected_range_id, 1);
         assert_eq!(owner_forwards.lock()[0].commit_policy, "quorum");
         assert_eq!(owner_forwards.lock().len(), 1);
@@ -2124,8 +2149,8 @@ mod tests {
             )
             .await
             .expect("ro forward to mirror");
-        assert!(ro_reply.ok);
-        let rows: Vec<JsonValue> = serde_json::from_slice(&ro_reply.rows_json).unwrap();
+        assert_eq!(ro_reply["ok"], true);
+        let rows = &ro_reply["rows"];
         assert_eq!(rows[0]["served_by"], "node-mirror");
         assert_eq!(rows[0]["read_only"], true);
         assert_eq!(rows[0]["read_preference"], "mirror_bounded");
