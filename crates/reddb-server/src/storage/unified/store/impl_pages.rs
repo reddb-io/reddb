@@ -11,6 +11,38 @@ pub(super) const CHECKPOINT_BATCH_ROWS: usize = 512;
 /// went. Shorter ones, such as the second pass of a flush, are not worth a line.
 pub(super) const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
 
+/// Keep starts visible at debug level even if shutdown stalls. Report slow
+/// phases at info level, including early returns from the collection loop.
+pub(super) struct CheckpointPhase<'a> {
+    phase: &'static str,
+    collection: &'a str,
+    start: std::time::Instant,
+}
+
+impl<'a> CheckpointPhase<'a> {
+    pub(super) fn start(phase: &'static str, collection: &'a str) -> Self {
+        tracing::debug!(phase, collection, "checkpoint phase started");
+        Self {
+            phase,
+            collection,
+            start: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for CheckpointPhase<'_> {
+    fn drop(&mut self) {
+        let elapsed_ms = self.start.elapsed().as_millis() as u64;
+        let phase = self.phase;
+        let collection = self.collection;
+        if elapsed_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
+            tracing::info!(phase, collection, elapsed_ms, "checkpoint phase ended");
+        } else {
+            tracing::debug!(phase, collection, elapsed_ms, "checkpoint phase ended");
+        }
+    }
+}
+
 #[path = "paced_primary.rs"]
 pub(super) mod paced_primary;
 use paced_primary::PreparedPrimary;
@@ -21,6 +53,16 @@ enum RepackScope<'a> {
     All,
     Collection(&'a str),
     HighPagesAtOrAbove(u32),
+}
+
+/// Only a sealed image of this exact generation can stand in for the manager.
+/// In particular a removal can leave both the root and resident revisions unchanged.
+fn clean_published_cut(
+    manager: &SegmentManager,
+    tree: &BTree,
+) -> Option<reddb_engine::storage::manager::CleanBackingCut> {
+    let cut = manager.clean_backing_cut()?;
+    (cut.sealed_primary_image()? == tree.sealed_primary_image()?).then_some(cut)
 }
 
 fn restore_published_tree(
@@ -296,6 +338,8 @@ pub(crate) fn last_checkpoint_lock_hold_ms() -> u64 {
 
 #[cfg(test)]
 thread_local! {
+    // Opt-in per-thread observation of raw backing copies and secondary builds.
+    pub(super) static REOPEN_WORK: std::cell::Cell<Option<(&'static str, u64, usize)>> = const { std::cell::Cell::new(None) };
     static CHECKPOINT_SERIALIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHECKPOINT_REPUBLISHED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     static CHECKPOINT_REPUBLISHED_COLLECTIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2929,8 +2973,18 @@ impl UnifiedStore {
                             && counters.is_none()
                             && self.config.resident_memory_bytes_max.is_none()
                             && btree.has_page_proofs();
+                        // A bounded reopen installs the verified tree as the manager's
+                        // immutable base. Record that cut now, before replay can add
+                        // resident changes. Never infer a baseline from an empty overlay.
+                        let clean_paged = format_version > STORE_VERSION_V11
+                            && shared_alias.is_none()
+                            && counters.is_some_and(|state| state.root_page == root_page)
+                            && btree.has_page_proofs()
+                            && manager.as_ref().is_some_and(|manager| {
+                                clean_published_cut(manager, &btree).is_some()
+                            });
                         self.btree_indices.write().insert(name.clone(), btree);
-                        if format_version == STORE_VERSION_V11 || hydrated {
+                        if format_version == STORE_VERSION_V11 || hydrated || clean_paged {
                             if let Some(manager) = &manager {
                                 self.checkpoint_versions.write().insert(
                                     name,
@@ -3557,8 +3611,10 @@ impl UnifiedStore {
             None
         };
         let prepared = prepared.or(auto_prepared.as_ref());
+        let timing = CheckpointPhase::start("publication_lock", "");
         let _vault_guard = self.vault_publication_lock.lock();
         self.volume_deltas.begin_checkpoint_phase_accum();
+        drop(timing);
         // Writers wait from here to the end. Each lap is one phase of that
         // wait, reported below when the whole of it was long enough to feel.
         let held = std::time::Instant::now();
@@ -3586,8 +3642,10 @@ impl UnifiedStore {
         };
         // Prevent unrelated allocations or frees from being attributed to
         // this checkpoint's ownership epoch.
+        let timing = CheckpointPhase::start("ownership_and_prewrite_wait", "");
         let ownership_guard = pager.lock_ownership_mutations();
         let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
+        drop(timing);
 
         struct InterruptedOwnership<'a> {
             pager: &'a Pager,
@@ -3620,10 +3678,12 @@ impl UnifiedStore {
             }
         }
 
+        let timing = CheckpointPhase::start("wal_sync", "");
         if let Some(commit) = &self.commit {
             commit.sync_pending().map_err(StoreError::Io)?;
             commit.force_sync().map_err(StoreError::Io)?;
         }
+        drop(timing);
 
         let mut adopted_prewrite: Option<(u64, std::collections::HashSet<u32>)> = None;
         let checkpoint = if let Some(commit) = &self.commit {
@@ -3655,11 +3715,13 @@ impl UnifiedStore {
                 || (0, Default::default(), 0),
                 |manager| manager.checkpoint_projection_state(),
             );
+        let timing = CheckpointPhase::start("visibility_and_tree_locks", "");
         let hidden_graph_ids = self
             .resident
             .snapshot_excluded_graph_ids(&pending_vault_versions, &excluded);
         let collections = self.resident.collections.read();
         let mut btree_indices = self.btree_indices.write();
+        drop(timing);
 
         // Collect collection names and their B-tree root pages
         let mut collection_roots: Vec<(String, u32)> = Vec::new();
@@ -3719,6 +3781,7 @@ impl UnifiedStore {
         let existing_keys = matches!(repack_scope, RepackScope::HighPagesAtOrAbove(_))
             .then(|| self.key_indices.read());
         for (name, manager) in ordered_collections {
+            let _timing = CheckpointPhase::start("collection", name);
             super::checkpoint_delta::take_declined();
             let repack = match repack_scope {
                 RepackScope::None => false,
@@ -3781,17 +3844,21 @@ impl UnifiedStore {
                     && !previous.has_unprojected_rows
                     && checkpoint_visibility_matches(previous, &version)
                 {
-                    version.primary_changes = previous.primary_changes.clone();
-                    version.deferred_rows = previous.deferred_rows.clone();
-                    if version.segments.is_empty() {
-                        if let Some(cut) = manager.clean_backing_cut() {
+                    // Revalidate under the publication fence. Physical GC removals
+                    // live in the backing, outside the segment revision journal.
+                    let backed = version.segments.is_empty() && manager.has_backing();
+                    let cut = backed.then(|| clean_published_cut(manager, tree)).flatten();
+                    if !backed || cut.is_some() {
+                        if let Some(cut) = cut {
                             unchanged_bases.insert(name.as_str(), cut);
                         }
+                        version.primary_changes = previous.primary_changes.clone();
+                        version.deferred_rows = previous.deferred_rows.clone();
+                        collection_roots.push((name.clone(), tree.root_page_id()));
+                        rebuilt_indices.insert(name.clone(), Arc::clone(tree));
+                        checkpoint_versions.insert(name.clone(), version);
+                        continue;
                     }
-                    collection_roots.push((name.clone(), tree.root_page_id()));
-                    rebuilt_indices.insert(name.clone(), Arc::clone(tree));
-                    checkpoint_versions.insert(name.clone(), version);
-                    continue;
                 }
             }
             if let Some(prepared_col) = prepared
@@ -4019,6 +4086,14 @@ impl UnifiedStore {
                 },
             )?;
             if let Some(count) = built_count {
+                #[cfg(test)]
+                REOPEN_WORK.with(|work| {
+                    if let Some((target, rows, builds)) =
+                        work.get().filter(|(target, _, _)| *target == name.as_str())
+                    {
+                        work.set(Some((target, rows + count, builds)));
+                    }
+                });
                 known_entity_counts.insert(name.clone(), count);
             }
             let replaced = btree_indices
@@ -4253,6 +4328,7 @@ impl UnifiedStore {
                 self.volume_deltas.note_off_lock_overflow_reclaimed(count);
             }
         }
+        let timing = CheckpointPhase::start("publish", "");
         self.publish_reclaimable_trees(
             pager,
             &mut meta_data,
@@ -4262,6 +4338,7 @@ impl UnifiedStore {
             &reservations,
             &known_entity_counts,
         )?;
+        drop(timing);
         let publication_ms = phase();
         #[cfg(test)]
         checkpoint_kill_point("published");
@@ -4309,9 +4386,11 @@ impl UnifiedStore {
             // crash between that publication and the cut. The next
             // checkpoint that publishes every collection cuts it.
             if truncate_wal && deferred_for_readers.is_empty() {
+                let timing = CheckpointPhase::start("wal_truncate", "");
                 commit
                     .truncate_through(boundary, runtime_snapshots_durable)
                     .map_err(StoreError::Io)?;
+                drop(timing);
             }
         }
         if deferred_for_readers.is_empty() {
@@ -4344,6 +4423,7 @@ impl UnifiedStore {
                     !version.has_unprojected_rows && version.publication_deferral.is_none()
                 }) {
                     if let Some(tree) = btree_indices.get(name) {
+                        let _timing = CheckpointPhase::start("install_backing", name);
                         let source = {
                             use reddb_engine::storage::collection_read::PagedCollection;
                             let keys = self.key_indices.read();
@@ -4551,6 +4631,247 @@ mod checkpoint_overlap;
 mod checkpoint_work_tests {
     use super::*;
     use reddb_file::PAGED_PAGE_SIZE as PAGE_SIZE;
+
+    const REOPEN_TABLE: &str = "reopen_items";
+    const REOPEN_INDEX: &str = "reopen_by_amount";
+
+    fn open_bounded(path: &Path) -> crate::RedDBRuntime {
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(path)
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_durability_mode(crate::api::DurabilityMode::Strict)
+                .with_auto_checkpoint(0),
+        )
+        .expect("open bounded database");
+        rt.stop_background_tasks_for_test();
+        rt
+    }
+
+    fn seed_reopen_table(path: &Path) {
+        let rt = open_bounded(path);
+        rt.execute_query("CREATE TABLE reopen_items (id BIGINT PRIMARY KEY, amount BIGINT)")
+            .unwrap();
+        rt.execute_query("CREATE INDEX reopen_by_amount ON reopen_items (amount) USING BTREE")
+            .unwrap();
+        for first in (0..10_000).step_by(500) {
+            let values = (first..first + 500)
+                .map(|n| format!("({n}, {n})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO reopen_items (id, amount) VALUES {values}"
+            ))
+            .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+    }
+
+    fn scrub_reopened(path: &Path) {
+        let report = crate::storage::compact::scrub_paged(path).unwrap();
+        assert!(
+            report.trees.findings.is_empty(),
+            "{:?}",
+            report.trees.findings
+        );
+        assert_eq!(report.unclassified_pages, 0);
+        assert!(report.assets_verified);
+    }
+
+    fn assert_reopen_rows(rt: &crate::RedDBRuntime, deleted: bool, amount_at_nine: i64) {
+        let rows = rt
+            .execute_query("SELECT id, amount FROM reopen_items ORDER BY id")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), if deleted { 9_999 } else { 10_000 });
+        let ids = (0i64..10_000).filter(|&id| !deleted || id != 7);
+        for (row, id) in rows.iter().zip(ids) {
+            let amount = if id == 9 { amount_at_nine } else { id };
+            assert_eq!(row.get("id"), Some(&Value::BigInt(id)));
+            assert_eq!(row.get("amount"), Some(&Value::BigInt(amount)));
+        }
+    }
+
+    #[test]
+    fn b124_clean_reopen_preserves_primary_and_secondary_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clean.rdb");
+        seed_reopen_table(&path);
+        let mut baseline = None;
+        for (read, flush) in [(false, false), (true, false), (false, true), (true, true)] {
+            let before = std::fs::metadata(&path).unwrap().len();
+            let rt = open_bounded(&path);
+            let store = rt.db().store();
+            assert_eq!(
+                store.format_version(),
+                reddb_file::native_store::STORE_VERSION_V14
+            );
+            let images = || {
+                let primary = store.btree_indices.read()[REOPEN_TABLE]
+                    .sealed_primary_image()
+                    .unwrap();
+                let secondary = store.key_indices.read()[REOPEN_TABLE].secondary[REOPEN_INDEX]
+                    .tree
+                    .sealed_primary_image()
+                    .unwrap();
+                (primary, secondary)
+            };
+            let expected = *baseline.get_or_insert_with(images);
+            assert_eq!(images(), expected);
+            REOPEN_WORK.with(|work| work.set(Some((REOPEN_TABLE, 0, 0))));
+            if read {
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .unwrap();
+                assert_reopen_rows(&rt, false, 9);
+            }
+            if flush {
+                rt.db().flush_local_only().unwrap();
+                assert_eq!(images(), expected);
+            }
+            assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+            assert_eq!(images(), expected);
+            assert_eq!(
+                REOPEN_WORK.with(|work| work.take()),
+                Some((REOPEN_TABLE, 0, 0))
+            );
+            drop(store);
+            drop(rt);
+            let after = std::fs::metadata(&path).unwrap().len();
+            assert!(
+                after < 2 * before,
+                "clean file grew from {before} to {after}"
+            );
+            scrub_reopened(&path);
+        }
+        let rt = open_bounded(&path);
+        assert_reopen_rows(&rt, false, 9);
+    }
+
+    #[test]
+    fn b124_reopen_preserves_rollback_delete_wal_replay_and_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dirty.rdb");
+        seed_reopen_table(&path);
+        let rt = open_bounded(&path);
+        rt.execute_query("BEGIN").unwrap();
+        rt.execute_query("DELETE FROM reopen_items WHERE id = 7")
+            .unwrap();
+        rt.execute_query("ROLLBACK").unwrap();
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(rt);
+        scrub_reopened(&path);
+
+        let rt = open_bounded(&path);
+        assert_reopen_rows(&rt, false, 9);
+        rt.execute_query("DELETE FROM reopen_items WHERE id = 7")
+            .unwrap();
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(rt);
+        scrub_reopened(&path);
+
+        let rt = open_bounded(&path);
+        assert_reopen_rows(&rt, true, 9);
+        rt.execute_query("UPDATE reopen_items SET amount = 41000 WHERE id = 9")
+            .unwrap();
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(rt);
+        scrub_reopened(&path);
+
+        let rt = open_bounded(&path);
+        assert_reopen_rows(&rt, true, 41_000);
+        rt.execute_query("UPDATE reopen_items SET amount = 42000 WHERE id = 9")
+            .unwrap();
+        assert!(rt.db().store().wal_bytes() > 0);
+        drop(rt); // Reopen without a checkpoint to exercise pending WAL replay.
+        let rt = open_bounded(&path);
+        assert_reopen_rows(&rt, true, 42_000);
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(rt);
+        scrub_reopened(&path);
+
+        let rt = open_bounded(&path);
+        assert_reopen_rows(&rt, true, 42_000);
+        rt.execute_query("UPDATE reopen_items SET amount = 43000 WHERE id = 9")
+            .unwrap();
+        rt.execute_query("VACUUM reopen_items").unwrap();
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(rt);
+        scrub_reopened(&path);
+        assert_reopen_rows(&open_bounded(&path), true, 43_000);
+    }
+
+    #[test]
+    fn b124_clean_reopen_still_allows_index_repair_and_repack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repair.rdb");
+        seed_reopen_table(&path);
+        let rt = open_bounded(&path);
+        let store = rt.db().store();
+        REOPEN_WORK.with(|work| work.set(Some((REOPEN_TABLE, 0, 0))));
+        store.rebuild_secondary_indices_on_next_checkpoint(REOPEN_TABLE, &[REOPEN_INDEX]);
+        rt.checkpoint().unwrap();
+        assert!(store.key_indices.read()[REOPEN_TABLE]
+            .secondary
+            .contains_key(REOPEN_INDEX));
+        assert!(REOPEN_WORK.with(|work| work.get().unwrap().2) > 0);
+        let original = store.btree_indices.read()[REOPEN_TABLE]
+            .sealed_primary_image()
+            .unwrap();
+        rt.execute_query("CREATE INDEX reopen_by_id ON reopen_items (id) USING BTREE")
+            .unwrap();
+        rt.checkpoint().unwrap();
+        assert!(store.key_indices.read()[REOPEN_TABLE]
+            .secondary
+            .contains_key("reopen_by_id"));
+        assert_eq!(
+            store.btree_indices.read()[REOPEN_TABLE].sealed_primary_image(),
+            Some(original)
+        );
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(store);
+        drop(rt);
+        scrub_reopened(&path);
+
+        let rt = open_bounded(&path);
+        let store = rt.db().store();
+        assert!(store.key_indices.read()[REOPEN_TABLE]
+            .secondary
+            .contains_key("reopen_by_id"));
+        assert_eq!(
+            store.btree_indices.read()[REOPEN_TABLE].sealed_primary_image(),
+            Some(original)
+        );
+        let indexes = rt.execute_query("SHOW INDEXES ON reopen_items").unwrap();
+        assert!(indexes
+            .result
+            .records
+            .iter()
+            .any(|row| { row.get("name") == Some(&Value::text("reopen_by_id")) }));
+        REOPEN_WORK.with(|work| work.set(Some((REOPEN_TABLE, 0, 0))));
+        store
+            .persist_checkpoint(
+                false,
+                None,
+                super::super::checkpoint_delta::ReaderDeferral::Never,
+                Some(REOPEN_TABLE),
+                &HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(REOPEN_WORK.with(|work| work.take().unwrap().1), 10_000);
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(store);
+        drop(rt);
+        scrub_reopened(&path);
+        let rt = open_bounded(&path);
+        assert_reopen_rows(&rt, false, 9);
+        let result = rt
+            .execute_query("SELECT id FROM reopen_items WHERE amount = 9")
+            .unwrap();
+        assert_eq!(result.result.records.len(), 1);
+        assert_eq!(result.result.records[0].get("id"), Some(&Value::BigInt(9)));
+    }
 
     struct SystemNameProjection;
 
