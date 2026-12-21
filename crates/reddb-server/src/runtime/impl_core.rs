@@ -1282,6 +1282,11 @@ impl RedDBRuntime {
                     });
                 };
                 super::rest_read_cache::authorized(self, table_with_rls, query, |table_with_rls| {
+                    let _dedupe_scope = super::query_exec::dashboard_dedupe::enter_runtime_scope(
+                        self,
+                        &table_with_rls.table,
+                        query,
+                    );
                     Ok(RuntimeQueryResult {
                         query: query.to_string(),
                         mode,
@@ -1541,6 +1546,17 @@ impl RedDBRuntime {
                 } else {
                     None
                 };
+                let parsed_dashboard_dedupe_mode = if key
+                    == super::query_exec::dashboard_dedupe::DASHBOARD_DEDUPE_MODE_CONFIG_KEY
+                {
+                    let mode = super::query_exec::dashboard_dedupe::DashboardDedupeMode::parse_config_value(
+                        key, value,
+                    )
+                    .map_err(RedDBError::Query)?;
+                    Some(mode)
+                } else {
+                    None
+                };
                 // The managed-config guardrail runs first: it owns the
                 // didactic error and the `config:write` control event for
                 // registry-managed keys. The generic capability gate below
@@ -1580,6 +1596,12 @@ impl RedDBRuntime {
                                 admission.set_oltp_reserved_slots(val)
                             };
                             applied.map_err(RedDBError::Query)?;
+                        }
+                        if let Some(dedupe_mode) = parsed_dashboard_dedupe_mode {
+                            let coord =
+                                super::query_exec::dashboard_dedupe::coordinator_for_store(&store);
+                            coord.set_mode(dedupe_mode);
+                            self.execution_admission().attach_dashboard_dedupe(coord);
                         }
                         // Config changes can flip runtime behavior mid-session
                         // (auto_decrypt, auto_encrypt, etc.) — invalidate the
@@ -4034,6 +4056,12 @@ impl RedDBRuntime {
                     table_with_rls,
                     query_str,
                     |table_with_rls| {
+                        let _dedupe_scope =
+                            super::query_exec::dashboard_dedupe::enter_runtime_scope(
+                                self,
+                                &table_with_rls.table,
+                                query_str,
+                            );
                         Ok(RuntimeQueryResult {
                             query: query_str.to_string(),
                             mode,
