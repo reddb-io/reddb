@@ -245,6 +245,20 @@ impl<'a> KvAtomicOps<'a> {
         )
     }
 
+    /// Capture store WAL actions inside an explicit transaction when the
+    /// caller has not already opened a deferred WAL capture scope (e.g.
+    /// `execute_kv_command`, `try_fast_kv_command`, or direct REST/gRPC/MCP
+    /// `KvAtomicOps` calls). Autocommit writes run untouched (`B-83`).
+    fn with_kv_txn_wal_capture<T>(&self, f: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
+        if self.runtime.current_xid().is_some()
+            && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+        {
+            self.runtime.with_deferred_store_wal_if_transaction(f)
+        } else {
+            f()
+        }
+    }
+
     fn set_with_tags_and_metadata_for_model(
         &self,
         model: crate::catalog::CollectionModel,
@@ -276,8 +290,9 @@ impl<'a> KvAtomicOps<'a> {
         let _rmw_guard = rmw_lock.lock();
         let vault_store = self.runtime.inner.db.snapshot().store();
         let versioned = self.is_versioned_collection(model, collection)?;
+        let in_txn = self.runtime.current_xid().is_some();
         let _vault_guard =
-            (vault_model || versioned).then(|| vault_store.vault_publication_lock.lock());
+            (vault_model || versioned || in_txn).then(|| vault_store.vault_publication_lock.lock());
         let _snapshot_guard = if vault_model {
             Some(super::execution_context::CurrentSnapshotGuard::install(
                 self.runtime.vault_write_snapshot()?,
@@ -286,16 +301,23 @@ impl<'a> KvAtomicOps<'a> {
             None
         };
 
-        self.set_with_tags_and_metadata_unlocked(
-            model,
-            collection,
-            key,
-            value,
-            ttl_ms,
-            tags,
-            if_not_exists,
-            metadata,
-        )
+        let run = || {
+            self.set_with_tags_and_metadata_unlocked(
+                model,
+                collection,
+                key,
+                value,
+                ttl_ms,
+                tags,
+                if_not_exists,
+                metadata,
+            )
+        };
+        if vault_model {
+            run()
+        } else {
+            self.with_kv_txn_wal_capture(run)
+        }
     }
 
     /// Caller holds the key's RMW lock and, for versioned writes, the publication fence.
@@ -355,15 +377,16 @@ impl<'a> KvAtomicOps<'a> {
         };
         let after = Some(reddb_types::Value::to_json(&value));
 
-        // Versioned KV retains MVCC history: the prior visible version is
-        // tombstoned (set_xmax) *after* the new version is created, so both
-        // coexist physically — exactly like a table-row update. Non-versioned
-        // KV publishes the replacement and TTL in one durable WAL batch.
-        // Capture the prior *visible* version (if any) before the write so we
-        // can tombstone it. On a re-PUT after a delete (`was_present` false)
-        // there is no visible prior, but earlier versions still exist
-        // physically — see the xmin restamp below.
-        let prior_versioned_entity = if versioned && was_present {
+        // Versioned KV — and ANY explicit transaction (`B-83`) — retains MVCC
+        // history for the active write: the prior visible version is tombstoned
+        // (`set_xmax`) *after* the new version is created so both coexist
+        // physically until COMMIT/VACUUM, and ROLLBACK / ROLLBACK TO SAVEPOINT
+        // restores the prior committed version (and its exact TTL metadata)
+        // without ever destroying it prematurely. Autocommit non-versioned KV
+        // continues to use the single-WAL-batch atomic replacement fast path.
+        let in_txn = self.runtime.current_xid().is_some();
+        let mvcc_versioned = versioned || in_txn;
+        let prior_versioned_entity = if mvcc_versioned && was_present {
             self.get_entity(model, collection, key)?
         } else {
             None
@@ -372,7 +395,7 @@ impl<'a> KvAtomicOps<'a> {
         let previous = atomic
             .then(|| existing.as_ref().map(|(_, id)| *id))
             .flatten();
-        if was_present && !versioned && !atomic {
+        if was_present && !mvcc_versioned && !atomic {
             self.delete_unlocked(model, collection, key)?;
         }
 
@@ -389,7 +412,7 @@ impl<'a> KvAtomicOps<'a> {
             value,
             metadata,
         };
-        let (output_id, output_entity) = if versioned {
+        let (output_id, output_entity) = if mvcc_versioned {
             let output = super::kv_write::create(self.runtime, create_input, previous)?;
             (output.id, output.entity)
         } else {
@@ -397,17 +420,12 @@ impl<'a> KvAtomicOps<'a> {
             (id, None)
         };
 
-        // Every versioned PUT stamps the new version's xmin from ONE monotonic
-        // xid (begin()/commit() or the active tx xid) — NOT the autocommit
-        // pool, whose batched reservation is not monotonic against commit
-        // root_xids and would let AS OF resolve the wrong version. The prior
-        // visible version (if any) is tombstoned with that SAME xid, so
-        // old.xmax == new.xmin and exactly one version is visible to any
-        // snapshot (mirrors `apply_loaded_sql_update_row_core`). Restamping
-        // unconditionally also fixes the re-PUT-after-delete case, where no
-        // visible prior exists but the pool xmin would still scramble ordering
-        // against existing tombstoned versions.
-        if versioned {
+        // Stamp the new version's `xmin` from ONE monotonic xid (the active tx
+        // or savepoint sub-xid, or a committed monotonic xid for versioned
+        // autocommit) and tombstone the prior visible version with that SAME
+        // xid so `old.xmax == new.xmin` and exactly one version is visible to
+        // any snapshot.
+        if mvcc_versioned {
             let version_xid = match self.runtime.current_xid() {
                 Some(xid) => xid,
                 None => {
@@ -424,20 +442,11 @@ impl<'a> KvAtomicOps<'a> {
                 self.restamp_xmin(collection, new_entity, version_xid)?;
             }
             if let Some(prior) = prior_versioned_entity {
-                // First-committer-wins (ADR 0014): inside an explicit
-                // transaction, defer the prior version's tombstone to the
-                // commit-time conflict check by recording it as a pending
-                // versioned update — exactly like a table-row versioned
-                // UPDATE (`persist_applied_entity_mutations`). The check
-                // rejects this txn's COMMIT if the prior version was
-                // already tombstoned by a concurrent committed writer.
-                // Autocommit (`current_xid()` is None) commits eagerly and
-                // records nothing, matching the table path.
                 let epoch = self.runtime.vcs_writer_epoch(collection)?;
                 let previous_xmax = epoch.map_or(prior.xmax, |epoch| prior.branch_xmax(epoch));
                 let old_id = prior.id;
                 self.tombstone_version(collection, prior, version_xid)?;
-                if self.runtime.current_xid().is_some() {
+                if in_txn {
                     self.runtime.record_pending_versioned_update(
                         crate::runtime::impl_core::current_connection_id(),
                         collection,
@@ -518,7 +527,9 @@ impl<'a> KvAtomicOps<'a> {
         let _guard = lock.as_ref().map(|lock| lock.lock());
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
-        let _publication = versioned.then(|| history_store.vault_publication_lock.lock());
+        let in_txn = self.runtime.current_xid().is_some();
+        let _publication =
+            (versioned || in_txn).then(|| history_store.vault_publication_lock.lock());
         if model == CollectionModel::KV {
             self.runtime
                 .check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, collection)?;
@@ -534,7 +545,11 @@ impl<'a> KvAtomicOps<'a> {
                 return Ok(false);
             }
         }
-        self.delete_unlocked(model, collection, key)
+        if model == CollectionModel::VAULT {
+            self.delete_unlocked(model, collection, key)
+        } else {
+            self.with_kv_txn_wal_capture(|| self.delete_unlocked(model, collection, key))
+        }
     }
 
     fn delete_unlocked(
@@ -555,10 +570,12 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(existed);
         }
 
-        // Versioned KV deletes tombstone the prior visible version
-        // (set_xmax) instead of reclaiming it physically, so history and
-        // time-travel reads survive — VACUUM reclaims the version later.
-        if self.is_versioned_collection(model, collection)? {
+        // Versioned KV — and ANY explicit transaction (`B-83`) — tombstones the
+        // prior visible version (`set_xmax`) instead of physically deleting it,
+        // so concurrent snapshots stay isolated and ROLLBACK / ROLLBACK TO
+        // SAVEPOINT restores the original row and TTL intact.
+        let in_txn = self.runtime.current_xid().is_some();
+        if self.is_versioned_collection(model, collection)? || in_txn {
             let Some(entity) = self.get_entity(model, collection, key)? else {
                 return Ok(false);
             };
@@ -570,18 +587,10 @@ impl<'a> KvAtomicOps<'a> {
                 mgr.commit(xid);
                 xid
             });
-            // First-committer-wins (ADR 0014): inside an explicit
-            // transaction, defer this tombstone to the commit-time
-            // conflict check by recording it as a pending tombstone —
-            // exactly like a table-row DELETE (`delete_entities_batch`).
-            // The check rejects this txn's COMMIT if the version was
-            // already tombstoned by a concurrent committed writer.
-            // Autocommit (`current_xid()` is None) commits eagerly and
-            // records nothing, matching the table path.
             let epoch = self.runtime.vcs_writer_epoch(collection)?;
             let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
             self.tombstone_version(collection, entity, xid)?;
-            if self.runtime.current_xid().is_some() {
+            if in_txn {
                 self.runtime.record_pending_tombstone(
                     crate::runtime::impl_core::current_connection_id(),
                     collection,
@@ -821,7 +830,9 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<i64> {
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
-        let _publication = versioned.then(|| history_store.vault_publication_lock.lock());
+        let in_txn = self.runtime.current_xid().is_some();
+        let _publication =
+            (versioned || in_txn).then(|| history_store.vault_publication_lock.lock());
         self.ensure_kv_collection(collection)?;
         let existing = self.runtime.get_kv(collection, key)?;
         let current: i64 = match existing.as_ref() {
@@ -856,6 +867,7 @@ impl<'a> KvAtomicOps<'a> {
                 .mode
                 .is_persistent()
                 && !versioned
+                && !in_txn
                 && !history_store
                     .get_collection(collection)
                     .is_some_and(|manager| manager.has_backing())
@@ -872,17 +884,19 @@ impl<'a> KvAtomicOps<'a> {
             }
         };
 
-        if versioned {
-            self.set_with_tags_and_metadata_unlocked(
-                model,
-                collection,
-                key,
-                Value::Integer(next),
-                ttl_ms,
-                &carried_tags,
-                false,
-                Vec::new(),
-            )?;
+        if versioned || in_txn {
+            self.with_kv_txn_wal_capture(|| {
+                self.set_with_tags_and_metadata_unlocked(
+                    model,
+                    collection,
+                    key,
+                    Value::Integer(next),
+                    ttl_ms,
+                    &carried_tags,
+                    false,
+                    Vec::new(),
+                )
+            })?;
             self.runtime.inner.kv_stats.incr_incrs();
             return Ok(next);
         }
@@ -1113,7 +1127,9 @@ impl<'a> KvAtomicOps<'a> {
         let _rmw_guard = rmw_lock.lock();
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
-        let _publication = versioned.then(|| history_store.vault_publication_lock.lock());
+        let in_txn = self.runtime.current_xid().is_some();
+        let _publication =
+            (versioned || in_txn).then(|| history_store.vault_publication_lock.lock());
         self.ensure_kv_collection(collection)?;
         let existing = self.runtime.get_kv(collection, key)?;
         let current = existing.as_ref().map(|(v, _)| v.clone());
@@ -1140,17 +1156,19 @@ impl<'a> KvAtomicOps<'a> {
             None
         };
 
-        if versioned {
-            self.set_with_tags_and_metadata_unlocked(
-                model,
-                collection,
-                key,
-                new_value,
-                ttl_ms.or(carried_ttl_ms),
-                &carried_tags,
-                false,
-                Vec::new(),
-            )?;
+        if versioned || in_txn {
+            self.with_kv_txn_wal_capture(|| {
+                self.set_with_tags_and_metadata_unlocked(
+                    model,
+                    collection,
+                    key,
+                    new_value,
+                    ttl_ms.or(carried_ttl_ms),
+                    &carried_tags,
+                    false,
+                    Vec::new(),
+                )
+            })?;
             self.runtime.inner.kv_stats.incr_cas_success();
             return Ok((true, current));
         }
@@ -1266,8 +1284,9 @@ impl<'a> KvAtomicOps<'a> {
         }
 
         let mut removed = 0usize;
+        let in_txn = self.runtime.current_xid().is_some();
         for (key, id) in entries {
-            if versioned {
+            if versioned || in_txn {
                 if self.delete(CollectionModel::KV, collection, &key)? {
                     removed += 1;
                 }
@@ -1317,6 +1336,12 @@ impl<'a> KvAtomicOps<'a> {
         reject_red_config_kv(collection)?;
         let store = self.runtime.inner.db.snapshot().store();
         if !self.is_versioned_collection(CollectionModel::KV, collection)?
+            && self.runtime.current_xid().is_none()
+            && !self
+                .runtime
+                .inner
+                .transaction_state
+                .has_active_transactions()
             && !store
                 .get_collection(collection)
                 .is_some_and(|manager| manager.has_backing())
@@ -1453,9 +1478,15 @@ impl<'a> KvAtomicOps<'a> {
         // BEFORE visible `LIMIT`/`OFFSET` pagination via bounded lexicographic
         // refill (`B-67`), so expired keys never hide subsequent live keys and
         // never resurrect older unexpired versions.
-        let versioned =
+        let _versioned =
             self.is_versioned_collection(crate::catalog::CollectionModel::KV, collection)?;
-        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+        let (snapshot, _retention) =
+            if let Some(snapshot) = crate::runtime::impl_core::capture_current_snapshot() {
+                (snapshot, None)
+            } else {
+                let (snapshot, retention) = self.runtime.native_read_snapshot()?;
+                (snapshot, Some(retention))
+            };
         let has_scheduled_expiry = !manager.metadata_expiry_projection_ready()
             || manager.scheduled_metadata_expiry_count() > 0;
         let now_ms = current_unix_ms_u64();
@@ -1468,7 +1499,7 @@ impl<'a> KvAtomicOps<'a> {
             let mut entries: std::collections::BTreeMap<String, crate::storage::UnifiedEntity> =
                 std::collections::BTreeMap::new();
             super::function_budget::try_scan(
-                |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+                |visit| manager.try_scan_for_each(Some(&snapshot), usize::MAX, visit),
                 |entity| {
                     let Some(reddb_types::Value::Text(key)) =
                         entity.data.as_row().and_then(|row| row.get_field("key"))
@@ -1489,10 +1520,9 @@ impl<'a> KvAtomicOps<'a> {
                         return true;
                     }
                     let should_replace = match entries.get(key.as_ref()) {
-                        Some(existing) if versioned => {
+                        Some(existing) => {
                             (entity.xmin, entity.id.raw()) >= (existing.xmin, existing.id.raw())
                         }
-                        Some(existing) => entity.id.raw() >= existing.id.raw(),
                         None => true,
                     };
                     if should_replace {
@@ -1535,7 +1565,7 @@ impl<'a> KvAtomicOps<'a> {
             let mut budget_error: Option<RedDBError> = None;
 
             manager
-                .try_scan_for_each_with_metadata(snapshot.as_ref(), |entity, metadata| {
+                .try_scan_for_each_with_metadata(Some(&snapshot), |entity, metadata| {
                     if budget_active {
                         if let Err(err) = super::function_budget::charge(1) {
                             budget_error = Some(err);
@@ -1569,10 +1599,9 @@ impl<'a> KvAtomicOps<'a> {
                         return true;
                     }
                     let should_replace = match candidates.get(key.as_ref()) {
-                        Some((existing, _)) if versioned => {
+                        Some((existing, _)) => {
                             (entity.xmin, entity.id.raw()) >= (existing.xmin, existing.id.raw())
                         }
-                        Some((existing, _)) => entity.id.raw() >= existing.id.raw(),
                         None => true,
                     };
                     if should_replace {
@@ -3457,11 +3486,14 @@ impl RedDBRuntime {
                 record.set("kind", Value::text(keyed_model_name(*model).to_string()));
                 record.set("tenant", Value::Null);
                 record.set("key", Value::text(key.clone()));
+                let has_entry = entry.is_some();
                 record.set(
                     "value",
                     entry.and_then(|entry| entry.value).unwrap_or(Value::Null),
                 );
-                let tags = if *model == CollectionModel::KV {
+                let tags = if !has_entry {
+                    Vec::new()
+                } else if *model == CollectionModel::KV {
                     ops.try_tags_for_key(collection, key)?
                 } else {
                     ops.tags_for_key(collection, key)
@@ -4716,10 +4748,18 @@ mod tests {
             let after_payloads =
                 crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after).expect("after wal");
             // Single-barrier V3 embedded WAL publishes value, metadata, and
-            // replacement deletion atomically under ONE durability barrier with
-            // zero superblock rewrite.
+            // replacement deletion atomically inside ONE `RDBETXB1` transaction
+            // envelope under ONE durability barrier with zero superblock rewrite.
             assert_eq!(after_fsyncs, before_fsyncs + 1);
-            assert_eq!(after_payloads.len(), before_payloads.len() + 3);
+            assert_eq!(after_payloads.len(), before_payloads.len() + 1);
+            let envelope = after_payloads.last().expect("replacement envelope");
+            assert!(reddb_file::is_store_wal_tx_batch_envelope(envelope));
+            assert_eq!(
+                reddb_file::decode_store_wal_tx_batch_slices(envelope)
+                    .expect("decode envelope")
+                    .len(),
+                3
+            );
             assert_eq!(
                 after.selected_superblock.generation,
                 before.selected_superblock.generation
@@ -6537,17 +6577,673 @@ mod tests {
             "legacy _ttl_ms-only row without _expires_at must still expire on KV LIST"
         );
     }
+
+    fn b83_kv_get_value(runtime: &RedDBRuntime, collection: &str, key: &str) -> Value {
+        let res = runtime
+            .execute_query(&format!("KV GET {collection}.{key}"))
+            .expect("kv get");
+        res.result.records[0]
+            .get("value")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn b83_kv_list_pairs(runtime: &RedDBRuntime, collection: &str) -> Vec<(String, Value)> {
+        let res = runtime
+            .execute_query(&format!("KV LIST {collection}"))
+            .expect("kv list");
+        let mut pairs: Vec<(String, Value)> = res
+            .result
+            .records
+            .iter()
+            .map(|r| {
+                let k = match r.get("key") {
+                    Some(Value::Text(s)) => s.to_string(),
+                    other => panic!("expected text key in KV LIST, got {other:?}"),
+                };
+                let v = r.get("value").cloned().unwrap_or(Value::Null);
+                (k, v)
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
+    }
+
+    fn b83_sql_select_pairs(runtime: &RedDBRuntime, collection: &str) -> Vec<(String, Value)> {
+        let res = runtime
+            .execute_query(&format!("SELECT key, value FROM {collection} ORDER BY key"))
+            .expect("sql select kv");
+        res.result
+            .records
+            .iter()
+            .map(|r| {
+                let k = match r.get("key") {
+                    Some(Value::Text(s)) => s.to_string(),
+                    other => panic!("expected text key in SELECT, got {other:?}"),
+                };
+                let v = r.get("value").cloned().unwrap_or(Value::Null);
+                (k, v)
+            })
+            .collect()
+    }
+
+    fn b83_kv_expires_at_ms(runtime: &RedDBRuntime, collection: &str, key: &str) -> Option<u64> {
+        let (_, id) = runtime.get_kv(collection, key).expect("get_kv")?;
+        let meta = runtime
+            .db()
+            .store()
+            .try_get_metadata(collection, id, usize::MAX)
+            .expect("try_get_metadata")?;
+        match meta.get("_expires_at") {
+            Some(crate::storage::unified::MetadataValue::Timestamp(ms)) => Some(*ms),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn b83_mixed_sql_and_kv_rollback_restores_old_key_and_survives_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = crate::RedDBOptions::persistent(dir.path().join("b83_mixed.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+
+        let orig_expires_at = {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            rt.execute_query("CREATE TABLE tx_control (id INT PRIMARY KEY)")
+                .expect("create table");
+            rt.execute_query("CREATE KV scratch").expect("create kv");
+            rt.execute_query("KV PUT scratch.old_key = 'before' EXPIRE 600 s TAGS ['orig']")
+                .expect("seed old_key");
+            let orig_exp =
+                b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("old_key has _expires_at");
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "old_key"),
+                Value::text("before")
+            );
+
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("INSERT INTO tx_control (id) VALUES (101)")
+                .expect("insert sql");
+            rt.execute_query("KV PUT scratch.new_key = 'temp' TAGS ['temp_tag']")
+                .expect("put new_key");
+            rt.execute_query("KV PUT scratch.old_key = 'changed' EXPIRE 3600 s TAGS ['mut_tag']")
+                .expect("overwrite old_key");
+
+            // Read-your-writes inside open txn must agree across SQL, KV GET, KV LIST, SELECT.
+            assert_eq!(
+                rt.execute_query("SELECT id FROM tx_control WHERE id = 101")
+                    .expect("sql in tx")
+                    .result
+                    .records
+                    .len(),
+                1
+            );
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "new_key"),
+                Value::text("temp")
+            );
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "old_key"),
+                Value::text("changed")
+            );
+            let expected_in_tx = vec![
+                ("new_key".to_string(), Value::text("temp")),
+                ("old_key".to_string(), Value::text("changed")),
+            ];
+            assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_in_tx);
+            assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_in_tx);
+
+            rt.execute_query("ROLLBACK").expect("rollback");
+
+            // Immediately after ROLLBACK: SQL row 101 gone, new_key Null, old_key restored with exact TTL & tags.
+            assert_eq!(
+                rt.execute_query("SELECT id FROM tx_control WHERE id = 101")
+                    .expect("sql after rollback")
+                    .result
+                    .records
+                    .len(),
+                0
+            );
+            assert_eq!(b83_kv_get_value(&rt, "scratch", "new_key"), Value::Null);
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "old_key"),
+                Value::text("before")
+            );
+            let expected_after = vec![("old_key".to_string(), Value::text("before"))];
+            assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_after);
+            assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
+            assert_eq!(
+                b83_kv_expires_at_ms(&rt, "scratch", "old_key"),
+                Some(orig_exp),
+                "rollback must preserve exact original _expires_at ms deadline"
+            );
+            let ops = super::KvAtomicOps::new(&rt);
+            assert_eq!(
+                ops.try_tags_for_key("scratch", "old_key").expect("tags"),
+                vec!["orig".to_string()]
+            );
+            orig_exp
+        };
+
+        // Close + reopen: previously committed old_key & exact TTL must survive; new_key & SQL 101 stay absent!
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(
+            reopened
+                .execute_query("SELECT id FROM tx_control WHERE id = 101")
+                .expect("sql reopened")
+                .result
+                .records
+                .len(),
+            0
+        );
+        assert_eq!(
+            b83_kv_get_value(&reopened, "scratch", "new_key"),
+            Value::Null
+        );
+        assert_eq!(
+            b83_kv_get_value(&reopened, "scratch", "old_key"),
+            Value::text("before")
+        );
+        let expected_reopened = vec![("old_key".to_string(), Value::text("before"))];
+        assert_eq!(b83_kv_list_pairs(&reopened, "scratch"), expected_reopened);
+        assert_eq!(
+            b83_sql_select_pairs(&reopened, "scratch"),
+            expected_reopened
+        );
+        assert_eq!(
+            b83_kv_expires_at_ms(&reopened, "scratch", "old_key"),
+            Some(orig_expires_at)
+        );
+    }
+
+    #[test]
+    fn b83_kv_only_put_del_incr_cas_ttl_savepoint_and_batch_insert_rollback_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Sub-cases 1-5: PUT, DEL, INCR, CAS, and 3600s TTL overwrite rolled back on isolated persistent `.rdb`s.
+        for (label, tx_stmt) in [
+            ("put", "KV PUT scratch.old_key = 17"),
+            ("del", "KV DELETE scratch.old_key"),
+            ("incr", "KV INCR scratch.old_key BY 7"),
+            ("cas", "KV CAS scratch.old_key EXPECT 10 SET 17"),
+            ("ttl_overwrite", "KV PUT scratch.old_key = 17 EXPIRE 3600 s"),
+        ] {
+            let options =
+                crate::RedDBOptions::persistent(dir.path().join(format!("b83_{label}.rdb")))
+                    .with_memory_budget(128 * 1024 * 1024);
+            let orig_exp = {
+                let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+                rt.execute_query("CREATE KV scratch").expect("create kv");
+                rt.execute_query("KV PUT scratch.old_key = 10 EXPIRE 600 s")
+                    .expect("seed 10");
+                let exp = b83_kv_expires_at_ms(&rt, "scratch", "old_key").expect("orig exp");
+                rt.execute_query("BEGIN").expect("begin");
+                rt.execute_query(tx_stmt).expect(label);
+                rt.execute_query("ROLLBACK").expect("rollback");
+                assert_eq!(
+                    b83_kv_get_value(&rt, "scratch", "old_key"),
+                    Value::Integer(10),
+                    "{label}: KV GET after ROLLBACK"
+                );
+                assert_eq!(
+                    b83_kv_list_pairs(&rt, "scratch"),
+                    vec![("old_key".to_string(), Value::Integer(10))],
+                    "{label}: KV LIST after ROLLBACK"
+                );
+                assert_eq!(
+                    b83_sql_select_pairs(&rt, "scratch"),
+                    vec![("old_key".to_string(), Value::Integer(10))],
+                    "{label}: SELECT after ROLLBACK"
+                );
+                assert_eq!(
+                    b83_kv_expires_at_ms(&rt, "scratch", "old_key"),
+                    Some(exp),
+                    "{label}: exact TTL after ROLLBACK"
+                );
+                exp
+            };
+            let reopened = RedDBRuntime::with_options(options).expect("reopen");
+            assert_eq!(
+                b83_kv_get_value(&reopened, "scratch", "old_key"),
+                Value::Integer(10),
+                "{label}: KV GET after reopen"
+            );
+            assert_eq!(
+                b83_kv_list_pairs(&reopened, "scratch"),
+                vec![("old_key".to_string(), Value::Integer(10))],
+                "{label}: KV LIST after reopen"
+            );
+            assert_eq!(
+                b83_sql_select_pairs(&reopened, "scratch"),
+                vec![("old_key".to_string(), Value::Integer(10))],
+                "{label}: SELECT after reopen"
+            );
+            assert_eq!(
+                b83_kv_expires_at_ms(&reopened, "scratch", "old_key"),
+                Some(orig_exp),
+                "{label}: exact TTL after reopen"
+            );
+        }
+
+        // Sub-case 6: SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT preserves pre-savepoint new_key=33
+        // while restoring post-savepoint overwritten old_key=10 and deleted del_key=55 across reopen!
+        let sp_opts = crate::RedDBOptions::persistent(dir.path().join("b83_savepoint.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+        {
+            let rt = RedDBRuntime::with_options(sp_opts.clone()).expect("open sp");
+            rt.execute_query("CREATE KV scratch").expect("create kv");
+            rt.execute_query("KV PUT scratch.old_key = 10")
+                .expect("seed old");
+            rt.execute_query("KV PUT scratch.del_key = 55")
+                .expect("seed del");
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("KV PUT scratch.new_key = 33")
+                .expect("pre-savepoint put");
+            rt.execute_query("SAVEPOINT here").expect("savepoint");
+            rt.execute_query("KV PUT scratch.old_key = 17")
+                .expect("post-savepoint overwrite");
+            rt.execute_query("KV DELETE scratch.del_key")
+                .expect("post-savepoint del");
+            rt.execute_query("KV PUT scratch.aborted_sp_key = 99")
+                .expect("post-savepoint new");
+            rt.execute_query("ROLLBACK TO SAVEPOINT here")
+                .expect("rollback to savepoint");
+            rt.execute_query("COMMIT").expect("commit");
+            let expected = vec![
+                ("del_key".to_string(), Value::Integer(55)),
+                ("new_key".to_string(), Value::Integer(33)),
+                ("old_key".to_string(), Value::Integer(10)),
+            ];
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "old_key"),
+                Value::Integer(10)
+            );
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "del_key"),
+                Value::Integer(55)
+            );
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "new_key"),
+                Value::Integer(33)
+            );
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "aborted_sp_key"),
+                Value::Null
+            );
+            assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected);
+            assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected);
+        }
+        let sp_reopened = RedDBRuntime::with_options(sp_opts).expect("reopen sp");
+        let expected_sp = vec![
+            ("del_key".to_string(), Value::Integer(55)),
+            ("new_key".to_string(), Value::Integer(33)),
+            ("old_key".to_string(), Value::Integer(10)),
+        ];
+        assert_eq!(
+            b83_kv_get_value(&sp_reopened, "scratch", "old_key"),
+            Value::Integer(10)
+        );
+        assert_eq!(
+            b83_kv_get_value(&sp_reopened, "scratch", "new_key"),
+            Value::Integer(33)
+        );
+        assert_eq!(
+            b83_kv_get_value(&sp_reopened, "scratch", "aborted_sp_key"),
+            Value::Null
+        );
+        assert_eq!(b83_kv_list_pairs(&sp_reopened, "scratch"), expected_sp);
+        assert_eq!(b83_sql_select_pairs(&sp_reopened, "scratch"), expected_sp);
+
+        // Sub-cases 7-8: Batch `INSERT INTO scratch KV (key, value) VALUES (...)`
+        // both overwriting an existing key AND inserting brand-new-only keys inside BEGIN..ROLLBACK.
+        let batch_opts = crate::RedDBOptions::persistent(dir.path().join("b83_batch.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+        {
+            let rt = RedDBRuntime::with_options(batch_opts.clone()).expect("open batch");
+            rt.execute_query("CREATE KV scratch").expect("create kv");
+            rt.execute_query("KV PUT scratch.old_key = 10")
+                .expect("seed old");
+
+            // 7. Overwrite + new key in one batch: ZERO duplicates in-tx, exact restore on ROLLBACK.
+            rt.execute_query("BEGIN").expect("begin batch overwrite");
+            rt.execute_query(
+                "INSERT INTO scratch KV (key, value) VALUES ('old_key', 17), ('batch_new', 23)",
+            )
+            .expect("batch insert overwrite");
+            let expected_in_tx = vec![
+                ("batch_new".to_string(), Value::Integer(23)),
+                ("old_key".to_string(), Value::Integer(17)),
+            ];
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "old_key"),
+                Value::Integer(17)
+            );
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "batch_new"),
+                Value::Integer(23)
+            );
+            assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_in_tx);
+            assert_eq!(
+                b83_sql_select_pairs(&rt, "scratch"),
+                expected_in_tx,
+                "SELECT inside open txn must not return duplicate old_key rows"
+            );
+            rt.execute_query("ROLLBACK")
+                .expect("rollback batch overwrite");
+            let expected_after = vec![("old_key".to_string(), Value::Integer(10))];
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "old_key"),
+                Value::Integer(10)
+            );
+            assert_eq!(b83_kv_get_value(&rt, "scratch", "batch_new"), Value::Null);
+            assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_after);
+            assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
+
+            // 8. Brand-new-only batch INSERT inside BEGIN..ROLLBACK must NOT leak via KV GET!
+            rt.execute_query("BEGIN").expect("begin batch new-only");
+            rt.execute_query("INSERT INTO scratch KV (key, value) VALUES ('only_new', 99)")
+                .expect("batch new-only");
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "only_new"),
+                Value::Integer(99)
+            );
+            rt.execute_query("ROLLBACK").expect("rollback new-only");
+            assert_eq!(b83_kv_get_value(&rt, "scratch", "only_new"), Value::Null);
+            assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected_after);
+            assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected_after);
+        }
+        let batch_reopened = RedDBRuntime::with_options(batch_opts).expect("reopen batch");
+        let expected_final = vec![("old_key".to_string(), Value::Integer(10))];
+        assert_eq!(
+            b83_kv_get_value(&batch_reopened, "scratch", "old_key"),
+            Value::Integer(10)
+        );
+        assert_eq!(
+            b83_kv_get_value(&batch_reopened, "scratch", "batch_new"),
+            Value::Null
+        );
+        assert_eq!(
+            b83_kv_get_value(&batch_reopened, "scratch", "only_new"),
+            Value::Null
+        );
+        assert_eq!(
+            b83_kv_list_pairs(&batch_reopened, "scratch"),
+            expected_final
+        );
+        assert_eq!(
+            b83_sql_select_pairs(&batch_reopened, "scratch"),
+            expected_final
+        );
+    }
+
+    #[test]
+    fn b83_mixed_sql_and_kv_commit_and_autocommit_controls_persist_across_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = crate::RedDBOptions::persistent(dir.path().join("b83_commit.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            rt.execute_query("CREATE TABLE tx_control (id INT PRIMARY KEY)")
+                .expect("create table");
+            rt.execute_query("CREATE KV scratch").expect("create kv");
+            rt.execute_query("KV PUT scratch.old_key = 'before'")
+                .expect("seed old");
+            rt.execute_query("KV PUT scratch.ctr = 10")
+                .expect("seed ctr");
+            rt.execute_query("KV PUT scratch.gone = 'bye'")
+                .expect("seed gone");
+
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("INSERT INTO tx_control (id) VALUES (101)")
+                .expect("insert sql");
+            rt.execute_query("KV PUT scratch.new_key = 'temp'")
+                .expect("put new");
+            rt.execute_query("KV PUT scratch.old_key = 'changed'")
+                .expect("put old");
+            rt.execute_query("KV INCR scratch.ctr BY 5")
+                .expect("incr ctr");
+            rt.execute_query("KV DELETE scratch.gone")
+                .expect("del gone");
+            rt.execute_query("COMMIT").expect("commit");
+
+            // Autocommit follow-up after committed txn overwrite must also work cleanly.
+            rt.execute_query("KV PUT scratch.auto_key = 'auto_val'")
+                .expect("autocommit put");
+
+            let expected = vec![
+                ("auto_key".to_string(), Value::text("auto_val")),
+                ("ctr".to_string(), Value::Integer(15)),
+                ("new_key".to_string(), Value::text("temp")),
+                ("old_key".to_string(), Value::text("changed")),
+            ];
+            assert_eq!(
+                b83_kv_get_value(&rt, "scratch", "old_key"),
+                Value::text("changed")
+            );
+            assert_eq!(b83_kv_get_value(&rt, "scratch", "gone"), Value::Null);
+            assert_eq!(b83_kv_list_pairs(&rt, "scratch"), expected);
+            assert_eq!(b83_sql_select_pairs(&rt, "scratch"), expected);
+        }
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(
+            reopened
+                .execute_query("SELECT id FROM tx_control WHERE id = 101")
+                .expect("sql reopened")
+                .result
+                .records
+                .len(),
+            1
+        );
+        let expected = vec![
+            ("auto_key".to_string(), Value::text("auto_val")),
+            ("ctr".to_string(), Value::Integer(15)),
+            ("new_key".to_string(), Value::text("temp")),
+            ("old_key".to_string(), Value::text("changed")),
+        ];
+        assert_eq!(
+            b83_kv_get_value(&reopened, "scratch", "old_key"),
+            Value::text("changed")
+        );
+        assert_eq!(b83_kv_get_value(&reopened, "scratch", "gone"), Value::Null);
+        assert_eq!(b83_kv_list_pairs(&reopened, "scratch"), expected);
+        assert_eq!(b83_sql_select_pairs(&reopened, "scratch"), expected);
+    }
+
+    #[test]
+    fn b83_concurrent_reader_isolation_during_uncommitted_kv_txn() {
+        use std::sync::{Arc, Barrier};
+
+        let rt = Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE KV scratch").expect("create kv");
+        rt.execute_query("KV PUT scratch.old_key = 'before'")
+            .expect("seed old");
+
+        let writer_ready = Arc::new(Barrier::new(2));
+        let reader_done = Arc::new(Barrier::new(2));
+
+        std::thread::scope(|s| {
+            let rt_w = Arc::clone(&rt);
+            let wr_w = Arc::clone(&writer_ready);
+            let rd_w = Arc::clone(&reader_done);
+            let writer = s.spawn(move || {
+                crate::runtime::execution_context::set_current_connection_id(901);
+                rt_w.execute_query("BEGIN").expect("begin");
+                rt_w.execute_query("KV PUT scratch.new_key = 'temp'")
+                    .expect("put new");
+                rt_w.execute_query("KV PUT scratch.old_key = 'changed'")
+                    .expect("put old");
+                assert_eq!(
+                    b83_kv_get_value(&rt_w, "scratch", "old_key"),
+                    Value::text("changed")
+                );
+                assert_eq!(
+                    b83_kv_get_value(&rt_w, "scratch", "new_key"),
+                    Value::text("temp")
+                );
+                wr_w.wait();
+                rd_w.wait();
+                rt_w.execute_query("ROLLBACK").expect("rollback");
+                crate::runtime::execution_context::clear_current_connection_id();
+            });
+
+            let rt_r = Arc::clone(&rt);
+            let wr_r = Arc::clone(&writer_ready);
+            let rd_r = Arc::clone(&reader_done);
+            let reader = s.spawn(move || {
+                crate::runtime::execution_context::set_current_connection_id(902);
+                wr_r.wait();
+                // Concurrent reader MUST see committed 'before' and MUST NOT see uncommitted 'temp' or 'changed'!
+                assert_eq!(
+                    b83_kv_get_value(&rt_r, "scratch", "old_key"),
+                    Value::text("before")
+                );
+                assert_eq!(b83_kv_get_value(&rt_r, "scratch", "new_key"), Value::Null);
+                let expected = vec![("old_key".to_string(), Value::text("before"))];
+                assert_eq!(b83_kv_list_pairs(&rt_r, "scratch"), expected);
+                assert_eq!(b83_sql_select_pairs(&rt_r, "scratch"), expected);
+                rd_r.wait();
+                crate::runtime::execution_context::clear_current_connection_id();
+            });
+
+            writer.join().unwrap();
+            reader.join().unwrap();
+        });
+
+        assert_eq!(
+            b83_kv_get_value(&rt, "scratch", "old_key"),
+            Value::text("before")
+        );
+        assert_eq!(b83_kv_get_value(&rt, "scratch", "new_key"), Value::Null);
+    }
+
+    #[test]
+    fn b83_versioned_kv_rollback_parity_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = crate::RedDBOptions::persistent(dir.path().join("b83_versioned.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            rt.execute_query("CREATE KV vscratch").expect("create kv");
+            rt.execute_query("ALTER TABLE vscratch SET VERSIONED = true")
+                .expect("set versioned");
+            rt.execute_query("KV PUT vscratch.old_key = 10")
+                .expect("seed old");
+            rt.execute_query("KV PUT vscratch.del_key = 50")
+                .expect("seed del");
+
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("KV PUT vscratch.new_key = 99")
+                .expect("put new");
+            rt.execute_query("KV INCR vscratch.old_key BY 7")
+                .expect("incr old");
+            rt.execute_query("KV DELETE vscratch.del_key")
+                .expect("del key");
+            assert_eq!(
+                b83_kv_get_value(&rt, "vscratch", "old_key"),
+                Value::Integer(17)
+            );
+            assert_eq!(b83_kv_get_value(&rt, "vscratch", "del_key"), Value::Null);
+            rt.execute_query("ROLLBACK").expect("rollback");
+
+            let expected = vec![
+                ("del_key".to_string(), Value::Integer(50)),
+                ("old_key".to_string(), Value::Integer(10)),
+            ];
+            assert_eq!(
+                b83_kv_get_value(&rt, "vscratch", "old_key"),
+                Value::Integer(10)
+            );
+            assert_eq!(
+                b83_kv_get_value(&rt, "vscratch", "del_key"),
+                Value::Integer(50)
+            );
+            assert_eq!(b83_kv_get_value(&rt, "vscratch", "new_key"), Value::Null);
+            assert_eq!(b83_kv_list_pairs(&rt, "vscratch"), expected);
+            assert_eq!(b83_sql_select_pairs(&rt, "vscratch"), expected);
+        }
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let expected = vec![
+            ("del_key".to_string(), Value::Integer(50)),
+            ("old_key".to_string(), Value::Integer(10)),
+        ];
+        assert_eq!(
+            b83_kv_get_value(&reopened, "vscratch", "old_key"),
+            Value::Integer(10)
+        );
+        assert_eq!(
+            b83_kv_get_value(&reopened, "vscratch", "del_key"),
+            Value::Integer(50)
+        );
+        assert_eq!(
+            b83_kv_get_value(&reopened, "vscratch", "new_key"),
+            Value::Null
+        );
+        assert_eq!(b83_kv_list_pairs(&reopened, "vscratch"), expected);
+        assert_eq!(b83_sql_select_pairs(&reopened, "vscratch"), expected);
+    }
 }
 
 /// Under bounded disk residency, once a KV collection has paged backing on
 /// disk its authoritative tags are read directly from persisted entity metadata
 /// (`try_tags_for_key`, `invalidate_tags`). Skipping the resident tag mirror
 /// keeps tagged `>RAM` KV workloads from leaking unbounded keys (`B-46`).
-fn kv_tag_index_shed_for_backed(store: &crate::storage::UnifiedStore, collection: &str) -> bool {
+pub(super) fn kv_tag_index_shed_for_backed(
+    store: &crate::storage::UnifiedStore,
+    collection: &str,
+) -> bool {
     store.config().resident_memory_bytes_max.is_some()
         && store
             .get_collection(collection)
             .is_some_and(|manager| manager.has_backing())
+}
+
+/// Restore `kv_tag_index` for a revived KV entity after transaction rollback
+/// or savepoint rollback (`B-83`).
+pub(super) fn restore_kv_tag_index_for_entity(
+    runtime: &RedDBRuntime,
+    store: &crate::storage::UnifiedStore,
+    collection: &str,
+    entity: &crate::storage::UnifiedEntity,
+) {
+    if kv_tag_index_shed_for_backed(store, collection) {
+        return;
+    }
+    if !runtime
+        .db()
+        .collection_contract_arc(collection)
+        .is_some_and(|c| c.declared_model == CollectionModel::KV)
+    {
+        return;
+    }
+    let Some(Value::Text(key)) = entity.data.as_row().and_then(|row| row.get_field("key")) else {
+        return;
+    };
+    let tags: Vec<String> = store
+        .try_get_metadata(collection, entity.id, usize::MAX)
+        .ok()
+        .flatten()
+        .and_then(|meta| match meta.get("_kv_tags") {
+            Some(MetadataValue::Array(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MetadataValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    runtime
+        .inner
+        .kv_tag_index
+        .replace(collection, key, entity.id, &tags);
 }
 
 fn vault_value_aad(collection: &str, tenant: Option<&str>) -> String {

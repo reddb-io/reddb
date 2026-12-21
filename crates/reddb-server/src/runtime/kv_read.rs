@@ -117,51 +117,50 @@ impl<'a> KvReadResolver<'a> {
         };
         store.read_keyed(self.collection, key, manager.has_backing(), || {
             let now_ms = current_unix_ms();
-            if !self.versioned && !self.runtime.inner.db.snapshot().is_replica_role() {
-                // Plain KV physically removes the old RID. A promoted replica or
-                // a key rewritten after TTL expiry before background sweep can
-                // also contain older tombstoned or expired rows alongside a
-                // newer live version; fall back to highest-(xmin, id) selection
-                // whenever the fast probe hits a tombstone or expired row.
+            let snapshot_manager = self.runtime.snapshot_manager();
+            let current_snapshot = super::impl_core::capture_current_snapshot();
+            let fast_probe_eligible = !self.versioned
+                && !self.runtime.inner.db.snapshot().is_replica_role()
+                && self.runtime.current_xid().is_none()
+                && snapshot_manager.is_idle_for_point_read()
+                && current_snapshot.as_ref().is_none_or(|ctx| {
+                    ctx.branch.is_none()
+                        && ctx.serializable_reader.is_none()
+                        && ctx.own_xids.is_empty()
+                        && !ctx.requires_index_fallback
+                });
+            if fast_probe_eligible {
+                // Fast lock-free probe for idle autocommit plain KV (`B-83`).
+                // Falls back to full MVCC snapshot-validated selection whenever
+                // an entity has a non-visible/aborted `xmin`, nonzero `xmax`,
+                // expired TTL metadata, or a concurrent transaction becomes active.
                 match manager.try_project_key_entity_with_metadata(
                     key,
                     None,
                     false,
                     usize::MAX,
                     |entity, metadata| {
-                        if entity.xmax != 0 || entity_metadata_expired(entity, metadata, now_ms) {
+                        if snapshot_manager.try_autocommit_point_visible(entity.xmin, entity.xmax)
+                            != Some(true)
+                            || entity_metadata_expired(entity, metadata, now_ms)
+                        {
                             FastKeyedOutcome::NeedsVersionedFallback
                         } else {
                             FastKeyedOutcome::Live(projection(entity))
                         }
                     },
                 )? {
-                    Some(FastKeyedOutcome::NeedsVersionedFallback) => {
-                        return manager
-                            .try_project_key_entity_with_metadata(
-                                key,
-                                None,
-                                true,
-                                usize::MAX,
-                                |entity, metadata| {
-                                    (!entity_metadata_expired(entity, metadata, now_ms))
-                                        .then(|| projection(entity))
-                                },
-                            )
-                            .map(Option::flatten)
-                            .map_err(RedDBError::from);
-                    }
                     Some(FastKeyedOutcome::Live(value)) => return Ok(Some(value)),
+                    Some(FastKeyedOutcome::NeedsVersionedFallback) => {}
                     None => return Ok(None),
                 }
             }
-            let (snapshot, _retention) =
-                if let Some(snapshot) = super::impl_core::capture_current_snapshot() {
-                    (snapshot, None)
-                } else {
-                    let (snapshot, retention) = self.runtime.native_read_snapshot()?;
-                    (snapshot, Some(retention))
-                };
+            let (snapshot, _retention) = if let Some(snapshot) = current_snapshot {
+                (snapshot, None)
+            } else {
+                let (snapshot, retention) = self.runtime.native_read_snapshot()?;
+                (snapshot, Some(retention))
+            };
             manager
                 .try_project_key_entity_with_metadata(
                     key,
