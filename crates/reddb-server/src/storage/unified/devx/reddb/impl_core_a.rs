@@ -292,6 +292,8 @@ fn operational_store_from_embedded_artifact(
             return Err("unsupported basebackup codec".into());
         }
         store.set_format_version(codec);
+    } else if source.format_version() >= reddb_file::STORE_VERSION_V12 {
+        store.set_format_version(source.format_version());
     }
     for collection in source.list_collections() {
         store.create_collection(collection.clone())?;
@@ -797,16 +799,25 @@ impl RedDB {
             {
                 return Err("bounded disk residency requires a native paged database; restore legacy snapshots into an independent paged copy first".into());
             }
+            let existed_before = path_buf.exists();
             let store = if options.read_only {
                 UnifiedStore::open_read_only_with_config(&path_buf, store_config.clone())?
             } else {
-                if options.create_if_missing && !path_buf.try_exists()? {
+                if options.create_if_missing && !existed_before {
                     if let Some(parent) = path_buf.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
                 UnifiedStore::open_with_config(&path_buf, store_config.clone())?
             };
+            // Every brand-new, empty writable paged database selects the current
+            // native codec (>= V12) and persists page 1 metadata BEFORE accepting
+            // any WAL records so crash-recovery replays WAL under the same codec
+            // (`B-88a`). Existing/legacy files NEVER enter this branch.
+            if !existed_before && !options.read_only && store.list_collections().is_empty() {
+                store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
+                store.flush_paged_registry()?;
+            }
             Some((store, Some(path_buf.clone()), true))
         } else if embedded_single_file_selected(options) {
             if path_buf.exists() {
@@ -882,14 +893,21 @@ impl RedDB {
                     )
                     .into());
                 }
-                crate::storage::EmbeddedRdbArtifact::create(&path_buf).map_err(|err| {
+                let store = UnifiedStore::with_config(embedded_store_config);
+                let empty_snapshot = store.to_binary_dump_bytes().map_err(|err| {
+                    format!(
+                        "encode empty embedded snapshot {}: {err}",
+                        path_buf.display()
+                    )
+                })?;
+                crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
+                    &path_buf,
+                    &empty_snapshot,
+                )
+                .map_err(|err| {
                     format!("create embedded rdb artifact {}: {err}", path_buf.display())
                 })?;
-                Some((
-                    UnifiedStore::with_config(embedded_store_config),
-                    Some(path_buf.clone()),
-                    false,
-                ))
+                Some((store, Some(path_buf.clone()), false))
             }
         } else {
             None
@@ -931,13 +949,12 @@ impl RedDB {
                 .into());
             }
             let store = UnifiedStore::open_with_config(&path_buf, store_config)?;
-            // Only a new, empty primary can select its codec here. Persist it
-            // before issuing any CDC record or handing out a bootstrap image.
-            if options.storage_profile.deploy_profile
-                == crate::storage::DeployProfile::PrimaryReplica
-                && matches!(options.replication.role, ReplicationRole::Primary)
-                && store.list_collections().is_empty()
-            {
+            // Every brand-new, empty writable paged database (Standalone,
+            // 3N Cluster, PrimaryReplica Primary/Replica, Serverless, etc.)
+            // selects the current native codec (>= V12) and persists page 1
+            // metadata BEFORE accepting any WAL, CDC, or bootstrap traffic
+            // (`B-88a`). Existing/legacy files never enter this branch.
+            if !options.read_only && store.list_collections().is_empty() {
                 store.set_format_version(reddb_file::STORE_VERSION_CURRENT);
                 store.flush_paged_registry()?;
             }

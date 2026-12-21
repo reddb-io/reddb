@@ -6984,4 +6984,368 @@ mod checkpoint_work_tests {
         let recovered = UnifiedStore::open(&path).expect("recover");
         assert_eq!(recovered.get_collection("rows").expect("rows").count(), 1);
     }
+
+    #[test]
+    fn b88a_new_paged_db_persists_timeseries_fields_across_checkpoint_and_reopen() {
+        use crate::{RedDBOptions, RedDBRuntime};
+        use reddb_types::Value;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b88a_paged.rdb");
+        let options = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
+
+        let check_queries = |runtime: &RedDBRuntime, phase: &str| {
+            let rows = runtime
+                .execute_query(
+                    "SELECT rid, id, metric, region, units, value FROM ticks ORDER BY id ASC",
+                )
+                .expect("select ticks");
+            let recs = &rows.result.records;
+            assert_eq!(recs.len(), 2, "{phase}: expected 2 rows");
+            assert_eq!(
+                recs[0].get("id"),
+                Some(&Value::Integer(900_001)),
+                "{phase}: row 0 id"
+            );
+            assert_eq!(
+                recs[0].get("metric"),
+                Some(&Value::text("cpu")),
+                "{phase}: row 0 metric"
+            );
+            assert_eq!(
+                recs[0].get("region"),
+                Some(&Value::text("a")),
+                "{phase}: row 0 region"
+            );
+            assert_eq!(
+                recs[0].get("units"),
+                Some(&Value::Integer(40)),
+                "{phase}: row 0 units"
+            );
+            assert_eq!(
+                recs[1].get("id"),
+                Some(&Value::Integer(900_002)),
+                "{phase}: row 1 id"
+            );
+            assert_eq!(
+                recs[1].get("region"),
+                Some(&Value::text("b")),
+                "{phase}: row 1 region"
+            );
+            assert_eq!(
+                recs[1].get("units"),
+                Some(&Value::Integer(41)),
+                "{phase}: row 1 units"
+            );
+
+            let grouped = runtime
+                .execute_query(
+                    "SELECT region, COUNT(*) AS n, AVG(units) AS a FROM ticks GROUP BY region ORDER BY region ASC",
+                )
+                .expect("group by region");
+            let grecs = &grouped.result.records;
+            assert_eq!(grecs.len(), 2, "{phase}: expected 2 region groups");
+            assert_eq!(
+                grecs[0].get("region"),
+                Some(&Value::text("a")),
+                "{phase}: group a"
+            );
+            assert_eq!(
+                grecs[0].get("n"),
+                Some(&Value::Integer(1)),
+                "{phase}: group a count"
+            );
+            assert_eq!(
+                grecs[0].get("a"),
+                Some(&Value::Float(40.0)),
+                "{phase}: group a avg"
+            );
+            assert_eq!(
+                grecs[1].get("region"),
+                Some(&Value::text("b")),
+                "{phase}: group b"
+            );
+            assert_eq!(
+                grecs[1].get("n"),
+                Some(&Value::Integer(1)),
+                "{phase}: group b count"
+            );
+            assert_eq!(
+                grecs[1].get("a"),
+                Some(&Value::Float(41.0)),
+                "{phase}: group b avg"
+            );
+        };
+
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("open new paged db");
+            assert!(
+                runtime.db().store().format_version() >= STORE_VERSION_V12,
+                "new paged db must initialize on >= V12 codec"
+            );
+            assert_eq!(runtime.db().store().format_version(), STORE_VERSION_CURRENT);
+            runtime
+                .execute_query("CREATE TIMESERIES ticks")
+                .expect("create timeseries");
+            runtime
+                .execute_query(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                     VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
+                )
+                .expect("insert 1");
+            runtime
+                .execute_query(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                     VALUES ('cpu', 2.0, 1700000000000000001, 900002, 'b', 41)",
+                )
+                .expect("insert 2");
+
+            check_queries(&runtime, "pre-checkpoint");
+            runtime.checkpoint().expect("checkpoint");
+            check_queries(&runtime, "post-checkpoint");
+        }
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen paged db");
+        assert_eq!(
+            reopened.db().store().format_version(),
+            STORE_VERSION_CURRENT
+        );
+        check_queries(&reopened, "post-reopen");
+    }
+
+    #[test]
+    fn b88a_new_paged_db_wal_crash_recovery_preserves_timeseries_fields_all_modes() {
+        use crate::replication::ReplicationConfig;
+        use crate::storage::StorageDeployPreset;
+        use crate::{RedDBOptions, RedDBRuntime};
+        use reddb_types::Value;
+
+        // 1. Paged bounded-disk-residency WAL crash recovery (close WITHOUT calling
+        //    checkpoint — `RedDB::drop` never checkpoints paged mode, so the WAL stays
+        //    untruncated and reopen recovers strictly from WAL replay!).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let live_path = dir.path().join("live_crash.rdb");
+        let live_opts = RedDBOptions::persistent(&live_path).with_bounded_disk_residency(true);
+        let live_wal = reddb_file::layout::unified_wal_path(&live_path);
+
+        {
+            let runtime = RedDBRuntime::with_options(live_opts.clone()).expect("open live db");
+            assert_eq!(runtime.db().store().format_version(), STORE_VERSION_CURRENT);
+            runtime
+                .execute_query("CREATE TIMESERIES ticks")
+                .expect("create timeseries");
+            runtime
+                .execute_query(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                     VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
+                )
+                .expect("insert 1");
+            runtime
+                .execute_query(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                     VALUES ('cpu', 2.0, 1700000000000000001, 900002, 'b', 41)",
+                )
+                .expect("insert 2");
+        }
+        assert!(
+            live_wal.exists() && std::fs::metadata(&live_wal).expect("wal metadata").len() > 0,
+            "paged WAL must remain non-empty so reopen exercises true WAL crash-recovery"
+        );
+
+        let recovered = RedDBRuntime::with_options(live_opts).expect("reopen crash image");
+        assert_eq!(
+            recovered.db().store().format_version(),
+            STORE_VERSION_CURRENT
+        );
+        let rows = recovered
+            .execute_query("SELECT id, region, units FROM ticks ORDER BY id ASC")
+            .expect("select after crash");
+        assert_eq!(rows.result.records.len(), 2);
+        assert_eq!(
+            rows.result.records[0].get("id"),
+            Some(&Value::Integer(900_001))
+        );
+        assert_eq!(
+            rows.result.records[0].get("region"),
+            Some(&Value::text("a"))
+        );
+        assert_eq!(
+            rows.result.records[0].get("units"),
+            Some(&Value::Integer(40))
+        );
+        assert_eq!(
+            rows.result.records[1].get("id"),
+            Some(&Value::Integer(900_002))
+        );
+        assert_eq!(
+            rows.result.records[1].get("region"),
+            Some(&Value::text("b"))
+        );
+        assert_eq!(
+            rows.result.records[1].get("units"),
+            Some(&Value::Integer(41))
+        );
+        let grouped = recovered
+            .execute_query(
+                "SELECT region, COUNT(*) AS n, AVG(units) AS a FROM ticks GROUP BY region ORDER BY region ASC",
+            )
+            .expect("group by after crash");
+        assert_eq!(grouped.result.records.len(), 2);
+        assert_eq!(
+            grouped.result.records[0].get("region"),
+            Some(&Value::text("a"))
+        );
+        assert_eq!(
+            grouped.result.records[1].get("region"),
+            Some(&Value::text("b"))
+        );
+
+        // 2. Serverless, Cluster, PrimaryReplica Replica, and new Embedded `.rdb`
+        //    all initialize on `STORE_VERSION_CURRENT` (>= V12).
+        let serverless_opts = RedDBOptions::persistent(dir.path().join("serverless.rdb"))
+            .with_storage_profile(StorageDeployPreset::Serverless.selection())
+            .expect("serverless profile");
+        let serverless = RedDBRuntime::with_options(serverless_opts).expect("serverless");
+        assert_eq!(
+            serverless.db().store().format_version(),
+            STORE_VERSION_CURRENT
+        );
+
+        let cluster_opts = RedDBOptions::persistent(dir.path().join("cluster.rdb"))
+            .with_storage_profile(StorageDeployPreset::Cluster.selection())
+            .expect("cluster profile");
+        let cluster = RedDBRuntime::with_options(cluster_opts).expect("cluster");
+        assert_eq!(cluster.db().store().format_version(), STORE_VERSION_CURRENT);
+
+        let replica_opts = RedDBOptions::persistent(dir.path().join("replica.rdb"))
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+            .expect("primary-replica profile")
+            .with_replication(ReplicationConfig::replica("http://127.0.0.1:1"))
+            .with_replica_loop_enabled(false);
+        let replica = RedDBRuntime::with_options(replica_opts).expect("replica");
+        assert_eq!(replica.db().store().format_version(), STORE_VERSION_CURRENT);
+
+        let embedded_path = dir.path().join("embedded.rdb");
+        {
+            let embedded = RedDBRuntime::with_options(RedDBOptions::persistent(&embedded_path))
+                .expect("embedded");
+            assert_eq!(
+                embedded.db().store().format_version(),
+                STORE_VERSION_CURRENT
+            );
+            embedded
+                .execute_query("CREATE TIMESERIES ticks")
+                .expect("embedded create ts");
+            embedded
+                .execute_query(
+                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                     VALUES ('cpu', 3.0, 1700000000000000002, 777, 'eu', 99)",
+                )
+                .expect("embedded insert ts");
+        }
+        let embedded_reopened =
+            RedDBRuntime::with_options(RedDBOptions::persistent(&embedded_path))
+                .expect("embedded reopen");
+        let emb_rows = embedded_reopened
+            .execute_query("SELECT id, region, units FROM ticks")
+            .expect("embedded select");
+        assert_eq!(emb_rows.result.records.len(), 1);
+        assert_eq!(
+            emb_rows.result.records[0].get("id"),
+            Some(&Value::Integer(777))
+        );
+        assert_eq!(
+            emb_rows.result.records[0].get("region"),
+            Some(&Value::text("eu"))
+        );
+        assert_eq!(
+            emb_rows.result.records[0].get("units"),
+            Some(&Value::Integer(99))
+        );
+    }
+
+    #[test]
+    fn b88a_legacy_v11_file_stays_readable_and_fails_closed_before_side_effects() {
+        use crate::{RedDBOptions, RedDBRuntime};
+        use reddb_types::Value;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy_v11.rdb");
+
+        // Build an authentic legacy V11 paged database via UnifiedStore::open.
+        let seeded_id = {
+            let store = UnifiedStore::open(&path).expect("create legacy v11 store");
+            let id = store
+                .insert_auto("legacy_items", row(1, 42))
+                .expect("seed v11 row");
+            store.persist().expect("persist v11");
+            assert_eq!(store.format_version(), STORE_VERSION_V11);
+            id
+        };
+
+        // Reopen through RedDBRuntime: header MUST stay V11 (never silently bumped!).
+        let opts = RedDBOptions::persistent(&path);
+        {
+            let runtime = RedDBRuntime::with_options(opts.clone()).expect("open legacy v11");
+            assert_eq!(
+                runtime.db().store().format_version(),
+                STORE_VERSION_V11,
+                "legacy V11 database must keep its V11 codec without mutating the header"
+            );
+            assert!(
+                runtime
+                    .db()
+                    .store()
+                    .get("legacy_items", seeded_id)
+                    .is_some(),
+                "existing V11 rows must stay readable"
+            );
+
+            // Plain TimeSeries point WITHOUT extra `fields` still works on legacy V11.
+            runtime
+                .execute_query("CREATE TIMESERIES legacy_ts")
+                .expect("create ts on v11");
+            runtime
+                .execute_query(
+                    "INSERT INTO legacy_ts (metric, value, timestamp) \
+                     VALUES ('cpu', 1.5, 1700000000000000000)",
+                )
+                .expect("plain timeseries without extra fields works on v11");
+
+            // Inserting TimeSeries point WITH extra `fields` MUST fail closed BEFORE any
+            // in-memory or WAL side effect!
+            let err = runtime
+                .execute_query(
+                    "INSERT INTO legacy_ts (metric, value, timestamp, id, region, units) \
+                     VALUES ('cpu', 2.5, 1700000000000000001, 900001, 'a', 40)",
+                )
+                .expect_err("legacy V11 must reject TimeSeriesData.fields fail-closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("format version") || msg.contains("legacy"),
+                "unexpected error message: {msg}"
+            );
+
+            // Verify ZERO side effects in live memory!
+            let cnt = runtime
+                .execute_query("SELECT COUNT(*) AS n FROM legacy_ts")
+                .expect("count after rejected insert");
+            assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1)));
+            assert_eq!(runtime.db().store().format_version(), STORE_VERSION_V11);
+            runtime.checkpoint().expect("checkpoint v11");
+        }
+
+        // Reopen again and verify legacy V11 codec stayed V11 and only the 1 valid point exists!
+        let reopened = RedDBRuntime::with_options(opts).expect("reopen legacy v11");
+        assert_eq!(reopened.db().store().format_version(), STORE_VERSION_V11);
+        assert!(reopened
+            .db()
+            .store()
+            .get("legacy_items", seeded_id)
+            .is_some());
+        let cnt = reopened
+            .execute_query("SELECT COUNT(*) AS n FROM legacy_ts")
+            .expect("count after reopen");
+        assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1)));
+    }
 }

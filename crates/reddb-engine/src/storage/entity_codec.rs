@@ -62,6 +62,19 @@ pub fn required_file_capabilities(entity: &UnifiedEntity) -> u64 {
     }
 }
 
+/// Minimum native store format version required to encode `entity` without
+/// silently dropping persisted fields (`B-88a`).
+///
+/// Legacy `< V12` databases must remain readable under their original codec and
+/// fail closed before any write or WAL side effect if asked to persist data
+/// that requires a newer entity codec (such as `TimeSeriesData.fields`).
+pub fn required_format_version(entity: &UnifiedEntity) -> u32 {
+    match &entity.data {
+        EntityData::TimeSeries(series) if !series.fields.is_empty() => STORE_VERSION_V12,
+        _ => STORE_VERSION_V1,
+    }
+}
+
 /// Maximum `RER2` vocabulary budget for interned table/column/property names so
 /// records remain eligible for single-byte `leaf_vocabulary` sharing in B-tree
 /// leaves and `RER3` slot deduplication in embedded snapshots.

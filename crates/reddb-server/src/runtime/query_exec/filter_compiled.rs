@@ -347,6 +347,19 @@ pub(crate) fn resolve_kind<'a>(
                 },
                 _ => {}
             }
+            if let EntityData::TimeSeries(ref ts) = entity.data {
+                return match name.as_str() {
+                    "metric" => Some(Cow::Owned(Value::text(ts.metric.as_str()))),
+                    "timestamp_ns" | "timestamp" | "time" => {
+                        Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)))
+                    }
+                    "value" => Some(Cow::Owned(Value::Float(ts.value))),
+                    "tags" => Some(Cow::Owned(json_writers::timeseries_tags_json_value(
+                        &ts.tags,
+                    ))),
+                    _ => ts.fields.get(name).map(Cow::Borrowed),
+                };
+            }
             if let Some(value) = native_filter_value(&entity.data, name) {
                 return Some(Cow::Owned(value));
             }
@@ -386,6 +399,19 @@ pub(crate) fn resolve_kind<'a>(
                         entity.logical_id().raw(),
                     )));
                 }
+            }
+            if let EntityData::TimeSeries(ref ts) = entity.data {
+                return match name.as_str() {
+                    "metric" => Some(Cow::Owned(Value::text(ts.metric.as_str()))),
+                    "timestamp_ns" | "timestamp" | "time" => {
+                        Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)))
+                    }
+                    "value" => Some(Cow::Owned(Value::Float(ts.value))),
+                    "tags" => Some(Cow::Owned(json_writers::timeseries_tags_json_value(
+                        &ts.tags,
+                    ))),
+                    _ => ts.fields.get(name).map(Cow::Borrowed),
+                };
             }
             native_filter_value(&entity.data, name).map(Cow::Owned)
         }
@@ -1645,6 +1671,510 @@ mod tests {
         let mut mask = Vec::new();
         compiled.evaluate_batch(&entities, &mut mask);
         assert!(mask.is_empty());
+    }
+
+    #[test]
+    fn b88b_compiled_and_generic_evaluator_parity_on_timeseries_fields() {
+        use std::collections::HashMap;
+
+        let make_ts = |rid: u64, fields: Vec<(&str, Value)>| {
+            let mut field_map = HashMap::new();
+            for (k, v) in fields {
+                field_map.insert(k.to_string(), v);
+            }
+            UnifiedEntity::new(
+                EntityId::new(rid),
+                EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
+                    series: "ticks".to_string(),
+                    metric: "cpu".to_string(),
+                })),
+                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
+                    metric: "cpu".to_string(),
+                    timestamp_ns: 1_700_000_000_000_000_000 + rid,
+                    value: 1.5,
+                    series_id: Some(0),
+                    tags: HashMap::new(),
+                    fields: field_map,
+                })),
+            )
+        };
+
+        let row_a = make_ts(
+            1031,
+            vec![
+                ("id", Value::Integer(900_001)),
+                ("region", Value::text("a")),
+                ("units", Value::Integer(40)),
+            ],
+        );
+        let row_b = make_ts(
+            1032,
+            vec![
+                ("id", Value::Integer(1031)),
+                ("region", Value::text("b")),
+                ("units", Value::Integer(41)),
+            ],
+        );
+        let row_no_id = make_ts(
+            1033,
+            vec![("region", Value::text("c")), ("units", Value::Integer(42))],
+        );
+
+        let eq = |col: &str, val: Value| Filter::Compare {
+            field: FieldRef::TableColumn {
+                table: String::new(),
+                column: col.to_string(),
+            },
+            op: CompareOp::Eq,
+            value: val,
+        };
+
+        let schema = vec![
+            "id".to_string(),
+            "region".to_string(),
+            "units".to_string(),
+            "value".to_string(),
+        ];
+        let cases: Vec<(Filter, [bool; 3])> = vec![
+            (eq("id", Value::Integer(1031)), [false, true, false]),
+            (eq("id", Value::Integer(900_001)), [true, false, false]),
+            (eq("id", Value::Integer(1033)), [false, false, false]),
+            (eq("rid", Value::Integer(1031)), [true, false, false]),
+            (eq("region", Value::text("b")), [false, true, false]),
+            (eq("units", Value::Integer(41)), [false, true, false]),
+            (eq("metric", Value::text("cpu")), [true, true, true]),
+        ];
+
+        for (filter, expected) in cases {
+            let compiled = CompiledEntityFilter::compile(&filter, "ticks", "ticks");
+            let compiled_fast =
+                CompiledEntityFilter::compile_with_schema(&filter, "ticks", "ticks", &schema);
+            for (entity, want) in [
+                (&row_a, expected[0]),
+                (&row_b, expected[1]),
+                (&row_no_id, expected[2]),
+            ] {
+                let want_dec = if want {
+                    CompiledEntityFilterDecision::Match
+                } else {
+                    CompiledEntityFilterDecision::Reject
+                };
+                assert_eq!(
+                    compiled.evaluate(entity),
+                    want_dec,
+                    "compiled filter {filter:?}"
+                );
+                assert_eq!(
+                    compiled_fast.evaluate(entity),
+                    want_dec,
+                    "compiled_fast filter {filter:?}"
+                );
+                assert_eq!(
+                    evaluate_entity_filter(entity, &filter, "ticks", "ticks"),
+                    want,
+                    "generic filter {filter:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b88b_timeseries_where_and_delete_target_business_id_never_physical_rid() {
+        use crate::{RedDBOptions, RedDBRuntime};
+
+        for indexed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(format!("b88b_idx_{indexed}.rdb"));
+            let opts = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
+
+            let (r1, r5): (u64, u64) = {
+                let runtime = RedDBRuntime::with_options(opts.clone()).expect("open");
+                runtime
+                    .execute_query("CREATE TIMESERIES ticks")
+                    .expect("create timeseries");
+                if indexed {
+                    runtime
+                        .execute_query("CREATE INDEX idx_ticks_id ON ticks (id)")
+                        .expect("create idx id");
+                    runtime
+                        .execute_query("CREATE INDEX idx_ticks_region ON ticks (region)")
+                        .expect("create idx region");
+                    runtime
+                        .execute_query("CREATE INDEX idx_ticks_units ON ticks (units)")
+                        .expect("create idx units");
+                }
+
+                // Row 1: business id = 900001, capture its physical rid = R1.
+                runtime
+                    .execute_query(
+                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                         VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
+                    )
+                    .expect("insert row 1");
+                let r1_res = runtime
+                    .execute_query("SELECT rid FROM ticks")
+                    .expect("select r1");
+                let Some(Value::UnsignedInteger(r1)) = r1_res.result.records[0].get("rid").cloned()
+                else {
+                    panic!(
+                        "expected UnsignedInteger rid, got {:?}",
+                        r1_res.result.records[0].get("rid")
+                    );
+                };
+
+                // Row 2: business id == R1 (direct collision with Row 1's physical rid!).
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                         VALUES ('cpu', 2.0, 1700000000000000001, {r1}, 'b', 41)"
+                    ))
+                    .expect("insert row 2");
+                // Row 3: duplicate business id == R1.
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                         VALUES ('cpu', 3.0, 1700000000000000002, {r1}, 'c', 42)"
+                    ))
+                    .expect("insert row 3");
+                // Row 4: numeric string business id == '{r1}'.
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                         VALUES ('cpu', 4.0, 1700000000000000003, '{r1}', 'd', 43)"
+                    ))
+                    .expect("insert row 4");
+                // Row 5: no `id` field at all -> must NOT match `WHERE id = R5`.
+                runtime
+                    .execute_query(
+                        "INSERT INTO ticks (metric, value, timestamp, region, units) \
+                         VALUES ('cpu', 5.0, 1700000000000000004, 'e', 44)",
+                    )
+                    .expect("insert row 5");
+                // Row 6: non-numeric string business id == 'tick-{r1}'.
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+                         VALUES ('cpu', 6.0, 1700000000000000005, 'tick-{r1}', 'f', 45)"
+                    ))
+                    .expect("insert row 6");
+                let r5_res = runtime
+                    .execute_query("SELECT rid FROM ticks WHERE region = 'e'")
+                    .expect("select r5");
+                assert_eq!(
+                    r5_res.result.records.len(),
+                    1,
+                    "indexed={indexed}: region='e' must match"
+                );
+                let Some(Value::UnsignedInteger(r5)) = r5_res.result.records[0].get("rid").cloned()
+                else {
+                    panic!("expected UnsignedInteger r5");
+                };
+
+                let assert_selects = |rt: &RedDBRuntime, phase: &str| {
+                    // WHERE id = R1 -> MUST NEVER return Row 1 (`rid == R1, id == 900001, 'a'`)
+                    // or Row 5 (absent `id`) or Row 6 (`id == 'tick-{r1}'`)!
+                    // Returns business-id rows matching R1 (`'b'`, `'c'`, and coerced `'d'`).
+                    let by_r1 = rt
+                        .execute_query(&format!(
+                            "SELECT rid, id, region, units FROM ticks WHERE id = {r1} ORDER BY region ASC"
+                        ))
+                        .expect("where id = R1");
+                    let recs = &by_r1.result.records;
+                    assert!(
+                        recs.len() == 2 || recs.len() == 3,
+                        "indexed={indexed} {phase}: WHERE id={r1} got {recs:?}"
+                    );
+                    assert_eq!(recs[0].get("region"), Some(&Value::text("b")));
+                    assert_eq!(recs[1].get("region"), Some(&Value::text("c")));
+                    for rec in recs {
+                        assert_ne!(
+                            rec.get("rid"),
+                            Some(&Value::UnsignedInteger(r1)),
+                            "indexed={indexed} {phase}: WHERE id={r1} MUST NOT match Row 1 by physical rid!"
+                        );
+                        assert_ne!(rec.get("region"), Some(&Value::text("a")));
+                        assert_ne!(rec.get("region"), Some(&Value::text("e")));
+                        assert_ne!(rec.get("region"), Some(&Value::text("f")));
+                    }
+
+                    // WHERE id = 900001 -> ONLY Row 1 (rid == R1, region == 'a')!
+                    let by_900001 = rt
+                        .execute_query("SELECT rid, id, region, units FROM ticks WHERE id = 900001")
+                        .expect("where id = 900001");
+                    assert_eq!(
+                        by_900001.result.records.len(),
+                        1,
+                        "indexed={indexed} {phase}"
+                    );
+                    assert_eq!(
+                        by_900001.result.records[0].get("rid"),
+                        Some(&Value::UnsignedInteger(r1))
+                    );
+                    assert_eq!(
+                        by_900001.result.records[0].get("region"),
+                        Some(&Value::text("a"))
+                    );
+
+                    // WHERE id = 'tick-{r1}' -> ONLY Row 6 (`region == 'f'`)!
+                    let by_str = rt
+                        .execute_query(&format!(
+                            "SELECT rid, id, region, units FROM ticks WHERE id = 'tick-{r1}'"
+                        ))
+                        .expect("where id = str");
+                    assert_eq!(by_str.result.records.len(), 1, "indexed={indexed} {phase}");
+                    assert_eq!(
+                        by_str.result.records[0].get("region"),
+                        Some(&Value::text("f"))
+                    );
+
+                    // WHERE id = '{r1}' -> MUST include Row 4 (`'d'`) and NEVER Row 1 (`'a'`)!
+                    let by_num_str = rt
+                        .execute_query(&format!(
+                            "SELECT rid, id, region FROM ticks WHERE id = '{r1}'"
+                        ))
+                        .expect("where id = numeric str");
+                    assert!(
+                        by_num_str
+                            .result
+                            .records
+                            .iter()
+                            .any(|rec| rec.get("region") == Some(&Value::text("d"))),
+                        "indexed={indexed} {phase}: expected region='d' for WHERE id='{r1}'"
+                    );
+                    assert!(
+                        by_num_str
+                            .result
+                            .records
+                            .iter()
+                            .all(|rec| rec.get("rid") != Some(&Value::UnsignedInteger(r1))),
+                        "indexed={indexed} {phase}: WHERE id='{r1}' must never match physical rid={r1}"
+                    );
+
+                    // WHERE id = R5 -> 0 rows (Row 5 has no `id` field)!
+                    let by_r5 = rt
+                        .execute_query(&format!(
+                            "SELECT rid, id, region FROM ticks WHERE id = {r5}"
+                        ))
+                        .expect("where id = R5");
+                    assert!(
+                        by_r5.result.records.is_empty(),
+                        "indexed={indexed} {phase}: absent id must not alias rid={r5}: {:?}",
+                        by_r5.result.records
+                    );
+
+                    // WHERE region = 'b' & WHERE units = 41 -> ONLY Row 2!
+                    let by_region = rt
+                        .execute_query("SELECT id, units FROM ticks WHERE region = 'b'")
+                        .expect("where region = b");
+                    assert_eq!(
+                        by_region.result.records.len(),
+                        1,
+                        "indexed={indexed} {phase}"
+                    );
+                    assert_eq!(
+                        by_region.result.records[0].get("id"),
+                        Some(&Value::Integer(r1 as i64))
+                    );
+                    assert_eq!(
+                        by_region.result.records[0].get("units"),
+                        Some(&Value::Integer(41))
+                    );
+                    let by_units = rt
+                        .execute_query("SELECT id, region FROM ticks WHERE units = 41")
+                        .expect("where units = 41");
+                    assert_eq!(
+                        by_units.result.records.len(),
+                        1,
+                        "indexed={indexed} {phase}"
+                    );
+                    assert_eq!(
+                        by_units.result.records[0].get("id"),
+                        Some(&Value::Integer(r1 as i64))
+                    );
+                    assert_eq!(
+                        by_units.result.records[0].get("region"),
+                        Some(&Value::text("b"))
+                    );
+
+                    // WHERE rid = R1 -> ONLY Row 1 (physical rid lookup)!
+                    let by_rid = rt
+                        .execute_query(&format!(
+                            "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
+                        ))
+                        .expect("where rid = R1");
+                    assert_eq!(
+                        by_rid.result.records.len(),
+                        1,
+                        "indexed={indexed} {phase}: WHERE rid = {r1} must resolve TimeSeries"
+                    );
+                    assert_eq!(
+                        by_rid.result.records[0].get("rid"),
+                        Some(&Value::UnsignedInteger(r1))
+                    );
+                    assert_eq!(
+                        by_rid.result.records[0].get("id"),
+                        Some(&Value::Integer(900_001))
+                    );
+                    assert_eq!(
+                        by_rid.result.records[0].get("region"),
+                        Some(&Value::text("a"))
+                    );
+                    assert_eq!(
+                        by_rid.result.records[0].get("units"),
+                        Some(&Value::Integer(40))
+                    );
+                };
+
+                assert_selects(&runtime, "pre-checkpoint");
+                runtime.checkpoint().expect("checkpoint");
+                assert_selects(&runtime, "post-checkpoint");
+                (r1, r5)
+            };
+
+            // Reopen, verify selects, then DELETE WHERE id = R1 and verify ONLY business id == R1
+            // rows are deleted while Row 1 (rid == R1, id == 900001, 'a'), Row 5 ('e'), and
+            // Row 6 (id == 'tick-{r1}', 'f') survive!
+            {
+                let reopened = RedDBRuntime::with_options(opts.clone()).expect("reopen 1");
+                // Verify indexed + unindexed SELECTs work identically AFTER checkpoint + reopen!
+                let post_reopen_id = reopened
+                    .execute_query(&format!(
+                        "SELECT rid, id, region FROM ticks WHERE id = {r1} ORDER BY region ASC"
+                    ))
+                    .expect("where id after reopen");
+                assert!(
+                    post_reopen_id.result.records.len() == 2
+                        || post_reopen_id.result.records.len() == 3,
+                    "indexed={indexed} post-reopen WHERE id={r1} got {:?}",
+                    post_reopen_id.result.records
+                );
+                assert!(post_reopen_id
+                    .result
+                    .records
+                    .iter()
+                    .all(|rec| rec.get("rid") != Some(&Value::UnsignedInteger(r1))));
+                let post_reopen_region = reopened
+                    .execute_query("SELECT id, units FROM ticks WHERE region = 'b'")
+                    .expect("where region after reopen");
+                assert_eq!(post_reopen_region.result.records.len(), 1);
+                let post_reopen_units = reopened
+                    .execute_query("SELECT id, region FROM ticks WHERE units = 41")
+                    .expect("where units after reopen");
+                assert_eq!(post_reopen_units.result.records.len(), 1);
+                let by_rid = reopened
+                    .execute_query(&format!(
+                        "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
+                    ))
+                    .expect("where rid after reopen");
+                assert_eq!(by_rid.result.records.len(), 1);
+                assert_eq!(
+                    by_rid.result.records[0].get("id"),
+                    Some(&Value::Integer(900_001))
+                );
+                assert_eq!(
+                    by_rid.result.records[0].get("region"),
+                    Some(&Value::text("a"))
+                );
+
+                reopened
+                    .execute_query("ALTER TABLE ticks SET APPEND_ONLY = false")
+                    .expect("disable append_only");
+                let deleted = reopened
+                    .execute_query(&format!(
+                        "DELETE FROM ticks WHERE id = {r1} RETURNING rid, id, region"
+                    ))
+                    .expect("delete where id = R1");
+                assert!(
+                    deleted.result.records.len() == 2 || deleted.result.records.len() == 3,
+                    "indexed={indexed}: DELETE WHERE id={r1} deleted {:?}",
+                    deleted.result.records
+                );
+                for rec in &deleted.result.records {
+                    assert_ne!(
+                        rec.get("rid"),
+                        Some(&Value::UnsignedInteger(r1)),
+                        "indexed={indexed}: DELETE WHERE id={r1} MUST NEVER delete Row 1 by physical rid!"
+                    );
+                    assert_ne!(rec.get("region"), Some(&Value::text("a")));
+                }
+                assert!(deleted
+                    .result
+                    .records
+                    .iter()
+                    .any(|rec| rec.get("region") == Some(&Value::text("b"))));
+                assert!(deleted
+                    .result
+                    .records
+                    .iter()
+                    .any(|rec| rec.get("region") == Some(&Value::text("c"))));
+
+                let remaining = reopened
+                    .execute_query("SELECT rid, id, region FROM ticks ORDER BY region ASC")
+                    .expect("remaining after delete");
+                assert!(
+                    remaining
+                        .result
+                        .records
+                        .iter()
+                        .any(|rec| rec.get("rid") == Some(&Value::UnsignedInteger(r1))
+                            && rec.get("id") == Some(&Value::Integer(900_001))
+                            && rec.get("region") == Some(&Value::text("a"))),
+                    "indexed={indexed}: Row 1 (rid={r1}, id=900001, 'a') MUST remain alive!"
+                );
+                assert!(
+                    remaining
+                        .result
+                        .records
+                        .iter()
+                        .any(|rec| rec.get("rid") == Some(&Value::UnsignedInteger(r5))
+                            && rec.get("region") == Some(&Value::text("e"))),
+                    "indexed={indexed}: Row 5 ('e') MUST remain alive!"
+                );
+                assert!(
+                    remaining.result.records.iter().any(|rec| rec.get("id")
+                        == Some(&Value::text(format!("tick-{r1}")))
+                        && rec.get("region") == Some(&Value::text("f"))),
+                    "indexed={indexed}: Row 6 ('tick-{r1}', 'f') MUST remain alive!"
+                );
+                assert!(
+                    remaining.result.records.iter().all(|rec| {
+                        rec.get("region") != Some(&Value::text("b"))
+                            && rec.get("region") != Some(&Value::text("c"))
+                    }),
+                    "indexed={indexed}: business-id rows 'b' and 'c' must be deleted!"
+                );
+                reopened.checkpoint().expect("checkpoint after delete");
+            }
+
+            // Second reopen confirms durable post-delete state.
+            let reopened2 = RedDBRuntime::with_options(opts).expect("reopen 2");
+            let remaining2 = reopened2
+                .execute_query("SELECT rid, id, region FROM ticks ORDER BY region ASC")
+                .expect("remaining after reopen 2");
+            assert_eq!(
+                remaining2.result.records[0].get("rid"),
+                Some(&Value::UnsignedInteger(r1))
+            );
+            assert_eq!(
+                remaining2.result.records[0].get("id"),
+                Some(&Value::Integer(900_001))
+            );
+            assert_eq!(
+                remaining2.result.records[0].get("region"),
+                Some(&Value::text("a"))
+            );
+            assert!(remaining2
+                .result
+                .records
+                .iter()
+                .any(|rec| rec.get("region") == Some(&Value::text("f"))));
+            assert!(remaining2
+                .result
+                .records
+                .iter()
+                .all(|rec| rec.get("region") != Some(&Value::text("b"))
+                    && rec.get("region") != Some(&Value::text("c"))));
+        }
     }
 }
 

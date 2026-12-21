@@ -959,33 +959,53 @@ impl HashProjection {
         entity: &UnifiedEntity,
         bytes_max: usize,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        if entity.xmax != 0 || !matches!(entity.kind, EntityKind::TableRow { .. }) {
+        if entity.xmax != 0 {
             return Ok(None);
         }
-        let EntityData::Row(row) = &entity.data else {
-            return Ok(None);
-        };
-        if let Some(named) = &row.named {
-            bounded_hash_index_key_from(
-                &self.columns,
-                bytes_max.min(self.key_bytes_max),
-                |column| self.field(column, |name| named.get(name)),
-            )
-        } else if let Some(schema) = row.schema.as_ref().or(self.schema.as_ref()) {
-            bounded_hash_index_key_from(
-                &self.columns,
-                bytes_max.min(self.key_bytes_max),
-                |column| {
-                    self.field(column, |name| {
-                        schema
-                            .iter()
-                            .position(|candidate| candidate == name)
-                            .and_then(|position| row.columns.get(position))
-                    })
-                },
-            )
-        } else {
-            Ok(None)
+        match (&entity.kind, &entity.data) {
+            (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
+                if let Some(named) = &row.named {
+                    bounded_hash_index_key_from(
+                        &self.columns,
+                        bytes_max.min(self.key_bytes_max),
+                        |column| self.field(column, |name| named.get(name)),
+                    )
+                } else if let Some(schema) = row.schema.as_ref().or(self.schema.as_ref()) {
+                    bounded_hash_index_key_from(
+                        &self.columns,
+                        bytes_max.min(self.key_bytes_max),
+                        |column| {
+                            self.field(column, |name| {
+                                schema
+                                    .iter()
+                                    .position(|candidate| candidate == name)
+                                    .and_then(|position| row.columns.get(position))
+                            })
+                        },
+                    )
+                } else {
+                    Ok(None)
+                }
+            }
+            (EntityKind::TimeSeriesPoint(_), EntityData::TimeSeries(ts)) => {
+                bounded_hash_index_key_from(
+                    &self.columns,
+                    bytes_max.min(self.key_bytes_max),
+                    |column| match column {
+                        "metric" => Some(std::borrow::Cow::Owned(reddb_types::Value::text(
+                            ts.metric.as_str(),
+                        ))),
+                        "timestamp_ns" | "timestamp" | "time" => Some(std::borrow::Cow::Owned(
+                            reddb_types::Value::UnsignedInteger(ts.timestamp_ns),
+                        )),
+                        "value" => {
+                            Some(std::borrow::Cow::Owned(reddb_types::Value::Float(ts.value)))
+                        }
+                        _ => self.field(column, |name| ts.fields.get(name)),
+                    },
+                )
+            }
+            _ => Ok(None),
         }
     }
 
