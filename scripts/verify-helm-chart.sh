@@ -165,8 +165,15 @@ assert_grep 'name: REDDB_CERTIFICATE' "${TMP}/cluster-vault.yaml"
 assert_not_grep 'name: REDDB_PASSWORD' "${TMP}/cluster-vault.yaml"
 
 # --- Structural YAML validation (Services, NetworkPolicy, Examples) -----------
-if command -v python3 >/dev/null 2>&1; then
-  python3 - "${TMP}" "${CHART}" "${K8S_EXAMPLES}" <<'PY'
+PYTHON_BIN=""
+for candidate in python3 python; do
+  if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" -c 'import sys' >/dev/null 2>&1; then
+    PYTHON_BIN="${candidate}"
+    break
+  fi
+done
+if [ -n "${PYTHON_BIN}" ]; then
+  "${PYTHON_BIN}" - "${TMP}" "${CHART}" "${K8S_EXAMPLES}" <<'PY'
 import json
 import pathlib
 import sys
