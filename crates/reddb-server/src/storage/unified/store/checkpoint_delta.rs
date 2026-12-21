@@ -6,8 +6,30 @@ enum SparseCheckpointValue {
     Cached,
     Wal(super::checkpoint_wal::WalRowReference),
     Verified(Vec<u8>),
-    VerifiedPrekeyed { key: Vec<u8>, value: Vec<u8> },
+    VerifiedPrekeyed {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    VerifiedPreencoded {
+        key: Vec<u8>,
+        cell: Vec<u8>,
+        overflow_proofs: Vec<(u32, [u8; 32])>,
+    },
     Projected(Vec<u8>),
+}
+
+/// Pre-encoded B-tree leaf cell produced off-lock by
+/// `value_layout::prewrite_overflow_batch` (`B-114b-2`), paired with the exact
+/// `(page_id, image_digest)` entries of its overflow chain (empty if the
+/// encoded cell fit inline).
+pub(super) struct PreencodedSparseCell {
+    pub(super) cell: Vec<u8>,
+    pub(super) overflow_proofs: Vec<(u32, [u8; 32])>,
+}
+
+pub(super) enum PreverifiedRowPayload {
+    Raw(Vec<u8>),
+    Preencoded(PreencodedSparseCell),
 }
 
 /// Pre-validated, pre-serialized row produced off-lock by
@@ -15,7 +37,7 @@ enum SparseCheckpointValue {
 /// `apply_sparse_checkpoint_tree_with` without re-reading segments or WAL.
 pub(super) struct PreverifiedSparseRow {
     pub(super) key: Vec<u8>,
-    pub(super) bytes: Vec<u8>,
+    pub(super) payload: PreverifiedRowPayload,
     pub(super) is_insert: bool,
 }
 
@@ -433,6 +455,9 @@ pub(crate) struct VolumeDeltaTelemetry {
     pub off_lock_catchup_rows: u64,
     pub off_lock_tail_rows: u64,
     pub off_lock_aborted: u64,
+    pub off_lock_overflow_pages_prewritten: u64,
+    pub off_lock_overflow_pages_attached: u64,
+    pub off_lock_overflow_pages_reclaimed: u64,
     pub checkpoints_total: u64,
     pub lock_hold_ms_last: u64,
     pub lock_hold_ms_max: u64,
@@ -456,6 +481,24 @@ pub(crate) struct VolumeDeltaTelemetry {
 }
 
 #[derive(Default)]
+enum PrewriteEpochState {
+    #[default]
+    Idle,
+    /// An off-lock `prepare_sparse_cold_delta` thread is actively streaming
+    /// `prewrite_overflow_batch` and/or `sync_file_data()` WITHOUT holding
+    /// `vault_publication_lock`. Because it never acquires
+    /// `vault_publication_lock` while in `Streaming`, lock holders can safely
+    /// request cancellation and wait on `changed`.
+    Streaming { epoch: u64, cancel_requested: bool },
+    /// Off-lock prewrite completed and registered every allocated overflow
+    /// page ID here. Adopted by `persist_to_pages` or reclaimed cleanly by
+    /// `flush_paged_registry_with`.
+    Ready { epoch: u64, page_ids: Vec<u32> },
+    /// Off-lock prewrite hit an I/O error and fenced ownership on the pager.
+    Failed { epoch: u64 },
+}
+
+#[derive(Default)]
 pub(in crate::storage::unified) struct VolumeDeltaTracker {
     in_flight: std::collections::HashSet<String>,
     /// Keyed by monotonic unique `staging_id` (NEVER by collection name alone)
@@ -465,6 +508,7 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     /// each other (`M-14` Stage 1B).
     next_staging_id: u64,
     staging_first_pubs: HashMap<u64, ActiveFirstPubStaging>,
+    prewrite: PrewriteEpochState,
     cur_sparse_validate_ms: u64,
     cur_sparse_data_ms: u64,
     cur_sparse_postings_ms: u64,
@@ -692,6 +736,110 @@ impl VolumeDeltaCoordinator {
 
     pub(super) fn note_off_lock_aborted(&self) {
         self.state.lock().telemetry.off_lock_aborted += 1;
+    }
+
+    pub(super) fn note_off_lock_overflow_prewritten(&self, pages: usize) {
+        let mut state = self.state.lock();
+        state.telemetry.off_lock_overflow_pages_prewritten = state
+            .telemetry
+            .off_lock_overflow_pages_prewritten
+            .saturating_add(pages as u64);
+    }
+
+    pub(super) fn note_off_lock_overflow_attached(&self, pages: usize) {
+        let mut state = self.state.lock();
+        state.telemetry.off_lock_overflow_pages_attached = state
+            .telemetry
+            .off_lock_overflow_pages_attached
+            .saturating_add(pages as u64);
+    }
+
+    pub(super) fn note_off_lock_overflow_reclaimed(&self, pages: usize) {
+        let mut state = self.state.lock();
+        state.telemetry.off_lock_overflow_pages_reclaimed = state
+            .telemetry
+            .off_lock_overflow_pages_reclaimed
+            .saturating_add(pages as u64);
+    }
+
+    pub(super) fn is_prewrite_idle(&self) -> bool {
+        matches!(self.state.lock().prewrite, PrewriteEpochState::Idle)
+    }
+
+    pub(super) fn begin_prewrite_streaming(&self, epoch: u64) -> bool {
+        let mut state = self.state.lock();
+        if !matches!(state.prewrite, PrewriteEpochState::Idle) {
+            return false;
+        }
+        state.prewrite = PrewriteEpochState::Streaming {
+            epoch,
+            cancel_requested: false,
+        };
+        true
+    }
+
+    pub(super) fn is_prewrite_cancel_requested(&self, epoch: u64) -> bool {
+        !matches!(
+            self.state.lock().prewrite,
+            PrewriteEpochState::Streaming {
+                epoch: active,
+                cancel_requested: false,
+            } if active == epoch
+        )
+    }
+
+    pub(super) fn finish_prewrite_streaming(&self, epoch: u64, page_ids: Vec<u32>) {
+        let mut state = self.state.lock();
+        if matches!(state.prewrite, PrewriteEpochState::Streaming { epoch: active, .. } if active == epoch)
+        {
+            state.prewrite = PrewriteEpochState::Ready { epoch, page_ids };
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn fail_prewrite_streaming(&self, epoch: u64) {
+        let mut state = self.state.lock();
+        if matches!(state.prewrite, PrewriteEpochState::Streaming { epoch: active, .. } if active == epoch)
+        {
+            state.prewrite = PrewriteEpochState::Failed { epoch };
+            self.changed.notify_all();
+        }
+    }
+
+    /// Wait for any in-flight off-lock overflow prewrite (`Streaming`) to finish
+    /// (requesting early cancellation of its off-lock `sync_file_data`), then
+    /// take any `Ready` prewrite epoch and its full list of reserved page IDs.
+    ///
+    /// Safe to call while holding `vault_publication_lock`: `Streaming` never
+    /// acquires `vault_publication_lock` before transitioning to `Ready`/`Failed`.
+    pub(super) fn take_ready_prewrite_waiting(
+        &self,
+    ) -> Result<Option<(u64, Vec<u32>)>, StoreError> {
+        let mut state = self.state.lock();
+        loop {
+            match &mut state.prewrite {
+                PrewriteEpochState::Streaming {
+                    cancel_requested, ..
+                } => {
+                    *cancel_requested = true;
+                    self.changed.wait(&mut state);
+                }
+                PrewriteEpochState::Idle => return Ok(None),
+                PrewriteEpochState::Ready { .. } => {
+                    let PrewriteEpochState::Ready { epoch, page_ids } =
+                        std::mem::replace(&mut state.prewrite, PrewriteEpochState::Idle)
+                    else {
+                        unreachable!();
+                    };
+                    return Ok(Some((epoch, page_ids)));
+                }
+                PrewriteEpochState::Failed { epoch } => {
+                    return Err(StoreError::Io(std::io::Error::other(format!(
+                        "off-lock overflow prewrite epoch {epoch} failed; recovery required"
+                    ))));
+                }
+            }
+        }
     }
 
     pub(super) fn begin_checkpoint_phase_accum(&self) {
@@ -2336,6 +2484,7 @@ impl UnifiedStore {
     /// exact retained WAL record. Deferred MVCC rows are revisited when their
     /// transaction outcome changes, without inspecting unchanged payloads.
     /// Unknown edits, reader pins and exhausted journals retain the full path.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_checkpoint_tree(
         &self,
         collection: &str,
@@ -2345,6 +2494,7 @@ impl UnifiedStore {
         current: &mut CheckpointVersion,
         backing_wait: Option<std::time::Duration>,
         prepared_delta: Option<&super::checkpoint_cold_append::PreparedSparseDelta>,
+        adopted_prewrite: Option<(u64, &mut std::collections::HashSet<u32>)>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if manager.has_backing() {
             return self.sparse_cold_row_tree(
@@ -2355,6 +2505,7 @@ impl UnifiedStore {
                 current,
                 backing_wait,
                 prepared_delta,
+                adopted_prewrite,
             );
         }
         // A collection with no base yet got one deferred by its previous
@@ -2403,6 +2554,7 @@ impl UnifiedStore {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -2418,6 +2570,7 @@ impl UnifiedStore {
         base_max_id: Option<u64>,
         precomputed_ids: Option<&std::collections::BTreeSet<EntityId>>,
         mut preverified_rows: Option<&mut HashMap<EntityId, PreverifiedSparseRow>>,
+        mut remaining_prewritten_pages: Option<&mut std::collections::HashSet<u32>>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if previous.untracked_visibility_revision != current.untracked_visibility_revision {
             return declined("untracked visibility changed");
@@ -2481,13 +2634,39 @@ impl UnifiedStore {
                         delta.replacements.push(id.raw());
                     }
                 }
-                upserts.push((
-                    id,
-                    SparseCheckpointValue::VerifiedPrekeyed {
-                        key: pre.key,
-                        value: pre.bytes,
-                    },
-                ));
+                match pre.payload {
+                    PreverifiedRowPayload::Raw(bytes) => {
+                        upserts.push((
+                            id,
+                            SparseCheckpointValue::VerifiedPrekeyed {
+                                key: pre.key,
+                                value: bytes,
+                            },
+                        ));
+                    }
+                    PreverifiedRowPayload::Preencoded(cell) => {
+                        let valid_prewritten = cell.overflow_proofs.is_empty()
+                            || (self.ownership_active_epoch.load(Ordering::Acquire) != 0
+                                && remaining_prewritten_pages.as_ref().is_some_and(|set| {
+                                    cell.overflow_proofs
+                                        .iter()
+                                        .all(|(pid, _)| set.contains(pid))
+                                }));
+                        if !valid_prewritten || !pre.is_insert {
+                            return declined(
+                                "prewritten overflow pages are no longer active for this epoch",
+                            );
+                        }
+                        upserts.push((
+                            id,
+                            SparseCheckpointValue::VerifiedPreencoded {
+                                key: pre.key,
+                                cell: cell.cell,
+                                overflow_proofs: cell.overflow_proofs,
+                            },
+                        ));
+                    }
+                }
                 continue;
             }
             let existing = if base_max_id.is_some_and(|max_id| id.raw() > max_id) {
@@ -2715,6 +2894,58 @@ impl UnifiedStore {
                 result
             })
         };
+        let apply_preencoded_raw = |items: &[(Vec<u8>, Vec<u8>)],
+                                    proofs: &[(u32, [u8; 32])],
+                                    remaining: Option<&mut std::collections::HashSet<u32>>|
+         -> Result<(), StoreError> {
+            if !proofs.is_empty() {
+                tree.attach_prewritten_page_proofs(proofs)
+                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+            }
+            let refs: Vec<(&[u8], &[u8])> = items
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            tree.bulk_insert_preencoded_sorted(&refs)
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+            if !proofs.is_empty() {
+                if let Some(set) = remaining {
+                    for &(pid, _) in proofs {
+                        set.remove(&pid);
+                    }
+                }
+                self.volume_deltas
+                    .note_off_lock_overflow_attached(proofs.len());
+            }
+            #[cfg(debug_assertions)]
+            if std::env::var_os("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH").is_some() {
+                self.pager
+                    .as_ref()
+                    .expect("paged checkpoint")
+                    .sync()
+                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+                std::process::exit(193);
+            }
+            Ok(())
+        };
+        #[cfg(test)]
+        let apply_preencoded =
+            |items: &[(Vec<u8>, Vec<u8>)],
+             proofs: &[(u32, [u8; 32])],
+             remaining: Option<&mut std::collections::HashSet<u32>>| {
+                BATCH_PAGE_READS.with(|reads| {
+                    let Some(before) = reads.get() else {
+                        return apply_preencoded_raw(items, proofs, remaining);
+                    };
+                    let (result, work) = reddb_engine::storage::scan_metrics::capture(|| {
+                        apply_preencoded_raw(items, proofs, remaining)
+                    });
+                    reads.set(Some(before + work.logical_page_reads));
+                    result
+                })
+            };
+        #[cfg(not(test))]
+        let apply_preencoded = apply_preencoded_raw;
         let (batch_rows_cap, batch_bytes_cap) = if verified_budget >= 8 * 1024 * 1024 {
             (
                 crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX,
@@ -2725,7 +2956,43 @@ impl UnifiedStore {
         };
         let mut batch = Vec::with_capacity(upserts.len().min(batch_rows_cap));
         let mut batch_bytes = 0_usize;
+        let mut preencoded_batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut preencoded_proofs: Vec<(u32, [u8; 32])> = Vec::new();
         for (id, source) in upserts {
+            if let SparseCheckpointValue::VerifiedPreencoded {
+                key,
+                cell,
+                overflow_proofs,
+            } = source
+            {
+                if !batch.is_empty() {
+                    apply_inline_skipped_bytes += batch_bytes;
+                    apply(&batch, batch_bytes)?;
+                    batch.clear();
+                    batch_bytes = 0;
+                }
+                if !preencoded_batch.is_empty() && preencoded_batch.len() >= batch_rows_cap {
+                    apply_preencoded(
+                        &preencoded_batch,
+                        &preencoded_proofs,
+                        remaining_prewritten_pages.as_deref_mut(),
+                    )?;
+                    preencoded_batch.clear();
+                    preencoded_proofs.clear();
+                }
+                preencoded_batch.push((key, cell));
+                preencoded_proofs.extend(overflow_proofs);
+                continue;
+            }
+            if !preencoded_batch.is_empty() {
+                apply_preencoded(
+                    &preencoded_batch,
+                    &preencoded_proofs,
+                    remaining_prewritten_pages.as_deref_mut(),
+                )?;
+                preencoded_batch.clear();
+                preencoded_proofs.clear();
+            }
             let (key, value) = match source {
                 SparseCheckpointValue::Cached => (
                     id.raw().to_be_bytes().to_vec(),
@@ -2746,6 +3013,7 @@ impl UnifiedStore {
                     (id.raw().to_be_bytes().to_vec(), value)
                 }
                 SparseCheckpointValue::VerifiedPrekeyed { key, value } => (key, value),
+                SparseCheckpointValue::VerifiedPreencoded { .. } => unreachable!(),
             };
             let bytes = key.len() + value.len();
             if !batch.is_empty()
@@ -2759,6 +3027,13 @@ impl UnifiedStore {
             }
             batch_bytes += bytes;
             batch.push((key, value));
+        }
+        if !preencoded_batch.is_empty() {
+            apply_preencoded(
+                &preencoded_batch,
+                &preencoded_proofs,
+                remaining_prewritten_pages.as_deref_mut(),
+            )?;
         }
         if !batch.is_empty() {
             apply_inline_skipped_bytes += batch_bytes;
@@ -3033,5 +3308,343 @@ mod tests {
 
         drop(guard1);
         assert!(!store.volume_deltas.has_in_flight_staging());
+    }
+
+    fn b114b2_incompressible_body(seed: u64) -> String {
+        // Deterministic 12 KiB Base64-alphabet payload from 9 KiB of BLAKE3
+        // XOF entropy so neither zstd (`NATIVE_COMPRESS_THRESHOLD`) nor LZ4
+        // can compress it below `OVERFLOW_THRESHOLD` (6,144 B) and every row
+        // spills cleanly to dedicated overflow pages.
+        let mut out = [0u8; 9_216];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"b114b2-body-");
+        hasher.update(&seed.to_le_bytes());
+        hasher.finalize_xof().fill(&mut out);
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::with_capacity((out.len() / 3) * 4);
+        for tri in out.chunks_exact(3) {
+            let n = (u32::from(tri[0]) << 16) | (u32::from(tri[1]) << 8) | u32::from(tri[2]);
+            s.push(B64[((n >> 18) & 0x3f) as usize] as char);
+            s.push(B64[((n >> 12) & 0x3f) as usize] as char);
+            s.push(B64[((n >> 6) & 0x3f) as usize] as char);
+            s.push(B64[(n & 0x3f) as usize] as char);
+        }
+        s
+    }
+
+    fn b114b2_open_runtime(path: &std::path::Path) -> crate::RedDBRuntime {
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(path.to_owned())
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0),
+        )
+        .expect("open disk runtime");
+        rt.stop_background_tasks_for_test();
+        rt
+    }
+
+    fn b114b2_insert_blobs(rt: &crate::RedDBRuntime, range: std::ops::Range<u64>) {
+        let ids: Vec<u64> = range.collect();
+        for chunk in ids.chunks(32) {
+            let mut sql = String::from("INSERT INTO blobs (id, body) VALUES ");
+            for (idx, &id) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                let body = b114b2_incompressible_body(id);
+                sql.push_str(&format!("({id}, '{body}')"));
+            }
+            rt.execute_query(&sql).expect("insert blobs");
+        }
+    }
+
+    fn b114b2_assert_scrub_clean(path: &std::path::Path) {
+        let report = crate::storage::compact::scrub_paged(path).expect("scrub_paged");
+        assert!(
+            report.trees.findings.is_empty(),
+            "expected 0 scrub tree findings, got {:?}",
+            report.trees.findings
+        );
+        assert_eq!(
+            report.unclassified_pages, 0,
+            "expected 0 unclassified pages after off-lock overflow prewrite"
+        );
+    }
+
+    #[test]
+    fn b114b2_offlock_overflow_prewrite_attaches_and_reopens_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b114b2_attach.rdb");
+
+        {
+            let rt = b114b2_open_runtime(&path);
+            rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
+                .expect("create table");
+            b114b2_insert_blobs(&rt, 1..41);
+            rt.checkpoint().expect("seed checkpoint");
+
+            // Insert 600 x 8 KiB incompressible rows (> CHECKPOINT_BATCH_ROWS
+            // = 512 and > PREWRITE_MIN_TOTAL_BYTES) to trigger off-lock
+            // overflow prewrite + off-lock sync_file_data() + under-lock proof
+            // attach.
+            b114b2_insert_blobs(&rt, 41..641);
+            rt.checkpoint().expect("delta checkpoint");
+
+            let telemetry = rt.db().store().volume_delta_telemetry();
+            assert!(
+                telemetry.off_lock_overflow_pages_prewritten >= 600,
+                "expected >= 600 off-lock prewritten overflow pages, got {:?}",
+                telemetry
+            );
+            assert_eq!(
+                telemetry.off_lock_overflow_pages_attached,
+                telemetry.off_lock_overflow_pages_prewritten,
+                "every prewritten overflow page should attach cleanly when nothing is superseded: {:?}",
+                telemetry
+            );
+            assert_eq!(
+                telemetry.off_lock_overflow_pages_reclaimed, 0,
+                "expected 0 reclaimed pages on clean attach: {:?}",
+                telemetry
+            );
+            assert_eq!(
+                rt.db()
+                    .store()
+                    .ownership_active_epoch
+                    .load(Ordering::Acquire),
+                0
+            );
+            rt.graceful_shutdown(false).expect("shutdown");
+        }
+
+        // Verify cold reopen exact data integrity + offline scrub parity.
+        {
+            let rt = b114b2_open_runtime(&path);
+            let cnt = rt
+                .execute_query("SELECT COUNT(*) AS c FROM blobs")
+                .expect("count")
+                .result
+                .records[0]
+                .get("c")
+                .cloned();
+            assert_eq!(cnt, Some(Value::Integer(640)));
+            for id in [1u64, 40, 41, 320, 640] {
+                let body = rt
+                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
+                    .expect("point select")
+                    .result
+                    .records[0]
+                    .get("body")
+                    .cloned();
+                assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
+            }
+            rt.graceful_shutdown(false).expect("shutdown");
+        }
+        b114b2_assert_scrub_clean(&path);
+    }
+
+    #[test]
+    fn b114b2_superseded_and_registry_reclaimed_prewritten_pages_stay_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b114b2_reclaim.rdb");
+
+        {
+            let rt = b114b2_open_runtime(&path);
+            rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
+                .expect("create table");
+            b114b2_insert_blobs(&rt, 1..41);
+            rt.checkpoint().expect("seed checkpoint");
+
+            // Case A: prepare off-lock overflow prewrite on 600 rows, then
+            // supersede 10 of those rows before flushing the prepared delta.
+            b114b2_insert_blobs(&rt, 41..641);
+            let store = rt.db().store();
+            let prepared = store
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("prepare_paced_primary")
+                .expect("expected prepared sparse delta");
+            let prewritten_a = store
+                .volume_delta_telemetry()
+                .off_lock_overflow_pages_prewritten;
+            assert!(prewritten_a >= 600, "prewritten_a={prewritten_a}");
+            assert_ne!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+
+            for id in 50u64..60 {
+                let updated = b114b2_incompressible_body(10_000 + id);
+                rt.execute_query(&format!(
+                    "UPDATE blobs SET body = '{updated}' WHERE id = {id}"
+                ))
+                .expect("supersede row");
+            }
+            // Insert 5 extra tail rows after prepare as well.
+            b114b2_insert_blobs(&rt, 641..646);
+
+            store
+                .persist_checkpoint(
+                    false,
+                    Some(&prepared),
+                    ReaderDeferral::Never,
+                    None,
+                    &HashMap::new(),
+                )
+                .expect("flush superseded delta");
+
+            let tel_a = store.volume_delta_telemetry();
+            assert!(
+                tel_a.off_lock_overflow_pages_attached >= 590,
+                "expected >= 590 attached pages: {:?}",
+                tel_a
+            );
+            assert!(
+                tel_a.off_lock_overflow_pages_reclaimed >= 10,
+                "expected >= 10 superseded prewritten pages reclaimed: {:?}",
+                tel_a
+            );
+            assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+
+            // Case B: prepare off-lock prewrite on another 600 rows, then run
+            // an intervening `flush_paged_registry()` (as concurrent DDL does)
+            // BEFORE the checkpoint consumes `prepared_b`.
+            b114b2_insert_blobs(&rt, 646..1246);
+            let prepared_b = store
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("prepare_b")
+                .expect("expected prepared_b");
+            let prewritten_b_total = store
+                .volume_delta_telemetry()
+                .off_lock_overflow_pages_prewritten;
+            assert!(prewritten_b_total >= prewritten_a + 600);
+
+            // Intervening registry flush must cleanly reclaim all ready
+            // prewritten pages and close the prewrite epoch.
+            store.flush_paged_registry().expect("flush_paged_registry");
+            let tel_after_ddl = store.volume_delta_telemetry();
+            assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+            assert!(
+                tel_after_ddl.off_lock_overflow_pages_reclaimed
+                    >= tel_a.off_lock_overflow_pages_reclaimed + 600,
+                "expected flush_paged_registry to reclaim >= 600 prewritten pages: {:?}",
+                tel_after_ddl
+            );
+
+            // Passing the now-reclaimed `prepared_b` into checkpoint must fall
+            // back cleanly without referencing any reclaimed page IDs.
+            store
+                .persist_checkpoint(
+                    false,
+                    Some(&prepared_b),
+                    ReaderDeferral::Never,
+                    None,
+                    &HashMap::new(),
+                )
+                .expect("flush with invalidated prepared_b");
+            // One clean follow-up checkpoint lets deferred-reclamation pages
+            // return to the freelist with zero active readers.
+            rt.checkpoint().expect("final clean checkpoint");
+            rt.graceful_shutdown(false).expect("shutdown");
+        }
+
+        {
+            let rt = b114b2_open_runtime(&path);
+            let cnt = rt
+                .execute_query("SELECT COUNT(*) AS c FROM blobs")
+                .expect("count")
+                .result
+                .records[0]
+                .get("c")
+                .cloned();
+            assert_eq!(cnt, Some(Value::Integer(1245)));
+            for id in 50u64..60 {
+                let body = rt
+                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
+                    .expect("verify superseded row")
+                    .result
+                    .records[0]
+                    .get("body")
+                    .cloned();
+                assert_eq!(
+                    body,
+                    Some(Value::text(b114b2_incompressible_body(10_000 + id)))
+                );
+            }
+            for id in [41u64, 645, 646, 1245] {
+                let body = rt
+                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
+                    .expect("verify tail/fallback row")
+                    .result
+                    .records[0]
+                    .get("body")
+                    .cloned();
+                assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
+            }
+            rt.graceful_shutdown(false).expect("shutdown");
+        }
+        b114b2_assert_scrub_clean(&path);
+    }
+
+    #[test]
+    fn b114b2_crash_recovery_reclaims_unfinished_prewritten_overflow_epoch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b114b2_crash.rdb");
+
+        {
+            let rt = b114b2_open_runtime(&path);
+            rt.execute_query("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
+                .expect("create table");
+            b114b2_insert_blobs(&rt, 1..41);
+            rt.checkpoint().expect("seed checkpoint");
+
+            b114b2_insert_blobs(&rt, 41..641);
+            let store = rt.db().store();
+            let _prepared = store
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("prepare_paced_primary")
+                .expect("expected prepared sparse delta");
+
+            let tel = store.volume_delta_telemetry();
+            assert!(
+                tel.off_lock_overflow_pages_prewritten >= 600,
+                "expected >= 600 prewritten overflow pages: {:?}",
+                tel
+            );
+            assert_ne!(
+                store.ownership_active_epoch.load(Ordering::Acquire),
+                0,
+                "prewrite ownership epoch must be active before simulated crash"
+            );
+            // Drop runtime + prepared WITHOUT calling checkpoint() so the
+            // ownership epoch remains unfinished in the WAL (simulated crash
+            // right after off-lock prewrite + sync_file_data, before catalog
+            // publication).
+        }
+
+        // Reopen from disk: recovery must reclaim all uncommitted prewritten
+        // overflow reservations and replay all 600 WAL-committed rows cleanly.
+        {
+            let rt = b114b2_open_runtime(&path);
+            let cnt = rt
+                .execute_query("SELECT COUNT(*) AS c FROM blobs")
+                .expect("count after recovery")
+                .result
+                .records[0]
+                .get("c")
+                .cloned();
+            assert_eq!(cnt, Some(Value::Integer(640)));
+            for id in [1u64, 40, 41, 320, 640] {
+                let body = rt
+                    .execute_query(&format!("SELECT body FROM blobs WHERE id = {id}"))
+                    .expect("verify recovered row")
+                    .result
+                    .records[0]
+                    .get("body")
+                    .cloned();
+                assert_eq!(body, Some(Value::text(b114b2_incompressible_body(id))));
+            }
+            rt.checkpoint().expect("post-recovery checkpoint");
+            rt.graceful_shutdown(false).expect("shutdown");
+        }
+        b114b2_assert_scrub_clean(&path);
     }
 }

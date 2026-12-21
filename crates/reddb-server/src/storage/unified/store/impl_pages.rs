@@ -1518,6 +1518,7 @@ impl UnifiedStore {
             return Ok(());
         };
         let _ownership_guard = pager.lock_ownership_mutations();
+        let reclaimed_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
         struct RegistryPublication<'a> {
             pager: &'a Pager,
             active: bool,
@@ -1529,7 +1530,28 @@ impl UnifiedStore {
                 }
             }
         }
-        let epoch = if let Some(commit) = &self.commit {
+        let mut publication = RegistryPublication {
+            pager,
+            active: reclaimed_prewrite.is_some(),
+        };
+        let epoch = if let Some((pre_epoch, mut page_ids)) = reclaimed_prewrite {
+            if self.ownership_active_epoch.load(Ordering::Acquire) != pre_epoch {
+                return Err(StoreError::Io(std::io::Error::other(
+                    "reclaimed prewrite ownership epoch is no longer active",
+                )));
+            }
+            if !page_ids.is_empty() {
+                page_ids.sort_unstable();
+                let count = page_ids.len();
+                for pid in page_ids {
+                    pager
+                        .free_page(pid)
+                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                }
+                self.volume_deltas.note_off_lock_overflow_reclaimed(count);
+            }
+            Some(pre_epoch)
+        } else if let Some(commit) = &self.commit {
             if self.ownership_active_epoch.load(Ordering::Acquire) == 0 {
                 commit.sync_pending().map_err(StoreError::Io)?;
                 commit.force_sync().map_err(StoreError::Io)?;
@@ -1539,16 +1561,13 @@ impl UnifiedStore {
                 commit
                     .begin_page_ownership_epoch(self, epoch)
                     .map_err(StoreError::Io)?;
+                publication.active = true;
                 Some(epoch)
             } else {
                 None
             }
         } else {
             None
-        };
-        let mut publication = RegistryPublication {
-            pager,
-            active: epoch.is_some(),
         };
         change()?;
 
@@ -2174,6 +2193,7 @@ impl UnifiedStore {
                                 tree,
                                 previous,
                                 &mut current,
+                                None,
                                 None,
                                 None,
                             )?;
@@ -3567,6 +3587,23 @@ impl UnifiedStore {
         // Prevent unrelated allocations or frees from being attributed to
         // this checkpoint's ownership epoch.
         let ownership_guard = pager.lock_ownership_mutations();
+        let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
+
+        struct InterruptedOwnership<'a> {
+            pager: &'a Pager,
+            active: bool,
+        }
+        impl Drop for InterruptedOwnership<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.pager.fence_interrupted_ownership();
+                }
+            }
+        }
+        let mut ownership = InterruptedOwnership {
+            pager,
+            active: self.commit.is_some() || ready_prewrite.is_some(),
+        };
 
         match pager.read_manifest_page() {
             Ok(_) => {}
@@ -3588,30 +3625,26 @@ impl UnifiedStore {
             commit.force_sync().map_err(StoreError::Io)?;
         }
 
-        struct InterruptedOwnership<'a> {
-            pager: &'a Pager,
-            active: bool,
-        }
-        impl Drop for InterruptedOwnership<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    self.pager.fence_interrupted_ownership();
-                }
-            }
-        }
-        let mut ownership = InterruptedOwnership {
-            pager,
-            active: self.commit.is_some(),
-        };
+        let mut adopted_prewrite: Option<(u64, std::collections::HashSet<u32>)> = None;
         let checkpoint = if let Some(commit) = &self.commit {
             let boundary = commit.checkpoint_boundary();
-            let epoch = commit
-                .next_page_ownership_epoch(self)
-                .map_err(StoreError::Io)?;
-            commit
-                .begin_page_ownership_epoch(self, epoch)
-                .map_err(StoreError::Io)?;
-            Some((commit, epoch, boundary))
+            if let Some((pre_epoch, pre_page_ids)) = ready_prewrite {
+                if self.ownership_active_epoch.load(Ordering::Acquire) != pre_epoch {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "adopted prewrite ownership epoch is no longer active",
+                    )));
+                }
+                adopted_prewrite = Some((pre_epoch, pre_page_ids.into_iter().collect()));
+                Some((commit, pre_epoch, boundary))
+            } else {
+                let epoch = commit
+                    .next_page_ownership_epoch(self)
+                    .map_err(StoreError::Io)?;
+                commit
+                    .begin_page_ownership_epoch(self, epoch)
+                    .map_err(StoreError::Io)?;
+                Some((commit, epoch, boundary))
+            }
         } else {
             None
         };
@@ -3806,6 +3839,7 @@ impl UnifiedStore {
                         &mut version,
                         backing_wait(),
                         prepared_delta,
+                        adopted_prewrite.as_mut().map(|(e, pages)| (*e, pages)),
                     )?;
                     // A reader that left between the delta's wait and the
                     // question why it gave up leaves the delta possible now.
@@ -3823,6 +3857,7 @@ impl UnifiedStore {
                                     &mut version,
                                     backing_wait(),
                                     prepared_delta,
+                                    adopted_prewrite.as_mut().map(|(e, pages)| (*e, pages)),
                                 )?;
                             } else {
                                 super::checkpoint_delta::refuse(declined);
@@ -4199,6 +4234,24 @@ impl UnifiedStore {
                 .sync()
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             std::process::exit(196);
+        }
+        // Reclaim any prewritten overflow pages that were NOT attached to a
+        // live B-tree (e.g., superseded rows, aborted/declined sparse delta, or
+        // reader-deferred collection) BEFORE encoding the deferred-free ledger
+        // in `publish_reclaimable_trees` so zero pages are ever left
+        // unclassified (`B-114b-2`).
+        if let Some((_, unused_prewritten)) = adopted_prewrite.take() {
+            if !unused_prewritten.is_empty() {
+                let mut unused: Vec<u32> = unused_prewritten.into_iter().collect();
+                unused.sort_unstable();
+                let count = unused.len();
+                for pid in unused {
+                    pager
+                        .free_page(pid)
+                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                }
+                self.volume_deltas.note_off_lock_overflow_reclaimed(count);
+            }
         }
         self.publish_reclaimable_trees(
             pager,
