@@ -993,16 +993,21 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         .build()
         .map_err(|err| format!("stateless router tokio runtime: {err}"))?;
 
-    tokio_runtime.block_on(async move {
+    let result = tokio_runtime.block_on(async move {
+        // Register before accepting traffic. A container's PID 1 can ignore
+        // SIGTERM by default, and the router never boots the data-node handler.
+        #[cfg(unix)]
+        let shutdown = router_shutdown_signal()
+            .map_err(|err| format!("install stateless router signal handlers: {err}"))?;
+        #[cfg(not(unix))]
+        let shutdown = tokio::signal::ctrl_c();
+
         let http_listener = tokio::net::TcpListener::bind(&http_bind_addr)
             .await
             .map_err(|err| format!("bind stateless router HTTP {http_bind_addr}: {err}"))?;
         let wire_listener = tokio::net::TcpListener::bind(&wire_bind_addr)
             .await
             .map_err(|err| format!("bind stateless router RedWire {wire_bind_addr}: {err}"))?;
-
-        // The watcher polls immediately. Serve liveness while waiting for seeds.
-        let _watcher = router.spawn_topology_watcher();
 
         tracing::info!(
             target: "reddb::cluster::stateless_router",
@@ -1012,13 +1017,45 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
             "stateless cluster router online (zero local storage)"
         );
 
-        let http_router = Arc::clone(&router);
-        let wire_router = Arc::clone(&router);
+        serve_stateless_router(router, http_listener, wire_listener, shutdown).await
+    });
+    // The router owns no durable state. Bound teardown even if a blocking
+    // resolver is still looking up a seed that disappeared during shutdown.
+    tokio_runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
+#[cfg(unix)]
+fn router_shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
         tokio::select! {
-            res = http_router.serve_http(http_listener) => res,
-            res = wire_router.serve_redwire(wire_listener) => res,
+            event = terminate.recv() => event,
+            event = interrupt.recv() => event,
         }
+        .ok_or_else(|| std::io::Error::other("router signal stream closed"))
     })
+}
+
+async fn serve_stateless_router(
+    router: Arc<crate::cluster::StatelessRouterNode>,
+    http_listener: tokio::net::TcpListener,
+    wire_listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = std::io::Result<()>>,
+) -> Result<(), String> {
+    let watcher = router.spawn_topology_watcher();
+    let result = tokio::select! {
+        res = Arc::clone(&router).serve_http(http_listener) => res,
+        res = router.serve_redwire(wire_listener) => res,
+        res = shutdown => res.map_err(|err| format!("stateless router shutdown: {err}")),
+    };
+    // Dropping the handle would detach the poller, including any in-flight RPC.
+    watcher.abort();
+    let _ = watcher.await;
+    result
 }
 
 fn require_supervisor_secret(
@@ -1339,6 +1376,84 @@ fn apply_managed_cluster_default_timings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn b139_router_terminates_during_stalled_topology_poll() {
+        check_router_shutdown(false).await;
+    }
+
+    #[tokio::test]
+    async fn b139_router_interrupts_when_seed_stops() {
+        check_router_shutdown(true).await;
+    }
+
+    async fn check_router_shutdown(stop_seed: bool) {
+        use crate::cluster::live_coordinator::ClusterPeerInfo;
+        use crate::cluster::{StatelessRouterConfig, StatelessRouterNode};
+        use tokio::net::TcpListener;
+
+        // Never signal the parent test runner or other tests.
+        #[cfg(unix)]
+        if crate::ran_with_test_env(&[]) {
+            return;
+        }
+
+        let bind = "127.0.0.1:0";
+        let seed = TcpListener::bind(bind).await.expect("bind seed");
+        let http = TcpListener::bind(bind).await.expect("bind HTTP");
+        let wire = TcpListener::bind(bind).await.expect("bind RedWire");
+        let router = StatelessRouterNode::new(StatelessRouterConfig {
+            node_id: "router".into(),
+            seed_peers: vec![ClusterPeerInfo::data(
+                "seed",
+                format!("http://{}", seed.local_addr().expect("seed address")),
+                "",
+                "",
+            )],
+            shared_secret: Some("b139-test-secret".into()),
+            inventory_id: None,
+            http_bind_addr: http.local_addr().expect("HTTP address").to_string(),
+            wire_bind_addr: wire.local_addr().expect("RedWire address").to_string(),
+            topology_poll_interval: Duration::from_secs(60),
+            rpc_timeout: Duration::from_secs(60),
+        })
+        .expect("create router");
+        let weak = Arc::downgrade(&router);
+        #[cfg(unix)]
+        let signal = router_shutdown_signal().expect("install router signal handlers");
+        let mut stalled_peer = None;
+        let shutdown = async {
+            // Wait for a real poll, then either disappear or never reply.
+            let (peer, _) = seed.accept().await?;
+            if stop_seed {
+                drop(peer);
+                drop(seed);
+            } else {
+                stalled_peer = Some(peer);
+            }
+            #[cfg(unix)]
+            {
+                let kind = if stop_seed { "-INT" } else { "-TERM" };
+                assert!(Command::new("kill")
+                    .arg(kind)
+                    .arg(std::process::id().to_string())
+                    .status()?
+                    .success());
+                signal.await
+            }
+            #[cfg(not(unix))]
+            Ok(())
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_stateless_router(router, http, wire, shutdown),
+        )
+        .await
+        .expect("router waited for the seed RPC or next poll")
+        .expect("shutdown should return success");
+        drop(stalled_peer);
+        assert!(weak.upgrade().is_none(), "topology watcher still running");
+    }
 
     fn b97_attach_unmanaged_supervisor(auth_enabled: bool) -> Result<RedDBGrpcServer, String> {
         let mut options = RedDBOptions::in_memory();
