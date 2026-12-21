@@ -57,6 +57,7 @@ const (
 	KindDeleteOk               MessageKind = 0x1B
 	KindQueryWithParams        MessageKind = 0x28
 	KindMovedRedirect          MessageKind = 0x31
+	KindTopology               MessageKind = 0x32
 	KindTypedInsert            MessageKind = 0x33
 )
 
@@ -206,7 +207,7 @@ func isKnownKind(k MessageKind) bool {
 		KindAuthRequest, KindAuthResponse, KindAuthOk, KindAuthFail,
 		KindBye, KindPing, KindPong,
 		KindGet, KindDelete, KindDeleteOk,
-		KindQueryWithParams, KindMovedRedirect, KindTypedInsert:
+		KindQueryWithParams, KindMovedRedirect, KindTopology, KindTypedInsert:
 		return true
 	}
 	// Accept the control-plane numeric range that the engine reserves so we
