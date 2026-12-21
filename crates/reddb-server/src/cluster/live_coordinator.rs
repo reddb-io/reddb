@@ -13290,7 +13290,7 @@ fn is_count_star_query(tq: &TableQuery) -> bool {
 
 fn count_star_output_name(tq: Option<&TableQuery>) -> &str {
     let Some(tq) = tq else {
-        return "count";
+        return "count(*)";
     };
     if let [SelectItem::Expr {
         alias: Some(alias), ..
@@ -13301,7 +13301,7 @@ fn count_star_output_name(tq: Option<&TableQuery>) -> &str {
     if let [Projection::Alias(_, alias)] = tq.columns.as_slice() {
         return alias.as_str();
     }
-    "count"
+    "count(*)"
 }
 
 fn is_system_collection(name: &str) -> bool {
@@ -14141,7 +14141,7 @@ fn build_count_star_result_with_name(
 
 #[cfg(test)]
 fn build_count_star_result(sql: &str, count: u64) -> RuntimeQueryResult {
-    build_count_star_result_with_name(sql, "count", count)
+    build_count_star_result_with_name(sql, "count(*)", count)
 }
 
 fn evict_range_if_unowned_impl(
@@ -15311,15 +15311,32 @@ fn query_has_aggregation(tq: &TableQuery) -> bool {
     false
 }
 
+fn default_dist_agg_label(upper_fn: &str, args: &[Expr], fallback: String) -> String {
+    if let Some(proj_args) = reddb_rql::sql_lowering::function_args_to_projections(upper_fn, args) {
+        if let Some(col_name) =
+            reddb_engine::query::runtime::aggregation::aggregate_argument_key(&proj_args)
+        {
+            let projection = Projection::Function(upper_fn.to_string(), proj_args);
+            return reddb_engine::query::runtime::aggregation::aggregate_output_name(
+                &projection,
+                upper_fn,
+                &col_name,
+            );
+        }
+    }
+    fallback
+}
+
 fn parse_supported_dist_agg_call(
     name: &str,
     args: &[Expr],
 ) -> Result<(DistAggKind, Option<String>, String), String> {
     let upper = name.to_ascii_uppercase();
+    let lower = upper.to_ascii_lowercase();
     match upper.as_str() {
         "COUNT" => {
             if args.is_empty() {
-                Ok((DistAggKind::CountStar, None, "COUNT(*)".to_string()))
+                Ok((DistAggKind::CountStar, None, "count(*)".to_string()))
             } else if args.len() == 1 {
                 match &args[0] {
                     Expr::Column { field, .. } => {
@@ -15328,20 +15345,26 @@ fn parse_supported_dist_agg_call(
                                 .to_string()
                         })?;
                         if c == "*" {
-                            Ok((DistAggKind::CountStar, None, "COUNT(*)".to_string()))
+                            Ok((DistAggKind::CountStar, None, "count(*)".to_string()))
                         } else {
-                            let lbl = format!("COUNT({c})");
+                            let lbl = default_dist_agg_label(&upper, args, format!("count({c})"));
                             Ok((DistAggKind::CountCol, Some(c), lbl))
                         }
                     }
                     Expr::Literal {
                         value: Value::Null, ..
-                    } => Ok((DistAggKind::CountNull, None, "COUNT(NULL)".to_string())),
-                    Expr::Literal { value, .. } => Ok((
-                        DistAggKind::CountNonNullLit,
-                        None,
-                        format!("COUNT({})", value.display_string()),
-                    )),
+                    } => {
+                        let lbl = default_dist_agg_label(&upper, args, "count()".to_string());
+                        Ok((DistAggKind::CountNull, None, lbl))
+                    }
+                    Expr::Literal { value, .. } => {
+                        let lbl = default_dist_agg_label(
+                            &upper,
+                            args,
+                            format!("count({})", value.display_string()),
+                        );
+                        Ok((DistAggKind::CountNonNullLit, None, lbl))
+                    }
                     _ => Err(
                         "distributed aggregate query does not support complex COUNT(...) expressions"
                             .to_string(),
@@ -15372,7 +15395,7 @@ fn parse_supported_dist_agg_call(
                 "MIN" => DistAggKind::Min,
                 _ => DistAggKind::Max,
             };
-            let lbl = format!("{upper}({col})");
+            let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
             Ok((kind, Some(col), lbl))
         }
         "APPROX_COUNT_DISTINCT"
@@ -15400,7 +15423,7 @@ fn parse_supported_dist_agg_call(
                 "TDIGEST_STATE" => DistAggKind::TDigestState,
                 _ => DistAggKind::TDigestMerge,
             };
-            let lbl = format!("{upper}({col})");
+            let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
             Ok((kind, Some(col), lbl))
         }
         "APPROX_PERCENTILE" => {
@@ -15436,7 +15459,7 @@ fn parse_supported_dist_agg_call(
                 }
             }
             .clamp(0.0, 1.0);
-            let lbl = format!("APPROX_PERCENTILE({col})");
+            let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
             Ok((DistAggKind::ApproxPercentile(q.to_bits()), Some(col), lbl))
         }
         "APPROX_TOP_K" => {
@@ -15471,7 +15494,7 @@ fn parse_supported_dist_agg_call(
                     )
                 }
             };
-            let lbl = format!("APPROX_TOP_K({col})");
+            let lbl = default_dist_agg_label(&upper, args, format!("{lower}({col})"));
             Ok((DistAggKind::ApproxTopK(k), Some(col), lbl))
         }
         "COUNT_DISTINCT" => Err(
@@ -17603,7 +17626,7 @@ mod tests {
         let decoded = decode_forward_reply_to_runtime_result("", reply).unwrap();
         let row = &decoded.result.records[0];
         assert_eq!(row.get("timestamp"), Some(&time));
-        assert_eq!(row.get("count"), Some(&Value::Integer(1)));
+        assert_eq!(row.get("count(*)"), Some(&Value::Integer(1)));
         assert_eq!(row.get("body").unwrap().to_json(), body.to_json());
         assert_eq!(row.get("visits").unwrap().to_json().to_string(), "[1,2]");
     }
@@ -22445,7 +22468,7 @@ mod tests {
         // and preserves explicit output aliases.
         let tq_star = parse_tq("SELECT COUNT(*) FROM orders");
         assert!(is_count_star_query(&tq_star));
-        assert_eq!(count_star_output_name(Some(&tq_star)), "count");
+        assert_eq!(count_star_output_name(Some(&tq_star)), "count(*)");
 
         let tq_star_alias = parse_tq("SELECT COUNT(*) AS n FROM orders");
         assert!(is_count_star_query(&tq_star_alias));
@@ -24567,6 +24590,268 @@ mod tests {
         for i in 0..3 {
             coords3[i].clear_mirror_shippers();
             sups3[i].stop();
+            servers[i].abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn b69b_unaliased_distributed_agg_column_name_parity_matches_standalone() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let n_ranges: u16 = 3;
+        let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+        let seed_table = |rt: &RedDBRuntime| {
+            let _guard = LocalExecGuard::enter();
+            rt.execute_query("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)")
+                .expect("create orders");
+            rt.execute_query(
+                "INSERT INTO orders (id, tenant_id, amount) VALUES \
+                 (1, 1, 10), (2, 1, 20), (3, 1, NULL), \
+                 (4, 2, 30), (5, 2, 40), (6, 2, NULL), \
+                 (7, 3, 50), (8, 3, 60), (9, 3, 70)",
+            )
+            .expect("seed orders");
+        };
+
+        let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+            dir.path().join("standalone.rdb"),
+        ))
+        .expect("open standalone");
+        seed_table(&standalone);
+
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().expect("addr").to_string())
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+        let node_ids = ["n1", "n2", "n3"];
+        let sup_peers: Vec<SupervisorPeer> = (0..3)
+            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+            .collect();
+        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+            .collect();
+
+        let mut coords = Vec::new();
+        let mut sups = Vec::new();
+        let mut servers = Vec::new();
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                dir.path().join(format!("c3-n{i}.rdb")),
+            ))
+            .expect("open node rt");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let sup = SupervisorNode::new_data(
+                rt.clone(),
+                SupervisorConfig::from_failover_profile(
+                    node_ids[i],
+                    &urls[i],
+                    sup_peers.clone(),
+                    FailoverProfile::AGGRESSIVE,
+                )
+                .with_mode(SupervisorMode::ShardedCluster),
+            );
+            let coord = LiveClusterCoordinator::new(
+                ClusterConfig::new(
+                    "b69b-3n",
+                    node_ids[i],
+                    &urls[i],
+                    "",
+                    "",
+                    cluster_peers.clone(),
+                ),
+                Arc::clone(&sup),
+            );
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .expect("attach");
+            rt.attach_cluster_coordinator(Arc::clone(&coord));
+            seed_table(&rt);
+
+            let server = RedDBGrpcServer::with_options(
+                rt.clone(),
+                GrpcServerOptions {
+                    bind_addr: addrs[i].clone(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            )
+            .with_supervisor(Arc::clone(&sup));
+            servers.push(tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            }));
+            coords.push(coord);
+            sups.push(sup);
+        }
+
+        let coll = CollectionId::new("orders").unwrap();
+        let bounds_list = [
+            (
+                RangeBound::Min,
+                RangeBound::Key(stride.to_be_bytes().to_vec()),
+            ),
+            (
+                RangeBound::Key(stride.to_be_bytes().to_vec()),
+                RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
+            ),
+            (
+                RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
+                RangeBound::Max,
+            ),
+        ];
+        let owners = [
+            ("n1", ["n2", "n3"]),
+            ("n2", ["n3", "n1"]),
+            ("n3", ["n1", "n2"]),
+        ];
+        let ranges: Vec<WireRangeOwnership> = (0..3)
+            .map(|idx| {
+                let bounds =
+                    RangeBounds::new(bounds_list[idx].0.clone(), bounds_list[idx].1.clone())
+                        .expect("bounds");
+                let range = RangeOwnership::establish(
+                    coll.clone(),
+                    RangeId::new((idx + 1) as u64),
+                    ShardKeyMode::Hash,
+                    bounds,
+                    node_identity_for_id(owners[idx].0),
+                    [
+                        node_identity_for_id(owners[idx].1[0]),
+                        node_identity_for_id(owners[idx].1[1]),
+                    ],
+                    PlacementMetadata::with_replication_factor(3),
+                );
+                WireRangeOwnership::from_range(&range)
+            })
+            .collect();
+        let ev = ClusterCatalogEvent::EstablishCollection {
+            collection: "orders".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges,
+            time_bucket_ns: None,
+        };
+        for c in &coords {
+            c.apply_catalog_event(ev.clone());
+        }
+
+        let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str| {
+            let q = sql.to_string();
+            tokio::task::spawn_blocking(move || coord.intercept_query(&q, &[], None, 0, false))
+        };
+
+        let extract_rows = |res: &RuntimeQueryResult| -> Vec<Vec<(String, String)>> {
+            res.result
+                .records
+                .iter()
+                .map(|rec| {
+                    res.result
+                        .columns
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.clone(),
+                                rec.get(c)
+                                    .map(Value::display_string)
+                                    .unwrap_or_else(|| "<MISSING>".to_string()),
+                            )
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        let cases: &[(&str, &[&str])] = &[
+            ("SELECT COUNT(*) FROM orders", &["count(*)"]),
+            ("SELECT COUNT(amount) FROM orders", &["count(amount)"]),
+            (
+                "SELECT COUNT(amount) FROM orders WHERE tenant_id = 1",
+                &["count(amount)"],
+            ),
+            ("SELECT COUNT(NULL) FROM orders", &["count()"]),
+            (
+                "SELECT COUNT(NULL), COUNT(amount), SUM(amount) FROM orders",
+                &["count()", "count(amount)", "sum(amount)"],
+            ),
+            (
+                "SELECT COUNT(1), COUNT(*), COUNT(amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount) FROM orders",
+                &[
+                    "count(1)",
+                    "count(*)",
+                    "count(amount)",
+                    "sum(amount)",
+                    "avg(amount)",
+                    "min(amount)",
+                    "max(amount)",
+                ],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*), COUNT(amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount) FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC",
+                &[
+                    "tenant_id",
+                    "count(*)",
+                    "count(amount)",
+                    "sum(amount)",
+                    "avg(amount)",
+                    "min(amount)",
+                    "max(amount)",
+                ],
+            ),
+            ("SELECT COUNT(*) AS n FROM orders", &["n"]),
+            (
+                "SELECT COUNT(amount) AS cnt, SUM(amount) AS total FROM orders WHERE tenant_id = 1",
+                &["cnt", "total"],
+            ),
+            (
+                "SELECT tenant_id AS tid, COUNT(*) AS n, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY tid ASC",
+                &["tid", "n", "total"],
+            ),
+        ];
+
+        for &(sql, expected_cols) in cases {
+            let st = standalone
+                .execute_query(sql)
+                .unwrap_or_else(|e| panic!("standalone `{sql}` failed: {e}"));
+            let expected_vec: Vec<String> =
+                expected_cols.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                st.result.columns, expected_vec,
+                "standalone columns drift for `{sql}`"
+            );
+            for (node_idx, coord) in coords.iter().enumerate() {
+                let c3 = run_coord(Arc::clone(coord), sql)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("node-{node_idx} `{sql}` failed: {e}"))
+                    .unwrap_or_else(|| panic!("node-{node_idx} `{sql}` not intercepted"));
+                assert_eq!(
+                    c3.result.columns, st.result.columns,
+                    "node-{node_idx} column name mismatch vs standalone for `{sql}`"
+                );
+                assert_eq!(
+                    extract_rows(&c3),
+                    extract_rows(&st),
+                    "node-{node_idx} row/column value mismatch vs standalone for `{sql}`"
+                );
+            }
+        }
+
+        for i in 0..3 {
+            coords[i].clear_mirror_shippers();
+            sups[i].stop();
             servers[i].abort();
         }
     }

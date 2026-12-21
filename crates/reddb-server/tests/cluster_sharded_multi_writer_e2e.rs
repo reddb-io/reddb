@@ -4724,7 +4724,8 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
             .unwrap_or_else(|e| panic!("{label}: queue count(*) failed: {e}"));
         assert_eq!(
             qcount.result.records[0]
-                .get("count")
+                .get("count(*)")
+                .or_else(|| qcount.result.records[0].get("count"))
                 .or_else(|| qcount.result.records[0].get("COUNT(*)"))
                 .expect("queue count")
                 .display_string(),
