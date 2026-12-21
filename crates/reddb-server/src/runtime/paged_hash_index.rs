@@ -14,10 +14,13 @@ use crate::storage::unified::hash_index::{
     PublishedPackedPrecheck,
 };
 use crate::storage::unified::store::secondary_index::{
-    SecondaryIndexIdentity, SecondaryIndexProjector, SECONDARY_KEY_BYTES_MAX,
+    secondary_index_mutation_epoch, SecondaryIndexIdentity, SecondaryIndexProjector,
+    SecondaryIndexRead, SECONDARY_KEY_BYTES_MAX,
 };
 use crate::storage::{EntityData, EntityId, EntityKind, StoreError, UnifiedEntity};
 use sha2::{Digest, Sha256};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 
 #[path = "paged_hash_join.rs"]
@@ -1118,6 +1121,91 @@ fn projection_identity(
     }
 }
 
+/// Number of 128-byte-padded reader lock slots protecting each
+/// `RuntimeHashIndex`'s weak secondary-tree cache (`16` on 64-bit servers so
+/// 8+ concurrent `c1` point readers never contend on a shared lock word; `1`
+/// on 32-bit embedded builds, `B-105`).
+#[cfg(target_pointer_width = "64")]
+const SECONDARY_CACHE_LOCK_SLOTS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const SECONDARY_CACHE_LOCK_SLOTS: usize = 1;
+
+static NEXT_SECONDARY_CACHE_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn current_secondary_cache_slot() -> usize {
+    if SECONDARY_CACHE_LOCK_SLOTS == 1 {
+        0
+    } else {
+        thread_local! {
+            static SLOT: usize = NEXT_SECONDARY_CACHE_SLOT
+                .fetch_add(1, AtomicOrdering::Relaxed)
+                & (SECONDARY_CACHE_LOCK_SLOTS - 1);
+        }
+        SLOT.with(|&idx| idx)
+    }
+}
+
+#[repr(align(128))]
+struct SecondaryCacheReadSlot(parking_lot::RwLock<()>);
+
+/// Reader-sharded `RwLock` for [`CachedSecondaryTree`] (`B-105`). Readers lock
+/// only their thread-assigned 128-byte slot; writers lock all slots in strict
+/// ascending order `0..SECONDARY_CACHE_LOCK_SLOTS`.
+struct SecondaryCacheRwLock<T> {
+    slots: Box<[SecondaryCacheReadSlot]>,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: Shared `&T` access holds one slot's read guard (excluding writers);
+// exclusive `&mut T` access holds every slot's write guard simultaneously.
+unsafe impl<T: Send> Send for SecondaryCacheRwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for SecondaryCacheRwLock<T> {}
+
+impl<T> SecondaryCacheRwLock<T> {
+    fn new(value: T) -> Self {
+        Self {
+            slots: (0..SECONDARY_CACHE_LOCK_SLOTS)
+                .map(|_| SecondaryCacheReadSlot(parking_lot::RwLock::new(())))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            data: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline]
+    fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let _guard = self.slots[current_secondary_cache_slot()].0.read();
+        // SAFETY: Holding any slot read guard excludes all writers.
+        f(unsafe { &*self.data.get() })
+    }
+
+    #[inline]
+    fn with_write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guards = Vec::with_capacity(self.slots.len());
+        for slot in self.slots.iter() {
+            guards.push(slot.0.write());
+        }
+        // SAFETY: Holding all slot write guards in ascending order guarantees
+        // exclusive access against all readers and all other writers.
+        let out = f(unsafe { &mut *self.data.get() });
+        drop(guards);
+        out
+    }
+}
+
+/// Generation-pinned weak handle to a collection's published secondary B-tree
+/// (`B-105`). Stores only `Weak<BTree>` so retired trees drop straight to
+/// `Arc::strong_count == 1` for immediate page reclamation.
+struct CachedSecondaryTree {
+    store_ptr: usize,
+    backing_revision: u64,
+    secondary_epoch: u64,
+    hash_generation: u64,
+    tree: Weak<crate::storage::engine::BTree>,
+    data: Weak<crate::storage::engine::BTree>,
+}
+
 struct RuntimeHashIndex {
     runtime: Weak<RuntimeInner>,
     collection: String,
@@ -1135,6 +1223,10 @@ struct RuntimeHashIndex {
     /// Unfenced lookups verify `g1 == g2 && (g1 & 1) == 0` around reading the
     /// tree/overlay so they never mix pre- and post-checkpoint state (`M-14`).
     generation: CacheAligned<std::sync::atomic::AtomicU64>,
+    /// Reader-sharded weak cache of the published secondary B-tree handle
+    /// (`B-105`), avoiding global `btree_indices.read()` + `key_indices.read()`
+    /// + data `Arc::clone` contention on every published point read.
+    cached_secondary: SecondaryCacheRwLock<Option<CachedSecondaryTree>>,
 }
 
 /// Attempts of a lookup without the publication lock before it takes it.
@@ -1201,6 +1293,9 @@ impl PagedHashIndex for RuntimeHashIndex {
         // Seqlock write begin: transition generation to odd so lock-free readers
         // retry instead of mixing pre- and post-checkpoint overlay state.
         self.generation.0.fetch_add(1, Ordering::AcqRel);
+        self.cached_secondary.with_write(|slot| {
+            *slot = None;
+        });
         match deferred {
             DeferredRows::None => {
                 let mut retired = self.retired.write();
@@ -1661,6 +1756,70 @@ impl PagedHashIndex for RuntimeHashIndex {
 }
 
 impl RuntimeHashIndex {
+    /// Resolve this index's published secondary B-tree for an unfenced
+    /// candidate probe (`B-105`), hitting the per-index reader-sharded weak
+    /// cache on steady-state reads so concurrent point readers never touch
+    /// `UnifiedStore::btree_indices` or `key_indices`.
+    ///
+    /// Invalidates immediately whenever `manager.backing_revision()`,
+    /// `secondary_index_mutation_epoch()`, `self.generation`, `store_ptr`, or
+    /// the data tree's liveness (`data.strong_count() > 0`) changes.
+    fn resolve_published_secondary_for_candidates(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+        generation: u64,
+    ) -> Option<SecondaryIndexRead> {
+        use std::sync::atomic::Ordering;
+        let store_ptr = store as *const crate::storage::unified::UnifiedStore as usize;
+        let backing_revision = manager.backing_revision();
+        let secondary_epoch = secondary_index_mutation_epoch();
+
+        if let Some(tree) = self.cached_secondary.with_read(|slot| {
+            let entry = slot.as_ref()?;
+            if entry.store_ptr == store_ptr
+                && entry.backing_revision == backing_revision
+                && entry.secondary_epoch == secondary_epoch
+                && entry.hash_generation == generation
+                && entry.data.strong_count() > 0
+            {
+                entry.tree.upgrade()
+            } else {
+                None
+            }
+        }) {
+            return Some(SecondaryIndexRead::new(tree));
+        }
+
+        let Some((tree, tree_weak, data_weak)) = store.resolve_secondary_index_unfenced_handles(
+            &self.collection,
+            &self.name,
+            &self.identity,
+        ) else {
+            self.cached_secondary.with_write(|slot| {
+                *slot = None;
+            });
+            return None;
+        };
+
+        if manager.backing_revision() == backing_revision
+            && secondary_index_mutation_epoch() == secondary_epoch
+            && self.generation.0.load(Ordering::Acquire) == generation
+        {
+            self.cached_secondary.with_write(|slot| {
+                *slot = Some(CachedSecondaryTree {
+                    store_ptr,
+                    backing_revision,
+                    secondary_epoch,
+                    hash_generation: generation,
+                    tree: tree_weak,
+                    data: data_weak,
+                });
+            });
+        }
+        Some(SecondaryIndexRead::new(tree))
+    }
+
     fn matches_probe_key(
         &self,
         entity: &UnifiedEntity,
@@ -1727,7 +1886,7 @@ impl RuntimeHashIndex {
                 (0usize, Vec::new())
             } else {
                 let Some(index) =
-                    store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+                    self.resolve_published_secondary_for_candidates(store, manager, generation)
                 else {
                     return Ok(Unfenced::Fenced);
                 };
@@ -1938,7 +2097,7 @@ impl RuntimeHashIndex {
                 (0usize, Vec::new())
             } else {
                 let Some(index) =
-                    store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+                    self.resolve_published_secondary_for_candidates(store, manager, generation)
                 else {
                     return Ok(UnfencedEntities::Fallback);
                 };
@@ -2508,6 +2667,7 @@ impl RedDBRuntime {
                 retired_count: CacheAligned(std::sync::atomic::AtomicUsize::new(retired_len)),
                 overlay,
                 generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
+                cached_secondary: SecondaryCacheRwLock::new(None),
             }),
         );
         Ok(())
@@ -3888,6 +4048,7 @@ mod tests {
                 retired_count: CacheAligned(std::sync::atomic::AtomicUsize::new(0)),
                 overlay: OverlayHash::default(),
                 generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
+                cached_secondary: SecondaryCacheRwLock::new(None),
             }),
         );
         assert_eq!(lookup(&runtime, "alpha").len(), 1);
@@ -4536,6 +4697,133 @@ mod tests {
             ),
             vec!["explicit".to_string()],
             "body.id must only match explicit body.id, never LogicalId"
+        );
+    }
+
+    #[test]
+    fn b105_secondary_index_cache_concurrent_reads_and_invalidation_on_drop_rebuild_checkpoint() {
+        let dir = tempfile::tempdir().expect("b105 secondary cache tempdir");
+        let path = dir.path().join("b105_sec_cache.rdb");
+        let (_, rt) = b90c_open_runtime(path, true);
+        let runtime = Arc::new(rt);
+
+        runtime
+            .execute_query("CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, label TEXT)")
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_items_code ON items (code) USING HASH")
+            .expect("create hash index");
+
+        for i in 1..=200i64 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v1_{i}')",
+                    i * 10
+                ))
+                .expect("insert v1");
+        }
+        runtime.flush().expect("checkpoint 1 publishes secondary tree");
+
+        // 1. 8 concurrent threads run published point reads through the reader-sharded weak cache.
+        let bar = Arc::new(std::sync::Barrier::new(8));
+        let mut readers = Vec::with_capacity(8);
+        for tid in 0..8usize {
+            let rt = Arc::clone(&runtime);
+            let b = Arc::clone(&bar);
+            readers.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        b.wait();
+                        for step in 0..100i64 {
+                            let id = ((tid as i64 * 17 + step) % 200) + 1;
+                            let code = id * 10;
+                            let res = rt
+                                .execute_query(&format!(
+                                    "SELECT id, label FROM items WHERE code = {code}"
+                                ))
+                                .expect("published point read");
+                            assert_eq!(res.result.records.len(), 1);
+                            assert_eq!(
+                                res.result.records[0].get("id"),
+                                Some(&reddb_types::Value::Integer(id))
+                            );
+                            assert_eq!(
+                                res.result.records[0].get("label"),
+                                Some(&reddb_types::Value::text(format!("v1_{id}")))
+                            );
+                        }
+                    })
+                    .expect("spawn b105 reader"),
+            );
+        }
+        for r in readers {
+            r.join().expect("b105 reader thread");
+        }
+
+        // 2. Checkpoint #2 updates rows and inserts new rows: cached weak tree must invalidate cleanly.
+        for i in 201..=250i64 {
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO items (id, code, label) VALUES ({i}, {}, 'v2_{i}')",
+                    i * 10
+                ))
+                .expect("insert v2");
+        }
+        runtime
+            .execute_query("UPDATE items SET label = 'updated_42' WHERE id = 42")
+            .expect("update 42");
+        runtime.flush().expect("checkpoint 2 swaps generation");
+
+        let hit_new = runtime
+            .execute_query("SELECT id, label FROM items WHERE code = 2500")
+            .expect("read new row after ckpt 2");
+        assert_eq!(hit_new.result.records.len(), 1);
+        assert_eq!(
+            hit_new.result.records[0].get("label"),
+            Some(&reddb_types::Value::text("v2_250"))
+        );
+        let hit_upd = runtime
+            .execute_query("SELECT id, label FROM items WHERE code = 420")
+            .expect("read updated row after ckpt 2");
+        assert_eq!(hit_upd.result.records.len(), 1);
+        assert_eq!(
+            hit_upd.result.records[0].get("label"),
+            Some(&reddb_types::Value::text("updated_42"))
+        );
+
+        // 3. Direct store unregistration (`DROP INDEX` path) must bump epoch and immediately
+        //    invalidate any cached secondary tree handle (zero stale tree reads).
+        let epoch_before = secondary_index_mutation_epoch();
+        runtime
+            .execute_query("DROP INDEX idx_items_code ON items")
+            .expect("drop index");
+        assert!(
+            secondary_index_mutation_epoch() > epoch_before,
+            "DROP INDEX must advance secondary_index_mutation_epoch"
+        );
+        let after_drop = runtime
+            .execute_query("SELECT id, label FROM items WHERE code = 2500")
+            .expect("read after drop falls back cleanly");
+        assert_eq!(after_drop.result.records.len(), 1);
+        assert_eq!(
+            after_drop.result.records[0].get("label"),
+            Some(&reddb_types::Value::text("v2_250"))
+        );
+
+        // 4. Recreating the same index name on a DIFFERENT column (`label`) + checkpoint
+        //    must serve exact results from the newly built tree without ever touching old handles.
+        runtime
+            .execute_query("CREATE INDEX idx_items_code ON items (label) USING HASH")
+            .expect("recreate index on label");
+        runtime.flush().expect("checkpoint 3 builds recreated index");
+        let recreated = runtime
+            .execute_query("SELECT id FROM items WHERE label = 'v2_250'")
+            .expect("read via recreated index");
+        assert_eq!(recreated.result.records.len(), 1);
+        assert_eq!(
+            recreated.result.records[0].get("id"),
+            Some(&reddb_types::Value::Integer(250))
         );
     }
 }

@@ -24,8 +24,52 @@
 //! callbacks can reserve output while the sampler waits for their read locks.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
+
+/// Minimum resolved memory budget (`> 256 MiB`) required before enabling
+/// per-thread query-buffer headroom leases (`B-105`). Tight `<= 256 MiB`
+/// containers always run exact global CAS admission with zero idle lease.
+const TLS_QUERY_BUFFER_MIN_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Per-thread bounded query-buffer headroom lease chunk (`256 KiB`, `B-105`).
+/// Covers steady-state index-probe scratch reservations (`64–256 KiB`) purely
+/// in thread-local storage with zero cross-core atomic bus traffic.
+const TLS_QUERY_BUFFER_LEASE_BYTES: u64 = 256 * 1024;
+
+/// Number of 128-byte-padded stripes for `QueryBuffers` live usage (`64` on
+/// 64-bit servers to eliminate MESI cache-line bouncing on concurrent point
+/// reads; `1` on 32-bit embedded builds).
+#[cfg(target_pointer_width = "64")]
+const QUERY_BUFFER_STAT_STRIPES: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const QUERY_BUFFER_STAT_STRIPES: usize = 1;
+
+static NEXT_QUERY_BUFFER_STAT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn current_query_buffer_stat_stripe() -> usize {
+    if QUERY_BUFFER_STAT_STRIPES == 1 {
+        0
+    } else {
+        thread_local! {
+            static STRIPE: usize = NEXT_QUERY_BUFFER_STAT_STRIPE
+                .fetch_add(1, Ordering::Relaxed)
+                & (QUERY_BUFFER_STAT_STRIPES - 1);
+        }
+        STRIPE.with(|&idx| idx)
+    }
+}
+
+#[repr(align(128))]
+#[derive(Debug)]
+struct PaddedAtomicI64(AtomicI64);
+
+impl PaddedAtomicI64 {
+    const fn new(value: i64) -> Self {
+        Self(AtomicI64::new(value))
+    }
+}
 
 /// Per-thread batched accounting slack (`1 MiB`, `Wave 5F-A / M-12B`).
 ///
@@ -114,8 +158,137 @@ impl ThreadPoolLedger {
     }
 }
 
+/// Shared committed-bytes ledger owned by [`MemoryAccounting`] and referenced
+/// by thread-local query-buffer headroom leases (`B-105`) so thread exit can
+/// always return any remaining leased bytes safely even if `MemoryAccounting`
+/// has already been dropped.
+#[derive(Debug)]
+struct QueryBufferLeaseLedger {
+    accounting_id: u64,
+    committed: PaddedAtomicU64,
+    epoch: PaddedAtomicU64,
+}
+
+impl QueryBufferLeaseLedger {
+    fn new(accounting_id: u64) -> Self {
+        Self {
+            accounting_id,
+            committed: PaddedAtomicU64::new(0),
+            epoch: PaddedAtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    fn return_lease_bytes(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let prev_committed = self.committed.fetch_sub(bytes, Ordering::Release);
+        debug_assert!(
+            prev_committed >= bytes,
+            "admission committed ledger underflow on TLS lease return"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct SharedCommittedBytes(Arc<QueryBufferLeaseLedger>);
+
+impl SharedCommittedBytes {
+    fn new(accounting_id: u64) -> Self {
+        Self(Arc::new(QueryBufferLeaseLedger::new(accounting_id)))
+    }
+
+    #[inline]
+    fn load(&self, order: Ordering) -> u64 {
+        self.0.committed.load(order)
+    }
+
+    #[inline]
+    fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+        self.0.committed.fetch_add(value, order)
+    }
+
+    #[inline]
+    fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
+        self.0.committed.fetch_sub(value, order)
+    }
+
+    #[inline]
+    fn compare_exchange_weak(
+        &self,
+        current: u64,
+        new: u64,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<u64, u64> {
+        self.0
+            .committed
+            .compare_exchange_weak(current, new, success, failure)
+    }
+
+    #[inline]
+    fn epoch(&self) -> u64 {
+        self.0.epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_epoch(&self) {
+        self.0.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn close(&self) {
+        self.0.epoch.store(u64::MAX, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct QueryBufferTlsLease {
+    ledger: Option<Arc<QueryBufferLeaseLedger>>,
+    epoch: u64,
+    remaining: u64,
+}
+
+impl QueryBufferTlsLease {
+    const fn new() -> Self {
+        Self {
+            ledger: None,
+            epoch: 0,
+            remaining: 0,
+        }
+    }
+
+    fn drain(&mut self) {
+        if let Some(ledger) = self.ledger.take() {
+            let rem = std::mem::take(&mut self.remaining);
+            ledger.return_lease_bytes(rem);
+        } else {
+            self.remaining = 0;
+        }
+        self.epoch = 0;
+    }
+
+    fn drain_if_matching(&mut self, accounting_id: u64) {
+        if self
+            .ledger
+            .as_ref()
+            .is_some_and(|ledger| ledger.accounting_id == accounting_id)
+        {
+            self.drain();
+        }
+    }
+}
+
+impl Drop for QueryBufferTlsLease {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
 thread_local! {
     static THREAD_LEDGER: RefCell<ThreadPoolLedger> = const { RefCell::new(ThreadPoolLedger::new()) };
+    static QUERY_BUFFER_TLS_LEASE: RefCell<QueryBufferTlsLease> = const { RefCell::new(QueryBufferTlsLease::new()) };
 }
 
 /// RAII scope guard that flushes this thread's buffered [`MemoryAccounting`]
@@ -514,6 +687,11 @@ pub struct MemoryAccounting {
     // Soft working-set targets only. Admission always uses the original budget.
     working_set_quarters: PaddedAtomicU64,
     used_bytes: [PaddedAtomicU64; MEMORY_POOL_COUNT],
+    /// Thread-striped signed deltas for owned `QueryBuffers` reservations
+    /// (`B-105`), keeping exact live byte accounting with zero cross-core
+    /// atomic contention across concurrent point-read workers. Heap-boxed to
+    /// keep `MemoryAccounting::from_shares` stack footprint minimal.
+    query_buffer_used_stripes: Box<[PaddedAtomicI64]>,
     admissions_denied: PaddedAtomicU64,
     pressure_reclamations_triggered: PaddedAtomicU64,
     pressure_bytes_reclaimed: PaddedAtomicU64,
@@ -529,18 +707,24 @@ pub struct MemoryAccounting {
     elastic_sql_projections:
         OnceLock<Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache>>,
     // Single authoritative lock-free committed-bytes ledger equal to
-    // `admission_non_query_bytes + used_bytes[QueryBuffers] + elastic_accel_bytes`
-    // (`M-14` Part 3). `try_charge_query_buffer` / `release_query_buffer`
-    // linearize directly on this 128-byte-padded atomic without acquiring
-    // `admission_non_query_bytes`, eliminating global mutex contention across
-    // concurrent read threads while remaining strictly exact with mutations,
-    // storage sample reconciliations, and elastic acceleration reservations.
-    admission_committed_bytes: PaddedAtomicU64,
+    // `admission_non_query_bytes + used_bytes[QueryBuffers] + elastic_accel_bytes + tls_leased_bytes`
+    // (`M-14` Part 3 + `B-105`). `try_charge_query_buffer` / `release_query_buffer`
+    // linearize directly on this ledger without acquiring `admission_non_query_bytes`,
+    // and large budgets (`> 256 MiB`, `>= 25%` free headroom) satisfy small
+    // `<= 256 KiB` reservations from a bounded per-thread lease with zero
+    // cross-core CAS traffic while preserving strict `<= budget` conservation.
+    admission_committed_bytes: SharedCommittedBytes,
     // Sampled storage plus outstanding mutation growth. This short ledger lock
     // serializes storage sample reconciliations and mutation/elastic writers;
     // it never covers sampling or storage access, and read-side query buffer
     // admission never acquires it.
     admission_non_query_bytes: parking_lot::Mutex<u64>,
+}
+
+impl Drop for MemoryAccounting {
+    fn drop(&mut self) {
+        self.admission_committed_bytes.close();
+    }
 }
 
 impl MemoryAccounting {
@@ -566,8 +750,9 @@ impl MemoryAccounting {
         } else {
             (budget.resolved_bytes / 64).min(THREAD_LEDGER_SLACK_BYTES)
         };
+        let accounting_id = NEXT_ACCOUNTING_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            accounting_id: NEXT_ACCOUNTING_ID.fetch_add(1, Ordering::Relaxed),
+            accounting_id,
             budget,
             shares,
             elastic_borrowing_enabled,
@@ -576,6 +761,10 @@ impl MemoryAccounting {
             governor_borrowing_paused: AtomicBool::new(false),
             working_set_quarters: PaddedAtomicU64::new(4),
             used_bytes: std::array::from_fn(|_| PaddedAtomicU64::new(0)),
+            query_buffer_used_stripes: (0..QUERY_BUFFER_STAT_STRIPES)
+                .map(|_| PaddedAtomicI64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             admissions_denied: PaddedAtomicU64::new(0),
             pressure_reclamations_triggered: PaddedAtomicU64::new(0),
             pressure_bytes_reclaimed: PaddedAtomicU64::new(0),
@@ -584,7 +773,7 @@ impl MemoryAccounting {
             elastic_accel_bytes: PaddedAtomicU64::new(0),
             elastic_slab_pool: OnceLock::new(),
             elastic_sql_projections: OnceLock::new(),
-            admission_committed_bytes: PaddedAtomicU64::new(0),
+            admission_committed_bytes: SharedCommittedBytes::new(accounting_id),
             admission_non_query_bytes: parking_lot::Mutex::new(0),
         }
     }
@@ -931,6 +1120,11 @@ impl MemoryAccounting {
     pub(crate) fn set_working_set_quarters(&self, quarters: u64) {
         assert!((1..=4).contains(&quarters));
         self.working_set_quarters.store(quarters, Ordering::Relaxed);
+        if quarters < 4 {
+            // Under memory pressure, instruct threads to return idle TLS
+            // query-buffer leases back to the global admission ledger.
+            self.admission_committed_bytes.bump_epoch();
+        }
     }
 
     pub(crate) fn working_set_target(&self, ceiling: u64) -> u64 {
@@ -1046,11 +1240,15 @@ impl MemoryAccounting {
         }
     }
 
-    /// Flush all buffered per-thread `LEDGER_SLACK` deltas for this accounting
-    /// instance into the shared 128-byte-padded pool atomics. Returns the number
-    /// of pools that had non-zero deltas flushed.
+    /// Flush all buffered per-thread `LEDGER_SLACK` deltas (and any idle TLS
+    /// query-buffer headroom lease) for this accounting instance into the shared
+    /// 128-byte-padded pool atomics. Returns the number of pools that had
+    /// non-zero deltas flushed.
     pub fn flush_thread_ledger(&self) -> usize {
         let id = self.accounting_id;
+        QUERY_BUFFER_TLS_LEASE.with(|cell| {
+            cell.borrow_mut().drain_if_matching(id);
+        });
         let deltas = THREAD_LEDGER.with(|cell| {
             let mut ledger = cell.borrow_mut();
             if ledger.accounting_id != id {
@@ -1139,21 +1337,139 @@ impl MemoryAccounting {
             prev.saturating_sub(delta)
         };
         self.observe_total_used(total);
+        if self.budget.resolved_bytes.saturating_sub(total) < self.budget.resolved_bytes / 4 {
+            self.admission_committed_bytes.bump_epoch();
+        }
     }
 
-    /// Lock-free query-buffer admission (`M-14` Part 3).
+    #[inline]
+    fn tls_query_lease_eligible(&self, bytes: u64) -> bool {
+        self.elastic_borrowing_enabled
+            && self.budget.resolved_bytes > TLS_QUERY_BUFFER_MIN_BUDGET_BYTES
+            && bytes <= TLS_QUERY_BUFFER_LEASE_BYTES
+            && self.working_set_quarters() == 4
+            && !self.governor_borrowing_paused.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn tls_headroom_ample(&self) -> bool {
+        let budget = self.budget.resolved_bytes;
+        let committed = self.admission_committed_bytes.load(Ordering::Relaxed);
+        budget.saturating_sub(committed) >= budget / 4
+    }
+
+    #[inline]
+    fn query_buffer_striped_sum(&self) -> i128 {
+        let mut sum = 0i128;
+        for stripe in &self.query_buffer_used_stripes {
+            sum += i128::from(stripe.0.load(Ordering::Relaxed));
+        }
+        sum
+    }
+
+    #[inline]
+    fn record_query_buffer_charge(&self, bytes: u64) {
+        let delta = i64::try_from(bytes).expect("query buffer charge fits i64");
+        self.query_buffer_used_stripes[current_query_buffer_stat_stripe()]
+            .0
+            .fetch_add(delta, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_query_buffer_release(&self, bytes: u64) {
+        let delta = i64::try_from(bytes).expect("query buffer release fits i64");
+        let prev = self.query_buffer_used_stripes[current_query_buffer_stat_stripe()]
+            .0
+            .fetch_sub(delta, Ordering::Relaxed);
+        if prev < delta {
+            let total = i128::from(self.used_bytes[MemoryPool::QueryBuffers.index()].load(Ordering::Relaxed))
+                + self.query_buffer_striped_sum();
+            assert!(total >= 0, "query buffer released once");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tls_query_buffer_leased_bytes(&self) -> u64 {
+        let non_query = *self.admission_non_query_bytes.lock();
+        let committed = self.admission_committed_bytes.load(Ordering::Acquire);
+        let accounted = non_query
+            .saturating_add(self.used_bytes(MemoryPool::QueryBuffers))
+            .saturating_add(self.elastic_accel_bytes());
+        committed.saturating_sub(accounted)
+    }
+
+    /// Lock-free query-buffer admission (`M-14` Part 3 + `B-105`).
     ///
-    /// Atomically reserves `bytes` on `admission_committed_bytes`
-    /// (`non_query + QueryBuffers + elastic_accel <= budget.resolved_bytes`)
-    /// without acquiring `admission_non_query_bytes`, eliminating global mutex
-    /// contention across concurrent read threads while remaining strictly
-    /// linearizable with mutations, sample reconciliations, and elastic
-    /// acceleration reservations.
+    /// On server budgets `> 256 MiB` with `>= 25%` free headroom and no active
+    /// memory pressure, serves small `<= 256 KiB` reservations from a bounded
+    /// per-thread lease (`256 KiB`) already committed against
+    /// `admission_committed_bytes`, eliminating 8-core CAS contention on
+    /// steady-state point-read probes. Tight `<= 256 MiB` containers,
+    /// Serverless, pressured states, and low-headroom regimes bypass the TLS
+    /// lease completely and linearize directly on `admission_committed_bytes`.
     #[inline]
     pub(crate) fn try_charge_query_buffer(&self, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
         }
+        if self.tls_query_lease_eligible(bytes) && self.tls_headroom_ample() {
+            let epoch = self.admission_committed_bytes.epoch();
+            if epoch != u64::MAX {
+                let served = QUERY_BUFFER_TLS_LEASE.with(|cell| {
+                    let mut lease = cell.borrow_mut();
+                    let matches = lease
+                        .ledger
+                        .as_ref()
+                        .is_some_and(|l| l.accounting_id == self.accounting_id)
+                        && lease.epoch == epoch;
+                    if !matches {
+                        lease.drain();
+                    }
+                    if lease.remaining >= bytes {
+                        lease.remaining -= bytes;
+                        return Some(true);
+                    }
+                    // Refill one bounded `256 KiB` chunk from the global ledger
+                    // only if ample headroom (`>= 25%`) remains after checkout.
+                    let refill = TLS_QUERY_BUFFER_LEASE_BYTES.saturating_sub(lease.remaining);
+                    if refill == 0 {
+                        return Some(false);
+                    }
+                    let budget = self.budget.resolved_bytes;
+                    let headroom_floor = budget / 4;
+                    let mut committed = self.admission_committed_bytes.load(Ordering::Acquire);
+                    loop {
+                        let Some(projected) = committed.checked_add(refill) else {
+                            return None;
+                        };
+                        if projected > budget || budget.saturating_sub(projected) < headroom_floor {
+                            return None;
+                        }
+                        match self.admission_committed_bytes.compare_exchange_weak(
+                            committed,
+                            projected,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                self.observe_total_used(projected);
+                                lease.ledger = Some(Arc::clone(&self.admission_committed_bytes.0));
+                                lease.epoch = epoch;
+                                lease.remaining += refill;
+                                lease.remaining -= bytes;
+                                return Some(true);
+                            }
+                            Err(actual) => committed = actual,
+                        }
+                    }
+                });
+                if served == Some(true) {
+                    self.record_query_buffer_charge(bytes);
+                    return true;
+                }
+            }
+        }
+
         let budget = self.budget.resolved_bytes;
         let mut committed = self.admission_committed_bytes.load(Ordering::Acquire);
         loop {
@@ -1170,8 +1486,7 @@ impl MemoryAccounting {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.used_bytes[MemoryPool::QueryBuffers.index()]
-                        .fetch_add(bytes, Ordering::Release);
+                    self.record_query_buffer_charge(bytes);
                     self.observe_total_used(projected);
                     return true;
                 }
@@ -1207,6 +1522,9 @@ impl MemoryAccounting {
         };
         *non_query += bytes;
         self.observe_total_used(projected);
+        if budget.saturating_sub(projected) < budget / 4 {
+            self.admission_committed_bytes.bump_epoch();
+        }
         true
     }
 
@@ -1217,9 +1535,42 @@ impl MemoryAccounting {
         if bytes == 0 {
             return;
         }
-        let prev_pool =
-            self.used_bytes[MemoryPool::QueryBuffers.index()].fetch_sub(bytes, Ordering::AcqRel);
-        assert!(prev_pool >= bytes, "query buffer released once");
+        self.record_query_buffer_release(bytes);
+        if self.tls_query_lease_eligible(bytes) && self.tls_headroom_ample() {
+            let epoch = self.admission_committed_bytes.epoch();
+            if epoch != u64::MAX {
+                let retained = QUERY_BUFFER_TLS_LEASE.with(|cell| {
+                    let mut lease = cell.borrow_mut();
+                    let matches = lease
+                        .ledger
+                        .as_ref()
+                        .is_some_and(|l| l.accounting_id == self.accounting_id)
+                        && lease.epoch == epoch;
+                    if !matches {
+                        lease.drain();
+                    }
+                    if lease.remaining.saturating_add(bytes) <= TLS_QUERY_BUFFER_LEASE_BYTES {
+                        if lease.ledger.is_none() {
+                            lease.ledger = Some(Arc::clone(&self.admission_committed_bytes.0));
+                            lease.epoch = epoch;
+                        }
+                        lease.remaining += bytes;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if retained {
+                    return;
+                }
+            }
+        } else {
+            // Headroom is tight, pressured, or ineligible: also drain any stale
+            // idle TLS lease on this thread so every byte returns immediately.
+            QUERY_BUFFER_TLS_LEASE.with(|cell| {
+                cell.borrow_mut().drain_if_matching(self.accounting_id);
+            });
+        }
         let prev_committed = self
             .admission_committed_bytes
             .fetch_sub(bytes, Ordering::Release);
@@ -1231,7 +1582,17 @@ impl MemoryAccounting {
 
     /// This pool's live usage.
     pub fn used_bytes(&self, pool: MemoryPool) -> u64 {
-        self.used_bytes[pool.index()].load(Ordering::Relaxed)
+        let base = self.used_bytes[pool.index()].load(Ordering::Relaxed);
+        if pool == MemoryPool::QueryBuffers {
+            let striped = self.query_buffer_striped_sum();
+            if striped >= 0 {
+                base.saturating_add(striped as u64)
+            } else {
+                base.saturating_sub(striped.unsigned_abs() as u64)
+            }
+        } else {
+            base
+        }
     }
 
     /// This pool's share of the budget.
@@ -1912,5 +2273,108 @@ mod tests {
         assert_eq!(tight.elastic_accel_bytes(), 0);
         assert_eq!(tight.admission_committed_bytes.load(Ordering::Acquire), 0);
         assert_eq!(tight.total_used_bytes(), 0);
+    }
+
+    #[test]
+    fn b105_tls_query_buffer_lease_scales_and_bypasses_tight_budgets() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // 1. Tight `<= 256 MiB` container budget and Serverless profile MUST strictly bypass TLS lease.
+        for (cap, profile) in [
+            (256 * MIB, DeployProfile::Cluster),
+            (64 * MIB, DeployProfile::Embedded),
+            (512 * MIB, DeployProfile::Serverless),
+        ] {
+            let acc = MemoryAccounting::new(budget(cap), profile);
+            assert!(acc.try_charge_query_buffer(64 * 1024));
+            assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 64 * 1024);
+            assert_eq!(acc.tls_query_buffer_leased_bytes(), 0);
+            acc.release_query_buffer(64 * 1024);
+            assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 0);
+            assert_eq!(acc.tls_query_buffer_leased_bytes(), 0);
+            assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
+        }
+
+        // 2. Large `1 GiB` server budget uses bounded TLS leases across 8 concurrent threads
+        //    plus cross-thread charge/release transfer, and reclaims 100% on thread exit.
+        let large = Arc::new(MemoryAccounting::new(
+            budget(GIB),
+            DeployProfile::Cluster,
+        ));
+        let bar = Arc::new(std::sync::Barrier::new(8));
+        let mut workers = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let a = Arc::clone(&large);
+            let b = Arc::clone(&bar);
+            workers.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..4_000 {
+                    assert!(a.try_charge_query_buffer(64 * 1024));
+                    a.release_query_buffer(64 * 1024);
+                }
+                assert!(
+                    a.tls_query_buffer_leased_bytes() > 0,
+                    "large server budget with ample headroom must hold bounded TLS lease"
+                );
+            }));
+        }
+        for w in workers {
+            w.join().expect("b105 tls worker");
+        }
+        // Thread exit must automatically drain every worker's TLS lease back to 0.
+        assert_eq!(large.used_bytes(MemoryPool::QueryBuffers), 0);
+        assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
+        assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
+
+        // Cross-thread charge on Thread A + release on Thread B preserves exact conservation.
+        let a_ref = Arc::clone(&large);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t_a = std::thread::spawn(move || {
+            assert!(a_ref.try_charge_query_buffer(64 * 1024));
+            tx.send(64 * 1024u64).unwrap();
+        });
+        let b_ref = Arc::clone(&large);
+        let t_b = std::thread::spawn(move || {
+            let bytes = rx.recv().unwrap();
+            b_ref.release_query_buffer(bytes);
+        });
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        assert_eq!(large.used_bytes(MemoryPool::QueryBuffers), 0);
+        assert_eq!(large.tls_query_buffer_leased_bytes(), 0);
+        assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
+
+        // 3. Free headroom `< 25%` or working_set_quarters < 4 immediately drains & bypasses TLS lease.
+        assert!(large.try_charge_query_buffer(64 * 1024));
+        large.release_query_buffer(64 * 1024);
+        assert_eq!(large.tls_query_buffer_leased_bytes(), TLS_QUERY_BUFFER_LEASE_BYTES);
+
+        large.reconcile_non_query_admission(800 * MIB); // < 25% free on 1 GiB
+        assert!(large.try_charge_query_buffer(64 * 1024));
+        large.release_query_buffer(64 * 1024);
+        assert_eq!(
+            large.tls_query_buffer_leased_bytes(),
+            0,
+            "low headroom (<25% free) must drain and bypass TLS query-buffer lease"
+        );
+        assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 800 * MIB);
+
+        // Restore headroom, warm lease again, then trigger pressure via quarters < 4.
+        large.reconcile_non_query_admission(0);
+        assert!(large.try_charge_query_buffer(64 * 1024));
+        large.release_query_buffer(64 * 1024);
+        assert_eq!(large.tls_query_buffer_leased_bytes(), TLS_QUERY_BUFFER_LEASE_BYTES);
+
+        large.set_working_set_quarters(3);
+        assert!(large.try_charge_query_buffer(64 * 1024));
+        large.release_query_buffer(64 * 1024);
+        assert_eq!(
+            large.tls_query_buffer_leased_bytes(),
+            0,
+            "working_set_quarters < 4 must drain and bypass TLS query-buffer lease"
+        );
+        assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 0);
+        large.flush_thread_ledger();
     }
 }

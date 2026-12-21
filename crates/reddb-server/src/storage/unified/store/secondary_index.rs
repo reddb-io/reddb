@@ -14,6 +14,29 @@ pub type SecondaryIndexRead =
 
 pub(crate) const RUNTIME_SECONDARY_INDEX_CODEC_VERSION: u32 = 3;
 
+#[repr(align(128))]
+struct PaddedSecondaryEpoch(std::sync::atomic::AtomicU64);
+
+/// Monotonic epoch incremented whenever any published secondary index tree or
+/// specification is registered, published, rebuilt, or unregistered (`B-105`).
+/// Allows per-index reader-sharded weak caches to invalidate immediately on
+/// `DROP INDEX`, `REBUILD`, or same-generation publication without touching
+/// `btree_indices` or `key_indices` on hot point reads.
+static SECONDARY_INDEX_MUTATION_EPOCH: PaddedSecondaryEpoch =
+    PaddedSecondaryEpoch(std::sync::atomic::AtomicU64::new(1));
+
+#[inline]
+pub(crate) fn secondary_index_mutation_epoch() -> u64 {
+    SECONDARY_INDEX_MUTATION_EPOCH.0.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn bump_secondary_index_mutation_epoch() {
+    SECONDARY_INDEX_MUTATION_EPOCH
+        .0
+        .fetch_add(1, Ordering::AcqRel);
+}
+
 #[cfg(test)]
 std::thread_local! {
     static LEGACY_RUNTIME_SECONDARY_INDEX_IDENTITY: std::cell::Cell<bool> =
@@ -187,6 +210,7 @@ impl UnifiedStore {
         for index in removed {
             self.retire_btree(index.tree);
         }
+        bump_secondary_index_mutation_epoch();
         self.resident
             .paged_registry_dirty
             .store(true, Ordering::Release);
@@ -364,6 +388,7 @@ impl UnifiedStore {
                 optional,
             },
         );
+        bump_secondary_index_mutation_epoch();
         Ok(())
     }
 
@@ -478,6 +503,7 @@ impl UnifiedStore {
                 .key_indices
                 .write()
                 .insert(collection.to_owned(), updated);
+            bump_secondary_index_mutation_epoch();
             if let Some(old) = previous {
                 let current_keys = self.key_indices.read();
                 let current = current_keys.get(collection);
@@ -570,6 +596,40 @@ impl UnifiedStore {
         ))
     }
 
+    /// Resolve a live pinned secondary `Arc<BTree>` alongside weak `(tree, data)`
+    /// handles without holding the publication lock (`B-105`).
+    ///
+    /// Callers cache only the `Weak<BTree>` pair so `Arc::strong_count` on
+    /// retired trees returns to `1` immediately when no lookup is active.
+    pub(crate) fn resolve_secondary_index_unfenced_handles(
+        &self,
+        collection: &str,
+        name: &str,
+        identity: &SecondaryIndexIdentity,
+    ) -> Option<(
+        Arc<BTree>,
+        std::sync::Weak<BTree>,
+        std::sync::Weak<BTree>,
+    )> {
+        let collection = Self::canonical_collection(collection);
+        let trees = self.btree_indices.read();
+        let data = trees.get(collection)?;
+        let keys = self.key_indices.read();
+        let generation = keys.get(collection)?;
+        if !weak_matches_arc(&generation.source, data) {
+            return None;
+        }
+        let index = generation.secondary.get(name)?;
+        if index.identity != *identity {
+            return None;
+        }
+        Some((
+            Arc::clone(&index.tree),
+            Arc::downgrade(&index.tree),
+            Arc::downgrade(data),
+        ))
+    }
+
     /// The next checkpoint publishes the removal. Already-pinned readers keep
     /// their old immutable tree until the normal retirement protocol releases it.
     pub fn unregister_secondary_index(&self, collection: &str, name: &str) {
@@ -589,6 +649,7 @@ impl UnifiedStore {
                 .paged_registry_dirty
                 .store(true, Ordering::Release);
         }
+        bump_secondary_index_mutation_epoch();
     }
 
     pub(super) fn checkpoint_secondary_indices(
