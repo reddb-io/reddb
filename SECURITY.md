@@ -33,7 +33,7 @@ We follow coordinated disclosure: we ask reporters to keep findings private unti
 - Use the `vault` module for AI provider keys instead of plaintext config.
 - Enable WAL fsync (default). Only disable on disposable nodes where replay-from-source is acceptable.
 - Restrict the admin API (`/v1/admin`) to a private network or behind SSO.
-- Set `REDDB_BOOTSTRAP_TOKEN` (or `REDDB_BOOTSTRAP_TOKEN_FILE`) on any store whose bootstrap endpoint is reachable over the network. Bootstrap is first-caller-wins; with the token set, `POST /auth/bootstrap` and the gRPC `AuthBootstrap` call must present it in `x-reddb-bootstrap-token`.
+- Set `REDDB_BOOTSTRAP_TOKEN` (or `REDDB_BOOTSTRAP_TOKEN_FILE`) on any store whose bootstrap endpoint is reachable over the network. Bootstrap is first-caller-wins: without a token the server accepts it only from a direct loopback connection, and with the token set, `POST /auth/bootstrap` and the gRPC `AuthBootstrap` call must present it in `x-reddb-bootstrap-token`.
 - Terminate TLS on every listener that is not bound to loopback. The server warns at boot for each plaintext listener reachable beyond the host.
 
 ## Telemetry and outbound connections

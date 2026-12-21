@@ -2271,7 +2271,11 @@ fn apply_preset_from_config(
     // permanent lockout. Older volatile-auth installs that already carry the
     // marker still fail closed in `ensure_persisted_auth_state` above.
     if preset == PRESET_SIMPLE && auth_store.config().require_auth && auth_store.needs_bootstrap() {
-        tracing::info!("required-auth simple preset is awaiting durable first-admin bootstrap");
+        if !bootstrap_simple_admin(auth_store, bootstrap)? {
+            tracing::warn!(
+                "required-auth simple preset is awaiting first-admin bootstrap; without REDDB_BOOTSTRAP_TOKEN it is accepted from loopback only"
+            );
+        }
         return Ok(());
     }
 
@@ -2320,6 +2324,48 @@ fn apply_preset_from_config(
     persist_bootstrap_state(runtime, &preset, first_admin_id.as_deref())?;
     tracing::info!(preset = %preset, "bootstrap preset applied");
     Ok(())
+}
+
+/// Create the first administrator from operator-supplied credentials under the
+/// `simple` preset. Returns `false` when there is nothing to apply.
+///
+/// The completion marker stays absent on purpose: a vault-backed store proves
+/// completion by itself on the next boot, while a volatile store has to create
+/// the administrator again.
+fn bootstrap_simple_admin(
+    auth_store: &Arc<AuthStore>,
+    bootstrap: &BootstrapConfig,
+) -> Result<bool, String> {
+    let (username, password) = match (
+        bootstrap.production_username(),
+        bootstrap.production_password(),
+    ) {
+        (Some(username), Some(password)) => (username, password),
+        (None, None) => return Ok(false),
+        _ => {
+            tracing::error!(
+                "first-admin credentials are incomplete: both REDDB_USERNAME and REDDB_PASSWORD are required"
+            );
+            return Ok(false);
+        }
+    };
+    let mut certificate_output = if auth_store.bootstrap_requires_certificate_delivery() {
+        if bootstrap.selected_cert_out().is_none() {
+            tracing::error!(
+                "first-admin credentials were not applied: the vault is enabled and needs REDDB_BOOTSTRAP_CERT_OUT to deliver its certificate"
+            );
+            return Ok(false);
+        }
+        Some(open_bootstrap_certificate_output(bootstrap)?)
+    } else {
+        None
+    };
+    bootstrap_with_certificate_output(auth_store, &username, &password, &mut certificate_output)?;
+    auth_store
+        .persist_to_vault_result()
+        .map_err(|err| format!("persist bootstrap auth state: {err}"))?;
+    tracing::info!("first administrator created from operator-supplied credentials");
+    Ok(true)
 }
 
 struct BootstrapCertificateOutput {
@@ -4052,6 +4098,48 @@ mod tests {
             "simple preset must not record a first admin"
         );
 
+        clear_preset_env();
+    }
+
+    #[test]
+    fn b140_simple_preset_with_required_auth_honours_operator_credentials() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let required_auth_store = || {
+            Arc::new(AuthStore::new(crate::auth::AuthConfig {
+                enabled: true,
+                require_auth: true,
+                ..crate::auth::AuthConfig::default()
+            }))
+        };
+
+        for (username, password, created) in [
+            (Some("ops"), Some("test-password"), true),
+            (Some("ops"), None, false),
+            (None, Some("test-password"), false),
+            (None, None, false),
+        ] {
+            clear_preset_env();
+            // SAFETY: env serialised by `no_auth_env_lock`.
+            unsafe {
+                if let Some(username) = username {
+                    std::env::set_var("REDDB_USERNAME", username);
+                }
+                if let Some(password) = password {
+                    std::env::set_var("REDDB_PASSWORD", password);
+                }
+            }
+            let (runtime, _) = fresh_runtime_and_store();
+            // The second pass is a restart: a volatile store starts empty.
+            for boot in ["first", "restart"] {
+                let auth_store = required_auth_store();
+                apply_preset(&runtime, &auth_store).expect("simple preset applies");
+                assert_eq!(!auth_store.needs_bootstrap(), created, "{boot}");
+                if created {
+                    assert!(auth_store.authenticate("ops", "test-password").is_ok());
+                    assert!(auth_store.bootstrap("other", "other-password").is_err());
+                }
+            }
+        }
         clear_preset_env();
     }
 

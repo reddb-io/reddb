@@ -985,7 +985,9 @@ async fn read_edge_request(
         }
     }
     headers.remove(super::handlers_auth::LOGIN_PEER_HEADER);
-    if super::handlers_auth::is_password_login_path(&path) {
+    if super::handlers_auth::is_password_login_path(&path)
+        || super::handlers_auth::is_bootstrap_path(&path)
+    {
         if let Some(peer) = parts.extensions.get::<std::net::IpAddr>() {
             headers.insert(
                 super::handlers_auth::LOGIN_PEER_HEADER.into(),
@@ -1760,6 +1762,60 @@ mod tests {
         }
         let request = edge_request_from("/query", peer).await;
         assert!(!request.headers.contains_key(LOGIN_PEER_HEADER));
+    }
+
+    #[tokio::test]
+    async fn b140_tokenless_http_bootstrap_needs_a_direct_loopback_peer() {
+        if std::env::var_os("REDDB_BOOTSTRAP_TOKEN").is_some()
+            || std::env::var_os("REDDB_BOOTSTRAP_TOKEN_FILE").is_some()
+        {
+            return;
+        }
+        for path in ["/auth/bootstrap", "/v1/auth/bootstrap"] {
+            for (peer, forwarded, expected) in [
+                (Some("203.0.113.9"), false, 403),
+                (Some("10.1.2.3"), false, 403),
+                (Some("::ffff:10.1.2.3"), false, 403),
+                (None, false, 403),
+                (Some("127.0.0.1"), true, 403),
+                (Some("127.0.0.1"), false, 200),
+                (Some("::1"), false, 200),
+                (Some("::ffff:127.0.0.1"), false, 200),
+            ] {
+                let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+                    enabled: true,
+                    require_auth: true,
+                    ..crate::auth::AuthConfig::default()
+                }));
+                let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+                let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+                let mut request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    // A client-supplied claim must not stand in for the socket peer.
+                    .header("login-peer", "127.0.0.1");
+                if forwarded {
+                    request = request.header("x-forwarded-for", "203.0.113.9");
+                }
+                let mut request = request
+                    .body(axum::body::Body::from(
+                        r#"{"username":"admin","password":"test-password"}"#,
+                    ))
+                    .expect("request");
+                if let Some(peer) = peer {
+                    let peer: std::net::IpAddr = peer.parse().expect("ip");
+                    request.extensions_mut().insert(peer);
+                }
+                let request = match read_edge_request(request, 1024).await {
+                    Ok(request) => request,
+                    Err(_) => panic!("edge request rejected"),
+                };
+                let status = server.route(request).status;
+                assert_eq!(status, expected, "{path} {peer:?} forwarded={forwarded}");
+                assert_eq!(auth.needs_bootstrap(), expected != 200, "{path} {peer:?}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -96,8 +96,10 @@ impl RedDBServer {
             Some(store) => store,
             None => return json_error(501, "authentication is not configured"),
         };
-        if let Some(deny) = bootstrap_token_gate(headers.get("x-reddb-bootstrap-token")) {
-            return deny;
+        if let Err(reason) = admit_network_bootstrap(login_peer(headers), |name| {
+            headers.get(name).map(String::as_str)
+        }) {
+            return json_error(403, reason);
         }
 
         let payload = match parse_json_body(&body) {
@@ -1411,29 +1413,51 @@ fn unix_now_ms() -> u128 {
         .as_millis()
 }
 
-/// Shared secret an operator can demand on the bootstrap call.
+/// Headers a reverse proxy adds. A same-host proxy makes every client look
+/// like a loopback peer, so their presence voids the loopback allowance.
+const FORWARDING_HEADERS: [&str; 4] = ["forwarded", "x-forwarded-for", "x-real-ip", "via"];
+
+/// Decide whether a bootstrap call that arrived over the network may proceed.
 ///
-/// Bootstrap is first-caller-wins and reachable before any account
-/// exists, so on a network-exposed listener whoever reaches it first owns
-/// the store. With `REDDB_BOOTSTRAP_TOKEN` (or its `_FILE` companion) set,
-/// the caller must present it in `x-reddb-bootstrap-token` (HTTP) or the
-/// gRPC metadata key of the same name. Unset keeps today's behaviour.
-pub(crate) fn bootstrap_token_matches(presented: Option<&str>) -> bool {
+/// Bootstrap is first-caller-wins and reachable before any account exists, so
+/// whoever reaches it first owns the store. With `REDDB_BOOTSTRAP_TOKEN` (or
+/// its `_FILE` companion) set, the caller must present it in
+/// `x-reddb-bootstrap-token` (HTTP header or gRPC metadata). Without a token,
+/// only a direct loopback peer is admitted; an unknown peer is refused.
+pub(crate) fn admit_network_bootstrap<'a>(
+    peer: Option<std::net::IpAddr>,
+    header: impl Fn(&str) -> Option<&'a str>,
+) -> Result<(), &'static str> {
     const TOKEN: &str = "REDDB_BOOTSTRAP_TOKEN";
     let configured = std::env::var_os(TOKEN).is_some()
         || std::env::var_os("REDDB_BOOTSTRAP_TOKEN_FILE").is_some();
 
-    match crate::utils::env_with_file_fallback(TOKEN) {
-        Some(expected) if !expected.trim().is_empty() => {
-            let presented = presented.unwrap_or_default();
-            crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes())
-        }
+    if configured {
         // A configured token that cannot be loaded must never authorize bootstrap.
-        _ => !configured,
+        let admitted = crate::utils::env_with_file_fallback(TOKEN)
+            .filter(|expected| !expected.trim().is_empty())
+            .is_some_and(|expected| {
+                let presented = header("x-reddb-bootstrap-token").unwrap_or_default();
+                crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes())
+            });
+        return if admitted {
+            Ok(())
+        } else {
+            Err("bootstrap requires the token configured in REDDB_BOOTSTRAP_TOKEN")
+        };
+    }
+
+    let direct_loopback = peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+        && FORWARDING_HEADERS.iter().all(|name| header(name).is_none());
+    if direct_loopback {
+        Ok(())
+    } else {
+        Err("remote bootstrap requires REDDB_BOOTSTRAP_TOKEN on the server; without it, call bootstrap from the server host over loopback")
     }
 }
 
-/// Pseudo-header carrying the TCP peer address of a password-login request.
+/// Pseudo-header carrying the TCP peer address of a password-login or
+/// bootstrap request.
 /// Only the HTTP edge sets it; a client cannot send a header name that
 /// starts with `:`, and the edge drops any such entry before inserting.
 pub(crate) const LOGIN_PEER_HEADER: &str = ":login-peer";
@@ -1446,7 +1470,12 @@ pub(crate) fn is_password_login_path(path: &str) -> bool {
     )
 }
 
-/// The peer address the edge recorded for a login request, if any.
+/// Paths that claim the first administrator.
+pub(crate) fn is_bootstrap_path(path: &str) -> bool {
+    matches!(path, "/auth/bootstrap" | "/v1/auth/bootstrap")
+}
+
+/// The peer address the edge recorded for a login or bootstrap request, if any.
 pub(crate) fn login_peer(
     headers: &std::collections::BTreeMap<String, String>,
 ) -> Option<std::net::IpAddr> {
@@ -1485,15 +1514,4 @@ pub(crate) fn login_rate_limited_response(
         response = response.with_header("Retry-After", retry_after);
     }
     response
-}
-
-fn bootstrap_token_gate(presented: Option<&String>) -> Option<HttpResponse> {
-    if bootstrap_token_matches(presented.map(String::as_str)) {
-        None
-    } else {
-        Some(json_error(
-            403,
-            "bootstrap requires the token configured in REDDB_BOOTSTRAP_TOKEN",
-        ))
-    }
 }
