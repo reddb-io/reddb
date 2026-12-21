@@ -1974,6 +1974,9 @@ pub struct LiveClusterCoordinator {
     /// Bounded non-blocking cross-mirror cache sharing framed `RDCB` outputs
     /// when peers drain identical ordered pinned-`Arc` batches (`B-63`).
     mirror_frame_share_cache: Arc<MirrorFrameShareCache>,
+    /// Observability counters for pre-serialization distributed `GROUP BY`
+    /// Top-K pruning (`B-70` one-owner & `B-70b` split-group ordered key).
+    distributed_agg_prune_metrics: DistributedAggPruneMetrics,
     /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
     /// (both as owner and as hot-mirror replica) — reported in heartbeats for
     /// zero-RPO `plan_hot_mirror_failover`.
@@ -2082,6 +2085,7 @@ impl LiveClusterCoordinator {
             paged_proof_scan: Default::default(),
             mirror_shippers: RwLock::new(HashMap::new()),
             mirror_frame_share_cache: Arc::new(MirrorFrameShareCache::new()),
+            distributed_agg_prune_metrics: DistributedAggPruneMetrics::default(),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
             failover_in_progress: Mutex::new(BTreeSet::new()),
@@ -2515,6 +2519,12 @@ impl LiveClusterCoordinator {
     /// and cross-mirror identical-batch overlap metrics (`B-63`).
     pub fn mirror_frame_metrics(&self) -> MirrorFrameMetricsSnapshot {
         self.mirror_frame_share_cache.metrics_snapshot()
+    }
+
+    /// Snapshot of distributed `GROUP BY ... ORDER BY ... LIMIT/OFFSET`
+    /// pre-serialization Top-K pruning metrics (`B-70` + `B-70b`).
+    pub fn distributed_agg_prune_metrics(&self) -> DistributedAggPruneMetricsSnapshot {
+        self.distributed_agg_prune_metrics.snapshot()
     }
 
     /// Close all background mirror shipper channels on shutdown so spawned
@@ -8524,7 +8534,7 @@ impl LiveClusterCoordinator {
                 build_count_star_result_with_name(sql, count_star_col, count)
             } else if let Some(ref spec) = agg_spec {
                 let tq = parsed_tq.as_ref().expect("agg_spec derived from parsed_tq");
-                let partials = self.compute_local_partial_agg(
+                let mut partials = self.compute_local_partial_agg(
                     runtime,
                     coll_id,
                     &shard_col,
@@ -8533,6 +8543,7 @@ impl LiveClusterCoordinator {
                     tq,
                     spec,
                 )?;
+                self.maybe_prune_local_partial_agg(coll_id, &shard_col, tq, spec, &mut partials);
                 encode_partial_agg_result(sql, spec, &partials)
             } else {
                 let source = scatter_shard_field(&shard_col);
@@ -8961,6 +8972,70 @@ impl LiveClusterCoordinator {
             tq,
             spec,
         )
+    }
+
+    fn collection_has_exact_range_partition(&self, coll_id: &CollectionId) -> bool {
+        let catalog = self.catalog.read();
+        let mut ranges: Vec<(&RangeBounds, ShardKeyMode)> = catalog
+            .ranges_for(coll_id)
+            .map(|r| (r.bounds(), r.shard_key_mode()))
+            .collect();
+        if ranges.is_empty() {
+            return false;
+        }
+        let mode = ranges[0].1;
+        if ranges.iter().any(|(_, m)| *m != mode) {
+            return false;
+        }
+        ranges.sort_by(|(a, _), (b, _)| compare_range_bound(a.lower(), b.lower()));
+        if *ranges[0].0.lower() != RangeBound::Min {
+            return false;
+        }
+        for win in ranges.windows(2) {
+            if win[0].0.upper() != win[1].0.lower() {
+                return false;
+            }
+        }
+        *ranges[ranges.len() - 1].0.upper() == RangeBound::Max
+    }
+
+    fn maybe_prune_local_partial_agg(
+        &self,
+        coll_id: &CollectionId,
+        shard_col: &str,
+        tq: &TableQuery,
+        spec: &DistributedAggSpec,
+        partials: &mut BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>,
+    ) {
+        let exact_partition = self.collection_has_exact_range_partition(coll_id);
+        let Some(mode) = plan_local_agg_topk_prune(tq, spec, shard_col, exact_partition) else {
+            self.distributed_agg_prune_metrics
+                .unpruned_legs_total
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let dropped = prune_local_partial_agg_top_k(spec, mode, partials);
+        if dropped > 0 {
+            self.distributed_agg_prune_metrics
+                .pruned_groups_dropped_total
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+            match mode {
+                LocalAggTopKPruneMode::OneOwnerPerGroup { .. } => {
+                    self.distributed_agg_prune_metrics
+                        .one_owner_pruned_legs_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                LocalAggTopKPruneMode::SplitOrderedFullGroupKey { .. } => {
+                    self.distributed_agg_prune_metrics
+                        .split_group_key_pruned_legs_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            self.distributed_agg_prune_metrics
+                .unpruned_legs_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14263,6 +14338,306 @@ impl DistAggItem {
     }
 }
 
+/// Snapshot of distributed `GROUP BY ... ORDER BY ... LIMIT/OFFSET`
+/// pre-serialization Top-K pruning telemetry (`B-70` + `B-70b`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DistributedAggPruneMetricsSnapshot {
+    pub one_owner_pruned_legs_total: u64,
+    pub split_group_key_pruned_legs_total: u64,
+    pub pruned_groups_dropped_total: u64,
+    pub unpruned_legs_total: u64,
+}
+
+#[derive(Default)]
+struct DistributedAggPruneMetrics {
+    one_owner_pruned_legs_total: AtomicU64,
+    split_group_key_pruned_legs_total: AtomicU64,
+    pruned_groups_dropped_total: AtomicU64,
+    unpruned_legs_total: AtomicU64,
+}
+
+impl DistributedAggPruneMetrics {
+    fn snapshot(&self) -> DistributedAggPruneMetricsSnapshot {
+        DistributedAggPruneMetricsSnapshot {
+            one_owner_pruned_legs_total: self.one_owner_pruned_legs_total.load(Ordering::Relaxed),
+            split_group_key_pruned_legs_total: self
+                .split_group_key_pruned_legs_total
+                .load(Ordering::Relaxed),
+            pruned_groups_dropped_total: self.pruned_groups_dropped_total.load(Ordering::Relaxed),
+            unpruned_legs_total: self.unpruned_legs_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalAggTopKPruneMode {
+    /// `B-70`: sharding column is strictly contained in `GROUP BY` over an
+    /// exact disjoint range partition, guaranteeing one-owner-per-group so any
+    /// resolved `ORDER BY` (aggregates and/or group keys) can prune locally.
+    OneOwnerPerGroup { keep_k: usize },
+    /// `B-70b`: groups may split across owners, yet `ORDER BY` forms a strict
+    /// total order over the exact full `GROUP BY` key (all group columns, zero
+    /// aggregate sort terms, homogeneous typed group values); each owner sends
+    /// only its first `K` distinct local groups.
+    SplitOrderedFullGroupKey { keep_k: usize },
+}
+
+fn compare_range_bound(a: &RangeBound, b: &RangeBound) -> std::cmp::Ordering {
+    match (a, b) {
+        (RangeBound::Min, RangeBound::Min) | (RangeBound::Max, RangeBound::Max) => {
+            std::cmp::Ordering::Equal
+        }
+        (RangeBound::Min, _) | (_, RangeBound::Max) => std::cmp::Ordering::Less,
+        (RangeBound::Max, _) | (_, RangeBound::Min) => std::cmp::Ordering::Greater,
+        (RangeBound::Key(ka), RangeBound::Key(kb)) => ka.cmp(kb),
+    }
+}
+
+fn plan_local_agg_topk_prune(
+    tq: &TableQuery,
+    spec: &DistributedAggSpec,
+    shard_col: &str,
+    exact_range_partition: bool,
+) -> Option<LocalAggTopKPruneMode> {
+    if spec.group_cols.is_empty() || spec.resolved_order_by.is_empty() {
+        return None;
+    }
+    // Defense-in-depth: forbid any post-grouping elimination or unresolved
+    // pagination parameters.
+    if tq.having_expr.is_some()
+        || tq.having.is_some()
+        || tq.distinct
+        || !tq.distinct_on.is_empty()
+        || !tq.grouping_sets.is_empty()
+        || tq.sessionize.is_some()
+        || tq.expand.is_some()
+        || tq.limit_param.is_some()
+        || tq.offset_param.is_some()
+    {
+        return None;
+    }
+    let lim = spec.limit?;
+    let off = spec.offset.unwrap_or(0);
+    let sum = off.checked_add(lim)?;
+    let keep_k = if lim == 0 {
+        0usize
+    } else {
+        usize::try_from(sum).ok()?
+    };
+
+    // `B-70`: exact disjoint range partition with shard column strictly inside
+    // `GROUP BY` guarantees every SQL group lives on at most one owner.
+    if exact_range_partition
+        && shard_col != DOCUMENT_SHARD_COLUMN
+        && spec
+            .group_cols
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(shard_col))
+    {
+        return Some(LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k });
+    }
+
+    // `B-70b`: split-group safe ONLY when `ORDER BY` consists solely of
+    // `GroupKey` terms covering the exact full `GROUP BY` key.
+    let mut covered = vec![false; spec.group_cols.len()];
+    for ord_spec in &spec.resolved_order_by {
+        match spec.items.get(ord_spec.item_idx) {
+            Some(DistAggItem::GroupKey { group_idx, .. }) => {
+                if *group_idx >= covered.len() {
+                    return None;
+                }
+                covered[*group_idx] = true;
+            }
+            _ => return None,
+        }
+    }
+    if covered.into_iter().all(|c| c) {
+        return Some(LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k });
+    }
+    None
+}
+
+fn group_keys_are_type_homogeneous(
+    partials: &BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>,
+    group_col_count: usize,
+) -> bool {
+    let mut expected_tag: Vec<Option<u8>> = vec![None; group_col_count];
+    for gkey in partials.keys() {
+        if gkey.len() != group_col_count {
+            return false;
+        }
+        for (gi, gv) in gkey.iter().enumerate() {
+            let tag = match gv {
+                OrdGroupValue::Null => continue,
+                OrdGroupValue::Bool(_) => 1u8,
+                OrdGroupValue::Int(_) => 2u8,
+                OrdGroupValue::FloatBits(_) => 3u8,
+                OrdGroupValue::Text(_) => 4u8,
+            };
+            match expected_tag[gi] {
+                None => expected_tag[gi] = Some(tag),
+                Some(prev) if prev != tag => return false,
+                Some(_) => {}
+            }
+        }
+    }
+    true
+}
+
+fn compare_ord_group_value_with_order(
+    a: &OrdGroupValue,
+    b: &OrdGroupValue,
+    ascending: bool,
+    nulls_first: bool,
+) -> std::cmp::Ordering {
+    let ord = match (
+        matches!(a, OrdGroupValue::Null),
+        matches!(b, OrdGroupValue::Null),
+    ) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if nulls_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nulls_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, false) => a.cmp(b),
+    };
+    if ascending {
+        ord
+    } else {
+        ord.reverse()
+    }
+}
+
+fn compare_agg_value_with_order(
+    va: &Value,
+    vb: &Value,
+    ascending: bool,
+    nulls_first: bool,
+) -> std::cmp::Ordering {
+    let ord = match (matches!(va, Value::Null), matches!(vb, Value::Null)) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if nulls_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if nulls_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, false) => compare_values_for_sort(va, vb),
+    };
+    if ascending {
+        ord
+    } else {
+        ord.reverse()
+    }
+}
+
+/// Prune local grouped partial aggregate rows in-place to Top-`K` before JSON
+/// serialization (`B-70` & `B-70b`). Returns the number of local groups dropped.
+fn prune_local_partial_agg_top_k(
+    spec: &DistributedAggSpec,
+    mode: LocalAggTopKPruneMode,
+    partials: &mut BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>,
+) -> usize {
+    let keep_k = match mode {
+        LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k }
+        | LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k } => keep_k,
+    };
+    let before = partials.len();
+    if before <= keep_k {
+        return 0;
+    }
+    if keep_k == 0 {
+        partials.clear();
+        return before;
+    }
+
+    match mode {
+        LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k } => {
+            let mut entries: Vec<(Vec<Value>, Vec<OrdGroupValue>, Vec<PartialAggState>)> =
+                Vec::with_capacity(before);
+            for (gkey, states) in std::mem::take(partials) {
+                let mut sort_vals = Vec::with_capacity(spec.resolved_order_by.len());
+                for ord_spec in &spec.resolved_order_by {
+                    let val = match &spec.items[ord_spec.item_idx] {
+                        DistAggItem::GroupKey { group_idx, .. } => gkey[*group_idx].to_value(),
+                        DistAggItem::Agg { kind, .. } => states[ord_spec.item_idx].finalize(*kind),
+                    };
+                    sort_vals.push(val);
+                }
+                entries.push((sort_vals, gkey, states));
+            }
+            entries.select_nth_unstable_by(keep_k - 1, |a, b| {
+                for (idx, ord_spec) in spec.resolved_order_by.iter().enumerate() {
+                    let ord = compare_agg_value_with_order(
+                        &a.0[idx],
+                        &b.0[idx],
+                        ord_spec.ascending,
+                        ord_spec.nulls_first,
+                    );
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                // Match `merge_partial_agg_results`'s stable sort over `BTreeMap` key order.
+                a.1.cmp(&b.1)
+            });
+            entries.truncate(keep_k);
+            for (_, gkey, states) in entries {
+                partials.insert(gkey, states);
+            }
+            before.saturating_sub(partials.len())
+        }
+        LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k } => {
+            if !group_keys_are_type_homogeneous(partials, spec.group_cols.len()) {
+                return 0;
+            }
+            let mut order_cols: Vec<(usize, bool, bool)> =
+                Vec::with_capacity(spec.resolved_order_by.len());
+            for ord_spec in &spec.resolved_order_by {
+                let DistAggItem::GroupKey { group_idx, .. } = &spec.items[ord_spec.item_idx] else {
+                    return 0;
+                };
+                order_cols.push((*group_idx, ord_spec.ascending, ord_spec.nulls_first));
+            }
+            let mut entries: Vec<(Vec<OrdGroupValue>, Vec<PartialAggState>)> =
+                std::mem::take(partials).into_iter().collect();
+            entries.select_nth_unstable_by(keep_k - 1, |a, b| {
+                for &(gi, asc, nulls_first) in &order_cols {
+                    let ord =
+                        compare_ord_group_value_with_order(&a.0[gi], &b.0[gi], asc, nulls_first);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.0.cmp(&b.0)
+            });
+            entries.truncate(keep_k);
+            for (gkey, states) in entries {
+                partials.insert(gkey, states);
+            }
+            before.saturating_sub(partials.len())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedAggOrderBy {
     item_idx: usize,
@@ -15753,33 +16128,12 @@ fn merge_partial_agg_results(
     if !spec.resolved_order_by.is_empty() {
         finalized_rows.sort_by(|a, b| {
             for ord_spec in &spec.resolved_order_by {
-                let va = &a[ord_spec.item_idx];
-                let vb = &b[ord_spec.item_idx];
-                let ord = match (matches!(va, Value::Null), matches!(vb, Value::Null)) {
-                    (true, true) => std::cmp::Ordering::Equal,
-                    (true, false) => {
-                        if ord_spec.nulls_first {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Greater
-                        }
-                    }
-                    (false, true) => {
-                        if ord_spec.nulls_first {
-                            std::cmp::Ordering::Greater
-                        } else {
-                            std::cmp::Ordering::Less
-                        }
-                    }
-                    (false, false) => {
-                        let base = compare_values_for_sort(va, vb);
-                        if ord_spec.ascending {
-                            base
-                        } else {
-                            base.reverse()
-                        }
-                    }
-                };
+                let ord = compare_agg_value_with_order(
+                    &a[ord_spec.item_idx],
+                    &b[ord_spec.item_idx],
+                    ord_spec.ascending,
+                    ord_spec.nulls_first,
+                );
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
                 }
@@ -23587,6 +23941,632 @@ mod tests {
                 "clear_mirror_shippers must release all cached share entries"
             );
             sups[i].stop();
+            servers[i].abort();
+        }
+    }
+
+    #[test]
+    fn b70_pruning_planner_invariants_and_negative_controls() {
+        let parse_tq = |sql: &str| -> TableQuery {
+            match parse_multi(sql).expect("parse sql") {
+                QueryExpr::Table(tq) => tq,
+                other => panic!("expected TableQuery, got {other:?}"),
+            }
+        };
+
+        // 1. B-70 one-owner activation when shard column is in GROUP BY over exact partition.
+        let tq_one = parse_tq(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 3",
+        );
+        let spec_one = extract_distributed_agg_spec(&tq_one).expect("supported agg");
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_one, &spec_one, "tenant_id", true),
+            Some(LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k: 13 })
+        );
+        // Must NOT activate B-70 without an exact disjoint range partition!
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_one, &spec_one, "tenant_id", false),
+            None
+        );
+        // Must NEVER prune per-owner for aggregate ORDER BY when groups can split!
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_one, &spec_one, "id", true),
+            None
+        );
+        // Must reject synthetic document shard column.
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_one, &spec_one, DOCUMENT_SHARD_COLUMN, true),
+            None
+        );
+
+        // 2. B-70b split-group ordered full-group-key activation (single & multi-column).
+        let tq_split_asc = parse_tq(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10 OFFSET 3",
+        );
+        let spec_split_asc = extract_distributed_agg_spec(&tq_split_asc).expect("supported");
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_split_asc, &spec_split_asc, "id", true),
+            Some(LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k: 13 })
+        );
+        let tq_split_multi = parse_tq(
+            "SELECT region, tenant_id, SUM(amount) AS total FROM orders GROUP BY region, tenant_id ORDER BY tenant_id DESC, region ASC LIMIT 5 OFFSET 2",
+        );
+        let spec_split_multi = extract_distributed_agg_spec(&tq_split_multi).expect("supported");
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_split_multi, &spec_split_multi, "id", true),
+            Some(LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k: 7 })
+        );
+        // Prefix-only group-key ORDER BY MUST NOT activate B-70b (would drop split tail keys!).
+        let tq_prefix_only = parse_tq(
+            "SELECT region, tenant_id, SUM(amount) AS total FROM orders GROUP BY region, tenant_id ORDER BY region ASC LIMIT 5",
+        );
+        let spec_prefix_only = extract_distributed_agg_spec(&tq_prefix_only).expect("supported");
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_prefix_only, &spec_prefix_only, "id", true),
+            None
+        );
+
+        // 3. LIMIT 0, offset + limit overflow, HAVING fail-closed, missing LIMIT/ORDER BY.
+        let tq_lim0 = parse_tq(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC LIMIT 0 OFFSET 5",
+        );
+        let spec_lim0 = extract_distributed_agg_spec(&tq_lim0).expect("supported");
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_lim0, &spec_lim0, "tenant_id", true),
+            Some(LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k: 0 })
+        );
+
+        let mut spec_overflow = spec_one.clone();
+        spec_overflow.offset = Some(u64::MAX);
+        spec_overflow.limit = Some(1);
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_one, &spec_overflow, "tenant_id", true),
+            None,
+            "offset + limit u64 overflow must disable pruning"
+        );
+
+        let tq_no_limit = parse_tq(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC",
+        );
+        let spec_no_limit = extract_distributed_agg_spec(&tq_no_limit).expect("supported");
+        assert_eq!(
+            plan_local_agg_topk_prune(&tq_no_limit, &spec_no_limit, "tenant_id", true),
+            None
+        );
+
+        let tq_having = parse_tq(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id HAVING SUM(amount) > 10 ORDER BY total DESC LIMIT 5",
+        );
+        assert!(matches!(
+            plan_distributed_agg(&tq_having),
+            DistributedAggPlan::Unsupported(_)
+        ));
+
+        // 4. B-70b mixed non-null key types fail closed (0 dropped).
+        let mut mixed_partials: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> =
+            BTreeMap::new();
+        for i in 0..20i64 {
+            let mut st = spec_split_asc.init_states();
+            st[1].accumulate(DistAggKind::Sum, Some(&Value::Integer(i)));
+            mixed_partials.insert(vec![OrdGroupValue::Int(i)], st);
+        }
+        let mut st_float = spec_split_asc.init_states();
+        st_float[1].accumulate(DistAggKind::Sum, Some(&Value::Integer(50)));
+        mixed_partials.insert(vec![OrdGroupValue::FloatBits(1.5f64.to_bits())], st_float);
+        assert_eq!(
+            prune_local_partial_agg_top_k(
+                &spec_split_asc,
+                LocalAggTopKPruneMode::SplitOrderedFullGroupKey { keep_k: 5 },
+                &mut mixed_partials,
+            ),
+            0,
+            "mixed Int/Float group column must fail closed without pruning"
+        );
+        assert_eq!(mixed_partials.len(), 21);
+
+        // 5. Small-map skip (partials.len() <= keep_k) and large-map (1,200 -> 13) exactness.
+        let mut small_map: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+        for i in 0..10i64 {
+            let mut st = spec_one.init_states();
+            st[1].accumulate(DistAggKind::Sum, Some(&Value::Integer(i * 10)));
+            small_map.insert(vec![OrdGroupValue::Int(i)], st);
+        }
+        assert_eq!(
+            prune_local_partial_agg_top_k(
+                &spec_one,
+                LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k: 13 },
+                &mut small_map,
+            ),
+            0
+        );
+
+        let mut large_map: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+        for i in 0..1_200i64 {
+            let mut st = spec_one.init_states();
+            st[1].accumulate(DistAggKind::Sum, Some(&Value::Integer((i * 37) % 500)));
+            large_map.insert(vec![OrdGroupValue::Int(i)], st);
+        }
+        let full_encoded = encode_partial_agg_result("sql", &spec_one, &large_map);
+        let expected = merge_partial_agg_results("sql", &spec_one, vec![full_encoded]).unwrap();
+        let dropped = prune_local_partial_agg_top_k(
+            &spec_one,
+            LocalAggTopKPruneMode::OneOwnerPerGroup { keep_k: 13 },
+            &mut large_map,
+        );
+        assert_eq!(dropped, 1_187);
+        assert_eq!(large_map.len(), 13);
+        let pruned_encoded = encode_partial_agg_result("sql", &spec_one, &large_map);
+        let actual = merge_partial_agg_results("sql", &spec_one, vec![pruned_encoded]).unwrap();
+        assert_eq!(actual.result.records.len(), expected.result.records.len());
+        for (a, e) in actual
+            .result
+            .records
+            .iter()
+            .zip(expected.result.records.iter())
+        {
+            assert_eq!(a.get("tenant_id"), e.get("tenant_id"));
+            assert_eq!(a.get("total"), e.get("total"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn b70_live_3n_rf3_one_owner_and_split_group_ordered_topk_parity_and_negative_controls() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let n_ranges: u16 = 3;
+        let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+        let owner_for_int = |v: i64| -> usize {
+            let key_bytes = value_to_shard_key_bytes_bucketed(&Value::Integer(v), None);
+            let slot = hash_shard_key_to_slot(&key_bytes).value();
+            if slot < stride {
+                0
+            } else if slot < stride * 2 {
+                1
+            } else {
+                2
+            }
+        };
+
+        // Build 3-owner ID pools for deterministic split-group placement on `orders_by_id`.
+        let mut ids_by_owner: [Vec<i64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for id in 1i64..10_000 {
+            let o = owner_for_int(id);
+            if ids_by_owner[o].len() < 400 {
+                ids_by_owner[o].push(id);
+            }
+            if ids_by_owner.iter().all(|v| v.len() >= 400) {
+                break;
+            }
+        }
+        let mut cursor = [0usize; 3];
+        let mut next_id_for_owner = |owner: usize| -> i64 {
+            let id = ids_by_owner[owner][cursor[owner]];
+            cursor[owner] += 1;
+            id
+        };
+
+        // Dataset 1 (`orders_by_tenant`, sharded by `tenant_id` -> B-70 one-owner-per-group):
+        // 150 distinct tenants spread across all 3 owners + NULL tenant + ties + negative/NULL amounts.
+        let mut by_tenant_rows: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
+        let mut row_id = 1i64;
+        for t in -75i64..75 {
+            // Multiple rows per tenant, including deliberate SUM ties across owners.
+            let a1 = (t.abs() % 23) * 10 - 50;
+            let a2 = if t % 5 == 0 { None } else { Some(15) };
+            by_tenant_rows.push((row_id, Some(t), Some(a1)));
+            row_id += 1;
+            by_tenant_rows.push((row_id, Some(t), a2));
+            row_id += 1;
+        }
+        // NULL tenant_id group and an all-NULL-amount tenant group.
+        by_tenant_rows.push((row_id, None, Some(42)));
+        row_id += 1;
+        by_tenant_rows.push((row_id, None, Some(58)));
+        row_id += 1;
+        by_tenant_rows.push((row_id, Some(999), None));
+
+        // Dataset 2 (`orders_by_id`, sharded by `id` -> split-group negative control + B-70b):
+        let mut by_id_rows: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
+        // (a) Mandatory Split-Group Negative Control:
+        //     tenant 777 has 90 on n1 + 90 on n2 = 180 total, beating local 100 winners on EVERY owner!
+        by_id_rows.push((next_id_for_owner(0), Some(777), Some(90)));
+        by_id_rows.push((next_id_for_owner(1), Some(777), Some(90)));
+        by_id_rows.push((next_id_for_owner(0), Some(801), Some(100)));
+        by_id_rows.push((next_id_for_owner(0), Some(802), Some(99)));
+        by_id_rows.push((next_id_for_owner(1), Some(803), Some(100)));
+        by_id_rows.push((next_id_for_owner(1), Some(804), Some(99)));
+        by_id_rows.push((next_id_for_owner(2), Some(805), Some(100)));
+        by_id_rows.push((next_id_for_owner(2), Some(806), Some(99)));
+
+        // (b) B-70b Split-Group Ordered Full-Group-Key dataset:
+        //     120 signed tenants (-60..60) + NULL tenant, each split across ALL 3 owners!
+        for t in -60i64..60 {
+            let v0 = (t % 11) * 5;
+            let v1 = if t % 4 == 0 { None } else { Some(20 + (t % 7)) };
+            let v2 = Some(30 - (t % 9));
+            by_id_rows.push((next_id_for_owner(0), Some(t), Some(v0)));
+            by_id_rows.push((next_id_for_owner(1), Some(t), v1));
+            by_id_rows.push((next_id_for_owner(2), Some(t), v2));
+        }
+        // NULL tenant split across n1 and n3, plus all-NULL-amount tenant split across n1 and n2.
+        by_id_rows.push((next_id_for_owner(0), None, Some(11)));
+        by_id_rows.push((next_id_for_owner(2), None, Some(29)));
+        by_id_rows.push((next_id_for_owner(0), Some(500), None));
+        by_id_rows.push((next_id_for_owner(1), Some(500), None));
+
+        let seed_tables = |rt: &RedDBRuntime| {
+            let _guard = LocalExecGuard::enter();
+            rt.execute_query(
+                "CREATE TABLE orders_by_tenant (id INT PRIMARY KEY, tenant_id INT, amount INT)",
+            )
+            .expect("create orders_by_tenant");
+            rt.execute_query(
+                "CREATE TABLE orders_by_id (id INT PRIMARY KEY, tenant_id INT, amount INT)",
+            )
+            .expect("create orders_by_id");
+
+            let insert_chunks = |table: &str, rows: &[(i64, Option<i64>, Option<i64>)]| {
+                for chunk in rows.chunks(50) {
+                    let vals: Vec<String> = chunk
+                        .iter()
+                        .map(|(id, t, a)| {
+                            let ts = t
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "NULL".to_string());
+                            let as_ = a
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "NULL".to_string());
+                            format!("({id}, {ts}, {as_})")
+                        })
+                        .collect();
+                    rt.execute_query(&format!(
+                        "INSERT INTO {table} (id, tenant_id, amount) VALUES {}",
+                        vals.join(", ")
+                    ))
+                    .expect("bulk seed");
+                }
+            };
+            insert_chunks("orders_by_tenant", &by_tenant_rows);
+            insert_chunks("orders_by_id", &by_id_rows);
+        };
+
+        // 1. Standalone ground truth.
+        let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+            dir.path().join("standalone.rdb"),
+        ))
+        .expect("open standalone");
+        seed_tables(&standalone);
+
+        // 2. Live 3-node RF=3 cluster.
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().expect("addr").to_string())
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+        let node_ids = ["n1", "n2", "n3"];
+        let sup_peers: Vec<SupervisorPeer> = (0..3)
+            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+            .collect();
+        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+            .collect();
+
+        let mut coords3 = Vec::new();
+        let mut sups3 = Vec::new();
+        let mut servers = Vec::new();
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                dir.path().join(format!("c3-n{i}.rdb")),
+            ))
+            .expect("open node rt");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let sup = SupervisorNode::new_data(
+                rt.clone(),
+                SupervisorConfig::from_failover_profile(
+                    node_ids[i],
+                    &urls[i],
+                    sup_peers.clone(),
+                    FailoverProfile::AGGRESSIVE,
+                )
+                .with_mode(SupervisorMode::ShardedCluster),
+            );
+            let coord = LiveClusterCoordinator::new(
+                ClusterConfig::new(
+                    "b70-3n",
+                    node_ids[i],
+                    &urls[i],
+                    "",
+                    "",
+                    cluster_peers.clone(),
+                ),
+                Arc::clone(&sup),
+            );
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .expect("attach");
+            rt.attach_cluster_coordinator(Arc::clone(&coord));
+            seed_tables(&rt);
+
+            let server = RedDBGrpcServer::with_options(
+                rt.clone(),
+                GrpcServerOptions {
+                    bind_addr: addrs[i].clone(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            )
+            .with_supervisor(Arc::clone(&sup));
+            servers.push(tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            }));
+            coords3.push(coord);
+            sups3.push(sup);
+        }
+
+        let make_rf3_ranges = |name: &str| {
+            let coll = CollectionId::new(name).unwrap();
+            let bounds_list = [
+                (
+                    RangeBound::Min,
+                    RangeBound::Key(stride.to_be_bytes().to_vec()),
+                ),
+                (
+                    RangeBound::Key(stride.to_be_bytes().to_vec()),
+                    RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
+                ),
+                (
+                    RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
+                    RangeBound::Max,
+                ),
+            ];
+            let owners = [
+                ("n1", ["n2", "n3"]),
+                ("n2", ["n3", "n1"]),
+                ("n3", ["n1", "n2"]),
+            ];
+            (0..3)
+                .map(|idx| {
+                    let bounds =
+                        RangeBounds::new(bounds_list[idx].0.clone(), bounds_list[idx].1.clone())
+                            .expect("bounds");
+                    let range = RangeOwnership::establish(
+                        coll.clone(),
+                        RangeId::new((idx + 1) as u64),
+                        ShardKeyMode::Hash,
+                        bounds,
+                        node_identity_for_id(owners[idx].0),
+                        [
+                            node_identity_for_id(owners[idx].1[0]),
+                            node_identity_for_id(owners[idx].1[1]),
+                        ],
+                        PlacementMetadata::with_replication_factor(3),
+                    );
+                    WireRangeOwnership::from_range(&range)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for (table, shard_col) in [("orders_by_tenant", "tenant_id"), ("orders_by_id", "id")] {
+            let ev = ClusterCatalogEvent::EstablishCollection {
+                collection: table.into(),
+                shard_column: shard_col.into(),
+                shard_key_mode: "hash".into(),
+                ranges: make_rf3_ranges(table),
+                time_bucket_ns: None,
+            };
+            for c in &coords3 {
+                c.apply_catalog_event(ev.clone());
+            }
+        }
+
+        let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str, local_only: bool| {
+            let s = sql.to_string();
+            tokio::task::spawn_blocking(move || {
+                coord
+                    .intercept_query(&s, &[], None, 0, local_only)
+                    .map(|opt| opt.expect("query must be intercepted"))
+            })
+        };
+        let extract_rows = |res: &RuntimeQueryResult| -> Vec<Vec<Value>> {
+            res.result
+                .records
+                .iter()
+                .map(|rec| {
+                    res.result
+                        .columns
+                        .iter()
+                        .map(|c| rec.get(c).cloned().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect()
+        };
+        let agg_prune_totals = |coords: &[Arc<LiveClusterCoordinator>]| {
+            coords.iter().fold(
+                DistributedAggPruneMetricsSnapshot::default(),
+                |mut acc, c| {
+                    let s = c.distributed_agg_prune_metrics();
+                    acc.one_owner_pruned_legs_total += s.one_owner_pruned_legs_total;
+                    acc.split_group_key_pruned_legs_total += s.split_group_key_pruned_legs_total;
+                    acc.pruned_groups_dropped_total += s.pruned_groups_dropped_total;
+                    acc.unpruned_legs_total += s.unpruned_legs_total;
+                    acc
+                },
+            )
+        };
+
+        // --- TEST A: B-70 One-Owner Per Group (`orders_by_tenant`, sharded by `tenant_id`) ---
+        let b70_sql = "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_tenant GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 3";
+        let before_a = agg_prune_totals(&coords3);
+        let st_a = standalone.execute_query(b70_sql).expect("standalone b70");
+        let c3_a = run_coord(Arc::clone(&coords3[0]), b70_sql, false)
+            .await
+            .unwrap()
+            .expect("3N b70");
+        let after_a = agg_prune_totals(&coords3);
+        assert_eq!(c3_a.result.columns, st_a.result.columns);
+        assert_eq!(extract_rows(&c3_a), extract_rows(&st_a), "B-70 parity");
+        assert_eq!(
+            after_a.one_owner_pruned_legs_total - before_a.one_owner_pruned_legs_total,
+            3,
+            "all 3 owners must prune local partials for B-70"
+        );
+        assert!(
+            after_a.pruned_groups_dropped_total - before_a.pruned_groups_dropped_total > 100,
+            "expected >100 groups dropped pre-serialization across 3 owners"
+        );
+        for (idx, c) in coords3.iter().enumerate() {
+            let local_partial = run_coord(Arc::clone(c), b70_sql, true)
+                .await
+                .unwrap()
+                .expect("local b70 partial");
+            assert!(
+                local_partial.result.records.len() <= 13,
+                "owner {} emitted {} partials (> K=13)",
+                node_ids[idx],
+                local_partial.result.records.len()
+            );
+        }
+
+        // --- TEST B: MANDATORY SPLIT-GROUP NEGATIVE CONTROL (90 + 90 = 180 vs local 100s) ---
+        let neg_sql = "SELECT tenant_id, SUM(amount) AS total FROM orders_by_id WHERE tenant_id >= 777 GROUP BY tenant_id ORDER BY total DESC LIMIT 1";
+        let before_neg = agg_prune_totals(&coords3);
+        let st_neg = standalone.execute_query(neg_sql).expect("standalone neg");
+        let c3_neg = run_coord(Arc::clone(&coords3[0]), neg_sql, false)
+            .await
+            .unwrap()
+            .expect("3N neg");
+        let after_neg = agg_prune_totals(&coords3);
+        assert_eq!(
+            extract_rows(&c3_neg),
+            vec![vec![Value::Integer(777), Value::Integer(180)]],
+            "split-group 90+90=180 MUST win over local 100 winners"
+        );
+        assert_eq!(extract_rows(&c3_neg), extract_rows(&st_neg));
+        assert_eq!(
+            after_neg.one_owner_pruned_legs_total, before_neg.one_owner_pruned_legs_total,
+            "split-group aggregate ORDER BY must NEVER trigger B-70"
+        );
+        assert_eq!(
+            after_neg.split_group_key_pruned_legs_total,
+            before_neg.split_group_key_pruned_legs_total,
+            "split-group aggregate ORDER BY must NEVER trigger B-70b"
+        );
+        let n1_neg_partial = run_coord(Arc::clone(&coords3[0]), neg_sql, true)
+            .await
+            .unwrap()
+            .expect("n1 neg partial");
+        assert_eq!(
+            n1_neg_partial.result.records.len(),
+            3,
+            "n1 must send ALL 3 local groups (777, 801, 802) unpruned!"
+        );
+
+        // --- TEST C: B-70b Split-Group Ordered Full-Group-Key (ASC, DESC, NULLS FIRST/LAST) ---
+        for b70b_sql in [
+            "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_id WHERE tenant_id IS NULL OR tenant_id < 700 GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10 OFFSET 3",
+            "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_id WHERE tenant_id IS NULL OR tenant_id < 700 GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 10 OFFSET 3",
+            "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_id WHERE tenant_id IS NULL OR tenant_id < 700 GROUP BY tenant_id ORDER BY tenant_id ASC NULLS FIRST LIMIT 10 OFFSET 0",
+            "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt, AVG(amount) AS avg_amt, MIN(amount) AS min_amt, MAX(amount) AS max_amt FROM orders_by_id WHERE tenant_id IS NULL OR tenant_id < 700 GROUP BY tenant_id ORDER BY tenant_id DESC NULLS LAST LIMIT 10 OFFSET 0",
+        ] {
+            let before_c = agg_prune_totals(&coords3);
+            let st_c = standalone.execute_query(b70b_sql).expect("standalone b70b");
+            let c3_c = run_coord(Arc::clone(&coords3[0]), b70b_sql, false)
+                .await
+                .unwrap()
+                .expect("3N b70b");
+            let after_c = agg_prune_totals(&coords3);
+            assert_eq!(c3_c.result.columns, st_c.result.columns);
+            assert_eq!(
+                extract_rows(&c3_c),
+                extract_rows(&st_c),
+                "B-70b parity mismatch for `{b70b_sql}`"
+            );
+            assert_eq!(
+                after_c.split_group_key_pruned_legs_total
+                    - before_c.split_group_key_pruned_legs_total,
+                3,
+                "all 3 owners must apply B-70b pruning for `{b70b_sql}`"
+            );
+            let max_k = if b70b_sql.contains("OFFSET 3") { 13 } else { 10 };
+            for (idx, c) in coords3.iter().enumerate() {
+                let local_partial = run_coord(Arc::clone(c), b70b_sql, true)
+                    .await
+                    .unwrap()
+                    .expect("local b70b partial");
+                assert!(
+                    local_partial.result.records.len() <= max_k,
+                    "owner {} emitted {} partials (> K={max_k}) for `{b70b_sql}`",
+                    node_ids[idx],
+                    local_partial.result.records.len()
+                );
+            }
+        }
+
+        // --- TEST D: Edge Cases (LIMIT 0, empty result, all-NULL group, HAVING fail-closed) ---
+        for edge_sql in [
+            "SELECT tenant_id, SUM(amount) AS total FROM orders_by_tenant GROUP BY tenant_id ORDER BY total DESC LIMIT 0",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders_by_id GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 0 OFFSET 5",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders_by_tenant WHERE amount > 999999 GROUP BY tenant_id ORDER BY total DESC LIMIT 5",
+            "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt FROM orders_by_tenant WHERE tenant_id = 999 GROUP BY tenant_id ORDER BY total DESC LIMIT 5",
+            "SELECT tenant_id, SUM(amount) AS total, COUNT(amount) AS cnt FROM orders_by_id WHERE tenant_id = 500 GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 5",
+        ] {
+            let st_e = standalone.execute_query(edge_sql).expect("standalone edge");
+            let c3_e = run_coord(Arc::clone(&coords3[0]), edge_sql, false)
+                .await
+                .unwrap()
+                .expect("3N edge");
+            assert_eq!(
+                extract_rows(&c3_e),
+                extract_rows(&st_e),
+                "edge parity mismatch for `{edge_sql}`"
+            );
+        }
+        let lim0_partial = run_coord(
+            Arc::clone(&coords3[0]),
+            "SELECT tenant_id, SUM(amount) AS total FROM orders_by_tenant GROUP BY tenant_id ORDER BY total DESC LIMIT 0",
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("lim0 partial");
+        assert_eq!(
+            lim0_partial.result.records.len(),
+            0,
+            "LIMIT 0 must prune local partials down to 0 rows"
+        );
+
+        let having_err = run_coord(
+            Arc::clone(&coords3[0]),
+            "SELECT tenant_id, SUM(amount) AS total FROM orders_by_tenant GROUP BY tenant_id HAVING SUM(amount) > 0 ORDER BY total DESC LIMIT 5",
+            false,
+        )
+        .await
+        .unwrap()
+        .expect_err("HAVING must still fail closed");
+        assert!(
+            having_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("unsupported"),
+            "expected explicit unsupported error for HAVING, got: {having_err}"
+        );
+
+        for i in 0..3 {
+            coords3[i].clear_mirror_shippers();
+            sups3[i].stop();
             servers[i].abort();
         }
     }
