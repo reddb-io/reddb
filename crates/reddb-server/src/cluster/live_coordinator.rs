@@ -143,10 +143,231 @@ struct ReplicatedFanoutGroupSync {
 }
 
 pub(crate) const SCATTER_UNAVAILABLE: &str = "range ownership changed during distributed read";
+pub(crate) const LOCAL_INSTALL_PENDING: &str = "LOCAL_INSTALL_PENDING";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
 pub(crate) const MIRROR_QUORUM_UNAVAILABLE: &str = "insufficient hot mirrors for write quorum";
 pub(crate) const FORWARD_UNCERTAIN: &str = "forwarded query outcome unknown after dispatch";
 const CATALOG_SYNC_WAIT_MS: u64 = 3_000;
+const LEG_CUT_V1_PREFIX: &str = "__reddb_leg_cut_v1:";
+const LEG_CUT_ANY_PREFIX: &str = "__reddb_leg_cut_v";
+const LEG_SERVED_V1_PREFIX: &str = "__reddb_leg_served_v1:";
+
+/// Exact per-range ownership cut tuple `(range_id, slot_start, slot_end, epoch)`
+/// validated on BOTH coordinator and receiver for every distributed scatter leg (`B-75b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LegRangeCut {
+    range_id: u64,
+    slot_start: u16,
+    slot_end: u16,
+    epoch: u64,
+}
+
+impl LegRangeCut {
+    fn from_range(range: &RangeOwnership) -> Self {
+        let slot_start = match range.bounds().lower() {
+            RangeBound::Min => 0,
+            RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
+            _ => 0,
+        };
+        let slot_end = match range.bounds().upper() {
+            RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
+            RangeBound::Key(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
+            _ => PRODUCTION_HASH_SLOT_COUNT,
+        };
+        Self {
+            range_id: range.range_id().value(),
+            slot_start,
+            slot_end,
+            epoch: range.epoch().value(),
+        }
+    }
+}
+
+struct DecodedLegCut {
+    raw_commit_policy: String,
+    collection: String,
+    owner_id: String,
+    ranges: Vec<LegRangeCut>,
+}
+
+fn encode_leg_cut_v1(
+    raw_commit_policy: &str,
+    collection: &str,
+    owner_id: &str,
+    cuts: &[LegRangeCut],
+) -> String {
+    let mut out = format!("{LEG_CUT_V1_PREFIX}{raw_commit_policy}|{collection}|{owner_id}|");
+    for (idx, cut) in cuts.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "{}:{}:{}:{}",
+            cut.range_id, cut.slot_start, cut.slot_end, cut.epoch
+        );
+    }
+    out
+}
+
+fn parse_leg_range_cuts(raw: &str) -> Result<Vec<LegRangeCut>, String> {
+    if raw.is_empty() {
+        return Err("empty leg range cut vector".to_string());
+    }
+    let mut cuts = Vec::new();
+    for item in raw.split(',') {
+        let mut parts = item.split(':');
+        let range_id = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| format!("invalid range_id in leg cut '{item}'"))?;
+        let slot_start = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| format!("invalid slot_start in leg cut '{item}'"))?;
+        let slot_end = parts
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| format!("invalid slot_end in leg cut '{item}'"))?;
+        let epoch = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| format!("invalid epoch in leg cut '{item}'"))?;
+        if parts.next().is_some() || epoch == 0 || slot_start >= slot_end {
+            return Err(format!("invalid range bounds/epoch in leg cut '{item}'"));
+        }
+        cuts.push(LegRangeCut {
+            range_id,
+            slot_start,
+            slot_end,
+            epoch,
+        });
+    }
+    let mut sorted = cuts.clone();
+    sorted.sort_unstable();
+    sorted.dedup_by_key(|c| c.range_id);
+    if sorted.len() != cuts.len() {
+        return Err("duplicate range_id in leg cut vector".to_string());
+    }
+    Ok(sorted)
+}
+
+fn decode_leg_cut(encoded: &str) -> Result<Option<DecodedLegCut>, String> {
+    if !encoded.starts_with(LEG_CUT_ANY_PREFIX) {
+        return Ok(None);
+    }
+    let Some(rest) = encoded.strip_prefix(LEG_CUT_V1_PREFIX) else {
+        return Err(format!(
+            "incompatible scatter leg cut version in '{encoded}'"
+        ));
+    };
+    let mut parts = rest.splitn(4, '|');
+    let raw_commit_policy = parts
+        .next()
+        .ok_or_else(|| "missing commit_policy in leg cut".to_string())?;
+    let collection = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing collection in leg cut".to_string())?;
+    let owner_id = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing owner_id in leg cut".to_string())?;
+    let ranges_str = parts
+        .next()
+        .ok_or_else(|| "missing ranges in leg cut".to_string())?;
+    let ranges = parse_leg_range_cuts(ranges_str)?;
+    Ok(Some(DecodedLegCut {
+        raw_commit_policy: raw_commit_policy.to_string(),
+        collection: collection.to_string(),
+        owner_id: owner_id.to_string(),
+        ranges,
+    }))
+}
+
+fn encode_leg_served_v1(
+    collection: &str,
+    owner_id: &str,
+    cuts: &[LegRangeCut],
+    inner_bookmark: &str,
+) -> String {
+    let mut out = format!("{LEG_SERVED_V1_PREFIX}{collection}|{owner_id}|");
+    for (idx, cut) in cuts.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "{}:{}:{}:{}",
+            cut.range_id, cut.slot_start, cut.slot_end, cut.epoch
+        );
+    }
+    if !inner_bookmark.is_empty() {
+        out.push('\0');
+        out.push_str(inner_bookmark);
+    }
+    out
+}
+
+fn decode_leg_served_v1(
+    encoded: &str,
+) -> Result<(String, String, Vec<LegRangeCut>, String), String> {
+    let Some(rest) = encoded.strip_prefix(LEG_SERVED_V1_PREFIX) else {
+        return Err("missing or incompatible served leg cut envelope".to_string());
+    };
+    let (header, inner_bookmark) = match rest.split_once('\0') {
+        Some((h, inner)) => (h, inner),
+        None => (rest, ""),
+    };
+    let mut parts = header.splitn(3, '|');
+    let collection = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing collection in served leg cut".to_string())?;
+    let owner_id = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing owner_id in served leg cut".to_string())?;
+    let ranges_str = parts
+        .next()
+        .ok_or_else(|| "missing ranges in served leg cut".to_string())?;
+    let ranges = parse_leg_range_cuts(ranges_str)?;
+    Ok((
+        collection.to_string(),
+        owner_id.to_string(),
+        ranges,
+        inner_bookmark.to_string(),
+    ))
+}
+
+fn collection_cut_is_complete(cuts: &[LegRangeCut]) -> bool {
+    if cuts.is_empty() {
+        return false;
+    }
+    let mut by_slot: Vec<LegRangeCut> = cuts.to_vec();
+    by_slot.sort_unstable_by_key(|c| (c.slot_start, c.slot_end, c.range_id));
+    let mut cursor = 0u16;
+    for cut in by_slot {
+        if cut.epoch == 0 || cut.slot_start != cursor || cut.slot_end <= cut.slot_start {
+            return false;
+        }
+        cursor = cut.slot_end;
+    }
+    cursor == PRODUCTION_HASH_SLOT_COUNT
+}
+
+fn is_pure_local_read(expr: Option<&QueryExpr>) -> bool {
+    matches!(
+        expr,
+        Some(
+            QueryExpr::KvCommand(reddb_rql::ast::KvCommand::List { .. })
+                | QueryExpr::Table(_)
+                | QueryExpr::Explain(_)
+        )
+    )
+}
 
 thread_local! {
     /// Re-entrancy guard preventing cluster interception when executing an
@@ -2355,6 +2576,9 @@ pub struct LiveClusterCoordinator {
     background_eviction_lock: Arc<Mutex<()>>,
     /// Bounds concurrent inbound full-range snapshot chunk decodes/applies.
     snapshot_apply_gate: SnapshotApplyGate,
+    /// Monotonic counter & condvar notified whenever a local range snapshot
+    /// install completes or a displaced install fence clears (`B-75a`).
+    install_progress: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     /// Total range repairs/catch-ups completed by automatic self-healing.
     healed_ranges_total: AtomicU64,
     /// Replicated catalog of sealed cold-tier erasure-coded range archives keyed
@@ -2453,6 +2677,7 @@ impl LiveClusterCoordinator {
             evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
             background_eviction_lock: Arc::new(Mutex::new(())),
             snapshot_apply_gate: SnapshotApplyGate::new(MAX_CONCURRENT_SNAPSHOT_APPLIES),
+            install_progress: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
             healed_ranges_total: AtomicU64::new(0),
             range_archives: RwLock::new(BTreeMap::new()),
             tiering_policies: RwLock::new(BTreeMap::new()),
@@ -3159,7 +3384,7 @@ impl LiveClusterCoordinator {
                     .runtime
                     .get()
                     .and_then(|rt| rt.db().options().data_path.clone());
-                let _ = self.snapshot_installs.finish(
+                let _ = self.finish_snapshot_install(
                     data_path.as_deref(),
                     &key.0,
                     key.1,
@@ -7355,6 +7580,88 @@ impl LiveClusterCoordinator {
         self.block_on_cluster(self.rebalance_cluster_online(filter_collection))?
     }
 
+    fn notify_install_progress(&self) {
+        let (lock, cv) = &*self.install_progress;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    fn finish_snapshot_install(
+        &self,
+        path: Option<&std::path::Path>,
+        collection: &str,
+        range_id: u64,
+        slot_end: u16,
+    ) -> Result<(), String> {
+        self.snapshot_installs
+            .finish(path, collection, range_id, slot_end)?;
+        self.notify_install_progress();
+        Ok(())
+    }
+
+    fn owned_range_cuts_now(&self, coll_id: &CollectionId) -> Vec<LegRangeCut> {
+        let mut cuts: Vec<LegRangeCut> = self
+            .catalog
+            .read()
+            .ranges_for(coll_id)
+            .filter(|r| r.owner() == &self.local_identity)
+            .map(LegRangeCut::from_range)
+            .collect();
+        cuts.sort_unstable();
+        cuts
+    }
+
+    fn local_install_pending_error(&self, collection: &str, waited: Duration) -> RedDBError {
+        let generation = self.collection_read_generation(collection);
+        let pending_ranges: Vec<(u64, &'static str)> = CollectionId::new(collection)
+            .ok()
+            .map(|coll_id| {
+                let catalog = self.catalog.read();
+                let mut items: Vec<(u64, &'static str)> = catalog
+                    .ranges_for(&coll_id)
+                    .filter(|r| self.range_install_incomplete(collection, r.range_id().value()))
+                    .map(|r| {
+                        let role = match r.role_of(&self.local_identity) {
+                            RangeRole::Owner => "owner",
+                            RangeRole::Replica => "mirror",
+                            RangeRole::ArchiveReplica => "archive_replica",
+                            RangeRole::NoCopy => "no_copy",
+                        };
+                        (r.range_id().value(), role)
+                    })
+                    .collect();
+                items.sort_unstable_by_key(|(rid, _)| *rid);
+                items
+            })
+            .unwrap_or_default();
+        let waited_ms = waited.as_millis() as u64;
+        tracing::warn!(
+            target: "reddb::cluster",
+            code = LOCAL_INSTALL_PENDING,
+            collection = %collection,
+            ?pending_ranges,
+            generation_pending = generation.pending,
+            generation_completed = generation.completed,
+            waited_ms,
+            "local collection operation fenced while range snapshot install is pending"
+        );
+        let summary = if pending_ranges.is_empty() {
+            "[]".to_string()
+        } else {
+            let parts: Vec<String> = pending_ranges
+                .iter()
+                .map(|(rid, role)| format!("{rid}:{role}"))
+                .collect();
+            format!("[{}]", parts.join(","))
+        };
+        RedDBError::Query(format!(
+            "{LOCAL_INSTALL_PENDING}: local snapshot install pending for collection '{collection}' (pending_ranges={summary}, generation={}, waited_ms={waited_ms})",
+            generation.completed
+        ))
+    }
+
     fn require_complete_range(&self, collection: &str, range_id: RangeId) -> RedDBResult<()> {
         if self.range_install_incomplete(collection, range_id.value()) {
             return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()));
@@ -7366,9 +7673,48 @@ impl LiveClusterCoordinator {
     // runtime would expose even the ranges held here only as mirrors.
     fn require_complete_local_collection(&self, collection: &str) -> RedDBResult<()> {
         if self.collection_install_incomplete(collection) {
-            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            return Err(self.local_install_pending_error(collection, Duration::ZERO));
         }
         Ok(())
+    }
+
+    /// Bounded verifiable-progress wait for pure local reads (`B-75a`).
+    /// Never suppresses the completeness fence and never uses a blind sleep:
+    /// wakes immediately on `install_progress` notification when a range install
+    /// completes, revalidates the complete local cut, and returns a typed
+    /// `LOCAL_INSTALL_PENDING` error if the deadline expires while still fenced.
+    fn wait_for_complete_local_collection(
+        &self,
+        collection: &str,
+        max_wait: Duration,
+    ) -> RedDBResult<snapshot_installs::ReadGeneration> {
+        if !self.collection_install_incomplete(collection) {
+            return Ok(self.collection_read_generation(collection));
+        }
+        let started = Instant::now();
+        let deadline = started + max_wait;
+        while Instant::now() < deadline && !self.supervisor.is_stopped() {
+            self.sync_from_supervisor_log();
+            if !self.collection_install_incomplete(collection) {
+                return Ok(self.collection_read_generation(collection));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (lock, cv) = &*self.install_progress;
+            if let Ok(guard) = lock.lock() {
+                if !self.collection_install_incomplete(collection) {
+                    return Ok(self.collection_read_generation(collection));
+                }
+                let _ = cv.wait_timeout(guard, remaining.min(Duration::from_millis(25)));
+            }
+        }
+        self.sync_from_supervisor_log();
+        if !self.collection_install_incomplete(collection) {
+            return Ok(self.collection_read_generation(collection));
+        }
+        Err(self.local_install_pending_error(collection, started.elapsed()))
     }
 
     // A second range can complete during the read while the first stays fenced.
@@ -7472,8 +7818,52 @@ impl LiveClusterCoordinator {
         match classified {
             ClusterStatement::LocalOnly => {
                 if let Some(expr) = parsed_expr.as_ref() {
-                    for name in crate::runtime::impl_core::collect_table_refs(expr) {
-                        self.require_complete_local_collection(&name)?;
+                    let refs = crate::runtime::impl_core::collect_table_refs(expr);
+                    if !refs.is_empty() && is_pure_local_read(Some(expr)) {
+                        let max_wait = if local_only || in_transaction {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_millis(
+                                self.config.failover_unreachable_ms.clamp(250, 2_500),
+                            )
+                        };
+                        let wait_deadline = Instant::now() + max_wait;
+                        for attempt in 0..3usize {
+                            let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                            let mut gens = Vec::with_capacity(refs.len());
+                            for name in &refs {
+                                let g = self.wait_for_complete_local_collection(name, remaining)?;
+                                gens.push((name.as_str(), g));
+                            }
+                            let res = {
+                                let _guard = LocalExecGuard::enter();
+                                runtime.execute_query_with_params(sql, params)?
+                            };
+                            let mut shifted: Option<&str> = None;
+                            for &(name, before_gen) in &gens {
+                                if self.collection_install_incomplete(name)
+                                    || self.collection_read_generation(name) != before_gen
+                                {
+                                    shifted = Some(name);
+                                    break;
+                                }
+                            }
+                            let Some(shifted_name) = shifted else {
+                                return Ok(Some(res));
+                            };
+                            if attempt == 2 || Instant::now() >= wait_deadline {
+                                return Err(self.local_install_pending_error(
+                                    shifted_name,
+                                    max_wait.saturating_sub(
+                                        wait_deadline.saturating_duration_since(Instant::now()),
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        for name in refs {
+                            self.require_complete_local_collection(&name)?;
+                        }
                     }
                 }
                 Ok(None)
@@ -9041,7 +9431,7 @@ impl LiveClusterCoordinator {
         // BEFORE mutating a single row on any node (`B-82`).
         let (local_ranges, remote_owners, expected_all): (
             Vec<(RangeId, OwnershipEpoch, u16, u16)>,
-            Vec<(String, String, Vec<u64>)>,
+            Vec<(String, String, Vec<LegRangeCut>)>,
             BTreeSet<u64>,
         ) = {
             let catalog = self.catalog.read();
@@ -9057,30 +9447,17 @@ impl LiveClusterCoordinator {
             }
 
             let mut local_r = Vec::new();
-            let mut by_owner: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+            let mut by_owner: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
             let mut all_ids = BTreeSet::new();
             for range in ranges {
                 let rid = range.range_id();
                 all_ids.insert(rid.value());
-                let slot_start = match range.bounds().lower() {
-                    RangeBound::Min => 0,
-                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
-                        u16::from_be_bytes([bytes[0], bytes[1]])
-                    }
-                    _ => 0,
-                };
-                let slot_end = match range.bounds().upper() {
-                    RangeBound::Max => PRODUCTION_HASH_SLOT_COUNT,
-                    RangeBound::Key(bytes) if bytes.len() >= 2 => {
-                        u16::from_be_bytes([bytes[0], bytes[1]])
-                    }
-                    _ => PRODUCTION_HASH_SLOT_COUNT,
-                };
+                let cut = LegRangeCut::from_range(range);
                 let owner_id = node_id_from_identity(range.owner());
                 if owner_id == self.config.node_id {
-                    local_r.push((rid, range.epoch(), slot_start, slot_end));
+                    local_r.push((rid, range.epoch(), cut.slot_start, cut.slot_end));
                 } else {
-                    by_owner.entry(owner_id).or_default().push(rid.value());
+                    by_owner.entry(owner_id).or_default().push(cut);
                 }
             }
             local_r.sort_by_key(|(rid, _, _, _)| rid.value());
@@ -9088,8 +9465,8 @@ impl LiveClusterCoordinator {
             let mut remotes = Vec::with_capacity(by_owner.len());
             if !local_only {
                 let peers = self.peers.read();
-                for (owner_id, mut rids) in by_owner {
-                    rids.sort_unstable();
+                for (owner_id, mut cuts) in by_owner {
+                    cuts.sort_unstable();
                     let Some(peer) = peers.get(&owner_id) else {
                         return Err(RedDBError::Query(format!(
                             "{OWNER_UNAVAILABLE}: unknown range owner `{owner_id}` for `{coll_name}`"
@@ -9100,7 +9477,7 @@ impl LiveClusterCoordinator {
                             "{OWNER_UNAVAILABLE}: missing gRPC endpoint for owner `{owner_id}`"
                         )));
                     }
-                    remotes.push((owner_id, peer.grpc_addr.clone(), rids));
+                    remotes.push((owner_id, peer.grpc_addr.clone(), cuts));
                 }
             }
             (local_r, remotes, all_ids)
@@ -9195,46 +9572,57 @@ impl LiveClusterCoordinator {
 
             // Fan out once to every remote owner with ZERO blind retries on
             // failure so non-idempotent mutations can never double-apply (`B-82`).
-            let remote_results: Vec<(String, Vec<u64>, Result<ClusterForwardReply, String>)> = self
-                .block_on_cluster(async move {
-                    let mut set = JoinSet::new();
-                    for (owner_id, grpc_addr, expected_rids) in remote_owners {
-                        let sup = Arc::clone(&self.supervisor);
-                        let req = ClusterForwardRequest {
-                            sql: sql.to_string(),
-                            params_json: params_json.clone(),
-                            commit_policy: policy_str.clone(),
-                            hop: next_hop,
-                            collection: coll_name.to_string(),
-                            expected_range_id: 0,
-                            expected_epoch: 0,
-                            local_only: true,
-                            principal: principal.clone(),
-                            tenant: tenant.clone(),
-                        };
-                        set.spawn(async move {
-                            let res = sup
-                                .send_forward_query_rpc(&grpc_addr, req, ack_timeout)
-                                .await
-                                .map_err(|e| e.to_string());
-                            (owner_id, expected_rids, res)
-                        });
+            let remote_results: Vec<(
+                String,
+                Vec<LegRangeCut>,
+                Result<ClusterForwardReply, String>,
+            )> = self.block_on_cluster(async move {
+                let mut set = JoinSet::new();
+                for (owner_id, grpc_addr, expected_cuts) in remote_owners {
+                    let sup = Arc::clone(&self.supervisor);
+                    let cut_policy =
+                        encode_leg_cut_v1(&policy_str, coll_name, &owner_id, &expected_cuts);
+                    let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
+                        (expected_cuts[0].range_id, expected_cuts[0].epoch)
+                    } else {
+                        (0, 0)
+                    };
+                    let req = ClusterForwardRequest {
+                        sql: sql.to_string(),
+                        params_json: params_json.clone(),
+                        commit_policy: cut_policy,
+                        hop: next_hop,
+                        collection: coll_name.to_string(),
+                        expected_range_id: exp_rid,
+                        expected_epoch: exp_epoch,
+                        local_only: true,
+                        principal: principal.clone(),
+                        tenant: tenant.clone(),
+                    };
+                    set.spawn(async move {
+                        let res = sup
+                            .send_forward_query_rpc(&grpc_addr, req, ack_timeout)
+                            .await
+                            .map_err(|e| e.to_string());
+                        (owner_id, expected_cuts, res)
+                    });
+                }
+                let mut out = Vec::new();
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(item) => out.push(item),
+                        Err(err) => out.push((
+                            String::from("<join>"),
+                            Vec::new(),
+                            Err(format!("scatter-write task panicked: {err}")),
+                        )),
                     }
-                    let mut out = Vec::new();
-                    while let Some(joined) = set.join_next().await {
-                        match joined {
-                            Ok(item) => out.push(item),
-                            Err(err) => out.push((
-                                String::from("<join>"),
-                                Vec::new(),
-                                Err(format!("scatter-write task panicked: {err}")),
-                            )),
-                        }
-                    }
-                    out
-                })?;
+                }
+                out
+            })?;
 
-            for (owner_id, expected_rids, reply_res) in remote_results {
+            for (owner_id, expected_cuts, reply_res) in remote_results {
+                let expected_rids: Vec<u64> = expected_cuts.iter().map(|c| c.range_id).collect();
                 let reply = reply_res.map_err(|err| {
                     RedDBError::Query(format!(
                         "{FORWARD_UNCERTAIN}: scatter-write leg on `{owner_id}` failed: {err}"
@@ -9248,7 +9636,13 @@ impl LiveClusterCoordinator {
                 }
                 let mut got_rids = reply.served_ranges;
                 got_rids.sort_unstable();
-                if got_rids != expected_rids {
+                let verified_cut =
+                    decode_leg_served_v1(&reply.bookmark)
+                        .ok()
+                        .is_some_and(|(c, o, cuts, _)| {
+                            c == coll_name && o == owner_id && cuts == expected_cuts
+                        });
+                if got_rids != expected_rids || !verified_cut {
                     return Err(RedDBError::Query(format!(
                         "{FORWARD_UNCERTAIN}: scatter-write range ownership drifted on `{owner_id}` (expected {expected_rids:?}, served {got_rids:?})"
                     )));
@@ -9520,53 +9914,58 @@ impl LiveClusterCoordinator {
                 self.sync_from_supervisor_log();
             }
 
-            // Snapshot exact collection range partition (`expected_all = local ⊔ remote`).
-            let (expected_all, local_expected, remote_owners): (
+            // Snapshot exact collection range partition (`expected_full = local ⊔ remote`)
+            // including exact `(range_id, slot_start, slot_end, epoch)` per leg (`B-75b`).
+            let (expected_all, expected_full_cut, local_expected_cut, remote_owners): (
                 BTreeSet<u64>,
-                Vec<u64>,
-                Vec<(String, Vec<u64>)>,
+                Vec<LegRangeCut>,
+                Vec<LegRangeCut>,
+                Vec<(String, Vec<LegRangeCut>)>,
             ) = {
                 let catalog = self.catalog.read();
                 let mut all_ids = BTreeSet::new();
-                let mut local_ids = Vec::new();
-                let mut by_owner: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+                let mut full_cut = Vec::new();
+                let mut local_cuts = Vec::new();
+                let mut by_owner: BTreeMap<String, Vec<LegRangeCut>> = BTreeMap::new();
                 for range in catalog.ranges_for(coll_id) {
-                    let rid = range.range_id().value();
-                    all_ids.insert(rid);
+                    let cut = LegRangeCut::from_range(range);
+                    all_ids.insert(cut.range_id);
+                    full_cut.push(cut);
                     let owner_id = node_id_from_identity(range.owner());
                     if owner_id == self.config.node_id {
-                        local_ids.push(rid);
+                        local_cuts.push(cut);
                     } else {
-                        by_owner.entry(owner_id).or_default().push(rid);
+                        by_owner.entry(owner_id).or_default().push(cut);
                     }
                 }
-                local_ids.sort_unstable();
-                for ids in by_owner.values_mut() {
-                    ids.sort_unstable();
+                full_cut.sort_unstable();
+                local_cuts.sort_unstable();
+                for cuts in by_owner.values_mut() {
+                    cuts.sort_unstable();
                 }
                 let _policy = ReadFanoutPolicy::explicit(ReadFanoutBudget::new(
                     by_owner.len().saturating_add(1).max(1),
                     all_ids.len().max(1),
                     1_000_000,
                 ));
-                (all_ids, local_ids, by_owner.into_iter().collect())
+                (
+                    all_ids,
+                    full_cut,
+                    local_cuts,
+                    by_owner.into_iter().collect(),
+                )
             };
+            if !collection_cut_is_complete(&expected_full_cut) {
+                continue;
+            }
+            let local_expected: Vec<u64> = local_expected_cut.iter().map(|c| c.range_id).collect();
 
             if remote_owners.is_empty() {
                 let Some(local_result) = try_local_leg()? else {
                     continue;
                 };
-                let local_after: Vec<u64> = {
-                    let catalog = self.catalog.read();
-                    let mut ids: Vec<u64> = catalog
-                        .ranges_for(coll_id)
-                        .filter(|r| r.owner() == &self.local_identity)
-                        .map(|r| r.range_id().value())
-                        .collect();
-                    ids.sort_unstable();
-                    ids
-                };
-                if local_after != local_expected || local_expected.is_empty() {
+                let local_after_cut = self.owned_range_cuts_now(coll_id);
+                if local_after_cut != local_expected_cut || local_expected_cut.is_empty() {
                     continue;
                 }
                 if let Some(ref spec) = agg_spec {
@@ -9595,11 +9994,20 @@ impl LiveClusterCoordinator {
             let round = self.block_on_cluster(async {
                 let mut set = JoinSet::new();
                 let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-                for (owner_id, expected_ranges) in remote_owners {
+                for (owner_id, expected_cuts) in remote_owners {
                     let coord = Arc::clone(self);
                     let sql_owned = sql.to_string();
                     let params_owned = params_json.clone();
                     let coll = coll_id.clone();
+                    let expected_ranges: Vec<u64> =
+                        expected_cuts.iter().map(|c| c.range_id).collect();
+                    let cut_envelope =
+                        encode_leg_cut_v1("", coll.as_str(), &owner_id, &expected_cuts);
+                    let (exp_rid, exp_epoch) = if expected_cuts.len() == 1 {
+                        (expected_cuts[0].range_id, expected_cuts[0].epoch)
+                    } else {
+                        (0, 0)
+                    };
                     set.spawn(async move {
                         let peer = coord.peer_info(&owner_id).ok_or_else(|| {
                             RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
@@ -9610,11 +10018,11 @@ impl LiveClusterCoordinator {
                                 ClusterForwardRequest {
                                     sql: sql_owned.clone(),
                                     params_json: params_owned.clone(),
-                                    commit_policy: String::new(),
+                                    commit_policy: cut_envelope.clone(),
                                     hop: 1,
                                     collection: coll.as_str().to_string(),
-                                    expected_range_id: 0,
-                                    expected_epoch: 0,
+                                    expected_range_id: exp_rid,
+                                    expected_epoch: exp_epoch,
                                     local_only: true,
                                     principal: String::new(),
                                     tenant: String::new(),
@@ -9665,18 +10073,34 @@ impl LiveClusterCoordinator {
                                 }
                             };
                             if !reply.ok {
-                                if reply.error == SCATTER_UNAVAILABLE {
+                                if reply.error == SCATTER_UNAVAILABLE
+                                    || reply.error.starts_with("MOVED ")
+                                {
                                     break;
                                 }
                                 return Err(RedDBError::Query(reply.error));
                             }
                             let mut served = reply.served_ranges.clone();
                             served.sort_unstable();
+                            let verified_inner = decode_leg_served_v1(&reply.bookmark)
+                                .ok()
+                                .filter(|(c, o, cuts, _)| {
+                                    c == coll.as_str() && o == &owner_id && cuts == &expected_cuts
+                                })
+                                .map(|(_, _, _, inner)| inner);
                             if served == expected_ranges {
-                                return Ok::<_, RedDBError>((Some(reply), false));
+                                if let Some(inner_bookmark) = verified_inner {
+                                    let mut clean_reply = reply;
+                                    clean_reply.bookmark = inner_bookmark;
+                                    return Ok::<_, RedDBError>((
+                                        Some((clean_reply, expected_cuts)),
+                                        false,
+                                    ));
+                                }
                             }
-                            // An unexpected range needs a fresh coordinator snapshot.
+                            // An unexpected range or epoch cut needs a fresh coordinator snapshot.
                             if attempt == 3
+                                || verified_inner.is_none()
                                 || served.iter().any(|rid| !expected_ranges.contains(rid))
                             {
                                 break;
@@ -9715,7 +10139,7 @@ impl LiveClusterCoordinator {
                 }
                 Ok::<_, RedDBError>(Some((local_res, replies, false)))
             })??;
-            let Some((local_result, remote_replies, reassigned)) = round else {
+            let Some((local_result, remote_pairs, reassigned)) = round else {
                 continue;
             };
             if reassigned {
@@ -9723,30 +10147,29 @@ impl LiveClusterCoordinator {
                 continue;
             }
 
-            // Verify our local catalog did not shift mid-local-scan.
-            let local_after: Vec<u64> = {
-                let catalog = self.catalog.read();
-                let mut ids: Vec<u64> = catalog
-                    .ranges_for(coll_id)
-                    .filter(|r| r.owner() == &self.local_identity)
-                    .map(|r| r.range_id().value())
-                    .collect();
-                ids.sort_unstable();
-                ids
-            };
-            if local_after != local_expected {
+            // Verify our local catalog cut (bounds + epochs, not just range IDs!)
+            // did not shift mid-local-scan (catches A->B->A epoch bumps!).
+            let local_after_cut = self.owned_range_cuts_now(coll_id);
+            if local_after_cut != local_expected_cut {
                 continue;
             }
 
-            // Enforce exact disjoint partition invariant across local + all remote
-            // legs (zero dropped ranges AND zero double-counted ranges during live
-            // online splits or rebalances!).
+            // Enforce exact disjoint cut invariant across local + all remote legs:
+            // identical range IDs, contiguous [0, 16384) slot bounds, and exact epochs
+            // (zero dropped ranges, zero double-counted ranges, zero mixed cuts!).
+            let mut combined_cuts: Vec<LegRangeCut> = local_expected_cut.clone();
+            let mut remote_replies = Vec::with_capacity(remote_pairs.len());
+            for (reply, verified_cuts) in remote_pairs {
+                combined_cuts.extend(verified_cuts);
+                remote_replies.push(reply);
+            }
+            combined_cuts.sort_unstable();
             let remote_served_refs: Vec<&[u64]> = remote_replies
                 .iter()
                 .map(|r| r.served_ranges.as_slice())
                 .collect();
-            let exact =
-                scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all);
+            let exact = combined_cuts == expected_full_cut
+                && scatter_partition_is_exact(&local_expected, &remote_served_refs, &expected_all);
             if exact {
                 completed = Some((local_result, remote_replies));
                 break;
@@ -11475,70 +11898,190 @@ impl LiveClusterCoordinator {
                 ..Default::default()
             };
         };
-        let commit_policy = if req.commit_policy.is_empty() {
+
+        let leg_cut = match decode_leg_cut(&req.commit_policy) {
+            Ok(cut) => cut,
+            Err(err) => {
+                return ClusterForwardReply {
+                    error: err,
+                    ..Default::default()
+                };
+            }
+        };
+        let raw_policy = leg_cut
+            .as_ref()
+            .map(|c| c.raw_commit_policy.as_str())
+            .unwrap_or(req.commit_policy.as_str());
+        let commit_policy = if raw_policy.is_empty() {
             None
         } else {
-            CommitPolicy::parse_strict(&req.commit_policy)
+            CommitPolicy::parse_strict(raw_policy)
         };
 
-        // Verify expected_epoch if provided (fencing stale forwarded writes).
-        if req.expected_epoch > 0 && req.expected_range_id > 0 && !req.collection.is_empty() {
-            if let Ok(coll_id) = CollectionId::new(&req.collection) {
-                let catalog = self.catalog.read();
-                if let Some(range) = catalog.range(&coll_id, RangeId::new(req.expected_range_id)) {
-                    if range.owner() != &self.local_identity
-                        || range.epoch().value() > req.expected_epoch
-                    {
-                        let owner_id = node_id_from_identity(range.owner());
-                        let owner_addr = self
-                            .peer_info(&owner_id)
-                            .map(|p| p.preferred_client_addr())
-                            .unwrap_or(owner_id);
-                        let moved = MovedRedirect {
-                            slot: None,
-                            collection: req.collection.clone(),
-                            range_id: range.range_id().value(),
-                            owner_addr,
-                            ownership_epoch: range.epoch().value(),
-                            catalog_version: range.version().value(),
-                            reason: "stale_forward_epoch".to_string(),
-                        };
-                        return ClusterForwardReply {
-                            ok: false,
-                            statement_type: String::new(),
-                            affected: 0,
-                            rows_json: Vec::new(),
-                            bookmark: String::new(),
-                            error: format!("MOVED {}", moved.owner_addr),
-                            moved_json: reddb_wire::encode_moved_redirect(&moved),
-                            served_ranges: Vec::new(),
-                        };
-                    }
-                }
+        let build_moved_reply = |collection: &str, range: &RangeOwnership| -> ClusterForwardReply {
+            let owner_id = node_id_from_identity(range.owner());
+            let owner_addr = self
+                .peer_info(&owner_id)
+                .map(|p| p.preferred_client_addr())
+                .unwrap_or(owner_id);
+            let moved = MovedRedirect {
+                slot: None,
+                collection: collection.to_string(),
+                range_id: range.range_id().value(),
+                owner_addr,
+                ownership_epoch: range.epoch().value(),
+                catalog_version: range.version().value(),
+                reason: "stale_forward_epoch".to_string(),
+            };
+            ClusterForwardReply {
+                ok: false,
+                statement_type: String::new(),
+                affected: 0,
+                rows_json: Vec::new(),
+                bookmark: String::new(),
+                error: format!("MOVED {}", moved.owner_addr),
+                moved_json: reddb_wire::encode_moved_redirect(&moved),
+                served_ranges: Vec::new(),
             }
-        }
+        };
 
-        let owned_ranges_now = |coll: &str| -> Vec<u64> {
-            if !req.local_only || coll.is_empty() {
-                return Vec::new();
+        // Strict per-leg ownership/bounds/epoch validation BEFORE execution (`B-75b`).
+        let expected_local_cut: Option<(CollectionId, Vec<LegRangeCut>)> = if let Some(ref cut) =
+            leg_cut
+        {
+            if req.collection.is_empty() || cut.collection != req.collection {
+                return ClusterForwardReply {
+                    error: "scatter leg cut collection mismatch".into(),
+                    ..Default::default()
+                };
             }
-            if let Ok(coll_id) = CollectionId::new(coll) {
-                let mut ids: Vec<u64> = self
-                    .catalog
-                    .read()
-                    .ranges_for(&coll_id)
-                    .filter(|r| r.owner() == &self.local_identity)
-                    .map(|r| r.range_id().value())
-                    .collect();
-                ids.sort_unstable();
-                ids
-            } else {
-                Vec::new()
+            if cut.owner_id != self.config.node_id {
+                return ClusterForwardReply {
+                    error: SCATTER_UNAVAILABLE.into(),
+                    ..Default::default()
+                };
             }
+            let Ok(coll_id) = CollectionId::new(&req.collection) else {
+                return ClusterForwardReply {
+                    error: format!("invalid collection '{}'", req.collection),
+                    ..Default::default()
+                };
+            };
+            let actual_before = self.owned_range_cuts_now(&coll_id);
+            if actual_before != cut.ranges {
+                return ClusterForwardReply {
+                    error: SCATTER_UNAVAILABLE.into(),
+                    ..Default::default()
+                };
+            }
+            Some((coll_id, cut.ranges.clone()))
+        } else if req.local_only && !req.collection.is_empty() {
+            if req.expected_range_id == 0 && req.expected_epoch == 0 {
+                return ClusterForwardReply {
+                        error: "local_only forward query requires explicit expected range/epoch cut (unchecked 0,0 rejected)".into(),
+                        ..Default::default()
+                    };
+            }
+            if req.expected_range_id == 0 || req.expected_epoch == 0 {
+                return ClusterForwardReply {
+                    error: "incomplete expected range_id/epoch on forwarded query".into(),
+                    ..Default::default()
+                };
+            }
+            let Ok(coll_id) = CollectionId::new(&req.collection) else {
+                return ClusterForwardReply {
+                    error: format!("invalid collection '{}'", req.collection),
+                    ..Default::default()
+                };
+            };
+            let range_snapshot = self
+                .catalog
+                .read()
+                .range(&coll_id, RangeId::new(req.expected_range_id))
+                .cloned();
+            let Some(range) = range_snapshot else {
+                return ClusterForwardReply {
+                    error: format!(
+                        "expected range {} not found in collection '{}'",
+                        req.expected_range_id, req.collection
+                    ),
+                    ..Default::default()
+                };
+            };
+            if range.owner() != &self.local_identity || range.epoch().value() > req.expected_epoch {
+                return build_moved_reply(&req.collection, &range);
+            }
+            if range.epoch().value() < req.expected_epoch {
+                return ClusterForwardReply {
+                    error: format!(
+                        "expected future epoch {} exceeds local epoch {} for range {}",
+                        req.expected_epoch,
+                        range.epoch().value(),
+                        req.expected_range_id
+                    ),
+                    ..Default::default()
+                };
+            }
+            let actual_before = self.owned_range_cuts_now(&coll_id);
+            if actual_before.len() != 1
+                || actual_before[0].range_id != req.expected_range_id
+                || actual_before[0].epoch != req.expected_epoch
+            {
+                return ClusterForwardReply {
+                    error: SCATTER_UNAVAILABLE.into(),
+                    ..Default::default()
+                };
+            }
+            Some((coll_id, actual_before))
+        } else if !req.collection.is_empty()
+            && (req.expected_range_id > 0 || req.expected_epoch > 0)
+        {
+            if req.expected_range_id == 0 || req.expected_epoch == 0 {
+                return ClusterForwardReply {
+                    error: "incomplete expected range_id/epoch on forwarded query".into(),
+                    ..Default::default()
+                };
+            }
+            let Ok(coll_id) = CollectionId::new(&req.collection) else {
+                return ClusterForwardReply {
+                    error: format!("invalid collection '{}'", req.collection),
+                    ..Default::default()
+                };
+            };
+            let range_snapshot = self
+                .catalog
+                .read()
+                .range(&coll_id, RangeId::new(req.expected_range_id))
+                .cloned();
+            let Some(range) = range_snapshot else {
+                return ClusterForwardReply {
+                    error: format!(
+                        "expected range {} not found in collection '{}'",
+                        req.expected_range_id, req.collection
+                    ),
+                    ..Default::default()
+                };
+            };
+            if range.owner() != &self.local_identity || range.epoch().value() > req.expected_epoch {
+                return build_moved_reply(&req.collection, &range);
+            }
+            if range.epoch().value() < req.expected_epoch {
+                return ClusterForwardReply {
+                    error: format!(
+                        "expected future epoch {} exceeds local epoch {} for range {}",
+                        req.expected_epoch,
+                        range.epoch().value(),
+                        req.expected_range_id
+                    ),
+                    ..Default::default()
+                };
+            }
+            None
+        } else {
+            None
         };
 
         let hop_u8 = req.hop.min(u32::from(u8::MAX)) as u8;
-        let local_served_ranges = owned_ranges_now(&req.collection);
         let exec =
             match self.intercept_query(&req.sql, &params, commit_policy, hop_u8, req.local_only) {
                 Ok(Some(res)) => Ok(res),
@@ -11551,20 +12094,31 @@ impl LiveClusterCoordinator {
                 },
                 Err(err) => Err(err),
             };
-        // Let the coordinator retry the entire read against one fresh placement.
-        if exec.is_ok()
-            && req.local_only
-            && owned_ranges_now(&req.collection) != local_served_ranges
-        {
-            return ClusterForwardReply {
-                error: SCATTER_UNAVAILABLE.into(),
-                ..Default::default()
-            };
+        // Revalidate exact per-leg cut AFTER execution (catches A->B->A epoch bumps,
+        // range splits, or ownership reassignments mid-scan!).
+        if exec.is_ok() {
+            if let Some((ref coll_id, ref expected_cuts)) = expected_local_cut {
+                if self.owned_range_cuts_now(coll_id) != *expected_cuts {
+                    return ClusterForwardReply {
+                        error: SCATTER_UNAVAILABLE.into(),
+                        ..Default::default()
+                    };
+                }
+            }
         }
 
         match exec.and_then(encode_runtime_result_to_forward_reply) {
             Ok(mut reply) => {
-                reply.served_ranges = local_served_ranges;
+                if let Some((ref coll_id, ref expected_cuts)) = expected_local_cut {
+                    reply.served_ranges = expected_cuts.iter().map(|c| c.range_id).collect();
+                    let inner_bookmark = std::mem::take(&mut reply.bookmark);
+                    reply.bookmark = encode_leg_served_v1(
+                        coll_id.as_str(),
+                        &self.config.node_id,
+                        expected_cuts,
+                        &inner_bookmark,
+                    );
+                }
                 reply
             }
             Err(RedDBError::MovedRedirect(moved)) => ClusterForwardReply {
@@ -12045,7 +12599,7 @@ impl LiveClusterCoordinator {
                 .and_then(|()| store.sync_control_metadata())
                 .map_err(|err| err.to_string())
                 .and_then(|()| {
-                    self.snapshot_installs.finish(
+                    self.finish_snapshot_install(
                         db.options().data_path.as_deref(),
                         &req.collection,
                         req.range_id,
@@ -15696,13 +16250,14 @@ fn forward_error(err: &RedDBError) -> String {
     match err {
         RedDBError::ReadOnly(msg) if msg == CLUSTER_NOT_READY => msg.clone(),
         RedDBError::Query(msg)
-            if matches!(
-                msg.as_str(),
-                MIRROR_QUORUM_UNAVAILABLE
-                    | FORWARD_UNCERTAIN
-                    | OWNER_UNAVAILABLE
-                    | SCATTER_UNAVAILABLE
-            ) =>
+            if msg.starts_with(LOCAL_INSTALL_PENDING)
+                || matches!(
+                    msg.as_str(),
+                    MIRROR_QUORUM_UNAVAILABLE
+                        | FORWARD_UNCERTAIN
+                        | OWNER_UNAVAILABLE
+                        | SCATTER_UNAVAILABLE
+                ) =>
         {
             msg.clone()
         }
@@ -20644,9 +21199,12 @@ mod tests {
             range.epoch()
         };
         let local = |sql: &str| {
+            let cuts = peer.owned_range_cuts_now(&coll);
+            let cut_policy = encode_leg_cut_v1("", "kv", peer.node_id(), &cuts);
             peer.handle_forward_query(ClusterForwardRequest {
                 sql: sql.into(),
                 collection: "kv".into(),
+                commit_policy: cut_policy,
                 local_only: true,
                 hop: 1,
                 ..Default::default()
@@ -29148,5 +29706,351 @@ mod tests {
 
             rt.graceful_shutdown(true).expect("shutdown reopened");
         }
+    }
+
+    #[test]
+    fn b75a_local_install_pending_typed_error_verifiable_wait_and_returning_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("b75a_node.rdb"),
+        ))
+        .expect("open persistent runtime");
+        rt.execute_query("CREATE KV bench_kv").expect("create kv");
+        rt.execute_query("KV PUT bench_kv.keep_0 = 'v1'")
+            .expect("put keep_0");
+        rt.execute_query("KV PUT bench_kv.keep_4 = 'v2'")
+            .expect("put keep_4");
+        rt.execute_query("KV PUT bench_kv.keep_6 = 'v0'")
+            .expect("put keep_6");
+
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        let mut cfg = peer.config.clone();
+        cfg.failover_unreachable_ms = 250;
+        let peer_sup = Arc::clone(&peer.supervisor);
+        let coord = LiveClusterCoordinator::new(cfg, peer_sup);
+        let coll = CollectionId::new("bench_kv").expect("coll");
+        let other = node_identity_for_id("node-3");
+        let owned = lower.transfer_to(coord.local_identity.clone(), [other.clone()]);
+        let mirror = upper.transfer_to(other, [coord.local_identity.clone()]);
+        let owned_wire = WireRangeOwnership {
+            collection: "bench_kv".into(),
+            ..WireRangeOwnership::from_range(&owned)
+        };
+        let mirror_wire = WireRangeOwnership {
+            collection: "bench_kv".into(),
+            ..WireRangeOwnership::from_range(&mirror)
+        };
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "bench_kv".into(),
+            shard_column: "key".into(),
+            shard_key_mode: String::new(),
+            time_bucket_ns: None,
+            ranges: vec![owned_wire, mirror_wire.clone()],
+        });
+        assert!(coord.runtime.set(rt.clone()).is_ok());
+
+        // Simulate returning node with persisted catalog recovered before attach:
+        // mirror range install fence is pending.
+        coord
+            .snapshot_installs
+            .begin(None, "bench_kv", mirror_wire.range_id, mirror_wire.slot_end)
+            .expect("begin pending mirror install");
+
+        let list_variants = [
+            "KV LIST bench_kv PREFIX keep_",
+            "KV LIST bench_kv PREFIX keep_ LIMIT 1",
+            "KV LIST bench_kv PREFIX keep_ AS JSON",
+            "KV LIST bench_kv PREFIX keep_ LIMIT 1 AS JSON",
+        ];
+
+        // 1. Fence MUST NEVER be suppressed while mirror install remains incomplete,
+        //    and MUST return typed `LOCAL_INSTALL_PENDING` (NEVER `SCATTER_UNAVAILABLE`).
+        for sql in list_variants {
+            let err = coord
+                .intercept_query(sql, &[], None, 0, true)
+                .expect_err("incomplete local mirror install must fence KV LIST");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(LOCAL_INSTALL_PENDING),
+                "expected typed {LOCAL_INSTALL_PENDING} for `{sql}`, got: {msg}"
+            );
+            assert!(
+                !msg.contains(SCATTER_UNAVAILABLE),
+                "must NOT conflate local install pending with ownership change: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("{}:mirror", mirror_wire.range_id)),
+                "typed error must report pending mirror range & role: {msg}"
+            );
+        }
+
+        // 2. Non-read/write completeness check fails closed immediately with typed error.
+        let write_fence = coord
+            .require_complete_local_collection("bench_kv")
+            .expect_err("require_complete_local_collection must fail closed");
+        assert!(write_fence.to_string().contains(LOCAL_INSTALL_PENDING));
+
+        // 3. Verifiable progress wait: when the pending mirror install finishes while
+        //    `KV LIST` is waiting, all 4 variants wake immediately, revalidate the
+        //    complete cut, and return exact keys without error!
+        let coord_finish = Arc::clone(&coord);
+        let mirror_rid = mirror_wire.range_id;
+        let mirror_end = mirror_wire.slot_end;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(45));
+                coord_finish
+                    .finish_snapshot_install(None, "bench_kv", mirror_rid, mirror_end)
+                    .expect("finish mirror install");
+            });
+            let first = coord
+                .intercept_query(list_variants[0], &[], None, 0, false)
+                .expect("KV LIST must succeed once pending mirror finishes")
+                .expect("intercepted local pure read");
+            assert_eq!(first.result.records.len(), 3);
+        });
+
+        for (idx, sql) in list_variants.iter().enumerate() {
+            let res = coord
+                .intercept_query(sql, &[], None, 0, false)
+                .unwrap_or_else(|e| panic!("variant {idx} `{sql}` failed after install: {e}"))
+                .expect("intercepted");
+            if idx == 0 {
+                assert_eq!(res.result.records.len(), 3);
+            } else {
+                assert_eq!(res.result.records.len(), 1);
+            }
+        }
+
+        let _ = coll;
+    }
+
+    #[test]
+    fn b75b_forward_query_rejects_unchecked_stale_future_missing_and_aba_cuts() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory rt");
+        rt.execute_query("CREATE KV bench_kv").expect("create kv");
+        rt.execute_query("KV PUT bench_kv.keep_0 = 'v1'")
+            .expect("put keep_0");
+
+        let (peer, _, _) = two_mirrored_ranges(rt.clone());
+        let mut cfg = peer.config.clone();
+        cfg.node_id = "n1".to_string();
+        cfg.grpc_advertise_addr = "http://127.0.0.1:50001".to_string();
+        let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&peer.supervisor));
+        assert!(coord.runtime.set(rt).is_ok());
+
+        let coll = CollectionId::new("bench_kv").expect("coll");
+        let n1 = node_identity_for_id("n1");
+        let n2 = node_identity_for_id("n2");
+        let n3 = node_identity_for_id("n3");
+        let boundaries: [u16; 7] = [
+            0,
+            2731,
+            5462,
+            8192,
+            10923,
+            13654,
+            PRODUCTION_HASH_SLOT_COUNT,
+        ];
+        let mut ranges = Vec::new();
+        for idx in 0..6usize {
+            let rid = (idx + 1) as u64;
+            let owner = match idx % 3 {
+                0 => n1.clone(),
+                1 => n2.clone(),
+                _ => n3.clone(),
+            };
+            let replicas: Vec<NodeIdentity> = [n1.clone(), n2.clone(), n3.clone()]
+                .into_iter()
+                .filter(|id| id != &owner)
+                .collect();
+            ranges.push(WireRangeOwnership {
+                collection: "bench_kv".into(),
+                range_id: rid,
+                slot_start: boundaries[idx],
+                slot_end: boundaries[idx + 1],
+                owner_id: node_id_from_identity(&owner),
+                hot_mirror_replicas: replicas.iter().map(node_id_from_identity).collect(),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                replication_factor: 3,
+                shard_key_mode: String::new(),
+            });
+        }
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "bench_kv".into(),
+            shard_column: "key".into(),
+            shard_key_mode: String::new(),
+            time_bucket_ns: None,
+            ranges: ranges.clone(),
+        });
+
+        let cut_epoch1 = coord.owned_range_cuts_now(&coll);
+        assert_eq!(cut_epoch1.len(), 2);
+        assert_eq!(
+            cut_epoch1
+                .iter()
+                .map(|c| (c.range_id, c.epoch))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (4, 1)]
+        );
+
+        // Apply A -> B -> A on range 1: epoch 1 (n1) -> epoch 2 (n2) -> epoch 3 (n1).
+        let mut r1_b = ranges[0].clone();
+        r1_b.owner_id = "n2".into();
+        r1_b.hot_mirror_replicas = vec!["n1".into(), "n3".into()];
+        r1_b.ownership_epoch = 2;
+        r1_b.catalog_version = 2;
+        coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range: r1_b });
+
+        let mut r1_a2 = ranges[0].clone();
+        r1_a2.owner_id = "n1".into();
+        r1_a2.hot_mirror_replicas = vec!["n2".into(), "n3".into()];
+        r1_a2.ownership_epoch = 3;
+        r1_a2.catalog_version = 3;
+        coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range: r1_a2 });
+
+        let cut_epoch3 = coord.owned_range_cuts_now(&coll);
+        assert_eq!(
+            cut_epoch3
+                .iter()
+                .map(|c| (c.range_id, c.epoch))
+                .collect::<Vec<_>>(),
+            vec![(1, 3), (4, 1)]
+        );
+
+        let sql = "SELECT key, value FROM bench_kv";
+
+        // 1. Unchecked (0, 0) on local_only MUST be rejected!
+        let r_zero = coord.handle_forward_query(ClusterForwardRequest {
+            sql: sql.into(),
+            collection: "bench_kv".into(),
+            expected_range_id: 0,
+            expected_epoch: 0,
+            local_only: true,
+            hop: 1,
+            ..Default::default()
+        });
+        assert!(
+            !r_zero.ok && r_zero.served_ranges.is_empty(),
+            "unchecked (0,0) must fail: {r_zero:?}"
+        );
+
+        // 2. Stale (1, 1), future (1, 4), nonexistent (99, 1), and single-range (1, 3)/(4, 1)
+        //    against a 2-range owner [1, 4] MUST ALL be rejected!
+        for (rid, epoch, label) in [
+            (1, 1, "stale epoch 1 < 3"),
+            (1, 4, "future epoch 4 > 3"),
+            (99, 1, "nonexistent range 99"),
+            (1, 3, "single range 1 cannot authorize multi-range [1,4]"),
+            (4, 1, "single range 4 cannot authorize multi-range [1,4]"),
+            (1, 0, "zero epoch"),
+            (0, 3, "zero range_id"),
+        ] {
+            let reply = coord.handle_forward_query(ClusterForwardRequest {
+                sql: sql.into(),
+                collection: "bench_kv".into(),
+                expected_range_id: rid,
+                expected_epoch: epoch,
+                local_only: true,
+                hop: 1,
+                ..Default::default()
+            });
+            assert!(
+                !reply.ok && reply.served_ranges.is_empty(),
+                "{label} ({rid},{epoch}) must be rejected, got: {reply:?}"
+            );
+        }
+
+        // 3. Stale A->B->A cut vector [(1, epoch=1), (4, epoch=1)] MUST be rejected!
+        let r_stale_cut = coord.handle_forward_query(ClusterForwardRequest {
+            sql: sql.into(),
+            collection: "bench_kv".into(),
+            commit_policy: encode_leg_cut_v1("", "bench_kv", "n1", &cut_epoch1),
+            local_only: true,
+            hop: 1,
+            ..Default::default()
+        });
+        assert!(
+            !r_stale_cut.ok && r_stale_cut.served_ranges.is_empty(),
+            "stale A->B->A cut must be rejected: {r_stale_cut:?}"
+        );
+
+        // 4. Wrong slot bounds, wrong owner, and incompatible version MUST be rejected!
+        let mut bad_bounds = cut_epoch3.clone();
+        bad_bounds[0].slot_end = 1000;
+        let r_bounds = coord.handle_forward_query(ClusterForwardRequest {
+            sql: sql.into(),
+            collection: "bench_kv".into(),
+            commit_policy: encode_leg_cut_v1("", "bench_kv", "n1", &bad_bounds),
+            local_only: true,
+            hop: 1,
+            ..Default::default()
+        });
+        assert!(
+            !r_bounds.ok,
+            "mismatched slot bounds must fail: {r_bounds:?}"
+        );
+
+        let r_wrong_owner = coord.handle_forward_query(ClusterForwardRequest {
+            sql: sql.into(),
+            collection: "bench_kv".into(),
+            commit_policy: encode_leg_cut_v1("", "bench_kv", "n2", &cut_epoch3),
+            local_only: true,
+            hop: 1,
+            ..Default::default()
+        });
+        assert!(
+            !r_wrong_owner.ok,
+            "wrong owner cut must fail: {r_wrong_owner:?}"
+        );
+
+        let r_bad_ver = coord.handle_forward_query(ClusterForwardRequest {
+            sql: sql.into(),
+            collection: "bench_kv".into(),
+            commit_policy: "__reddb_leg_cut_v99:|bench_kv|n1|1:0:2731:3".into(),
+            local_only: true,
+            hop: 1,
+            ..Default::default()
+        });
+        assert!(
+            !r_bad_ver.ok && r_bad_ver.error.contains("incompatible"),
+            "incompatible leg cut version must fail explicitly: {r_bad_ver:?}"
+        );
+
+        // 5. Non-local_only single-key forward ALSO rejects future (1, 4) and nonexistent (99, 1)!
+        for (rid, epoch, label) in [(1, 4, "future non-local"), (99, 1, "missing non-local")] {
+            let reply = coord.handle_forward_query(ClusterForwardRequest {
+                sql: "KV GET bench_kv.keep_0".into(),
+                collection: "bench_kv".into(),
+                expected_range_id: rid,
+                expected_epoch: epoch,
+                local_only: false,
+                hop: 1,
+                ..Default::default()
+            });
+            assert!(
+                !reply.ok,
+                "{label} ({rid},{epoch}) must fail on non-local forward: {reply:?}"
+            );
+        }
+
+        // 6. Exact current cut [(1, 0..2731, epoch=3), (4, 8192..10923, epoch=1)] SUCCEEDS
+        //    and echoes the exact verified served cut envelope!
+        let r_ok = coord.handle_forward_query(ClusterForwardRequest {
+            sql: sql.into(),
+            collection: "bench_kv".into(),
+            commit_policy: encode_leg_cut_v1("", "bench_kv", "n1", &cut_epoch3),
+            local_only: true,
+            hop: 1,
+            ..Default::default()
+        });
+        assert!(r_ok.ok, "exact current cut must succeed: {r_ok:?}");
+        assert_eq!(r_ok.served_ranges, vec![1, 4]);
+        let (served_coll, served_owner, served_cuts, _) =
+            decode_leg_served_v1(&r_ok.bookmark).expect("decode served cut");
+        assert_eq!(served_coll, "bench_kv");
+        assert_eq!(served_owner, "n1");
+        assert_eq!(served_cuts, cut_epoch3);
     }
 }
