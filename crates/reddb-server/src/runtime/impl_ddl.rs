@@ -2687,6 +2687,7 @@ impl RedDBRuntime {
                 columns: query.columns.clone(),
                 method: method_str.to_string(),
                 unique: query.unique,
+                drop: false,
             })?;
         }
 
@@ -2733,14 +2734,24 @@ impl RedDBRuntime {
         };
         let topology_lock = self.inner.index_store.collection_topology_lock(&spec.table);
         let _topology_guard = topology_lock.write();
-        if self
+        if let Some(existing) = self
             .inner
             .index_store
             .list_indices(&spec.table)
-            .iter()
-            .any(|idx| idx.name == spec.name)
+            .into_iter()
+            .find(|idx| idx.name == spec.name)
         {
-            return Ok(());
+            if existing.columns == spec.columns
+                && existing.method == method_kind
+                && existing.unique == spec.unique
+            {
+                return Ok(());
+            }
+            // Same index name with a new definition (B-93): drop the stale
+            // index and persist its tombstone before installing the replacement
+            // so followers never retain a stale definition live or after reopen.
+            self.inner.index_store.drop_index(&spec.name, &spec.table);
+            self.persist_runtime_index_drop(&spec.table, &spec.name)?;
         }
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(&spec.table) else {
@@ -2800,9 +2811,26 @@ impl RedDBRuntime {
             unique: spec.unique,
         };
         self.inner.index_store.register(descriptor.clone());
-        let _ = self.persist_runtime_index_descriptor(descriptor);
+        self.persist_runtime_index_descriptor(descriptor)?;
         self.invalidate_plan_cache();
         self.invalidate_result_cache_process_only();
+        Ok(())
+    }
+
+    pub(crate) fn apply_replicated_drop_index(
+        &self,
+        spec: &crate::replication::logical::ReplicatedIndexSpec,
+    ) -> RedDBResult<()> {
+        let topology_lock = self.inner.index_store.collection_topology_lock(&spec.table);
+        let _topology_guard = topology_lock.write();
+        self.inner.index_store.drop_index(&spec.name, &spec.table);
+        self.persist_runtime_index_drop(&spec.table, &spec.name)?;
+        self.invalidate_plan_cache();
+        self.invalidate_result_cache_process_only();
+        self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::DropIndex {
+            collection: spec.table.clone(),
+            index: spec.name.clone(),
+        });
         Ok(())
     }
 
@@ -2815,6 +2843,11 @@ impl RedDBRuntime {
         query: &DropIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if self.current_xid().is_some() {
+            return Err(RedDBError::InvalidOperation(
+                "DROP INDEX is not supported inside an explicit transaction".to_string(),
+            ));
+        }
         self.check_legacy_uuid_writable(&query.table)?;
         let topology_lock = self
             .inner
@@ -2842,11 +2875,22 @@ impl RedDBRuntime {
         self.inner.index_store.drop_index(&query.name, &query.table);
         self.persist_runtime_index_drop(&query.table, &query.name)?;
         self.invalidate_plan_cache();
+        self.invalidate_result_cache_process_only();
         // Issue #120 — keep the schema-vocabulary index entry in sync.
         self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::DropIndex {
             collection: query.table.clone(),
             index: query.name.clone(),
         });
+        if self.primary_replication().is_some() {
+            self.replicate_create_index(crate::replication::logical::ReplicatedIndexSpec {
+                name: query.name.clone(),
+                table: query.table.clone(),
+                columns: Vec::new(),
+                method: "drop".to_string(),
+                unique: false,
+                drop: true,
+            })?;
+        }
 
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
@@ -5832,6 +5876,7 @@ mod tests {
                 columns: vec!["status".to_string()],
                 method: "bitmap".to_string(),
                 unique: false,
+                drop: false,
             })
             .expect("apply replicated bitmap index");
         let rep_open = runtime
@@ -6059,5 +6104,300 @@ mod tests {
             eq2.result.records[0].get("score"),
             Some(&Value::Integer(888))
         );
+    }
+
+    fn b93_sync_primary_to_replica(
+        primary: &RedDBRuntime,
+        replica: &RedDBRuntime,
+        applied_lsn: &mut u64,
+    ) {
+        let plan = primary.primary_replica_file_plan().expect("file plan");
+        let wal_path = plan.wal_segment_path(1);
+        if !wal_path.exists() {
+            return;
+        }
+        let records = reddb_file::PrimaryReplicaWalSegment::read_from_path(wal_path)
+            .expect("read primary logical WAL")
+            .records;
+        let applier = crate::replication::logical::LogicalChangeApplier::new(*applied_lsn);
+        for rec in records {
+            if rec.lsn <= *applied_lsn {
+                continue;
+            }
+            let decoded = crate::replication::cdc::ChangeRecord::decode(&rec.payload)
+                .expect("decode change record");
+            applier
+                .apply(
+                    replica.db().as_ref(),
+                    &decoded,
+                    crate::replication::logical::ApplyMode::Replica,
+                )
+                .expect("apply record to replica");
+            *applied_lsn = rec.lsn;
+        }
+    }
+
+    #[test]
+    fn b93_1p1r_drop_index_replicates_and_persists_across_reopen_for_table_and_document() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("b93_primary.rdb");
+        let replica_path = dir.path().join("b93_replica.rdb");
+        let open_primary = || {
+            RedDBRuntime::with_options(
+                crate::api::RedDBOptions::persistent(&primary_path)
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .expect("open primary")
+        };
+        let open_replica = || {
+            RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&replica_path))
+                .expect("open replica")
+        };
+
+        let mut applied_lsn = 0u64;
+        {
+            let primary = open_primary();
+            let replica = open_replica();
+
+            // TABLE + DOCUMENT collections across both HASH and BTREE indexes.
+            primary
+                .execute_query("CREATE TABLE b93_tbl (id INT PRIMARY KEY, amount INT, tag TEXT)")
+                .expect("create table");
+            primary
+                .execute_query("INSERT INTO b93_tbl (id, amount, tag) VALUES (1, 100, 'a')")
+                .expect("insert table row");
+
+            primary
+                .execute_query("CREATE DOCUMENT b93_doc")
+                .expect("create doc on primary");
+            replica
+                .execute_query("CREATE DOCUMENT b93_doc")
+                .expect("create doc on replica");
+            primary
+                .execute_query(
+                    r#"INSERT INTO b93_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 50})"#,
+                )
+                .expect("insert doc");
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+
+            for (coll, idx_name, method, col) in [
+                ("b93_tbl", "idx_tbl_hash", "HASH", "amount"),
+                ("b93_tbl", "idx_tbl_btree", "BTREE", "tag"),
+                ("b93_doc", "idx_doc_hash", "HASH", "amount"),
+                ("b93_doc", "idx_doc_btree", "BTREE", "doc_id"),
+            ] {
+                let before_create = primary.primary_logical_head_lsn();
+                primary
+                    .execute_query(&format!(
+                        "CREATE INDEX {idx_name} ON {coll} USING {method} ({col})"
+                    ))
+                    .expect("create index");
+                assert!(
+                    primary.primary_logical_head_lsn() > before_create,
+                    "{idx_name}: CREATE INDEX must advance head LSN"
+                );
+                b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+                assert!(
+                    replica
+                        .index_store_ref()
+                        .list_indices(coll)
+                        .iter()
+                        .any(|idx| idx.name == idx_name),
+                    "{idx_name}: replica must see created index"
+                );
+
+                // DROP INDEX inside explicit BEGIN must fail closed without advancing head or dropping.
+                let before_tx = primary.primary_logical_head_lsn();
+                set_current_connection_id(93_001);
+                primary.execute_query("BEGIN").expect("begin");
+                let tx_drop = primary.execute_query(&format!("DROP INDEX {idx_name} ON {coll}"));
+                primary.execute_query("ROLLBACK").expect("rollback");
+                clear_current_connection_id();
+                assert!(
+                    tx_drop.is_err(),
+                    "{idx_name}: DROP INDEX inside explicit tx must fail closed"
+                );
+                assert_eq!(primary.primary_logical_head_lsn(), before_tx);
+                assert!(primary
+                    .index_store_ref()
+                    .list_indices(coll)
+                    .iter()
+                    .any(|idx| idx.name == idx_name));
+
+                // Autocommit DROP INDEX must advance primary head LSN and drop on replica.
+                let before_drop = primary.primary_logical_head_lsn();
+                primary
+                    .execute_query(&format!("DROP INDEX {idx_name} ON {coll}"))
+                    .expect("drop index");
+                assert!(
+                    primary.primary_logical_head_lsn() > before_drop,
+                    "{idx_name}: DROP INDEX must advance replication head LSN"
+                );
+                b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+                assert!(
+                    !replica
+                        .index_store_ref()
+                        .list_indices(coll)
+                        .iter()
+                        .any(|idx| idx.name == idx_name),
+                    "{idx_name}: live replica must drop index"
+                );
+            }
+            primary.checkpoint().expect("primary checkpoint");
+            replica.checkpoint().expect("replica checkpoint");
+        }
+
+        // Cold reopen: BOTH Primary and Replica must still have all 4 indexes dropped.
+        let primary_reopened = open_primary();
+        let replica_reopened = open_replica();
+        for (coll, idx_name) in [
+            ("b93_tbl", "idx_tbl_hash"),
+            ("b93_tbl", "idx_tbl_btree"),
+            ("b93_doc", "idx_doc_hash"),
+            ("b93_doc", "idx_doc_btree"),
+        ] {
+            assert!(
+                !primary_reopened
+                    .index_store_ref()
+                    .list_indices(coll)
+                    .iter()
+                    .any(|idx| idx.name == idx_name),
+                "{idx_name}: reopened primary must keep index dropped"
+            );
+            assert!(
+                !replica_reopened
+                    .index_store_ref()
+                    .list_indices(coll)
+                    .iter()
+                    .any(|idx| idx.name == idx_name),
+                "{idx_name}: reopened replica must keep index dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn b93_1p1r_same_name_index_recreate_with_new_definition_replaces_stale_replica_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("b93_recreate_p.rdb");
+        let replica_path = dir.path().join("b93_recreate_r.rdb");
+        let open_primary = || {
+            RedDBRuntime::with_options(
+                crate::api::RedDBOptions::persistent(&primary_path)
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .expect("open primary")
+        };
+        let open_replica = || {
+            RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&replica_path))
+                .expect("open replica")
+        };
+
+        let mut applied_lsn = 0u64;
+        {
+            let primary = open_primary();
+            let replica = open_replica();
+
+            primary.execute_query("CREATE DOCUMENT b93_rec").unwrap();
+            replica.execute_query("CREATE DOCUMENT b93_rec").unwrap();
+            primary
+                .execute_query(
+                    r#"INSERT INTO b93_rec DOCUMENT VALUES ({"doc_id": 10, "amount": 500})"#,
+                )
+                .unwrap();
+            primary
+                .execute_query(
+                    r#"INSERT INTO b93_rec DOCUMENT VALUES ({"doc_id": 20, "amount": 900})"#,
+                )
+                .unwrap();
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+
+            // 1. Create HASH(amount) -> replicate.
+            primary
+                .execute_query("CREATE INDEX idx_x ON b93_rec USING HASH (amount)")
+                .unwrap();
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+
+            // 2. DROP INDEX idx_x -> CREATE INDEX idx_x USING BTREE (doc_id) -> replicate.
+            primary
+                .execute_query("DROP INDEX idx_x ON b93_rec")
+                .unwrap();
+            primary
+                .execute_query("CREATE INDEX idx_x ON b93_rec USING BTREE (doc_id)")
+                .unwrap();
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+
+            for (label, rt) in [("primary", &primary), ("replica", &replica)] {
+                let idx = rt
+                    .index_store_ref()
+                    .list_indices("b93_rec")
+                    .into_iter()
+                    .find(|i| i.name == "idx_x")
+                    .unwrap_or_else(|| panic!("{label}: idx_x must exist"));
+                assert_eq!(
+                    idx.method,
+                    super::index_store::IndexMethodKind::BTree,
+                    "{label}: idx_x method must be BTREE"
+                );
+                assert_eq!(idx.columns, vec!["doc_id".to_string()]);
+            }
+
+            // 3. Defense-in-depth: even if `apply_replicated_create_index` runs directly
+            //    while a same-name stale definition is still loaded, it must replace it!
+            replica
+                .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
+                    name: "idx_x".to_string(),
+                    table: "b93_rec".to_string(),
+                    columns: vec!["amount".to_string()],
+                    method: "hash".to_string(),
+                    unique: false,
+                    drop: false,
+                })
+                .expect("replace stale same-name index");
+            let replaced = replica
+                .index_store_ref()
+                .list_indices("b93_rec")
+                .into_iter()
+                .find(|i| i.name == "idx_x")
+                .expect("replaced idx_x");
+            assert_eq!(replaced.method, super::index_store::IndexMethodKind::Hash);
+            assert_eq!(replaced.columns, vec!["amount".to_string()]);
+
+            // Restore back to BTREE(doc_id) before reopen check.
+            replica
+                .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
+                    name: "idx_x".to_string(),
+                    table: "b93_rec".to_string(),
+                    columns: vec!["doc_id".to_string()],
+                    method: "btree".to_string(),
+                    unique: false,
+                    drop: false,
+                })
+                .expect("restore btree idx_x");
+
+            primary.checkpoint().expect("primary checkpoint");
+            replica.checkpoint().expect("replica checkpoint");
+        }
+
+        // Cold reopen: BOTH Primary and Replica must have BTREE(doc_id), never stale HASH(amount).
+        for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
+            let idx = rt
+                .index_store_ref()
+                .list_indices("b93_rec")
+                .into_iter()
+                .find(|i| i.name == "idx_x")
+                .unwrap_or_else(|| panic!("{label} reopened: idx_x must exist"));
+            assert_eq!(
+                idx.method,
+                super::index_store::IndexMethodKind::BTree,
+                "{label} reopened: idx_x must be BTREE"
+            );
+            assert_eq!(idx.columns, vec!["doc_id".to_string()]);
+            let range = rt
+                .execute_query("SELECT doc_id FROM b93_rec WHERE doc_id >= 15")
+                .expect("range query after reopen");
+            assert_eq!(range.result.records.len(), 1);
+        }
     }
 }

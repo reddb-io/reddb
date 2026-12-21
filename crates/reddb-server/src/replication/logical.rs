@@ -39,6 +39,8 @@ pub(crate) struct ReplicatedIndexSpec {
     pub columns: Vec<String>,
     pub method: String,
     pub unique: bool,
+    #[serde(default)]
+    pub drop: bool,
 }
 
 fn decode_replicated_index(db: &RedDB, record: &ChangeRecord) -> RedDBResult<ReplicatedIndexSpec> {
@@ -59,7 +61,7 @@ fn decode_replicated_index(db: &RedDB, record: &ChangeRecord) -> RedDBResult<Rep
     if spec.name.is_empty()
         || spec.table.is_empty()
         || spec.table != record.collection
-        || spec.columns.is_empty()
+        || (!spec.drop && spec.columns.is_empty())
     {
         return Err(invalid());
     }
@@ -174,7 +176,11 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
             // enqueuing the CreateIndex record (and still holds the collection
             // topology write lock); only replicas/restore paths need to build it.
             if runtime.primary_replication().is_none() {
-                runtime.apply_replicated_create_index(&spec)?;
+                if spec.drop {
+                    runtime.apply_replicated_drop_index(&spec)?;
+                } else {
+                    runtime.apply_replicated_create_index(&spec)?;
+                }
             }
         }
         return Ok(());

@@ -350,6 +350,13 @@ impl RedDBRuntime {
             }
         }
 
+        if active_xid.is_some() && !physical_delete_ids.is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "non-MVCC entity DELETE is not supported inside an explicit transaction"
+                    .to_string(),
+            ));
+        }
+
         let mut affected = preimages.len() as u64;
         let mut changes = Vec::with_capacity(preimages.len() + physical_delete_ids.len());
         let owned_reservations = reservations.into_owned();
