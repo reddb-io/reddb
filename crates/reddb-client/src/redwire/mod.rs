@@ -116,6 +116,9 @@ pub struct ConnectOptions {
     pub port: u16,
     pub auth: Auth,
     pub client_name: Option<String>,
+    /// Negotiate a per-connection read-only session (`Hello.read_only = true`,
+    /// `FEATURE_READ_ONLY`, `B-118a`/`B-118c`).
+    pub read_only: bool,
     #[cfg(feature = "redwire-tls")]
     pub tls: Option<TlsConfig>,
 }
@@ -126,7 +129,8 @@ impl std::fmt::Debug for ConnectOptions {
         s.field("host", &self.host)
             .field("port", &self.port)
             .field("auth", &self.auth)
-            .field("client_name", &self.client_name);
+            .field("client_name", &self.client_name)
+            .field("read_only", &self.read_only);
         #[cfg(feature = "redwire-tls")]
         s.field("tls", &self.tls.is_some());
         s.finish()
@@ -140,6 +144,7 @@ impl Clone for ConnectOptions {
             port: self.port,
             auth: self.auth.clone(),
             client_name: self.client_name.clone(),
+            read_only: self.read_only,
             #[cfg(feature = "redwire-tls")]
             tls: self.tls.clone(),
         }
@@ -153,6 +158,7 @@ impl ConnectOptions {
             port,
             auth: Auth::Anonymous,
             client_name: Some(format!("reddb-rs/{}", env!("CARGO_PKG_VERSION"))),
+            read_only: false,
             #[cfg(feature = "redwire-tls")]
             tls: None,
         }
@@ -165,6 +171,11 @@ impl ConnectOptions {
 
     pub fn with_client_name(mut self, name: impl Into<String>) -> Self {
         self.client_name = Some(name.into());
+        self
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -649,7 +660,13 @@ fn frame_build_err(err: BuildError) -> ClientError {
 
 fn reply_err(err: OperationReplyError) -> ClientError {
     match err {
-        OperationReplyError::Engine(message) => ClientError::new(ErrorCode::Engine, message),
+        OperationReplyError::Engine(message) => {
+            if message.to_ascii_lowercase().contains("read-only") {
+                ClientError::new(ErrorCode::ReadOnly, message)
+            } else {
+                ClientError::new(ErrorCode::Engine, message)
+            }
+        }
         OperationReplyError::UnexpectedKind { .. } => {
             ClientError::new(ErrorCode::Protocol, err.to_string())
         }

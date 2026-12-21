@@ -158,7 +158,19 @@ class TxClient:
 
 
 class RedDb:
+    @property
+    def mode(self) -> str: ...
+    @property
+    def routing(self) -> Optional[str]: ...
     def query_with_options(self, sql: str, consistency: str = "strong", max_lag_ms: int = 0, *, params: Optional[Sequence[ParamValue]] = None) -> QueryResult: ...
+    def query_for_key(
+        self,
+        collection: str,
+        shard_key: Union[bytes, str],
+        sql: str,
+        *args: ParamValue,
+        params: Optional[Sequence[ParamValue]] = None,
+    ) -> QueryResult: ...
     @overload
     def query(self, sql: str) -> QueryResult: ...
     @overload
@@ -226,7 +238,14 @@ class WireConnection:
 
 helper_spec_version: str
 
-def connect(uri: str) -> RedDb: ...
+def connect(
+    uri: str,
+    *,
+    mode: Optional[str] = None,
+    routing: Optional[str] = None,
+    max_lag_ms: Optional[int] = None,
+    allow_primary_fallback: Optional[bool] = None,
+) -> RedDb: ...
 def legacy_grpc_connect(addr: str) -> Connection: ...
 def wire_connect(addr: str) -> WireConnection: ...
 def wire_connect_tls(addr: str, ca_pem: str) -> WireConnection: ...

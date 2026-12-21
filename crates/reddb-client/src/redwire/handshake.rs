@@ -5,7 +5,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::error::{ClientError, ErrorCode, Result};
 use reddb_wire::redwire::handshake::{
     base64_std, build_auth_response_anonymous_payload, build_auth_response_bearer_payload,
-    build_auth_response_frame, build_client_hello_frame, AuthFail, AuthOk, HelloAck,
+    build_auth_response_frame, build_client_hello_frame_with_read_only, AuthFail, AuthOk, HelloAck,
 };
 use reddb_wire::redwire::scram::{ScramClientError, ScramClientHandshake, ScramClientOutput};
 
@@ -32,8 +32,14 @@ where
         Auth::ApiKey(_) => vec!["apikey"],
         Auth::Anonymous => vec!["anonymous", "bearer"],
     };
-    let hello = build_client_hello_frame(1, methods, 0, opts.client_name.as_deref())
-        .map_err(frame_build_err)?;
+    let hello = build_client_hello_frame_with_read_only(
+        1,
+        methods,
+        0,
+        opts.client_name.as_deref(),
+        opts.read_only,
+    )
+    .map_err(frame_build_err)?;
     io::write_frame(stream, &hello).await?;
 
     // 2. Read HelloAck.

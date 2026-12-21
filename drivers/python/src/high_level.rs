@@ -21,7 +21,10 @@ use reddb::storage::cache::blob::CachePresence;
 #[cfg(feature = "embedded")]
 use reddb::storage::cache::{BlobCachePolicy, BlobCachePut};
 
-use reddb_client::{QueryOptions, Reddb as RoutedClient, Value as RemoteValue};
+use reddb_client::{
+    ClientConnectOptions, ConnectionMode, QueryOptions, Reddb as RoutedClient, RoutingMode,
+    Value as RemoteValue,
+};
 
 struct RemoteClient(RoutedClient);
 struct RemoteCreated {
@@ -44,6 +47,25 @@ impl RemoteClient {
         options: Option<QueryOptions>,
     ) -> reddb_client::Result<String> {
         Ok(self.0.query_json(sql, params, options).await?.to_string())
+    }
+    async fn query_for_key(
+        &self,
+        collection: &str,
+        shard_key: &[u8],
+        sql: &str,
+        params: &[RemoteValue],
+    ) -> reddb_client::Result<String> {
+        Ok(self
+            .0
+            .query_for_key_json(collection, shard_key, sql, params)
+            .await?
+            .to_string())
+    }
+    fn connection_mode(&self) -> ConnectionMode {
+        self.0.connection_mode()
+    }
+    fn effective_routing_mode(&self) -> Option<RoutingMode> {
+        self.0.effective_routing_mode()
     }
     async fn query_read(&self, sql: &str) -> reddb_client::Result<String> {
         self.query_with(sql, &[], Some(QueryOptions::local())).await
@@ -307,6 +329,87 @@ impl RedDb {
         }
     }
 
+    /// Execute a single-key query using unified 1-hop owner / hot-mirror
+    /// replica routing on sharded clusters (`B-118c`).
+    #[pyo3(signature = (collection, shard_key, sql, *args, params=None))]
+    fn query_for_key<'py>(
+        &self,
+        py: Python<'py>,
+        collection: &str,
+        shard_key: &Bound<'py, PyAny>,
+        sql: &str,
+        args: &Bound<'py, PyTuple>,
+        params: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.ensure_open()?;
+        if sql.trim().is_empty() {
+            return Err(err(
+                "INVALID_ARGUMENT",
+                "query SQL must be a non-empty string",
+            ));
+        }
+        let key_bytes: Vec<u8> = if let Ok(bytes) = shard_key.extract::<Vec<u8>>() {
+            bytes
+        } else if let Ok(s) = shard_key.extract::<String>() {
+            s.into_bytes()
+        } else {
+            return Err(err("INVALID_ARGUMENT", "shard_key must be bytes or str"));
+        };
+        let binds = collect_params(args, params)?;
+        match self.backend() {
+            Backend::Grpc(client) => {
+                let values = binds
+                    .iter()
+                    .map(remote_param)
+                    .collect::<PyResult<Vec<_>>>()?;
+                let json_str = py
+                    .detach(|| {
+                        crate::get_runtime().block_on(async {
+                            let guard = client.lock().expect("client poisoned");
+                            guard
+                                .query_for_key(collection, &key_bytes, sql, &values)
+                                .await
+                        })
+                    })
+                    .map_err(|error| err(error.code.as_str(), error.message))?;
+                grpc_query_json_to_pydict(py, &json_str)
+            }
+            #[cfg(feature = "embedded")]
+            Backend::Embedded(_) => self.query(py, sql, args, params),
+        }
+    }
+
+    /// Configured connection mode (`"read-only"` or `"read-write"`).
+    #[getter]
+    fn mode(&self) -> PyResult<&'static str> {
+        self.ensure_open()?;
+        Ok(match self.backend() {
+            Backend::Grpc(client) => client
+                .lock()
+                .expect("client poisoned")
+                .connection_mode()
+                .as_str(),
+            #[cfg(feature = "embedded")]
+            Backend::Embedded(_) => ConnectionMode::ReadWrite.as_str(),
+        })
+    }
+
+    /// Effective routing mode after initial topology probing
+    /// (`"direct"`, `"single-endpoint"`, or `None` for embedded).
+    #[getter]
+    fn routing(&self) -> PyResult<Option<&'static str>> {
+        self.ensure_open()?;
+        Ok(match self.backend() {
+            Backend::Grpc(client) => client
+                .lock()
+                .expect("client poisoned")
+                .effective_routing_mode()
+                .map(RoutingMode::as_str),
+            #[cfg(feature = "embedded")]
+            Backend::Embedded(_) => None,
+        })
+    }
+
     /// Execute a SQL statement using the same parameter binding rules as `query`.
     #[pyo3(signature = (sql, *args, params=None))]
     fn execute<'py>(
@@ -351,7 +454,7 @@ impl RedDb {
                             guard.create_row_entity(collection, &json_payload).await
                         })
                     })
-                    .map_err(|e| err("QUERY_ERROR", e.to_string()))?;
+                    .map_err(|e| err(e.code.as_str(), e.message))?;
                 let out = PyDict::new(py);
                 out.set_item("affected", 1u64)?;
                 let id = reply.id.to_string();
@@ -409,7 +512,7 @@ impl RedDb {
                             guard.bulk_create_rows(collection, encoded).await
                         })
                     })
-                    .map_err(|e| err("QUERY_ERROR", e.to_string()))?;
+                    .map_err(|e| err(e.code.as_str(), e.message))?;
                 let out = PyDict::new(py);
                 out.set_item("affected", reply.count)?;
                 let ids: Vec<String> = reply
@@ -488,7 +591,7 @@ impl RedDb {
                             guard.query_read(&sql).await
                         })
                     })
-                    .map_err(|e| err("QUERY_ERROR", e.to_string()))?;
+                    .map_err(|e| err(e.code.as_str(), e.message))?;
                 let result = grpc_query_json_to_pydict(py, &json_str)?;
                 let rows_any = result.get_item("rows")?.expect("rows set");
                 let rows = rows_any.cast::<PyList>()?;
@@ -544,7 +647,7 @@ impl RedDb {
                             guard.query_read(&sql).await
                         })
                     })
-                    .map_err(|e| err("QUERY_ERROR", e.to_string()))?;
+                    .map_err(|e| err(e.code.as_str(), e.message))?;
                 grpc_query_json_to_pydict(py, &json_str)?
                     .get_item("rows")?
                     .expect("rows set")
@@ -573,7 +676,7 @@ impl RedDb {
                             guard.health_status().await
                         })
                     })
-                    .map_err(|e| err("QUERY_ERROR", e.to_string()))?;
+                    .map_err(|e| err(e.code.as_str(), e.message))?;
                 out.set_item("ok", health.healthy)?;
                 out.set_item("state", health.state)?;
                 out.set_item("checked_at_unix_ms", health.checked_at_unix_ms)?;
@@ -1943,7 +2046,15 @@ impl CacheClient {
 ///   - `file:///absolute/path`   embedded engine on disk
 ///   - `grpc://host:port`        remote gRPC server (tonic backend)
 #[pyfunction]
-pub fn connect(py: Python<'_>, uri: &str) -> PyResult<RedDb> {
+#[pyo3(signature = (uri, *, mode=None, routing=None, max_lag_ms=None, allow_primary_fallback=None))]
+pub fn connect(
+    py: Python<'_>,
+    uri: &str,
+    mode: Option<&str>,
+    routing: Option<&str>,
+    max_lag_ms: Option<u64>,
+    allow_primary_fallback: Option<bool>,
+) -> PyResult<RedDb> {
     if uri.is_empty() {
         return Err(err("INVALID_URI", "empty connection string"));
     }
@@ -1985,8 +2096,24 @@ pub fn connect(py: Python<'_>, uri: &str) -> PyResult<RedDb> {
     .iter()
     .any(|scheme| uri.starts_with(scheme))
     {
+        let mut opts = ClientConnectOptions::new();
+        if let Some(raw_mode) = mode {
+            opts.mode = Some(
+                ConnectionMode::parse(raw_mode)
+                    .map_err(|error| err(error.code.as_str(), error.message))?,
+            );
+        }
+        if let Some(raw_routing) = routing {
+            opts.routing = Some(
+                RoutingMode::parse(raw_routing)
+                    .map_err(|error| err(error.code.as_str(), error.message))?,
+            );
+        }
+        opts.max_lag_ms = max_lag_ms;
+        opts.allow_primary_fallback = allow_primary_fallback;
+
         let client = py
-            .detach(|| crate::get_runtime().block_on(RoutedClient::connect(uri)))
+            .detach(|| crate::get_runtime().block_on(RoutedClient::connect_with_options(uri, opts)))
             .map_err(|error| err(error.code.as_str(), error.message))?;
         return Ok(RedDb {
             backend: Some(Backend::Grpc(Mutex::new(RemoteClient(client)))),

@@ -96,6 +96,7 @@ pub use connector::{
     repl, BulkCreateStatus, CreatedEntity, HealthStatus, OperationStatus, QueryResponse,
     RedDBClient,
 };
+pub use remote_routing::{ClientConnectOptions, ConnectionMode, RoutingMode};
 
 /// Top-level client handle. Use [`Reddb::connect`] to get one.
 pub struct Reddb {
@@ -114,8 +115,80 @@ impl std::fmt::Debug for Reddb {
 
 impl Reddb {
     /// Open a connection. The backend is selected from the URI scheme.
+    ///
+    /// Supports unified routing and mode query parameters (`B-118c`):
+    /// - `mode=read-only|read-write`
+    /// - `routing=auto|direct|single-endpoint`
+    /// - `maxLagMs=<n>`
+    /// - `allowPrimaryFallback=false|true` (defaults to `false` when `mode=read-only`)
     pub async fn connect(uri: &str) -> Result<Self> {
         Ok(Self::from_transport(remote_routing::connect(uri).await?))
+    }
+
+    /// Open a connection with explicit [`ClientConnectOptions`] overriding any
+    /// matching URI query parameters.
+    pub async fn connect_with_options(uri: &str, options: ClientConnectOptions) -> Result<Self> {
+        Ok(Self::from_transport(
+            remote_routing::connect_with_options(uri, Some(options)).await?,
+        ))
+    }
+
+    /// Connection read/write mode configured for this handle.
+    pub fn connection_mode(&self) -> ConnectionMode {
+        self.transport
+            .as_deref()
+            .map(|t| t.connection_mode())
+            .unwrap_or(ConnectionMode::ReadWrite)
+    }
+
+    /// Effective routing mode after initial topology probing (for remote
+    /// connections; `None` for embedded connections).
+    pub fn effective_routing_mode(&self) -> Option<RoutingMode> {
+        self.transport
+            .as_deref()
+            .and_then(|t| t.effective_routing_mode())
+    }
+
+    /// Execute a single-key query using 1-hop owner routing (or
+    /// `hot_mirror_replicas` when `mode=read-only`) on sharded clusters,
+    /// handling `0x31` `MovedRedirect` invalidation + bounded read retry while
+    /// never auto-retrying ambiguous writes.
+    pub async fn query_for_key<P: IntoParams>(
+        &self,
+        collection: &str,
+        shard_key: &[u8],
+        sql: &str,
+        params: P,
+    ) -> Result<QueryResult> {
+        if sql.trim().is_empty() {
+            return Err(ClientError::new(
+                ErrorCode::InvalidArgument,
+                "query SQL must not be empty",
+            ));
+        }
+        let values = params.into_params();
+        self.transport()?
+            .query_for_key(collection, shard_key, sql, &values)
+            .await
+    }
+
+    /// Server JSON envelope variant of [`Self::query_for_key`] for language bindings.
+    pub async fn query_for_key_json(
+        &self,
+        collection: &str,
+        shard_key: &[u8],
+        sql: &str,
+        params: &[Value],
+    ) -> Result<serde_json::Value> {
+        if sql.trim().is_empty() {
+            return Err(ClientError::new(
+                ErrorCode::InvalidArgument,
+                "query SQL must not be empty",
+            ));
+        }
+        self.transport()?
+            .query_for_key_json(collection, shard_key, sql, params)
+            .await
     }
 
     fn from_transport(transport: transport::DynTransport) -> Self {
