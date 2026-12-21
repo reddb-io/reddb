@@ -4,7 +4,7 @@
 //! executor file size. Covers:
 //!
 //! - filter pre-processing (`extract_equality_prefilter`,
-//!   `extract_index_candidate`, `extract_bloom_key_for_pk`)
+//!   `extract_index_candidate`)
 //! - projection column name extraction
 //! - entity field resolution including document path walking
 //!
@@ -134,46 +134,6 @@ pub(crate) fn extract_entity_ids_in_from_filter(
         }
     }
     collect_in_ids(filter.as_ref()?)
-}
-
-/// Extract a bloom filter key hint from an internal-PK equality filter.
-///
-/// The segment-level bloom only indexes RedDB's synthetic
-/// `rid` entity-id column — every entity is hashed into the bloom by
-/// that key on insert. User-declared columns named `id`, `row_id`, or
-/// `key` are NOT guaranteed to be in the bloom (they're application
-/// data, not engine-managed PKs); treating them as bloom-keyed
-/// produced false-negative pruning that silently dropped every row
-/// matching `WHERE id = N` against tables whose `id` column was just
-/// a regular user field.
-///
-/// Restricted to `rid` so the bloom probe is always sound.
-/// User-PK pruning belongs in a separate code path tied to actual
-/// PRIMARY KEY metadata or registered index hints.
-pub(crate) fn extract_bloom_key_for_pk(filter: &reddb_rql::ast::Filter) -> Option<Vec<u8>> {
-    use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-    match filter {
-        Filter::Compare { field, op, value } if *op == CompareOp::Eq => {
-            let field_name = match field {
-                FieldRef::TableColumn { column, .. } => column.as_str(),
-                _ => return None,
-            };
-            if field_name != "rid" {
-                return None;
-            }
-            let key = match value {
-                Value::Text(s) => s.as_bytes().to_vec(),
-                Value::Integer(n) => n.to_le_bytes().to_vec(),
-                Value::UnsignedInteger(n) => n.to_le_bytes().to_vec(),
-                _ => return None,
-            };
-            Some(key)
-        }
-        Filter::And(left, right) => {
-            extract_bloom_key_for_pk(left).or_else(|| extract_bloom_key_for_pk(right))
-        }
-        _ => None,
-    }
 }
 
 /// Bind literals to the declared column type before selecting an index. Integer

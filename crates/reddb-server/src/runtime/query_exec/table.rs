@@ -12,8 +12,8 @@
 //! explicit imports from sibling helpers/indexed_scan submodules.
 
 use super::helpers::{
-    extract_all_eq_candidates, extract_bloom_key_for_pk, extract_index_candidate,
-    extract_select_column_names, extract_zone_predicates,
+    extract_all_eq_candidates, extract_index_candidate, extract_select_column_names,
+    extract_zone_predicates,
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
@@ -3238,17 +3238,8 @@ fn execute_runtime_canonical_table_query_inner(
             _ => usize::MAX,
         };
 
-        // Bloom filter: extract PK key for segment pruning
-        if !filter_touches_masked {
-            let bloom_key = extract_bloom_key_for_pk(filter);
-            if let Some(ref key) = bloom_key {
-                if !manager.bloom_may_contain_key(key) {
-                    cluster_scatter_read_mark_enforced(&query.table);
-                    return Ok(Vec::new());
-                }
-            }
-        }
-
+        // A logical rid can refer to a paged row or outlive its original physical
+        // version after VACUUM. A miss among resident physical IDs cannot rule it out.
         let residual_filter = if tag_series_candidates.is_some() {
             super::super::impl_timeseries::strip_indexed_timeseries_tag_filter(filter)
         } else {
@@ -5027,156 +5018,31 @@ fn is_universal_runtime_field(field: &str) -> bool {
 }
 
 fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[String]) -> bool {
-    let contract = db.collection_contract(collection);
-    if let Some(contract) = contract.as_ref() {
-        let declared_match = fields.iter().all(|field| {
-            contract
-                .declared_columns
-                .iter()
-                .any(|column| column.name.eq_ignore_ascii_case(field))
-        });
-        if declared_match && !contract.declared_columns.is_empty() {
-            return true;
-        }
-        if matches!(contract.schema_mode, crate::catalog::SchemaMode::Strict)
-            && !contract.declared_columns.is_empty()
-        {
-            return false;
-        }
-    }
+    use crate::catalog::{CollectionModel, SchemaMode};
 
-    let Some(manager) = db.store().get_collection(collection) else {
-        return false;
+    // Only a closed table schema can prove absence. Resident entities miss
+    // paged rows, and their raw fields need not include every field exposed
+    // by the document, graph, or time-series record conversion.
+    let Some(contract) = db.collection_contract_arc(collection) else {
+        return true;
     };
-    if let Some(schema) = manager.column_schema() {
-        if !schema.is_empty() {
-            let schema_matches_all = fields.iter().all(|field| {
-                schema
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case(field))
-            });
-            if schema_matches_all {
-                return true;
-            }
-            // For strict tables (or tables without dynamic fields), the fixed
-            // positional schema is exhaustive. For `FLEXIBLE` (`SemiStructured`)
-            // and `Dynamic` collections, individual rows may carry extra named
-            // custom fields outside `column_schema`, so fall through instead of
-            // pruning the collection prematurely.
-            if contract
-                .as_ref()
-                .is_some_and(|c| !universal_contract_may_have_dynamic_fields(c))
-            {
-                return false;
-            }
-        }
+    // ALTER TABLE increments the contract version. Switching to STRICT
+    // prevents new custom fields but preserves existing ones, so only the
+    // original strict CREATE TABLE contract proves a closed schema.
+    if contract.declared_model != CollectionModel::TABLE
+        || contract.schema_mode != SchemaMode::Strict
+        || !matches!(contract.origin, crate::physical::ContractOrigin::Explicit)
+        || contract.version != 1
+        || contract.declared_columns.is_empty()
+    {
+        return true;
     }
 
-    if let Some(contract) = contract.as_ref() {
-        if !universal_contract_may_have_dynamic_fields(contract) {
-            return universal_contract_has_static_fields(contract, fields);
-        }
-        if universal_contract_has_static_fields(contract, fields) {
-            return true;
-        }
-        return universal_collection_has_observed_fields(&manager, fields);
-    }
-
-    universal_collection_has_observed_fields(&manager, fields)
-}
-
-fn universal_contract_has_static_fields(
-    contract: &crate::physical::CollectionContract,
-    fields: &[String],
-) -> bool {
-    match contract.declared_model {
-        crate::catalog::CollectionModel::GRAPH => fields_match_any(
-            fields,
-            &["label", "node_type", "from_rid", "to_rid", "weight"],
-        ),
-        crate::catalog::CollectionModel::Vector => {
-            fields_match_any(fields, &["dimension", "content"])
-        }
-        crate::catalog::CollectionModel::TIME_SERIES | crate::catalog::CollectionModel::METRICS => {
-            fields_match_any(
-                fields,
-                &[
-                    "metric",
-                    "timestamp_ns",
-                    "timestamp",
-                    "time",
-                    "value",
-                    "tags",
-                ],
-            )
-        }
-        crate::catalog::CollectionModel::Queue => fields_match_any(
-            fields,
-            &["position", "payload", "attempts", "acked", "priority"],
-        ),
-        crate::catalog::CollectionModel::KV
-        | crate::catalog::CollectionModel::CONFIG
-        | crate::catalog::CollectionModel::VAULT => fields_match_any(fields, &["key", "value"]),
-        _ => false,
-    }
-}
-
-fn universal_contract_may_have_dynamic_fields(
-    contract: &crate::physical::CollectionContract,
-) -> bool {
-    matches!(
-        contract.declared_model,
-        crate::catalog::CollectionModel::Document | crate::catalog::CollectionModel::GRAPH
-    ) || matches!(
-        contract.declared_model,
-        crate::catalog::CollectionModel::TABLE
-    ) && !matches!(contract.schema_mode, crate::catalog::SchemaMode::Strict)
-}
-
-fn universal_collection_has_observed_fields(
-    manager: &crate::storage::unified::manager::SegmentManager,
-    fields: &[String],
-) -> bool {
-    if fields.is_empty() {
-        return false;
-    }
-    let mut seen = vec![false; fields.len()];
-    manager.for_each_entity(|entity| {
-        for (idx, field) in fields.iter().enumerate() {
-            if !seen[idx] && universal_entity_has_observed_field(entity, field) {
-                seen[idx] = true;
-            }
-        }
-        !seen.iter().all(|value| *value)
-    });
-    seen.into_iter().all(|value| value)
-}
-
-fn universal_entity_has_observed_field(
-    entity: &crate::storage::unified::UnifiedEntity,
-    field: &str,
-) -> bool {
-    match &entity.data {
-        crate::storage::unified::EntityData::Row(row) => row
-            .iter_fields()
-            .any(|(name, _)| name.eq_ignore_ascii_case(field)),
-        crate::storage::unified::EntityData::Node(node) => node
-            .properties
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case(field)),
-        crate::storage::unified::EntityData::Edge(edge) => edge
-            .properties
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case(field)),
-        _ => false,
-    }
-}
-
-fn fields_match_any(fields: &[String], candidates: &[&str]) -> bool {
     fields.iter().all(|field| {
-        candidates
+        contract
+            .declared_columns
             .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(field))
+            .any(|column| column.name.eq_ignore_ascii_case(field))
     })
 }
 
@@ -6443,11 +6309,259 @@ mod tests {
         assert_eq!(text_values(&rt, sql, "content").len(), 2);
     }
 
+    fn assert_b127_row(rt: &RedDBRuntime, predicate: &str, expected: Option<(i64, u64, i64)>) {
+        let sql = format!("SELECT id, rid, amount FROM b127_items WHERE {predicate}");
+        let result = rt.execute_query(&sql).expect(&sql);
+        let actual: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| {
+                let number = |name| match row.get(name) {
+                    Some(Value::Integer(n)) => *n,
+                    value => panic!("{sql}: unexpected {name} {value:?}"),
+                };
+                let logical_id = match row.get("rid") {
+                    Some(Value::UnsignedInteger(n)) => *n,
+                    Some(Value::Integer(n)) => u64::try_from(*n).expect("positive rid"),
+                    value => panic!("{sql}: unexpected rid {value:?}"),
+                };
+                (number("id"), logical_id, number("amount"))
+            })
+            .collect();
+        assert_eq!(actual.as_slice(), expected.as_slice(), "{sql}");
+    }
+
+    fn check_b127_rid_reads(rt: &RedDBRuntime, id: i64, logical_id: u64, amount: i64) {
+        for cache in [false, true] {
+            exec(
+                rt,
+                &format!("SET CONFIG runtime.result_cache.enabled = {cache}"),
+            );
+            for begin in [
+                None,
+                Some("BEGIN"),
+                Some("BEGIN ISOLATION LEVEL REPEATABLE READ"),
+            ] {
+                rt.invalidate_result_cache();
+                if let Some(sql) = begin {
+                    exec(rt, sql);
+                }
+                for predicate in [
+                    format!("rid = {logical_id} AND id = {id}"),
+                    format!("id = {id} AND rid = {logical_id}"),
+                    format!("rid = {logical_id} AND amount = {amount}"),
+                    format!("rid = {logical_id} AND id >= {id}"),
+                ] {
+                    assert_b127_row(rt, &predicate, Some((id, logical_id, amount)));
+                }
+                assert_b127_row(rt, &format!("rid = {logical_id} AND id = {}", id + 1), None);
+                if begin.is_some() {
+                    exec(rt, "COMMIT");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b127_resident_logical_rid_survives_update_and_vacuum() {
+        let rt = rt();
+        set_current_connection_id(51270);
+        exec(
+            &rt,
+            "CREATE TABLE b127_items (id INT PRIMARY KEY, amount INT)",
+        );
+        exec(
+            &rt,
+            "INSERT INTO b127_items (id, amount) VALUES (1, 10), (2, 20)",
+        );
+        let original = rid(&rt, "b127_items", 1);
+        exec(&rt, "UPDATE b127_items SET amount = 99 WHERE id = 1");
+        exec(&rt, "VACUUM b127_items");
+        let manager = rt.db().store().get_collection("b127_items").expect("items");
+        assert!(!manager.has_backing());
+        assert!(
+            !manager.bloom_may_contain_key(&original.to_le_bytes()),
+            "the old physical version must have been reclaimed"
+        );
+        check_b127_rid_reads(&rt, 1, original, 99);
+        clear_current_connection_id();
+    }
+
+    #[test]
+    fn b127_paged_logical_rids_with_resident_overlay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rows.rdb");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+        )
+        .expect("paged runtime");
+        set_current_connection_id(51271);
+        exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+        exec(
+            &rt,
+            "CREATE TABLE b127_items (id INT PRIMARY KEY, amount INT)",
+        );
+        let values = (1..=384)
+            .map(|id| format!("({id}, {})", id * 10))
+            .collect::<Vec<_>>()
+            .join(",");
+        exec(
+            &rt,
+            &format!("INSERT INTO b127_items (id, amount) VALUES {values}"),
+        );
+        let unchanged = (2..=384)
+            .map(|id| (id, rid(&rt, "b127_items", id)))
+            .collect::<Vec<_>>();
+        let original = rid(&rt, "b127_items", 17);
+        rt.db().store().persist().expect("checkpoint");
+        let manager = rt.db().store().get_collection("b127_items").expect("items");
+        assert!(manager.has_backing());
+        exec(&rt, "UPDATE b127_items SET amount = 99 WHERE id = 1");
+        assert!(manager.has_backing());
+        for (id, logical_id) in unchanged {
+            assert_b127_row(
+                &rt,
+                &format!("rid = {logical_id} AND id = {id}"),
+                Some((id, logical_id, id * 10)),
+            );
+        }
+        check_b127_rid_reads(&rt, 17, original, 170);
+        exec(&rt, "BEGIN");
+        exec(&rt, "DELETE FROM b127_items WHERE id = 2");
+        exec(&rt, "ROLLBACK");
+        check_b127_rid_reads(&rt, 17, original, 170);
+        exec(&rt, "VACUUM b127_items");
+        check_b127_rid_reads(&rt, 17, original, 170);
+        clear_current_connection_id();
+    }
+
+    #[test]
+    fn b127_universal_filters_match_direct_reads_across_checkpoint_and_vacuum() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("universal.rdb");
+        let open = || {
+            let rt = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .expect("paged runtime");
+            exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+            rt
+        };
+        let verify = |rt: &RedDBRuntime, phase: &str| {
+            for (collection, passport, prefix) in [
+                ("travelers", "TAB1", ""),
+                ("articles", "ABC123123", ""),
+                ("social", "GRAPH1", ""),
+                ("social", "GRAPH1", "label = 'person' AND "),
+                ("flex_items", "FLEX1", ""),
+                ("metrics", "TS1", ""),
+                ("travelers", "ABSENT", ""),
+            ] {
+                let predicate = format!("{prefix}passport = '{passport}'");
+                let direct = format!("SELECT * FROM {collection} WHERE {predicate}");
+                let global = format!("SELECT * WHERE {predicate}");
+                for sql in [&direct, &global] {
+                    let result = rt.execute_query(sql).expect(sql);
+                    let rows = &result.result.records;
+                    assert_eq!(
+                        rows.len(),
+                        usize::from(passport != "ABSENT"),
+                        "{phase}: {sql}"
+                    );
+                    if let Some(row) = rows.first() {
+                        assert_eq!(
+                            row.get("passport"),
+                            Some(&Value::text(passport)),
+                            "{phase}: {sql}"
+                        );
+                        if sql == &global {
+                            assert_eq!(
+                                row.get("rcollection"),
+                                Some(&Value::text(collection)),
+                                "{phase}: {sql}"
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        let rt = open();
+        for sql in [
+            "CREATE TABLE travelers (id INT PRIMARY KEY, passport TEXT) STRICT",
+            "INSERT INTO travelers (id, passport) VALUES (1, 'TAB1')",
+            "CREATE DOCUMENT articles",
+            r#"INSERT INTO articles DOCUMENT VALUES ({"id":9,"passport":"ABC123123"})"#,
+            "INSERT INTO social NODE (label, node_type, passport) VALUES ('person', 'Person', 'GRAPH1')",
+            "CREATE TABLE flex_items (id INTEGER PRIMARY KEY, price INTEGER) FLEXIBLE",
+            "INSERT INTO flex_items (id, price, passport) VALUES (101, 77, 'FLEX1')",
+            "CREATE TIMESERIES metrics",
+            "INSERT INTO metrics (metric, timestamp, value, passport) VALUES ('load', 1700000000000000000, 3.5, 'TS1')",
+        ] {
+            exec(&rt, sql);
+        }
+        verify(&rt, "resident");
+        rt.db().store().persist().expect("checkpoint");
+        drop(rt);
+
+        let rt = open();
+        for collection in ["articles", "social", "flex_items", "metrics"] {
+            assert!(
+                rt.db()
+                    .store()
+                    .get_collection(collection)
+                    .expect(collection)
+                    .has_backing(),
+                "expected paged backing for {collection}"
+            );
+        }
+        verify(&rt, "reopened");
+        exec(
+            &rt,
+            r#"INSERT INTO articles DOCUMENT VALUES ({"id":19,"flag":2})"#,
+        );
+        exec(&rt, "INSERT INTO social NODE (label, node_type, region) VALUES ('other', 'Person', 'south')");
+        exec(&rt, "INSERT INTO flex_items (id, price) VALUES (102, 99)");
+        exec(&rt, "INSERT INTO metrics (metric, timestamp, value) VALUES ('load', 1700000000000000001, 4.0)");
+        verify(&rt, "overlay without passport");
+        exec(&rt, "UPDATE flex_items SET price = 33 WHERE id = 101");
+        exec(&rt, "VACUUM");
+        verify(&rt, "vacuum");
+        rt.db().store().persist().expect("checkpoint after vacuum");
+        drop(rt);
+        verify(&open(), "second reopen");
+    }
+
+    #[test]
+    fn b127_universal_search_keeps_custom_fields_after_switch_to_strict() {
+        let rt = rt();
+        exec(&rt, "CREATE TABLE entries (id INT PRIMARY KEY)");
+        exec(&rt, "INSERT INTO entries (id, passport) VALUES (1, 'KEPT')");
+        let check = || {
+            for sql in [
+                "SELECT * FROM entries WHERE passport = 'KEPT'",
+                "SELECT * WHERE passport = 'KEPT'",
+            ] {
+                let result = rt.execute_query(sql).expect(sql);
+                assert_eq!(result.result.records.len(), 1, "{sql}");
+                let row = &result.result.records[0];
+                assert_eq!(row.get("id"), Some(&Value::Integer(1)), "{sql}");
+                assert_eq!(row.get("passport"), Some(&Value::text("KEPT")), "{sql}");
+            }
+        };
+        check();
+        exec(&rt, "ALTER TABLE entries SET STRICT = true");
+        check();
+    }
+
     #[test]
     fn global_attribute_candidates_use_declared_columns_but_keep_dynamic_collections() {
         let rt = rt();
-        exec(&rt, "CREATE TABLE travelers (passport TEXT, name TEXT)");
-        exec(&rt, "CREATE TABLE pets (tag TEXT, name TEXT)");
+        exec(
+            &rt,
+            "CREATE TABLE travelers (passport TEXT, name TEXT) STRICT",
+        );
+        exec(&rt, "CREATE TABLE pets (tag TEXT, name TEXT) STRICT");
         exec(&rt, "CREATE VECTOR embeddings DIM 2 METRIC cosine");
         exec(&rt, "CREATE TIMESERIES metrics RETENTION 7 d");
         exec(&rt, "CREATE QUEUE jobs");
@@ -6478,34 +6592,20 @@ mod tests {
             super::universal_candidate_collections_for_filter(&rt.db(), &query, &filter)
                 .expect("plain attribute filter should produce candidates");
 
-        assert!(candidates.iter().any(|name| name == "travelers"));
-        assert!(candidates.iter().any(|name| name == "social"));
+        for expected in [
+            "travelers",
+            "social",
+            "places",
+            "metrics",
+            "embeddings",
+            "jobs",
+        ] {
+            assert!(
+                candidates.iter().any(|name| name == expected),
+                "missing {expected} from {candidates:?}"
+            );
+        }
         assert!(!candidates.iter().any(|name| name == "pets"));
-        assert!(!candidates.iter().any(|name| name == "places"));
-
-        let content_fields = vec!["content".to_string()];
-        assert!(super::universal_collection_may_have_fields(
-            &rt.db(),
-            "embeddings",
-            &content_fields
-        ));
-        assert!(!super::universal_collection_may_have_fields(
-            &rt.db(),
-            "metrics",
-            &content_fields
-        ));
-
-        let tags_fields = vec!["tags".to_string()];
-        assert!(super::universal_collection_may_have_fields(
-            &rt.db(),
-            "metrics",
-            &tags_fields
-        ));
-        assert!(!super::universal_collection_may_have_fields(
-            &rt.db(),
-            "embeddings",
-            &tags_fields
-        ));
 
         let payload_fields = vec!["payload".to_string()];
         assert!(super::universal_collection_may_have_fields(
