@@ -1396,15 +1396,22 @@ impl RedDBRuntime {
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
             }
-            QueryExpr::Insert(ref insert) => self.execute_insert(query, insert),
-            QueryExpr::Update(ref update) if update.source.is_some() => {
-                self.execute_update(query, update)
+            QueryExpr::Insert(ref insert) => self
+                .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
+            QueryExpr::Update(ref update) if update.source.is_some() => self
+                .with_active_write_collection(&update.table, || self.execute_update(query, update)),
+            QueryExpr::Update(ref update) => {
+                self.with_active_write_collection(&update.table, || {
+                    self.with_deferred_store_wal_for_dml(
+                        self.update_may_emit_events(update),
+                        || self.execute_update(query, update),
+                    )
+                })
             }
-            QueryExpr::Update(ref update) => self
-                .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
-                    self.execute_update(query, update)
+            QueryExpr::Delete(ref delete) => self
+                .with_active_write_collection(&delete.table, || {
+                    self.execute_delete_statement(query, delete)
                 }),
-            QueryExpr::Delete(ref delete) => self.execute_delete_statement(query, delete),
             // DDL execution
             QueryExpr::CreateTable(ref create) => self.execute_create_table(query, create),
             QueryExpr::CreateCollection(ref create) => {
@@ -1949,7 +1956,9 @@ impl RedDBRuntime {
                             if read_only {
                                 self.checkpoint_memory_pressure_only()?;
                             } else {
-                                self.checkpoint_before_statement()?;
+                                self.checkpoint_before_statement_for(
+                                    super::memory_admission::WritePaceScope::None,
+                                )?;
                             }
                         }
                         let store = self.inner.db.snapshot().store();
@@ -1973,12 +1982,20 @@ impl RedDBRuntime {
                             .read()
                             .get(&conn_id)
                             .is_some_and(|writes| !writes.is_empty());
+                        let mut committed_collections = Vec::new();
                         let has_store_writes = self
                             .inner
                             .pending_store_wal_actions
                             .read()
                             .get(&conn_id)
-                            .is_some_and(|actions| !actions.is_empty());
+                            .is_some_and(|groups| {
+                                for (xid, actions) in groups {
+                                    if !self.snapshot_manager().is_aborted(*xid) {
+                                        actions.touched_collections(&mut committed_collections);
+                                    }
+                                }
+                                !groups.is_empty()
+                            });
                         let had_writes = has_vault_writes || has_store_writes;
                         let store = self.inner.db.snapshot().store();
                         let has_graph_contracts = self
@@ -2098,7 +2115,15 @@ impl RedDBRuntime {
                                 })?;
                                 drop(_vault_guard);
                                 if had_writes {
-                                    if let Err(err) = self.checkpoint_after_commit() {
+                                    let pace_scope =
+                                        if !has_vault_writes && !committed_collections.is_empty() {
+                                            super::memory_admission::WritePaceScope::Collections(
+                                                &committed_collections,
+                                            )
+                                        } else {
+                                            super::memory_admission::WritePaceScope::Any
+                                        };
+                                    if let Err(err) = self.checkpoint_after_commit_for(pace_scope) {
                                         tracing::warn!(
                                             target: "reddb::checkpoint",
                                             %err,
@@ -4162,15 +4187,26 @@ impl RedDBRuntime {
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
             }
-            QueryExpr::Insert(ref insert) => self.execute_insert(query_str, insert),
-            QueryExpr::Update(ref update) if update.source.is_some() => {
-                self.execute_update(query_str, update)
-            }
-            QueryExpr::Update(ref update) => self
-                .with_deferred_store_wal_for_dml(self.update_may_emit_events(update), || {
+            QueryExpr::Insert(ref insert) => self
+                .with_active_write_collection(&insert.table, || {
+                    self.execute_insert(query_str, insert)
+                }),
+            QueryExpr::Update(ref update) if update.source.is_some() => self
+                .with_active_write_collection(&update.table, || {
                     self.execute_update(query_str, update)
                 }),
-            QueryExpr::Delete(ref delete) => self.execute_delete_statement(query_str, delete),
+            QueryExpr::Update(ref update) => {
+                self.with_active_write_collection(&update.table, || {
+                    self.with_deferred_store_wal_for_dml(
+                        self.update_may_emit_events(update),
+                        || self.execute_update(query_str, update),
+                    )
+                })
+            }
+            QueryExpr::Delete(ref delete) => self
+                .with_active_write_collection(&delete.table, || {
+                    self.execute_delete_statement(query_str, delete)
+                }),
             QueryExpr::QueueCommand(ref cmd) => self.with_deferred_store_wal_if_transaction(|| {
                 self.execute_queue_command(query_str, cmd)
             }),

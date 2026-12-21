@@ -359,6 +359,15 @@ pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
 /// while keeping `<= 512 MiB` edge devices unchanged at `DELTA_CHECKPOINT_ROWS`.
 pub(crate) const OFF_LOCK_DELTA_TRIGGER_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+/// Dirty-payload early off-lock trigger on dedicated server memory budgets
+/// (`> 512 MiB` resident cap): large-row bulk loads (e.g. 8 KiB rows) accumulate
+/// tens of MiB in just a few thousand rows — long before reaching
+/// `OFF_LOCK_DELTA_TRIGGER_ROWS` (`8,192`). Firing off-lock prewrite at `32 MiB`
+/// (with at least `OFF_LOCK_DELTA_BYTES_MIN_ROWS` mutated rows) keeps >10,000
+/// rows of non-blocking runway before `DELTA_HANDOFF_HEADROOM_LIMIT` (`B-114c`).
+pub(crate) const OFF_LOCK_DELTA_TRIGGER_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const OFF_LOCK_DELTA_BYTES_MIN_ROWS: usize =
+    super::impl_pages::CHECKPOINT_BATCH_ROWS * 4;
 /// A collection up to this size is copied by a checkpoint in two or three
 /// seconds (30 to 50 microseconds a row): about what its deltas would hold
 /// writers for, and one stretch instead of several.
@@ -440,6 +449,15 @@ struct ActiveFirstPubStaging {
     journal_lost: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeTriggerReason {
+    RowsEarly,
+    RowsStandard,
+    DirtyBytes,
+    RefsHandoff,
+    RefsCritical,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VolumeDeltaTelemetry {
     pub handoff_enqueued: u64,
@@ -448,6 +466,13 @@ pub(crate) struct VolumeDeltaTelemetry {
     pub handoff_headroom_waits: u64,
     pub handoff_headroom_wait_ms_max: u64,
     pub handoff_headroom_wait_ms_total: u64,
+    pub pace_skipped_unrelated: u64,
+    pub trigger_rows_early: u64,
+    pub trigger_rows_standard: u64,
+    pub trigger_dirty_bytes: u64,
+    pub trigger_refs_handoff: u64,
+    pub trigger_refs_critical: u64,
+    pub trigger_headroom_critical: u64,
     pub completed: u64,
     pub off_lock_prepared: u64,
     pub off_lock_consumed: u64,
@@ -512,7 +537,6 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     cur_sparse_validate_ms: u64,
     cur_sparse_data_ms: u64,
     cur_sparse_postings_ms: u64,
-    saw_sorted_trees: bool,
     last_heavy_sorted_delta_at: Option<std::time::Instant>,
     telemetry: VolumeDeltaTelemetry,
 }
@@ -911,11 +935,8 @@ impl VolumeDeltaCoordinator {
         t.sparse_deltas_applied = t.sparse_deltas_applied.saturating_add(1);
         t.sparse_posting_bulk_trees = t.sparse_posting_bulk_trees.saturating_add(bulk_trees);
         t.sparse_posting_sorted_trees = t.sparse_posting_sorted_trees.saturating_add(sorted_trees);
-        if sorted_trees > 0 {
-            state.saw_sorted_trees = true;
-            if postings_ms >= HEAVY_SORTED_DELTA_POSTINGS_MS {
-                state.last_heavy_sorted_delta_at = Some(std::time::Instant::now());
-            }
+        if sorted_trees > 0 && postings_ms >= HEAVY_SORTED_DELTA_POSTINGS_MS {
+            state.last_heavy_sorted_delta_at = Some(std::time::Instant::now());
         }
     }
 
@@ -926,8 +947,35 @@ impl VolumeDeltaCoordinator {
             .is_some_and(|at| at.elapsed() < VOLUME_DELTA_HEAVY_SORTED_COOLDOWN)
     }
 
-    pub(super) fn saw_sorted_trees(&self) -> bool {
-        self.state.lock().saw_sorted_trees
+    fn record_trigger_reason(&self, reason: VolumeTriggerReason, headroom_critical: bool) {
+        let mut state = self.state.lock();
+        let t = &mut state.telemetry;
+        match reason {
+            VolumeTriggerReason::RowsEarly => {
+                t.trigger_rows_early = t.trigger_rows_early.saturating_add(1);
+            }
+            VolumeTriggerReason::RowsStandard => {
+                t.trigger_rows_standard = t.trigger_rows_standard.saturating_add(1);
+            }
+            VolumeTriggerReason::DirtyBytes => {
+                t.trigger_dirty_bytes = t.trigger_dirty_bytes.saturating_add(1);
+            }
+            VolumeTriggerReason::RefsHandoff => {
+                t.trigger_refs_handoff = t.trigger_refs_handoff.saturating_add(1);
+            }
+            VolumeTriggerReason::RefsCritical => {
+                t.trigger_refs_critical = t.trigger_refs_critical.saturating_add(1);
+            }
+        }
+        if headroom_critical {
+            t.trigger_headroom_critical = t.trigger_headroom_critical.saturating_add(1);
+        }
+    }
+
+    pub(super) fn note_pace_skipped_unrelated(&self) {
+        let mut state = self.state.lock();
+        state.telemetry.pace_skipped_unrelated =
+            state.telemetry.pace_skipped_unrelated.saturating_add(1);
     }
 
     pub(super) fn release(&self, collection: &str, completed: bool) {
@@ -1466,16 +1514,25 @@ impl UnifiedStore {
             .filter(|(_, manager)| manager.count() as u64 > MAINTENANCE_PACED_FROM_ROWS)
             .map(|(name, manager)| (name.clone(), Arc::clone(manager)))
             .collect();
-        // A delta also needs the WAL reference of every changed row, and
-        // those are kept within a byte budget: about 3,000 rows of a table
-        // name this long on a small page cache. Past it the references of the
-        // collection are dropped and the checkpoint copies the collection.
-        let references_nearly_full = self
+        if large.is_empty() {
+            return None;
+        }
+        // With a 4 MiB budget and 198 bytes per distinct key, waiting for
+        // 75% of the budget takes about 15,888 changes. Request background
+        // preparation at 21/32 (~13,902 keys), before the 14,336-row limit.
+        // Keep the existing 75% synchronous fallback for a missed handoff.
+        let ref_bytes = self
             .checkpoint_durable_rows
             .read()
             .references
-            .memory_bytes()
-            >= self.row_references_limit() / 4 * 3;
+            .memory_bytes();
+        let ref_limit = self.row_references_limit();
+        let references_handoff_due = ref_bytes >= (ref_limit / 32) * 21;
+        let references_critical = ref_bytes >= (ref_limit / 4) * 3;
+        let wal_bytes = self.wal_bytes();
+        let wal_deferral_half = self.reader_deferral_wal_bytes_max() / 2;
+        let segment_bytes = self.segment_memory_bytes();
+        let heavy_sorted_cooldown = self.volume_deltas.heavy_sorted_cooldown_active();
         let recently_deferred: std::collections::HashSet<String> = self
             .checkpoint_versions
             .read()
@@ -1517,23 +1574,38 @@ impl UnifiedStore {
             let resident_limit = self.config.resident_memory_bytes_max;
             let server_off_lock_headroom =
                 resident_limit.is_some_and(|limit| limit > 512 * 1024 * 1024);
+            let count = manager.count() as u64;
+            let dirty_bytes_handoff_due = server_off_lock_headroom
+                && mutations >= OFF_LOCK_DELTA_BYTES_MIN_ROWS as u64
+                && self
+                    .checkpoint_durable_rows
+                    .read()
+                    .dirty_bytes_by_collection
+                    .get(&name)
+                    .is_some_and(|&bytes| bytes >= OFF_LOCK_DELTA_TRIGGER_BYTES as u64);
             let ample_server_headroom = server_off_lock_headroom
-                && !references_nearly_full
-                && self.wal_bytes() < self.reader_deferral_wal_bytes_max() / 2
-                && resident_limit.is_some_and(|limit| self.segment_memory_bytes() < limit / 4);
+                && !references_handoff_due
+                && !dirty_bytes_handoff_due
+                && mutations < DELTA_HANDOFF_HEADROOM_LIMIT as u64
+                && wal_bytes < wal_deferral_half
+                && resident_limit.is_some_and(|limit| segment_bytes < limit / 4);
             if ample_server_headroom {
                 // Suppress redundant volume-only deltas right after a heavy
                 // non-tail secondary index delta (`sorted_trees > 0` with
-                // `postings_ms >= 200 ms`) while WAL and resident memory have
-                // ample headroom, preventing repeated high-WAF CoW index leaf
-                // rewrites under streaming writes (`B-78d`).
-                if self.volume_deltas.heavy_sorted_cooldown_active() {
+                // `postings_ms >= 200 ms`) while WAL, resident memory, dirty
+                // payload bytes, and WAL references have ample headroom,
+                // preventing repeated high-WAF CoW index leaf rewrites under
+                // streaming writes (`B-78d`).
+                if heavy_sorted_cooldown {
                     return None;
                 }
                 // On `> 512 MiB` servers with ample RAM/WAL headroom, avoid
                 // firing redundant volume deltas immediately after first
-                // publication while a table is still within `SHORT_COPY_ROWS`.
-                if manager.count() as u64 <= SHORT_COPY_ROWS
+                // publication while a table is still within `SHORT_COPY_ROWS`,
+                // unless WAL references (`>= 65.625%`) or dirty payload bytes
+                // (`>= 32 MiB`) require an early off-lock handoff before
+                // `DELTA_HANDOFF_HEADROOM_LIMIT` (`B-114c`).
+                if count <= SHORT_COPY_ROWS
                     && self.first_publications.lock().recently_first_published(
                         &name,
                         now,
@@ -1543,12 +1615,25 @@ impl UnifiedStore {
                     return None;
                 }
             }
-            let due = if references_nearly_full {
-                super::impl_pages::CHECKPOINT_BATCH_ROWS
-            } else if server_off_lock_headroom && !self.volume_deltas.saw_sorted_trees() {
-                OFF_LOCK_DELTA_TRIGGER_ROWS
+            let (due, trigger_reason) = if references_critical {
+                (
+                    super::impl_pages::CHECKPOINT_BATCH_ROWS,
+                    VolumeTriggerReason::RefsCritical,
+                )
+            } else if references_handoff_due {
+                (
+                    super::impl_pages::CHECKPOINT_BATCH_ROWS,
+                    VolumeTriggerReason::RefsHandoff,
+                )
+            } else if dirty_bytes_handoff_due {
+                (
+                    OFF_LOCK_DELTA_BYTES_MIN_ROWS,
+                    VolumeTriggerReason::DirtyBytes,
+                )
+            } else if server_off_lock_headroom && !heavy_sorted_cooldown {
+                (OFF_LOCK_DELTA_TRIGGER_ROWS, VolumeTriggerReason::RowsEarly)
             } else {
-                DELTA_CHECKPOINT_ROWS
+                (DELTA_CHECKPOINT_ROWS, VolumeTriggerReason::RowsStandard)
             };
             if mutations < due as u64 {
                 return None;
@@ -1572,11 +1657,13 @@ impl UnifiedStore {
                 return None;
             }
             let headroom_critical =
-                references_nearly_full || pending_rows >= DELTA_HANDOFF_HEADROOM_LIMIT;
+                references_critical || pending_rows >= DELTA_HANDOFF_HEADROOM_LIMIT;
             if self.volume_deltas.is_in_flight(&name) && !headroom_critical {
                 self.volume_deltas.note_coalesced();
                 return None;
             }
+            self.volume_deltas
+                .record_trigger_reason(trigger_reason, headroom_critical);
             Some(VolumeCheckpointTrigger {
                 store: self,
                 collection: name,
@@ -1797,21 +1884,33 @@ impl UnifiedStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn expire_heavy_sorted_cooldown_for_test(&self) {
+        self.volume_deltas.state.lock().last_heavy_sorted_delta_at =
+            std::time::Instant::now().checked_sub(VOLUME_DELTA_HEAVY_SORTED_COOLDOWN);
+    }
+
+    #[cfg(test)]
     pub(crate) fn heavy_sorted_cooldown_active_for_test(&self) -> bool {
         self.volume_deltas.heavy_sorted_cooldown_active()
     }
 
-    /// Zero-overhead fast path when neither an off-lock volume delta nor an
-    /// off-lock first publication is active:
-    /// - During an active post-publication volume delta, paces writers near
-    ///   `CHECKPOINT_MUTATIONS_MAX` so bursts don't force a full republish (`c3`).
-    /// - During an active off-lock first publication, drains the segment
-    ///   mutation journal non-blockingly every `FIRST_PUB_DRAIN_THRESHOLD`
-    ///   mutations (~50 us, zero writer blocking!) so sustained multi-writer
-    ///   bursts never overflow `CHECKPOINT_MUTATIONS_MAX` (`M-14` Stage 1B).
-    pub(crate) fn pace_in_flight_volume_deltas(&self, max_wait: std::time::Duration) {
+    pub(crate) fn note_volume_delta_pace_skipped_unrelated(&self) {
+        self.volume_deltas.note_pace_skipped_unrelated();
+    }
+
+    /// Pace only writers targeting a collection whose delta is in flight.
+    /// First-publication staging still drains independently of the write target.
+    pub(crate) fn pace_in_flight_volume_deltas(
+        &self,
+        touches: impl Fn(&str) -> bool,
+        max_wait: std::time::Duration,
+    ) {
         if self.volume_deltas.has_in_flight() {
             for name in self.volume_deltas.in_flight_collections() {
+                if !touches(&name) {
+                    self.volume_deltas.note_pace_skipped_unrelated();
+                    continue;
+                }
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
                 };
@@ -1917,15 +2016,65 @@ impl UnifiedStore {
     }
 }
 
+impl super::commit::DeferredStoreWalActions {
+    /// Append every distinct user/system collection name touched by these
+    /// deferred WAL actions so post-commit pacing scopes strictly to the
+    /// collections modified by the committing transaction (`B-114c`).
+    pub(crate) fn touched_collections(&self, out: &mut Vec<String>) {
+        let mut push_unique = |name: &str| {
+            if !out.iter().any(|existing| existing == name) {
+                out.push(name.to_owned());
+            }
+        };
+        for action in &self.actions {
+            match action {
+                StoreWalAction::CreateCollection { name }
+                | StoreWalAction::DropCollection { name }
+                | StoreWalAction::UpsertEntityRecord {
+                    collection: name, ..
+                }
+                | StoreWalAction::DeleteEntityRecord {
+                    collection: name, ..
+                }
+                | StoreWalAction::BulkUpsertEntityRecords {
+                    collection: name, ..
+                }
+                | StoreWalAction::RefreshCollection {
+                    collection: name, ..
+                }
+                | StoreWalAction::BulkStampXmax {
+                    collection: name, ..
+                }
+                | StoreWalAction::BulkDeleteEntityRecords {
+                    collection: name, ..
+                } => push_unique(name),
+                StoreWalAction::SetAuxMetadata { .. } => {}
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DurableRows {
     rows: HashMap<(String, EntityId), Vec<u8>>,
     bytes: usize,
     collection_rows: HashMap<String, usize>,
+    dirty_bytes_by_collection: HashMap<String, u64>,
     references: super::checkpoint_wal::WalRowReferences,
 }
 
 impl DurableRows {
+    pub(super) fn record_dirty_bytes(&mut self, collection: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let entry = self
+            .dirty_bytes_by_collection
+            .entry(collection.to_owned())
+            .or_insert(0);
+        *entry = entry.saturating_add(bytes);
+    }
+
     pub(super) fn has_cached_rows(&self) -> bool {
         !self.rows.is_empty()
     }
@@ -2009,7 +2158,9 @@ impl DurableRows {
             bytes = self.bytes_after_insert(&key, record.capacity());
             if bytes > limit {
                 let references = std::mem::take(&mut self.references);
+                let dirty_bytes_by_collection = std::mem::take(&mut self.dirty_bytes_by_collection);
                 *self = Self {
+                    dirty_bytes_by_collection,
                     references,
                     ..Self::default()
                 };
@@ -2051,7 +2202,9 @@ impl DurableRows {
             bytes = self.bytes_after_insert(&key, cap);
             if bytes > limit {
                 let references = std::mem::take(&mut self.references);
+                let dirty_bytes_by_collection = std::mem::take(&mut self.dirty_bytes_by_collection);
                 *self = Self {
+                    dirty_bytes_by_collection,
                     references,
                     ..Self::default()
                 };
@@ -2215,6 +2368,7 @@ impl UnifiedStore {
             for action in actions {
                 match action {
                     StoreWalAction::UpsertEntityRecord { collection, record } => {
+                        retained.record_dirty_bytes(&collection, record.len() as u64);
                         if !skip_row_retention {
                             retained.remember(&collection, record, limit);
                         }
@@ -2223,6 +2377,9 @@ impl UnifiedStore {
                         collection,
                         records,
                     } => {
+                        let batch_bytes: u64 =
+                            records.iter().map(|record| record.len() as u64).sum();
+                        retained.record_dirty_bytes(&collection, batch_bytes);
                         if !skip_row_retention {
                             for record in records {
                                 retained.remember(&collection, record, limit);
@@ -2277,6 +2434,7 @@ impl UnifiedStore {
         let skip_row_retention =
             row_refs.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         let mut retained = self.checkpoint_durable_rows.write();
+        retained.record_dirty_bytes(collection, action_bytes.len() as u64);
         let retained_all_refs = retained
             .references
             .remember(references, self.row_references_limit());
