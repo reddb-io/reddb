@@ -12043,6 +12043,8 @@ impl LiveClusterCoordinator {
         self.sync_from_supervisor_log();
         self.wait_for_admission(None)?;
         let runtime = self.runtime_ref()?;
+        runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
+        let caller_context = crate::runtime::execution_context::snapshot_bundle();
         let coll_id = CollectionId::new(&collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
 
@@ -12137,6 +12139,19 @@ impl LiveClusterCoordinator {
             }
         }
 
+        // The node-authenticated ForwardBulkInsert RPC does not carry the client
+        // identity. A remote owner cannot enforce this caller's tenant or RLS
+        // policy, so reject the whole batch before writing any local rows.
+        if !remote_groups.is_empty()
+            && caller_context.auth.is_some()
+            && (runtime.tenant_column(&collection).is_some()
+                || crate::runtime::rls_injection::rls_is_enabled(runtime, &collection))
+        {
+            return Err(RedDBError::Query(format!(
+                "authenticated binary bulk insert into tenant- or RLS-protected collection '{collection}' must target locally owned ranges"
+            )));
+        }
+
         let schema_arc = Arc::new(columns.clone());
 
         // Single-node fast path (all rows owned locally): execute ONE coalesced
@@ -12169,14 +12184,17 @@ impl LiveClusterCoordinator {
                 let coord = Arc::clone(self);
                 let cid = coll_id.clone();
                 let schema = Arc::clone(&schema_arc);
+                let local_context = caller_context.clone();
                 set.spawn_blocking(move || {
-                    coord.execute_local_bulk_insert_ranges(
-                        &cid,
-                        local_groups,
-                        schema,
-                        prevalidated,
-                        requested_commit_policy,
-                    )
+                    crate::runtime::execution_context::with_snapshot_bundle(&local_context, || {
+                        coord.execute_local_bulk_insert_ranges(
+                            &cid,
+                            local_groups,
+                            schema,
+                            prevalidated,
+                            requested_commit_policy,
+                        )
+                    })
                 });
             }
             for (owner_id, payload) in encoded_remote_batches {
@@ -12635,6 +12653,22 @@ impl LiveClusterCoordinator {
                 };
             }
         };
+        let runtime = match self.runtime_ref() {
+            Ok(runtime) => runtime,
+            Err(error) => return Self::bulk_reply(Err(error)),
+        };
+        // A trusted node authenticates this RPC, but the original client role
+        // and tenant are absent. A protected collection must be evaluated on
+        // the client ingress instead of being written under node identity.
+        if runtime.auth_store().is_some_and(|store| store.is_enabled())
+            && (runtime.tenant_column(&decoded.collection).is_some()
+                || crate::runtime::rls_injection::rls_is_enabled(runtime, &decoded.collection))
+        {
+            return Self::bulk_reply(Err(RedDBError::Query(format!(
+                "forwarded binary bulk insert into tenant- or RLS-protected collection '{}' requires client identity",
+                decoded.collection
+            ))));
+        }
         let commit_policy = if req.commit_policy.is_empty() {
             None
         } else {

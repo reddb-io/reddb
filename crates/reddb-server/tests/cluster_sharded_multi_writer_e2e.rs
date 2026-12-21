@@ -113,6 +113,25 @@ async fn boot_three_node_cluster_with_lease(
     lease_window_ms: u64,
     lease_safety_margin_ms: u64,
 ) -> Vec<LiveClusterNode> {
+    boot_three_node_cluster_with_lease_and_auth(
+        dir,
+        commit_policy,
+        ranges_per_collection,
+        lease_window_ms,
+        lease_safety_margin_ms,
+        false,
+    )
+    .await
+}
+
+async fn boot_three_node_cluster_with_lease_and_auth(
+    dir: &Path,
+    commit_policy: CommitPolicy,
+    ranges_per_collection: usize,
+    lease_window_ms: u64,
+    lease_safety_margin_ms: u64,
+    auth_enabled: bool,
+) -> Vec<LiveClusterNode> {
     let mut listeners = Vec::new();
     let mut peers = Vec::new();
     for idx in 1..=3 {
@@ -160,6 +179,11 @@ async fn boot_three_node_cluster_with_lease(
             lease_window_ms,
             lease_safety_margin_ms,
         );
+        let sup_cfg = if auth_enabled {
+            sup_cfg.with_shared_secret("b98-cluster-test-secret")
+        } else {
+            sup_cfg
+        };
         let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
 
         let cluster_cfg = ClusterConfig::new(
@@ -181,9 +205,35 @@ async fn boot_three_node_cluster_with_lease(
             .unwrap();
 
         let auth_store = Arc::new(AuthStore::new(AuthConfig {
-            require_auth: false,
+            enabled: auth_enabled,
+            require_auth: auth_enabled,
             ..AuthConfig::default()
         }));
+        if auth_enabled {
+            auth_store
+                .create_user(
+                    "b98_reader",
+                    "b98-test-password",
+                    reddb_server::auth::Role::Read,
+                )
+                .expect("create read-role user");
+            auth_store
+                .create_user(
+                    "b98_writer",
+                    "b98-test-password",
+                    reddb_server::auth::Role::Write,
+                )
+                .expect("create write-role user");
+            auth_store
+                .create_user_in_tenant(
+                    Some("acme"),
+                    "b98_tenant_writer",
+                    "b98-test-password",
+                    reddb_server::auth::Role::Write,
+                )
+                .expect("create tenant write-role user");
+            runtime.set_auth_store(Arc::clone(&auth_store));
+        }
         let grpc_server = RedDBGrpcServer::with_options(
             runtime.clone(),
             GrpcServerOptions {
@@ -516,6 +566,308 @@ async fn former_owner_resumes_mirroring_after_each_range_transfer() {
     }
     for n in nodes {
         n.kill();
+    }
+}
+
+async fn b98_connect_bearer(addr: std::net::SocketAddr, token: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect authenticated RedWire");
+    stream
+        .write_all(&[reddb_wire::redwire::REDWIRE_MAGIC, 1])
+        .await
+        .expect("write RedWire preface");
+    let hello = reddb_wire::redwire::build_client_hello_frame(1, ["bearer"], 0, Some("b98"))
+        .expect("build bearer hello");
+    reddb_wire::redwire::write_frame_async(&mut stream, &hello)
+        .await
+        .expect("write bearer hello");
+    assert_eq!(
+        reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("read hello ack")
+            .kind,
+        reddb_wire::redwire::MessageKind::HelloAck
+    );
+    let auth = reddb_wire::redwire::build_auth_response_frame(
+        2,
+        reddb_wire::redwire::build_auth_response_bearer_payload(token),
+    )
+    .expect("build bearer proof");
+    reddb_wire::redwire::write_frame_async(&mut stream, &auth)
+        .await
+        .expect("write bearer proof");
+    assert_eq!(
+        reddb_wire::redwire::read_frame_async(&mut stream)
+            .await
+            .expect("read auth result")
+            .kind,
+        reddb_wire::redwire::MessageKind::AuthOk
+    );
+    stream
+}
+
+async fn b98_send_bulk(
+    stream: &mut tokio::net::TcpStream,
+    correlation_id: u64,
+    kind: reddb_wire::redwire::MessageKind,
+    collection: &str,
+    columns: &[&str],
+    rows: &[Vec<reddb_wire::legacy::WireValue>],
+) -> reddb_wire::redwire::Frame {
+    let payload = reddb_wire::redwire::encode_bulk_binary_payload(collection, columns, rows)
+        .expect("encode binary batch");
+    let frame = reddb_wire::redwire::build_request_frame(correlation_id, kind, payload)
+        .expect("build binary batch frame");
+    reddb_wire::redwire::write_frame_async(stream, &frame)
+        .await
+        .expect("send binary batch");
+    reddb_wire::redwire::read_frame_async(stream)
+        .await
+        .expect("read binary batch response")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
+    use reddb_wire::legacy::WireValue;
+    use reddb_wire::redwire::MessageKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster_with_lease_and_auth(
+        dir.path(),
+        CommitPolicy::Quorum,
+        6,
+        2500,
+        2200,
+        true,
+    )
+    .await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            "CREATE TABLE b98_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create ordinary collection");
+        exec_sql(
+            &rt,
+            "CREATE TABLE b98_tenant_events (id BIGINT PRIMARY KEY, tenant_id TEXT, v BIGINT) PARTITION BY HASH (id) TENANT BY (tenant_id)",
+        )
+        .expect("create tenant collection");
+        exec_sql(
+            &rt,
+            "CREATE TABLE b98_rls_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create RLS collection");
+        exec_sql(
+            &rt,
+            "CREATE POLICY b98_small_only ON b98_rls_events FOR INSERT USING (v < 10)",
+        )
+        .expect("create insert RLS policy");
+        exec_sql(&rt, "ALTER TABLE b98_rls_events ENABLE ROW LEVEL SECURITY")
+            .expect("enable insert RLS");
+    })
+    .await
+    .expect("join DDL");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && nodes
+            .iter()
+            .any(|node| node.coordinator.catalog_snapshot().range_count() != 18)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        nodes
+            .iter()
+            .all(|node| node.coordinator.catalog_snapshot().range_count() == 18),
+        "all three collections must be placed before the auth differential"
+    );
+
+    let ordinary_local = keys_owned_by(&nodes[0].coordinator, "b98_events", "node-1", 1, 3);
+    let ordinary_remote = keys_owned_by(&nodes[0].coordinator, "b98_events", "node-2", 1000, 4);
+    let tenant_local = keys_owned_by(
+        &nodes[0].coordinator,
+        "b98_tenant_events",
+        "node-1",
+        2000,
+        1,
+    )[0];
+    let tenant_remote = keys_owned_by(
+        &nodes[0].coordinator,
+        "b98_tenant_events",
+        "node-2",
+        3000,
+        1,
+    )[0];
+    let rls_local = keys_owned_by(&nodes[0].coordinator, "b98_rls_events", "node-1", 4000, 1)[0];
+    let rls_remote = keys_owned_by(&nodes[0].coordinator, "b98_rls_events", "node-2", 5000, 1)[0];
+
+    let auth = nodes[0].runtime.auth_store().expect("runtime auth store");
+    let reader_token = auth
+        .authenticate("b98_reader", "b98-test-password")
+        .expect("read login")
+        .token;
+    let writer_token = auth
+        .authenticate("b98_writer", "b98-test-password")
+        .expect("write login")
+        .token;
+    let tenant_token = auth
+        .authenticate_in_tenant(Some("acme"), "b98_tenant_writer", "b98-test-password")
+        .expect("tenant write login")
+        .token;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind RedWire");
+    let addr = listener.local_addr().expect("RedWire address");
+    let rw_runtime = Arc::new(nodes[0].runtime.clone());
+    let rw_task = tokio::spawn(async move {
+        let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, rw_runtime).await;
+    });
+    let mut reader = b98_connect_bearer(addr, &reader_token).await;
+    let mut writer = b98_connect_bearer(addr, &writer_token).await;
+    let mut tenant_writer = b98_connect_bearer(addr, &tenant_token).await;
+
+    for (cid, kind, key) in [
+        (10, MessageKind::BulkInsertBinary, ordinary_local[0]),
+        (11, MessageKind::BulkInsertBinary, ordinary_remote[0]),
+        (12, MessageKind::BulkInsertPrevalidated, ordinary_remote[1]),
+    ] {
+        let reply = b98_send_bulk(
+            &mut reader,
+            cid,
+            kind,
+            "b98_events",
+            &["id", "v"],
+            &[vec![WireValue::I64(key), WireValue::I64(7)]],
+        )
+        .await;
+        assert_eq!(
+            reply.kind,
+            MessageKind::Error,
+            "Read role inserted key={key}"
+        );
+    }
+    let mixed_read = b98_send_bulk(
+        &mut reader,
+        13,
+        MessageKind::BulkInsertBinary,
+        "b98_events",
+        &["id", "v"],
+        &[
+            vec![WireValue::I64(ordinary_local[0]), WireValue::I64(7)],
+            vec![WireValue::I64(ordinary_remote[0]), WireValue::I64(7)],
+        ],
+    )
+    .await;
+    assert_eq!(
+        mixed_read.kind,
+        MessageKind::Error,
+        "Read role inserted a mixed-owner batch"
+    );
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            read_count_star(&rt, "b98_events"),
+            0,
+            "Read role left rows behind"
+        );
+    })
+    .await
+    .expect("join denied-write verification");
+
+    for (cid, kind, keys) in [
+        (20, MessageKind::BulkInsertBinary, vec![ordinary_local[1]]),
+        (21, MessageKind::BulkInsertBinary, vec![ordinary_remote[2]]),
+        (
+            22,
+            MessageKind::BulkInsertPrevalidated,
+            vec![ordinary_remote[3]],
+        ),
+        (
+            23,
+            MessageKind::BulkInsertBinary,
+            vec![ordinary_local[2], ordinary_remote[1]],
+        ),
+    ] {
+        let rows: Vec<_> = keys
+            .iter()
+            .map(|key| vec![WireValue::I64(*key), WireValue::I64(7)])
+            .collect();
+        let reply = b98_send_bulk(&mut writer, cid, kind, "b98_events", &["id", "v"], &rows).await;
+        assert_eq!(
+            reply.kind,
+            MessageKind::BulkOk,
+            "Write role could not insert {keys:?}: {}",
+            String::from_utf8_lossy(&reply.payload)
+        );
+    }
+
+    let tenant_allowed = b98_send_bulk(
+        &mut tenant_writer,
+        30,
+        MessageKind::BulkInsertBinary,
+        "b98_tenant_events",
+        &["id", "tenant_id", "v"],
+        &[vec![
+            WireValue::I64(tenant_local),
+            WireValue::Text("acme".into()),
+            WireValue::I64(7),
+        ]],
+    )
+    .await;
+    assert_eq!(tenant_allowed.kind, MessageKind::BulkOk);
+    let tenant_denied = b98_send_bulk(
+        &mut tenant_writer,
+        31,
+        MessageKind::BulkInsertBinary,
+        "b98_tenant_events",
+        &["id", "tenant_id", "v"],
+        &[vec![
+            WireValue::I64(tenant_remote),
+            WireValue::Text("globex".into()),
+            WireValue::I64(7),
+        ]],
+    )
+    .await;
+    assert_eq!(
+        tenant_denied.kind,
+        MessageKind::Error,
+        "remote tenant mismatch was accepted"
+    );
+
+    let rls_allowed = b98_send_bulk(
+        &mut writer,
+        32,
+        MessageKind::BulkInsertBinary,
+        "b98_rls_events",
+        &["id", "v"],
+        &[vec![WireValue::I64(rls_local), WireValue::I64(7)]],
+    )
+    .await;
+    assert_eq!(rls_allowed.kind, MessageKind::BulkOk);
+    let rls_denied = b98_send_bulk(
+        &mut writer,
+        33,
+        MessageKind::BulkInsertPrevalidated,
+        "b98_rls_events",
+        &["id", "v"],
+        &[vec![WireValue::I64(rls_remote), WireValue::I64(99)]],
+    )
+    .await;
+    assert_eq!(
+        rls_denied.kind,
+        MessageKind::Error,
+        "remote RLS rejection was bypassed"
+    );
+
+    rw_task.abort();
+    for node in nodes {
+        node.kill();
     }
 }
 
