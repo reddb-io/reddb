@@ -1,0 +1,29 @@
+<h1>Graphs</h1>
+<p class="lead">A graph stores entities as nodes and their relationships as edges. Use it to follow a chain of connections even when you do not know how long the chain is.</p>
+
+<h2 id="relationships">How graphs work</h2>
+<p>Each directed edge has two endpoints, <code>from</code> and <code>to</code>. Its label names the relationship. If edges point from callers to services, follow outgoing edges to find dependencies and incoming edges to find dependents.</p>
+<p>Crossing one edge adds one hop. An optional weight assigns a cost to the edge. A path with fewer hops can still cost more.</p>
+<aside data-note="info" title="Compare two paths"><p>Create the nodes and edges on the same running server. A direct link costs 12. Going through a relay costs 3 + 4. Run the query with <code>dijkstra</code> for the cheaper path, then with <code>bfs</code> for the direct link.</p></aside>
+<pre><code class="language-sql">CREATE GRAPH routes;
+INSERT INTO routes NODE (label, node_type)
+VALUES ('app', 'Service'), ('relay', 'Service'),
+       ('store', 'Service');
+INSERT INTO routes EDGE (label, from, to, weight)
+VALUES ('link', 'app', 'store', 12),
+       ('link', 'app', 'relay', 3),
+       ('link', 'relay', 'store', 4);
+GRAPH SHORTEST_PATH FROM 'app' TO 'store'
+ALGORITHM dijkstra;</code></pre>
+
+<h2 id="graph-algorithms">Graph algorithms</h2>
+<p>Start with the result you need. A path connects two endpoints. An ordering covers a set of dependencies. Centrality and community detection describe the wider network.</p>
+<h3 class="text-body font-bold" id="paths">Find a path</h3>
+<p>For the fewest hops, use breadth-first search (BFS). Bidirectional BFS starts at both endpoints. For the lowest total cost, use Dijkstra with nonnegative weights or Bellman–Ford when weights can be negative. Bellman–Ford also flags reachable negative cycles.</p>
+<p>The generic A* implementation uses a neutral heuristic, so it can explore as much of the graph as Dijkstra. See the <a href="{{page:algorithms/graph/pathfinding}}">pathfinding reference</a> for parameters and results.</p>
+<aside data-note="neutral" title="Try it in the browser"><p>Change an edge weight in the <a href="{{page:route-selection}}#experiment">route lab</a>. Watch which path changes. To return the actual edges, see <a href="{{page:directed-path-edges}}#signature">directed_path_edges</a>.</p></aside>
+<h3 class="text-body font-bold" id="dependencies">Order dependencies</h3>
+<p>Use <a href="{{page:algorithms/graph/cycles}}">cycle detection</a> to find circular dependencies. In an acyclic graph, a <a href="{{page:algorithms/graph/topology}}">topological sort</a> puts each edge’s source before its target.</p>
+<h3 class="text-body font-bold" id="network">Find influential nodes and communities</h3>
+<p>Use <a href="{{page:algorithms/graph/centrality}}">centrality</a> to measure direct connections with degree, influence with PageRank or participation in shortest paths with betweenness.</p>
+<p>Connected components reveal separate networks. Louvain and label propagation identify <a href="{{page:algorithms/graph/community}}">communities</a> within them.</p>

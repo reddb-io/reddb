@@ -1,0 +1,31 @@
+<h1>API metrics</h1>
+<p class="lead">Use the metrics profile of a <a href="{{page:collections/time-series}}">time series</a> to collect Prometheus samples for dashboards and alerts.</p>
+
+<h2 id="measurement">Counters, gauges and histograms</h2>
+<ul>
+<li>A <strong>counter</strong> accumulates events and can reset on restart. Use <code>rate</code> for requests per second or <code>increase</code> for a window total.</li>
+<li>A <strong>gauge</strong> measures a level that can rise or fall. Read it directly for active requests or queue depth.</li>
+<li>A classic <strong>histogram</strong> counts observations in buckets. Use the rate of cumulative bucket counts to estimate latency percentiles.</li>
+</ul>
+<aside data-note="info" title="Monitor an HTTP API"><p>Use a counter for completed requests, a gauge for requests in flight and a histogram for response times. Together they show how much traffic arrived, how much work remains and how long callers wait.</p></aside>
+
+<h2 id="ingestion">Send samples</h2>
+<p>Within a tenant and namespace, the metric name and labels identify a series. Choose bounded labels such as method, route template and status class. Each distinct combination creates another series. Keep trace IDs and full URLs in a <a href="{{page:collections/streams}}#application-logs">request stream</a>.</p>
+<p>Create a metrics collection, then send samples from a Prometheus remote write client to <code>POST /api/v1/write?collection=sre</code>.</p>
+<pre><code class="language-sql">CREATE METRICS sre RETENTION 30 d;</code></pre>
+
+<h2 id="queries">Read throughput, active requests and p95 latency</h2>
+<p>Pass each PromQL expression as the <code>query</code> parameter to <code>GET /api/v1/query</code> for an instant or <code>GET /api/v1/query_range</code> for a chart. A range also needs <code>start</code>, <code>end</code> and <code>step</code>.</p>
+<p>The first expression returns requests per second. The second reads the current gauge. The third estimates the 95th percentile from classic histogram buckets with an <code>le</code> label.</p>
+<pre><code class="language-promql">rate(http_requests_total[5m])
+
+http_requests_in_flight
+
+histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))</code></pre>
+
+<h2 id="chunks">Shards for metrics</h2>
+<p>A <strong>chunk</strong> groups records from a time interval so queries can skip unrelated periods. A <strong>shard key</strong> determines which <a href="{{page:deploy-cluster}}#ownership">range owner</a> handles a write. In a cluster, the tenant and namespace route a Prometheus remote write batch together. Varying a label can create more series without changing that routing key.</p>
+<p>Choose a <strong>hypertable</strong> for timestamped rows with several fields when you need explicit time chunks and a separate partition key. Pick a key with enough distinct values to spread concurrent writes.</p>
+<aside data-note="info" title="Per-host measurements"><p>Group rows into hourly chunks and partition by host. Writes from different hosts can reach different ranges. A time filter still narrows the chunks to read.</p></aside>
+<pre><code class="language-sql">CREATE HYPERTABLE host_samples TIME_COLUMN ts
+CHUNK_INTERVAL '1h' PARTITION BY HASH (host);</code></pre>

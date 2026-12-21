@@ -10,7 +10,7 @@ import { highlightSql } from '../browser-example/src/sql-grammar.ts'
 import { writeSearchIndex } from './search.mjs'
 import { buildHybridSearch } from './search/build.mjs'
 import { typeGuides } from './type-guides.mjs'
-import { sections, typeGroups, families, examples, exampleFor, graphActions } from './catalog.mjs'
+import { sections, collectionGroups, typeGroups, families, examples, exampleFor, graphActions } from './catalog.mjs'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const docs = resolve(repo, 'docs')
@@ -23,6 +23,12 @@ const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b
 const layout = await readFile(resolve(docs, 'layout.html'), 'utf8')
 const reader = await readFile(resolve(docs, 'reader.html'), 'utf8')
 const signup = 'https://app.reddb.io/register?source=docs'
+const collectionPages = Object.entries(collectionGroups).flatMap(([group, items]) =>
+  items.map(({ slug, ...item }) => ({
+    ...item, section: 'collections', group,
+    file: slug === 'queues' ? slug : 'collections/' + slug,
+    path: slug === 'queues' ? 'guide/queues' : 'guide/collection-models/' + slug,
+  })))
 const pages = [
   { path: '', file: 'home', title: 'RedDB Documentation', summary: 'Learn RedDB with interactive SQL examples.' },
   { path: 'reference', file: 'reference', section: 'queries', title: 'Queries', summary: 'Look up RedDB contracts, types and algorithms.' },
@@ -33,7 +39,7 @@ const pages = [
   { path: 'lab/route-selection', file: 'route-selection', section: 'lab', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
   { path: 'guide/getting-started', file: 'getting-started', section: 'introduction', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
   { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose among eight collection models for records, logs, API metrics, graphs, spatial search and jobs.' },
-  { path: 'guide/queues', file: 'queues', section: 'collections', title: 'Queues and streaming', summary: 'Batch jobs, acknowledge deliveries and replay a fanout queue.' },
+  ...collectionPages,
   { path: 'guide/drivers', file: 'drivers', section: 'drivers', title: 'Language drivers', summary: 'Find your language binding and check its deployment coverage.' },
   { path: 'guide/postgresql', file: 'postgresql', section: 'drivers', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
   { path: 'guide/embedded', file: 'deploy-embedded', section: 'deployment', title: 'Embedded', summary: 'Open RedDB in memory or in a persistent file inside your application.' },
@@ -122,8 +128,12 @@ for (const page of pages) {
   const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.title)}</a>`
   const list = family => pages.filter(item => item.family === family).map(link).join('')
   const peers = pages.filter(item => item.file && item.section === page.section && item.path)
-  let nav = section ? navGroup(section.label, peers.map(link).join('')) : ''
-  if (page.section === 'types') {
+  let nav = section ? navGroup(section.label, peers.filter(item => !item.group).map(link).join('')) : ''
+  if (page.section === 'collections') {
+    for (const group of Object.keys(collectionGroups)) {
+      nav += navGroup(group, collectionPages.filter(item => item.group === group).map(link).join(''))
+    }
+  } else if (page.section === 'types') {
     for (const [label, slugs] of Object.entries(typeGroups)) {
       nav += navGroup(label, slugs.map(slug => link(typePages.get(slug))).join(''))
     }
@@ -221,16 +231,23 @@ for (const page of pages) {
   const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
   const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
-  if (page.file === 'collection-models') {
-    nav += navGroup('Choose a model', anchors.join(''))
-  }
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
     + anchors.join('') + '</nav></details>' : ''
   const breadcrumbs = section && hero.breadcrumbs([
     { id: 'docs', label: 'Docs', href: root },
     { id: section.id, label: section.label, href: href(pagePath(section.entry)), current: page.path === pagePath(section.entry) },
+    ...(page.group ? [{ id: page.file, label: page.title, current: true }] : []),
   ])
-  const readerParts = { root, breadcrumbs, article: page.path ? readerColumns(article, editorial) : article, footerNotices, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
+  let content = article
+  if (page.file === 'collection-models') {
+    // Keep old deep links outside the indexed prose.
+    const bookmarks = collectionPages.flatMap(item => item.moved.map((id, i) =>
+      `<a class="moved-section" id="${id}" href="${href(item.path)}${i ? '#' + id : ''}">${escape(item.title)}</a>`))
+    content = editorial({ kind: 'prose', html: article }) + bookmarks.join('')
+  } else if (page.path) {
+    content = readerColumns(article, editorial, { inlineNotes: page.section === 'collections' })
+  }
+  const readerParts = { root, breadcrumbs, article: content, footerNotices, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { signup, skipLink: hero.skipLink, primary: controls.primary, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
@@ -252,7 +269,7 @@ for (const page of pages) {
 
 // GitHub Pages serves a static entry for each previous route. Bookmarks retain
 // their query and heading, and crawlers index only the destination page.
-for (const page of pages.filter(page => page.path.startsWith('guide/'))) {
+for (const page of pages.filter(page => page.path.startsWith('guide/') && !page.path.startsWith('guide/collection-models/'))) {
   const oldPath = page.file === 'getting-started' ? 'getting-started' : page.path.replace('guide/', 'getting-started/')
   const aliases = page.file === 'getting-started' ? [oldPath, 'guide'] : [oldPath]
   for (const alias of aliases) {

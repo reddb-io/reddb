@@ -1,0 +1,22 @@
+<h1>Key–value</h1>
+<p class="lead">A key–value collection maps an exact key to a value. It works best when the caller knows the key before the read.</p>
+
+<h2 id="lookup">Retrieve a value by key</h2>
+<p>Choose a key that stays stable when the value changes. If callers need to find records by several properties of the value, a <a href="{{page:collections/tables}}">table</a> or <a href="{{page:collections/documents}}">document</a> exposes those fields directly.</p>
+<aside data-note="info" title="Short links"><p>Resolve an alias in one lookup. The same pattern works for a session by ID or a locale by account key.</p></aside>
+<pre><code class="language-sql">CREATE KV links;
+INSERT INTO links KV (key, value)
+VALUES ('start', '/guide/getting-started/');
+SELECT value FROM links WHERE key = 'start';</code></pre>
+
+<h2 id="settings">Settings and secrets</h2>
+<p>Use a specialized key–value profile when the value represents application policy or a credential.</p>
+<h3 class="text-body font-bold" id="config">Config</h3>
+<p>Use <code>PUT CONFIG</code> and <code>GET CONFIG</code> to change and read a named setting. Workers can read a shared retry limit without copying it into every job.</p>
+<pre><code class="language-sql">CREATE CONFIG mail_settings;
+PUT CONFIG mail_settings retry_limit = 3;
+GET CONFIG mail_settings retry_limit;</code></pre>
+<h3 class="text-body font-bold" id="vault">Vault</h3>
+<p>Keep credentials in an <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/deployment/first-boot.md">enabled, unsealed vault</a>. The caller needs permission to manage secrets. Use a disposable token when trying the example.</p>
+<pre><code class="language-sql">CREATE VAULT mail_secrets;
+VAULT PUT mail_secrets.provider_token = 'example-only';</code></pre>

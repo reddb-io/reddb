@@ -1,6 +1,21 @@
-<h1>Queues and streaming</h1>
-<p class="lead">A queue records which messages still need processing. Choose a work queue for a shared backlog or fanout for independent groups that each need a copy.</p>
-<p>A worker claims a message under a lease and acknowledges it after success. If the lease expires, the job can be delivered again. For an append-only log that readers can inspect without claiming work, use a <a href="{{page:collection-models}}#streams">stream</a>.</p>
+<h1>Queues</h1>
+<p class="lead">A queue tracks work through delivery. A worker claims a message for a limited time, performs the action and acknowledges success.</p>
+
+<h2 id="delivery">Choose who receives a message</h2>
+<p>Choose <code>WORK</code> when workers share a backlog. Choose <code>FANOUT</code> when each consumer group needs its own progress and replay position. Use a <a href="{{page:collections/streams}}">stream</a> for history you can inspect without taking a lease.</p>
+<p>If a lease expires before acknowledgement, another attempt can run. Make the action safe to repeat.</p>
+<aside data-note="info" title="Send a receipt"><p>Queue the order ID. A worker can use that ID to prevent duplicate emails if a delivery is retried.</p></aside>
+<pre><code class="language-sql">CREATE QUEUE receipts WORK;
+QUEUE GROUP CREATE receipts mailers;
+QUEUE PUSH receipts 'order-42';
+QUEUE READ receipts GROUP mailers CONSUMER w1 COUNT 1;</code></pre>
+
+<h3 class="text-body font-bold" id="priority">Prioritize a job or publish row changes</h3>
+<p><code>LPUSH</code> puts urgent work at the front. A table with <code>WITH EVENTS</code> publishes changes that a subscription can deliver to a queue.</p>
+<pre><code class="language-sql">QUEUE LPUSH receipts 'order-43';
+CREATE TABLE orders (id TEXT, state TEXT) WITH EVENTS;
+INSERT INTO orders (id, state) VALUES ('order-44', 'paid');</code></pre>
+
 <h2 id="work">Send a batch and acknowledge a job</h2>
 <p>A single push accepts 1 to 256 values in a batch. Each message has its own ID, so a worker can acknowledge the jobs that succeeded and leave the rest for retry.</p>
 <aside data-note="info" title="Share a refresh backlog"><p>Run this example on a fresh server. One worker can claim both jobs. Add a second worker to the same group to share future jobs.</p></aside>

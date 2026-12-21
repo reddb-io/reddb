@@ -14,7 +14,7 @@
   const shortcuts = [
     { id: 'guide/getting-started/', label: 'Getting started', keywords: ['quickstart'] },
     { id: 'guide/collection-models/', label: 'Collection models' },
-    { id: 'guide/queues/', label: 'Queues and streaming' },
+    { id: 'guide/queues/', label: 'Queues' },
     { id: 'reference/', label: 'Queries', keywords: ['SQL', 'RQL'] },
     { id: 'browser/', label: 'Browser playground', keywords: ['SQL editor'] },
     { id: 'lab/rest/', label: 'Local REST API' },

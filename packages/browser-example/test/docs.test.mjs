@@ -13,10 +13,13 @@ import { createDatabaseImage } from '../scripts/prepare-flight-sample.ts'
 import { migrateFlightModels } from '../src/flight-models.ts'
 import { populateFlights } from '../src/flight-directory.ts'
 import { flightDetailsQuery, flightLegs, flightQuery, flightResult } from '../src/docs-flights.ts'
-import { families } from '../../docs-site/catalog.mjs'
+import { collectionGroups, families } from '../../docs-site/catalog.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
 import { verifyCloudLogin } from './docs-cloud.mjs'
 
+const collectionRoot = 'guide/collection-models/'
+const collectionArticles = Object.values(collectionGroups).flat().filter(item => item.slug !== 'queues')
+  .map(item => collectionRoot + item.slug + '/')
 const root = process.env.REDDB_DOCS_TEST_DIR || fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
 let browser, server, url = process.env.REDDB_DOCS_TEST_URL
 before(async () => {
@@ -110,7 +113,7 @@ test('every indexed result resolves to a published documentation section', async
       }
       return { paths: [...paths.keys()].sort(), failures }
     }, url)
-    const expected = ['reference/transactions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
+    const expected = [...collectionArticles, 'reference/transactions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
       ...['collection-models', 'queues', 'drivers', 'postgresql', 'embedded', 'nano-esp32', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
     for (const [family, names] of Object.entries(families)) {
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
@@ -543,7 +546,7 @@ test('guides and the console describe current behavior without RedDB release num
   const { version } = JSON.parse(await readFile(new URL('../../browser/package.json', import.meta.url), 'utf8'))
   const page = await browser.newPage()
   try {
-    for (const path of ['', 'guide/getting-started/', 'guide/drivers/', 'guide/queues/', 'guide/collection-models/',
+    for (const path of [...collectionArticles, '', 'guide/getting-started/', 'guide/drivers/', 'guide/queues/', 'guide/collection-models/',
       'guide/server/', 'guide/cluster/', 'guide/serverless/', 'deployment/', 'types/overview/', 'reference/directed-path-edges/']) {
       await page.goto(url + path)
       // Allow loopback addresses such as 127.0.0.1 in commands.
@@ -587,21 +590,40 @@ test('editorial hints, citations and warnings are readable before JavaScript loa
   } finally { await page.close() }
 })
 
-test('collection definitions precede their examples without requiring JavaScript', async () => {
+test('collection articles keep advice in the main column before code without JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 375, height: 780 } })
   try {
-    await page.goto(url + 'guide/collection-models/')
-    const sections = ['records', 'documents', 'keys', 'streams', 'time', 'metrics', 'graph', 'maps', 'vectors', 'delivery']
-    for (const id of sections) {
-      const pair = page.locator('.reader-pair').filter({ has: page.locator('h2#' + id) })
-      const definition = pair.locator('.reader-prose')
-      const example = pair.locator('.reader-examples > [data-callout]')
-      assert.ok(await definition.locator('p').count(), id)
-      assert.equal(await definition.locator('pre, [data-callout]').count(), 0, id)
-      const text = await definition.boundingBox()
-      assert.ok((await example.boundingBox()).y >= text.y + text.height - 1, id)
+    for (const path of [collectionRoot, ...collectionArticles, 'guide/queues/']) {
+      await page.goto(url + path)
+      const article = page.locator('article')
+      assert.equal(await article.locator('h1').count(), 1, path)
+      assert.ok(await article.locator('h2').count() >= 2, path)
+      assert.equal(await article.locator('.reader-examples [data-callout]').count(), 0, path)
+      if (!path.endsWith('/airports/')) {
+        assert.ok(await article.locator('.reader-prose [data-callout]').count(), path)
+      }
+      for (const pair of await article.locator('.reader-pair:has(.reader-examples)').all()) {
+        const text = await pair.locator('.reader-prose').boundingBox()
+        assert.ok((await pair.locator('.reader-examples').boundingBox()).y >= text.y + text.height - 1, path)
+      }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), path)
     }
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  } finally { await page.close() }
+})
+
+test('old collection bookmarks open the matching articles and preserve the query string', async () => {
+  const page = await browser.newPage()
+  try {
+    for (const [id, target] of [
+      ['graph', 'graphs/'], ['chunks', 'api-metrics/#chunks'], ['catalog', 'catalog/'],
+      ['browser-examples', 'airports/'], ['airport-graph', 'airports/#airport-graph'],
+    ]) {
+      await page.goto(url + collectionRoot + '?from=docs#' + id, { waitUntil: 'commit' })
+      const destination = new URL(target, url + collectionRoot)
+      destination.search = '?from=docs'
+      await page.waitForURL(destination.href)
+      if (destination.hash) await page.locator('article h2:target').waitFor()
+    }
   } finally { await page.close() }
 })
 
@@ -609,26 +631,25 @@ test('collection tour and type index lead to the corresponding examples', async 
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {
     await page.goto(url + 'guide/collection-models/')
-    const tour = page.getByRole('region', { name: 'Choose a collection model' })
+    const tour = page.locator('.reader-prose').getByRole('region', { name: 'Choose a collection model' })
     const next = tour.getByRole('button', { name: 'Next slide' })
     await tour.getByRole('link', { name: 'Explore Table', exact: true }).waitFor()
     const seen = new Set()
     const glyphs = new Set()
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 8; i++) {
       const link = tour.getByRole('link')
-      seen.add(await link.innerText())
+      seen.add(await link.evaluate(a => a.href))
       glyphs.add(await tour.locator('[role=group] svg').first().innerHTML())
-      const href = await link.getAttribute('href')
-      assert.equal(await page.locator(href).count(), 1, href)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       await next.press('Enter')
     }
-    assert.equal(seen.size, 16)
-    assert.ok(seen.has('Explore Stream'))
-    assert.equal(glyphs.size, 16)
+    assert.equal(seen.size, 8)
+    const models = page.locator('#sidebar').getByRole('list', { name: 'Choose a model', includeHidden: true })
+    assert.deepEqual(seen, new Set(await models.locator('a').evaluateAll(links => links.map(a => a.href))))
+    assert.equal(glyphs.size, 8)
     await tour.getByRole('button', { name: 'Previous slide' }).click()
-    await tour.getByRole('link', { name: 'Explore Blob Cache' }).click()
-    await page.waitForURL(url + 'guide/collection-models/#cache')
+    await tour.getByRole('link', { name: 'Explore Queue' }).click()
+    await page.waitForURL(url + 'guide/queues/')
     await page.goto(url + 'types/')
     const index = page.locator('.type-index')
     assert.equal(await index.locator('h3').count(), 4)
@@ -706,7 +727,7 @@ test('multi-statement type examples work in an empty scratch database', async ()
 
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-  const paths = ['', 'lab/', 'guide/getting-started/', 'guide/collection-models/', 'types/', 'types/flight-fares/', 'algorithms/']
+  const paths = ['', 'lab/', 'guide/getting-started/', 'guide/collection-models/airports/', 'types/', 'types/flight-fares/', 'algorithms/']
   for (const [family, slugs] of Object.entries(families)) {
     for (const slug of slugs) paths.push((family === 'types' ? '' : 'algorithms/') + family + '/' + slug + '/')
   }
@@ -755,7 +776,7 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
   try {
     await page.goto(url + 'types/#airport-tables', { waitUntil: 'commit' })
-    await page.waitForURL(url + 'guide/collection-models/#airport-tables')
+    await page.waitForURL(url + 'guide/collection-models/airports/#airport-tables')
     await run('airport')
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'Lisbon', 'Lisbon Humberto Delgado Airport'])
@@ -787,7 +808,7 @@ test('four airport records, arrival guides and three route presets use the local
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
   const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
   try {
-    await page.goto(url + 'guide/collection-models/#orlando-sao-paulo-rio-london')
+    await page.goto(url + 'guide/collection-models/airports/#orlando-sao-paulo-rio-london')
     await run('tripAirports')
     await finished(page)
     assert.deepEqual((await cells(page)).filter((_, i) => i % 3 === 0), ['GIG', 'GRU', 'LHR', 'MCO'])
@@ -1457,7 +1478,7 @@ test('a missing remembered file requires confirmation, retries a failed download
 test('canceling setup from a stored example leaves the database and the query history empty', async () => {
   const page = await browser.newPage()
   try {
-    await page.goto(url + 'guide/collection-models/')
+    await page.goto(url + 'guide/collection-models/airports/')
     const run = page.locator('[data-example=airport] [data-run]')
     await run.click()
     await page.getByRole('button', { name: 'Create local database' }).waitFor()
@@ -1589,18 +1610,20 @@ test('the expanded directory extends an existing flight database while preservin
 test('SQL is highlighted in the static guides, reference and runnable examples', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
-    await page.goto(url + 'guide/collection-models/')
     const sql = page.locator('article pre code.language-sql')
-    assert.ok(await sql.count() > 0)
-    for (const block of await sql.all()) assert.ok(await block.locator('.sql-keyword').count() > 0)
+    for (const path of [...collectionArticles, 'guide/queues/']) {
+      await page.goto(url + path)
+      for (const block of await sql.all()) assert.ok(await block.locator('.sql-keyword').count() > 0, path)
+      assert.equal(await page.locator('article pre code:not(.language-sql) [class^="sql-"]').count(), 0, path)
+    }
+    await page.goto(url + collectionRoot + 'graphs/')
     const graph = sql.filter({ hasText: 'CREATE GRAPH' })
     const colors = []
-    for (const [kind, value] of [['keyword', 'GRAPH'], ['string', "'LIS'"], ['number', '16000']]) {
+    for (const [kind, value] of [['keyword', 'GRAPH'], ['string', "'app'"], ['number', '12']]) {
       const span = graph.locator('.sql-' + kind).filter({ hasText: new RegExp('^' + value + '$') }).first()
       colors.push(await span.evaluate(el => getComputedStyle(el).color))
     }
     assert.equal(new Set(colors).size, 3)
-    assert.equal(await page.locator('article pre code:not(.language-sql) [class^="sql-"]').count(), 0)
     await page.goto(url + 'types/geo/')
     assert.ok(await page.locator('article .reader-examples > pre code.language-sql .sql-keyword').count() > 0)
     assert.ok(await page.locator('figure[data-example] code .sql-keyword').count() > 0)
@@ -1940,11 +1963,21 @@ test('native sidebar groups the current page and the links within a guide', asyn
     await menu.waitFor()
     const lists = menu.getByRole('list')
     assert.deepEqual(await lists.evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))),
-      ['Collections', 'Choose a model'])
+      ['Collections', 'Choose a model', 'Guides', 'Reference', 'Examples'])
     assert.equal(await menu.locator('[aria-current="page"]').count(), 1)
     assert.equal(await menu.locator('h3').count(), 0)
-    await lists.last().locator('a[href="#graph"]').click()
-    await page.waitForURL(url + 'guide/collection-models/#graph')
+    const models = menu.getByRole('list', { name: 'Choose a model' })
+    assert.deepEqual(await models.locator('a').allInnerTexts(),
+      ['Tables', 'Documents', 'Key–value', 'Time series', 'Streams', 'Queues', 'Graphs', 'Vectors'])
+    await models.getByRole('link', { name: 'Graphs' }).click()
+    await page.waitForURL(url + collectionRoot + 'graphs/')
+    await menu.waitFor()
+    assert.equal(await menu.locator('[aria-current="page"]').innerText(), 'Graphs')
+    assert.equal(await menu.getByRole('list', { name: 'Reference' }).getByText('Inspect the catalog').count(), 1)
+    await menu.getByRole('list', { name: 'Examples' }).getByText('Airport examples').click()
+    await page.waitForURL(url + collectionRoot + 'airports/')
+    await menu.waitFor()
+    assert.equal(await menu.locator('[aria-current="page"]').innerText(), 'Airport examples')
     await page.goto(url + 'types/network/')
     await menu.waitFor()
     assert.equal(await lists.count(), 5)
@@ -2032,7 +2065,7 @@ test('the native rail fills its reader column down to the console and scrolls on
     assert.ok(last.y >= nav.y && last.y + last.height <= nav.y + nav.height)
     await page.getByRole('button', { name: 'Hide contents' }).click()
     assert.equal((await page.locator('main').boundingBox()).x, nav.x + nav.width)
-    await page.locator('#cache').scrollIntoViewIfNeeded()
+    await page.locator('#practice').scrollIntoViewIfNeeded()
     assert.deepEqual(await rail.boundingBox(), nav)
   } finally { await page.close() }
 })
@@ -2110,12 +2143,15 @@ test('the contents of each article stay in the example column while scrolling', 
 test('the reader keeps graph SQL beside its contract and returns it to reading order on mobile', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
-    await page.goto(url + 'guide/collection-models/#graph')
+    await page.goto(url + 'guide/collection-models/graphs/')
     const rail = page.locator('[data-sidebar-rail]')
     const sections = ['Introduction', 'Collections', 'Types', 'Queries', 'Engine', 'Drivers', 'Deployment', 'Lab']
     assert.deepEqual(await rail.locator('[data-sidebar-rail-label]').allTextContents(), sections)
     assert.equal(await rail.locator('[data-sidebar-rail-item] svg').count(), sections.length)
-    const pair = page.locator('.reader-pair').filter({ has: page.locator('#graph') })
+    const pair = page.locator('.reader-pair').filter({ has: page.locator('#relationships') })
+    const sizes = await page.locator('article').evaluate(article =>
+      ['h1', 'h2', 'h3'].map(tag => parseFloat(getComputedStyle(article.querySelector(tag)).fontSize)))
+    assert.ok(sizes[0] > sizes[1] && sizes[1] > sizes[2], sizes.join(', '))
     const prose = pair.locator('.reader-prose'), example = pair.locator('.reader-examples')
     assert.match(await example.textContent(), /CREATE GRAPH routes/)
     const left = await prose.boundingBox(), right = await example.boundingBox()
@@ -2124,6 +2160,7 @@ test('the reader keeps graph SQL beside its contract and returns it to reading o
     const drawer = page.getByRole('dialog', { name: 'Data explorer' })
     await drawer.waitFor()
     assert.equal(await example.isVisible(), false)
+    assert.equal(await prose.locator('[data-callout]').isVisible(), true)
     await drawer.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
     assert.ok(Math.abs((await drawer.boundingBox()).x - right.x) < 2)
     await closeExplorer(page)
@@ -2192,7 +2229,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   assert.ok(await page.locator('.tools-form [data-token-kind=keyword]').count() > 0)
 
   const other = await context.newPage()
-  await other.goto(url + 'guide/collection-models/')
+  await other.goto(url + 'guide/collection-models/airports/')
   await other.locator('[data-example=airport] [data-run]').click()
   await finished(other)
   assert.ok((await cells(other)).includes('Lisbon'))

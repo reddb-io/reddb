@@ -19,6 +19,34 @@ export const sections = [
   { id: 'lab', label: 'Lab', entry: 'lab',
     description: 'Change flight routes and fares, then inspect the results in your browser.', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
 ]
+
+// Collection navigation is editorial. A heading within an article never becomes a model.
+// The first old fragment opens the article, the others still point to sections in it.
+export const collectionGroups = {
+  'Choose a model': [
+    { slug: 'tables', title: 'Tables', summary: 'Model shared fields, keys and joins.', moved: ['records'] },
+    { slug: 'documents', title: 'Documents', summary: 'Store nested JSON and read individual fields.', moved: ['documents'] },
+    { slug: 'key-value', title: 'Key–value', summary: 'Look up a value by key and choose config or vault for settings and secrets.', moved: ['keys', 'settings'] },
+    { slug: 'time-series', title: 'Time series', summary: 'Record and compare measurements over time.', moved: ['time'] },
+    { slug: 'streams', title: 'Streams', summary: 'Store application logs and replay retained events.', moved: ['streams'] },
+    { slug: 'queues', title: 'Queues', summary: 'Share jobs among workers and replay messages by consumer group.', moved: ['delivery'] },
+    { slug: 'graphs', title: 'Graphs', summary: 'Trace relationships and choose a graph algorithm.', moved: ['graph', 'graph-algorithms'] },
+    { slug: 'vectors', title: 'Vectors', summary: 'Rank embeddings and check retrieval quality.', moved: ['vectors'] },
+  ],
+  Guides: [
+    { slug: 'api-metrics', title: 'API metrics', summary: 'Choose counters, gauges and histograms and understand shard placement.', moved: ['metrics', 'chunks'] },
+    { slug: 'maps', title: 'Maps and spatial search', summary: 'Search geographic points by distance or area.', moved: ['maps'] },
+  ],
+  Reference: [
+    { slug: 'catalog', title: 'Inspect the catalog', summary: 'Read collection models, profiles and traits in red.collections.', moved: ['catalog', 'expiration'] },
+    { slug: 'sketches', title: 'Statistical sketches', summary: 'Estimate counts and percentiles and test membership.', moved: ['estimates'] },
+    { slug: 'blob-cache', title: 'Blob Cache', summary: 'Reuse responses that can be regenerated from a collection.', moved: ['cache'] },
+  ],
+  Examples: [
+    { slug: 'airports', title: 'Airport examples', summary: 'Run table, document and graph queries in your browser.', moved: ['browser-examples', 'airport-tables', 'airport-documents', 'airport-graph', 'orlando-sao-paulo-rio-london'] },
+  ],
+}
+
 // Only the reader-facing reference families below are published from the archive.
 export const typeGroups = {
   'Choosing a type': ['overview', 'validation'],

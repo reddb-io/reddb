@@ -1,0 +1,15 @@
+<h1>Time series</h1>
+<p class="lead">A time series records successive measurements of the same quantity. Use it to find peaks, follow trends or compare time windows.</p>
+
+<h2 id="observations">Define the measurement</h2>
+<p>Give the metric one unit and a stable name. Use tags to distinguish sources. Each observation adds a value and a timestamp, preserving earlier readings for comparison.</p>
+<aside data-note="info" title="Sensor readings"><p>Record one sample per observation. The tag identifies the sensor and the timestamp is Unix time in nanoseconds.</p></aside>
+<pre><code class="language-sql">CREATE TIMESERIES readings;
+INSERT INTO readings (metric, value, tags, timestamp)
+VALUES ('temperature_c', 18, {"sensor":"s1"}, 1704067200000000000);
+SELECT timestamp, value FROM readings
+WHERE metric = 'temperature_c' ORDER BY timestamp;</code></pre>
+
+<h2 id="operational-data">Choose what to record</h2>
+<p>Use the <a href="{{page:collections/api-metrics}}">metrics profile</a> for Prometheus samples and service dashboards. For a timestamped row with several fields and explicit time partitions, consider a <a href="{{page:collections/api-metrics}}#chunks">hypertable</a>.</p>
+<p>If you need the message or trace ID behind an individual failure, keep that event in a <a href="{{page:collections/streams}}">stream</a>.</p>
