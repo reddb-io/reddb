@@ -496,13 +496,264 @@ fn is_fast_value_delim(b: u8) -> bool {
     b.is_ascii_whitespace() || b == b',' || b == b')'
 }
 
-/// Single-pass zero-AST parser for pure literal relational SQL inserts:
+/// Find the next byte index `>= start` containing either `b'\''` or `b'\\'`,
+/// scanning 8 bytes per iteration via SWAR in 100% safe Rust.
+///
+/// Uses little-endian word loads (`u64::from_le_bytes`) so byte `pos + 0` is
+/// always the least-significant lane on every architecture and borrow
+/// propagation can never create a false positive before the first matching byte.
+#[inline]
+fn find_quote_or_backslash_swar(bytes: &[u8], start: usize) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const QUOTE_MASK: u64 = u64::from_le_bytes([b'\''; 8]);
+    const BACKSLASH_MASK: u64 = u64::from_le_bytes([b'\\'; 8]);
+
+    let mut pos = start;
+    let len = bytes.len();
+    while pos + 8 <= len {
+        let word = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+        let xq = word ^ QUOTE_MASK;
+        let has_q = xq.wrapping_sub(LO) & !xq & HI;
+        let xb = word ^ BACKSLASH_MASK;
+        let has_b = xb.wrapping_sub(LO) & !xb & HI;
+        let mask = has_q | has_b;
+        if mask != 0 {
+            return Some(pos + ((mask.trailing_zeros() >> 3) as usize));
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'\'' || b == b'\\' {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FastLiteralBatchInsert {
+    pub(super) table: String,
+    pub(super) columns: Vec<String>,
+    pub(super) rows: Vec<Vec<Value>>,
+}
+
+thread_local! {
+    static PREPARSED_FAST_LITERAL_BATCH_INSERT: std::cell::RefCell<
+        Option<(usize, usize, FastLiteralBatchInsert)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_B114A_PREPARSED_BATCH_INSERT_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static TEST_B114A_REPARSE_BATCH_INSERT_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_b114a_batch_insert_counters() {
+    TEST_B114A_PREPARSED_BATCH_INSERT_HITS.with(|c| c.set(0));
+    TEST_B114A_REPARSE_BATCH_INSERT_HITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn b114a_batch_insert_counters() -> (usize, usize) {
+    (
+        TEST_B114A_PREPARSED_BATCH_INSERT_HITS.with(|c| c.get()),
+        TEST_B114A_REPARSE_BATCH_INSERT_HITS.with(|c| c.get()),
+    )
+}
+
+/// RAII thread-local handoff carrying a single-pass parsed
+/// [`FastLiteralBatchInsert`] from `QueryRequestExecutor::bind` into
+/// `RedDBRuntime::try_fast_literal_batch_insert` without double-parsing.
+pub(super) struct PreparsedFastBatchInsertGuard {
+    prev: Option<(usize, usize, FastLiteralBatchInsert)>,
+}
+
+impl PreparsedFastBatchInsertGuard {
+    #[inline]
+    pub(super) fn install(sql: &str, parsed: FastLiteralBatchInsert) -> Self {
+        let prev = PREPARSED_FAST_LITERAL_BATCH_INSERT.with(|slot| {
+            slot.borrow_mut()
+                .replace((sql.as_ptr() as usize, sql.len(), parsed))
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for PreparsedFastBatchInsertGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        PREPARSED_FAST_LITERAL_BATCH_INSERT.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+#[inline]
+fn take_preparsed_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatchInsert> {
+    let key = (sql.as_ptr() as usize, sql.len());
+    PREPARSED_FAST_LITERAL_BATCH_INSERT.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow
+            .as_ref()
+            .is_some_and(|(ptr, len, _)| *ptr == key.0 && *len == key.1)
+        {
+            borrow.take().map(|(_, _, parsed)| parsed)
+        } else {
+            None
+        }
+    })
+}
+
+trait FastBatchInsertSink {
+    type Output;
+    fn set_table(&mut self, table: &str);
+    fn push_column(&mut self, col: &str);
+    fn reserve_rows(&mut self, est_rows: usize);
+    fn begin_row(&mut self, col_count: usize);
+    fn push_str_slice(&mut self, s: &str);
+    fn push_owned_string(&mut self, s: String);
+    fn push_i64(&mut self, n: i64);
+    fn push_f64(&mut self, f: f64);
+    fn push_null(&mut self);
+    fn push_bool(&mut self, b: bool);
+    fn end_row(&mut self);
+    fn collect_values(&self) -> bool;
+    fn finish(self) -> Self::Output;
+}
+
+struct CollectBatchInsertSink {
+    table: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+    current_row: Vec<Value>,
+}
+
+impl CollectBatchInsertSink {
+    fn new() -> Self {
+        Self {
+            table: String::new(),
+            columns: Vec::with_capacity(8),
+            rows: Vec::new(),
+            current_row: Vec::new(),
+        }
+    }
+}
+
+impl FastBatchInsertSink for CollectBatchInsertSink {
+    type Output = FastLiteralBatchInsert;
+
+    #[inline]
+    fn set_table(&mut self, table: &str) {
+        self.table = table.to_string();
+    }
+    #[inline]
+    fn push_column(&mut self, col: &str) {
+        self.columns.push(col.to_string());
+    }
+    #[inline]
+    fn reserve_rows(&mut self, est_rows: usize) {
+        self.rows.reserve(est_rows);
+    }
+    #[inline]
+    fn begin_row(&mut self, col_count: usize) {
+        self.current_row = Vec::with_capacity(col_count);
+    }
+    #[inline]
+    fn push_str_slice(&mut self, s: &str) {
+        self.current_row.push(Value::text(s));
+    }
+    #[inline]
+    fn push_owned_string(&mut self, s: String) {
+        self.current_row.push(Value::text(s));
+    }
+    #[inline]
+    fn push_i64(&mut self, n: i64) {
+        self.current_row.push(Value::Integer(n));
+    }
+    #[inline]
+    fn push_f64(&mut self, f: f64) {
+        self.current_row.push(Value::Float(f));
+    }
+    #[inline]
+    fn push_null(&mut self) {
+        self.current_row.push(Value::Null);
+    }
+    #[inline]
+    fn push_bool(&mut self, b: bool) {
+        self.current_row.push(Value::Boolean(b));
+    }
+    #[inline]
+    fn end_row(&mut self) {
+        let row = std::mem::take(&mut self.current_row);
+        self.rows.push(row);
+    }
+    #[inline]
+    fn collect_values(&self) -> bool {
+        true
+    }
+    #[inline]
+    fn finish(self) -> Self::Output {
+        FastLiteralBatchInsert {
+            table: self.table,
+            columns: self.columns,
+            rows: self.rows,
+        }
+    }
+}
+
+struct ValidateBatchInsertSink;
+
+impl FastBatchInsertSink for ValidateBatchInsertSink {
+    type Output = ();
+
+    #[inline]
+    fn set_table(&mut self, _table: &str) {}
+    #[inline]
+    fn push_column(&mut self, _col: &str) {}
+    #[inline]
+    fn reserve_rows(&mut self, _est_rows: usize) {}
+    #[inline]
+    fn begin_row(&mut self, _col_count: usize) {}
+    #[inline]
+    fn push_str_slice(&mut self, _s: &str) {}
+    #[inline]
+    fn push_owned_string(&mut self, _s: String) {}
+    #[inline]
+    fn push_i64(&mut self, _n: i64) {}
+    #[inline]
+    fn push_f64(&mut self, _f: f64) {}
+    #[inline]
+    fn push_null(&mut self) {}
+    #[inline]
+    fn push_bool(&mut self, _b: bool) {}
+    #[inline]
+    fn end_row(&mut self) {}
+    #[inline]
+    fn collect_values(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn finish(self) {}
+}
+
+/// Shared single-pass zero-AST scanner for pure literal relational SQL inserts:
 /// `INSERT INTO <table> (<c1>, ..., <ck>) VALUES (<lit>, ...), (<lit>, ...)[;]`.
 ///
 /// Returns `None` on any non-literal token, expression, parameter, comment,
 /// backslash escape, trailing clause (`ON CONFLICT`, `RETURNING`, `WITH`,
 /// `SUPPRESS`), or malformed input so the full RQL parser handles it.
-fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Vec<Vec<Value>>)> {
+fn scan_fast_literal_batch_insert<S: FastBatchInsertSink>(
+    sql: &str,
+    mut sink: S,
+) -> Option<S::Output> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -544,7 +795,7 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
         return None;
     }
     skip_ws(&mut pos);
-    let table = consume_ident(&mut pos)?.to_string();
+    sink.set_table(consume_ident(&mut pos)?);
 
     skip_ws(&mut pos);
     if pos >= len || bytes[pos] != b'(' {
@@ -552,10 +803,11 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
     }
     pos += 1;
 
-    let mut columns = Vec::with_capacity(8);
+    let mut col_count = 0usize;
     loop {
         skip_ws(&mut pos);
-        columns.push(consume_ident(&mut pos)?.to_string());
+        sink.push_column(consume_ident(&mut pos)?);
+        col_count += 1;
         skip_ws(&mut pos);
         if pos >= len {
             return None;
@@ -571,7 +823,7 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
             _ => return None,
         }
     }
-    if columns.is_empty() {
+    if col_count == 0 {
         return None;
     }
 
@@ -581,62 +833,57 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
     }
     skip_ws(&mut pos);
 
-    let col_count = columns.len();
     let est_rows =
         ((len.saturating_sub(pos)) / (col_count.saturating_mul(6).max(8))).clamp(1, 1024);
-    let mut rows = Vec::with_capacity(est_rows);
+    sink.reserve_rows(est_rows);
+    let mut row_count = 0usize;
 
     loop {
         if pos >= len || bytes[pos] != b'(' {
             return None;
         }
         pos += 1;
-        let mut row = Vec::with_capacity(col_count);
+        sink.begin_row(col_count);
         for col_idx in 0..col_count {
             skip_ws(&mut pos);
             if pos >= len {
                 return None;
             }
-            let val = match bytes[pos] {
+            match bytes[pos] {
                 b'\'' => {
                     pos += 1;
-                    let str_start = pos;
+                    let mut seg_start = pos;
                     let mut escaped: Option<String> = None;
+                    let collect = sink.collect_values();
                     loop {
-                        if pos >= len {
-                            return None;
-                        }
-                        let b = bytes[pos];
-                        if b == b'\\' {
+                        let hit = find_quote_or_backslash_swar(bytes, pos)?;
+                        if bytes[hit] == b'\\' {
                             // Defer backslash escapes to the full RQL lexer.
                             return None;
                         }
-                        if b == b'\'' {
-                            if pos + 1 < len && bytes[pos + 1] == b'\'' {
+                        if hit + 1 < len && bytes[hit + 1] == b'\'' {
+                            if collect {
                                 let buf = escaped.get_or_insert_with(|| {
-                                    let mut s = String::with_capacity(pos - str_start + 16);
-                                    s.push_str(&sql[str_start..pos]);
-                                    s
+                                    String::with_capacity((hit - seg_start).saturating_add(16))
                                 });
+                                buf.push_str(&sql[seg_start..hit]);
                                 buf.push('\'');
-                                pos += 2;
-                                continue;
                             }
-                            let text = match escaped {
-                                Some(buf) => Value::text(buf),
-                                None => Value::text(&sql[str_start..pos]),
-                            };
-                            pos += 1;
-                            break text;
+                            pos = hit + 2;
+                            seg_start = pos;
+                            continue;
                         }
-                        if let Some(ref mut buf) = escaped {
-                            // Copy next UTF-8 char when already building an unescaped buffer.
-                            let ch = sql[pos..].chars().next()?;
-                            buf.push(ch);
-                            pos += ch.len_utf8();
-                        } else {
-                            pos += 1;
+                        pos = hit + 1;
+                        if collect {
+                            match escaped {
+                                Some(mut buf) => {
+                                    buf.push_str(&sql[seg_start..hit]);
+                                    sink.push_owned_string(buf);
+                                }
+                                None => sink.push_str_slice(&sql[seg_start..hit]),
+                            }
                         }
+                        break;
                     }
                 }
                 b'0'..=b'9' | b'-' | b'+' => {
@@ -683,10 +930,10 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
                         if !f.is_finite() {
                             return None;
                         }
-                        Value::Float(f)
+                        sink.push_f64(f);
                     } else {
                         let n: i64 = slice.parse().ok()?;
-                        Value::Integer(n)
+                        sink.push_i64(n);
                     }
                 }
                 b'N' | b'n' => {
@@ -695,7 +942,7 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
                         && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4]))
                     {
                         pos += 4;
-                        Value::Null
+                        sink.push_null();
                     } else {
                         return None;
                     }
@@ -706,7 +953,7 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
                         && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4]))
                     {
                         pos += 4;
-                        Value::Boolean(true)
+                        sink.push_bool(true);
                     } else {
                         return None;
                     }
@@ -717,14 +964,13 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
                         && (pos + 5 == len || is_fast_value_delim(bytes[pos + 5]))
                     {
                         pos += 5;
-                        Value::Boolean(false)
+                        sink.push_bool(false);
                     } else {
                         return None;
                     }
                 }
                 _ => return None,
-            };
-            row.push(val);
+            }
             skip_ws(&mut pos);
             if pos >= len {
                 return None;
@@ -741,7 +987,8 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
                 pos += 1;
             }
         }
-        rows.push(row);
+        sink.end_row();
+        row_count += 1;
         skip_ws(&mut pos);
         if pos < len && bytes[pos] == b',' {
             pos += 1;
@@ -751,7 +998,7 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
         break;
     }
 
-    if rows.is_empty() {
+    if row_count == 0 {
         return None;
     }
     if pos < len && bytes[pos] == b';' {
@@ -761,7 +1008,22 @@ fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Ve
     if pos != len {
         return None;
     }
-    Some((table, columns, rows))
+    Some(sink.finish())
+}
+
+pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBatchInsert> {
+    scan_fast_literal_batch_insert(sql, CollectBatchInsertSink::new())
+}
+
+/// Zero-allocation syntax recognizer matching [`parse_fast_literal_batch_insert`]
+/// identically, used to classify strict batch `INSERT` statements without
+/// invoking `parse_multi` or allocating row buffers.
+pub(super) fn is_strict_fast_literal_batch_insert(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.len() < 24 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
+        return false;
+    }
+    scan_fast_literal_batch_insert(trimmed, ValidateBatchInsertSink).is_some()
 }
 
 fn coerce_range_param<'a>(
@@ -5072,6 +5334,30 @@ impl RedDBRuntime {
     /// cloning on multi-row literal batches (e.g. 100-row batch INSERTs),
     /// routing straight onto `create_rows_batch_columnar_count` while enforcing
     /// identical write-gate, collection-contract, uniqueness, secondary-index,
+    /// Cheap context check mirroring [`try_fast_literal_batch_insert`], used by
+    /// `QueryRequestExecutor::bind` to avoid speculatively parsing row values
+    /// when a transaction, IAM, tenant, audit, or cluster context will defer
+    /// execution to the full planner.
+    #[inline]
+    pub(super) fn can_preparse_fast_literal_batch_insert(&self) -> bool {
+        if !self.fast_point_lookup_context_eligible()
+            || super::execution_context::VisitorInsert::active()
+        {
+            return false;
+        }
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
+            return false;
+        }
+        true
+    }
+
     /// CDC, and WAL invariants. Any non-literal expression, backslash escape,
     /// subset column list, `ON CONFLICT`, `RETURNING`, or special table trait
     /// falls back cleanly (`None`) to the full RQL parser.
@@ -5083,19 +5369,7 @@ impl RedDBRuntime {
         if trimmed.len() < 24 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible()
-            || super::execution_context::VisitorInsert::active()
-        {
-            return None;
-        }
-        #[cfg(test)]
-        if self.index_store_ref().mutation_hook.lock().is_some() {
-            return None;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        if !self.can_preparse_fast_literal_batch_insert() {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
@@ -5104,7 +5378,22 @@ impl RedDBRuntime {
             )));
         }
 
-        let (table, columns, rows) = parse_fast_literal_batch_insert(trimmed)?;
+        let FastLiteralBatchInsert {
+            table,
+            columns,
+            rows,
+        } = match take_preparsed_fast_literal_batch_insert(query) {
+            Some(parsed) => {
+                #[cfg(test)]
+                TEST_B114A_PREPARSED_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
+                parsed
+            }
+            None => {
+                #[cfg(test)]
+                TEST_B114A_REPARSE_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
+                parse_fast_literal_batch_insert(trimmed)?
+            }
+        };
         if super::red_schema::is_virtual_table(&table)
             || super::is_system_schema_name(&table)
             || columns
@@ -9890,5 +10179,152 @@ mod tests {
             Some(&Value::text("bob@example.com")),
             "anonymous caller must receive masked PII value"
         );
+    }
+
+    #[test]
+    fn b114a_swar_literal_scan_matches_reference_across_720_cases() {
+        fn ref_find_quote_or_backslash(bytes: &[u8], start: usize) -> Option<usize> {
+            bytes[start..]
+                .iter()
+                .position(|&b| b == b'\'' || b == b'\\')
+                .map(|off| start + off)
+        }
+
+        // Exhaustive SWAR index parity across lengths 0..=40 and every alignment 0..8.
+        let mut swar_cases = 0usize;
+        for len in 0..=40usize {
+            for target_pos in 0..=len {
+                for target_byte in [b'\'', b'\\'] {
+                    let mut buf = vec![b'a'; len];
+                    if target_pos < len {
+                        buf[target_pos] = target_byte;
+                    }
+                    // Also place a second marker later to verify lowest-index tie breaking.
+                    if target_pos + 3 < len {
+                        buf[target_pos + 3] = if target_byte == b'\'' { b'\\' } else { b'\'' };
+                    }
+                    for start in 0..=len.min(9) {
+                        assert_eq!(
+                            find_quote_or_backslash_swar(&buf, start),
+                            ref_find_quote_or_backslash(&buf, start),
+                            "SWAR mismatch len={len} target_pos={target_pos} start={start}"
+                        );
+                        swar_cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(swar_cases > 720);
+
+        // End-to-end SQL parser parity across 720+ literal combinations:
+        // ASCII, multi-byte UTF-8 (2/3/4-byte), escaped `''` at every alignment,
+        // 8 KiB payloads, backslash rejections, and unterminated strings.
+        let mut parse_cases = 0usize;
+        let prefixes = [
+            "",
+            "x",
+            "xy",
+            "xyz",
+            "abcd",
+            "abcde",
+            "abcdef",
+            "abcdefg",
+            "abcdefgh",
+            "café",
+            "東京タワー",
+            "🚀✨🔥",
+        ];
+        let middles = [
+            "",
+            "''",
+            "''''",
+            "a''b",
+            "café''東京''🚀",
+            "plain_payload_0123456789",
+            "''''''",
+            "o''clock",
+        ];
+        let suffixes = ["", "z", "é", "中", "🎉", "tail12345678"];
+        for p in prefixes {
+            for m in middles {
+                for s in suffixes {
+                    let raw_lit = format!("{p}{m}{s}");
+                    let expected_text = raw_lit.replace("''", "'");
+                    let sql = format!(
+                        "INSERT INTO items (id, body, score, ok, opt) VALUES (42, '{raw_lit}', 3.5, TRUE, NULL), (-7, '{raw_lit}', -1.25e2, FALSE, NULL)"
+                    );
+                    assert!(
+                        is_strict_fast_literal_batch_insert(&sql),
+                        "expected strict accept for: {raw_lit}"
+                    );
+                    let parsed = parse_fast_literal_batch_insert(&sql)
+                        .unwrap_or_else(|| panic!("expected parse for: {raw_lit}"));
+                    assert_eq!(parsed.table, "items");
+                    assert_eq!(parsed.columns, vec!["id", "body", "score", "ok", "opt"]);
+                    assert_eq!(parsed.rows.len(), 2);
+                    assert_eq!(parsed.rows[0][0], Value::Integer(42));
+                    assert_eq!(parsed.rows[0][1], Value::text(expected_text.as_str()));
+                    assert_eq!(parsed.rows[0][2], Value::Float(3.5));
+                    assert_eq!(parsed.rows[0][3], Value::Boolean(true));
+                    assert_eq!(parsed.rows[0][4], Value::Null);
+                    assert_eq!(parsed.rows[1][0], Value::Integer(-7));
+                    assert_eq!(parsed.rows[1][1], Value::text(expected_text.as_str()));
+                    assert_eq!(parsed.rows[1][2], Value::Float(-125.0));
+                    assert_eq!(parsed.rows[1][3], Value::Boolean(false));
+                    assert_eq!(parsed.rows[1][4], Value::Null);
+                    parse_cases += 1;
+                }
+            }
+        }
+        assert!(parse_cases >= 576);
+
+        // 8 KiB payloads with quotes & UTF-8 at arbitrary offsets.
+        for offset in [0usize, 1, 7, 8, 9, 4095, 4096, 8184, 8191] {
+            let mut body = "a".repeat(8192);
+            body.insert_str(offset, "''🚀東京''");
+            let expected = body.replace("''", "'");
+            let sql = format!("INSERT INTO big (id, payload) VALUES (1, '{body}')");
+            assert!(is_strict_fast_literal_batch_insert(&sql));
+            let parsed = parse_fast_literal_batch_insert(&sql).expect("8 KiB parse");
+            assert_eq!(parsed.rows[0][1], Value::text(expected));
+            parse_cases += 1;
+        }
+
+        // Backslash escapes at every alignment (0..=24 + tail) MUST decline cleanly.
+        for pad in 0..=24usize {
+            for prefix_quote in [false, true] {
+                let lead = "q".repeat(pad);
+                let mid = if prefix_quote { "''" } else { "" };
+                let sql = format!("INSERT INTO esc (id, body) VALUES (1, '{lead}{mid}\\n_tail')");
+                assert!(
+                    !is_strict_fast_literal_batch_insert(&sql),
+                    "backslash must decline at pad={pad} prefix_quote={prefix_quote}"
+                );
+                assert!(parse_fast_literal_batch_insert(&sql).is_none());
+                parse_cases += 1;
+            }
+        }
+
+        // Unterminated strings, expressions, params, trailing clauses, multi-statements MUST decline.
+        for bad in [
+            "INSERT INTO t (id, s) VALUES (1, 'unterminated)",
+            "INSERT INTO t (id, s) VALUES (1, 'ok''still_open)",
+            "INSERT INTO t (id, s) VALUES (1, $1)",
+            "INSERT INTO t (id, s) VALUES (1 + 2, 'ok')",
+            "INSERT INTO t (id, s) VALUES (1, 'ok') RETURNING *",
+            "INSERT INTO t (id, s) VALUES (1, 'ok') ON CONFLICT DO NOTHING",
+            "INSERT INTO t (id, s) VALUES (1, 'ok'); DROP TABLE t",
+            "INSERT INTO t (id, s) VALUES (1, 'ok') -- comment",
+            "INSERT INTO t (id, s) VALUES (1, 'ok') /* comment */",
+            "INSERT INTO t (id, s) VALUES (999999999999999999999999, 'ok')",
+        ] {
+            assert!(
+                !is_strict_fast_literal_batch_insert(bad),
+                "must decline: {bad}"
+            );
+            assert!(parse_fast_literal_batch_insert(bad).is_none());
+            parse_cases += 1;
+        }
+        assert!(parse_cases >= 640);
     }
 }

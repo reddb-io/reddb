@@ -9,6 +9,90 @@ mod compact;
 pub use compact::{ReplicaCompression, StorageValueWriter};
 
 const NATIVE_COMPRESS_THRESHOLD: usize = 2048;
+const NATIVE_ZSTD_LEVEL: i32 = 3;
+#[cfg(not(target_family = "wasm"))]
+const MAX_TLS_ZSTD_SCRATCH_CAP: usize = 256 * 1024;
+
+#[inline]
+fn write_compressed_native_bytes_oneshot(
+    buf: &mut Vec<u8>,
+    compressed_tag: u8,
+    src: &[u8],
+) -> bool {
+    if let Ok(compressed) = zstd::bulk::compress(src, NATIVE_ZSTD_LEVEL) {
+        if compressed.len() < src.len() {
+            buf.push(compressed_tag);
+            write_varu32(buf, src.len() as u32);
+            write_varu32(buf, compressed.len() as u32);
+            buf.extend_from_slice(&compressed);
+            return true;
+        }
+    }
+    false
+}
+
+/// Compress `src` at Zstd level 3 using a reusable thread-local `Compressor`
+/// and bounded scratch buffer on native targets, avoiding per-value `ZSTD_CCtx`
+/// allocation/free overhead while producing byte-for-byte identical frames to
+/// `zstd::bulk::compress(src, 3)`.
+#[cfg(not(target_family = "wasm"))]
+fn write_compressed_native_bytes(buf: &mut Vec<u8>, compressed_tag: u8, src: &[u8]) -> bool {
+    use std::cell::RefCell;
+
+    struct TlsZstdState {
+        compressor: zstd::bulk::Compressor<'static>,
+        scratch: Vec<u8>,
+    }
+
+    thread_local! {
+        static TLS_ZSTD: RefCell<Option<TlsZstdState>> = const { RefCell::new(None) };
+    }
+
+    TLS_ZSTD.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return write_compressed_native_bytes_oneshot(buf, compressed_tag, src);
+        };
+        let state = match slot.as_mut() {
+            Some(state) => state,
+            None => {
+                let Ok(compressor) = zstd::bulk::Compressor::new(NATIVE_ZSTD_LEVEL) else {
+                    return false;
+                };
+                slot.insert(TlsZstdState {
+                    compressor,
+                    scratch: Vec::new(),
+                })
+            }
+        };
+        let bound = zstd::zstd_safe::compress_bound(src.len());
+        if state.scratch.len() < bound {
+            state.scratch.resize(bound, 0);
+        }
+        let written = match state
+            .compressor
+            .compress_to_buffer(src, &mut state.scratch[..bound])
+        {
+            Ok(n) if n < src.len() => {
+                buf.push(compressed_tag);
+                write_varu32(buf, src.len() as u32);
+                write_varu32(buf, n as u32);
+                buf.extend_from_slice(&state.scratch[..n]);
+                true
+            }
+            _ => false,
+        };
+        if state.scratch.capacity() > MAX_TLS_ZSTD_SCRATCH_CAP {
+            state.scratch = Vec::new();
+        }
+        written
+    })
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+fn write_compressed_native_bytes(buf: &mut Vec<u8>, compressed_tag: u8, src: &[u8]) -> bool {
+    write_compressed_native_bytes_oneshot(buf, compressed_tag, src)
+}
 
 fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
@@ -667,37 +751,25 @@ pub fn write_native_value(buf: &mut Vec<u8>, value: &Value) {
             buf.extend_from_slice(&f.to_le_bytes());
         }
         Value::Text(s) => {
-            // C3 TOAST: compress Text values > 2 KiB with zstd.
+            // C3 TOAST: compress Text values >= 2 KiB with zstd level 3.
             // Type 0x85 = compressed Text; type 5 = uncompressed (existing).
             // Layout for 0x85: [0x85][orig_len: varuint][comp_len: varuint][compressed bytes]
-            if s.len() >= NATIVE_COMPRESS_THRESHOLD {
-                if let Ok(compressed) = zstd::bulk::compress(s.as_bytes(), 3) {
-                    if compressed.len() < s.len() {
-                        buf.push(0x85); // compressed Text marker
-                        write_varu32(buf, s.len() as u32); // orig_len (decompression hint)
-                        write_varu32(buf, compressed.len() as u32);
-                        buf.extend_from_slice(&compressed);
-                        return; // written — skip uncompressed path
-                    }
-                }
+            if s.len() >= NATIVE_COMPRESS_THRESHOLD
+                && write_compressed_native_bytes(buf, 0x85, s.as_bytes())
+            {
+                return;
             }
             buf.push(5);
             write_varu32(buf, s.len() as u32);
             buf.extend_from_slice(s.as_bytes());
         }
         Value::Blob(bytes) => {
-            // C3 TOAST: compress Blob values > 2 KiB with zstd.
+            // C3 TOAST: compress Blob values >= 2 KiB with zstd level 3.
             // Type 0x86 = compressed Blob; type 6 = uncompressed (existing).
-            if bytes.len() >= NATIVE_COMPRESS_THRESHOLD {
-                if let Ok(compressed) = zstd::bulk::compress(bytes.as_slice(), 3) {
-                    if compressed.len() < bytes.len() {
-                        buf.push(0x86); // compressed Blob marker
-                        write_varu32(buf, bytes.len() as u32);
-                        write_varu32(buf, compressed.len() as u32);
-                        buf.extend_from_slice(&compressed);
-                        return;
-                    }
-                }
+            if bytes.len() >= NATIVE_COMPRESS_THRESHOLD
+                && write_compressed_native_bytes(buf, 0x86, bytes.as_slice())
+            {
+                return;
             }
             buf.push(6);
             write_varu32(buf, bytes.len() as u32);
@@ -1159,5 +1231,139 @@ mod skip_and_project_tests {
             assert_eq!(pos_read, buf.len());
             assert_eq!(pos_skip, buf.len());
         }
+    }
+
+    #[test]
+    fn b114a_tls_zstd_level3_compressor_byte_for_byte_identical_across_1500_payloads() {
+        fn oneshot_encode(value: &Value) -> Vec<u8> {
+            let mut out = Vec::new();
+            match value {
+                Value::Text(s) => {
+                    if s.len() >= NATIVE_COMPRESS_THRESHOLD
+                        && write_compressed_native_bytes_oneshot(&mut out, 0x85, s.as_bytes())
+                    {
+                        return out;
+                    }
+                    out.push(5);
+                    write_varu32(&mut out, s.len() as u32);
+                    out.extend_from_slice(s.as_bytes());
+                }
+                Value::Blob(bytes) => {
+                    if bytes.len() >= NATIVE_COMPRESS_THRESHOLD
+                        && write_compressed_native_bytes_oneshot(&mut out, 0x86, bytes.as_slice())
+                    {
+                        return out;
+                    }
+                    out.push(6);
+                    write_varu32(&mut out, bytes.len() as u32);
+                    out.extend_from_slice(bytes);
+                }
+                _ => write_native_value(&mut out, value),
+            }
+            out
+        }
+
+        fn build_payload(seed: usize) -> Value {
+            let sizes = [0, 32, 2047, 2048, 2049, 4096, 8192, 16384];
+            let len = if seed == 777 {
+                300 * 1024 // exercises scratch cap shrink (> 256 KiB)
+            } else {
+                sizes[seed % sizes.len()] + (seed % 19)
+            };
+            let mut prng = (seed as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0xBF58_476D_1CE4_E5B9);
+            let mut next_byte = || -> u8 {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                (prng >> 56) as u8
+            };
+            match seed % 5 {
+                0 => {
+                    // Structured repetitive ASCII JSON-like text (highly compressible).
+                    let pattern = format!("{{\"row\":{seed},\"region\":\"us-east-1\",\"payload\":\"abcdefghij0123456789\"}}");
+                    let mut s = String::with_capacity(len);
+                    while s.len() < len {
+                        s.push_str(&pattern);
+                    }
+                    s.truncate(len);
+                    Value::text(s)
+                }
+                1 => {
+                    // Multi-byte UTF-8 text (compressible).
+                    let pattern = format!("row-{seed}-café-東京-🚀-");
+                    let mut s = String::with_capacity(len + 16);
+                    while s.len() < len {
+                        s.push_str(&pattern);
+                    }
+                    Value::text(s)
+                }
+                2 => {
+                    // High-entropy printable ASCII text (incompressible / borderline).
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        s.push((0x20 + (next_byte() % 95)) as char);
+                    }
+                    Value::text(s)
+                }
+                3 => {
+                    // Structured binary blob (compressible).
+                    let mut b = Vec::with_capacity(len);
+                    for i in 0..len {
+                        b.push(((i / 4 + seed) & 0x3F) as u8);
+                    }
+                    Value::Blob(b)
+                }
+                _ => {
+                    // Incompressible random PRNG blob (must take uncompressed fallback).
+                    let mut b = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        b.push(next_byte());
+                    }
+                    Value::Blob(b)
+                }
+            }
+        }
+
+        let mut compressed_hits = 0usize;
+        let mut uncompressed_hits = 0usize;
+        for seed in 0..1_500usize {
+            let value = build_payload(seed);
+            let mut tls_buf = Vec::new();
+            write_native_value(&mut tls_buf, &value);
+            let oneshot_buf = oneshot_encode(&value);
+            assert_eq!(
+                tls_buf, oneshot_buf,
+                "TLS Zstd level-3 output diverged from oneshot at seed={seed}"
+            );
+            if matches!(tls_buf.first(), Some(0x85 | 0x86)) {
+                compressed_hits += 1;
+            } else {
+                uncompressed_hits += 1;
+            }
+            let mut pos = 0usize;
+            let decoded = NativeReader::new(&tls_buf, &mut pos)
+                .value()
+                .unwrap_or_else(|e| panic!("round-trip decode failed at seed={seed}: {e}"));
+            assert_eq!(pos, tls_buf.len());
+            assert_eq!(decoded, value, "round-trip mismatch at seed={seed}");
+        }
+        assert!(compressed_hits > 400, "expected compressed payloads");
+        assert!(uncompressed_hits > 200, "expected uncompressed payloads");
+
+        // Multi-threaded isolation check: 4 concurrent threads compressing independently.
+        std::thread::scope(|scope| {
+            for tid in 0..4usize {
+                scope.spawn(move || {
+                    for i in 0..64usize {
+                        let value = build_payload(tid * 100 + i);
+                        let mut tls_buf = Vec::new();
+                        write_native_value(&mut tls_buf, &value);
+                        assert_eq!(tls_buf, oneshot_encode(&value));
+                    }
+                });
+            }
+        });
     }
 }

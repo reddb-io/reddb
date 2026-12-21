@@ -493,6 +493,7 @@ enum BoundStatement {
     Sql {
         sql: String,
         params: Vec<Value>,
+        preparsed_batch_insert: Option<Box<super::impl_fast_path::FastLiteralBatchInsert>>,
     },
     // Boxed: a bound `QueryExpr` dwarfs the text variant.
     Prepared {
@@ -500,6 +501,22 @@ enum BoundStatement {
         expr: Box<QueryExpr>,
         params: Vec<Value>,
     },
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_B114A_BIND_FAST_BATCH_INSERT_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_b114a_bind_fast_batch_insert_hits() {
+    TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn b114a_bind_fast_batch_insert_hits() -> usize {
+    TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.get())
 }
 
 /// A request resolved to the statement that will run, before it runs.
@@ -545,12 +562,39 @@ impl<'a> QueryRequestExecutor<'a> {
             .collect::<Vec<_>>();
         let (statement, statement_kind) = match request.source {
             QuerySource::Sql(sql) => {
-                let kind = commit_statement_kind(&sql, None)?;
+                // Single-pass batch INSERT fast path (`B-114a`): parse strict
+                // literal `INSERT INTO t (...) VALUES (...), (...)` ONCE during
+                // bind instead of running full `parse_multi` here and then
+                // scanning the SQL a second time inside execution.
+                let trimmed = sql.trim();
+                let preparsed = if params.is_empty()
+                    && trimmed.len() >= 24
+                    && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT")
+                    && self.runtime.can_preparse_fast_literal_batch_insert()
+                {
+                    super::impl_fast_path::parse_fast_literal_batch_insert(trimmed)
+                } else {
+                    None
+                };
+                let (kind, preparsed_batch_insert) = if let Some(parsed) = preparsed {
+                    #[cfg(test)]
+                    TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
+                    ((true, false), Some(Box::new(parsed)))
+                } else {
+                    (commit_statement_kind(&sql, None)?, None)
+                };
                 if kind.0 {
                     self.runtime
                         .validated_request_commit_policy(commit_policy)?;
                 }
-                (BoundStatement::Sql { sql, params }, kind)
+                (
+                    BoundStatement::Sql {
+                        sql,
+                        params,
+                        preparsed_batch_insert,
+                    },
+                    kind,
+                )
             }
             QuerySource::Prepared(id) => {
                 let prepared = self.prepared.get(id)?;
@@ -648,7 +692,9 @@ impl<'a> QueryRequestExecutor<'a> {
         if let Some(cluster) = self.runtime.cluster_coordinator() {
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
                 match &bound.statement {
-                    BoundStatement::Sql { sql, params } => (sql.as_str(), params.as_slice(), None),
+                    BoundStatement::Sql { sql, params, .. } => {
+                        (sql.as_str(), params.as_slice(), None)
+                    }
                     BoundStatement::Prepared { sql, expr, params } => {
                         (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
                     }
@@ -665,7 +711,16 @@ impl<'a> QueryRequestExecutor<'a> {
             }
         }
         let result = match bound.statement {
-            BoundStatement::Sql { sql, params } => self.runtime.execute_bound_params(&sql, &params),
+            BoundStatement::Sql {
+                sql,
+                params,
+                preparsed_batch_insert,
+            } => {
+                let _preparsed_guard = preparsed_batch_insert.map(|parsed| {
+                    super::impl_fast_path::PreparsedFastBatchInsertGuard::install(&sql, *parsed)
+                });
+                self.runtime.execute_bound_params(&sql, &params)
+            }
             BoundStatement::Prepared { sql, expr, .. } => {
                 self.runtime.execute_prepared_query(&sql, *expr)
             }
@@ -746,6 +801,11 @@ fn commit_statement_kind(sql: &str, prepared: Option<&QueryExpr>) -> RedDBResult
     }
     if prepared.is_none() && is_strict_simple_pk_select(inner) {
         return Ok((false, false));
+    }
+    if prepared.is_none() && super::impl_fast_path::is_strict_fast_literal_batch_insert(inner) {
+        #[cfg(test)]
+        TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
+        return Ok((true, false));
     }
     let parsed = if prepared.is_some() {
         None
@@ -1273,6 +1333,215 @@ mod fast_classify_tests {
         assert!(
             overflow_borrowed >= inline_borrowed.saturating_add(32),
             "each warm 8 KiB overflow read must hit borrowed with_read_page: overflow={overflow_borrowed} inline={inline_borrowed}"
+        );
+    }
+
+    #[test]
+    fn b114a_single_pass_batch_insert_skips_double_parse_and_preserves_policy_auth_rls_readonly_fallback(
+    ) {
+        use super::super::impl_fast_path::{
+            b114a_batch_insert_counters, is_strict_fast_literal_batch_insert,
+            reset_b114a_batch_insert_counters,
+        };
+
+        // 1. Classifier oracle parity on valid, WITHIN-wrapped, and adversarial inputs.
+        let valid_batches = [
+            "INSERT INTO bulk_t (id, payload) VALUES (1, 'alpha'), (2, 'beta''gamma')",
+            "  insert into bulk_t (id, payload) values (1, 'café 東京 🚀');  ",
+            "WITHIN TENANT 'acme' INSERT INTO bulk_t (id, payload) VALUES (1, 'a'), (2, 'b')",
+        ];
+        for sql in valid_batches {
+            assert_eq!(
+                commit_statement_kind(sql, None).expect("fast kind"),
+                slow_commit_statement_kind(sql).expect("slow oracle"),
+                "valid batch oracle mismatch: {sql}"
+            );
+        }
+        let non_strict = [
+            "INSERT INTO bulk_t (id, payload) VALUES (1, 'a') RETURNING *",
+            "INSERT INTO bulk_t (id, payload) VALUES (1, 'a') ON CONFLICT DO NOTHING",
+            "INSERT INTO bulk_t (id, payload) VALUES (1, 'esc\\nval')",
+            "INSERT INTO bulk_t (id, payload) VALUES (1 + 2, 'expr')",
+            "INSERT INTO bulk_t (id, payload) VALUES ($1, $2)",
+            "INSERT INTO bulk_t (id, payload) VALUES (1, 'a'); DROP TABLE bulk_t",
+            "INSERT INTO bulk_t (id, payload) VALUES (1, 'a') -- comment",
+            "INSERT INTO kv_s KV (key, value) VALUES ('k', 'v')",
+            "COMMIT",
+        ];
+        for sql in non_strict {
+            assert!(!is_strict_fast_literal_batch_insert(sql));
+            assert_eq!(
+                commit_statement_kind(sql, None).expect("fallback kind"),
+                slow_commit_statement_kind(sql).expect("slow oracle"),
+                "fallback oracle mismatch: {sql}"
+            );
+        }
+
+        // 2. Single-pass execution on 8 KiB multi-row batch: bind parses ONCE,
+        //    execution consumes preparsed batch with 0 reparses, and round-trips cleanly.
+        let runtime =
+            RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("in-memory rt");
+        runtime
+            .execute_query("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)")
+            .expect("create table");
+        let prepared = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &prepared);
+
+        let payload_a = format!("rowA''café-東京-🚀-{}", "x".repeat(8192));
+        let payload_b = format!("rowB-{}", "y".repeat(8192));
+        let expected_a = payload_a.replace("''", "'");
+        let batch_sql = format!(
+            "INSERT INTO b114a_docs (id, note) VALUES (1, '{payload_a}'), (2, '{payload_b}')"
+        );
+
+        reset_b114a_bind_fast_batch_insert_hits();
+        reset_b114a_batch_insert_counters();
+        let res = executor
+            .execute(QueryRequest::sql(batch_sql, Vec::new()))
+            .expect("single-pass batch insert");
+        assert_eq!(res.statement_type, "insert");
+        assert_eq!(b114a_bind_fast_batch_insert_hits(), 1);
+        assert_eq!(
+            b114a_batch_insert_counters(),
+            (1, 0),
+            "expected 1 preparsed handoff hit and 0 reparses"
+        );
+
+        let rows = runtime
+            .execute_query("SELECT id, note FROM b114a_docs ORDER BY id ASC")
+            .expect("select back");
+        assert_eq!(rows.result.records.len(), 2);
+        assert_eq!(
+            rows.result.records[0].get("note"),
+            Some(&Value::text(expected_a))
+        );
+        assert_eq!(
+            rows.result.records[1].get("note"),
+            Some(&Value::text(payload_b))
+        );
+
+        // 3. Fallback syntax (RETURNING *, backslash escape, CHECK constraint, RLS, tenant)
+        //    must execute via full planner with exact semantics.
+        let ret = executor
+            .execute(QueryRequest::sql(
+                "INSERT INTO b114a_docs (id, note) VALUES (3, 'ret-row') RETURNING id, note",
+                Vec::new(),
+            ))
+            .expect("returning fallback");
+        assert_eq!(ret.result.records.len(), 1);
+        assert_eq!(ret.result.records[0].get("id"), Some(&Value::Integer(3)));
+
+        runtime
+            .execute_query(
+                "CREATE TABLE b114a_checked (id INTEGER PRIMARY KEY, score INTEGER CHECK (score > 0))",
+            )
+            .expect("create checked table");
+        let check_err = executor.execute(QueryRequest::sql(
+            "INSERT INTO b114a_checked (id, score) VALUES (1, -5)",
+            Vec::new(),
+        ));
+        assert!(
+            check_err.is_err(),
+            "CHECK constraint must be enforced on fallback"
+        );
+
+        // 4. RLS-enabled table with active auth identity must decline fast insert,
+        //    classify cleanly without parse_multi, and enforce RLS via full planner.
+        runtime
+            .execute_query("CREATE TABLE b114a_rls (id INTEGER PRIMARY KEY, owner TEXT)")
+            .expect("create rls table");
+        runtime
+            .execute_query("ALTER TABLE b114a_rls ENABLE ROW LEVEL SECURITY")
+            .expect("enable rls");
+        runtime
+            .execute_query("CREATE POLICY p_owner ON b114a_rls FOR ALL USING (owner = 'alice')")
+            .expect("create rls policy");
+        struct ClearAuthGuard;
+        impl Drop for ClearAuthGuard {
+            fn drop(&mut self) {
+                super::super::execution_context::clear_current_auth_identity();
+            }
+        }
+        {
+            super::super::execution_context::set_current_auth_identity(
+                "alice".to_string(),
+                crate::auth::Role::Write,
+            );
+            let _auth_guard = ClearAuthGuard;
+            assert!(
+                !runtime.can_preparse_fast_literal_batch_insert(),
+                "active auth identity must disable speculative fast batch preparse"
+            );
+            reset_b114a_bind_fast_batch_insert_hits();
+            reset_b114a_batch_insert_counters();
+            let rls_ok = executor
+                .execute(QueryRequest::sql(
+                    "INSERT INTO b114a_rls (id, owner) VALUES (1, 'alice')",
+                    Vec::new(),
+                ))
+                .expect("rls allowed row");
+            assert_eq!(rls_ok.statement_type, "insert");
+            assert_eq!(
+                b114a_bind_fast_batch_insert_hits(),
+                1,
+                "zero-alloc strict insert classifier should still skip parse_multi under auth"
+            );
+            assert_eq!(
+                b114a_batch_insert_counters(),
+                (0, 0),
+                "fast insert execution must stay bypassed under auth + RLS"
+            );
+            let rls_denied = executor.execute(QueryRequest::sql(
+                "INSERT INTO b114a_rls (id, owner) VALUES (2, 'mallory')",
+                Vec::new(),
+            ));
+            assert!(
+                rls_denied.is_err(),
+                "RLS policy violation must be rejected via full planner"
+            );
+        }
+
+        // 5. Commit policy validation on strict batch INSERT must fire in bind().
+        let bad_policy_err = executor.bind(
+            QueryRequest::sql(
+                "INSERT INTO b114a_docs (id, note) VALUES (99, 'policy-check')",
+                Vec::new(),
+            )
+            .with_commit_policy(crate::replication::CommitPolicy::Quorum),
+        );
+        assert!(
+            bad_policy_err.is_err(),
+            "unsupported CommitPolicy must be rejected during bind for strict batch INSERT"
+        );
+
+        // 6. Read-only mode must reject strict batch INSERT on an existing table with zero mutation.
+        let ro_dir = tempfile::tempdir().expect("ro tempdir");
+        let ro_path = ro_dir.path().join("b114a_ro.rdb");
+        {
+            let rw_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&ro_path))
+                .expect("rw runtime");
+            rw_rt
+                .execute_query("CREATE TABLE b114a_docs (id INTEGER PRIMARY KEY, note TEXT)")
+                .expect("create ro table");
+            rw_rt.checkpoint().expect("checkpoint ro table");
+        }
+        let ro_rt = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(&ro_path).with_read_only(true),
+        )
+        .expect("read-only runtime");
+        let ro_prep = PreparedRegistry::new();
+        let ro_exec = QueryRequestExecutor::new(&ro_rt, &ro_prep);
+        let ro_err = ro_exec.execute(QueryRequest::sql(
+            "INSERT INTO b114a_docs (id, note) VALUES (100, 'blocked')",
+            Vec::new(),
+        ));
+        assert!(ro_err.is_err(), "read-only mode must reject batch INSERT");
+        let ro_count = ro_rt
+            .execute_query("SELECT COUNT(*) AS n FROM b114a_docs")
+            .expect("count ro table");
+        assert_eq!(
+            ro_count.result.records[0].get("n"),
+            Some(&Value::Integer(0))
         );
     }
 }
