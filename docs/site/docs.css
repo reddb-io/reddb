@@ -9,8 +9,11 @@
   --rail: 4.75rem;
   --sidebar: 14rem;
   --top: 3.25rem;
-  --bar: 2.25rem;
+  --bar: 2rem;
+  --reader-bottom: calc(var(--console-height, var(--bar)) + var(--dock, 0px));
 }
+/* Keep scroll targets between the sticky header and the resizable console. */
+:root:has(body.reader) { scroll-padding-block: var(--top) var(--reader-bottom); }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
@@ -48,7 +51,7 @@ div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content
 .rail a:hover, .nav-group a:hover { background: var(--reddb-color-state-hover); }
 .rail .selected { color: var(--accent); background: var(--reddb-color-state-selected); }
 .workspace { min-height: calc(100dvh - var(--top)); display: grid; grid-template-columns: max-content max-content minmax(0,1fr); align-items: start; }
-.reader .workspace { padding-bottom: var(--bar); }
+.reader .workspace { padding-bottom: var(--reader-bottom); }
 .sidebar { position: sticky; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); overflow-y: auto; overscroll-behavior: contain; }
 .sidebar:not(.native-panel) { grid-column: 2; width: var(--sidebar); border-right: 1px solid var(--line); padding: 1.25rem 1rem; background: var(--subtle); }
 .native-panel { width: max-content; overflow: visible; z-index: 4; }
@@ -59,13 +62,12 @@ div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content
 .reader.guide { --sidebar: 16rem; }
 main { grid-column: 3; min-width: 0; }
 .reading { max-width: 52rem; margin: 0 auto; padding: var(--reddb-spatial-inset-lg) clamp(1.25rem, 3.5vw, var(--reddb-spatial-section-inset)) 2rem; }
-body[data-density="comfortable"] { --bar: 2rem; }
 .reader-pair + .reader-pair { margin-top: var(--reddb-spatial-layout-gap-md); }
 .reading .example { margin-block: var(--reddb-spatial-inset-md); }
 .reading [data-breadcrumbs] { margin-bottom: var(--reddb-spatial-layout-gap-md); }
 article { overflow-wrap: anywhere; }
 .moved-section:not(:target) { display: none; }
-.moved-section:target { scroll-margin-top: calc(var(--top) + 1rem); }
+.moved-section:target { scroll-margin-top: 1rem; }
 :where(h1, h2, h3, p, figure, pre) { margin: 0; }
 .reader-pair:has(.type-index) > .reader-prose { grid-column: 1 / -1; max-width: none; }
 .type-index { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr)); gap: var(--reddb-spatial-layout-gap-md); }
@@ -73,7 +75,7 @@ article { overflow-wrap: anywhere; }
 .type-index ul { list-style: none; padding: 0; margin: 0; }
 .type-index li { padding-block: var(--reddb-spatial-inset-sm); border-top: 1px solid var(--line); }
 .type-index p { color: var(--muted); margin: 0; }
-article :is(h1,h2,h3,h4,h5,h6)[id] { scroll-margin-top: calc(var(--top) + 1rem); }
+article :is(h1,h2,h3,h4,h5,h6)[id] { scroll-margin-top: 1rem; }
 code, pre, kbd, samp { font-family: var(--mono); }
 .reader-examples :not(pre) > code { border-radius: .2em; background: var(--subtle); padding: .1em .24em; font-size: .86em; }
 .reader-examples > [data-code-block] + [data-code-block] { margin-top: var(--reddb-spatial-layout-gap-sm); }
@@ -116,14 +118,13 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
 }
 .menu-closed .reading { max-width: none; }
 @media (max-width: 48rem) {
-  :root { --dock: calc(3.55rem + env(safe-area-inset-bottom)); }
+  :root { --bar: 0px; --dock: calc(3.55rem + env(safe-area-inset-bottom)); }
   .topbar { grid-template-columns: 1fr auto auto; padding: 0 .6rem; }
   .top-actions { gap: .7rem; }
   nav.rail { position: fixed; top: auto; bottom: 0; left: 0; width: 100%; height: var(--dock); flex-direction: row; padding: .2rem .35rem calc(.2rem + env(safe-area-inset-bottom)); background: var(--page); border: 0; border-top: 1px solid var(--line); }
   div.rail { display: none; }
   .rail a { flex: 1; min-height: 0; gap: .05rem; font-size: .66rem; }
   .workspace { display: block; }
-  .reader .workspace { padding-bottom: var(--dock); }
   .reading { padding: 1.25rem 1.1rem 2rem; }
   .menu-closed .sidebar { display: none; }
   .sidebar { position: fixed; z-index: 3; height: calc(100dvh - var(--top) - var(--dock)); }

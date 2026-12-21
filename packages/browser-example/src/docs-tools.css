@@ -77,8 +77,8 @@ dialog .visualization { margin-inline: var(--inset); }
 .tool-error { color: var(--reddb-color-feedback-danger-foreground); overflow-wrap: anywhere; }
 .docs-dock { display: none; }
 @media (max-width: 48rem) {
-  .has-dock .panel-space.collapsed { visibility: hidden; }
-  .docs-dock { display: block; flex: none; pointer-events: auto; }
+  .has-dock .panel-space.collapsed { display: none; }
+  .docs-dock { display: block; margin-top: auto; flex: none; pointer-events: auto; }
 }
 @media (max-width: 38rem) {
   .drawer-title .explorer-resize { display: none; }
