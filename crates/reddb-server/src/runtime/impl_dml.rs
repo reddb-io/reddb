@@ -2899,6 +2899,14 @@ impl RedDBRuntime {
         ensure_update_target_contract(self, &query.table, query.target)?;
         ensure_kv_key_update_target_allowed(query)?;
         ensure_graph_identity_update_target_allowed(query)?;
+        if self.current_xid().is_some()
+            && matches!(query.target, UpdateTarget::Nodes | UpdateTarget::Edges)
+        {
+            return Err(RedDBError::InvalidOperation(
+                "graph node/edge UPDATE is not supported inside an explicit transaction"
+                    .to_string(),
+            ));
+        }
         if let Some(contract) = self.db().collection_contract_arc(&query.table) {
             if let Some(column) = contract
                 .table_def
@@ -4103,6 +4111,12 @@ impl RedDBRuntime {
                 compiled_plan.row_touches_unique_columns,
             )?
         } else {
+            if self.current_xid().is_some() {
+                return Err(RedDBError::InvalidOperation(
+                    "non-MVCC entity UPDATE is not supported inside an explicit transaction"
+                        .to_string(),
+                ));
+            }
             ensure_graph_identity_update_allowed(&entity, compiled_plan, &assignments)?;
 
             let operations = build_patch_operations_from_materialized_assignments(
@@ -4168,6 +4182,24 @@ impl RedDBRuntime {
             &query.table,
             crate::runtime::collection_contract::MutationKind::Delete,
         )?;
+        if self.current_xid().is_some()
+            && !self.vcs_is_versioned(&query.table)?
+            && self
+                .db()
+                .collection_contract_arc(&query.table)
+                .is_some_and(|contract| {
+                    contract.declared_model == crate::catalog::CollectionModel::Vector
+                        || (matches!(
+                            contract.declared_model,
+                            crate::catalog::CollectionModel::Graph(_)
+                        ) && contract.graph_contract.is_none())
+                })
+        {
+            return Err(RedDBError::InvalidOperation(
+                "DELETE on non-MVCC vector/graph collection is not supported inside an explicit transaction"
+                    .to_string(),
+            ));
+        }
 
         // Declared tables return the preimages selected under the mutation's row locks.
         let declared_returning = query.returning.as_ref().filter(|_| {
@@ -6068,5 +6100,407 @@ mod tests {
             events[0].get("id").and_then(crate::json::Value::as_u64),
             Some(2)
         );
+    }
+
+    fn b92_sync_primary_to_replica(
+        primary: &RedDBRuntime,
+        replica: &RedDBRuntime,
+        applied_lsn: &mut u64,
+    ) {
+        let plan = primary.primary_replica_file_plan().expect("file plan");
+        let wal_path = plan.wal_segment_path(1);
+        if !wal_path.exists() {
+            return;
+        }
+        let records = reddb_file::PrimaryReplicaWalSegment::read_from_path(wal_path)
+            .expect("read primary logical WAL")
+            .records;
+        let applier = crate::replication::logical::LogicalChangeApplier::new(*applied_lsn);
+        for rec in records {
+            if rec.lsn <= *applied_lsn {
+                continue;
+            }
+            let decoded = crate::replication::cdc::ChangeRecord::decode(&rec.payload)
+                .expect("decode change record");
+            applier
+                .apply(
+                    replica.db().as_ref(),
+                    &decoded,
+                    crate::replication::logical::ApplyMode::Replica,
+                )
+                .expect("apply record to replica");
+            *applied_lsn = rec.lsn;
+        }
+        replica
+            .load_probabilistic_state()
+            .expect("sync replicated probabilistic state");
+    }
+
+    fn b92_assert_tx_fails_closed_no_head_advance(
+        rt: &RedDBRuntime,
+        conn_id: u64,
+        sql: &str,
+        primary_mode: bool,
+    ) {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let head_before = if primary_mode {
+            rt.primary_logical_head_lsn()
+        } else {
+            0
+        };
+        set_current_connection_id(conn_id);
+        rt.execute_query("BEGIN").expect("begin");
+        let outcome = rt.execute_query(sql);
+        let head_during = if primary_mode {
+            rt.primary_logical_head_lsn()
+        } else {
+            0
+        };
+        rt.execute_query("ROLLBACK").expect("rollback");
+        clear_current_connection_id();
+        assert!(
+            matches!(outcome, Err(crate::api::RedDBError::InvalidOperation(_))),
+            "{sql}: expected InvalidOperation inside explicit tx, got {outcome:?}"
+        );
+        if primary_mode {
+            assert_eq!(
+                head_during, head_before,
+                "{sql}: must not advance replication head inside BEGIN"
+            );
+            assert_eq!(
+                rt.primary_logical_head_lsn(),
+                head_before,
+                "{sql}: must not advance replication head after ROLLBACK"
+            );
+        }
+    }
+
+    #[test]
+    fn b92_non_mvcc_mutators_fail_closed_in_explicit_tx_standalone_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b92_standalone.rdb");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+
+        {
+            let rt = open();
+            // Seed all 5 non-MVCC families in autocommit.
+            rt.execute_query("CREATE HLL b92_hll").unwrap();
+            rt.execute_query("HLL ADD b92_hll 'seed'").unwrap();
+
+            rt.execute_query("CREATE FILTER b92_cf").unwrap();
+            rt.execute_query("FILTER ADD b92_cf 'keep'").unwrap();
+
+            rt.execute_query("CREATE CONFIG b92_cfg").unwrap();
+            rt.execute_query("PUT CONFIG b92_cfg mode = 'initial'")
+                .unwrap();
+
+            rt.execute_query("CREATE GRAPH b92_g").unwrap();
+            rt.execute_query("INSERT INTO b92_g NODE (label, mark) VALUES ('n1', 1)")
+                .unwrap();
+            rt.execute_query("INSERT INTO b92_g NODE (label, mark) VALUES ('n2', 2)")
+                .unwrap();
+            rt.execute_query(
+                "INSERT INTO b92_g EDGE (from, to, label, mark) VALUES ('n1', 'n2', 'e1', 1)",
+            )
+            .unwrap();
+
+            rt.execute_query("CREATE VECTOR b92_vec DIM 3 METRIC cosine")
+                .unwrap();
+            rt.execute_query(
+                "INSERT INTO b92_vec VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0], 'alpha')",
+            )
+            .unwrap();
+
+            // Every non-MVCC mutator must fail closed inside BEGIN ... ROLLBACK with 0 side effects.
+            for (idx, sql) in [
+                "HLL ADD b92_hll 'aborted_a' 'aborted_b' 'aborted_c'",
+                "FILTER ADD b92_cf 'aborted'",
+                "FILTER DELETE b92_cf 'keep'",
+                "PUT CONFIG b92_cfg mode = 'aborted'",
+                "ROTATE CONFIG b92_cfg mode = 'aborted_rot'",
+                "DELETE CONFIG b92_cfg mode",
+                "UPDATE b92_g NODES SET mark = 9 WHERE label = 'n1'",
+                "UPDATE b92_g EDGES SET mark = 9 WHERE label = 'e1'",
+                "DELETE FROM b92_g WHERE label = 'n2'",
+                "DELETE FROM b92_vec WHERE content = 'alpha'",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                b92_assert_tx_fails_closed_no_head_advance(&rt, 92_100 + idx as u64, sql, false);
+            }
+            rt.checkpoint().expect("checkpoint");
+        }
+
+        // Reopen: all seeded values intact, zero aborted leaks; autocommit positive controls succeed.
+        let rt = open();
+        assert_eq!(
+            rt.execute_query("HLL COUNT b92_hll")
+                .unwrap()
+                .result
+                .records[0]
+                .get("count"),
+            Some(&Value::UnsignedInteger(1))
+        );
+        assert_eq!(
+            rt.execute_query("FILTER CHECK b92_cf 'keep'")
+                .unwrap()
+                .result
+                .records[0]
+                .get("exists"),
+            Some(&Value::Boolean(true))
+        );
+        assert_eq!(
+            rt.execute_query("FILTER CHECK b92_cf 'aborted'")
+                .unwrap()
+                .result
+                .records[0]
+                .get("exists"),
+            Some(&Value::Boolean(false))
+        );
+        assert_eq!(
+            rt.execute_query("GET CONFIG b92_cfg mode")
+                .unwrap()
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("initial"))
+        );
+        assert_eq!(
+            rt.execute_query("SELECT mark FROM b92_g WHERE label = 'n1'")
+                .unwrap()
+                .result
+                .records[0]
+                .get("mark"),
+            Some(&Value::Integer(1))
+        );
+        assert_eq!(
+            rt.execute_query("SELECT mark FROM b92_g WHERE label = 'e1'")
+                .unwrap()
+                .result
+                .records[0]
+                .get("mark"),
+            Some(&Value::Integer(1))
+        );
+        assert_eq!(
+            rt.execute_query("SELECT mark FROM b92_g WHERE label = 'n2'")
+                .unwrap()
+                .result
+                .records
+                .len(),
+            1,
+            "graph node n2 must survive aborted DELETE"
+        );
+        assert_eq!(
+            rt.execute_query("SELECT content FROM b92_vec")
+                .unwrap()
+                .result
+                .records
+                .len(),
+            1
+        );
+
+        // Autocommit positive controls continue to work cleanly.
+        rt.execute_query("HLL ADD b92_hll 'live2'").unwrap();
+        rt.execute_query("FILTER ADD b92_cf 'live_added'").unwrap();
+        rt.execute_query("ROTATE CONFIG b92_cfg mode = 'rotated'")
+            .unwrap();
+        assert_eq!(
+            rt.execute_query("UPDATE b92_g NODES SET mark = 7 WHERE label = 'n1'")
+                .unwrap()
+                .affected_rows,
+            1
+        );
+        assert_eq!(
+            rt.execute_query("UPDATE b92_g EDGES SET mark = 8 WHERE label = 'e1'")
+                .unwrap()
+                .affected_rows,
+            1
+        );
+        assert_eq!(
+            rt.execute_query("DELETE FROM b92_g WHERE label = 'n2'")
+                .unwrap()
+                .affected_rows,
+            1
+        );
+        assert_eq!(
+            rt.execute_query("DELETE FROM b92_vec WHERE content = 'alpha'")
+                .unwrap()
+                .affected_rows,
+            1
+        );
+        assert_eq!(
+            rt.execute_query("GET CONFIG b92_cfg mode")
+                .unwrap()
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("rotated"))
+        );
+        assert_eq!(
+            rt.execute_query("SELECT content FROM b92_vec")
+                .unwrap()
+                .result
+                .records
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn b92_1p1r_non_mvcc_mutators_fail_closed_no_replica_leak_across_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("b92_primary.rdb");
+        let replica_path = dir.path().join("b92_replica.rdb");
+        let open_primary = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&primary_path)
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .expect("open primary")
+        };
+        let open_replica = || {
+            RedDBRuntime::with_options(RedDBOptions::persistent(&replica_path))
+                .expect("open replica")
+        };
+
+        let mut applied_lsn = 0u64;
+        {
+            let primary = open_primary();
+            let replica = open_replica();
+
+            for rt in [&primary, &replica] {
+                rt.execute_query("CREATE HLL r_hll").unwrap();
+                rt.execute_query("CREATE FILTER r_cf").unwrap();
+                rt.execute_query("CREATE CONFIG r_cfg").unwrap();
+                rt.execute_query("CREATE GRAPH r_g").unwrap();
+                rt.execute_query("CREATE VECTOR r_vec DIM 3 METRIC cosine")
+                    .unwrap();
+            }
+
+            primary.execute_query("HLL ADD r_hll 'seed'").unwrap();
+            primary.execute_query("FILTER ADD r_cf 'keep'").unwrap();
+            primary.execute_query("PUT CONFIG r_cfg k = 'v1'").unwrap();
+            primary
+                .execute_query("INSERT INTO r_g NODE (label, mark) VALUES ('n1', 1)")
+                .unwrap();
+            primary
+                .execute_query("INSERT INTO r_g NODE (label, mark) VALUES ('n2', 2)")
+                .unwrap();
+            primary
+                .execute_query(
+                    "INSERT INTO r_g EDGE (from, to, label, mark) VALUES ('n1', 'n2', 'e1', 1)",
+                )
+                .unwrap();
+            primary
+                .execute_query(
+                    "INSERT INTO r_vec VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0], 'alpha')",
+                )
+                .unwrap();
+            b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+            let head_before = primary.primary_logical_head_lsn();
+
+            // Attempt every non-MVCC mutation inside BEGIN ... ROLLBACK on Primary.
+            for (idx, sql) in [
+                "HLL ADD r_hll 'leak1' 'leak2'",
+                "FILTER ADD r_cf 'leak_item'",
+                "FILTER DELETE r_cf 'keep'",
+                "PUT CONFIG r_cfg k = 'leak'",
+                "ROTATE CONFIG r_cfg k = 'leak_rot'",
+                "DELETE CONFIG r_cfg k",
+                "UPDATE r_g NODES SET mark = 9 WHERE label = 'n1'",
+                "UPDATE r_g EDGES SET mark = 9 WHERE label = 'e1'",
+                "DELETE FROM r_g WHERE label = 'n2'",
+                "DELETE FROM r_vec WHERE content = 'alpha'",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                b92_assert_tx_fails_closed_no_head_advance(
+                    &primary,
+                    92_200 + idx as u64,
+                    sql,
+                    true,
+                );
+            }
+
+            assert_eq!(primary.primary_logical_head_lsn(), head_before);
+            b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+            primary.checkpoint().expect("primary checkpoint");
+            replica.checkpoint().expect("replica checkpoint");
+        }
+
+        // Cold reopen BOTH Primary and Replica: identical pre-tx state, ZERO leaked mutations!
+        for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
+            assert_eq!(
+                rt.execute_query("HLL COUNT r_hll").unwrap().result.records[0].get("count"),
+                Some(&Value::UnsignedInteger(1)),
+                "{label}: HLL count must stay 1"
+            );
+            assert_eq!(
+                rt.execute_query("FILTER CHECK r_cf 'keep'")
+                    .unwrap()
+                    .result
+                    .records[0]
+                    .get("exists"),
+                Some(&Value::Boolean(true)),
+                "{label}: FILTER keep must survive"
+            );
+            assert_eq!(
+                rt.execute_query("FILTER CHECK r_cf 'leak_item'")
+                    .unwrap()
+                    .result
+                    .records[0]
+                    .get("exists"),
+                Some(&Value::Boolean(false)),
+                "{label}: FILTER aborted add must not leak"
+            );
+            assert_eq!(
+                rt.execute_query("GET CONFIG r_cfg k")
+                    .unwrap()
+                    .result
+                    .records[0]
+                    .get("value"),
+                Some(&Value::text("v1")),
+                "{label}: CONFIG must remain 'v1'"
+            );
+            assert_eq!(
+                rt.execute_query("SELECT mark FROM r_g WHERE label = 'n1'")
+                    .unwrap()
+                    .result
+                    .records[0]
+                    .get("mark"),
+                Some(&Value::Integer(1)),
+                "{label}: graph node mark must remain 1"
+            );
+            assert_eq!(
+                rt.execute_query("SELECT mark FROM r_g WHERE label = 'e1'")
+                    .unwrap()
+                    .result
+                    .records[0]
+                    .get("mark"),
+                Some(&Value::Integer(1)),
+                "{label}: graph edge mark must remain 1"
+            );
+            assert_eq!(
+                rt.execute_query("SELECT mark FROM r_g WHERE label = 'n2'")
+                    .unwrap()
+                    .result
+                    .records
+                    .len(),
+                1,
+                "{label}: graph node n2 must survive aborted DELETE"
+            );
+            assert_eq!(
+                rt.execute_query("SELECT content FROM r_vec")
+                    .unwrap()
+                    .result
+                    .records
+                    .len(),
+                1,
+                "{label}: vector row must survive aborted DELETE"
+            );
+        }
     }
 }

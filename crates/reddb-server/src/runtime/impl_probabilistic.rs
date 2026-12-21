@@ -1297,6 +1297,12 @@ impl RedDBRuntime {
         );
         if is_mutation {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            if self.current_xid().is_some() {
+                return Err(RedDBError::InvalidOperation(
+                    "probabilistic sketch/filter mutations are not supported inside an explicit transaction"
+                        .to_string(),
+                ));
+            }
         }
         // A runtime checkpoint takes this fence before serializing snapshots;
         // keep mutations and their WAL records within the same boundary.

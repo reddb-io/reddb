@@ -86,6 +86,15 @@ impl RedDBRuntime {
         cmd: &reddb_rql::ast::ConfigCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::ast::ConfigCommand;
+        let is_mutation = matches!(
+            cmd,
+            ConfigCommand::Put { .. } | ConfigCommand::Rotate { .. } | ConfigCommand::Delete { .. }
+        );
+        if is_mutation && self.current_xid().is_some() {
+            return Err(RedDBError::InvalidOperation(
+                "CONFIG mutations are not supported inside an explicit transaction".to_string(),
+            ));
+        }
         // `red.config` written through the keyed CONFIG surface (`PUT
         // CONFIG red.config …`, `/v1/config/red.config/…`, the MCP config
         // tools) takes the same gate as `SET CONFIG`: admin-only
