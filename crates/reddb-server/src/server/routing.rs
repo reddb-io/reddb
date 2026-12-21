@@ -1667,6 +1667,236 @@ mod tests {
         );
     }
 
+    fn b112_match_count(response: &(u16, String)) -> usize {
+        assert_eq!(response.0, 200, "{response:?}");
+        let body: JsonValue = crate::json::from_slice(response.1.as_bytes()).expect("search JSON");
+        body.get("matches")
+            .and_then(JsonValue::as_array)
+            .expect("search matches")
+            .len()
+    }
+
+    #[test]
+    fn b112_tenant_search_modes_filter_before_returning_entities() {
+        use crate::auth::{AuthConfig, AuthStore, Role};
+
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query(
+                "CREATE TABLE b112_vault (id BIGINT PRIMARY KEY, tenant_id TEXT, secret TEXT) TENANT BY (tenant_id)",
+            )
+            .expect("tenant table");
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for (tenant, user) in [("A", "writer"), ("B", "owner")] {
+            auth.create_user_in_tenant(Some(tenant), user, "pw", Role::Write)
+                .expect("user");
+        }
+        let writer = auth
+            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
+            .expect("writer key")
+            .key;
+        let owner = auth
+            .create_api_key_in_tenant(Some("B"), "owner", "o", Role::Write)
+            .expect("owner key")
+            .key;
+        let server = RedDBServer::new(runtime.clone()).with_auth(auth);
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&owner),
+                "POST",
+                "/collections/b112_vault/rows",
+                r#"{"fields":{"id":1005,"tenant_id":"B","secret":"b112_canary"}}"#,
+            )
+            .0,
+            200
+        );
+        let mut ids = Vec::new();
+        runtime
+            .db()
+            .store()
+            .get_collection("b112_vault")
+            .expect("vault collection")
+            .for_each_entity(|entity| {
+                ids.push(entity.id.raw());
+                true
+            });
+        let id = ids[0];
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&writer),
+                "GET",
+                &format!("/collections/b112_vault/entities/{id}"),
+                "",
+            )
+            .0,
+            404
+        );
+        for (path, body) in [
+            (
+                "/multimodal/search",
+                r#"{"query":"b112_canary","collections":["b112_vault"]}"#,
+            ),
+            (
+                "/v1/query/multimodal/search",
+                r#"{"query":"b112_canary","collections":["b112_vault"]}"#,
+            ),
+            (
+                "/search",
+                r#"{"index":"secret","value":"b112_canary","collections":["b112_vault"]}"#,
+            ),
+            (
+                "/v1/query/search",
+                r#"{"index":"secret","value":"b112_canary","collections":["b112_vault"]}"#,
+            ),
+        ] {
+            let denied = b108_http(&server, Some(&writer), "POST", path, body);
+            assert_eq!(b112_match_count(&denied), 0, "{path}: {denied:?}");
+            let allowed = b108_http(&server, Some(&owner), "POST", path, body);
+            assert_eq!(b112_match_count(&allowed), 1, "{path}: {allowed:?}");
+        }
+        let text = b108_http(
+            &server,
+            Some(&writer),
+            "POST",
+            "/text/search",
+            r#"{"query":"b112_canary","collections":["b112_vault"]}"#,
+        );
+        assert_eq!(b112_match_count(&text), 0);
+    }
+
+    #[test]
+    fn b112_iam_rls_masking_and_auth_disabled_search_controls() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for (name, schema, secret) in [
+            (
+                "b112_iam",
+                "id INTEGER PRIMARY KEY, secret TEXT",
+                "b112_iam_canary",
+            ),
+            (
+                "b112_masked",
+                "id INTEGER PRIMARY KEY, secret TEXT MASKED WITH DEFAULT",
+                "b112_mask_canary",
+            ),
+            (
+                "b112_rls",
+                "id INTEGER PRIMARY KEY, secret TEXT",
+                "b112_rls_canary",
+            ),
+            (
+                "b112_open",
+                "id INTEGER PRIMARY KEY, secret TEXT",
+                "b112_open_canary",
+            ),
+        ] {
+            runtime
+                .execute_query(&format!("CREATE TABLE {name} ({schema})"))
+                .expect("table");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO {name} (id, secret) VALUES (1, '{secret}')"
+                ))
+                .expect("row");
+        }
+        runtime
+            .execute_query(
+                "CREATE POLICY b112_hide ON b112_rls FOR SELECT USING (secret = 'visible')",
+            )
+            .expect("RLS policy");
+        runtime
+            .execute_query("ALTER TABLE b112_rls ENABLE ROW LEVEL SECURITY")
+            .expect("enable RLS");
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user_in_tenant(Some("A"), "writer", "pw", Role::Write)
+            .expect("writer");
+        let writer = auth
+            .create_api_key_in_tenant(Some("A"), "writer", "w", Role::Write)
+            .expect("writer key")
+            .key;
+        auth.put_policy(
+            Policy::from_json_str(
+                r#"{"id":"b112_deny_iam","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["collection:tenant/A/b112_iam"]}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::from_parts(Some("A"), "writer")),
+            "b112_deny_iam",
+        )
+        .expect("attach policy");
+        let server = RedDBServer::new(runtime).with_auth(auth);
+        for (collection, canary) in [
+            ("b112_iam", "b112_iam_canary"),
+            ("b112_masked", "b112_mask_canary"),
+            ("b112_rls", "b112_rls_canary"),
+        ] {
+            for (path, body) in [
+                (
+                    "/multimodal/search",
+                    format!(r#"{{"query":"{canary}","collections":["{collection}"]}}"#),
+                ),
+                (
+                    "/search",
+                    format!(
+                        r#"{{"index":"secret","value":"{canary}","collections":["{collection}"]}}"#
+                    ),
+                ),
+            ] {
+                let response = b108_http(&server, Some(&writer), "POST", path, &body);
+                assert_eq!(
+                    b112_match_count(&response),
+                    0,
+                    "{collection} {path}: {response:?}"
+                );
+            }
+        }
+        let open = b108_http(
+            &server,
+            Some(&writer),
+            "POST",
+            "/multimodal/search",
+            r#"{"query":"b112_open_canary","collections":["b112_open"]}"#,
+        );
+        assert_eq!(b112_match_count(&open), 1);
+
+        let open_runtime = RedDBRuntime::in_memory().expect("auth-disabled runtime");
+        open_runtime
+            .execute_query("CREATE TABLE b112_noauth (id INTEGER PRIMARY KEY, secret TEXT)")
+            .expect("open table");
+        open_runtime
+            .execute_query("INSERT INTO b112_noauth (id, secret) VALUES (1, 'b112_noauth_canary')")
+            .expect("open row");
+        let open_server = RedDBServer::new(open_runtime);
+        for (path, body) in [
+            (
+                "/multimodal/search",
+                r#"{"query":"b112_noauth_canary","collections":["b112_noauth"]}"#,
+            ),
+            (
+                "/search",
+                r#"{"index":"secret","value":"b112_noauth_canary","collections":["b112_noauth"]}"#,
+            ),
+        ] {
+            let response = b108_http(&open_server, None, "POST", path, body);
+            assert_eq!(b112_match_count(&response), 1, "{path}: {response:?}");
+        }
+    }
+
     #[test]
     fn tenant_bearer_is_authoritative_for_query_stream_scope() {
         let (server, store) = server_with_open_store();

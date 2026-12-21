@@ -646,16 +646,39 @@ impl RedDBRuntime {
         }
     }
 
-    /// Whether search may read or score `collection` for the caller. System
-    /// collections (`red`, `red.*`, the retired `red_config`) are visible only
-    /// to an admin, by the same rule as sensitive config redaction.
+    /// Whether search may read or score `collection` for the caller. This is
+    /// the collection gate shared by every search mode before raw entities
+    /// reach a response.
     pub(crate) fn search_collection_visible(&self, collection: &str) -> bool {
-        !super::impl_ddl::is_system_schema_name(collection) || self.may_read_sensitive_config()
+        if super::impl_ddl::is_system_schema_name(collection) && !self.may_read_sensitive_config() {
+            return false;
+        }
+        if self
+            .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+            .is_err()
+        {
+            return false;
+        }
+        // Search results serialize raw entities. Until the search response
+        // applies column policies, do not return any part of a masked table
+        // to a client (including fields used for scoring or expansion).
+        let client_request = super::execution_context::current_auth_identity().is_some()
+            || super::execution_context::anonymous_request_active();
+        !client_request
+            || !self
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    contract
+                        .declared_columns
+                        .iter()
+                        .any(|column| column.masking.is_some())
+                })
     }
 
     /// The collections a search may touch: the requested ones (default: all)
-    /// minus the system collections the caller may not read. Decided on the
-    /// request thread, before any fan-out.
+    /// minus collections the caller may not read. Decided on the request
+    /// thread, before any fan-out.
     pub(crate) fn search_scope(&self, collections: Option<Vec<String>>) -> Option<Vec<String>> {
         let mut scope = runtime_search_collections(&self.inner.db.snapshot(), collections);
         if let Some(names) = scope.as_mut() {
@@ -862,28 +885,33 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let fetch_limit = result_limit.saturating_mul(2).max(32);
+        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+        let mut rls_cache = HashMap::new();
 
         // Use the dedicated ContextIndex instead of _mm_index metadata
         let hits = store
             .context_index()
             .search(&query, fetch_limit, allowed_collections.as_ref());
-        let index_hits = hits.len();
-
         let mut scored: HashMap<u64, (UnifiedEntity, usize)> = HashMap::new();
         for hit in &hits {
-            if !self.search_collection_visible(&hit.collection) {
-                continue;
-            }
             if let Some(entity) = store.get(&hit.collection, hit.entity_id) {
+                if !self.search_entity_allowed(
+                    &hit.collection,
+                    &entity,
+                    snapshot.as_ref(),
+                    &mut rls_cache,
+                ) {
+                    continue;
+                }
                 scored
                     .entry(hit.entity_id.raw())
                     .or_insert((entity, hit.matched_tokens));
             }
         }
+        let index_hits = scored.len();
 
         // Fallback: global scan if ContextIndex returned nothing
         if scored.is_empty() {
-            let snapshot = crate::runtime::impl_core::capture_current_snapshot();
             let query_tokens = tokenize_query(&query);
             if let Some(collections) = collection_scope {
                 for collection in collections {
@@ -891,6 +919,14 @@ impl RedDBRuntime {
                         continue;
                     };
                     for entity in manager.scan(snapshot.as_ref(), |_| true) {
+                        if !self.search_entity_allowed(
+                            &collection,
+                            &entity,
+                            snapshot.as_ref(),
+                            &mut rls_cache,
+                        ) {
+                            continue;
+                        }
                         let entity_tokens = entity_tokens_for_search(&entity);
                         let overlap = query_tokens
                             .iter()
@@ -984,8 +1020,6 @@ impl RedDBRuntime {
             fetch_limit,
             allowed_collections.as_ref(),
         );
-        let index_hits = hits.len();
-
         if hits.is_empty() {
             // Fallback to multimodal token search
             return self.search_multimodal(
@@ -997,13 +1031,21 @@ impl RedDBRuntime {
             );
         }
 
-        let mut result = DslQueryResult {
-            matches: hits
-                .into_iter()
-                .filter(|hit| self.search_collection_visible(&hit.collection))
-                .filter_map(|hit| {
-                    store.get(&hit.collection, hit.entity_id).map(|entity| {
-                        ScoredMatch {
+        let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+        let mut rls_cache = HashMap::new();
+        let matches: Vec<ScoredMatch> = hits
+            .into_iter()
+            .filter_map(|hit| {
+                store
+                    .get(&hit.collection, hit.entity_id)
+                    .and_then(|entity| {
+                        self.search_entity_allowed(
+                            &hit.collection,
+                            &entity,
+                            snapshot.as_ref(),
+                            &mut rls_cache,
+                        )
+                        .then_some(ScoredMatch {
                             entity,
                             score: hit.score,
                             components: MatchComponents {
@@ -1014,10 +1056,13 @@ impl RedDBRuntime {
                                 ..Default::default()
                             },
                             path: None,
-                        }
+                        })
                     })
-                })
-                .collect(),
+            })
+            .collect();
+        let index_hits = matches.len();
+        let mut result = DslQueryResult {
+            matches,
             scanned: index_hits,
             execution_time_us: started.elapsed().as_micros() as u64,
             explanation: format!(
