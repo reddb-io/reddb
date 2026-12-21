@@ -3,8 +3,8 @@
 use super::*;
 use crate::auth::policies::{EvalContext, ResourceRef};
 use crate::presentation::cache::{
-    self, cache_field, cache_fields, cache_hit_json, cache_integer, cache_miss_json,
-    CachePolicyInput, CachePutInput, KEY_BYTES_MAX, NAMESPACE_BYTES_MAX, VALUE_BYTES_MAX,
+    self, cache_field, cache_fields, cache_integer, CachePolicyInput, CachePutInput, KEY_BYTES_MAX,
+    NAMESPACE_BYTES_MAX, VALUE_BYTES_MAX,
 };
 use crate::serde_json::JsonDecode;
 use crate::server::handlers_auth::resolve_auth_caller;
@@ -160,19 +160,16 @@ impl RedDBServer {
             }
             "get" => {
                 let key = cache_segment(key, KEY_BYTES_MAX)?;
-                match cache.get(&namespace, &key) {
-                    Some(hit) => {
-                        let body =
-                            cache::cache_hit_body(&key, &hit, crate::utils::now_unix_millis());
-                        return Ok(HttpResponse {
-                            status: 200,
-                            body: body.into(),
-                            content_type: "application/json",
-                            extra_headers: Vec::new(),
-                        });
-                    }
-                    None => cache_miss_json(&key),
-                }
+                let body = match cache.get(&namespace, &key) {
+                    Some(hit) => cache::cache_hit_body(&key, &hit, crate::utils::now_unix_millis()),
+                    None => cache::cache_miss_body(&key),
+                };
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: body.into(),
+                    content_type: "application/json",
+                    extra_headers: Vec::new(),
+                });
             }
             "mget" => {
                 if request.body.len() > BATCH_KEYS_BODY_BYTES_MAX {
@@ -180,15 +177,35 @@ impl RedDBServer {
                 }
                 let input: CacheMgetInput = cache_json(request.body)?;
                 validate_batch_count(input.keys.len())?;
-                let mut entries = Vec::with_capacity(input.keys.len());
-                for key in input.keys {
-                    validate_cache_text(&key, KEY_BYTES_MAX, false)?;
-                    entries.push(match cache.get(&namespace, &key) {
-                        Some(hit) => cache_hit_json(&key, &hit),
-                        None => cache_miss_json(&key),
-                    });
+                let mut key_bytes = 0usize;
+                for key in &input.keys {
+                    validate_cache_text(key, KEY_BYTES_MAX, false)?;
+                    key_bytes = key_bytes.saturating_add(key.len());
                 }
-                crate::json!({ "entries": entries })
+                let now_ms = crate::utils::now_unix_millis();
+                let mut body = String::with_capacity(
+                    16usize
+                        .saturating_add(key_bytes)
+                        .saturating_add(input.keys.len().saturating_mul(256)),
+                );
+                body.push_str(r#"{"entries":["#);
+                for (idx, key) in input.keys.iter().enumerate() {
+                    if idx > 0 {
+                        body.push(',');
+                    }
+                    match cache.get(&namespace, key) {
+                        Some(hit) => cache::write_cache_hit(&mut body, key, &hit, now_ms),
+                        None => cache::write_cache_miss(&mut body, key),
+                    }
+                    .expect("writing JSON to a String cannot fail");
+                }
+                body.push_str("]}");
+                return Ok(HttpResponse {
+                    status: 200,
+                    body: body.into(),
+                    content_type: "application/json",
+                    extra_headers: Vec::new(),
+                });
             }
             "mput" => {
                 if request.body.len() > BATCH_VALUE_BYTES_MAX * 2 {
@@ -976,5 +993,185 @@ mod tests {
                 403
             );
         }
+    }
+
+    #[test]
+    fn b101_http_mget_direct_json_parity_order_dups_escapes_expiry_binary_and_headers() {
+        let server = server();
+        let binary_payload: Vec<u8> = (0u8..=255u8).collect();
+        let escaped_key = "a/\"quote\"\\slash:café-東京";
+        let mput_body = ::serde_json::json!({
+            "entries": [
+                {
+                    "key": "k_bin",
+                    "value": Base64::Standard.encode(&binary_payload),
+                    "policy": { "version": 7 }
+                },
+                {
+                    "key": escaped_key,
+                    "value": Base64::Standard.encode(b"escaped-val"),
+                    "ttl_ms": 600_000,
+                    "policy": { "version": 42 }
+                },
+                {
+                    "key": "k_expiring",
+                    "value": Base64::Standard.encode(b"ephemeral"),
+                    "ttl_ms": 1
+                },
+                {
+                    "key": "k_empty",
+                    "value": Base64::Standard.encode([])
+                }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            value(request(
+                &server,
+                "POST",
+                "/cache/ns/b101/mput",
+                &mput_body,
+                None,
+            ))["stored"],
+            4
+        );
+
+        // Wait for `k_expiring` to expire so it exercises expired -> miss conversion in mget.
+        std::thread::sleep(Duration::from_millis(15));
+
+        // 1. All-miss batch + Content-Type & Cache-Control header parity.
+        let miss_resp = request(
+            &server,
+            "POST",
+            "/cache/ns/b101/mget",
+            r#"{"keys":["absent_1","absent_2","absent_1"]}"#,
+            None,
+        );
+        assert_eq!(miss_resp.status, 200);
+        assert_eq!(miss_resp.content_type, "application/json");
+        assert!(miss_resp
+            .extra_headers
+            .iter()
+            .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
+        let miss_json = value(miss_resp);
+        let miss_entries = miss_json["entries"].as_array().expect("miss entries");
+        assert_eq!(miss_entries.len(), 3);
+        for (idx, expected_key) in ["absent_1", "absent_2", "absent_1"].iter().enumerate() {
+            assert_eq!(miss_entries[idx]["key"], *expected_key);
+            assert!(miss_entries[idx]["value"].is_null());
+            assert!(miss_entries[idx]["size_bytes"].is_null());
+            assert!(miss_entries[idx]["expires_at_unix_ms"].is_null());
+            assert!(miss_entries[idx]["ttl_ms"].is_null());
+            assert!(miss_entries[idx]["version"].is_null());
+            assert_eq!(miss_entries[idx]["stale"], false);
+        }
+
+        // 2. Mixed batch with exact order, duplicate hits & misses, escaped/Unicode keys,
+        //    binary payload, empty payload, and expired key.
+        let query_keys = vec![
+            escaped_key,
+            "k_bin",
+            "missing_mid",
+            "k_bin",
+            "k_expiring",
+            "k_empty",
+            escaped_key,
+            "missing_mid",
+        ];
+        let req_body = ::serde_json::json!({ "keys": query_keys }).to_string();
+        let resp = request(&server, "POST", "/cache/ns/b101/mget", &req_body, None);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.content_type, "application/json");
+        assert!(resp
+            .extra_headers
+            .iter()
+            .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
+
+        // Verify compact JSON keys are in canonical BTreeMap order by re-serializing via crate::json!
+        let raw_body = String::from_utf8(resp.body.to_vec()).expect("utf8 json");
+        let parsed = value(resp);
+        let entries = parsed["entries"].as_array().expect("mixed entries");
+        assert_eq!(entries.len(), query_keys.len());
+
+        // Entry 0 & 6: escaped/Unicode key hit with TTL & version.
+        for idx in [0, 6] {
+            assert_eq!(entries[idx]["key"], escaped_key);
+            assert_eq!(
+                entries[idx]["value"],
+                Base64::Standard.encode(b"escaped-val")
+            );
+            assert_eq!(entries[idx]["size_bytes"], 11);
+            assert_eq!(entries[idx]["version"], 42);
+            assert_eq!(entries[idx]["stale"], false);
+            assert!(entries[idx]["expires_at_unix_ms"].as_i64().is_some());
+            assert!(entries[idx]["ttl_ms"]
+                .as_i64()
+                .is_some_and(|ttl| (0..=600_000).contains(&ttl)));
+        }
+        // Entry 0 and Entry 6 must share the same batch logical timestamp (identical ttl_ms).
+        assert_eq!(entries[0]["ttl_ms"], entries[6]["ttl_ms"]);
+
+        // Entry 1 & 3: duplicate binary payload hits.
+        for idx in [1, 3] {
+            assert_eq!(entries[idx]["key"], "k_bin");
+            assert_eq!(
+                entries[idx]["value"],
+                Base64::Standard.encode(&binary_payload)
+            );
+            assert_eq!(entries[idx]["size_bytes"], 256);
+            assert_eq!(entries[idx]["version"], 7);
+            assert!(entries[idx]["expires_at_unix_ms"].is_null());
+            assert!(entries[idx]["ttl_ms"].is_null());
+            assert_eq!(entries[idx]["stale"], false);
+        }
+
+        // Entry 2, 4 (expired), 7: misses.
+        for (idx, expected_key) in [(2, "missing_mid"), (4, "k_expiring"), (7, "missing_mid")] {
+            assert_eq!(entries[idx]["key"], expected_key);
+            assert!(entries[idx]["value"].is_null());
+            assert!(entries[idx]["size_bytes"].is_null());
+            assert!(entries[idx]["expires_at_unix_ms"].is_null());
+            assert!(entries[idx]["ttl_ms"].is_null());
+            assert!(entries[idx]["version"].is_null());
+            assert_eq!(entries[idx]["stale"], false);
+        }
+
+        // Entry 5: 0-byte payload hit.
+        assert_eq!(entries[5]["key"], "k_empty");
+        assert_eq!(entries[5]["value"], "");
+        assert_eq!(entries[5]["size_bytes"], 0);
+        assert_eq!(entries[5]["stale"], false);
+
+        // Canonical JSON round-trip check via crate::json::Value (BTreeMap-sorted keys).
+        let canonical = crate::serde_json::from_str::<JsonValue>(&raw_body)
+            .expect("valid crate json")
+            .to_string_compact();
+        assert_eq!(raw_body, canonical);
+
+        // 3. Invalid key inside batch (empty or control char) fails closed with 400.
+        for bad_body in [
+            r#"{"keys":["k_bin",""]}"#,
+            r#"{"keys":["k_bin","bad\u0000key"]}"#,
+            r#"{"keys":[]}"#,
+        ] {
+            assert_eq!(
+                request(&server, "POST", "/cache/ns/b101/mget", bad_body, None).status,
+                400,
+                "expected 400 for {bad_body}"
+            );
+        }
+
+        // 4. Single GET miss also uses direct JSON writer with exact header & JSON parity.
+        let single_miss = request(&server, "GET", "/cache/ns/b101/not-here", "", None);
+        assert_eq!(single_miss.status, 200);
+        assert_eq!(single_miss.content_type, "application/json");
+        assert!(single_miss
+            .extra_headers
+            .iter()
+            .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
+        assert_eq!(
+            String::from_utf8(single_miss.body.to_vec()).expect("utf8"),
+            crate::presentation::cache::cache_miss_json("not-here").to_string_compact()
+        );
     }
 }

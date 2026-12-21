@@ -170,13 +170,25 @@ pub(crate) fn cache_hit_body(key: &str, hit: &BlobCacheHit, now_ms: u64) -> Stri
     out
 }
 
-fn write_cache_hit(
+/// Single HTTP GET misses can encode directly into the final compact JSON buffer.
+pub(crate) fn cache_miss_body(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 128);
+    write_cache_miss(&mut out, key).expect("writing JSON to a String cannot fail");
+    out
+}
+
+pub(crate) fn write_cache_hit(
     out: &mut String,
     key: &str,
     hit: &BlobCacheHit,
     now_ms: u64,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
+
+    // Reserve for large values in multi-entry batches without reallocating
+    // already-sized single-entry buffers.
+    let encoded_len = hit.value().len().div_ceil(3) * 4;
+    out.reserve(encoded_len + key.len() + 192);
 
     // Match the BTreeMap order used by the batch and RPC encoders.
     let [expires_at, ttl_ms, version] = cache_hit_numbers(hit, now_ms);
@@ -196,6 +208,16 @@ fn write_cache_hit(
     out.push_str(r#"","version":"#);
     version.write_compact_to(out)?;
     out.push('}');
+    Ok(())
+}
+
+pub(crate) fn write_cache_miss(out: &mut String, key: &str) -> std::fmt::Result {
+    use reddb_types::serde_json::write_quoted_string;
+
+    // Match the BTreeMap order used by `cache_miss_json`.
+    out.push_str(r#"{"expires_at_unix_ms":null,"key":"#);
+    write_quoted_string(out, key)?;
+    out.push_str(r#","size_bytes":null,"stale":false,"ttl_ms":null,"value":null,"version":null}"#);
     Ok(())
 }
 
@@ -290,5 +312,112 @@ mod tests {
         let (body, count) = measure_allocations(|| cache_hit_body("key", &hit, 1000));
         assert_eq!(count.allocs, 1);
         assert_eq!(count.allocated_bytes, body.capacity());
+    }
+
+    #[test]
+    fn b101_cache_miss_and_mget_direct_json_match_value_encoder_byte_for_byte() {
+        use crate::storage::no_malloc_hot_paths::measure_allocations;
+
+        let now = 1_700_000_000_000u64;
+        for key in [
+            "plain",
+            "a/\"ação\\\n東京",
+            "k:with:colons/and spaces",
+            "escaped\t\r\"\\key",
+        ] {
+            let expected_miss = cache_miss_json(key).to_string_compact();
+            let direct_miss = cache_miss_body(key);
+            assert_eq!(direct_miss, expected_miss, "miss mismatch for key={key:?}");
+        }
+
+        let (miss_body, miss_allocs) = measure_allocations(|| cache_miss_body("missing-key"));
+        assert_eq!(miss_allocs.allocs, 1);
+        assert_eq!(miss_allocs.allocated_bytes, miss_body.capacity());
+
+        // Mixed hit/miss/stale/duplicate/binary/escaped batch matches JsonValue encoder byte-for-byte.
+        let batch_items: Vec<(&str, Option<BlobCacheHit>)> = vec![
+            (
+                "k0",
+                Some(BlobCacheHit::new(
+                    Arc::from([0u8, 1, 2, 255, 128, 13, 10]),
+                    None,
+                    Some(1),
+                    Some(now + 60_000),
+                )),
+            ),
+            ("missing-a", None),
+            (
+                "a/\"ação\\\n東京",
+                Some(BlobCacheHit::new_stale(
+                    Arc::from(b"stale-payload".as_slice()),
+                    None,
+                    Some(9_007_199_254_740_993),
+                    Some(now - 50),
+                    500,
+                )),
+            ),
+            (
+                "k0",
+                Some(BlobCacheHit::new(
+                    Arc::from([0u8, 1, 2, 255, 128, 13, 10]),
+                    None,
+                    Some(1),
+                    Some(now + 60_000),
+                )),
+            ),
+            (
+                "empty-bytes",
+                Some(BlobCacheHit::new(
+                    Arc::from([] as [u8; 0]),
+                    None,
+                    Some(u64::MAX),
+                    Some(u64::MAX),
+                )),
+            ),
+            ("missing-a", None),
+        ];
+
+        let expected_entries: Vec<JsonValue> = batch_items
+            .iter()
+            .map(|(k, hit)| match hit {
+                Some(h) => cache_hit_json_at(k, h, now),
+                None => cache_miss_json(k),
+            })
+            .collect();
+        let expected_batch = crate::json!({ "entries": expected_entries }).to_string_compact();
+
+        let key_bytes: usize = batch_items.iter().map(|(k, _)| k.len()).sum();
+        let mut direct_batch = String::with_capacity(16 + key_bytes + batch_items.len() * 256);
+        direct_batch.push_str(r#"{"entries":["#);
+        for (idx, (k, hit)) in batch_items.iter().enumerate() {
+            if idx > 0 {
+                direct_batch.push(',');
+            }
+            match hit {
+                Some(h) => write_cache_hit(&mut direct_batch, k, h, now).unwrap(),
+                None => write_cache_miss(&mut direct_batch, k).unwrap(),
+            }
+        }
+        direct_batch.push_str("]}");
+        assert_eq!(direct_batch, expected_batch);
+
+        // 32 x 64 B batch writes directly into a single response buffer allocation.
+        let keys_32: Vec<String> = (0..32).map(|i| format!("item:{i:04}")).collect();
+        let hit_64 = BlobCacheHit::new(Arc::from([0xABu8; 64]), None, Some(42), Some(now + 5_000));
+        let (buf_32, allocs_32) = measure_allocations(|| {
+            let kb: usize = keys_32.iter().map(String::len).sum();
+            let mut out = String::with_capacity(16 + kb + keys_32.len() * 256);
+            out.push_str(r#"{"entries":["#);
+            for (idx, k) in keys_32.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_cache_hit(&mut out, k, &hit_64, now).unwrap();
+            }
+            out.push_str("]}");
+            out
+        });
+        assert_eq!(allocs_32.allocs, 1);
+        assert_eq!(allocs_32.allocated_bytes, buf_32.capacity());
     }
 }
