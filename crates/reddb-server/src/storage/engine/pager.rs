@@ -670,6 +670,26 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
     fn allocate_page(&self, kind: super::page::PageType) -> Result<Page, PagerError> {
         self.core.allocate_page(kind)
     }
+    fn allocate_initialized_pages(
+        &self,
+        page_type: super::page::PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<u32>, PagerError> {
+        self.core
+            .allocate_initialized_pages(page_type, count, bypass_cache, fill)
+    }
+    fn allocate_initialized_pages_with_digests(
+        &self,
+        page_type: super::page::PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<(u32, [u8; 32])>, PagerError> {
+        self.core
+            .allocate_initialized_pages_with_digests(page_type, count, bypass_cache, fill)
+    }
     fn free_page(&self, id: u32) -> Result<(), PagerError> {
         self.core.free_page(id)
     }

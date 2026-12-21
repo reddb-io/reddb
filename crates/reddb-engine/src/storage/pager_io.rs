@@ -142,12 +142,16 @@ pub fn write_page<F: VfsFile>(file: &mut F, page_id: u32, page: &Page) -> Result
 
 /// Only homes covered by an unpublished reservation or a durable before-image.
 /// Leave gaps, DWB frames and all publication barriers to the caller.
-pub(super) fn write_unpublished_pages<F: VfsFile>(
+///
+/// Reuses a caller-owned scratch buffer across chunks so multi-megabyte
+/// checkpoint flushes avoid repeated `1 MiB` buffer allocations and page
+/// faults (`B-114b`).
+pub(super) fn write_unpublished_pages_with_buf<F: VfsFile>(
     file: &mut F,
     pages: &[(u32, &Page)],
+    buf: &mut Vec<u8>,
 ) -> Result<(), PagerIoError> {
     const MAX_RUN: usize = 1024 * 1024 / PAGE_SIZE;
-    let mut buf = Vec::new();
     for run in pages.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
         for chunk in run.chunks(MAX_RUN) {
             let (first, page) = chunk[0];
@@ -155,13 +159,16 @@ pub(super) fn write_unpublished_pages<F: VfsFile>(
                 write_page(file, first, page)?;
                 continue;
             }
+            let needed = chunk.len() * PAGE_SIZE;
             buf.clear();
-            buf.reserve_exact(chunk.len() * PAGE_SIZE);
+            if buf.capacity() < needed {
+                buf.reserve_exact(needed - buf.len());
+            }
             for (_, page) in chunk {
                 buf.extend_from_slice(page.as_bytes());
             }
             file.seek(SeekFrom::Start(u64::from(first) * PAGE_SIZE as u64))?;
-            file.write_all(&buf)?;
+            file.write_all(buf)?;
         }
     }
     Ok(())

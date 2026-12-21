@@ -303,6 +303,10 @@ pub struct Pager<F: VfsFile, W: WalBarrier> {
     writeback_failed: std::sync::atomic::AtomicBool,
     /// Page cache
     cache: PageCache,
+    /// Reusable contiguous write buffer (`<= 1 MiB`) shared by unpublished
+    /// direct-stream page flushes (`B-114b`), eliminating repeated `1 MiB`
+    /// allocations and OS page faults per checkpoint flush batch.
+    unpublished_write_buf: parking_lot::Mutex<Vec<u8>>,
     /// Recovery images must survive cache eviction without writing the source.
     read_only_recovery: RwLock<std::collections::HashMap<u32, Page>>,
     /// Free page list
@@ -406,6 +410,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             staged_pages_active: std::sync::atomic::AtomicBool::new(false),
             writeback_failed: std::sync::atomic::AtomicBool::new(false),
             cache: PageCache::new(config.cache_size),
+            unpublished_write_buf: parking_lot::Mutex::new(Vec::new()),
             read_only_recovery: RwLock::new(std::collections::HashMap::new()),
             freelist: RwLock::new(FreeList::new()),
             deferred_reclamation: Mutex::new(DeferredPageReclamation::default()),
@@ -1675,6 +1680,298 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         Ok(page)
     }
 
+    /// Allocate `count` pages of `page_type`, invoke `fill(&ids, &mut pages)`
+    /// once, checksum once, and persist them in a single batched operation
+    /// (`B-114b`).
+    pub fn allocate_initialized_pages(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<u32>, PagerError> {
+        let pairs =
+            self.allocate_initialized_pages_inner(page_type, count, bypass_cache, false, fill)?;
+        Ok(pairs.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Like [`Self::allocate_initialized_pages`], additionally computing and
+    /// returning each page's post-checksum BLAKE3 image digest in one pass
+    /// (parallelized when `full` is enabled and `count >= 16`).
+    pub fn allocate_initialized_pages_with_digests(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<(u32, [u8; 32])>, PagerError> {
+        self.allocate_initialized_pages_inner(page_type, count, bypass_cache, true, fill)
+    }
+
+    fn allocate_initialized_pages_inner(
+        &self,
+        page_type: PageType,
+        count: usize,
+        bypass_cache: bool,
+        compute_digests: bool,
+        mut fill: impl FnMut(&[u32], &mut [Page]),
+    ) -> Result<Vec<(u32, [u8; 32])>, PagerError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let _ownership = self.lock_ownership_mutations();
+        self.ensure_writeback_available()?;
+        if self.config.read_only {
+            return Err(PagerError::ReadOnly);
+        }
+
+        let mut ids = Vec::with_capacity(count);
+        if self.batch_active()? {
+            let count_u32 = u32::try_from(count)
+                .map_err(|_| PagerError::InvalidDatabase("page count overflow".into()))?;
+            let mut header = self.header_write()?;
+            let start = header.page_count;
+            let end = start
+                .checked_add(count_u32)
+                .ok_or_else(|| PagerError::InvalidDatabase("page count overflow".into()))?;
+            header.page_count = end;
+            *self.header_dirty_lock()? = true;
+            ids.extend(start..end);
+        } else {
+            let mut freelist = self.freelist_write()?;
+            self.complete_allocation_fence()?;
+            let evacuate = self
+                .evacuate_to_tail
+                .load(std::sync::atomic::Ordering::Acquire);
+            while !evacuate
+                && ids.len() < count
+                && (freelist.next_in_memory_page().is_some() || freelist.trunk_head() != 0)
+            {
+                if let Some(id) = freelist.next_in_memory_page() {
+                    self.record_ownership(|wal| wal.reserve_pages(id, 1))?;
+                    let allocated = freelist
+                        .allocate()
+                        .expect("free page checked while allocator is locked");
+                    self.allocation_reused
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    ids.push(allocated);
+                } else {
+                    let trunk_id = freelist.trunk_head();
+                    let trunk = self.read_page(trunk_id).map_err(|e| match e {
+                        PagerError::PageNotFound(_) => {
+                            PagerError::InvalidDatabase("Freelist trunk missing".to_string())
+                        }
+                        other => other,
+                    })?;
+                    if trunk.page_id() != trunk_id {
+                        return Err(PagerError::InvalidDatabase(
+                            "misdirected freelist trunk".into(),
+                        ));
+                    }
+                    let mut detached = FreeList::new();
+                    detached
+                        .load_from_trunk(&trunk)
+                        .map_err(|e| PagerError::InvalidDatabase(format!("Freelist: {e}")))?;
+                    let mut pages = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    let page_count = self.page_count()?;
+                    while let Some(id) = detached.allocate() {
+                        if id < FIRST_ALLOCATABLE_PAGE || id >= page_count || !seen.insert(id) {
+                            return Err(PagerError::InvalidDatabase(
+                                "invalid freelist trunk page".into(),
+                            ));
+                        }
+                        pages.push(id);
+                    }
+                    let mut journaled = false;
+                    self.record_ownership(|wal| {
+                        journaled = wal.has_page_ownership_journal()?;
+                        Ok(())
+                    })?;
+                    let allocated = if !journaled {
+                        self.allocate_unjournaled_trunk(&mut freelist, trunk, &pages)?
+                    } else {
+                        self.record_ownership(|wal| wal.detach_free_pages(&pages))?;
+                        freelist
+                            .load_from_trunk(&trunk)
+                            .map_err(|e| PagerError::InvalidDatabase(format!("Freelist: {e}")))?;
+                        freelist.sort_lowest_first_for_allocation();
+                        let mut header = self.header_write()?;
+                        header.freelist_head = freelist.trunk_head();
+                        *self.header_dirty_lock()? = true;
+                        drop(header);
+                        self.allocation_fence_pending
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        self.complete_allocation_fence()?;
+                        let next = freelist.next_in_memory_page().ok_or_else(|| {
+                            PagerError::InvalidDatabase(
+                                "Freelist empty after trunk load".to_string(),
+                            )
+                        })?;
+                        self.record_ownership(|wal| wal.reserve_pages(next, 1))?;
+                        let id = freelist.allocate().ok_or_else(|| {
+                            PagerError::InvalidDatabase(
+                                "Freelist empty after trunk load".to_string(),
+                            )
+                        })?;
+                        self.allocation_reused
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        id
+                    };
+                    ids.push(allocated);
+                }
+            }
+            let remaining = count - ids.len();
+            if remaining > 0 {
+                let rem_u32 = u32::try_from(remaining)
+                    .map_err(|_| PagerError::InvalidDatabase("page count overflow".into()))?;
+                let mut header = self.header_write()?;
+                let start = header.page_count;
+                let end = start
+                    .checked_add(rem_u32)
+                    .ok_or_else(|| PagerError::InvalidDatabase("page count overflow".into()))?;
+                // Reserve the entire contiguous tail run in ONE ownership call.
+                self.record_ownership(|wal| wal.reserve_pages(start, rem_u32))?;
+                header.page_count = end;
+                *self.header_dirty_lock()? = true;
+                ids.extend(start..end);
+            }
+        }
+
+        let mut pages: Vec<Page> = ids.iter().map(|&id| Page::new(page_type, id)).collect();
+        fill(&ids, &mut pages);
+
+        let digests: Vec<(u32, [u8; 32])> = if compute_digests {
+            #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+            {
+                if pages.len() >= 16 {
+                    use rayon::prelude::*;
+                    pages
+                        .par_iter_mut()
+                        .map(|page| {
+                            page.update_checksum();
+                            (page.page_id(), page.image_digest())
+                        })
+                        .collect()
+                } else {
+                    pages
+                        .iter_mut()
+                        .map(|page| {
+                            page.update_checksum();
+                            (page.page_id(), page.image_digest())
+                        })
+                        .collect()
+                }
+            }
+            #[cfg(not(all(feature = "full", not(target_arch = "wasm32"))))]
+            {
+                pages
+                    .iter_mut()
+                    .map(|page| {
+                        page.update_checksum();
+                        (page.page_id(), page.image_digest())
+                    })
+                    .collect()
+            }
+        } else {
+            #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+            {
+                if pages.len() >= 16 {
+                    use rayon::prelude::*;
+                    pages.par_iter_mut().for_each(|page| {
+                        page.update_checksum();
+                    });
+                } else {
+                    for page in &mut pages {
+                        page.update_checksum();
+                    }
+                }
+            }
+            #[cfg(not(all(feature = "full", not(target_arch = "wasm32"))))]
+            {
+                for page in &mut pages {
+                    page.update_checksum();
+                }
+            }
+            ids.iter().map(|&id| (id, [0u8; 32])).collect()
+        };
+
+        let can_stream_direct = bypass_cache
+            && page_type != PageType::Header
+            && !self.batch_active()?
+            && !self.bounded_writeback()?
+            && !self
+                .staged_pages_active
+                .load(std::sync::atomic::Ordering::Acquire)
+            && (!self.dwb_enabled || ids.iter().all(|&id| self.wal.unpublished_reservation(id)));
+
+        if can_stream_direct {
+            // Mandatory durability barrier: every page reservation MUST be
+            // durable in the ownership WAL before any unpublished page image
+            // reaches its home offset in the `.rdb` file.
+            self.record_ownership(|wal| wal.flush_page_ownership())?;
+            for &id in &ids {
+                self.cache.remove(id);
+            }
+            let _publication = self
+                .superblock_publication
+                .lock()
+                .map_err(|_| PagerError::LockPoisoned)?;
+            let mut file = self.file_write()?;
+            self.ensure_writeback_available()?;
+            let staged = self
+                .staged_pages
+                .lock()
+                .map_err(|_| PagerError::LockPoisoned)?;
+            if staged.is_none() {
+                drop(staged);
+                let mut refs: Vec<(u32, &Page)> =
+                    pages.iter().map(|page| (page.page_id(), page)).collect();
+                if !refs.windows(2).all(|w| w[0].0 < w[1].0) {
+                    refs.sort_unstable_by_key(|(id, _)| *id);
+                }
+                let mut scratch = self.unpublished_write_buf.lock();
+                let write_res =
+                    pager_io::write_unpublished_pages_with_buf(&mut *file, &refs, &mut scratch);
+                if self.config.disk_residency && self.config.cache_size < 1024 {
+                    scratch.clear();
+                    scratch.shrink_to_fit();
+                }
+                drop(scratch);
+                if let Err(err) = write_res {
+                    self.writeback_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return Err(err.into());
+                }
+                return Ok(digests);
+            }
+            drop(staged);
+            drop(file);
+            drop(_publication);
+        }
+
+        for page in pages {
+            let pid = page.page_id();
+            if let Some(dirty_page) = self.cache.insert_dirty(pid, page) {
+                self.write_evicted_dirty_page(dirty_page, Some(pid))?;
+            }
+        }
+        Ok(digests)
+    }
+
+    /// Issue a file data sync without flushing cache or superblocks (used by
+    /// off-lock pre-writers that have already streamed unpublished overflow
+    /// pages directly to disk, `B-114b`).
+    pub fn sync_file_data(&self) -> Result<(), PagerError> {
+        self.ensure_writeback_available()?;
+        if self.config.read_only {
+            return Ok(());
+        }
+        let file = self.file_read()?;
+        file.sync_all()?;
+        Ok(())
+    }
+
     /// Keep untouched free IDs reachable on disk when no ownership epoch can
     /// recover a detached trunk. Removing one ID costs one protected page write;
     /// checkpoint/replay epochs retain their batched, journaled allocation path.
@@ -2844,7 +3141,14 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                         guarded.push((*id, page));
                     }
                 }
-                pager_io::write_unpublished_pages(&mut *file, &direct)?;
+                {
+                    let mut scratch = self.unpublished_write_buf.lock();
+                    pager_io::write_unpublished_pages_with_buf(&mut *file, &direct, &mut scratch)?;
+                    if self.config.disk_residency && self.config.cache_size < 1024 {
+                        scratch.clear();
+                        scratch.shrink_to_fit();
+                    }
+                }
                 Ok(pager_io::write_pages(&mut *file, &guarded, true)?)
             } else {
                 Ok(pager_io::write_pages(&mut *file, pages, false)?)
@@ -3386,6 +3690,196 @@ mod positional_io_tests {
                 .read_page_no_checksum(id)
                 .expect("fallback unverified read");
             verify_pattern_page(&raw_page, id, 7);
+        }
+    }
+
+    #[test]
+    fn b114b_direct_stream_overflow_batch_and_prewrite_reopen_parity() {
+        use crate::storage::btree::{value_layout, BTree};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Default)]
+        struct TrackingWalState {
+            reserved: HashSet<u32>,
+            max_reserve_batch: u32,
+            reserve_calls: usize,
+            flushes: usize,
+        }
+
+        #[derive(Clone, Default)]
+        struct TrackingOwnershipWal {
+            state: Arc<parking_lot::Mutex<TrackingWalState>>,
+            published: Arc<AtomicUsize>,
+        }
+
+        impl WalBarrier for TrackingOwnershipWal {
+            fn flush_until(&self, _lsn: u64) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn reserve_pages(&self, start: u32, count: u32) -> std::io::Result<()> {
+                let mut st = self.state.lock();
+                st.reserve_calls += 1;
+                st.max_reserve_batch = st.max_reserve_batch.max(count);
+                for id in start..start + count {
+                    st.reserved.insert(id);
+                }
+                Ok(())
+            }
+            fn flush_page_ownership(&self) -> std::io::Result<()> {
+                self.state.lock().flushes += 1;
+                Ok(())
+            }
+            fn unpublished_reservation(&self, page_id: u32) -> bool {
+                self.published.load(Ordering::Acquire) == 0
+                    && self.state.lock().reserved.contains(&page_id)
+            }
+        }
+
+        let wal = TrackingOwnershipWal::default();
+        let mem = FallbackMemoryFile::default();
+        let pager = Arc::new(
+            Pager::open_owned(
+                mem,
+                PathBuf::from("b114b.rdb"),
+                PagerConfig {
+                    cache_size: 256,
+                    read_only: false,
+                    double_write: true,
+                    ..Default::default()
+                },
+                wal.clone(),
+                true,
+            )
+            .expect("open pager"),
+        );
+        pager
+            .enable_deferred_reclamation()
+            .expect("enable deferred reclamation");
+
+        // Build deterministic incompressible 8 KiB payloads + small inline + 40 KiB multi-page payloads.
+        let make_payload = |idx: usize, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            let mut state = (idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xfeed_face;
+            for byte in &mut out {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = (state & 0xFF) as u8;
+            }
+            out
+        };
+
+        // Phase 1: `BTree::bulk_insert_sorted` with 260 rows (mostly 8 KiB overflow + inline + 40 KiB).
+        let tree = BTree::new_verified(Arc::clone(&pager)).expect("verified btree");
+        let mut batch1: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(260);
+        for i in 0..260usize {
+            let key = (i as u64).to_be_bytes().to_vec();
+            let val = if i % 25 == 0 {
+                make_payload(i, 128) // inline raw
+            } else if i % 40 == 1 {
+                make_payload(i, 40 * 1024) // multi-page overflow chain (3 pages)
+            } else {
+                make_payload(i, 8 * 1024) // single-page overflow
+            };
+            batch1.push((key, val));
+        }
+        tree.bulk_insert_sorted(&batch1)
+            .expect("bulk_insert_sorted with direct-stream overflow");
+
+        {
+            let st = wal.state.lock();
+            assert!(
+                st.max_reserve_batch >= 100,
+                "expected batched contiguous reserve_pages (>= 100), got max_batch={}",
+                st.max_reserve_batch
+            );
+            assert!(
+                st.flushes >= 1,
+                "expected flush_page_ownership barrier before direct-stream overflow write"
+            );
+        }
+        // Verify PageCache was NOT flooded by the ~260 streamed overflow pages.
+        let dirty_after_bulk = pager.cache.dirty_count();
+        assert!(
+            dirty_after_bulk < 64,
+            "streamed overflow pages must bypass PageCache (dirty_count={dirty_after_bulk})"
+        );
+
+        // Phase 2: Pre-write overflow batch directly on raw `Pager` (simulating off-lock
+        // `prepare_off_lock_sparse_delta`), `sync_file_data`, then attach proofs +
+        // `bulk_insert_preencoded_sorted` into the live `BTree`.
+        let mut batch2: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(120);
+        for i in 260..380usize {
+            let key = (i as u64).to_be_bytes().to_vec();
+            let val = if i % 15 == 0 {
+                make_payload(i, 200)
+            } else {
+                make_payload(i, 8 * 1024)
+            };
+            batch2.push((key, val));
+        }
+        let val_refs: Vec<&[u8]> = batch2.iter().map(|(_, v)| v.as_slice()).collect();
+        let prewritten = value_layout::prewrite_overflow_batch(pager.as_ref(), &val_refs)
+            .expect("prewrite_overflow_batch");
+        assert!(prewritten.first_oversize.is_none());
+        assert!(
+            !prewritten.overflow_proofs.is_empty(),
+            "expected prewritten overflow page proofs"
+        );
+        assert_eq!(
+            prewritten.overflow_page_ids().len(),
+            prewritten.overflow_proofs.len()
+        );
+        pager.sync_file_data().expect("off-lock sync_file_data");
+
+        tree.attach_prewritten_page_proofs(&prewritten.overflow_proofs)
+            .expect("attach_prewritten_page_proofs");
+        let preencoded_items: Vec<(&[u8], &[u8])> = prewritten
+            .cells
+            .iter()
+            .map(|(idx, cell)| (batch2[*idx].0.as_slice(), cell.as_slice()))
+            .collect();
+        tree.bulk_insert_preencoded_sorted(&preencoded_items)
+            .expect("bulk_insert_preencoded_sorted");
+
+        let (root_id, proof_root) = tree
+            .seal_page_proofs()
+            .expect("seal_page_proofs")
+            .expect("proof root");
+        pager.sync().expect("final pager sync");
+        drop(tree);
+
+        // Cold reopen from disk with strict verification and check EVERY SINGLE ROW (380/380).
+        let raw = Arc::try_unwrap(pager)
+            .ok()
+            .expect("sole pager owner")
+            .into_inner();
+        let reopened_pager = Arc::new(
+            Pager::open_owned(
+                raw,
+                PathBuf::from("b114b.rdb"),
+                PagerConfig {
+                    cache_size: 64,
+                    read_only: true,
+                    double_write: false,
+                    ..Default::default()
+                },
+                NoWal,
+                false,
+            )
+            .expect("reopen pager"),
+        );
+        let reopened_tree =
+            BTree::with_verified_root(Arc::clone(&reopened_pager), root_id, proof_root)
+                .expect("reopen verified btree");
+        for (k, expected_v) in batch1.iter().chain(batch2.iter()) {
+            let got = reopened_tree
+                .get(k)
+                .expect("verified btree get")
+                .expect("row must exist after reopen");
+            assert_eq!(&got, expected_v, "payload mismatch on reopen");
         }
     }
 }

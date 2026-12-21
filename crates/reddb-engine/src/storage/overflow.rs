@@ -184,33 +184,97 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
     pub fn store(&self, bytes: &[u8]) -> Result<(u32, u64), OverflowError> {
         let total_len = bytes.len() as u64;
         let n_pages = pages_needed(bytes.len());
-
-        let mut page_ids = Vec::with_capacity(n_pages);
-        for _ in 0..n_pages {
-            let page = self.pager.allocate_page(PageType::Overflow)?;
-            page_ids.push(page.page_id());
-        }
-
-        let mut offset = 0usize;
-        for (i, &pid) in page_ids.iter().enumerate() {
-            let next = if i + 1 < page_ids.len() {
-                page_ids[i + 1]
-            } else {
-                0
-            };
-            let chunk_end = (offset + OVERFLOW_PAYLOAD_PER_PAGE).min(bytes.len());
-            let chunk = &bytes[offset..chunk_end];
-            offset = chunk_end;
-
-            let mut page = Page::new(PageType::Overflow, pid);
-            write_chain_header(&mut page, next, chunk.len() as u32);
-            page.content_mut()[OVERFLOW_PAGE_HEADER..OVERFLOW_PAGE_HEADER + chunk.len()]
-                .copy_from_slice(chunk);
-
-            self.pager.write_page(pid, page)?;
-        }
-
+        let page_ids = self.pager.allocate_initialized_pages(
+            PageType::Overflow,
+            n_pages,
+            true,
+            |ids, pages| {
+                let mut offset = 0usize;
+                for (i, page) in pages.iter_mut().enumerate() {
+                    let next = if i + 1 < ids.len() { ids[i + 1] } else { 0 };
+                    let chunk_end = (offset + OVERFLOW_PAYLOAD_PER_PAGE).min(bytes.len());
+                    let chunk = &bytes[offset..chunk_end];
+                    offset = chunk_end;
+                    write_chain_header(page, next, chunk.len() as u32);
+                    page.content_mut()[OVERFLOW_PAGE_HEADER..OVERFLOW_PAGE_HEADER + chunk.len()]
+                        .copy_from_slice(chunk);
+                }
+            },
+        )?;
         Ok((page_ids[0], total_len))
+    }
+
+    /// Store multiple overflow payloads in bounded contiguous batches
+    /// (`<= 256` pages = `4 MiB` per batch), returning `(head_page_id, total_len)`
+    /// for each payload plus every written `(page_id, image_digest)` when
+    /// `collect_digests` is requested (`B-114b`).
+    pub fn store_batch_with_digests(
+        &self,
+        payloads: &[&[u8]],
+        collect_digests: bool,
+    ) -> Result<(Vec<(u32, u64)>, Vec<(u32, [u8; 32])>), OverflowError> {
+        const MAX_BATCH_PAGES: usize = 256;
+        let mut results = Vec::with_capacity(payloads.len());
+        let mut all_digests = Vec::new();
+        let mut start = 0usize;
+        while start < payloads.len() {
+            let mut end = start;
+            let mut total_pages = 0usize;
+            while end < payloads.len() {
+                let needed = pages_needed(payloads[end].len());
+                if end > start && total_pages + needed > MAX_BATCH_PAGES {
+                    break;
+                }
+                total_pages += needed;
+                end += 1;
+            }
+            let slice = &payloads[start..end];
+            let mut chain_heads: Vec<(u32, u64)> = Vec::with_capacity(slice.len());
+            let fill = |ids: &[u32], pages: &mut [Page]| {
+                let mut cursor = 0usize;
+                for &bytes in slice {
+                    let n_pages = pages_needed(bytes.len());
+                    chain_heads.push((ids[cursor], bytes.len() as u64));
+                    let mut offset = 0usize;
+                    for i in 0..n_pages {
+                        let page = &mut pages[cursor + i];
+                        let next = if i + 1 < n_pages {
+                            ids[cursor + i + 1]
+                        } else {
+                            0
+                        };
+                        let chunk_end = (offset + OVERFLOW_PAYLOAD_PER_PAGE).min(bytes.len());
+                        let chunk = &bytes[offset..chunk_end];
+                        offset = chunk_end;
+                        write_chain_header(page, next, chunk.len() as u32);
+                        page.content_mut()
+                            [OVERFLOW_PAGE_HEADER..OVERFLOW_PAGE_HEADER + chunk.len()]
+                            .copy_from_slice(chunk);
+                    }
+                    cursor += n_pages;
+                }
+                debug_assert_eq!(cursor, pages.len());
+            };
+            if collect_digests {
+                let digests = self.pager.allocate_initialized_pages_with_digests(
+                    PageType::Overflow,
+                    total_pages,
+                    true,
+                    fill,
+                )?;
+                all_digests.extend(digests);
+            } else {
+                self.pager.allocate_initialized_pages(
+                    PageType::Overflow,
+                    total_pages,
+                    true,
+                    fill,
+                )?;
+            }
+            results.extend(chain_heads);
+            start = end;
+        }
+        Ok((results, all_digests))
     }
 
     /// Walk the chain and return the concatenated payload.

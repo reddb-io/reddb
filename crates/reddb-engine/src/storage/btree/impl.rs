@@ -100,6 +100,14 @@ impl<P: PageStore> BTree<P> {
         Ok(self.pager.seal()?.map(|proof| (self.root_page_id(), proof)))
     }
 
+    /// Attach digests for overflow pages already allocated and streamed to the
+    /// underlying pager outside this tree (`B-114b`), prior to inserting their
+    /// pointer cells via [`Self::bulk_insert_preencoded_sorted`].
+    pub fn attach_prewritten_page_proofs(&self, proofs: &[(u32, [u8; 32])]) -> BTreeResult<()> {
+        let _writer = self.writer.lock();
+        Ok(self.pager.attach_prewritten_page_proofs(proofs)?)
+    }
+
     /// Check if tree is empty
     pub fn is_empty(&self) -> bool {
         self.root_page_id() == 0
@@ -679,28 +687,47 @@ impl<P: PageStore> BTree<P> {
             }
         }
 
-        // Pre-encode every value through the spill ladder. Oversized
-        // rows are dropped from the encoded batch but remembered so we
-        // can surface the first violation at the end of the call.
-        // Encoding here also allocates overflow pages eagerly, which
-        // mirrors single-key `insert` behaviour and keeps the bulk fast
-        // path below opaque to value shape.
-        let mut encoded: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(items.len());
-        let mut first_oversize: Option<usize> = None;
-        for (key, value) in items {
-            match value_layout::encode(self.pager.as_ref(), value) {
-                Ok(stored) => encoded.push((key.as_slice(), stored)),
-                Err(value_layout::ValueLayoutError::ValueTooLarge(n)) => {
-                    if first_oversize.is_none() {
-                        first_oversize = Some(n);
-                    }
-                }
-                Err(other) => return Err(other.into()),
+        // Pre-encode every value through the spill ladder using parallel LZ4
+        // trial (when `full` + non-WASM) and batched direct-stream overflow
+        // allocation (`B-114b`). Oversized rows are dropped from the encoded
+        // batch but remembered so we surface the first ValueTooLarge at the end.
+        let values: Vec<&[u8]> = items.iter().map(|(_, v)| v.as_slice()).collect();
+        let (encoded_cells, first_oversize) =
+            value_layout::encode_batch(self.pager.as_ref(), &values)?;
+        let encoded_items: Vec<(&[u8], &[u8])> = encoded_cells
+            .iter()
+            .map(|(idx, stored)| (items[*idx].0.as_slice(), stored.as_slice()))
+            .collect();
+
+        self.bulk_insert_encoded_sorted_locked(&encoded_items)?;
+        if let Some(n) = first_oversize {
+            return Err(BTreeError::ValueTooLarge(n));
+        }
+        Ok(())
+    }
+
+    /// Insert sorted `(key, already_encoded_cell)` pairs directly into B-tree
+    /// leaves without re-running `value_layout::encode` (`B-114b`).
+    ///
+    /// Callers that pre-wrote overflow pages off-lock MUST call
+    /// [`Self::attach_prewritten_page_proofs`] before publishing the tree.
+    pub fn bulk_insert_preencoded_sorted(
+        &self,
+        encoded_items: &[(&[u8], &[u8])],
+    ) -> BTreeResult<()> {
+        let _writer = self.writer.lock();
+        if encoded_items.is_empty() {
+            return Ok(());
+        }
+        for (key, _) in encoded_items {
+            if key.len() > MAX_KEY_SIZE {
+                return Err(BTreeError::KeyTooLarge(key.len()));
             }
         }
+        self.bulk_insert_encoded_sorted_locked(encoded_items)
+    }
 
-        let items: Vec<(&[u8], &[u8])> = encoded.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-
+    fn bulk_insert_encoded_sorted_locked(&self, items: &[(&[u8], &[u8])]) -> BTreeResult<()> {
         // Use PostgreSQL-style `16 MiB` `BulkWrite` ring for genuine bulk loads
         // (`>= 64` sorted rows) so bulk ingestion recycles its own dirty ring
         // instead of evicting the hot OLTP working set.
@@ -862,14 +889,6 @@ impl<P: PageStore> BTree<P> {
                 i += 1;
                 last_filled_leaf = None;
             }
-        }
-
-        // Valid rows have all landed by this point; surface the first
-        // oversize so callers still see a `ValueTooLarge` signal
-        // without losing the rest of the batch (AC #5 — one oversized
-        // row in the middle is rejected but the rest land).
-        if let Some(n) = first_oversize {
-            return Err(BTreeError::ValueTooLarge(n));
         }
 
         Ok(())
