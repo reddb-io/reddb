@@ -629,6 +629,254 @@ async fn b98_send_bulk(
         .expect("read binary batch response")
 }
 
+async fn b103_send_sql(
+    stream: &mut tokio::net::TcpStream,
+    correlation_id: u64,
+    sql: &str,
+) -> reddb_wire::redwire::Frame {
+    let frame = reddb_wire::redwire::build_request_frame(
+        correlation_id,
+        reddb_wire::redwire::MessageKind::Query,
+        sql.as_bytes().to_vec(),
+    )
+    .expect("build SQL frame");
+    reddb_wire::redwire::write_frame_async(stream, &frame)
+        .await
+        .expect("send SQL frame");
+    reddb_wire::redwire::read_frame_async(stream)
+        .await
+        .expect("read SQL response")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies() {
+    use reddb_wire::redwire::MessageKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster_with_lease_and_auth(
+        dir.path(),
+        CommitPolicy::Quorum,
+        6,
+        2500,
+        2200,
+        true,
+    )
+    .await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            "CREATE TABLE b103_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create ordinary collection");
+        exec_sql(
+            &rt,
+            "CREATE TABLE b103_tenant_events (id BIGINT PRIMARY KEY, tenant_id TEXT, v BIGINT) PARTITION BY HASH (id) TENANT BY (tenant_id)",
+        )
+        .expect("create tenant collection");
+        exec_sql(
+            &rt,
+            "CREATE TABLE b103_rls_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create RLS collection");
+        exec_sql(
+            &rt,
+            "CREATE POLICY b103_small_only ON b103_rls_events FOR INSERT USING (v < 10)",
+        )
+        .expect("create insert RLS policy");
+        exec_sql(&rt, "ALTER TABLE b103_rls_events ENABLE ROW LEVEL SECURITY")
+            .expect("enable insert RLS");
+    })
+    .await
+    .expect("join DDL");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && nodes
+            .iter()
+            .any(|node| node.coordinator.catalog_snapshot().range_count() != 18)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(nodes
+        .iter()
+        .all(|node| node.coordinator.catalog_snapshot().range_count() == 18));
+
+    let local = keys_owned_by(&nodes[0].coordinator, "b103_events", "node-1", 1, 2);
+    let remote = keys_owned_by(&nodes[0].coordinator, "b103_events", "node-2", 1000, 2);
+    let tenant_local = keys_owned_by(
+        &nodes[0].coordinator,
+        "b103_tenant_events",
+        "node-1",
+        2000,
+        1,
+    )[0];
+    let tenant_remote = keys_owned_by(
+        &nodes[0].coordinator,
+        "b103_tenant_events",
+        "node-2",
+        3000,
+        1,
+    )[0];
+    let rls_local = keys_owned_by(&nodes[0].coordinator, "b103_rls_events", "node-1", 4000, 1)[0];
+    let rls_remote = keys_owned_by(&nodes[0].coordinator, "b103_rls_events", "node-2", 5000, 1)[0];
+
+    let auth = nodes[0].runtime.auth_store().expect("runtime auth store");
+    let reader_token = auth
+        .authenticate("b98_reader", "b98-test-password")
+        .expect("read login")
+        .token;
+    let writer_token = auth
+        .authenticate("b98_writer", "b98-test-password")
+        .expect("write login")
+        .token;
+    let tenant_token = auth
+        .authenticate_in_tenant(Some("acme"), "b98_tenant_writer", "b98-test-password")
+        .expect("tenant login")
+        .token;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind RedWire");
+    let addr = listener.local_addr().expect("RedWire address");
+    let rw_runtime = Arc::new(nodes[0].runtime.clone());
+    let rw_task = tokio::spawn(async move {
+        let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, rw_runtime).await;
+    });
+    let mut reader = b98_connect_bearer(addr, &reader_token).await;
+    let mut writer = b98_connect_bearer(addr, &writer_token).await;
+    let mut tenant_writer = b98_connect_bearer(addr, &tenant_token).await;
+
+    for (cid, key) in [
+        (10, local[0]),
+        (11, remote[0]),
+        (12, local[1]),
+        (13, remote[1]),
+    ] {
+        let sql = format!("INSERT INTO b103_events (id, v) VALUES ({key}, 7)");
+        let reply = b103_send_sql(&mut writer, cid, &sql).await;
+        assert_eq!(
+            reply.kind,
+            MessageKind::Result,
+            "Write role could not insert key={key}: {}",
+            String::from_utf8_lossy(&reply.payload)
+        );
+    }
+
+    let mut cid = 20;
+    for key in [local[0], remote[0]] {
+        for sql in [
+            format!("INSERT INTO b103_events (id, v) VALUES ({key}, 99)"),
+            format!("UPDATE b103_events SET v=99 WHERE id={key}"),
+            format!("DELETE FROM b103_events WHERE id={key}"),
+        ] {
+            let reply = b103_send_sql(&mut reader, cid, &sql).await;
+            assert_eq!(
+                reply.kind,
+                MessageKind::Error,
+                "Read role executed {sql}: {}",
+                String::from_utf8_lossy(&reply.payload)
+            );
+            cid += 1;
+        }
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(read_count_star(&rt, "b103_events"), 4);
+    })
+    .await
+    .expect("join denied-write verification");
+
+    let tenant_allowed = b103_send_sql(
+        &mut tenant_writer,
+        30,
+        &format!(
+            "INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({tenant_local}, 'acme', 7)"
+        ),
+    )
+    .await;
+    assert_eq!(tenant_allowed.kind, MessageKind::Result);
+    for sql in [
+        format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({tenant_remote}, 'globex', 7)"),
+        format!("SELECT id FROM b103_tenant_events WHERE id={tenant_remote}"),
+    ] {
+        let reply = b103_send_sql(&mut tenant_writer, 31, &sql).await;
+        assert_eq!(reply.kind, MessageKind::Error, "remote tenant query: {sql}");
+        assert!(
+            String::from_utf8_lossy(&reply.payload).contains("protected collection"),
+            "unexpected tenant denial for {sql}: {}",
+            String::from_utf8_lossy(&reply.payload)
+        );
+    }
+
+    let rls_allowed = b103_send_sql(
+        &mut writer,
+        40,
+        &format!("INSERT INTO b103_rls_events (id, v) VALUES ({rls_local}, 7)"),
+    )
+    .await;
+    assert_eq!(rls_allowed.kind, MessageKind::Result);
+    for sql in [
+        format!("INSERT INTO b103_rls_events (id, v) VALUES ({rls_remote}, 99)"),
+        format!("SELECT id FROM b103_rls_events WHERE id={rls_remote}"),
+    ] {
+        let reply = b103_send_sql(&mut writer, 41, &sql).await;
+        assert_eq!(reply.kind, MessageKind::Error, "remote RLS query: {sql}");
+        assert!(
+            String::from_utf8_lossy(&reply.payload).contains("protected collection"),
+            "unexpected RLS denial for {sql}: {}",
+            String::from_utf8_lossy(&reply.payload)
+        );
+    }
+
+    rw_task.abort();
+    for node in nodes {
+        node.kill();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn b103_no_auth_cluster_remote_sql_still_works() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            "CREATE TABLE b103_open_events (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)",
+        )
+        .expect("create unauthenticated collection");
+    })
+    .await
+    .expect("join DDL");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && nodes
+            .iter()
+            .any(|node| node.coordinator.catalog_snapshot().range_count() != 6)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(nodes
+        .iter()
+        .all(|node| node.coordinator.catalog_snapshot().range_count() == 6));
+    let key = keys_owned_by(&nodes[0].coordinator, "b103_open_events", "node-2", 1000, 1)[0];
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt,
+            &format!("INSERT INTO b103_open_events (id, v) VALUES ({key}, 7)"),
+        )
+        .expect("unauthenticated remote insert");
+        assert_eq!(read_count_star(&rt, "b103_open_events"), 1);
+    })
+    .await
+    .expect("join unauthenticated query");
+    for node in nodes {
+        node.kill();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls() {
     use reddb_wire::legacy::WireValue;
