@@ -1365,6 +1365,7 @@ impl RedDBRuntime {
             );
         }
         runtime.apply_execution_admission_reserve_config();
+        runtime.apply_dashboard_dedupe_config();
 
         // VCS ("Git for Data") — create the `red_*` metadata
         // collections on first boot. Idempotent: `get_or_create_collection`
@@ -2085,6 +2086,35 @@ impl RedDBRuntime {
                 "ignoring out-of-range persisted execution admission reserve policy: {err}"
             );
         }
+    }
+
+    /// Reload opt-in `B-84a` same-cut dashboard aggregate dedupe mode from
+    /// `red.config` at boot (strictly default-OFF when unset) and wire its
+    /// coordinator into `/metrics`.
+    pub(crate) fn apply_dashboard_dedupe_config(&self) {
+        use super::query_exec::dashboard_dedupe::{
+            coordinator_for_store, DashboardDedupeMode, DASHBOARD_DEDUPE_MODE_CONFIG_KEY,
+        };
+        let store = self.inner.db.snapshot().store();
+        let coord = coordinator_for_store(&store);
+        let mode = match store.get_config(DASHBOARD_DEDUPE_MODE_CONFIG_KEY) {
+            Some(val) => match DashboardDedupeMode::parse_config_value(
+                DASHBOARD_DEDUPE_MODE_CONFIG_KEY,
+                &val,
+            ) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "reddb::dashboard_dedupe",
+                        "ignoring invalid persisted {DASHBOARD_DEDUPE_MODE_CONFIG_KEY}: {err}"
+                    );
+                    DashboardDedupeMode::Off
+                }
+            },
+            None => DashboardDedupeMode::Off,
+        };
+        coord.set_mode(mode);
+        self.execution_admission().attach_dashboard_dedupe(coord);
     }
 
     fn persistent_credential_registry(

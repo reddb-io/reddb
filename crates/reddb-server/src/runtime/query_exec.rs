@@ -11,6 +11,7 @@ pub(super) use aggregate::{is_scalar_count_query, table_scan};
 mod aggregate_planner;
 mod aggregate_pushdown_dispatch;
 mod cron_occurrences;
+pub(crate) mod dashboard_dedupe;
 mod document_scan;
 mod enhanced_select;
 mod expression_residual;
@@ -200,7 +201,13 @@ fn execute_runtime_table_query_materialized_with_exists(
         || !effective_group_by.is_empty()
         || effective_having.is_some()
     {
-        return aggregate::execute_aggregate_query(db, query, index_store, exists);
+        return dashboard_dedupe::execute_aggregate_with_dedupe(
+            db,
+            query,
+            index_store,
+            exists.is_some(),
+            || aggregate::execute_aggregate_query(db, query, index_store, exists),
+        );
     }
 
     // ── FAST ENTITY-ID PATH: point lookup for WHERE rid = N ──

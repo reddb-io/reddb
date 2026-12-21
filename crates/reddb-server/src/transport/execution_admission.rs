@@ -992,6 +992,9 @@ struct Inner {
     txn_gate: TransactionAdmissionGate,
     pre_auth: PreAuthAdmission,
     state: Mutex<State>,
+    dashboard_dedupe: parking_lot::RwLock<
+        Option<Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>>,
+    >,
 }
 
 #[derive(Default)]
@@ -1178,6 +1181,7 @@ impl ExecutionAdmission {
                 txn_gate: TransactionAdmissionGate::from_tuning_plan(plan),
                 pre_auth: PreAuthAdmission::from_tuning_plan(plan),
                 state: Mutex::default(),
+                dashboard_dedupe: parking_lot::RwLock::new(None),
             }),
         }
     }
@@ -1198,6 +1202,7 @@ impl ExecutionAdmission {
                 txn_gate: TransactionAdmissionGate::new(txn_active, txn_queued, 4),
                 pre_auth: PreAuthAdmission::new(pre_auth_active, pre_auth_queued),
                 state: Mutex::default(),
+                dashboard_dedupe: parking_lot::RwLock::new(None),
             }),
         }
     }
@@ -1217,6 +1222,15 @@ impl ExecutionAdmission {
     pub(crate) fn set_gate_disabled(&self, disabled: bool) {
         self.inner.txn_gate.set_disabled(disabled);
         self.inner.pre_auth.set_disabled(disabled);
+    }
+
+    /// Attach this runtime's opt-in `B-84a` same-cut dashboard aggregate dedupe
+    /// coordinator so `/metrics` reflects its live mode and counters.
+    pub(crate) fn attach_dashboard_dedupe(
+        &self,
+        coordinator: Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>,
+    ) {
+        *self.inner.dashboard_dedupe.write() = Some(coordinator);
     }
 
     /// Snapshot of both transaction-grain and pre-auth admission shields.
@@ -1507,6 +1521,16 @@ impl ExecutionAdmission {
             "reddb_execution_admission_class_wait_us_max{{class=\"analytics\"}} {}",
             snap.analytics.wait_us_max
         );
+
+        let dedupe_coord = self.inner.dashboard_dedupe.read().clone();
+        match dedupe_coord {
+            Some(coord) => coord.render_metrics(body),
+            None => crate::runtime::query_exec::dashboard_dedupe::render_metrics_snapshot(
+                crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeMetricsSnapshot::default(
+                ),
+                body,
+            ),
+        }
     }
 
     pub(crate) fn active_max(&self) -> usize {
