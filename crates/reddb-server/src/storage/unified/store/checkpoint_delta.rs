@@ -359,6 +359,13 @@ const ROW_REFERENCES_FLOOR_BYTES: usize =
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
 const VOLUME_WARNING_EVERY_MS: u64 = 60_000;
+/// Non-tail secondary index posting threshold (`postings_ms`) above which a
+/// sparse delta is considered heavy (rewriting scattered CoW B-tree leaves).
+/// On `> 512 MiB` servers with ample WAL and `SegmentArena` headroom, suppress
+/// redundant volume-only deltas for `VOLUME_DELTA_HEAVY_SORTED_COOLDOWN` so
+/// streaming writes do not trigger repeated high-WAF index rewrites (`B-78d`).
+const HEAVY_SORTED_DELTA_POSTINGS_MS: u64 = 200;
+const VOLUME_DELTA_HEAVY_SORTED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 /// Exponential retry backoff when a first-publication volume checkpoint misses
 /// `vault_publication_lock.try_lock()`: starts at 50 ms and caps at 500 ms so
 /// concurrent writers never spin hot yet never stay locked out for 30 s on a
@@ -461,6 +468,8 @@ pub(in crate::storage::unified) struct VolumeDeltaTracker {
     cur_sparse_validate_ms: u64,
     cur_sparse_data_ms: u64,
     cur_sparse_postings_ms: u64,
+    saw_sorted_trees: bool,
+    last_heavy_sorted_delta_at: Option<std::time::Instant>,
     telemetry: VolumeDeltaTelemetry,
 }
 
@@ -754,6 +763,23 @@ impl VolumeDeltaCoordinator {
         t.sparse_deltas_applied = t.sparse_deltas_applied.saturating_add(1);
         t.sparse_posting_bulk_trees = t.sparse_posting_bulk_trees.saturating_add(bulk_trees);
         t.sparse_posting_sorted_trees = t.sparse_posting_sorted_trees.saturating_add(sorted_trees);
+        if sorted_trees > 0 {
+            state.saw_sorted_trees = true;
+            if postings_ms >= HEAVY_SORTED_DELTA_POSTINGS_MS {
+                state.last_heavy_sorted_delta_at = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    pub(super) fn heavy_sorted_cooldown_active(&self) -> bool {
+        self.state
+            .lock()
+            .last_heavy_sorted_delta_at
+            .is_some_and(|at| at.elapsed() < VOLUME_DELTA_HEAVY_SORTED_COOLDOWN)
+    }
+
+    pub(super) fn saw_sorted_trees(&self) -> bool {
+        self.state.lock().saw_sorted_trees
     }
 
     pub(super) fn release(&self, collection: &str, completed: bool) {
@@ -926,6 +952,14 @@ impl FirstPublicationTracker {
         if let Some(state) = self.collections.get_mut(collection) {
             state.in_flight_claims = state.in_flight_claims.saturating_sub(1);
         }
+    }
+
+    /// Whether this collection completed a first-publication attempt within
+    /// `window_ms` of `now_ms`.
+    fn recently_first_published(&self, collection: &str, now_ms: u64, window_ms: u64) -> bool {
+        self.collections.get(collection).is_some_and(|state| {
+            state.attempts > 0 && now_ms.saturating_sub(state.last_attempt_ms) < window_ms
+        })
     }
 
     fn record_lock_timings(&mut self, wait_us: u64, hold_us: u64) {
@@ -1332,13 +1366,38 @@ impl UnifiedStore {
             }
             // Mutations first: cheap, and an upper bound on the rows.
             let mutations = self.checkpoint_mutations(&name, &manager);
-            let server_off_lock_headroom = self
-                .config
-                .resident_memory_bytes_max
-                .is_some_and(|limit| limit > 512 * 1024 * 1024);
+            let resident_limit = self.config.resident_memory_bytes_max;
+            let server_off_lock_headroom =
+                resident_limit.is_some_and(|limit| limit > 512 * 1024 * 1024);
+            let ample_server_headroom = server_off_lock_headroom
+                && !references_nearly_full
+                && self.wal_bytes() < self.reader_deferral_wal_bytes_max() / 2
+                && resident_limit.is_some_and(|limit| self.segment_memory_bytes() < limit / 4);
+            if ample_server_headroom {
+                // Suppress redundant volume-only deltas right after a heavy
+                // non-tail secondary index delta (`sorted_trees > 0` with
+                // `postings_ms >= 200 ms`) while WAL and resident memory have
+                // ample headroom, preventing repeated high-WAF CoW index leaf
+                // rewrites under streaming writes (`B-78d`).
+                if self.volume_deltas.heavy_sorted_cooldown_active() {
+                    return None;
+                }
+                // On `> 512 MiB` servers with ample RAM/WAL headroom, avoid
+                // firing redundant volume deltas immediately after first
+                // publication while a table is still within `SHORT_COPY_ROWS`.
+                if manager.count() as u64 <= SHORT_COPY_ROWS
+                    && self.first_publications.lock().recently_first_published(
+                        &name,
+                        now,
+                        VOLUME_CHECKPOINT_WARNING_MS,
+                    )
+                {
+                    return None;
+                }
+            }
             let due = if references_nearly_full {
                 super::impl_pages::CHECKPOINT_BATCH_ROWS
-            } else if server_off_lock_headroom {
+            } else if server_off_lock_headroom && !self.volume_deltas.saw_sorted_trees() {
                 OFF_LOCK_DELTA_TRIGGER_ROWS
             } else {
                 DELTA_CHECKPOINT_ROWS
@@ -1542,6 +1601,56 @@ impl UnifiedStore {
 
     pub(crate) fn is_volume_delta_in_flight(&self, collection: &str) -> bool {
         self.volume_deltas.is_in_flight(collection)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_volume_delta_handoff_for_test(
+        self: &Arc<Self>,
+        collection: &str,
+    ) -> Option<VolumeDeltaHandoff> {
+        if !self.volume_deltas.try_claim(collection) {
+            return None;
+        }
+        Some(VolumeDeltaHandoff {
+            store: Arc::clone(self),
+            collection: collection.to_owned(),
+            completed: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_sparse_delta_phases_for_test(
+        &self,
+        validate_ms: u64,
+        data_ms: u64,
+        postings_ms: u64,
+        bulk_trees: u64,
+        sorted_trees: u64,
+    ) {
+        self.volume_deltas.record_sparse_delta_phases(
+            validate_ms,
+            data_ms,
+            postings_ms,
+            bulk_trees,
+            sorted_trees,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_delta_sample_clock_for_test(&self) {
+        self.delta_sampled_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_recent_first_publication_for_test(&self, collection: &str) {
+        let now = crate::utils::now_unix_millis();
+        self.first_publications.lock().note_started(collection, now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heavy_sorted_cooldown_active_for_test(&self) -> bool {
+        self.volume_deltas.heavy_sorted_cooldown_active()
     }
 
     /// Zero-overhead fast path when neither an off-lock volume delta nor an
