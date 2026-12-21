@@ -59,6 +59,13 @@ export function enabledPlatforms(env = process.env) {
 
 export const packageName = (p) => `@reddb-io/red-${p.key}`
 
+/**
+ * Maximum unpacked payload size (in bytes) permitted for a single
+ * `@reddb-io/red-*` npm platform package. Keeping unpacked tarballs safely
+ * under 95 MiB avoids long asynchronous npm registry processing delays.
+ */
+export const MAX_UNPACKED_PACKAGE_BYTES = 95 * 1024 * 1024
+
 /** Release asset name of the Node addon built for platform `p`. */
 export const addonAssetName = (p) => `${p.asset.replace(/^red-/, 'reddb-node-').replace(/\.exe$/, '')}.node`
 
@@ -90,7 +97,14 @@ export function platformManifest(p, version, { addon = false } = {}) {
   return manifest
 }
 
-export function buildPackages({ version, assetsDir, outDir, allowMissing = false, platforms = PLATFORMS }) {
+export function buildPackages({
+  version,
+  assetsDir,
+  outDir,
+  allowMissing = false,
+  platforms = PLATFORMS,
+  maxUnpackedBytes = MAX_UNPACKED_PACKAGE_BYTES,
+}) {
   const sumsPath = join(assetsDir, 'SHA256SUMS')
   if (!existsSync(sumsPath)) throw new Error(`SHA256SUMS not found in ${assetsDir}`)
   const sums = parseSha256Sums(readFileSync(sumsPath, 'utf8'))
@@ -108,26 +122,37 @@ export function buildPackages({ version, assetsDir, outDir, allowMissing = false
     const actual = createHash('sha256').update(body).digest('hex')
     if (actual !== expected) throw new Error(`sha256 mismatch for ${p.asset}: expected ${expected}, got ${actual}`)
 
+    let addon = false
+    let addonBody = null
+    const addonName = addonAssetName(p)
+    const addonPath = join(assetsDir, addonName)
+    if (existsSync(addonPath)) {
+      addonBody = readFileSync(addonPath)
+      const addonExpected = sums.get(addonName)
+      if (!addonExpected) throw new Error(`no SHA256SUMS entry for ${addonName}; refusing to package an unverified addon`)
+      const addonActual = createHash('sha256').update(addonBody).digest('hex')
+      if (addonActual !== addonExpected) throw new Error(`sha256 mismatch for ${addonName}: expected ${addonExpected}, got ${addonActual}`)
+      addon = true
+    }
+
+    const manifestJson = JSON.stringify(platformManifest(p, version, { addon }), null, 2) + '\n'
+    const manifestBytes = Buffer.byteLength(manifestJson, 'utf8')
+    const unpackedBytes = body.length + (addonBody ? addonBody.length : 0) + manifestBytes
+    if (maxUnpackedBytes != null && unpackedBytes > maxUnpackedBytes) {
+      const mib = (n) => `${(n / (1024 * 1024)).toFixed(2)} MiB`
+      const addonPart = addonBody ? ` + ${addonName}=${mib(addonBody.length)}` : ''
+      throw new Error(
+        `unpacked size budget exceeded for ${packageName(p)}: ${unpackedBytes} bytes (${mib(unpackedBytes)}; ${p.asset}=${mib(body.length)}${addonPart}) exceeds max ${maxUnpackedBytes} bytes (${mib(maxUnpackedBytes)})`,
+      )
+    }
+
     const dir = join(outDir, `red-${p.key}`)
     mkdirSync(join(dir, 'bin'), { recursive: true })
     const binary = join(dir, 'bin', p.os === 'win32' ? 'red.exe' : 'red')
     writeFileSync(binary, body)
     chmodSync(binary, 0o755)
-
-    let addon = false
-    const addonName = addonAssetName(p)
-    const addonPath = join(assetsDir, addonName)
-    if (existsSync(addonPath)) {
-      const addonBody = readFileSync(addonPath)
-      const addonExpected = sums.get(addonName)
-      if (!addonExpected) throw new Error(`no SHA256SUMS entry for ${addonName}; refusing to package an unverified addon`)
-      const addonActual = createHash('sha256').update(addonBody).digest('hex')
-      if (addonActual !== addonExpected) throw new Error(`sha256 mismatch for ${addonName}: expected ${addonExpected}, got ${addonActual}`)
-      writeFileSync(join(dir, 'reddb.node'), addonBody)
-      addon = true
-    }
-
-    writeFileSync(join(dir, 'package.json'), JSON.stringify(platformManifest(p, version, { addon }), null, 2) + '\n')
+    if (addonBody) writeFileSync(join(dir, 'reddb.node'), addonBody)
+    writeFileSync(join(dir, 'package.json'), manifestJson)
     built.push(dir)
   }
   return built
@@ -158,12 +183,19 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     if (cmd === 'build') {
       if (!opts.version || !opts.assets || !opts.out) throw new Error('build needs --version, --assets and --out')
+      const maxUnpackedBytes = opts['max-unpacked-bytes']
+        ? Number(opts['max-unpacked-bytes'])
+        : MAX_UNPACKED_PACKAGE_BYTES
+      if (!Number.isFinite(maxUnpackedBytes) || maxUnpackedBytes <= 0) {
+        throw new Error(`invalid --max-unpacked-bytes value: ${opts['max-unpacked-bytes']}`)
+      }
       const dirs = buildPackages({
         version: opts.version,
         assetsDir: opts.assets,
         outDir: opts.out,
         allowMissing: opts.allowMissing,
         platforms: enabledPlatforms(),
+        maxUnpackedBytes,
       })
       if (dirs.length === 0) throw new Error('no platform packages were built')
       process.stdout.write(dirs.join('\n') + '\n')

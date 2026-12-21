@@ -29,6 +29,14 @@ napi-build = "2"
 # write paths and continuing with half-mutated state. Inside the addon this
 # means an engine panic takes the host Node process down; that is deliberate
 # (data integrity over availability) and was chosen explicitly.
+#
+# Size-tuned release profile: the addon ships alongside the `red` CLI binary in
+# `@reddb-io/red-<platform>` npm packages, whose unpacked payload must stay
+# safely under 95 MiB. Thin LTO + `opt-level = "s"` + symbol stripping dead-strips
+# unused server/network codepaths from the embedded cdylib without spiking link RAM.
 [profile.release]
+opt-level = "s"
+lto = "thin"
+debug = false
 panic = "abort"
 strip = "symbols"
