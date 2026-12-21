@@ -3,6 +3,8 @@
 #[path = "subtree_summary.rs"]
 pub(crate) mod subtree_summary;
 
+pub use subtree_summary::{subtree_summary_stats, SubtreeSummaryStatsSnapshot};
+
 use super::index_store::{
     index_field_value_for_entity, index_field_value_from, index_field_value_from_entity,
     IndexMethodKind, IndexStore, RegisteredIndex,
@@ -4363,88 +4365,44 @@ impl IndexStore {
         Ok(Some(results))
     }
 
-    /// Opt-in range numeric aggregation over an EXISTING covering paged BTREE
-    /// index using the pure in-RAM adjunct subtree summary (`B-74a`).
-    ///
-    /// Never creates indexes automatically, never writes to disk, never holds
-    /// `overlay.read()` across tree scans, and fails closed cleanly on active
-    /// transactions, ring overflow, high churn, generation mismatch, incomplete
-    /// coverage, missing base pre-images, or unsupported types.
-    pub(crate) fn paged_btree_subtree_range_agg(
+    /// Shared certification, overlay reconciliation, and summary build/repair
+    /// pipeline for opt-in covering BTREE subtree aggregation (`B-74a`/`B-74c`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_subtree_summary_provider(
         &self,
         runtime: &RedDBRuntime,
-        req: &SubtreeRangeAggRequest<'_>,
+        table: &str,
+        provider: &Arc<RuntimeBtreeIndex>,
+        agg_col_pos: usize,
+        config: subtree_summary::SubtreeSummaryConfig,
         cancel: &crate::runtime::query_budget::QueryCancellationHandle,
     ) -> crate::RedDBResult<
-        Result<subtree_summary::SubtreeAggResult, subtree_summary::SubtreeFallbackReason>,
+        Result<
+            (
+                crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+                u64,
+                u64,
+                u32,
+                u64,
+                usize,
+            ),
+            subtree_summary::SubtreeFallbackReason,
+        >,
     > {
-        use subtree_summary::{
-            BasePriorKey, NumericSummaryCell, SubtreeAggResult, SubtreeAggTelemetry,
-            SubtreeFallbackReason, SubtreeSummaryTree,
-        };
-
-        if !self.has_paged_btrees.load(Ordering::Acquire) {
-            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
-        }
-
-        // Locate matching EXISTING covering paged BTREE index containing `req.agg_col`.
-        let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
-            let guard = self.paged_btrees.read();
-            let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
-                .values()
-                .filter(|provider| {
-                    provider.collection == req.table
-                        && req.index_name.is_none_or(|wanted| provider.name == wanted)
-                        && req.range_col.is_none_or(|range_col| {
-                            provider
-                                .projection
-                                .columns
-                                .first()
-                                .is_some_and(|first| first == range_col)
-                        })
-                })
-                .filter_map(|provider| {
-                    if provider
-                        .projection
-                        .uuid_columns
-                        .iter()
-                        .any(|u| u == req.agg_col)
-                    {
-                        return None;
-                    }
-                    let pos = provider
-                        .projection
-                        .columns
-                        .iter()
-                        .position(|c| c == req.agg_col)?;
-                    Some((Arc::clone(provider), pos))
-                })
-                .collect();
-            candidates.sort_by(|(l, _), (r, _)| {
-                l.projection
-                    .columns
-                    .len()
-                    .cmp(&r.projection.columns.len())
-                    .then_with(|| l.name.cmp(&r.name))
-            });
-            candidates.into_iter().next()
-        };
-        let Some((provider, agg_col_pos)) = chosen else {
-            return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
-        };
+        use subtree_summary::{BasePriorKey, SubtreeFallbackReason, SubtreeSummaryTree};
 
         if runtime.inner.transaction_state.has_active_transactions()
-            || self.indexed_mutation_active_for(req.table)
+            || self.indexed_mutation_active_for(table)
         {
             return Ok(Err(SubtreeFallbackReason::ActiveTransaction));
         }
 
         let store = runtime.db().store();
-        let Some(manager) = store.get_collection(req.table) else {
+        let Some(manager) = store.get_collection(table) else {
             return Ok(Err(SubtreeFallbackReason::IncompleteCoverage));
         };
 
-        let mut_gen0 = self.indexed_mutation_generation_for(req.table);
+        let mut_gen0 = self.indexed_mutation_generation_for(table);
         let gen0 = provider.generation.load(Ordering::Acquire);
 
         let Some(index) = store.secondary_index_unfenced(
@@ -4489,21 +4447,17 @@ impl IndexStore {
 
         let index_root = index.root_page_id();
 
-        // Check whether a matching cached subtree summary already exists for
-        // `(gen0, index_root, agg_col_pos, span_capacity)`.
         let cached_applied_rev: Option<u64> = {
             let guard = provider.subtree_summary.lock();
             guard.as_ref().and_then(|tree| {
                 (tree.generation() == gen0
                     && tree.root_page_id() == index_root
                     && tree.agg_col_pos() == agg_col_pos
-                    && tree.span_capacity() == req.config.span_capacity)
+                    && tree.span_capacity() == config.span_capacity)
                     .then_some(tree.applied_revision())
             })
         };
 
-        // Reconcile one dirty EntityId against MVCC visibility + live projection
-        // completely outside `overlay` and `subtree_summary` locks.
         let reconcile_entity = |eid: EntityId,
                                 key_opt: &Option<Vec<u8>>|
          -> crate::RedDBResult<
@@ -4533,7 +4487,6 @@ impl IndexStore {
             }
         };
 
-        // Take a short `overlay.read()` snapshot (never held across tree build/repair).
         enum OverlayPlan {
             Repair {
                 rev0: u64,
@@ -4554,7 +4507,7 @@ impl IndexStore {
             if let Some(applied_rev) = cached_applied_rev {
                 match overlay.delta_ring.coalesced_ids_since(applied_rev) {
                     Some(ids) => {
-                        if overlay.touched.len() > req.config.max_overlay_churn {
+                        if overlay.touched.len() > config.max_overlay_churn {
                             return Ok(Err(SubtreeFallbackReason::ChurnGate));
                         }
                         let mut deltas = Vec::with_capacity(ids.len());
@@ -4577,7 +4530,7 @@ impl IndexStore {
                     }
                 }
             } else {
-                if overlay.touched.len() > req.config.max_overlay_churn {
+                if overlay.touched.len() > config.max_overlay_churn {
                     return Ok(Err(SubtreeFallbackReason::ChurnGate));
                 }
                 let touched_seed = overlay
@@ -4629,7 +4582,7 @@ impl IndexStore {
                     agg_col_pos,
                     rev0,
                     &touched_seed,
-                    req.config,
+                    config,
                 )
                 .map_err(crate::RedDBError::from)?
                 else {
@@ -4641,6 +4594,103 @@ impl IndexStore {
                 *provider.subtree_summary.lock() = Some(built);
                 (rev0, 0)
             }
+        };
+
+        Ok(Ok((index, mut_gen0, gen0, index_root, rev0, repaired_rows)))
+    }
+
+    /// Opt-in range numeric aggregation over an EXISTING covering paged BTREE
+    /// index using the pure in-RAM adjunct subtree summary (`B-74a` / `B-74c`).
+    ///
+    /// Supports both leading-column ranges (`prefix_col = None`) and compound
+    /// prefix-equality + range predicates (`prefix_col = Some(k)`, optional
+    /// `range_col = Some(v)`). Never creates indexes automatically, never writes
+    /// to disk, never holds `overlay.read()` across tree scans, and fails closed
+    /// cleanly on active transactions, ring overflow, high churn, generation
+    /// mismatch, incomplete coverage, missing base pre-images, or unsupported types.
+    pub(crate) fn paged_btree_subtree_range_agg(
+        &self,
+        runtime: &RedDBRuntime,
+        req: &SubtreeRangeAggRequest<'_>,
+        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+    ) -> crate::RedDBResult<
+        Result<subtree_summary::SubtreeAggResult, subtree_summary::SubtreeFallbackReason>,
+    > {
+        use subtree_summary::{
+            record_subtree_fallback, record_subtree_hit, NumericSummaryCell, SubtreeAggResult,
+            SubtreeAggTelemetry, SubtreeFallbackReason,
+        };
+
+        let record_err = |reason: SubtreeFallbackReason| {
+            record_subtree_fallback(reason);
+            Ok(Err(reason))
+        };
+
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return record_err(SubtreeFallbackReason::IncompleteCoverage);
+        }
+
+        // Locate matching EXISTING covering paged BTREE index containing `req.agg_col`.
+        let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
+            let guard = self.paged_btrees.read();
+            let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
+                .values()
+                .filter(|provider| {
+                    let cols = &provider.projection.columns;
+                    let prefix_ok = match (req.prefix_col, req.range_col) {
+                        (Some(prefix_col), Some(range_col)) => {
+                            cols.first().is_some_and(|c| c == prefix_col)
+                                && cols.get(1).is_some_and(|c| c == range_col)
+                        }
+                        (Some(prefix_col), None) => cols.first().is_some_and(|c| c == prefix_col),
+                        (None, Some(range_col)) => cols.first().is_some_and(|c| c == range_col),
+                        (None, None) => true,
+                    };
+                    provider.collection == req.table
+                        && req.index_name.is_none_or(|wanted| provider.name == wanted)
+                        && prefix_ok
+                })
+                .filter_map(|provider| {
+                    if provider
+                        .projection
+                        .uuid_columns
+                        .iter()
+                        .any(|u| u == req.agg_col)
+                    {
+                        return None;
+                    }
+                    let pos = provider
+                        .projection
+                        .columns
+                        .iter()
+                        .position(|c| c == req.agg_col)?;
+                    Some((Arc::clone(provider), pos))
+                })
+                .collect();
+            candidates.sort_by(|(l, _), (r, _)| {
+                l.projection
+                    .columns
+                    .len()
+                    .cmp(&r.projection.columns.len())
+                    .then_with(|| l.name.cmp(&r.name))
+            });
+            candidates.into_iter().next()
+        };
+        let Some((provider, agg_col_pos)) = chosen else {
+            return record_err(SubtreeFallbackReason::IncompleteCoverage);
+        };
+
+        let (index, mut_gen0, gen0, index_root, rev0, repaired_rows) = match self
+            .prepare_subtree_summary_provider(
+                runtime,
+                req.table,
+                &provider,
+                agg_col_pos,
+                req.config,
+                cancel,
+            )? {
+            Ok(ready) => ready,
+            Err(reason) => return record_err(reason),
         };
 
         let result = if !admits_a_key(req.lower, req.upper) {
@@ -4655,11 +4705,11 @@ impl IndexStore {
         } else {
             let mut guard = provider.subtree_summary.lock();
             let Some(tree) = guard.as_mut() else {
-                return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+                return record_err(SubtreeFallbackReason::GenerationMismatch);
             };
             if tree.generation() != gen0 || tree.root_page_id() != index_root {
                 *guard = None;
-                return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+                return record_err(SubtreeFallbackReason::GenerationMismatch);
             }
             let Some(res) = tree
                 .query_range(
@@ -4672,7 +4722,7 @@ impl IndexStore {
                 )
                 .map_err(crate::RedDBError::from)?
             else {
-                return Ok(Err(SubtreeFallbackReason::UnsupportedTypeOrOverflow));
+                return record_err(SubtreeFallbackReason::UnsupportedTypeOrOverflow);
             };
             res
         };
@@ -4682,9 +4732,134 @@ impl IndexStore {
             && self.indexed_mutation_generation_for(req.table) == mut_gen0
             && !runtime.inner.transaction_state.has_active_transactions();
         if !linearizable {
-            return Ok(Err(SubtreeFallbackReason::GenerationMismatch));
+            return record_err(SubtreeFallbackReason::GenerationMismatch);
         }
 
+        if result.telemetry.used_summary {
+            record_subtree_hit(false, req.prefix_col.is_some(), &result.telemetry);
+        } else if let Some(reason) = result.telemetry.fallback_reason {
+            record_subtree_fallback(reason);
+        }
+        Ok(Ok(result))
+    }
+
+    /// Opt-in grouped `GROUP BY k` (with optional `WHERE v BETWEEN lo AND hi`,
+    /// `ORDER BY k`, `LIMIT`/`OFFSET`) numeric aggregation over an EXISTING
+    /// covering paged BTREE index using the pure in-RAM adjunct subtree summary
+    /// (`B-74c`).
+    pub(crate) fn paged_btree_subtree_grouped_agg(
+        &self,
+        runtime: &RedDBRuntime,
+        req: &SubtreeGroupedAggRequest<'_>,
+        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+    ) -> crate::RedDBResult<
+        Result<subtree_summary::SubtreeGroupedResult, subtree_summary::SubtreeFallbackReason>,
+    > {
+        use subtree_summary::{record_subtree_fallback, record_subtree_hit, SubtreeFallbackReason};
+
+        let record_err = |reason: SubtreeFallbackReason| {
+            record_subtree_fallback(reason);
+            Ok(Err(reason))
+        };
+
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return record_err(SubtreeFallbackReason::IncompleteCoverage);
+        }
+
+        // Locate matching EXISTING covering paged BTREE index with `columns[0] == group_col`,
+        // optional `columns[1] == range_col`, and `agg_col` covered.
+        let chosen: Option<(Arc<RuntimeBtreeIndex>, usize)> = {
+            let guard = self.paged_btrees.read();
+            let mut candidates: Vec<(Arc<RuntimeBtreeIndex>, usize)> = guard
+                .values()
+                .filter(|provider| {
+                    let cols = &provider.projection.columns;
+                    provider.collection == req.table
+                        && cols.first().is_some_and(|c| c == req.group_col)
+                        && req
+                            .range_col
+                            .is_none_or(|rc| cols.get(1).is_some_and(|c| c == rc))
+                        && !provider
+                            .projection
+                            .uuid_columns
+                            .iter()
+                            .any(|u| u == req.group_col || u == req.agg_col)
+                })
+                .filter_map(|provider| {
+                    let pos = provider
+                        .projection
+                        .columns
+                        .iter()
+                        .position(|c| c == req.agg_col)?;
+                    Some((Arc::clone(provider), pos))
+                })
+                .collect();
+            candidates.sort_by(|(l, _), (r, _)| {
+                l.projection
+                    .columns
+                    .len()
+                    .cmp(&r.projection.columns.len())
+                    .then_with(|| l.name.cmp(&r.name))
+            });
+            candidates.into_iter().next()
+        };
+        let Some((provider, agg_col_pos)) = chosen else {
+            return record_err(SubtreeFallbackReason::IncompleteCoverage);
+        };
+
+        let (index, mut_gen0, gen0, index_root, rev0, repaired_rows) = match self
+            .prepare_subtree_summary_provider(
+                runtime,
+                req.table,
+                &provider,
+                agg_col_pos,
+                req.config,
+                cancel,
+            )? {
+            Ok(ready) => ready,
+            Err(reason) => return record_err(reason),
+        };
+
+        let result = {
+            let mut guard = provider.subtree_summary.lock();
+            let Some(tree) = guard.as_mut() else {
+                return record_err(SubtreeFallbackReason::GenerationMismatch);
+            };
+            if tree.generation() != gen0 || tree.root_page_id() != index_root {
+                *guard = None;
+                return record_err(SubtreeFallbackReason::GenerationMismatch);
+            }
+            match tree.query_grouped(
+                &index,
+                req.v_range,
+                req.ascending,
+                req.nulls_first,
+                req.offset,
+                req.limit,
+                req.max_groups,
+                req.need_extremes,
+                req.need_sum,
+                repaired_rows,
+                cancel,
+            )? {
+                Ok(res) => res,
+                Err(reason) => return record_err(reason),
+            }
+        };
+
+        let linearizable = provider.generation.load(Ordering::Acquire) == gen0
+            && provider.overlay.read().revision == rev0
+            && self.indexed_mutation_generation_for(req.table) == mut_gen0
+            && !runtime.inner.transaction_state.has_active_transactions();
+        if !linearizable {
+            return record_err(SubtreeFallbackReason::GenerationMismatch);
+        }
+
+        if result.telemetry.used_summary {
+            record_subtree_hit(true, req.v_range.is_some(), &result.telemetry);
+        } else if let Some(reason) = result.telemetry.fallback_reason {
+            record_subtree_fallback(reason);
+        }
         Ok(Ok(result))
     }
 
@@ -4700,13 +4875,15 @@ impl IndexStore {
     }
 }
 
-/// Request descriptor for opt-in adjunct subtree range aggregation (`B-74a`).
+/// Request descriptor for opt-in adjunct subtree range aggregation (`B-74a` / `B-74c`).
 pub(crate) struct SubtreeRangeAggRequest<'a> {
     pub(crate) table: &'a str,
     pub(crate) index_name: Option<&'a str>,
-    /// Optional required leading index column matching the `WHERE` range predicate.
-    /// SQL callers MUST pass `Some(range_col)` so only indexes ordered by `range_col`
-    /// can answer the range predicate.
+    /// Optional required leading index column for compound prefix-equality
+    /// predicates (`WHERE k = ? AND v BETWEEN lo AND hi`).
+    pub(crate) prefix_col: Option<&'a str>,
+    /// Optional required range column (`columns[0]` when `prefix_col` is `None`,
+    /// or `columns[1]` when `prefix_col` is `Some(_)`).
     pub(crate) range_col: Option<&'a str>,
     pub(crate) agg_col: &'a str,
     pub(crate) lower: Bound<&'a [u8]>,
@@ -4714,6 +4891,57 @@ pub(crate) struct SubtreeRangeAggRequest<'a> {
     pub(crate) need_extremes: bool,
     pub(crate) need_sum: bool,
     pub(crate) config: subtree_summary::SubtreeSummaryConfig,
+}
+
+/// Request descriptor for opt-in grouped `GROUP BY k` subtree aggregation (`B-74c`).
+pub(crate) struct SubtreeGroupedAggRequest<'a> {
+    pub(crate) table: &'a str,
+    pub(crate) group_col: &'a str,
+    /// Optional second index column constrained by `WHERE v BETWEEN lo AND hi`.
+    pub(crate) range_col: Option<&'a str>,
+    /// Optional encoded inclusive bounds `(lo_bytes, hi_bytes)` for `range_col`.
+    pub(crate) v_range: Option<(&'a [u8], &'a [u8])>,
+    pub(crate) agg_col: &'a str,
+    pub(crate) ascending: bool,
+    pub(crate) nulls_first: bool,
+    pub(crate) offset: usize,
+    pub(crate) limit: Option<usize>,
+    pub(crate) max_groups: usize,
+    pub(crate) need_extremes: bool,
+    pub(crate) need_sum: bool,
+    pub(crate) config: subtree_summary::SubtreeSummaryConfig,
+}
+
+/// Encode a single scalar bound value using the ordered secondary-key format.
+pub(crate) fn encode_single_bound(value: &Value) -> Option<Vec<u8>> {
+    encode_bound(value)
+}
+
+/// Encode a compound `(prefix = prefix_val, range BETWEEN low AND high)` predicate
+/// into a single contiguous ordered secondary-key byte interval (`B-74c`).
+pub(crate) fn encode_compound_prefix_range_bounds(
+    prefix: &Value,
+    low: Option<&Value>,
+    high: Option<&Value>,
+) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    let prefix_bytes = encode_bound(prefix)?;
+    let lower = match low {
+        None => Included(prefix_bytes.clone()),
+        Some(v) => {
+            let mut buf = prefix_bytes.clone();
+            buf.extend_from_slice(&encode_bound(v)?);
+            Included(buf)
+        }
+    };
+    let upper = match high {
+        None => successor(prefix_bytes).map(Excluded).unwrap_or(Unbounded),
+        Some(v) => {
+            let mut buf = prefix_bytes;
+            buf.extend_from_slice(&encode_bound(v)?);
+            successor(buf).map(Excluded).unwrap_or(Unbounded)
+        }
+    };
+    Some((lower, upper))
 }
 
 /// Encode an inclusive leading-column `BETWEEN low AND high` predicate into
@@ -4766,6 +4994,7 @@ impl RedDBRuntime {
         let req = SubtreeRangeAggRequest {
             table,
             index_name,
+            prefix_col: None,
             range_col: None,
             agg_col,
             lower: as_slices(&lower_owned),
@@ -4825,6 +5054,12 @@ impl RedDBRuntime {
     pub fn paged_btree_has_subtree_summary(&self, table: &str, index_name: &str) -> bool {
         self.index_store_ref()
             .paged_btree_has_subtree_summary(table, index_name)
+    }
+
+    /// Snapshot process-wide lock-free observability counters for opt-in
+    /// covering BTREE subtree aggregation (`B-74c`).
+    pub fn paged_btree_subtree_summary_stats(&self) -> SubtreeSummaryStatsSnapshot {
+        subtree_summary_stats()
     }
 
     pub(super) fn prepare_paged_btree(
@@ -8135,6 +8370,7 @@ mod tests {
         let req = super::SubtreeRangeAggRequest {
             table,
             index_name: Some(index_name),
+            prefix_col: None,
             range_col: None,
             agg_col: "amount",
             lower: super::as_slices(&lower_owned),
@@ -8820,6 +9056,7 @@ mod tests {
         let req = super::SubtreeRangeAggRequest {
             table: "b74a_life",
             index_name: Some("idx_b74a_life"),
+            prefix_col: None,
             range_col: None,
             agg_col: "amount",
             lower: super::as_slices(&lower_owned),
@@ -8989,5 +9226,169 @@ mod tests {
                 64,
             );
         }
+    }
+
+    #[test]
+    fn b74c_grouped_deferred_delete_non_resurrection_and_duplicate_boundary_keys() {
+        use super::subtree_summary::{
+            BasePriorKey, NumericSum, SubtreeSummaryConfig, SubtreeSummaryTree,
+        };
+        use crate::storage::unified::hash_index::DeferredRows;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("b74c_def_dup.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options.clone())
+        })
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE b74c_dup (id INTEGER, bucket INTEGER, amount INTEGER)")
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_b74c_dup ON b74c_dup (bucket, amount) USING BTREE")
+            .expect("create index");
+
+        // 3 large groups (`bucket` 1, 2, 3) with duplicate keys straddling span_capacity=64
+        // (100 identical `(bucket, 42)` rows per group + 160 distinct rows = 260 rows/group -> ~4 spans/group).
+        let mut id = 1i64;
+        for bucket in [1i64, 2, 3] {
+            let mut vals = Vec::with_capacity(260);
+            for _ in 0..100 {
+                vals.push(format!("({id}, {bucket}, 42)"));
+                id += 1;
+            }
+            for j in 0..160i64 {
+                vals.push(format!("({id}, {bucket}, {})", j + 100));
+                id += 1;
+            }
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO b74c_dup (id, bucket, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .expect("insert group");
+        }
+        runtime.flush().expect("checkpoint");
+
+        let provider = {
+            let guard = runtime.index_store_ref().paged_btrees.read();
+            Arc::clone(
+                guard
+                    .get(&("b74c_dup".to_string(), "idx_b74c_dup".to_string()))
+                    .expect("provider"),
+            )
+        };
+        let store = runtime.db().store();
+        let index = store
+            .secondary_index_unfenced(&provider.collection, &provider.name, &provider.identity)
+            .expect("published index");
+
+        let mut all_base: Vec<(Vec<u8>, EntityId, i64, i64)> = Vec::new();
+        index
+            .try_for_each(|key, eid| {
+                let b_len = super::encoded_prefix_len(key, 1).expect("prefix len");
+                let Some(Value::Integer(b)) = super::decode_ordered_group_key(&key[..b_len]) else {
+                    panic!("expected integer bucket");
+                };
+                let Some(super::subtree_summary::NumericOrderedValue::Integer(a)) =
+                    super::subtree_summary::decode_ordered_numeric_column(key, 1).expect("decode")
+                else {
+                    panic!("expected integer amount");
+                };
+                all_base.push((key.to_vec(), eid, b, a));
+                Ok(())
+            })
+            .expect("walk base");
+        assert_eq!(all_base.len(), 780);
+
+        // Simulate deferred deletes across bucket 1 (duplicate boundary row) and bucket 2 (interior row)
+        // plus a post-cut live insert into bucket 3.
+        let (v1_key, v1_id, _, v1_amt) = all_base[50].clone(); // inside 100-dup run of bucket 1
+        let (v2_key, v2_id, _, v2_amt) = all_base[380].clone(); // inside bucket 2
+        let mut overlay = super::OverlayBtree::default();
+        overlay.remove_with_prior(v1_id, BasePriorKey::Known(v1_key));
+        overlay.remove_with_prior(v2_id, BasePriorKey::Known(v2_key));
+        let cut = overlay.revision;
+
+        let new_eid = EntityId::new(888_888);
+        let new_key = provider
+            .projection
+            .project_fields(
+                new_eid,
+                &[
+                    ("bucket".to_string(), Value::Integer(3)),
+                    ("amount".to_string(), Value::Integer(5000)),
+                ],
+            )
+            .expect("project")
+            .expect("key");
+        overlay.insert_with_prior(new_key, new_eid, BasePriorKey::Absent);
+
+        let deferred_set: std::collections::HashSet<EntityId> =
+            [v1_id, v2_id].into_iter().collect();
+        assert!(overlay
+            .retire_through(cut, DeferredRows::Rows(&deferred_set))
+            .is_none());
+
+        let touched_seed: std::collections::HashMap<EntityId, Option<Vec<u8>>> = overlay
+            .touched
+            .iter()
+            .map(|(&eid, (_, k))| (eid, k.clone()))
+            .collect();
+        let mut tree = SubtreeSummaryTree::build(
+            &index,
+            1,
+            1,
+            overlay.revision,
+            &touched_seed,
+            SubtreeSummaryConfig {
+                span_capacity: 64,
+                ..Default::default()
+            },
+        )
+        .expect("build")
+        .expect("tree");
+
+        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        let grouped = tree
+            .query_grouped(
+                &index, None, true, true, 0, None, 1000, true, true, 0, &cancel,
+            )
+            .expect("grouped")
+            .expect("ok");
+
+        assert!(
+            grouped.telemetry.used_summary && grouped.telemetry.leaves_skipped > 0,
+            "large groups with duplicate boundary keys must skip interior leaves: {:?}",
+            grouped.telemetry
+        );
+        assert_eq!(grouped.groups.len(), 3);
+
+        let base_sum_per_group: i128 = 100 * 42 + (0..160i128).map(|j| j + 100).sum::<i128>();
+        assert_eq!(grouped.groups[0].0, Value::Integer(1));
+        assert_eq!(grouped.groups[0].1.count, 259);
+        assert_eq!(
+            grouped.groups[0].1.sum,
+            NumericSum::Int(base_sum_per_group - i128::from(v1_amt))
+        );
+
+        assert_eq!(grouped.groups[1].0, Value::Integer(2));
+        assert_eq!(grouped.groups[1].1.count, 259);
+        assert_eq!(
+            grouped.groups[1].1.sum,
+            NumericSum::Int(base_sum_per_group - i128::from(v2_amt))
+        );
+
+        assert_eq!(grouped.groups[2].0, Value::Integer(3));
+        assert_eq!(grouped.groups[2].1.count, 261);
+        assert_eq!(
+            grouped.groups[2].1.sum,
+            NumericSum::Int(base_sum_per_group + 5000)
+        );
     }
 }
