@@ -21,6 +21,7 @@ path = "src/lib.rs"
 # protocol's WireValue<->Value conversions live in `legacy` because the orphan
 # rule pins them to WireValue's home crate once Value moved below wire.
 reddb-types = { workspace = true }
+blake3 = "1"
 hmac = "0.13"
 serde_json = "1"
 sha2 = "0.11"

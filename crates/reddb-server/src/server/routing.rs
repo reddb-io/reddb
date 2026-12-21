@@ -23,6 +23,72 @@ fn extract_bearer(headers: &BTreeMap<String, String>) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+/// Whether the HTTP request opts into per-request read-only enforcement via
+/// `X-RedDB-Read-Only: true` (`B-118a`).
+pub(crate) fn request_is_read_only(headers: &BTreeMap<String, String>) -> bool {
+    let value = headers.get("x-reddb-read-only").or_else(|| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-reddb-read-only"))
+            .map(|(_, v)| v)
+    });
+    let Some(raw) = value.map(|s| s.trim()) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("true")
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("yes")
+}
+
+/// Fail-closed route allowlist for HTTP requests carrying
+/// `X-RedDB-Read-Only: true`. Query endpoints (`/query`, `/query/stream`,
+/// `/sql`) additionally enforce `check_session_read_only_sql` via
+/// `SessionReadOnlyGuard` before storage or cluster routing.
+fn http_route_allowed_in_read_only(method: &str, path: &str) -> bool {
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return true;
+    }
+    if method != "POST" {
+        return false;
+    }
+    matches!(
+        path,
+        "/query"
+            | "/query/stream"
+            | "/query/explain"
+            | "/sql"
+            | "/ask"
+            | "/search"
+            | "/search/hybrid"
+            | "/search/similar"
+            | "/search/text"
+            | "/vectors/search"
+            | "/vector/search"
+            | "/graph/query"
+            | "/graph/traverse"
+            | "/graph/path"
+            | "/graph/neighborhood"
+            | "/graph/shortest-path"
+            | "/graph/centrality"
+            | "/graph/community"
+            | "/graph/components"
+            | "/graph/cycles"
+            | "/graph/clustering"
+            | "/graph/topological-sort"
+    ) || path.ends_with("/search")
+        || path.ends_with("/query")
+}
+
+fn streaming_query_body_sql(body: &[u8]) -> Option<String> {
+    let parsed: crate::serde_json::Value = crate::serde_json::from_slice(body).ok()?;
+    parsed
+        .get("query")
+        .or_else(|| parsed.get("sql"))
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+}
+
 const CATALOG_DEPRECATION_DATE: &str = "2026-08-08";
 const CATALOG_DEPRECATION_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -155,6 +221,39 @@ impl RedDBServer {
                 .as_ref()
                 .is_some_and(|store| store.is_enabled()),
         );
+        let session_read_only = request_is_read_only(&request.headers);
+        let _session_read_only =
+            crate::runtime::execution_context::SessionReadOnlyGuard::install(session_read_only);
+        if session_read_only {
+            if is_input_stream_post {
+                json_error_code(
+                    403,
+                    "read_only",
+                    "read-only violation: session is in read-only mode; write request rejected",
+                )
+                .write_to(writer)?;
+                writer.flush()?;
+                return Ok(true);
+            }
+            if is_ndjson {
+                let sql = streaming_query_body_sql(&request.body);
+                let check = sql
+                    .as_deref()
+                    .ok_or_else(|| {
+                        crate::RedDBError::ReadOnly(
+                            "session is in read-only mode; write statement rejected".to_string(),
+                        )
+                    })
+                    .and_then(|sql| {
+                        crate::runtime::query_request::check_session_read_only_sql(sql, None)
+                    });
+                if let Err(err) = check {
+                    json_error_code(403, "read_only", err.to_string()).write_to(writer)?;
+                    writer.flush()?;
+                    return Ok(true);
+                }
+            }
+        }
 
         let principal = principal_for(&request.headers);
         match self.runtime.quota_bucket().consume(&principal) {
@@ -431,6 +530,16 @@ impl RedDBServer {
                 .as_ref()
                 .is_some_and(|store| store.is_enabled()),
         );
+        let session_read_only = request_is_read_only(&headers);
+        let _session_read_only =
+            crate::runtime::execution_context::SessionReadOnlyGuard::install(session_read_only);
+        if session_read_only && !http_route_allowed_in_read_only(&method, &path) {
+            return json_error_code(
+                403,
+                "read_only",
+                "read-only violation: session is in read-only mode; write request rejected",
+            );
+        }
 
         // PLAN.md Phase 4.4 — per-caller QPS quota. Health probes
         // skip the gate so probes never trip 429 on a hot instance.
@@ -6818,6 +6927,137 @@ mod tests {
         assert!(
             store.list_users().iter().any(|u| u.username == "root"),
             "the admin must survive an unauthenticated delete"
+        );
+    }
+
+    #[test]
+    fn b118a_http_x_reddb_read_only_header_enforces_403_and_isolates_rw_sibling() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        runtime
+            .execute_query("CREATE TABLE http_b118a (id INTEGER PRIMARY KEY, val TEXT)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO http_b118a (id, val) VALUES (1, 'seed')")
+            .expect("seed row");
+        let server = RedDBServer::new(runtime);
+
+        let make_req = |method: &str, path: &str, body: &str, read_only: bool| -> HttpRequest {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            if read_only {
+                headers.insert("x-reddb-read-only".to_string(), "true".to_string());
+            }
+            HttpRequest {
+                method: method.to_string(),
+                path: path.to_string(),
+                query: BTreeMap::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+
+        // 1. Read-only HTTP requests succeed on GET and read-only POST /query.
+        let health = server.route(make_req("GET", "/health", "", true));
+        assert_eq!(health.status, 200);
+
+        let select_resp = server.route(make_req(
+            "POST",
+            "/query",
+            r#"{"query":"SELECT id, val FROM http_b118a WHERE id = 1"}"#,
+            true,
+        ));
+        assert_eq!(
+            select_resp.status,
+            200,
+            "SELECT with X-RedDB-Read-Only: true must succeed: {}",
+            String::from_utf8_lossy(&select_resp.body)
+        );
+
+        // 2. SQL writes, DDL, and BEGIN READ WRITE via POST /query fail closed with 403.
+        for blocked_sql in [
+            "INSERT INTO http_b118a (id, val) VALUES (2, 'blocked')",
+            "UPDATE http_b118a SET val = 'mut' WHERE id = 1",
+            "DELETE FROM http_b118a WHERE id = 1",
+            "CREATE TABLE http_b118a_blocked (id INTEGER PRIMARY KEY)",
+            "BEGIN READ WRITE",
+        ] {
+            let body = crate::json!({ "query": blocked_sql }).to_string();
+            let resp = server.route(make_req("POST", "/query", &body, true));
+            assert_eq!(
+                resp.status,
+                403,
+                "POST /query `{blocked_sql}` with X-RedDB-Read-Only: true must return 403, got {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+
+        // 3. Mutating REST endpoints (POST rows, PUT/DELETE) and NDJSON input
+        //    streams fail closed with 403 before touching storage.
+        for (method, path, body) in [
+            (
+                "POST",
+                "/collections/http_b118a/rows",
+                r#"{"id":2,"val":"blocked"}"#,
+            ),
+            ("DELETE", "/collections/http_b118a/entities/1", ""),
+            (
+                "PUT",
+                "/collections/http_b118a/kvs/k1",
+                r#"{"value":"blocked"}"#,
+            ),
+        ] {
+            let resp = server.route(make_req(method, path, body, true));
+            assert_eq!(
+                resp.status, 403,
+                "{method} {path} with X-RedDB-Read-Only: true must return 403, got {}",
+                resp.status
+            );
+        }
+
+        let mut stream_headers = BTreeMap::new();
+        stream_headers.insert(
+            "content-type".to_string(),
+            "application/x-ndjson".to_string(),
+        );
+        stream_headers.insert("x-reddb-read-only".to_string(), "true".to_string());
+        let stream_req = HttpRequest {
+            method: "POST".to_string(),
+            path: "/streams/input".to_string(),
+            query: BTreeMap::new(),
+            headers: stream_headers,
+            body: b"{\"target\":\"http_b118a\"}\n".to_vec(),
+        };
+        let mut raw_stream_resp = Vec::new();
+        assert!(server
+            .try_route_streaming(&stream_req, &mut raw_stream_resp)
+            .expect("stream route"));
+        let raw_text = String::from_utf8_lossy(&raw_stream_resp);
+        assert!(
+            raw_text.starts_with("HTTP/1.1 403"),
+            "POST /streams/input with X-RedDB-Read-Only: true must return 403, got: {raw_text}"
+        );
+
+        // 4. Sibling HTTP request WITHOUT X-RedDB-Read-Only writes cleanly.
+        let rw_resp = server.route(make_req(
+            "POST",
+            "/query",
+            r#"{"query":"INSERT INTO http_b118a (id, val) VALUES (2, 'rw-ok')"}"#,
+            false,
+        ));
+        assert_eq!(
+            rw_resp.status,
+            200,
+            "sibling RW POST /query must succeed: {}",
+            String::from_utf8_lossy(&rw_resp.body)
+        );
+        let count = server
+            .runtime
+            .execute_query("SELECT COUNT(*) AS n FROM http_b118a")
+            .expect("count");
+        assert_eq!(
+            count.result.records[0].get("n"),
+            Some(&reddb_types::Value::Integer(2))
         );
     }
 }

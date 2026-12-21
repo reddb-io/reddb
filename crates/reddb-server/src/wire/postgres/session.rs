@@ -47,6 +47,8 @@ pub(super) struct Session {
     pub pid: u32,
     initial_application_name: String,
     application_name: Mutex<String>,
+    initial_read_only: bool,
+    read_only: AtomicBool,
     pub temporary: std::sync::OnceLock<Mutex<crate::runtime::temporary_tables::TemporaryTables>>,
     pub cursors: Mutex<HashMap<String, super::sql_session::SqlCursor>>,
 }
@@ -72,6 +74,7 @@ impl Session {
         runtime: Arc<RedDBRuntime>,
         application_name: &str,
         tenant: Option<String>,
+        default_transaction_read_only: bool,
     ) -> Result<Self, PgWireError> {
         // Runtime transaction IDs are process-wide. Backend PIDs are listener-local.
         static NEXT_PG_CONNECTION: AtomicU64 = AtomicU64::new(0x5047_0000_0000_0000);
@@ -100,6 +103,8 @@ impl Session {
             connection_id: NEXT_PG_CONNECTION.fetch_add(1, Ordering::Relaxed),
             initial_application_name: application_name.to_owned(),
             application_name: Mutex::new(application_name.to_owned()),
+            initial_read_only: default_transaction_read_only,
+            read_only: AtomicBool::new(default_transaction_read_only),
             temporary: Default::default(),
             cursors: Mutex::default(),
         })
@@ -118,9 +123,22 @@ impl Session {
     /// Engine transaction context is thread-local. Install it for one poll,
     /// restoring the worker's prior context even when the future yields or unwinds.
     pub fn enter(&self) -> ConnectionScope {
-        let previous = execution_context::current_connection_id();
+        let previous_conn = execution_context::current_connection_id();
         execution_context::set_current_connection_id(self.connection_id);
-        ConnectionScope(previous)
+        let previous_read_only = execution_context::set_session_read_only(self.is_read_only());
+        ConnectionScope(previous_conn, previous_read_only)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed)
+    }
+
+    pub fn initial_read_only(&self) -> bool {
+        self.initial_read_only
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::Relaxed);
     }
 
     pub fn application_name(&self, change: Option<Option<&str>>) -> String {
@@ -231,11 +249,12 @@ impl Drop for Session {
     }
 }
 
-pub(super) struct ConnectionScope(u64);
+pub(super) struct ConnectionScope(u64, bool);
 
 impl Drop for ConnectionScope {
     fn drop(&mut self) {
         execution_context::set_current_connection_id(self.0);
+        execution_context::set_session_read_only(self.1);
     }
 }
 

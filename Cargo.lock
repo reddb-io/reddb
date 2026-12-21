@@ -3111,6 +3111,7 @@ dependencies = [
 name = "reddb-io-wire"
 version = "1.62.21"
 dependencies = [
+ "blake3",
  "hmac",
  "insta",
  "proptest",

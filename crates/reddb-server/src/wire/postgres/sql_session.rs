@@ -26,7 +26,6 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
     let [_, rest @ ..] = tokens else {
         return Ok(false);
     };
-    let word = |token: &Token, word: &str| matches!(token, Token::Ident(name) if name.eq_ignore_ascii_case(word));
     let [name, args @ ..] = rest else {
         return Ok(false);
     };
@@ -45,10 +44,20 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
         let (isolation, read_only) = runtime
             .transaction_characteristics()
             .unwrap_or((IsolationLevel::SnapshotIsolation, false));
+        let session_read_only = SESSION.with(super::session::Session::is_read_only);
         let setting = if word(name, "transaction_read_only") {
             Some((
                 "transaction_read_only",
-                if read_only { "on" } else { "off" },
+                if read_only || session_read_only {
+                    "on"
+                } else {
+                    "off"
+                },
+            ))
+        } else if word(name, "default_transaction_read_only") {
+            Some((
+                "default_transaction_read_only",
+                if session_read_only { "on" } else { "off" },
             ))
         } else if word(name, "transaction_isolation") {
             let value = match isolation {
@@ -65,6 +74,114 @@ pub(super) async fn settings<S: AsyncWrite + Unpin>(
             show_text_setting(stream, column, value).await?;
             return Ok(true);
         }
+    }
+    if first.eq_ignore_ascii_case("SET")
+        && SESSION.with(super::session::Session::is_read_only)
+        && (word(name, "TRANSACTION") || word(name, "CHARACTERISTICS"))
+    {
+        let has_read_write = rest
+            .windows(2)
+            .any(|pair| word(&pair[0].token, "READ") && word(&pair[1].token, "WRITE"));
+        if has_read_write {
+            send_error(
+                stream,
+                "25006",
+                "read-only violation: cannot switch to read-write mode in a read-only session",
+            )
+            .await?;
+            return Ok(true);
+        }
+    }
+    if word(name, "default_transaction_read_only") {
+        let reset = first.eq_ignore_ascii_case("RESET");
+        let target = match args {
+            [] if reset => SESSION.with(super::session::Session::initial_read_only),
+            [separator, value]
+                if first.eq_ignore_ascii_case("SET")
+                    && matches!(separator.token, Token::Eq | Token::To) =>
+            {
+                match &value.token {
+                    Token::Default => SESSION.with(super::session::Session::initial_read_only),
+                    Token::On | Token::True | Token::Integer(1) => true,
+                    Token::False | Token::Integer(0) => false,
+                    Token::String(s) | Token::Ident(s) => {
+                        if s.eq_ignore_ascii_case("on")
+                            || s.eq_ignore_ascii_case("true")
+                            || s.eq_ignore_ascii_case("1")
+                            || s.eq_ignore_ascii_case("yes")
+                        {
+                            true
+                        } else if s.eq_ignore_ascii_case("off")
+                            || s.eq_ignore_ascii_case("false")
+                            || s.eq_ignore_ascii_case("0")
+                            || s.eq_ignore_ascii_case("no")
+                        {
+                            false
+                        } else {
+                            send_error(
+                                stream,
+                                "22023",
+                                "invalid value for parameter \"default_transaction_read_only\"",
+                            )
+                            .await?;
+                            return Ok(true);
+                        }
+                    }
+                    _ => {
+                        send_error(
+                            stream,
+                            "22023",
+                            "invalid value for parameter \"default_transaction_read_only\"",
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {
+                send_error(
+                    stream,
+                    "42601",
+                    "invalid default_transaction_read_only command",
+                )
+                .await?;
+                return Ok(true);
+            }
+        };
+        if !target && SESSION.with(super::session::Session::initial_read_only) {
+            send_error(
+                stream,
+                "25006",
+                "read-only violation: cannot disable default_transaction_read_only on a read-only session",
+            )
+            .await?;
+            return Ok(true);
+        }
+        if local || SESSION.with(|session| session.status()) != TransactionStatus::Idle {
+            send_error(
+                stream,
+                "0A000",
+                "transactional default_transaction_read_only changes are not supported",
+            )
+            .await?;
+            return Ok(true);
+        }
+        SESSION.with(|session| session.set_read_only(target));
+        crate::runtime::execution_context::set_session_read_only(target);
+        write_frame(
+            stream,
+            &BackendMessage::ParameterStatus {
+                name: "default_transaction_read_only".into(),
+                value: if target { "on" } else { "off" }.into(),
+            },
+        )
+        .await?;
+        write_frame(
+            stream,
+            &BackendMessage::CommandComplete(if reset { "RESET" } else { "SET" }.into()),
+        )
+        .await?;
+        return Ok(true);
     }
     if !word(name, "application_name") {
         return Ok(false);

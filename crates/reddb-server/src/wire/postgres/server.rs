@@ -699,6 +699,8 @@ where
             return Ok(());
         }
     };
+    let default_transaction_read_only =
+        parse_pg_bool_setting(params.get("default_transaction_read_only"));
     let session = Session::register(
         sessions,
         version,
@@ -707,6 +709,7 @@ where
         auth_context
             .as_ref()
             .and_then(|context| context.tenant.clone()),
+        default_transaction_read_only,
     )?;
     send_startup_ready(&mut stream, &config, &params, &session).await?;
     use std::future::{poll_fn, Future};
@@ -1784,6 +1787,16 @@ fn execute_pg_query_result(
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         return result.map_err(|error| error.to_string());
     }
+    if SESSION.try_with(Session::is_read_only).unwrap_or(false) {
+        if locking_select(sql).is_some() {
+            return Err(crate::RedDBError::ReadOnly(
+                "cannot execute SELECT FOR UPDATE in a read-only session".to_string(),
+            )
+            .to_string());
+        }
+        crate::runtime::query_request::check_session_read_only_sql(sql, None)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(result) = execute_temporary(runtime, auth_context, sql, params) {
         return result.map_err(|error| error.to_string());
     }
@@ -2349,6 +2362,10 @@ where
         ("integer_datetimes", "on"),
         ("standard_conforming_strings", "on"),
         (
+            "default_transaction_read_only",
+            if session.is_read_only() { "on" } else { "off" },
+        ),
+        (
             "application_name",
             params.get("application_name").unwrap_or(""),
         ),
@@ -2761,9 +2778,35 @@ where
         || first_word.eq_ignore_ascii_case("UPDATE")
         || first_word.eq_ignore_ascii_case("DELETE");
 
-    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql)
-        .or_else(|| execute_temporary(runtime, auth_context, sql, &[]))
+    if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
+        match result {
+            Ok(result) => emit_success_result(stream, (runtime, auth_context), &result).await?,
+            Err(error) => {
+                send_error(
+                    stream,
+                    classify_sqlstate(&error.to_string()),
+                    &crate::api::client_facing_message(&error),
+                )
+                .await?
+            }
+        }
+        return Ok(());
+    }
+    if SESSION.with(Session::is_read_only)
+        && (is_plain_dml
+            || crate::runtime::temporary_tables::TemporaryTables::may_create(sql)
+            || (references_temporary_table(sql)
+                && crate::runtime::query_request::check_session_read_only_sql(sql, None).is_err()))
     {
+        send_error(
+            stream,
+            "25006",
+            "read-only violation: session is in read-only mode; write statement rejected",
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(result) = execute_temporary(runtime, auth_context, sql, &[]) {
         match result {
             Ok(result) => emit_success_result(stream, (runtime, auth_context), &result).await?,
             Err(error) => {
@@ -2809,6 +2852,15 @@ where
         }
         return Ok(());
     }
+    if SESSION.with(Session::is_read_only) && is_pg_publication_ddl(sql) {
+        send_error(
+            stream,
+            "25006",
+            "read-only violation: session is in read-only mode; write statement rejected",
+        )
+        .await?;
+        return Ok(());
+    }
     if super::replication::publication_ddl(stream, runtime, auth_context, sql, transaction_status())
         .await?
     {
@@ -2821,6 +2873,15 @@ where
         if super::replication::command(stream, runtime, auth_context, db, snapshot, sql).await? {
             return Ok(());
         }
+    }
+    if SESSION.with(Session::is_read_only) && is_pg_copy_from(sql) {
+        send_error(
+            stream,
+            "25006",
+            "read-only violation: cannot execute COPY FROM in a read-only session",
+        )
+        .await?;
+        return Ok(());
     }
     if super::copy_csv::handle(stream, runtime, auth_context, sql).await? {
         return Ok(());
@@ -2843,6 +2904,15 @@ where
     }
 
     if let Some(lock) = locking_select(sql) {
+        if SESSION.with(Session::is_read_only) {
+            send_error(
+                stream,
+                "25006",
+                "read-only violation: cannot execute SELECT FOR UPDATE in a read-only session",
+            )
+            .await?;
+            return Ok(());
+        }
         let result = run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
                 reddb_rql::modes::parse_multi(lock.body)
@@ -2882,6 +2952,7 @@ where
         }),
         Ok(None) => run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth_context, || {
+                crate::runtime::query_request::check_session_read_only_sql(sql, None)?;
                 runtime
                     .execute_query(sql)
                     .and_then(|result| runtime.own_query_result(result))
@@ -3123,6 +3194,47 @@ fn pg_session_compat_command_tag(sql: &str) -> Option<&'static str> {
         return Some("SET");
     }
     None
+}
+
+fn parse_pg_bool_setting(value: Option<&str>) -> bool {
+    let Some(raw) = value.map(str::trim) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("yes")
+}
+
+fn is_pg_copy_from(sql: &str) -> bool {
+    use reddb_rql::{Lexer, Token};
+    let Ok(tokens) = Lexer::new(sql).tokenize() else {
+        return false;
+    };
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let is_copy = matches!(&first.token, Token::Ident(word) if word.eq_ignore_ascii_case("COPY"))
+        || first.token.to_string().eq_ignore_ascii_case("COPY");
+    if !is_copy {
+        return false;
+    }
+    tokens.iter().any(|tok| tok.token == Token::From)
+}
+
+fn is_pg_publication_ddl(sql: &str) -> bool {
+    use reddb_rql::{Lexer, Token};
+    let Ok(tokens) = Lexer::new(sql).tokenize() else {
+        return false;
+    };
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let mutating_verb = matches!(first.token, Token::Create | Token::Drop | Token::Alter);
+    mutating_verb
+        && tokens.iter().any(
+            |tok| matches!(&tok.token, Token::Ident(w) if w.eq_ignore_ascii_case("PUBLICATION")),
+        )
 }
 
 async fn emit_insert_conflict_description<S>(
@@ -3741,7 +3853,7 @@ where
 /// coverage would map every `RedDBError` variant; this is enough for the
 /// common psql / JDBC paths.
 pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
-    if msg == "read-only violation: cannot execute a write in a read-only transaction" {
+    if msg.starts_with("read-only violation:") {
         return "25006";
     }
     if msg.ends_with("CREATE INDEX CONCURRENTLY cannot run inside a transaction block") {
@@ -5818,5 +5930,258 @@ mod tests {
         drop(held);
         write_frontend_frame(&mut client, b'X', Vec::new()).await;
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn b118a_pgwire_default_transaction_read_only_enforces_25006_and_isolates_rw_sibling() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        runtime
+            .execute_query("CREATE TABLE pg_b118a (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO pg_b118a (id, name) VALUES (1, 'seed')")
+            .expect("seed row");
+
+        // 1. Read-only PGWire session via startup parameter `default_transaction_read_only=on`.
+        let (ro_server_io, mut ro_client) = tokio::io::duplex(64 * 1024);
+        let ro_rt = Arc::clone(&runtime);
+        let ro_server = tokio::spawn(handle_connection(
+            ro_server_io,
+            ro_rt,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup_params(
+            &mut ro_client,
+            &[("user", "reddb"), ("default_transaction_read_only", "on")],
+        )
+        .await;
+        let startup_frames = read_until_ready(&mut ro_client).await;
+        let has_ro_param = startup_frames.iter().any(|(tag, body)| {
+            *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0on\0"
+        });
+        assert!(
+            has_ro_param,
+            "startup ParameterStatus must advertise default_transaction_read_only=on"
+        );
+
+        // SHOW default_transaction_read_only and SHOW transaction_read_only both report "on".
+        for show_sql in [
+            "SHOW default_transaction_read_only",
+            "SHOW transaction_read_only",
+        ] {
+            write_frontend_frame(&mut ro_client, b'Q', cstring_body(show_sql)).await;
+            let frames = read_until_ready(&mut ro_client).await;
+            let row = frames
+                .iter()
+                .find(|(tag, _)| *tag == b'D')
+                .map(|(_, body)| decode_data_row(body))
+                .unwrap_or_else(|| panic!("expected DataRow for `{show_sql}`"));
+            assert_eq!(row, vec![Some(b"on".to_vec())], "for `{show_sql}`");
+        }
+
+        // Reads & read-only transactions succeed.
+        for ok_sql in [
+            "SELECT id, name FROM pg_b118a WHERE id = 1",
+            "BEGIN READ ONLY",
+            "SELECT COUNT(*) FROM pg_b118a",
+            "COMMIT",
+        ] {
+            write_frontend_frame(&mut ro_client, b'Q', cstring_body(ok_sql)).await;
+            let frames = read_until_ready(&mut ro_client).await;
+            assert!(
+                !frames.iter().any(|(tag, _)| *tag == b'E'),
+                "read-only PGWire session must allow `{ok_sql}`: {frames:?}"
+            );
+        }
+
+        // Extended query SELECT succeeds.
+        write_frontend_frame(
+            &mut ro_client,
+            b'P',
+            parse_body("ro_sel", "SELECT name FROM pg_b118a WHERE id = $1", &[23]),
+        )
+        .await;
+        write_frontend_frame(
+            &mut ro_client,
+            b'B',
+            bind_body("", "ro_sel", &[], &[Some(b"1")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut ro_client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut ro_client, b'S', Vec::new()).await;
+        let ext_sel_frames = read_until_ready(&mut ro_client).await;
+        assert!(
+            ext_sel_frames.iter().any(|(tag, _)| *tag == b'D'),
+            "extended query SELECT must succeed on read-only PGWire session"
+        );
+        assert!(!ext_sel_frames.iter().any(|(tag, _)| *tag == b'E'));
+
+        // All writes, DDL, FOR UPDATE, COPY FROM, and read-write escalations
+        // fail closed with SQLSTATE 25006.
+        for blocked_sql in [
+            "INSERT INTO pg_b118a (id, name) VALUES (2, 'blocked')",
+            "UPDATE pg_b118a SET name = 'mut' WHERE id = 1",
+            "DELETE FROM pg_b118a WHERE id = 1",
+            "CREATE TABLE pg_b118a_blocked (id INTEGER PRIMARY KEY)",
+            "BEGIN READ WRITE",
+            "START TRANSACTION READ WRITE",
+            "SET TRANSACTION READ WRITE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "SET default_transaction_read_only = off",
+            "COPY pg_b118a FROM STDIN",
+            "SELECT * FROM pg_b118a WHERE id = 1 FOR UPDATE",
+        ] {
+            write_frontend_frame(&mut ro_client, b'Q', cstring_body(blocked_sql)).await;
+            let frames = read_until_ready(&mut ro_client).await;
+            let err_body = frames
+                .iter()
+                .find(|(tag, _)| *tag == b'E')
+                .map(|(_, body)| body.as_slice())
+                .unwrap_or_else(|| panic!("expected ErrorResponse for `{blocked_sql}`"));
+            assert_eq!(
+                error_response_field(err_body, b'C'),
+                Some("25006"),
+                "expected SQLSTATE 25006 for `{blocked_sql}`, got {:?}",
+                String::from_utf8_lossy(err_body)
+            );
+        }
+
+        // RESET default_transaction_read_only preserves the startup "on" value
+        // and keeps writes rejected with SQLSTATE 25006.
+        write_frontend_frame(
+            &mut ro_client,
+            b'Q',
+            cstring_body("RESET default_transaction_read_only"),
+        )
+        .await;
+        let reset_frames = read_until_ready(&mut ro_client).await;
+        assert!(reset_frames.iter().any(|(tag, body)| {
+            *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0on\0"
+        }));
+        write_frontend_frame(
+            &mut ro_client,
+            b'Q',
+            cstring_body("INSERT INTO pg_b118a (id, name) VALUES (98, 'still-blocked')"),
+        )
+        .await;
+        let after_reset = read_until_ready(&mut ro_client).await;
+        let after_reset_err = after_reset
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .map(|(_, body)| body.as_slice())
+            .expect("writes must stay blocked after RESET default_transaction_read_only");
+        assert_eq!(error_response_field(after_reset_err, b'C'), Some("25006"));
+
+        // Extended query INSERT fails with SQLSTATE 25006.
+        write_frontend_frame(
+            &mut ro_client,
+            b'P',
+            parse_body(
+                "ro_ins",
+                "INSERT INTO pg_b118a (id, name) VALUES ($1, $2)",
+                &[23, 25],
+            ),
+        )
+        .await;
+        write_frontend_frame(
+            &mut ro_client,
+            b'B',
+            bind_body("", "ro_ins", &[], &[Some(b"99"), Some(b"nope")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut ro_client, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut ro_client, b'S', Vec::new()).await;
+        let ext_ins_frames = read_until_ready(&mut ro_client).await;
+        let ext_err = ext_ins_frames
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .map(|(_, body)| body.as_slice())
+            .expect("extended query INSERT must fail on read-only session");
+        assert_eq!(error_response_field(ext_err, b'C'), Some("25006"));
+
+        // 2. Concurrent sibling read-write PGWire session writes cleanly and can
+        //    toggle `SET default_transaction_read_only = on/off`.
+        let (rw_server_io, mut rw_client) = tokio::io::duplex(64 * 1024);
+        let rw_rt = Arc::clone(&runtime);
+        let rw_server = tokio::spawn(handle_connection(
+            rw_server_io,
+            rw_rt,
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut rw_client).await;
+        let rw_startup = read_until_ready(&mut rw_client).await;
+        assert!(rw_startup.iter().any(|(tag, body)| {
+            *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0off\0"
+        }));
+
+        write_frontend_frame(
+            &mut rw_client,
+            b'Q',
+            cstring_body("INSERT INTO pg_b118a (id, name) VALUES (2, 'rw-ok')"),
+        )
+        .await;
+        let rw_ins_frames = read_until_ready(&mut rw_client).await;
+        assert!(!rw_ins_frames.iter().any(|(tag, _)| *tag == b'E'));
+
+        // Sibling RW session can opt into read-only and back out cleanly.
+        write_frontend_frame(
+            &mut rw_client,
+            b'Q',
+            cstring_body("SET default_transaction_read_only = on"),
+        )
+        .await;
+        let set_on = read_until_ready(&mut rw_client).await;
+        assert!(set_on.iter().any(|(tag, body)| {
+            *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0on\0"
+        }));
+
+        write_frontend_frame(
+            &mut rw_client,
+            b'Q',
+            cstring_body("INSERT INTO pg_b118a (id, name) VALUES (3, 'temp-blocked')"),
+        )
+        .await;
+        let temp_blocked = read_until_ready(&mut rw_client).await;
+        let temp_err = temp_blocked
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .map(|(_, body)| body.as_slice())
+            .expect("SET default_transaction_read_only=on must block writes");
+        assert_eq!(error_response_field(temp_err, b'C'), Some("25006"));
+
+        write_frontend_frame(
+            &mut rw_client,
+            b'Q',
+            cstring_body("SET default_transaction_read_only = off"),
+        )
+        .await;
+        let set_off = read_until_ready(&mut rw_client).await;
+        assert!(set_off.iter().any(|(tag, body)| {
+            *tag == b'S' && body.as_slice() == b"default_transaction_read_only\0off\0"
+        }));
+
+        write_frontend_frame(
+            &mut rw_client,
+            b'Q',
+            cstring_body("INSERT INTO pg_b118a (id, name) VALUES (3, 'rw-restored')"),
+        )
+        .await;
+        let restored = read_until_ready(&mut rw_client).await;
+        assert!(!restored.iter().any(|(tag, _)| *tag == b'E'));
+
+        // Verify final row count is exactly 3 (seed + 2 RW sibling inserts).
+        let count = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM pg_b118a")
+            .expect("count");
+        assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(3)));
+
+        write_frontend_frame(&mut ro_client, b'X', Vec::new()).await;
+        write_frontend_frame(&mut rw_client, b'X', Vec::new()).await;
+        ro_server.await.unwrap().unwrap();
+        rw_server.await.unwrap().unwrap();
     }
 }

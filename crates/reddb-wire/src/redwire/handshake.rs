@@ -14,21 +14,27 @@ use super::{BuildError, Frame, FrameBuilder, MessageKind, MAX_KNOWN_MINOR_VERSIO
 /// Methods RedWire v2.1 knows how to negotiate.
 pub const SUPPORTED_METHODS: &[&str] = &["bearer", "anonymous", "scram-sha-256", "oauth-jwt"];
 
+/// Feature bit advertising support for per-connection read-only sessions
+/// (`Hello.read_only = true`, `B-118a`).
+pub const FEATURE_READ_ONLY: u32 = 0x0000_0020;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
     pub versions: Vec<u8>,
     pub auth_methods: Vec<String>,
     pub features: u32,
     pub client_name: Option<String>,
+    pub read_only: bool,
 }
 
 impl Hello {
     pub fn to_payload(&self) -> Vec<u8> {
-        build_hello_payload(
+        build_hello_payload_with_read_only(
             &self.versions,
             self.auth_methods.iter().map(String::as_str),
             self.features,
             self.client_name.as_deref(),
+            self.read_only,
         )
     }
 
@@ -66,6 +72,10 @@ impl Hello {
             .get("client_name")
             .and_then(|v| v.as_str())
             .map(String::from);
+        let read_only = obj
+            .get("read_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if versions.is_empty() {
             return Err("Hello: versions[] is empty".into());
         }
@@ -77,6 +87,7 @@ impl Hello {
             auth_methods,
             features,
             client_name,
+            read_only,
         })
     }
 }
@@ -172,6 +183,24 @@ pub fn build_hello_payload<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
+    build_hello_payload_with_read_only(versions, auth_methods, features, client_name, false)
+}
+
+pub fn build_hello_payload_with_read_only<'a, I>(
+    versions: &[u8],
+    auth_methods: I,
+    features: u32,
+    client_name: Option<&str>,
+    read_only: bool,
+) -> Vec<u8>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let effective_features = if read_only {
+        features | FEATURE_READ_ONLY
+    } else {
+        features
+    };
     let mut obj = serde_json::Map::new();
     obj.insert(
         "versions".to_string(),
@@ -191,12 +220,18 @@ where
                 .collect(),
         ),
     );
-    obj.insert("features".to_string(), JsonValue::Number(features.into()));
+    obj.insert(
+        "features".to_string(),
+        JsonValue::Number(effective_features.into()),
+    );
     if let Some(name) = client_name {
         obj.insert(
             "client_name".to_string(),
             JsonValue::String(name.to_string()),
         );
+    }
+    if read_only {
+        obj.insert("read_only".to_string(), JsonValue::Bool(true));
     }
     serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
 }
@@ -209,11 +244,24 @@ pub fn build_client_hello_payload<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    build_hello_payload(
+    build_client_hello_payload_with_read_only(auth_methods, features, client_name, false)
+}
+
+pub fn build_client_hello_payload_with_read_only<'a, I>(
+    auth_methods: I,
+    features: u32,
+    client_name: Option<&str>,
+    read_only: bool,
+) -> Vec<u8>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    build_hello_payload_with_read_only(
         &[MAX_KNOWN_MINOR_VERSION],
         auth_methods,
         features,
         client_name,
+        read_only,
     )
 }
 
@@ -226,12 +274,32 @@ pub fn build_client_hello_frame<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
+    build_client_hello_frame_with_read_only(
+        correlation_id,
+        auth_methods,
+        features,
+        client_name,
+        false,
+    )
+}
+
+pub fn build_client_hello_frame_with_read_only<'a, I>(
+    correlation_id: u64,
+    auth_methods: I,
+    features: u32,
+    client_name: Option<&str>,
+    read_only: bool,
+) -> Result<Frame, BuildError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     FrameBuilder::request(correlation_id)
         .kind(MessageKind::Hello)
-        .payload(build_client_hello_payload(
+        .payload(build_client_hello_payload_with_read_only(
             auth_methods,
             features,
             client_name,
+            read_only,
         ))
         .build()
 }
@@ -757,5 +825,42 @@ mod tests {
         assert_eq!(combined, "clientserver");
         assert_eq!(decoded_proof, b"proof");
         assert_eq!(without_proof, "c=biws,r=clientserver");
+    }
+
+    #[test]
+    fn b118a_hello_read_only_roundtrip_and_backwards_compat() {
+        // Legacy clients omitting `read_only` decode cleanly as read-write.
+        let legacy = br#"{"versions":[1],"auth_methods":["anonymous"],"features":1}"#;
+        let parsed_legacy = Hello::from_payload(legacy).unwrap();
+        assert!(!parsed_legacy.read_only);
+        assert_eq!(parsed_legacy.features, 1);
+
+        // `read_only = false` keeps the wire JSON free of `"read_only"` so
+        // existing clients see byte-identical payloads.
+        let rw_bytes =
+            build_client_hello_payload_with_read_only(["anonymous"], 3, Some("rw"), false);
+        let rw_json: JsonValue = serde_json::from_slice(&rw_bytes).unwrap();
+        assert!(rw_json.get("read_only").is_none());
+        assert_eq!(rw_json["features"], 3);
+        let rw_parsed = Hello::from_payload(&rw_bytes).unwrap();
+        assert!(!rw_parsed.read_only);
+
+        // `read_only = true` sets both `"read_only": true` and `FEATURE_READ_ONLY`.
+        let ro_frame =
+            build_client_hello_frame_with_read_only(42, ["anonymous"], 3, Some("ro"), true)
+                .unwrap();
+        assert_eq!(ro_frame.kind, MessageKind::Hello);
+        assert_eq!(ro_frame.correlation_id, 42);
+        let ro_json: JsonValue = serde_json::from_slice(&ro_frame.payload).unwrap();
+        assert_eq!(ro_json["read_only"], JsonValue::Bool(true));
+        assert_eq!(ro_json["features"], JsonValue::from(3 | FEATURE_READ_ONLY));
+        let ro_parsed = Hello::from_payload(&ro_frame.payload).unwrap();
+        assert!(ro_parsed.read_only);
+        assert_ne!(ro_parsed.features & FEATURE_READ_ONLY, 0);
+        assert_eq!(ro_parsed.client_name.as_deref(), Some("ro"));
+
+        // `Hello::to_payload` preserves `read_only`.
+        let re_encoded = Hello::from_payload(&ro_parsed.to_payload()).unwrap();
+        assert_eq!(re_encoded, ro_parsed);
     }
 }
