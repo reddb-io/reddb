@@ -82,6 +82,9 @@ Internal cluster/replication RPC secret (REDDB_SUPERVISOR_SHARED_SECRET):
 
 Auth bootstrap is ENABLED. Initial admin credentials live in secret:
   {{ include "reddb.authSecretName" . }}
+{{- else if include "reddb.anonymous" . }}
+
+WARNING: Auth is DISABLED (auth.enabled=false). Anyone who can reach the client Service has full access.
 {{- end }}
 
 {{- if .Values.auth.vault.enabled }}

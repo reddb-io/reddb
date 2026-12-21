@@ -633,8 +633,51 @@ Common environment variables for all RedDB pods.
       key: {{ include "reddb.vaultCertSecretKey" . }}
 {{- end }}
 {{- end }}
+{{- include "reddb.anonymousEnv" . }}
 {{- with .Values.config.extraEnv }}
 {{ toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{/*
+"true" when auth.enabled=false really means anonymous. Anything that suggests
+the operator supplies auth another way keeps the image's required-auth defaults,
+so a chart upgrade never opens a database that was protected. extraEnvFrom
+counts because its contents are unknown at render time.
+*/}}
+{{- define "reddb.anonymous" -}}
+{{- $managed := or .Values.auth.enabled .Values.auth.vault.enabled .Values.config.vault .Values.config.extraEnvFrom -}}
+{{- range .Values.config.extraEnv -}}
+{{- if regexMatch "^REDDB_(NO_AUTH|DEV|AUTH|REQUIRE_AUTH|VAULT|PRESET|BOOTSTRAP|USERNAME|PASSWORD|CERTIFICATE|CLOUD|CUSTOMER|BROWSER_TOKEN)" .name -}}
+{{- $managed = true -}}
+{{- end -}}
+{{- end -}}
+{{- range .Values.config.extraArgs -}}
+{{- if regexMatch "^--(no-auth|dev|auth|require-auth|vault|bootstrap|cloud|customer)" (toString .) -}}
+{{- $managed = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $managed -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Release images bake REDDB_BOOTSTRAP_PRESET=production and required auth, so an
+anonymous pod must override them. The runtime rejects every cluster-shaped boot
+that is not explicitly no-auth, even without a preset (ADR 0058). Render before
+config.extraEnv.
+*/}}
+{{- define "reddb.anonymousEnv" -}}
+{{- if include "reddb.anonymous" . }}
+- name: REDDB_BOOTSTRAP_PRESET
+  value: ""
+- name: REDDB_AUTH
+  value: "false"
+- name: REDDB_REQUIRE_AUTH
+  value: "false"
+- name: REDDB_NO_AUTH
+  value: "true"
 {{- end }}
 {{- end -}}
 

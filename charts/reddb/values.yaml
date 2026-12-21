@@ -140,6 +140,11 @@ supervisor:
 # (ADR 0058), so the gate stays closed in lockstep with the runtime until the
 # owner path lands (PRD #1227). See README.md "Cluster bootstrap contract".
 auth:
+  # false starts pods with REDDB_NO_AUTH=true: anonymous full access. The chart
+  # keeps the image's required auth instead when config.extraEnv or
+  # config.extraArgs set auth, config.extraEnvFrom is used, or a vault is enabled.
+  # true needs REDDB_VAULT_PASSPHRASE (or REDDB_BOOTSTRAP_CERT_OUT) in
+  # config.extraEnv; the first boot fails closed without it.
   enabled: false
   username: admin
   # Plain password — only used when existingSecret is empty. Leave empty to

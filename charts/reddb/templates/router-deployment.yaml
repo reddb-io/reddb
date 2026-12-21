@@ -92,6 +92,7 @@ spec:
             - name: REDDB_ROUTER_RPC_TIMEOUT_MS
               value: {{ .Values.router.rpcTimeoutMs | quote }}
             {{- include "reddb.supervisorSecretEnv" . | nindent 12 }}
+            {{- include "reddb.anonymousEnv" . | nindent 12 }}
             {{- with .Values.config.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

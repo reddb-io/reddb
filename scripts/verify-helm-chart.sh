@@ -209,6 +209,43 @@ helm template smoke "${CHART}" --namespace reddb-test \
 assert_grep 'name: REDDB_CERTIFICATE' "${TMP}/cluster-vault.yaml"
 assert_not_grep 'name: REDDB_PASSWORD' "${TMP}/cluster-vault.yaml"
 
+# --- Release image auth defaults (`B-135`) -------------------------------------
+# Release images bake REDDB_BOOTSTRAP_PRESET=production and required auth.
+# Anonymous pods must override them; anything that hints at operator-managed auth
+# must keep them.
+for mode_yaml in standalone serverless primary-replica cluster cluster-router; do
+  workloads="$(grep -cE '^kind: (StatefulSet|Deployment)' "${TMP}/${mode_yaml}.yaml")"
+  for var in REDDB_BOOTSTRAP_PRESET REDDB_AUTH REDDB_REQUIRE_AUTH REDDB_NO_AUTH; do
+    case "${var}" in
+      REDDB_BOOTSTRAP_PRESET) expected='""' ;;
+      REDDB_NO_AUTH) expected='"true"' ;;
+      *) expected='"false"' ;;
+    esac
+    count="$(grep -A1 -E "name: ${var}\$" "${TMP}/${mode_yaml}.yaml" | grep -cF "value: ${expected}" || true)"
+    if [ "${count}" != "${workloads}" ]; then
+      echo "${mode_yaml}: expected ${var}=${expected} in ${workloads} workload(s), found ${count}" >&2
+      exit 1
+    fi
+  done
+done
+assert_keeps_image_auth() {
+  helm template smoke "${CHART}" --namespace reddb-test "$@" >"${TMP}/image-auth.yaml"
+  assert_not_grep 'name: REDDB_(NO_AUTH|AUTH|REQUIRE_AUTH)$' "${TMP}/image-auth.yaml"
+}
+assert_keeps_image_auth --set auth.enabled=true
+assert_not_grep 'name: REDDB_BOOTSTRAP_PRESET$' "${TMP}/image-auth.yaml"
+# A replica holds no credentials, so it clears the preset but keeps required auth.
+assert_keeps_image_auth -f "${CHART}/ci/primary-replica-values.yaml" --set auth.enabled=true
+if [ "$(grep -cE 'name: REDDB_BOOTSTRAP_PRESET$' "${TMP}/image-auth.yaml")" != 1 ]; then
+  echo "expected only the replica to clear REDDB_BOOTSTRAP_PRESET" >&2
+  exit 1
+fi
+assert_keeps_image_auth --set config.vault=true
+assert_keeps_image_auth --set 'config.extraEnv[0].name=REDDB_PASSWORD_FILE' --set 'config.extraEnv[0].value=/run/secrets/password'
+assert_keeps_image_auth --set 'config.extraEnvFrom[0].secretRef.name=reddb-credentials'
+assert_keeps_image_auth --set 'config.extraArgs[0]=--require-auth'
+assert_keeps_image_auth -f "${CHART}/ci/cluster-values.yaml" --set auth.vault.enabled=true   --set auth.vault.certificate.existingSecret=reddb-cluster-cert
+
 # --- Structural YAML validation (Services, NetworkPolicy, Examples) -----------
 PYTHON_BIN=""
 for candidate in python3 python; do

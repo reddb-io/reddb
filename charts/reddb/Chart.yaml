@@ -4,7 +4,7 @@ description: |
   RedDB — unified multi-model database (tables, documents, graphs, vectors, key-value, queues, time-series).
   Production Helm chart supporting standalone, serverless, primary/read-replica (1P+NR), and 3N+ RF=3 cluster topologies.
 type: application
-version: 0.4.2
+version: 0.4.3
 appVersion: "1.62.22"
 kubeVersion: ">=1.23.0-0"
 home: https://reddb.io
@@ -46,13 +46,9 @@ annotations:
     - name: reddb
       image: ghcr.io/reddb-io/reddb:1.62.20
   artifacthub.io/changes: |
-    - kind: added
-      description: Add optional stateless router Deployment, Client Service, HPA, PDB, and strict private-data NetworkPolicy (router.enabled=false default).
     - kind: fixed
-      description: Compose placement.allowedHostnames, role.allowedHostnames, role.nodeAffinity, and custom affinity.nodeAffinity with default required podAntiAffinity instead of replacing anti-affinity.
-    - kind: security
-      description: Separate client Services (HTTP/RedWire/PGWire, sessionAffinity None) from private headless gRPC/replication Services.
-    - kind: security
-      description: Wire REDDB_SUPERVISOR_SHARED_SECRET via Kubernetes Secret and default-on NetworkPolicy isolating internal gRPC/replication strictly to cluster/replication pods.
-    - kind: added
-      description: Default required pod anti-affinity (1 pod per node), PodDisruptionBudget, /health/ready probes, optional PGWire port, and REDDB_MEMORY_BUDGET support.
+      description: Start cluster and router pods on official release images, which bake REDDB_BOOTSTRAP_PRESET=production and required auth. The runtime rejected both.
+    - kind: fixed
+      description: Start read replicas with auth.enabled=true. They inherited the image's production preset without its credentials.
+    - kind: changed
+      description: auth.enabled=false now sets REDDB_NO_AUTH=true for anonymous access. The image's required auth is kept when auth or vault settings are supplied another way, or when config.extraEnvFrom is used.

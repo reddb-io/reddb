@@ -11,10 +11,10 @@ selects any of four deployment topologies through Kubernetes values.
 
 ```bash
 # 1. Standalone single-writer (dev/edge)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3
 
 # 2. Serverless writer with bounded memory, remote backend, and lease
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
   --set mode=serverless \
   --set storage.memoryBudget=256MiB \
   --set remote.enabled=true \
@@ -24,19 +24,19 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
   --set serverless.lease.required=true
 
 # 3. Primary + configurable N read replicas (1P+NR)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
   --set mode=primary-replica \
   --set replica.replicaCount=3 \
   --set replication.commitPolicy=quorum
 
 # 4. 3N+ RF=3 HA cluster (required anti-affinity, PDB, NetworkPolicy, supervisor secret)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
   --set mode=cluster \
   --set cluster.replicaCount=3 \
   --set cluster.replicationFactor=3
 ```
 
-*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0` with `./charts/reddb` when installing from a local checkout.)*
+*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3` with `./charts/reddb` when installing from a local checkout.)*
 
 ## Topologies
 
@@ -101,6 +101,9 @@ The chart enforces strict separation between client-facing and internal control/
   - Fails closed at template time if disabled when required (`cluster` mode or authenticated `primary-replica` mode).
 - **Auth bootstrap & vault:**
   - When `auth.enabled=true` on `standalone`, `serverless`, or `primary-replica`, only the writer pod receives `REDDB_PRESET=production`, `REDDB_USERNAME`, and `REDDB_PASSWORD`. Replica pods never receive bootstrap credentials.
+  - `auth.enabled=true` also needs `REDDB_VAULT_PASSPHRASE` or `REDDB_BOOTSTRAP_CERT_OUT` in `config.extraEnv`. Without one, the first boot fails closed.
+  - `auth.enabled=false` (the default) sets `REDDB_NO_AUTH=true`, which overrides the image's required auth. **Anyone who can reach the client Service then has full access.**
+  - The chart does not disable auth when `config.extraEnv` or `config.extraArgs` contain auth settings, when `config.extraEnvFrom` is used, or when `auth.vault.enabled` or `config.vault` is on. To run anonymously with `extraEnvFrom`, for example for S3 credentials, add `REDDB_NO_AUTH=true` to `config.extraEnv`.
   - Vault certificates can be supplied via `auth.vault.certificate.existingSecret` (env or `fileMount`).
 
 ### Cluster bootstrap contract
@@ -108,6 +111,7 @@ The chart enforces strict separation between client-facing and internal control/
 Cluster members are symmetric and non-owner: no member can independently prove it is the reserved global system range owner (ADR 0058). Therefore:
 
 - Default `cluster` values render no bootstrap credentials (`REDDB_PRESET`, `REDDB_USERNAME`, `REDDB_PASSWORD`, `REDDB_BOOTSTRAP_MANIFEST` are never rendered into cluster pods).
+- Cluster members and routers run anonymously with `REDDB_NO_AUTH=true`. The runtime rejects any other first boot of a cluster member.
 - `auth.enabled=true` in `mode=cluster` fails closed at render time until the reserved global system range owner path lands.
 - `auth.vault.certificate.existingSecret` can still be mounted on cluster pods to unseal an already-bootstrapped encrypted store.
 
@@ -126,6 +130,8 @@ Copy-paste-ready manifests (without Helm) for all four modes live under [`exampl
 
 ```bash
 ./scripts/verify-helm-chart.sh
+# Boot real processes with the release image ENV plus the rendered pod env:
+python3 scripts/test-helm-release-boot.py --binary target/debug/red --rounds 5
 ```
 
 ## Uninstall

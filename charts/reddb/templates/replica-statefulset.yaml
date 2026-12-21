@@ -91,6 +91,12 @@ spec:
             {{- include "reddb.serverArgs" . | nindent 12 }}
           env:
             {{- include "reddb.commonEnv" . | nindent 12 }}
+            {{- if .Values.auth.enabled }}
+            # Only the primary bootstraps. Clear the image's production preset,
+            # which needs credentials, and keep its required auth.
+            - name: REDDB_BOOTSTRAP_PRESET
+              value: ""
+            {{- end }}
             {{- include "reddb.supervisorSecretEnv" . | nindent 12 }}
             - name: REDDB_WIRE_BIND_ADDR
               value: 0.0.0.0:{{ .Values.replica.service.wirePort }}
