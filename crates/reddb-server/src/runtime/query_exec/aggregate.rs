@@ -3338,6 +3338,36 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             crate::runtime::function_budget::charge(0)?;
         }
 
+        // B-71b: Existing covering BTREE ordered streaming aggregation.
+        // Runs ahead of elastic/full projected scans ONLY when an existing
+        // covering BTREE index exists (zero auto-index creation), every MVCC,
+        // SSI, policy, TTL, masking, moderation, branch, and completeness proof
+        // passes, and the cost gate + runtime prefix posting budget confirm
+        // covering streaming beats elastic/hash.
+        if numeric_slots <= crate::runtime::paged_btree_index::COVERING_BTREE_MAX_AGG_SLOTS {
+            if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
+                if let Some(res) = try_execute_covering_btree_ordered_agg(
+                    db,
+                    &rt,
+                    &manager,
+                    snapshot.as_ref(),
+                    query,
+                    &group_col,
+                    &outputs,
+                    &output_slots,
+                    &output_schema,
+                    schema_len,
+                    &order_by,
+                    &agg_col_names[..numeric_slots],
+                    max_groups,
+                    budget_active,
+                    &cancel,
+                )? {
+                    return Ok(Some(res));
+                }
+            }
+        }
+
         // Stage 2 Elastic Journal-Repaired Narrow SQL Projection (`M-14`):
         // On repeated unfiltered backed GROUP BY queries when elastic memory is
         // enabled (`> 256 MiB`, non-Serverless, no RLS/masking/TTL/branch/tx-writes),
@@ -4297,6 +4327,128 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 .collect()
         }
     };
+
+    Ok(Some(UnifiedResult {
+        columns: outputs
+            .iter()
+            .map(|output| output.output_name().to_string())
+            .collect(),
+        records,
+        stats: Default::default(),
+        pre_serialized_json: None,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_execute_covering_btree_ordered_agg(
+    db: &RedDB,
+    rt: &crate::RedDBRuntime,
+    manager: &crate::storage::unified::SegmentManager,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    query: &TableQuery,
+    group_col: &str,
+    outputs: &[FastAggOutput],
+    output_slots: &[usize],
+    output_schema: &std::sync::Arc<Vec<std::sync::Arc<str>>>,
+    schema_len: usize,
+    order_by: &FastGroupOrderBy,
+    agg_cols: &[&str],
+    max_groups: usize,
+    budget_active: bool,
+    cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+) -> RedDBResult<Option<UnifiedResult>> {
+    use crate::runtime::paged_btree_index::{
+        record_covering_btree_skip, CoveringBtreeAggRequest, CoveringBtreeSkipReason,
+    };
+
+    let (ascending, nulls_first) = match order_by {
+        FastGroupOrderBy::GroupKey {
+            ascending,
+            nulls_first,
+        } => (*ascending, *nulls_first),
+        _ => return Ok(None),
+    };
+
+    let table_name = query.table.as_str();
+    let index_store = rt.index_store_ref();
+
+    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
+    // VCS branching, AS OF time-travel, SSI read-set tracking, active
+    // transaction snapshots, or concurrent writers.
+    if query.as_of.is_some()
+        || db.collection_has_timed_visibility(table_name)
+        || rt.is_rls_enabled(table_name)
+        || crate::runtime::masking::active_table_has_masking(table_name)
+        || rt
+            .collection_moderate_policy(table_name)
+            .is_some_and(|p| p.sync_gate)
+        || rt.vcs_is_versioned(table_name).unwrap_or(true)
+        || !super::runtime_indexes_queryable(table_name, index_store)
+        || index_store.indexed_mutation_active_for(table_name)
+        || !index_store.await_insert_publications(table_name, snapshot.map(|ctx| &ctx.snapshot))
+        || snapshot.is_some_and(|ctx| {
+            ctx.branch.is_some()
+                || ctx.serializable_reader.is_some()
+                || !ctx.own_xids.is_empty()
+                || ctx
+                    .manager
+                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
+                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
+                    ctx, table_name,
+                )
+                || ctx
+                    .manager
+                    .real_writer_of_began_after(&ctx.snapshot, table_name)
+        })
+    {
+        record_covering_btree_skip(CoveringBtreeSkipReason::SafetyGate);
+        return Ok(None);
+    }
+
+    let elastic_enabled = std::sync::Arc::clone(&rt.inner.memory_accounting)
+        .elastic_slab_pool()
+        .is_enabled();
+
+    let req = CoveringBtreeAggRequest {
+        table: table_name,
+        group_col,
+        agg_cols,
+        ascending,
+        nulls_first,
+        offset: query.offset,
+        limit: query.limit,
+        max_groups,
+        elastic_enabled,
+        budget_active,
+    };
+
+    let Some(groups) = index_store.try_covering_btree_ordered_agg(rt, manager, &req, cancel)?
+    else {
+        return Ok(None);
+    };
+
+    if budget_active {
+        crate::runtime::function_budget::charge(0)?;
+    }
+
+    let records = groups
+        .into_iter()
+        .map(|group| {
+            let mut group_val = Some(group.key);
+            let mut values = vec![Value::Null; schema_len];
+            for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
+                values[col_idx] = match output {
+                    FastAggOutput::Group { .. } => {
+                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                    }
+                    FastAggOutput::CountStar { .. } => Value::Integer(group.rows as i64),
+                    FastAggOutput::Sum { slot, .. } => group.sums[*slot].clone(),
+                    FastAggOutput::Avg { slot, .. } => group.avgs[*slot].clone(),
+                };
+            }
+            UnifiedRecord::with_schema(std::sync::Arc::clone(output_schema), values)
+        })
+        .collect();
 
     Ok(Some(UnifiedResult {
         columns: outputs
