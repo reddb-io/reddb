@@ -106,6 +106,7 @@ pub(crate) enum CommandAuthRequirement {
     OptionalUser,
     UserRequired,
     AdminToken,
+    PlatformAdmin,
     OpsCapability(&'static str),
     StreamLease,
 }
@@ -118,6 +119,7 @@ impl CommandAuthRequirement {
             Self::OptionalUser => "optional-user".to_string(),
             Self::UserRequired => "user-required".to_string(),
             Self::AdminToken => "admin-token".to_string(),
+            Self::PlatformAdmin => "platform-admin".to_string(),
             Self::OpsCapability(action) => format!("ops-capability:{action}"),
             Self::StreamLease => "stream-lease".to_string(),
         }
@@ -725,7 +727,7 @@ fn command_policy(command: &CommandSpec) -> CommandPolicy {
             action: method_action,
             default_allow: false,
         },
-        RouteAuth::AdminToken => CommandPolicy {
+        RouteAuth::AdminToken | RouteAuth::PlatformAdmin => CommandPolicy {
             action: "admin:*",
             default_allow: false,
         },
@@ -1390,6 +1392,7 @@ mod tests {
             RouteAuth::OptionalUser,
             RouteAuth::UserRequired,
             RouteAuth::AdminToken,
+            RouteAuth::PlatformAdmin,
             RouteAuth::OpsCapability("ops:read:cluster"),
             RouteAuth::StreamLease,
         ] {

@@ -189,6 +189,7 @@ fn command_auth_label(auth: RouteAuth) -> &'static str {
         RouteAuth::OptionalUser => "optional user",
         RouteAuth::UserRequired => "user required",
         RouteAuth::AdminToken => "admin token",
+        RouteAuth::PlatformAdmin => "platform admin",
         RouteAuth::OpsCapability(_) => "operations capability",
         RouteAuth::StreamLease => "stream lease",
     }
