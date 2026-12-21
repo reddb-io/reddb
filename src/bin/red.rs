@@ -1874,13 +1874,7 @@ fn run_cli() {
     // Identify the command: first positional token (not starting with -).
     let command = identify_command(&args);
 
-    // Build the appropriate flag schema based on the identified command.
-    let flags = cli::commands::flags_for_command(command.as_deref());
-
-    // Tokenize and parse with the full schema.
-    let tokens = cli::token::tokenize(&args);
-    let parser = cli::schema::SchemaParser::new(flags);
-    let result = parser.parse(&tokens);
+    let result = parse_args(command.as_deref(), &args);
 
     // Handle --help with no command or before command detection.
     if result.flags.get("help").is_some_and(|v| v.is_truthy()) {
@@ -4741,6 +4735,15 @@ fn build_completion_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
         ("connect".to_string(), vec![]),
         ("version".to_string(), vec![]),
     ]
+}
+
+/// Tokenize and parse `args` with the flag schema of `command`.
+fn parse_args(command: Option<&str>, args: &[String]) -> cli::schema::SchemaResult {
+    let mut flags = cli::commands::flags_for_command(command);
+    if command == Some("server") {
+        flags = reddb::operational_bootstrap::without_role_default(flags);
+    }
+    cli::schema::SchemaParser::new(flags).parse(&cli::token::tokenize(args))
 }
 
 /// Extract the TCP port from a bind-address string (`0.0.0.0:5050`,
@@ -7998,6 +8001,47 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             config.storage_profile.deploy_profile,
             reddb::storage::DeployProfile::PrimaryReplica
         );
+    }
+
+    #[test]
+    fn b137_server_args_honour_node_role_env_unless_role_is_passed() {
+        let _lock = env_lock().lock().unwrap();
+        let _clear = EnvGuard::clear(&[
+            "REDDB_TOPOLOGY",
+            "REDDB_NODE_ROLE",
+            "REDDB_STORAGE_PRESET",
+            "REDDB_STORAGE_PROFILE",
+            "REDDB_DEPLOY_PROFILE",
+            "REDDB_STORAGE_PACKAGING",
+            "REDDB_REPLICA_COUNT",
+            "REDDB_MANAGED_BACKUP",
+            "REDDB_WAL_RETENTION",
+        ]);
+        let role = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let result = parse_args(identify_command(&args).as_deref(), &args);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            build_server_config(&result.flags, None).unwrap().role
+        };
+
+        assert_eq!(role(&["server"]), "standalone");
+        for (topology, node_role) in [
+            ("primary-replica", "primary"),
+            ("primary-replica", "replica"),
+            ("primary-replica", "witness"),
+            ("cluster", "router"),
+        ] {
+            let _env = EnvGuard::set(&[
+                ("REDDB_TOPOLOGY", topology),
+                ("REDDB_NODE_ROLE", node_role),
+                ("REDDB_NO_AUTH", "true"),
+            ]);
+            assert_eq!(role(&["server"]), node_role);
+        }
+        let _env = EnvGuard::set(&[("REDDB_NODE_ROLE", "primary")]);
+        assert_eq!(role(&["server", "--role", "replica"]), "replica");
+        assert_eq!(role(&["server", "--role=standalone"]), "standalone");
+        assert_eq!(role(&["server", "-r", "replica"]), "replica");
     }
 
     #[test]
