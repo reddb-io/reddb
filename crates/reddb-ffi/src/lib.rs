@@ -14,6 +14,7 @@
 //! per-handle pool of 8 MiB worker threads.
 
 mod json_rpc;
+mod kv;
 mod prepared;
 #[cfg(not(target_family = "wasm"))]
 mod stack;
@@ -36,6 +37,13 @@ use reddb_server::runtime::query_request::{
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
+pub use kv::{
+    reddb_kv_close, reddb_kv_delete, reddb_kv_get, reddb_kv_open, reddb_kv_put_blob,
+    reddb_kv_put_bool, reddb_kv_put_double, reddb_kv_put_int64, reddb_kv_put_null,
+    reddb_kv_put_text, reddb_kv_value_blob, reddb_kv_value_bool, reddb_kv_value_double,
+    reddb_kv_value_int64, reddb_kv_value_text, reddb_kv_value_type, reddb_kv_value_uint64,
+    ReddbKvSlot,
+};
 pub use prepared::{
     reddb_prepare, reddb_stmt_affected_rows, reddb_stmt_bind_blob, reddb_stmt_bind_bool,
     reddb_stmt_bind_double, reddb_stmt_bind_int64, reddb_stmt_bind_null, reddb_stmt_bind_text,
@@ -2711,6 +2719,547 @@ mod tests {
 
             reddb_stmt_finalize(stmt);
             close(handle);
+        }
+    }
+
+    unsafe fn open_kv_slot(handle: *mut ReddbHandle, collection: &str) -> *mut ReddbKvSlot {
+        let col = CString::new(collection).expect("valid C collection");
+        let mut slot = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let status = reddb_kv_open(handle, col.as_ptr(), &mut slot, &mut error);
+        assert_eq!(
+            status,
+            ReddbStatus::Ok as c_int,
+            "reddb_kv_open({collection}) failed: {}",
+            take(error)
+        );
+        assert!(!slot.is_null());
+        slot
+    }
+
+    unsafe fn kv_put_str(slot: *mut ReddbKvSlot, key: &str, val: &str, ttl_ms: u64) {
+        let mut error = ptr::null_mut();
+        let status = reddb_kv_put_text(
+            slot,
+            key.as_ptr().cast::<c_char>(),
+            key.len(),
+            val.as_ptr().cast::<c_char>(),
+            val.len(),
+            ttl_ms,
+            &mut error,
+        );
+        assert_eq!(
+            status,
+            ReddbStatus::Ok as c_int,
+            "kv_put_text({key}) failed: {}",
+            take(error)
+        );
+    }
+
+    unsafe fn kv_get_opt_str(slot: *mut ReddbKvSlot, key: &str) -> Option<String> {
+        let mut error = ptr::null_mut();
+        let code = reddb_kv_get(slot, key.as_ptr().cast::<c_char>(), key.len(), &mut error);
+        if code == REDDB_DONE {
+            assert!(error.is_null());
+            return None;
+        }
+        assert_eq!(
+            code,
+            REDDB_ROW,
+            "kv_get({key}) failed ({code}): {}",
+            take(error)
+        );
+        let mut len = 0usize;
+        let ptr = reddb_kv_value_text(slot, &mut len);
+        assert!(!ptr.is_null(), "expected text for key {key}");
+        let text = std::str::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
+            .expect("valid utf8")
+            .to_string();
+        Some(text)
+    }
+
+    unsafe fn assert_kv_open_rejected(handle: *mut ReddbHandle, collection: &str, needle: &str) {
+        let col = CString::new(collection).expect("cstr");
+        let mut slot = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let status = reddb_kv_open(handle, col.as_ptr(), &mut slot, &mut error);
+        assert_eq!(
+            status,
+            ReddbStatus::CallError as c_int,
+            "collection {collection} must be rejected"
+        );
+        assert!(slot.is_null());
+        let msg = take(error).to_ascii_lowercase();
+        assert!(
+            msg.contains(needle),
+            "expected error for {collection} to mention {needle:?}, got: {msg}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b80b_typed_kv_get_put_hit_miss_ttl_and_reopen_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b80b-typed-kv.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: test upholds every C ABI ownership & lifetime contract.
+        unsafe {
+            let h1 = open(Some(&path_text));
+            exec_sql(h1, "CREATE KV bench_kv");
+            exec_sql(h1, "CREATE TABLE not_kv_tbl (id INTEGER PRIMARY KEY)");
+            exec_sql(h1, "CREATE DOCUMENT not_kv_doc");
+            {
+                let engine = (&*h1).get_engine().expect("engine");
+                let mut vault_contract = engine
+                    .runtime
+                    .db()
+                    .collection_contract("bench_kv")
+                    .expect("kv contract");
+                vault_contract.name = "sec_vault".to_string();
+                vault_contract.declared_model = reddb_server::catalog::CollectionModel::VAULT;
+                engine
+                    .runtime
+                    .db()
+                    .save_collection_contract(vault_contract)
+                    .expect("save vault contract");
+            }
+
+            // 1. Strict VAULT / system / non-KV model rejection (error != miss!).
+            assert_kv_open_rejected(h1, "sec_vault", "vault");
+            assert_kv_open_rejected(h1, "red.vault", "reserved");
+            assert_kv_open_rejected(h1, "red.config", "red.config");
+            assert_kv_open_rejected(h1, "not_kv_tbl", "not allow");
+            assert_kv_open_rejected(h1, "not_kv_doc", "not allow");
+
+            let slot = open_kv_slot(h1, "bench_kv");
+            let mut err = ptr::null_mut();
+
+            // Empty key must return explicit error, not miss.
+            assert_eq!(
+                reddb_kv_get(slot, ptr::null(), 0, &mut err),
+                ReddbStatus::CallError as c_int
+            );
+            assert!(!take(err).is_empty());
+
+            // 2. Typed values round-trip + crisp hit-with-NULL vs miss distinction.
+            kv_put_str(slot, "k_text", "hello-typed-kv", 0);
+            let raw_blob: &[u8] = b"\x00\xffreddb\x01binary\x7f";
+            assert_eq!(
+                reddb_kv_put_blob(
+                    slot,
+                    b"k_blob".as_ptr().cast::<c_char>(),
+                    6,
+                    raw_blob.as_ptr(),
+                    raw_blob.len(),
+                    0,
+                    &mut err
+                ),
+                ReddbStatus::Ok as c_int,
+                "{}",
+                take(err)
+            );
+            assert_eq!(
+                reddb_kv_put_int64(
+                    slot,
+                    b"k_int".as_ptr().cast::<c_char>(),
+                    5,
+                    -4242,
+                    0,
+                    &mut err
+                ),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_kv_put_double(
+                    slot,
+                    b"k_dbl".as_ptr().cast::<c_char>(),
+                    5,
+                    3.25,
+                    0,
+                    &mut err
+                ),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_kv_put_bool(slot, b"k_bool".as_ptr().cast::<c_char>(), 6, 1, 0, &mut err),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_kv_put_null(slot, b"k_null".as_ptr().cast::<c_char>(), 6, 0, &mut err),
+                ReddbStatus::Ok as c_int
+            );
+
+            assert_eq!(
+                kv_get_opt_str(slot, "k_text").as_deref(),
+                Some("hello-typed-kv")
+            );
+            assert_eq!(
+                reddb_kv_get(slot, b"k_blob".as_ptr().cast::<c_char>(), 6, &mut err),
+                REDDB_ROW
+            );
+            assert_eq!(reddb_kv_value_type(slot), ReddbValueType::Blob as c_int);
+            let mut blen = 0usize;
+            let bptr = reddb_kv_value_blob(slot, &mut blen);
+            assert_eq!(std::slice::from_raw_parts(bptr, blen), raw_blob);
+
+            assert_eq!(
+                reddb_kv_get(slot, b"k_int".as_ptr().cast::<c_char>(), 5, &mut err),
+                REDDB_ROW
+            );
+            assert_eq!(reddb_kv_value_int64(slot), -4242);
+
+            assert_eq!(
+                reddb_kv_get(slot, b"k_dbl".as_ptr().cast::<c_char>(), 5, &mut err),
+                REDDB_ROW
+            );
+            assert!((reddb_kv_value_double(slot) - 3.25).abs() < 1e-9);
+
+            assert_eq!(
+                reddb_kv_get(slot, b"k_bool".as_ptr().cast::<c_char>(), 6, &mut err),
+                REDDB_ROW
+            );
+            assert_eq!(reddb_kv_value_bool(slot), 1);
+
+            assert_eq!(
+                reddb_kv_get(slot, b"k_null".as_ptr().cast::<c_char>(), 6, &mut err),
+                REDDB_ROW,
+                "stored NULL must be a HIT (REDDB_ROW), not a miss"
+            );
+            assert_eq!(reddb_kv_value_type(slot), ReddbValueType::Null as c_int);
+            assert_eq!(kv_get_opt_str(slot, "k_absent"), None);
+
+            // Delete existing -> 1, delete again -> 0.
+            kv_put_str(slot, "k_temp", "bye", 0);
+            let mut deleted = -1i32;
+            assert_eq!(
+                reddb_kv_delete(
+                    slot,
+                    b"k_temp".as_ptr().cast::<c_char>(),
+                    6,
+                    &mut deleted,
+                    &mut err
+                ),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(deleted, 1);
+            assert_eq!(kv_get_opt_str(slot, "k_temp"), None);
+            assert_eq!(
+                reddb_kv_delete(
+                    slot,
+                    b"k_temp".as_ptr().cast::<c_char>(),
+                    6,
+                    &mut deleted,
+                    &mut err
+                ),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(deleted, 0);
+
+            // 3. Exact-ms TTL expiry (short expires cleanly; long survives reopen).
+            kv_put_str(slot, "ttl_short", "ephemeral", 100);
+            kv_put_str(slot, "ttl_long", "durable_ttl", 60_000);
+            assert_eq!(
+                kv_get_opt_str(slot, "ttl_short").as_deref(),
+                Some("ephemeral")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            assert_eq!(
+                kv_get_opt_str(slot, "ttl_short"),
+                None,
+                "expired TTL key must return REDDB_DONE"
+            );
+            assert_eq!(
+                kv_get_opt_str(slot, "ttl_long").as_deref(),
+                Some("durable_ttl")
+            );
+
+            // 4. DDL drift guard: live KV slot rejects after DROP + becoming VAULT.
+            let drift_slot = open_kv_slot(h1, "drift_kv");
+            kv_put_str(drift_slot, "x", "1", 0);
+            exec_sql(h1, "DROP COLLECTION drift_kv");
+            {
+                let engine = (&*h1).get_engine().expect("engine");
+                let mut vault_contract = engine
+                    .runtime
+                    .db()
+                    .collection_contract("bench_kv")
+                    .expect("kv contract");
+                vault_contract.name = "drift_kv".to_string();
+                vault_contract.declared_model = reddb_server::catalog::CollectionModel::VAULT;
+                engine
+                    .runtime
+                    .db()
+                    .save_collection_contract(vault_contract)
+                    .expect("save drift vault contract");
+            }
+            assert_eq!(
+                reddb_kv_get(drift_slot, b"x".as_ptr().cast::<c_char>(), 1, &mut err),
+                ReddbStatus::CallError as c_int,
+                "live KV slot must fail closed after collection becomes VAULT"
+            );
+            let drift_err = take(err).to_ascii_lowercase();
+            assert!(drift_err.contains("vault"), "got: {drift_err}");
+            reddb_kv_close(drift_slot);
+
+            reddb_kv_close(slot);
+            close(h1);
+
+            // 5. Reopen parity across typed KV, KV GET, KV LIST, and SELECT.
+            let h2 = open(Some(&path_text));
+            let slot2 = open_kv_slot(h2, "bench_kv");
+            assert_eq!(
+                kv_get_opt_str(slot2, "k_text").as_deref(),
+                Some("hello-typed-kv")
+            );
+            assert_eq!(
+                kv_get_opt_str(slot2, "ttl_long").as_deref(),
+                Some("durable_ttl")
+            );
+            assert_eq!(kv_get_opt_str(slot2, "ttl_short"), None);
+            assert_eq!(kv_get_opt_str(slot2, "k_temp"), None);
+
+            let kv_get_rpc = call(
+                h2,
+                r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"sql":"KV GET bench_kv.k_text"}}"#,
+            );
+            assert!(kv_get_rpc.contains("hello-typed-kv"), "{kv_get_rpc}");
+            let kv_list_rpc = call(
+                h2,
+                r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"sql":"KV LIST bench_kv"}}"#,
+            );
+            assert!(kv_list_rpc.contains("hello-typed-kv"), "{kv_list_rpc}");
+            assert!(!kv_list_rpc.contains("ephemeral"), "{kv_list_rpc}");
+            let select_rpc = call(
+                h2,
+                r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{"sql":"SELECT key, value FROM bench_kv WHERE key = 'k_text'"}}"#,
+            );
+            assert!(select_rpc.contains("hello-typed-kv"), "{select_rpc}");
+
+            reddb_kv_close(slot2);
+            close(h2);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b80b_typed_kv_txn_rollback_savepoint_and_commit_acid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b80b-typed-kv-acid.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: test upholds every C ABI ownership & lifetime contract.
+        unsafe {
+            let h1 = open(Some(&path_text));
+            exec_sql(h1, "CREATE KV acid_kv");
+            let slot = open_kv_slot(h1, "acid_kv");
+            kv_put_str(slot, "k_a", "orig_a", 60_000);
+            kv_put_str(slot, "k_del", "keep_me", 0);
+
+            // 1. BEGIN + overwrite + delete + insert -> read-your-writes -> ROLLBACK restores exact prior state.
+            exec_sql(h1, "BEGIN");
+            kv_put_str(slot, "k_a", "overwritten_a", 0);
+            kv_put_str(slot, "k_new", "uncommitted_new", 0);
+            let mut deleted = 0i32;
+            let mut err = ptr::null_mut();
+            assert_eq!(
+                reddb_kv_delete(
+                    slot,
+                    b"k_del".as_ptr().cast::<c_char>(),
+                    5,
+                    &mut deleted,
+                    &mut err
+                ),
+                ReddbStatus::Ok as c_int,
+                "{}",
+                take(err)
+            );
+            assert_eq!(deleted, 1);
+
+            assert_eq!(
+                kv_get_opt_str(slot, "k_a").as_deref(),
+                Some("overwritten_a")
+            );
+            assert_eq!(
+                kv_get_opt_str(slot, "k_new").as_deref(),
+                Some("uncommitted_new")
+            );
+            assert_eq!(kv_get_opt_str(slot, "k_del"), None);
+
+            exec_sql(h1, "ROLLBACK");
+
+            assert_eq!(kv_get_opt_str(slot, "k_a").as_deref(), Some("orig_a"));
+            assert_eq!(kv_get_opt_str(slot, "k_del").as_deref(), Some("keep_me"));
+            assert_eq!(kv_get_opt_str(slot, "k_new"), None);
+
+            // 2. SAVEPOINT chain: A -> B -> C -> ROLLBACK TO SAVEPOINT sp_b -> COMMIT.
+            exec_sql(h1, "BEGIN");
+            kv_put_str(slot, "k_sp", "val_a", 0);
+            exec_sql(h1, "SAVEPOINT sp_b");
+            kv_put_str(slot, "k_sp", "val_b", 0);
+            exec_sql(h1, "SAVEPOINT sp_c");
+            kv_put_str(slot, "k_sp", "val_c", 0);
+            assert_eq!(kv_get_opt_str(slot, "k_sp").as_deref(), Some("val_c"));
+            exec_sql(h1, "ROLLBACK TO SAVEPOINT sp_b");
+            assert_eq!(kv_get_opt_str(slot, "k_sp").as_deref(), Some("val_a"));
+            kv_put_str(slot, "k_keep", "committed_ok", 0);
+            exec_sql(h1, "COMMIT");
+
+            // 3. BEGIN READ ONLY rejects typed KV writes while allowing typed KV reads.
+            exec_sql(h1, "BEGIN READ ONLY");
+            assert_eq!(kv_get_opt_str(slot, "k_a").as_deref(), Some("orig_a"));
+            assert_eq!(
+                reddb_kv_put_text(
+                    slot,
+                    b"k_ro".as_ptr().cast::<c_char>(),
+                    4,
+                    b"no".as_ptr().cast::<c_char>(),
+                    2,
+                    0,
+                    &mut err
+                ),
+                ReddbStatus::CallError as c_int
+            );
+            assert!(take(err).to_ascii_lowercase().contains("read-only"));
+            exec_sql(h1, "ROLLBACK");
+
+            reddb_kv_close(slot);
+            close(h1);
+
+            // 4. Reopen verifies B-83 ACID parity across typed KV, KV GET, KV LIST, and SELECT.
+            let h2 = open(Some(&path_text));
+            let slot2 = open_kv_slot(h2, "acid_kv");
+            assert_eq!(kv_get_opt_str(slot2, "k_a").as_deref(), Some("orig_a"));
+            assert_eq!(kv_get_opt_str(slot2, "k_del").as_deref(), Some("keep_me"));
+            assert_eq!(kv_get_opt_str(slot2, "k_new"), None);
+            assert_eq!(kv_get_opt_str(slot2, "k_sp").as_deref(), Some("val_a"));
+            assert_eq!(
+                kv_get_opt_str(slot2, "k_keep").as_deref(),
+                Some("committed_ok")
+            );
+
+            for (sql, expected) in [
+                ("KV GET acid_kv.k_a", "orig_a"),
+                ("KV GET acid_kv.k_sp", "val_a"),
+                ("KV LIST acid_kv", "keep_me"),
+                (
+                    "SELECT key, value FROM acid_kv WHERE key = 'k_keep'",
+                    "committed_ok",
+                ),
+            ] {
+                let req = format!(
+                    r#"{{"jsonrpc":"2.0","id":9,"method":"query","params":{{"sql":"{sql}"}}}}"#
+                );
+                let resp = call(h2, &req);
+                assert!(resp.contains(expected), "{sql} -> {resp}");
+            }
+            let absent_resp = call(
+                h2,
+                r#"{"jsonrpc":"2.0","id":10,"method":"query","params":{"sql":"KV LIST acid_kv"}}"#,
+            );
+            assert!(!absent_resp.contains("uncommitted_new"), "{absent_resp}");
+            assert!(!absent_resp.contains("overwritten_a"), "{absent_resp}");
+            assert!(!absent_resp.contains("val_b"), "{absent_resp}");
+            assert!(!absent_resp.contains("val_c"), "{absent_resp}");
+
+            reddb_kv_close(slot2);
+            close(h2);
+        }
+    }
+
+    #[test]
+    fn b80b_typed_kv_concurrent_8t_and_paired_latency_sanity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b80b-typed-kv-8t.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: test upholds every C ABI ownership & lifetime contract.
+        unsafe {
+            let handle = open(Some(&path_text));
+            exec_sql(handle, "CREATE KV conc_kv");
+            let seed_slot = open_kv_slot(handle, "conc_kv");
+            let pad = "x".repeat(240);
+            for i in 1..=256usize {
+                let k = format!("k_{i:04}");
+                let v = format!("v_{i:04}_{pad}");
+                kv_put_str(seed_slot, &k, &v, 0);
+            }
+
+            // 1. Paired debug latency sanity: typed reddb_kv_get vs JSON-RPC KV GET.
+            let n_iters = 200usize;
+            let t_typed = std::time::Instant::now();
+            for iter in 0..n_iters {
+                let k = format!("k_{:04}", (iter % 256) + 1);
+                let got = kv_get_opt_str(seed_slot, &k).expect("typed kv hit");
+                assert!(got.starts_with(&format!("v_{:04}_", (iter % 256) + 1)));
+            }
+            let typed_us = t_typed.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
+
+            let t_rpc = std::time::Instant::now();
+            for iter in 0..n_iters {
+                let k = format!("k_{:04}", (iter % 256) + 1);
+                let req = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"sql":"KV GET conc_kv.{k}"}}}}"#
+                );
+                let resp = call(handle, &req);
+                assert!(resp.contains(&format!("v_{:04}_", (iter % 256) + 1)));
+            }
+            let rpc_us = t_rpc.elapsed().as_secs_f64() * 1e6 / (n_iters as f64);
+            eprintln!(
+                "b80b_kv_get_us: typed_kv={typed_us:.2}us json_rpc={rpc_us:.2}us speedup_vs_rpc={:.2}x",
+                rpc_us / typed_us.max(0.001)
+            );
+            reddb_kv_close(seed_slot);
+
+            // 2. 8 concurrent threads (6 readers + 2 writers) sharing one ReddbHandle,
+            //    each owning its own ReddbKvSlot.
+            let handle_addr = handle as usize;
+            let mut threads = Vec::with_capacity(8);
+            for tid in 0..8usize {
+                threads.push(std::thread::spawn(move || {
+                    let h = handle_addr as *mut ReddbHandle;
+                    let slot = open_kv_slot(h, "conc_kv");
+                    if tid < 6 {
+                        for iter in 0..200usize {
+                            let idx = ((tid * 37 + iter) % 256) + 1;
+                            let k = format!("k_{idx:04}");
+                            let got = kv_get_opt_str(slot, &k).expect("concurrent hit");
+                            assert!(got.starts_with(&format!("v_{idx:04}_")));
+                            if iter % 25 == 0 {
+                                assert_eq!(kv_get_opt_str(slot, "k_missing_9999"), None);
+                            }
+                        }
+                    } else {
+                        for iter in 0..40usize {
+                            let k = format!("w_{tid}_{iter:03}");
+                            let v = format!("payload_{tid}_{iter:03}");
+                            kv_put_str(slot, &k, &v, 0);
+                            assert_eq!(kv_get_opt_str(slot, &k).as_deref(), Some(v.as_str()));
+                        }
+                    }
+                    reddb_kv_close(slot);
+                }));
+            }
+            for t in threads {
+                t.join().expect("worker thread joined cleanly");
+            }
+            close(handle);
+
+            // 3. Reopen verifies concurrent writer persistence.
+            let h2 = open(Some(&path_text));
+            let verify_slot = open_kv_slot(h2, "conc_kv");
+            for tid in 6..8usize {
+                for iter in [0usize, 19, 39] {
+                    let k = format!("w_{tid}_{iter:03}");
+                    let expected = format!("payload_{tid}_{iter:03}");
+                    assert_eq!(
+                        kv_get_opt_str(verify_slot, &k).as_deref(),
+                        Some(expected.as_str())
+                    );
+                }
+            }
+            reddb_kv_close(verify_slot);
+            close(h2);
         }
     }
 }

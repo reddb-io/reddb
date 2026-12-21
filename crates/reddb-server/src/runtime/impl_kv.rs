@@ -2955,7 +2955,319 @@ impl RedDBRuntime {
             }
         }
     }
+}
 
+struct TypedKvCollectionHandle {
+    runtime_id: u64,
+    ddl_epoch: u64,
+    collection: String,
+    manager: Option<std::sync::Arc<crate::storage::SegmentManager>>,
+}
+
+impl RedDBRuntime {
+    fn validate_typed_kv_collection(&self, collection: &str) -> RedDBResult<()> {
+        let trimmed = collection.trim();
+        if trimmed.is_empty() || trimmed != collection {
+            return Err(RedDBError::InvalidOperation(
+                "KV collection name must be non-empty without surrounding whitespace".to_string(),
+            ));
+        }
+        reject_red_config_kv(collection)?;
+        let lower = collection.to_ascii_lowercase();
+        if lower == "red"
+            || lower.starts_with("red.")
+            || lower.starts_with("red_vault")
+            || lower.starts_with("information_schema.")
+            || lower.starts_with("pg_")
+        {
+            return Err(RedDBError::InvalidOperation(format!(
+                "collection '{collection}' is reserved or system-scoped and excluded from typed KV operations"
+            )));
+        }
+        if self.inner.views.read().contains_key(collection)
+            || self.inner.foreign_tables.is_foreign_table(collection)
+        {
+            return Err(RedDBError::InvalidOperation(format!(
+                "collection '{collection}' is not a KV collection"
+            )));
+        }
+        if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(collection) {
+            if contract.declared_model == CollectionModel::VAULT {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "vault collection '{collection}' is excluded from typed KV operations; use VAULT commands"
+                )));
+            }
+            if contract.declared_model != CollectionModel::KV {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "collection '{collection}' is declared as '{}' and does not allow 'kv' operations",
+                    keyed_model_name(contract.declared_model)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn typed_kv_direct_context_eligible(&self, collection: &str) -> bool {
+        let conn_id = current_connection_id();
+        if super::impl_core::has_scope_override_active()
+            || self.inner.query_audit.has_rules()
+            || self.resource_limits().read_execution_limits_enabled()
+            || crate::runtime::function_budget::stored_function_active()
+            || current_tenant().is_some()
+            || current_auth_identity().is_some()
+            || super::execution_context::anonymous_request_active()
+            || self.graph_insert_xid().is_some()
+            || self.inner.transaction_state.local_tenant(conn_id).is_some()
+            || self.is_rls_enabled(collection)
+            || self.has_active_masking_for(collection)
+        {
+            return false;
+        }
+        if self
+            .inner
+            .auth_store_present
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .inner
+                .auth_store
+                .read()
+                .as_ref()
+                .is_some_and(|auth| auth.iam_authorization_enabled())
+        {
+            return false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Validate `collection` as an eligible non-vault KV collection and return a
+    /// DDL-epoch-pinned opaque token `(ddl_epoch, has_manager, token)` for
+    /// repeated typed `GET` / `PUT` / `DELETE` calls (`B-80b`).
+    pub fn resolve_typed_kv_collection(
+        &self,
+        collection: &str,
+    ) -> RedDBResult<(u64, bool, std::sync::Arc<dyn std::any::Any + Send + Sync>)> {
+        self.validate_typed_kv_collection(collection)?;
+        let ddl_epoch = self.ddl_epoch();
+        let runtime_id = self.inner.runtime_cache_id;
+        let manager = self.inner.db.snapshot().store().get_collection(collection);
+        let has_manager = manager.is_some();
+        let handle = std::sync::Arc::new(TypedKvCollectionHandle {
+            runtime_id,
+            ddl_epoch,
+            collection: collection.to_string(),
+            manager,
+        });
+        let token: std::sync::Arc<dyn std::any::Any + Send + Sync> = handle;
+        Ok((ddl_epoch, has_manager, token))
+    }
+
+    /// Authoritative typed KV `GET` bypassing SQL string formatting, AST
+    /// construction, and `RuntimeQueryResult` boxing while enforcing `VAULT`
+    /// exclusion, collection contract validation, `B-83` MVCC visibility,
+    /// `B-67` exact-ms TTL expiry, cancellation, and full security/scope/audit
+    /// delegation (`B-80b`).
+    ///
+    /// Returns `Ok(Some(value))` on hit, `Ok(None)` on miss/expired, or `Err` on
+    /// validation/permission/storage errors.
+    pub fn execute_typed_kv_get(
+        &self,
+        collection: &str,
+        token: Option<&(dyn std::any::Any + Send + Sync)>,
+        key: &str,
+    ) -> RedDBResult<Option<Value>> {
+        if key.is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "KV key must not be empty".to_string(),
+            ));
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            ));
+        }
+        let cached = token
+            .and_then(|t| t.downcast_ref::<TypedKvCollectionHandle>())
+            .filter(|h| {
+                h.runtime_id == self.inner.runtime_cache_id
+                    && h.ddl_epoch == self.ddl_epoch()
+                    && h.collection == collection
+            });
+        if cached.is_none() {
+            self.validate_typed_kv_collection(collection)?;
+        }
+        if !self.typed_kv_direct_context_eligible(collection) {
+            let cmd = reddb_rql::ast::KvCommand::Get {
+                model: CollectionModel::KV,
+                collection: collection.to_string(),
+                key: key.to_string(),
+            };
+            let res = self.execute_prepared_query("", reddb_rql::ast::QueryExpr::KvCommand(cmd))?;
+            let Some(rec) = res.result.records.first() else {
+                return Ok(None);
+            };
+            let exists = rec.get("rid").is_some_and(|v| !v.is_null());
+            if !exists {
+                return Ok(None);
+            }
+            return Ok(Some(rec.get("value").cloned().unwrap_or(Value::Null)));
+        }
+        if let Some(handle) = cached {
+            let versioned = self.vcs_is_versioned(collection)?;
+            let val = if let Some(manager) = handle.manager.as_ref() {
+                super::kv_read::KvReadResolver::value_with_manager(
+                    self, collection, versioned, manager, key,
+                )?
+            } else if let Some(manager) =
+                self.inner.db.snapshot().store().get_collection(collection)
+            {
+                super::kv_read::KvReadResolver::value_with_manager(
+                    self, collection, versioned, &manager, key,
+                )?
+            } else {
+                None
+            };
+            self.inner.kv_stats.incr_gets();
+            return Ok(val);
+        }
+        let entry =
+            super::kv_read::KvReadResolver::for_keyed_model(self, CollectionModel::KV, collection)?
+                .record(key)?;
+        self.inner.kv_stats.incr_gets();
+        Ok(entry.map(|e| e.value.unwrap_or(Value::Null)))
+    }
+
+    /// Authoritative typed KV `PUT` dispatching through [`KvAtomicOps`] with full
+    /// `B-83` MVCC transaction/savepoint/rollback preservation, `B-67` exact-ms
+    /// TTL metadata, strict WAL durability, `VAULT` exclusion, and write-gate /
+    /// read-only transaction checks (`B-80b`).
+    ///
+    /// Returns `Ok(true)` if the key was newly created, `Ok(false)` if updated.
+    pub fn execute_typed_kv_put(
+        &self,
+        collection: &str,
+        token: Option<&(dyn std::any::Any + Send + Sync)>,
+        key: &str,
+        value: Value,
+        ttl_ms: Option<u64>,
+        if_not_exists: bool,
+    ) -> RedDBResult<bool> {
+        if key.is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "KV key must not be empty".to_string(),
+            ));
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            ));
+        }
+        let cached_ok = token
+            .and_then(|t| t.downcast_ref::<TypedKvCollectionHandle>())
+            .is_some_and(|h| {
+                h.runtime_id == self.inner.runtime_cache_id
+                    && h.ddl_epoch == self.ddl_epoch()
+                    && h.collection == collection
+            });
+        if !cached_ok {
+            self.validate_typed_kv_collection(collection)?;
+        }
+        if !self.typed_kv_direct_context_eligible(collection) {
+            let cmd = reddb_rql::ast::KvCommand::Put {
+                model: CollectionModel::KV,
+                collection: collection.to_string(),
+                key: key.to_string(),
+                value,
+                ttl_ms,
+                tags: Vec::new(),
+                if_not_exists,
+            };
+            let res = self.execute_prepared_query("", reddb_rql::ast::QueryExpr::KvCommand(cmd))?;
+            let created = res
+                .result
+                .records
+                .first()
+                .and_then(|r| r.get("created"))
+                .is_some_and(|v| matches!(v, Value::Boolean(true)));
+            return Ok(created);
+        }
+        self.check_transaction_write()?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let ops = KvAtomicOps::new(self);
+        let (created, _id) = ops.set_with_tags_for_model(
+            CollectionModel::KV,
+            collection,
+            key,
+            value,
+            ttl_ms,
+            &[],
+            if_not_exists,
+        )?;
+        self.invalidate_result_cache();
+        Ok(created)
+    }
+
+    /// Authoritative typed KV `DELETE` dispatching through [`KvAtomicOps::delete`]
+    /// with full `B-83` MVCC rollback/savepoint preservation and `VAULT` exclusion.
+    ///
+    /// Returns `Ok(true)` if an existing key was deleted, `Ok(false)` on miss.
+    pub fn execute_typed_kv_delete(
+        &self,
+        collection: &str,
+        token: Option<&(dyn std::any::Any + Send + Sync)>,
+        key: &str,
+    ) -> RedDBResult<bool> {
+        if key.is_empty() {
+            return Err(RedDBError::InvalidOperation(
+                "KV key must not be empty".to_string(),
+            ));
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            ));
+        }
+        let cached_ok = token
+            .and_then(|t| t.downcast_ref::<TypedKvCollectionHandle>())
+            .is_some_and(|h| {
+                h.runtime_id == self.inner.runtime_cache_id
+                    && h.ddl_epoch == self.ddl_epoch()
+                    && h.collection == collection
+            });
+        if !cached_ok {
+            self.validate_typed_kv_collection(collection)?;
+        }
+        if !self.typed_kv_direct_context_eligible(collection) {
+            let cmd = reddb_rql::ast::KvCommand::Delete {
+                model: CollectionModel::KV,
+                collection: collection.to_string(),
+                key: key.to_string(),
+            };
+            let res = self.execute_prepared_query("", reddb_rql::ast::QueryExpr::KvCommand(cmd))?;
+            let deleted = res
+                .result
+                .records
+                .first()
+                .and_then(|r| r.get("deleted"))
+                .is_some_and(|v| matches!(v, Value::Boolean(true)));
+            return Ok(deleted);
+        }
+        self.check_transaction_write()?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let ops = KvAtomicOps::new(self);
+        let deleted = ops.delete(CollectionModel::KV, collection, key)?;
+        self.invalidate_result_cache();
+        Ok(deleted)
+    }
+}
+
+impl RedDBRuntime {
     /// Dispatch a `KV PUT / GET / DELETE` command.
     pub fn execute_kv_command(
         &self,
