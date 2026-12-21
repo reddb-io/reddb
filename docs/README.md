@@ -52,6 +52,7 @@ Install the [Browser build prerequisites](../packages/browser/README.md#build-an
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
+rustup target add wasm32-unknown-unknown
 pnpm --filter @reddb-io/browser build
 pnpm --filter @reddb-io/browser-example build
 node packages/docs-site/build.mjs
@@ -64,7 +65,11 @@ Open `http://127.0.0.1:8000/`. Each stable [release](../.github/workflows/releas
 
 Click **Search docs** or press **Ctrl+K**, **Cmd+K** or **/**. The design system's CommandPalette shows common destinations before you type. Use the arrow keys to change the selection, Enter to open it or Escape to close search. The playground and interactive labs have direct shortcuts.
 
-Pagefind builds one record per published heading under `guide/`, `types/`, `algorithms/`, `reference/`, `engine/` and `deployment/`. By default, the browser loads this static index on the first query. Search runs locally without a search account or a RedDB database. If full-text search fails or returns no matches, the palette can match section headings from the same build's `search-headings.json`, including minor spelling errors. The archive, playground and interactive lab routes stay outside the full-text index.
+Opening the palette starts a dedicated worker. A small Rust WebAssembly module ranks keywords immediately after the index loads. Once the model is ready, multiword queries with a keyword match also search section vectors by cosine similarity. Weighted reciprocal rank fusion favors literal terms, and exact section titles take priority. All of this runs in the browser. The search worker sends no query text to a provider and never opens the playground database.
+
+The site builder uses the same WebAssembly encoder to embed rendered sections, including the landing page and labs. It writes a manifest and three content-addressed files under `search/`. The worker checks their digests and caches them independently. Updating an article only invalidates the index. If the model is unavailable, keyword search keeps working. If the worker cannot start or finds nothing, the palette tries Pagefind, then uses `search-headings.json` for typo-tolerant navigation. WebMCP still uses Pagefind on the published guide, reference, types, algorithms, engine and deployment pages.
+
+This trial is confined to the docs. The [model notice and Apache license](../packages/docs-site/search/LICENSE.txt) ship with the packed data and at `search/LICENSE.txt`. Normal builds are independent of the model host. To reproduce the pinned bundle, run `node packages/docs-site/search/pack-model.mjs`. To change models, review the new redistribution terms, update the pinned sources, layout and checksum in `packages/docs-site/search/`, and rebuild the index. To turn off the trial, set `REDDB_DOCS_SEARCH=pagefind` locally or as a repository variable and rebuild the site.
 
 ### WebMCP tools
 

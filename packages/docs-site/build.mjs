@@ -8,6 +8,7 @@ import { Marked } from 'marked'
 import { decodeHTML } from 'entities'
 import { highlightSql } from '../browser-example/src/sql-grammar.ts'
 import { writeSearchIndex } from './search.mjs'
+import { buildHybridSearch } from './search/build.mjs'
 import { typeGuides } from './type-guides.mjs'
 import { sections, typeGroups, families, examples, exampleFor, graphActions } from './catalog.mjs'
 
@@ -102,10 +103,11 @@ const footerNotices = `<button type="button" data-cookie-settings hidden>Cookie 
     <a href="https://policies.google.com/privacy">Privacy Policy</a> and
     <a href="https://policies.google.com/terms">Terms of Service</a> apply.</small>`
 const searchPages = []
+const hybrid = process.env.REDDB_DOCS_SEARCH !== 'pagefind'
 const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KEY, process.env.DOCSEARCH_INDEX]
 if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
 const searchConfig = docsearch.every(Boolean)
-  ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : ''
+  ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : hybrid ? 'data-hybrid' : ''
 
 const hero = await renderDocsHero({ getStarted: './' + pagePath('getting-started') + '/', signup })
 const { editorial, sidebarHeading, controls } = hero
@@ -244,7 +246,8 @@ for (const page of pages) {
     .replace(/{{#reader}}([\s\S]*?){{\/reader}}/g, (_, content) => page.path ? content : '')
     .replace(/{{(\w+)}}/g, (_, key) => values[key])
   await writeFile(dest, html)
-  if (['types', 'algorithms', 'guide', 'reference'].includes(sectionPath) || ['engine', 'deployment'].includes(page.file)) searchPages.push({ path: page.path, title: escape(page.title), article })
+  const fullText = ['types', 'algorithms', 'guide', 'reference'].includes(sectionPath) || ['engine', 'deployment'].includes(page.file)
+  searchPages.push({ path: page.path, title: escape(page.title), article, fullText })
 }
 
 // GitHub Pages serves a static entry for each previous route. Bookmarks retain
@@ -265,7 +268,8 @@ for (const page of pages.filter(page => page.path.startsWith('guide/'))) {
   }
 }
 
-await writeSearchIndex(searchPages, output)
+await writeSearchIndex(searchPages.filter(page => page.fullText), output)
+if (hybrid) await buildHybridSearch(searchPages, output)
 await cp(resolve(docs, 'site'), output, { recursive: true })
 const nano = resolve(output, 'guide/nano-esp32')
 await cp(fileURLToPath(import.meta.resolve('esptool-js/bundle.js')), resolve(nano, 'esptool.js'))
