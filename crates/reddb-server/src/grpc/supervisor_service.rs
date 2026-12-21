@@ -206,10 +206,21 @@ impl RedDbSupervisor for GrpcSupervisorService {
                 "sharded cluster coordinator not active on this node",
             ));
         };
+        let has_shared_secret = self.node.config().shared_secret.is_some();
+        let has_mtls_peer_cert = request
+            .extensions()
+            .get::<tonic::transport::server::TlsConnectInfo<
+                tonic::transport::server::TcpConnectInfo,
+            >>()
+            .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
+            .is_some_and(|certs| !certs.is_empty());
+        let peer_authenticated = has_shared_secret || has_mtls_peer_cert;
         let req = request.into_inner();
-        let reply = tokio::task::spawn_blocking(move || coord.handle_forward_query(req))
-            .await
-            .map_err(|err| Status::internal(format!("forward_query task failed: {err}")))?;
+        let reply = tokio::task::spawn_blocking(move || {
+            coord.handle_forward_query_with_auth(req, peer_authenticated)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("forward_query task failed: {err}")))?;
         Ok(Response::new(reply))
     }
 

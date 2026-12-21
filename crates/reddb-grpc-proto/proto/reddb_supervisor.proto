@@ -234,6 +234,16 @@ message ClusterPeerEndpoint {
   bool is_witness = 5;
 }
 
+message ClusterTopologyMirror {
+  string node_id = 1;
+  string grpc_addr = 2;
+  string http_addr = 3;
+  string redwire_addr = 4;
+  uint64 applied_lsn = 5;
+  uint64 lag_ms = 6;
+  bool healthy = 7;
+}
+
 message ClusterTopologyRange {
   string collection = 1;
   uint64 range_id = 2;
@@ -249,6 +259,10 @@ message ClusterTopologyRange {
   uint64 ownership_epoch = 11;
   uint64 catalog_version = 12;
   string shard_column = 13;
+  // Per-mirror readiness metadata (B-118b): applied LSN, lag in ms, and health.
+  repeated ClusterTopologyMirror hot_mirror_states = 14;
+  // Current owner's applied LSN for lag comparison (0 if unknown).
+  uint64 owner_applied_lsn = 15;
 }
 
 message ClusterTopologyRequest {
@@ -279,9 +293,23 @@ message ClusterForwardRequest {
   // When true, execute locally across this node's owned ranges only (used for
   // bounded scatter-gather read legs; never forwards further).
   bool local_only = 8;
-  // Optional caller principal for audit/context propagation.
+  // Verified caller identity propagated over authenticated supervisor channels (B-118b).
   string principal = 9;
   string tenant = 10;
+  // Verified principal role ("read", "write", "admin").
+  string role = 11;
+  // Optional principal home tenant scope (when UserId::tenant is set).
+  string principal_tenant = 12;
+  // True when the ingress connection/request is read-only.
+  bool read_only = 13;
+  // True when the ingress caller was an unauthenticated transport client on an
+  // auth-enabled server (never treated as an embedded/privileged call).
+  bool anonymous_request = 14;
+  // Read preference for mirror-eligible reads:
+  // "" / "owner_strong", "mirror_only", or "mirror_bounded".
+  string read_preference = 15;
+  // Maximum acceptable mirror lag in ms when read_preference == "mirror_bounded".
+  uint64 max_lag_ms = 16;
 }
 
 message ClusterForwardReply {
