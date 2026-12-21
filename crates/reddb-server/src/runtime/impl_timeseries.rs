@@ -482,6 +482,7 @@ impl RedDBRuntime {
                 && proof.revisions == manager.checkpoint_revisions()
             {
                 registry.publish_sql_projection(collection, proof);
+                hypertable_block_cache::note_projection_rebuild();
             }
         }
         if changed {
@@ -526,6 +527,7 @@ impl RedDBRuntime {
                     && p.backing_revision == backing
                     && p.revisions == manager.checkpoint_revisions()
             }) {
+                hypertable_block_cache::note_projection_hit();
                 continue;
             }
             let chunks = registry.show_chunks(name);
@@ -551,6 +553,19 @@ impl RedDBRuntime {
             }
         }
         changed
+    }
+
+    /// Read-only snapshot of hypertable zone-map block pruning and projection
+    /// cache counters for Prometheus `/metrics` exposition (`B-113`):
+    /// `(zone_blocks_total, zone_blocks_candidate_total, projection_hits, projection_rebuilds)`.
+    pub(crate) fn hypertable_metrics_counters(&self) -> (u64, u64, u64, u64) {
+        let snap = hypertable_block_cache::telemetry_snapshot();
+        (
+            snap.zone_blocks_total(),
+            snap.zone_blocks_candidate_total(),
+            snap.projection_hits,
+            snap.projection_rebuilds,
+        )
     }
 
     /// Count this hypertable's chunks that were sealed columnar — i.e.
@@ -1778,7 +1793,11 @@ fn verified_projection(
         proof.writer_range = saved.writer_range;
         proof.sum_exact = saved.sum_exact;
         if projection_seal(image, spec, &sealed_chunks, contract, &proof)? == saved {
-            return current(&proof).then_some((proof, None));
+            if current(&proof) {
+                hypertable_block_cache::note_projection_hit();
+                return Some((proof, None));
+            }
+            return None;
         }
         proof.writer_range = None;
         proof.sum_exact = true;
@@ -1786,6 +1805,7 @@ fn verified_projection(
     // Only a miss needs scratch for the source pairs, chunk and codec buffers.
     #[cfg(test)]
     VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
+    hypertable_block_cache::note_projection_rebuild();
     let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
     let mut sum = ExactSumBound {
         scale: 1.0,
@@ -2262,6 +2282,8 @@ pub(crate) mod hypertable_block_cache {
         topk_blocks_skipped: AtomicU64,
         topk_early_stops: AtomicU64,
         topk_auto_disabled: AtomicU64,
+        projection_hits: AtomicU64,
+        projection_rebuilds: AtomicU64,
     }
 
     static TELEMETRY: TelemetryCounters = TelemetryCounters {
@@ -2277,9 +2299,10 @@ pub(crate) mod hypertable_block_cache {
         topk_blocks_skipped: AtomicU64::new(0),
         topk_early_stops: AtomicU64::new(0),
         topk_auto_disabled: AtomicU64::new(0),
+        projection_hits: AtomicU64::new(0),
+        projection_rebuilds: AtomicU64::new(0),
     };
 
-    #[cfg(test)]
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub(crate) struct TelemetrySnapshot {
         pub agg_fences_learned: u64,
@@ -2294,9 +2317,29 @@ pub(crate) mod hypertable_block_cache {
         pub topk_blocks_skipped: u64,
         pub topk_early_stops: u64,
         pub topk_auto_disabled: u64,
+        pub projection_hits: u64,
+        pub projection_rebuilds: u64,
     }
 
-    #[cfg(test)]
+    impl TelemetrySnapshot {
+        /// Total physical time blocks evaluated across hypertable aggregate and
+        /// top-K zone-map pruning runs (`B-79` / `B-113`).
+        pub(crate) fn zone_blocks_total(&self) -> u64 {
+            self.agg_blocks_total.saturating_add(self.topk_blocks_total)
+        }
+
+        /// Surviving candidate physical blocks scanned after zone-map skipping
+        /// (`B-79` / `B-113`).
+        pub(crate) fn zone_blocks_candidate_total(&self) -> u64 {
+            self.agg_blocks_total
+                .saturating_sub(self.agg_blocks_skipped)
+                .saturating_add(
+                    self.topk_blocks_total
+                        .saturating_sub(self.topk_blocks_skipped),
+                )
+        }
+    }
+
     pub(crate) fn telemetry_snapshot() -> TelemetrySnapshot {
         TelemetrySnapshot {
             agg_fences_learned: TELEMETRY.agg_fences_learned.load(Ordering::Relaxed),
@@ -2313,7 +2356,19 @@ pub(crate) mod hypertable_block_cache {
             topk_blocks_skipped: TELEMETRY.topk_blocks_skipped.load(Ordering::Relaxed),
             topk_early_stops: TELEMETRY.topk_early_stops.load(Ordering::Relaxed),
             topk_auto_disabled: TELEMETRY.topk_auto_disabled.load(Ordering::Relaxed),
+            projection_hits: TELEMETRY.projection_hits.load(Ordering::Relaxed),
+            projection_rebuilds: TELEMETRY.projection_rebuilds.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn note_projection_hit() {
+        TELEMETRY.projection_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_projection_rebuild() {
+        TELEMETRY
+            .projection_rebuilds
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn note_agg_admitted(total_blocks: usize, skipped_blocks: usize, seeks: usize) {
@@ -2564,13 +2619,17 @@ pub(crate) mod hypertable_block_cache {
     ) -> Option<Arc<HypertableBlockFence>> {
         let key = HypertableFenceKey::from_view(table_name, time_column, view)?;
         let cache = FENCE_CACHE.lock();
-        cache.iter().find_map(|entry| {
+        let hit = cache.iter().find_map(|entry| {
             if entry.key == key {
                 Some(Arc::clone(&entry.fence))
             } else {
                 None
             }
-        })
+        });
+        if hit.is_some() {
+            TELEMETRY.projection_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
     }
 
     pub(crate) fn store_cached_fence(
@@ -2605,6 +2664,9 @@ pub(crate) mod hypertable_block_cache {
                 .topk_fences_learned
                 .fetch_add(1, Ordering::Relaxed);
         }
+        TELEMETRY
+            .projection_rebuilds
+            .fetch_add(1, Ordering::Relaxed);
         arc
     }
 
@@ -4634,6 +4696,103 @@ mod hydration_tests {
                 .unwrap()
                 .backing_is_free(),
             "hypertable block cache must never retain backing.source after queries"
+        );
+    }
+
+    #[test]
+    fn b113_prometheus_metrics_exposes_hypertable_zone_blocks_and_projection_cache() {
+        use crate::api::RedDBOptions;
+        use crate::server::RedDBServer;
+
+        fn scrape_metric(rt: &RedDBRuntime, name: &str) -> u64 {
+            let resp = RedDBServer::new(rt.clone()).handle_metrics();
+            assert_eq!(resp.status, 200);
+            let body = String::from_utf8(resp.body.to_vec()).expect("utf8 metrics");
+            assert!(
+                body.contains(&format!("# HELP {name} "))
+                    && body.contains(&format!("# TYPE {name} counter")),
+                "missing HELP/TYPE header for `{name}` in /metrics"
+            );
+            for line in body.lines() {
+                if let Some(rest) = line.strip_prefix(name) {
+                    if let Some(val_str) = rest.strip_prefix(' ') {
+                        return val_str.trim().parse::<u64>().unwrap_or_else(|e| {
+                            panic!("invalid value for `{name}` ({line}): {e}")
+                        });
+                    }
+                }
+            }
+            panic!("metric `{name}` not found in /metrics:\n{body}");
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b113_ht_metrics.rdb");
+        let mut opts = RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
+        opts.bounded_disk_residency = true;
+        let rt = RedDBRuntime::with_options(opts).expect("open paged runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE HYPERTABLE b113_ht TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+            .expect("create hypertable");
+
+        let base_ts: i64 = 1_700_000_000_000_000_000;
+        let step_ns: i64 = 1_000_000_000;
+        let total_rows = 2_048usize;
+        for batch_start in (0..total_rows).step_by(256) {
+            let batch_end = (batch_start + 256).min(total_rows);
+            let mut values = Vec::with_capacity(batch_end - batch_start);
+            for i in batch_start..batch_end {
+                let ts = base_ts + (i as i64) * step_ns;
+                values.push(format!("({ts}, {}, {})", i % 16, (i % 100) + 1));
+            }
+            rt.execute_query(&format!(
+                "INSERT INTO b113_ht (ts, device_id, metric_val) VALUES {}",
+                values.join(", ")
+            ))
+            .expect("insert hypertable batch");
+        }
+        rt.checkpoint().expect("checkpoint paged hypertable");
+
+        let t_lo = base_ts + 1_024 * step_ns;
+        let t_hi = base_ts + 1_150 * step_ns;
+        let narrow_agg = format!(
+            "SELECT COUNT(*) AS n, SUM(metric_val) AS s FROM b113_ht WHERE ts >= {t_lo} AND ts <= {t_hi}"
+        );
+
+        let before_rebuilds = scrape_metric(&rt, "reddb_hypertable_projection_rebuilds_total");
+        let before_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");
+        let before_total_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_total");
+        let before_cand_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_candidate_total");
+
+        // Query #1 learns and caches the block fence (projection rebuild).
+        let r1 = rt.execute_query(&narrow_agg).expect("narrow agg 1");
+        assert_eq!(r1.result.records[0].get("n"), Some(&Value::Integer(127)));
+        let after1_rebuilds = scrape_metric(&rt, "reddb_hypertable_projection_rebuilds_total");
+        assert!(
+            after1_rebuilds > before_rebuilds,
+            "first query must increment reddb_hypertable_projection_rebuilds_total (before={before_rebuilds}, after={after1_rebuilds})"
+        );
+
+        // Query #2 hits the cached block fence and skips non-overlapping physical blocks!
+        let r2 = rt.execute_query(&narrow_agg).expect("narrow agg 2");
+        assert_eq!(r2.result.records[0].get("n"), Some(&Value::Integer(127)));
+        let after2_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");
+        let after2_total_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_total");
+        let after2_cand_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_candidate_total");
+
+        let delta_total = after2_total_blocks - before_total_blocks;
+        let delta_cand = after2_cand_blocks - before_cand_blocks;
+        assert!(
+            after2_hits > before_hits,
+            "second query must increment reddb_hypertable_projection_hits_total (before={before_hits}, after={after2_hits})"
+        );
+        assert!(
+            delta_total >= 8,
+            "expected >= 8 total zone blocks evaluated on /metrics, got {delta_total}"
+        );
+        assert!(
+            delta_cand > 0 && delta_cand < delta_total,
+            "expected candidate blocks ({delta_cand}) to be strictly less than total zone blocks ({delta_total})"
         );
     }
 }
