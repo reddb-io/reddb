@@ -1110,6 +1110,9 @@ fn extract_entity_ts_if_matching(
             if let (Some(scol), Some(sval)) = (&req.series_column, &req.series_value) {
                 let matched = match (scol.as_str(), sval) {
                     ("metric", SeriesFilterValue::Text(expected)) => ts.metric == *expected,
+                    // Native TimeSeries `metric` is strictly TEXT; never fall through
+                    // into `ts.tags["metric"]` when an integer argument is supplied.
+                    ("metric", SeriesFilterValue::Integer(_)) => false,
                     (tag_col, SeriesFilterValue::Text(expected)) => {
                         ts.tags.get(tag_col).is_some_and(|v| v == expected)
                     }
@@ -1899,7 +1902,11 @@ fn sync_and_evaluate_region(
             let m = ts / ADAPTIVE_SEGMENT_NS;
 
             if active_xmin || active_xmax {
-                if !backing_changed && ts >= req.end_ns && raw_id > region.max_entity_id && !active_xmax {
+                if !backing_changed
+                    && ts >= req.end_ns
+                    && raw_id > region.max_entity_id
+                    && !active_xmax
+                {
                     // Concurrent post-cutoff writer: do not advance checkpoint
                     // cursor past this active entity so the next tick folds it.
                     advance_checkpoint_revs = false;
@@ -2804,7 +2811,11 @@ mod b78c_tests {
                     );
                     let out = query_adaptive_json(&rt, &sql);
                     if step >= 2 {
-                        assert_eq!(out["served"].as_str(), Some("candidate"), "step={step} kind={kind_str}");
+                        assert_eq!(
+                            out["served"].as_str(),
+                            Some("candidate"),
+                            "step={step} kind={kind_str}"
+                        );
                     }
                     // Compare directly against raw oracle scan.
                     let req = AdaptiveWindowQuery {
@@ -2866,7 +2877,10 @@ mod b78c_tests {
                 "kind={kind_str}: expected O(delta) suffix_updates > 0, got 0"
             );
             assert_eq!(stats.fallbacks, 0, "kind={kind_str}: unexpected fallback");
-            assert_eq!(stats.hits, 20, "kind={kind_str}: expected 10 steps x 2 series hits");
+            assert_eq!(
+                stats.hits, 20,
+                "kind={kind_str}: expected 10 steps x 2 series hits"
+            );
             if hll_on {
                 assert_eq!(stats.hll_hits, 20);
             }
@@ -2911,7 +2925,10 @@ mod b78c_tests {
 
         let db = rt.db();
         let manager = db.store().get_collection("panel").unwrap();
-        assert!(manager.has_backing(), "expected paged backing after checkpoint");
+        assert!(
+            manager.has_backing(),
+            "expected paged backing after checkpoint"
+        );
 
         configure_adaptive(&rt, "opt_in", true, 100);
 
@@ -2961,13 +2978,21 @@ mod b78c_tests {
             let lo = hi - window_ns;
             for (kind_str, col, kind) in [
                 ("numeric", "val", AdaptiveWindowKind::Numeric),
-                ("hll", "user_id", AdaptiveWindowKind::DenseHll { precision: 14 }),
+                (
+                    "hll",
+                    "user_id",
+                    AdaptiveWindowKind::DenseHll { precision: 14 },
+                ),
             ] {
                 let out = query_adaptive_json(
                     &rt,
                     &format!("SELECT TS_ADAPTIVE_WINDOW('panel','ts','series',0,'{col}',{lo},{hi},'{kind_str}',14) AS j"),
                 );
-                assert_eq!(out["served"].as_str(), Some("candidate"), "step={step} kind={kind_str}");
+                assert_eq!(
+                    out["served"].as_str(),
+                    Some("candidate"),
+                    "step={step} kind={kind_str}"
+                );
                 let req = AdaptiveWindowQuery {
                     table: "panel".into(),
                     tenant: None,
@@ -2985,7 +3010,10 @@ mod b78c_tests {
                         .unwrap()
                         .to_json_value(),
                 );
-                assert_eq!(out["value"], raw, "parity mismatch post-checkpoint step={step}");
+                assert_eq!(
+                    out["value"], raw,
+                    "parity mismatch post-checkpoint step={step}"
+                );
             }
         }
 
@@ -3062,10 +3090,26 @@ mod b78c_tests {
                 min_v = min_v.min(v);
                 max_v = max_v.max(v);
             }
-            assert_eq!(out["value"]["n"].as_i64(), Some(n), "n divergence during {label}");
-            assert_eq!(out["value"]["total"].as_i64(), Some(total), "total divergence during {label}");
-            assert_eq!(out["value"]["minimum"].as_i64(), Some(min_v), "min divergence during {label}");
-            assert_eq!(out["value"]["maximum"].as_i64(), Some(max_v), "max divergence during {label}");
+            assert_eq!(
+                out["value"]["n"].as_i64(),
+                Some(n),
+                "n divergence during {label}"
+            );
+            assert_eq!(
+                out["value"]["total"].as_i64(),
+                Some(total),
+                "total divergence during {label}"
+            );
+            assert_eq!(
+                out["value"]["minimum"].as_i64(),
+                Some(min_v),
+                "min divergence during {label}"
+            );
+            assert_eq!(
+                out["value"]["maximum"].as_i64(),
+                Some(max_v),
+                "max divergence during {label}"
+            );
             out
         };
 
@@ -3124,5 +3168,408 @@ mod b78c_tests {
 
         // After ROLLBACK, cached region must NOT contain the rolled-back row.
         assert_exact(hi6 - window_ns, hi6, "after_rollback");
+    }
+
+    #[test]
+    fn b116_ts_adaptive_window_preserves_numeric_looking_text_keys_literal_param_and_modes() {
+        use crate::runtime::query_request::{
+            ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b116_numeric_text.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+
+        // 1. Native CREATE TIMESERIES + 2. TEXT TABLE + 3. INT control TABLE
+        exec(&rt, "CREATE TIMESERIES b116_ts");
+        exec(
+            &rt,
+            "CREATE TABLE b116_text_tbl (id INT PRIMARY KEY, series TEXT, ts BIGINT, val INT)",
+        );
+        exec(
+            &rt,
+            "CREATE TABLE b116_int_tbl (id INT PRIMARY KEY, series INT, ts BIGINT, val INT)",
+        );
+
+        let t0: u64 = 1_797_721_200_000_000_000;
+        let step_ns: u64 = 15_000_000_000;
+        let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
+
+        // Distinct per-key multipliers so any coercion ('0' vs '00' vs '01' vs '1') is immediately caught.
+        let text_series: [(&str, i64); 5] =
+            [("0", 11), ("00", 23), ("01", 37), ("1", 53), ("dev0", 71)];
+
+        let mut text_id = 1i64;
+        for (series, mult) in text_series {
+            let mut text_rows = Vec::new();
+            for i in 0..80u64 {
+                let ts = t0 + i * 45_000_000_000;
+                let val = mult + (i as i64 % 5);
+                // Seed native TIMESERIES (include a distracting tag metric='1' on key 'dev0'
+                // to verify an integer `1` on metric never accidentally matches ts.tags["metric"]!)
+                let ts_sql = if series == "dev0" {
+                    format!(
+                        "INSERT INTO b116_ts (metric, timestamp, value, tags) VALUES ('{series}', {ts}, {val}, {{\"metric\": \"1\"}})"
+                    )
+                } else {
+                    format!(
+                        "INSERT INTO b116_ts (metric, timestamp, value) VALUES ('{series}', {ts}, {val})"
+                    )
+                };
+                exec(&rt, &ts_sql);
+                text_rows.push(format!("({text_id}, '{series}', {ts}, {val})"));
+                text_id += 1;
+            }
+            exec(
+                &rt,
+                &format!(
+                    "INSERT INTO b116_text_tbl (id, series, ts, val) VALUES {}",
+                    text_rows.join(",")
+                ),
+            );
+        }
+
+        let mut int_id = 1i64;
+        for (series, mult) in [(0i64, 101i64), (1i64, 211i64)] {
+            let mut int_rows = Vec::new();
+            for i in 0..80u64 {
+                let ts = t0 + i * 45_000_000_000;
+                let val = mult + (i as i64 % 7);
+                int_rows.push(format!("({int_id}, {series}, {ts}, {val})"));
+                int_id += 1;
+            }
+            exec(
+                &rt,
+                &format!(
+                    "INSERT INTO b116_int_tbl (id, series, ts, val) VALUES {}",
+                    int_rows.join(",")
+                ),
+            );
+        }
+
+        let sql_oracle_text = |table: &str,
+                               ts_col: &str,
+                               s_col: &str,
+                               key: &str,
+                               v_col: &str,
+                               lo: u64,
+                               hi: u64|
+         -> (i64, i64) {
+            let res = exec(
+                &rt,
+                &format!(
+                    "SELECT COUNT(*) AS n, SUM({v_col}) AS total FROM {table} WHERE {s_col} = '{key}' AND {ts_col} >= {lo} AND {ts_col} < {hi}"
+                ),
+            );
+            let rec = &res.result.records[0];
+            let n = match rec.get("n") {
+                Some(Value::Integer(v)) => *v,
+                other => panic!("unexpected count {other:?}"),
+            };
+            let total = match rec.get("total") {
+                Some(Value::Integer(v)) => *v,
+                Some(Value::Float(f)) => *f as i64,
+                Some(Value::Null) => 0,
+                other => panic!("unexpected sum {other:?}"),
+            };
+            (n, total)
+        };
+
+        let sql_oracle_int = |key: i64, lo: u64, hi: u64| -> (i64, i64) {
+            let res = exec(
+                &rt,
+                &format!(
+                    "SELECT COUNT(*) AS n, SUM(val) AS total FROM b116_int_tbl WHERE series = {key} AND ts >= {lo} AND ts < {hi}"
+                ),
+            );
+            let rec = &res.result.records[0];
+            let n = match rec.get("n") {
+                Some(Value::Integer(v)) => *v,
+                other => panic!("unexpected count {other:?}"),
+            };
+            let total = match rec.get("total") {
+                Some(Value::Integer(v)) => *v,
+                Some(Value::Float(f)) => *f as i64,
+                Some(Value::Null) => 0,
+                other => panic!("unexpected sum {other:?}"),
+            };
+            (n, total)
+        };
+
+        let run_param_adaptive =
+            |reg: &PreparedRegistry, sql: &str, params: Vec<ParamValue>| -> serde_json::Value {
+                let res = QueryRequestExecutor::new(&rt, reg)
+                    .execute(QueryRequest::sql(sql, params))
+                    .expect("execute param TS_ADAPTIVE_WINDOW");
+                match res.result.records[0].get("j") {
+                    Some(Value::Text(s)) => serde_json::from_str(s).expect("valid json"),
+                    other => panic!("expected json text, got {other:?}"),
+                }
+            };
+
+        // Verify parity across ALL THREE adaptive modes: off, shadow, opt_in!
+        for mode in ["off", "shadow", "opt_in"] {
+            exec(&rt, "SELECT TS_ADAPTIVE_RESET()");
+            configure_adaptive(&rt, mode, mode != "off", 100);
+
+            let reg = PreparedRegistry::new();
+            let param_ts_sql =
+                "SELECT TS_ADAPTIVE_WINDOW('b116_ts', 'timestamp', 'metric', $1, 'value', $2, $3, 'numeric', 14) AS j";
+            let param_text_sql =
+                "SELECT TS_ADAPTIVE_WINDOW('b116_text_tbl', 'ts', 'series', $1, 'val', $2, $3, 'numeric', 14) AS j";
+            let param_int_sql =
+                "SELECT TS_ADAPTIVE_WINDOW('b116_int_tbl', 'ts', 'series', $1, 'val', $2, $3, 'numeric', 14) AS j";
+
+            // Run 3 sliding steps so `opt_in` admits and serves from cached candidate regions!
+            let mut saw_candidate_ts = false;
+            let mut saw_candidate_text = false;
+            for step in 0..3u64 {
+                let hi = t0 + window_ns + step * step_ns;
+                let lo = hi - window_ns;
+
+                // Literal & parameterized checks for every numeric-looking TEXT key
+                for &(key, _) in &text_series {
+                    let (exp_ts_n, exp_ts_sum) =
+                        sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
+                    assert!(exp_ts_n > 0, "expected rows for ts key '{key}'");
+                    let lit_ts = query_adaptive_json(
+                        &rt,
+                        &format!(
+                            "SELECT TS_ADAPTIVE_WINDOW('b116_ts','timestamp','metric','{key}','value',{lo},{hi},'numeric',14) AS j"
+                        ),
+                    );
+                    assert_eq!(
+                        lit_ts["value"]["n"].as_i64(),
+                        Some(exp_ts_n),
+                        "mode={mode} step={step} ts literal n mismatch for '{key}'"
+                    );
+                    assert_eq!(
+                        lit_ts["value"]["total"]
+                            .as_f64()
+                            .map(|v| v as i64)
+                            .or_else(|| lit_ts["value"]["total"].as_i64()),
+                        Some(exp_ts_sum),
+                        "mode={mode} step={step} ts literal sum mismatch for '{key}'"
+                    );
+                    if mode == "opt_in" && lit_ts["served"].as_str() == Some("candidate") {
+                        saw_candidate_ts = true;
+                    }
+
+                    let (exp_txt_n, exp_txt_sum) =
+                        sql_oracle_text("b116_text_tbl", "ts", "series", key, "val", lo, hi);
+                    assert_eq!((exp_txt_n, exp_txt_sum), (exp_ts_n, exp_ts_sum));
+                    let lit_txt = query_adaptive_json(
+                        &rt,
+                        &format!(
+                            "SELECT TS_ADAPTIVE_WINDOW('b116_text_tbl','ts','series','{key}','val',{lo},{hi},'numeric',14) AS j"
+                        ),
+                    );
+                    assert_eq!(
+                        lit_txt["value"]["n"].as_i64(),
+                        Some(exp_txt_n),
+                        "mode={mode} step={step} text_tbl literal n mismatch for '{key}'"
+                    );
+                    assert_eq!(
+                        lit_txt["value"]["total"].as_i64(),
+                        Some(exp_txt_sum),
+                        "mode={mode} step={step} text_tbl literal sum mismatch for '{key}'"
+                    );
+                    if mode == "opt_in" && lit_txt["served"].as_str() == Some("candidate") {
+                        saw_candidate_text = true;
+                    }
+                }
+
+                // Reused prepared plan alternating `'01'` -> `'1'` -> `1` -> `'0'` -> `'00'` -> `'dev0'`!
+                for key in ["01", "1", "0", "00", "dev0"] {
+                    let (exp_n, exp_sum) =
+                        sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
+                    let p_ts = run_param_adaptive(
+                        &reg,
+                        param_ts_sql,
+                        vec![
+                            ParamValue::Text(key.to_string()),
+                            ParamValue::Int64(lo as i64),
+                            ParamValue::Int64(hi as i64),
+                        ],
+                    );
+                    assert_eq!(
+                        p_ts["value"]["n"].as_i64(),
+                        Some(exp_n),
+                        "param ts '{key}' mode={mode}"
+                    );
+                    assert_eq!(
+                        p_ts["value"]["total"]
+                            .as_f64()
+                            .map(|v| v as i64)
+                            .or_else(|| p_ts["value"]["total"].as_i64()),
+                        Some(exp_sum),
+                        "param ts sum '{key}' mode={mode}"
+                    );
+
+                    let p_txt = run_param_adaptive(
+                        &reg,
+                        param_text_sql,
+                        vec![
+                            ParamValue::Text(key.to_string()),
+                            ParamValue::Int64(lo as i64),
+                            ParamValue::Int64(hi as i64),
+                        ],
+                    );
+                    assert_eq!(
+                        p_txt["value"]["n"].as_i64(),
+                        Some(exp_n),
+                        "param text_tbl '{key}' mode={mode}"
+                    );
+                    assert_eq!(
+                        p_txt["value"]["total"].as_i64(),
+                        Some(exp_sum),
+                        "param text_tbl sum '{key}' mode={mode}"
+                    );
+                }
+
+                // Explicit integer `1` on TEXT table & native TIMESERIES `metric` MUST NOT coerce or fall into ts.tags["metric"]!
+                let p_ts_int = run_param_adaptive(
+                    &reg,
+                    param_ts_sql,
+                    vec![
+                        ParamValue::Int64(1),
+                        ParamValue::Int64(lo as i64),
+                        ParamValue::Int64(hi as i64),
+                    ],
+                );
+                assert_eq!(
+                    p_ts_int["value"]["n"].as_i64(),
+                    Some(0),
+                    "integer 1 on native TIMESERIES metric must not match text '1' or tags['metric'] (mode={mode})"
+                );
+                let lit_ts_int = query_adaptive_json(
+                    &rt,
+                    &format!(
+                        "SELECT TS_ADAPTIVE_WINDOW('b116_ts','timestamp','metric',1,'value',{lo},{hi},'numeric',14) AS j"
+                    ),
+                );
+                assert_eq!(lit_ts_int["value"]["n"].as_i64(), Some(0));
+
+                let p_txt_int = run_param_adaptive(
+                    &reg,
+                    param_text_sql,
+                    vec![
+                        ParamValue::Int64(1),
+                        ParamValue::Int64(lo as i64),
+                        ParamValue::Int64(hi as i64),
+                    ],
+                );
+                assert_eq!(
+                    p_txt_int["value"]["n"].as_i64(),
+                    Some(0),
+                    "integer 1 on TEXT column must not match '1' (mode={mode})"
+                );
+
+                // Control INT table: integer 0 and 1 MUST still match exact SQL oracle, while text '1' returns 0!
+                for int_key in [0i64, 1i64] {
+                    let (exp_n, exp_sum) = sql_oracle_int(int_key, lo, hi);
+                    assert!(exp_n > 0);
+                    let lit_int = query_adaptive_json(
+                        &rt,
+                        &format!(
+                            "SELECT TS_ADAPTIVE_WINDOW('b116_int_tbl','ts','series',{int_key},'val',{lo},{hi},'numeric',14) AS j"
+                        ),
+                    );
+                    assert_eq!(lit_int["value"]["n"].as_i64(), Some(exp_n));
+                    assert_eq!(lit_int["value"]["total"].as_i64(), Some(exp_sum));
+
+                    let p_int = run_param_adaptive(
+                        &reg,
+                        param_int_sql,
+                        vec![
+                            ParamValue::Int64(int_key),
+                            ParamValue::Int64(lo as i64),
+                            ParamValue::Int64(hi as i64),
+                        ],
+                    );
+                    assert_eq!(p_int["value"]["n"].as_i64(), Some(exp_n));
+                    assert_eq!(p_int["value"]["total"].as_i64(), Some(exp_sum));
+                }
+                let p_int_text = run_param_adaptive(
+                    &reg,
+                    param_int_sql,
+                    vec![
+                        ParamValue::Text("1".to_string()),
+                        ParamValue::Int64(lo as i64),
+                        ParamValue::Int64(hi as i64),
+                    ],
+                );
+                assert_eq!(
+                    p_int_text["value"]["n"].as_i64(),
+                    Some(0),
+                    "text '1' on INT column must not match integer 1 (mode={mode})"
+                );
+            }
+
+            if mode == "opt_in" {
+                // Run 3 consecutive sliding steps per series so the 3-of-8 / recency-2
+                // observer admits BOTH native TIMESERIES and TEXT TABLE candidate regions
+                // for numeric-looking text keys (`'01'` and `'1'`) and serves exact parity!
+                exec(&rt, "SELECT TS_ADAPTIVE_RESET()");
+                exec(
+                    &rt,
+                    "SET CONFIG runtime.timeseries.adaptive_regions.slots = 8",
+                );
+                for key in ["01", "1"] {
+                    for step in 0..3u64 {
+                        let hi = t0 + window_ns + step * step_ns;
+                        let lo = hi - window_ns;
+                        let (exp_n, exp_sum) =
+                            sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
+                        let out = query_adaptive_json(
+                            &rt,
+                            &format!(
+                                "SELECT TS_ADAPTIVE_WINDOW('b116_ts','timestamp','metric','{key}','value',{lo},{hi},'numeric',14) AS j"
+                            ),
+                        );
+                        assert_eq!(out["value"]["n"].as_i64(), Some(exp_n));
+                        assert_eq!(
+                            out["value"]["total"]
+                                .as_f64()
+                                .map(|v| v as i64)
+                                .or_else(|| out["value"]["total"].as_i64()),
+                            Some(exp_sum)
+                        );
+                        if step == 2 && out["served"].as_str() == Some("candidate") {
+                            saw_candidate_ts = true;
+                        }
+                    }
+                    for step in 0..3u64 {
+                        let hi = t0 + window_ns + step * step_ns;
+                        let lo = hi - window_ns;
+                        let (exp_n, exp_sum) =
+                            sql_oracle_text("b116_text_tbl", "ts", "series", key, "val", lo, hi);
+                        let out = query_adaptive_json(
+                            &rt,
+                            &format!(
+                                "SELECT TS_ADAPTIVE_WINDOW('b116_text_tbl','ts','series','{key}','val',{lo},{hi},'numeric',14) AS j"
+                            ),
+                        );
+                        assert_eq!(out["value"]["n"].as_i64(), Some(exp_n));
+                        assert_eq!(out["value"]["total"].as_i64(), Some(exp_sum));
+                        if step == 2 && out["served"].as_str() == Some("candidate") {
+                            saw_candidate_text = true;
+                        }
+                    }
+                }
+                assert!(
+                    saw_candidate_ts,
+                    "expected opt_in mode to admit and serve candidate region for native TIMESERIES"
+                );
+                assert!(
+                    saw_candidate_text,
+                    "expected opt_in mode to admit and serve candidate region for TEXT table"
+                );
+            }
+        }
     }
 }
