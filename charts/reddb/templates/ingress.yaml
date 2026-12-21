@@ -6,6 +6,7 @@
 {{- $replicaPort := .Values.replica.service.httpPort -}}
 {{- $clusterPort := .Values.cluster.service.httpPort -}}
 {{- $mode := .Values.mode -}}
+# Client HTTP Ingress ONLY — targets client Services and NEVER exposes private headless/gRPC ports.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -31,6 +32,9 @@ spec:
       http:
         paths:
           {{- range .paths }}
+          {{- if has (default "" .backend) (list "grpc" "headless" "internal" "replication") }}
+          {{- fail (printf "ingress backend %q is forbidden: internal gRPC/replication services must never be exposed via Ingress" .backend) }}
+          {{- end }}
           {{- $svcName := ternary $clusterSvc $primarySvc (eq $mode "cluster") -}}
           {{- $svcPort := ternary $clusterPort $primaryPort (eq $mode "cluster") -}}
           {{- if and (eq .backend "replica") (eq $mode "primary-replica") (gt (int $.Values.replica.replicaCount) 0) }}

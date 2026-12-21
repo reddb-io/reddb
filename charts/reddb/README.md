@@ -1,224 +1,104 @@
 # RedDB Helm Chart
 
-Production-oriented Helm chart for [RedDB](https://github.com/reddb-io/reddb).
-The chart uses one container image and selects the deployment shape through
-Kubernetes values rendered into `red` args and env vars.
+Production-hardened official Helm chart for [RedDB](https://github.com/reddb-io/reddb),
+compatible with **Artifact Hub**, **`helm/chart-releaser-action`**, and **OCI**
+(`oci://ghcr.io/reddb-io/charts/reddb`).
 
-## TL;DR
+The chart runs one unified container image (`ghcr.io/reddb-io/reddb`) and
+selects any of four deployment topologies through Kubernetes values.
+
+## Quick Start
 
 ```bash
-# Standalone dev/demo writer
-helm install reddb ./charts/reddb
+# 1. Standalone single-writer (dev/edge)
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0
 
-# Serverless writer with a mounted config file and remote backend values
-helm install reddb ./charts/reddb \
+# 2. Serverless writer with bounded memory, remote backend, and lease
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
   --set mode=serverless \
+  --set storage.memoryBudget=256MiB \
   --set remote.enabled=true \
-  --set remote.backend=fs \
-  --set remote.fs.path=/data/remote \
+  --set remote.backend=s3 \
+  --set remote.s3.bucket=reddb-prod \
+  --set remote.s3.existingSecret=reddb-s3 \
   --set serverless.lease.required=true
 
-# Primary plus three read replicas
-helm install reddb ./charts/reddb \
+# 3. Primary + configurable N read replicas (1P+NR)
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
   --set mode=primary-replica \
-  --set replica.replicaCount=3
+  --set replica.replicaCount=3 \
+  --set replication.commitPolicy=quorum
 
-# Symmetric cluster shape
-helm install reddb ./charts/reddb \
+# 4. 3N+ RF=3 HA cluster (required anti-affinity, PDB, NetworkPolicy, supervisor secret)
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
   --set mode=cluster \
-  --set cluster.replicaCount=3
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=3
 ```
+
+*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0` with `./charts/reddb` when installing from a local checkout.)*
 
 ## Topologies
 
-| `mode` | Runtime shape | Storage preset |
-|---|---|---|
-| `standalone` | One writer StatefulSet, `red server --role standalone`. Default for local/dev. | `embedded` |
-| `serverless` | One writer StatefulSet, local cache/PVC plus optional remote backend and lease. | `serverless` |
-| `primary-replica` | One primary StatefulSet plus optional replica StatefulSet. Replicas run `red replica --primary-addr ...`. | `primary-replica-production-ha` |
-| `cluster` | One symmetric StatefulSet with stable pod identity and headless discovery. Current CLI still runs `red server --role standalone` with the cluster storage preset. | `cluster` |
+| `mode` | Workload Shape | Storage Preset | Anti-Affinity | PDB | Supervisor Secret |
+|---|---|---|---|---|---|
+| `standalone` | 1 writer StatefulSet (`role=standalone`) | `embedded` | — | — | Optional |
+| `serverless` | 1 writer StatefulSet + bounded memory + fast drain/shutdown + remote backend | `serverless` | — | — | Optional |
+| `primary-replica` | 1 primary StatefulSet + `N` replica StatefulSet (`replica.replicaCount`) | `primary-replica-production-ha` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
+| `cluster` | `3N+` symmetric StatefulSet (`RF=3`) with stable pod DNS & private headless gRPC | `cluster` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
 
-Set `storage.preset` to override the mode-derived preset. Use
-`storage.profile`, `storage.packaging`, `storage.managedBackup`, and
-`storage.walRetention` only when you intentionally need lower-level overrides.
+## Strict Network Separation
 
-## Ports
+The chart enforces strict separation between client-facing and internal control/replication planes across every mode:
 
-The chart follows the same listener contract as the Docker image:
+- **Client Service (`<release>-primary`, `<release>-replica`, `<release>-cluster`):**
+  - Explicit `sessionAffinity: None` for balanced multi-node routing.
+  - Exposes **client ports ONLY**: RedWire (`5050`), RedWire TLS (`5051`, when `wire.tls.enabled`), HTTP (`5000`), HTTPS (`5443`, when `http.tls.enabled`), and optional PGWire (`5432`, when `pgWire.enabled`).
+  - **NEVER exposes internal gRPC / supervisor / replication ports (`55055` / `55555`).**
+- **Private Headless Service (`*-headless`):**
+  - `clusterIP: None`, `publishNotReadyAddresses: true`.
+  - Exposes **internal gRPC / supervisor / replication ports ONLY** (`55055`, plus `55555` when `grpc.tls.enabled`).
+  - Used exclusively for primary-replica WAL streaming (`REDDB_PRIMARY_ADDR`) and cluster peer/supervisor RPCs (`REDDB_CLUSTER_PEERS`, `REDDB_SUPERVISOR_PEERS`).
+- **Default `NetworkPolicy` (`networkPolicy.enabled: true`):**
+  - Isolates internal gRPC (`55055` / `55555`) strictly to pods belonging to this RedDB release.
+  - Never opens internal gRPC to `networkPolicy.ingressFrom` or external namespaces.
+- **Ingress (`ingress.enabled`):**
+  - Routes HTTP traffic to Client Services only; rejects internal/headless/gRPC backends fail-closed.
 
-| Port | Name | Purpose |
-|---|---|---|
-| `5050` | `wire` | RedWire binary protocol |
-| `55055` | `grpc` | gRPC API and replica control plane |
-| `5000` | `http` | HTTP API, Web/admin surface, health |
-| `55555` | extra/TLS | Optional TLS or extra listener when enabled |
+## Security Defaults
 
-Product-facing ports stay in the `50xx` range. Infrastructure/control-plane
-ports, including gRPC and TLS/extra listeners, stay in the `55xxx` range.
-
-## Rendered Resources
-
-| Mode | StatefulSets | Services | Optional |
-|---|---|---|---|
-| `standalone` | `<release>-primary` | `<release>-primary` + headless | Ingress, NetworkPolicy, ServiceMonitor, Auth Secret |
-| `serverless` | `<release>-primary` | `<release>-primary` + headless | Remote backend env, lease env, config file ConfigMap |
-| `primary-replica` | `<release>-primary`; `<release>-replica` when `replica.replicaCount > 0` | Primary service; replica service when replicas exist | Replica PDB, NetworkPolicy primary<-replica |
-| `cluster` | `<release>-cluster` | `<release>-cluster` + headless | Cluster PDB, peer discovery env |
-
-## Config Precedence
-
-There are two configuration classes:
-
-- Boot/topology config is read before the database opens and must come from
-  args/env: process role, data path, storage preset/profile, primary address,
-  remote backend, lease settings, and secret material.
-- Runtime config lives in `red.config` after boot.
-
-`config.file` mounts JSON at `/etc/reddb/config.json` and writes missing keys
-into `red.config` with write-if-absent semantics. Existing rows from a prior
-boot, `SET CONFIG`, or boot defaults are not overwritten. Env overrides for
-config-matrix keys still win for the current boot and are not persisted.
-
-Use the config file for first-boot defaults and a small hot-reloadable set. Use
-`SET CONFIG` or a migration when a stored value must change.
-
-```yaml
-config:
-  file:
-    enabled: true
-    inline:
-      red:
-        logging:
-          level: info
-          format: json
-      slow_query:
-        threshold_ms: 500
-```
-
-To mount an existing ConfigMap instead:
-
-```yaml
-config:
-  file:
-    enabled: true
-    existingConfigMap: reddb-config
-    key: config.json
-```
-
-## Remote Backend
-
-The chart emits the current cloud-agnostic env names:
-
-```yaml
-mode: serverless
-remote:
-  enabled: true
-  backend: s3
-  key: prod/main/data.rdb
-  s3:
-    endpoint: https://s3.us-east-1.amazonaws.com
-    bucket: reddb-prod
-    region: us-east-1
-    existingSecret: reddb-s3
-    accessKeyKey: access-key
-    secretKeyKey: secret-key
-serverless:
-  lease:
-    required: true
-```
-
-Use `config.extraEnv` and `extraSecretMounts` for backend-specific knobs not yet
-typed in the chart.
-
-`mode` renders the human topology env contract (`REDDB_TOPOLOGY` and
-`REDDB_NODE_ROLE`) plus the storage env. The chart also renders
-`REDDB_CONFIG_FILE` when `config.file.enabled` is set. Process roles still come
-from the chart-rendered args, while `storage.*` values override mode-derived
-storage defaults.
-
-## Primary-Replica
-
-`primary-replica` mode always renders one primary. Set
-`replica.replicaCount=0` for a primary-only deployment that still uses the
-primary-replica storage profile.
-
-```yaml
-mode: primary-replica
-replica:
-  replicaCount: 3
-replication:
-  commitPolicy: quorum
-pdb:
-  enabled: true
-  minAvailable: 2
-```
-
-Replicas wait for the primary HTTP health endpoint before starting
-`red replica --primary-addr http://<primary>:55055`.
-
-## Cluster
-
-Cluster mode renders stable StatefulSet identities and `REDDB_CLUSTER_PEERS`.
-The current `red` CLI does not expose a distinct `cluster` process role, so the
-pods run `red server --role standalone` with `REDDB_STORAGE_PRESET=cluster` and
-`RED_CLUSTER_HA_INTENT=declared`. Treat this as the Kubernetes contract for the
-cluster supervisor and range ownership runtime as those pieces mature.
+- **Non-root & hardened containers:** UID/GID `10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`.
+- **Supervisor shared secret (`REDDB_SUPERVISOR_SHARED_SECRET`):**
+  - Automatically provisioned via Kubernetes Secret (`<release>-supervisor`, preserved across upgrades) or an operator-managed `supervisor.sharedSecret.existingSecret` in `cluster` and `primary-replica` modes.
+  - Fails closed at template time if disabled when required (`cluster` mode or authenticated `primary-replica` mode).
+- **Auth bootstrap & vault:**
+  - When `auth.enabled=true` on `standalone`, `serverless`, or `primary-replica`, only the writer pod receives `REDDB_PRESET=production`, `REDDB_USERNAME`, and `REDDB_PASSWORD`. Replica pods never receive bootstrap credentials.
+  - Vault certificates can be supplied via `auth.vault.certificate.existingSecret` (env or `fileMount`).
 
 ### Cluster bootstrap contract
 
-Cluster members are symmetric and *non-owner*: no member can prove it — and not
-a peer — is the single writer of global auth/vault/config/policy state. The
-chart and the runtime therefore share one fail-closed contract (ADR 0058,
-[`docs/legacy/deployment/first-boot.md`](../../docs/legacy/deployment/first-boot.md)):
+Cluster members are symmetric and non-owner: no member can independently prove it is the reserved global system range owner (ADR 0058). Therefore:
 
-- **Cluster no-auth (supported today).** The default cluster values render no
-  bootstrap credentials at all. Members boot anonymously and create no admin,
-  vault, or `system.bootstrap.completed` marker. This is the documented
-  development/no-auth carveout, not a credentialled production bootstrap.
-- **Cluster auth/vault (gated).** `auth.enabled=true` is rejected fail-closed in
-  `mode=cluster`: `helm template`/`helm install` fail with a message that points
-  here. The gate stays closed in lockstep with the runtime, which rejects a
-  cluster-shaped credentialled boot until the reserved global system range owner
-  path lands (PRD #1227). When that owner path ships, only the proven reserved
-  range owner runs the first preset, mints the vault, applies the first policy
-  manifest, and publishes the completion marker.
-- **Certificate handling.** A cluster member may still receive the vault
-  certificate (`auth.vault.certificate.value` / `existingSecret`, or the
-  `fileMount` path) so it can *unseal* an already-bootstrapped store. Receiving a
-  certificate never bootstraps auth — it only opens an existing vault. Capture
-  the certificate the owner mints once and preserve it offline; losing it means
-  the encrypted store cannot be unsealed.
-- **Restart idempotency.** Once `system.bootstrap.completed` is durable, a
-  restart observes the marker and rehydrates read-only state: it recreates no
-  admin, reissues no certificate, and reapplies no mutable config over operator
-  changes. Re-running `helm upgrade` is safe for the same reason.
-- **Non-owner behavior.** Because members never receive bootstrap credentials,
-  the bootstrap env (`REDDB_PRESET`, `REDDB_USERNAME`, `REDDB_PASSWORD`,
-  `REDDB_BOOTSTRAP_MANIFEST`) is never rendered into a cluster pod. A non-owner
-  that did observe credentials must wait for / redirect to the owner rather than
-  mutate global auth state.
+- Default `cluster` values render no bootstrap credentials (`REDDB_PRESET`, `REDDB_USERNAME`, `REDDB_PASSWORD`, `REDDB_BOOTSTRAP_MANIFEST` are never rendered into cluster pods).
+- `auth.enabled=true` in `mode=cluster` fails closed at render time until the reserved global system range owner path lands.
+- `auth.vault.certificate.existingSecret` can still be mounted on cluster pods to unseal an already-bootstrapped encrypted store.
 
-`scripts/verify-helm-chart.sh` asserts this contract on every render: cluster
-pods carry no bootstrap credentials, `auth.enabled=true` fails closed, and a
-vault certificate is still injectable for unseal.
+## Production Reliability Defaults
 
-## Security
+- **Required pod anti-affinity (`1` pod per node):** Enabled by default (`podAntiAffinityPreset: hard`) for `cluster` and `primary-replica` (ensuring primary and replicas never co-locate on the same host). Set `podAntiAffinityPreset: soft` or `none` on single-node local clusters (`kind`, `minikube`, `k3s`).
+- **`PodDisruptionBudget`:** Enabled by default (`maxUnavailable: 1`) whenever `cluster.replicaCount > 1` or `replica.replicaCount > 1`.
+- **Native HTTP health probes:** `/health/startup`, `/health/live`, and `/health/ready` against the in-pod HTTP listener (`probes.type: httpGet`).
+- **Bounded disk residency:** Configure `storage.memoryBudget` (e.g. `"1536MiB"`, `"256MiB"` — uses `B`/`KiB`/`MiB`/`GiB` units) alongside container memory requests/limits. When unset, RedDB automatically detects the container cgroup memory limit.
 
-- Non-root UID/GID `10001` by chart default.
-- `readOnlyRootFilesystem: true`, all capabilities dropped, `RuntimeDefault` seccomp.
-- `automountServiceAccountToken: false` by default.
-- Auth bootstrap supports chart-managed or existing Secrets. When
-  `auth.enabled=true`, `REDDB_PRESET=production`, `REDDB_USERNAME`, and
-  `REDDB_PASSWORD` are rendered only into the writer pod: serverless or primary.
-  Replica pods never receive bootstrap credentials, and `mode=cluster` rejects
-  chart-managed auth bootstrap fail-closed until the reserved global system
-  range owner path lands (see [Cluster bootstrap contract](#cluster-bootstrap-contract)).
-- Vault certificates can be injected through env or mounted file using the
-  existing `auth.vault.certificate.fileMount` path.
-- `auth.vault.bootstrapJob.enabled` is disabled fail-closed. The legacy hook
-  bootstrapped an `emptyDir` database, not the writer PVC, so its certificate did
-  not belong to the real database. Run `red bootstrap` against the real writer
-  volume or use HTTP bootstrap after the writer starts.
+## Plain Kubernetes Manifests
+
+Copy-paste-ready manifests (without Helm) for all four modes live under [`examples/kubernetes/`](../../examples/kubernetes/README.md).
+
+## Verification
+
+```bash
+./scripts/verify-helm-chart.sh
+```
 
 ## Uninstall
 

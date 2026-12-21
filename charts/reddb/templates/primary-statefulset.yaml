@@ -25,13 +25,11 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        # Deliberately *not* a hash of the rendered secret. That manifest is
-        # deterministic apart from the password, so publishing its sha256 to
-        # anyone with `pods get` — a routine, low-privilege grant — hands them
-        # an offline oracle to brute-force the credential. Roll on the secret's
-        # identity instead; `helm upgrade` with a changed password still
-        # replaces the Secret, and pods pick it up on their next restart.
+        # Roll on secret identity, never a sha256 of rendered secret material.
         checksum/auth-name: {{ include "reddb.authSecretName" . | sha256sum }}
+        {{- if include "reddb.supervisorSecretEnabled" . }}
+        checksum/supervisor-name: {{ include "reddb.supervisorSecretName" . | sha256sum }}
+        {{- end }}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -57,9 +55,13 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.primary.affinity }}
+      {{- $defaultPrimaryAffinity := include "reddb.primary.defaultAffinity" . }}
+      {{- if .Values.primary.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.primary.affinity | nindent 8 }}
+      {{- else if $defaultPrimaryAffinity }}
+      affinity:
+        {{- $defaultPrimaryAffinity | nindent 8 }}
       {{- end }}
       {{- with .Values.primary.topologySpreadConstraints }}
       topologySpreadConstraints:
@@ -72,13 +74,11 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           args:
-            - server
-            {{- with .Values.config.extraArgs }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
+            {{- include "reddb.serverArgs" . | nindent 12 }}
           env:
             {{- include "reddb.commonEnv" . | nindent 12 }}
             {{- include "reddb.bootstrapEnv" . | nindent 12 }}
+            {{- include "reddb.supervisorSecretEnv" . | nindent 12 }}
             - name: REDDB_WIRE_BIND_ADDR
               value: 0.0.0.0:{{ .Values.primary.service.wirePort }}
             - name: REDDB_GRPC_BIND_ADDR
@@ -116,6 +116,11 @@ spec:
             - name: wire
               containerPort: {{ .Values.primary.service.wirePort }}
               protocol: TCP
+            {{- if .Values.wire.tls.enabled }}
+            - name: wire-tls
+              containerPort: {{ .Values.primary.service.wireTlsPort | default 5051 }}
+              protocol: TCP
+            {{- end }}
             - name: grpc
               containerPort: {{ .Values.primary.service.grpcPort }}
               protocol: TCP
@@ -129,7 +134,12 @@ spec:
               protocol: TCP
             {{- if .Values.http.tls.enabled }}
             - name: https
-              containerPort: {{ .Values.primary.service.httpTlsPort | default 55555 }}
+              containerPort: {{ .Values.primary.service.httpTlsPort | default 5443 }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.pgWire.enabled }}
+            - name: pgwire
+              containerPort: {{ .Values.pgWire.port }}
               protocol: TCP
             {{- end }}
           {{- include "reddb.probes" . | nindent 10 }}
@@ -160,6 +170,7 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- include "reddb.wireTlsVolumeMount" . | nindent 12 }}
             {{- include "reddb.configFileVolumeMount" . | nindent 12 }}
             {{- include "reddb.vaultVolumeMount" . | nindent 12 }}
             {{- include "reddb.extraSecretVolumeMounts" . | nindent 12 }}
@@ -194,6 +205,7 @@ spec:
             defaultMode: 0o444
         {{- end }}
         {{- end }}
+        {{- include "reddb.wireTlsVolume" . | nindent 8 }}
         {{- include "reddb.configFileVolume" . | nindent 8 }}
         {{- include "reddb.vaultVolume" . | nindent 8 }}
         {{- include "reddb.extraSecretVolumes" . | nindent 8 }}

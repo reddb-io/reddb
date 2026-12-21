@@ -1,4 +1,4 @@
-{{- if and .Values.pdb.enabled (eq .Values.mode "primary-replica") (gt (int .Values.replica.replicaCount) 0) -}}
+{{- if and .Values.pdb.enabled (eq .Values.mode "primary-replica") (gt (int .Values.replica.replicaCount) 1) -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -8,16 +8,16 @@ metadata:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: replica
 spec:
-  {{- if .Values.pdb.maxUnavailable }}
-  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
-  {{- else }}
+  {{- if ne (toString .Values.pdb.minAvailable) "" }}
   minAvailable: {{ .Values.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ default 1 .Values.pdb.maxUnavailable }}
   {{- end }}
   selector:
     matchLabels:
       {{- include "reddb.replica.selectorLabels" . | nindent 6 }}
 {{- end }}
-{{- if and .Values.pdb.enabled (eq .Values.mode "cluster") -}}
+{{- if and .Values.pdb.enabled (eq .Values.mode "cluster") (gt (int .Values.cluster.replicaCount) 1) -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -27,10 +27,10 @@ metadata:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: cluster
 spec:
-  {{- if .Values.pdb.maxUnavailable }}
-  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
-  {{- else }}
+  {{- if ne (toString .Values.pdb.minAvailable) "" }}
   minAvailable: {{ .Values.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ default 1 .Values.pdb.maxUnavailable }}
   {{- end }}
   selector:
     matchLabels:

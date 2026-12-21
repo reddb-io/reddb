@@ -1,0 +1,498 @@
+# RedDB Primary-Replica (1P+NR)
+# Primary StatefulSet + RW Client Service + Private Headless Replication Service
+# + Configurable N-Replica StatefulSet + RO Client Service + Anti-Affinity + PDB + NetworkPolicy
+#
+# Create Secrets out-of-band before applying:
+#   kubectl create namespace reddb-ha
+#   kubectl -n reddb-ha create secret generic reddb-supervisor \
+#     --from-literal=shared-secret="$(openssl rand -hex 32)"
+#   kubectl -n reddb-ha create secret generic reddb-auth \
+#     --from-literal=username=admin \
+#     --from-literal=password="$(openssl rand -base64 24)"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: reddb-ha
+  labels:
+    kubernetes.io/metadata.name: reddb-ha
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reddb-ha
+  namespace: reddb-ha
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reddb-ha-config
+  namespace: reddb-ha
+data:
+  RUST_LOG: "info"
+  REDDB_TOPOLOGY: "primary-replica"
+  REDDB_STORAGE_PRESET: "primary-replica-production-ha"
+  REDDB_STORAGE_PROFILE: "primary-replica"
+  REDDB_STORAGE_PACKAGING: "operational-directory"
+  REDDB_DATA_PATH: "/data/data.rdb"
+  REDDB_MEMORY_BUDGET: "1536MiB"
+  RED_PRIMARY_COMMIT_POLICY: "quorum"
+  REDDB_WIRE_BIND_ADDR: "0.0.0.0:5050"
+  REDDB_HTTP_BIND_ADDR: "0.0.0.0:5000"
+  REDDB_GRPC_BIND_ADDR: "0.0.0.0:55055"
+---
+# Primary Read-Write Client Service — client ports ONLY (sessionAffinity: None, NEVER gRPC).
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-primary
+  namespace: reddb-ha
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: primary
+    reddb.io/service-role: client
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: primary
+  ports:
+    - name: wire
+      port: 5050
+      targetPort: wire
+      protocol: TCP
+      appProtocol: tcp
+    - name: http
+      port: 5000
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+---
+# Primary Private Headless Replication Service — internal gRPC port ONLY.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-primary-headless
+  namespace: reddb-ha
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: primary
+    reddb.io/service-role: internal-replication
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: primary
+  ports:
+    - name: grpc
+      port: 55055
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+---
+# Replica Read-Only Client Service — client ports ONLY (sessionAffinity: None, NEVER gRPC).
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-replica
+  namespace: reddb-ha
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: replica
+    reddb.io/service-role: client
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: replica
+  ports:
+    - name: wire
+      port: 5050
+      targetPort: wire
+      protocol: TCP
+      appProtocol: tcp
+    - name: http
+      port: 5000
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+---
+# Replica Private Headless Service — internal gRPC port ONLY.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-replica-headless
+  namespace: reddb-ha
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: replica
+    reddb.io/service-role: internal-replication
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: replica
+  ports:
+    - name: grpc
+      port: 55055
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: reddb-primary
+  namespace: reddb-ha
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: primary
+spec:
+  serviceName: reddb-primary-headless
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-ha
+      app.kubernetes.io/component: primary
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: reddb
+        app.kubernetes.io/instance: reddb-ha
+        app.kubernetes.io/component: primary
+    spec:
+      serviceAccountName: reddb-ha
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: reddb
+                  app.kubernetes.io/instance: reddb-ha
+      containers:
+        - name: reddb
+          image: ghcr.io/reddb-io/reddb:1.62.20
+          imagePullPolicy: IfNotPresent
+          args:
+            - server
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: reddb-ha-config
+          env:
+            - name: REDDB_NODE_ROLE
+              value: "primary"
+            - name: REDDB_PRESET
+              value: "production"
+            - name: REDDB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: username
+            - name: REDDB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: password
+            - name: REDDB_SUPERVISOR_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-supervisor
+                  key: shared-secret
+          ports:
+            - name: wire
+              containerPort: 5050
+              protocol: TCP
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+            - name: grpc
+              containerPort: 55055
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: reddb-replica
+  namespace: reddb-ha
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-ha
+    app.kubernetes.io/component: replica
+spec:
+  serviceName: reddb-replica-headless
+  # Configurable N read replicas (scale freely with `kubectl scale`).
+  replicas: 2
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-ha
+      app.kubernetes.io/component: replica
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: reddb
+        app.kubernetes.io/instance: reddb-ha
+        app.kubernetes.io/component: replica
+    spec:
+      serviceAccountName: reddb-ha
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: reddb
+                  app.kubernetes.io/instance: reddb-ha
+      initContainers:
+        - name: wait-for-primary
+          image: ghcr.io/reddb-io/reddb:1.62.20
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /usr/local/bin/red
+            - health
+            - --http
+            - --bind
+            - reddb-primary:5000
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+      containers:
+        - name: reddb
+          image: ghcr.io/reddb-io/reddb:1.62.20
+          imagePullPolicy: IfNotPresent
+          args:
+            - server
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: reddb-ha-config
+          env:
+            - name: REDDB_NODE_ROLE
+              value: "replica"
+            - name: REDDB_PRIMARY_ADDR
+              value: "http://reddb-primary-0.reddb-primary-headless.reddb-ha.svc.cluster.local:55055"
+            - name: REDDB_SUPERVISOR_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-supervisor
+                  key: shared-secret
+          ports:
+            - name: wire
+              containerPort: 5050
+              protocol: TCP
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+            - name: grpc
+              containerPort: 55055
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: reddb-replica
+  namespace: reddb-ha
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-ha
+      app.kubernetes.io/component: replica
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: reddb-ha-isolation
+  namespace: reddb-ha
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-ha
+  policyTypes:
+    - Ingress
+  ingress:
+    # Internal replication/supervisor gRPC strictly limited to primary & replica pods.
+    - ports:
+        - port: 55055
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: reddb
+              app.kubernetes.io/instance: reddb-ha
+    # Client ports ONLY (RedWire + HTTP) allowed within the namespace.
+    - ports:
+        - port: 5050
+          protocol: TCP
+        - port: 5000
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: reddb-ha

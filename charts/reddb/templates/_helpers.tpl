@@ -103,20 +103,9 @@ Image reference.
 {{- end -}}
 
 {{/*
-Auth secret name.
-*/}}
-{{/*
 Resolve the auth password.
-
-Order matters. An explicit `auth.password` always wins. Otherwise the password
-already stored in the cluster is reused, so `helm upgrade` does not silently
-rotate the credential out from under a running deployment. Only a first install
-with no value set generates one.
-
-Generating beats requiring: a chart that demands `auth.password` pushes
-operators toward short, memorable, reused passwords, and the pod annotation
-below publishes a hash of it to anyone with `pods get`. 32 random characters
-make that hash useless as an oracle.
+An explicit `auth.password` always wins; otherwise reuse an existing cluster
+Secret on upgrade or generate a 32-character random password on first install.
 */}}
 {{- define "reddb.authPassword" -}}
 {{- if .Values.auth.password -}}
@@ -136,13 +125,62 @@ make that hash useless as an oracle.
 {{- if .Values.auth.existingSecret -}}
 {{- .Values.auth.existingSecret -}}
 {{- else -}}
-{{- printf "%s-auth" (include "reddb.fullname" .) -}}
+{{- printf "%s-auth" (include "reddb.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 {{- end -}}
 
 {{/*
-Vault certificate secret name. When existingSecret is set we use that.
-Otherwise we route through the chart-managed secret (created when value is set).
+Supervisor shared secret helpers (REDDB_SUPERVISOR_SHARED_SECRET).
+Used in `cluster` and `primary-replica` modes to authenticate internal
+cluster/replication supervisor RPCs (B-97).
+*/}}
+{{- define "reddb.supervisorSecretEnabled" -}}
+{{- if or (eq .Values.mode "cluster") (eq .Values.mode "primary-replica") -}}
+{{- if or .Values.supervisor.sharedSecret.existingSecret .Values.supervisor.sharedSecret.value .Values.supervisor.sharedSecret.autoGenerate -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "reddb.supervisorSecretName" -}}
+{{- if .Values.supervisor.sharedSecret.existingSecret -}}
+{{- .Values.supervisor.sharedSecret.existingSecret -}}
+{{- else -}}
+{{- printf "%s-supervisor" (include "reddb.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "reddb.supervisorSecretKey" -}}
+{{- default "shared-secret" .Values.supervisor.sharedSecret.existingSecretKey -}}
+{{- end -}}
+
+{{- define "reddb.supervisorSecretValue" -}}
+{{- if .Values.supervisor.sharedSecret.value -}}
+{{- .Values.supervisor.sharedSecret.value -}}
+{{- else -}}
+{{- $name := include "reddb.supervisorSecretName" . -}}
+{{- $key := include "reddb.supervisorSecretKey" . -}}
+{{- $existing := (lookup "v1" "Secret" .Release.Namespace $name) -}}
+{{- if and $existing $existing.data (index $existing.data $key) -}}
+{{- index $existing.data $key | b64dec -}}
+{{- else -}}
+{{- randAlphaNum 32 -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "reddb.supervisorSecretEnv" -}}
+{{- if include "reddb.supervisorSecretEnabled" . }}
+- name: REDDB_SUPERVISOR_SHARED_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "reddb.supervisorSecretName" . }}
+      key: {{ include "reddb.supervisorSecretKey" . }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Vault certificate secret helpers.
 */}}
 {{- define "reddb.vaultCertSecretName" -}}
 {{- if .Values.auth.vault.certificate.existingSecret -}}
@@ -156,10 +194,6 @@ Otherwise we route through the chart-managed secret (created when value is set).
 {{- default "certificate" .Values.auth.vault.certificate.existingSecretKey -}}
 {{- end -}}
 
-{{/*
-Whether the chart should emit the REDDB_CERTIFICATE / REDDB_CERTIFICATE_FILE
-plumbing at all. Returns "true" or empty.
-*/}}
 {{- define "reddb.vaultCertConfigured" -}}
 {{- if and .Values.auth.vault.enabled (or .Values.auth.vault.certificate.value .Values.auth.vault.certificate.existingSecret) -}}
 true
@@ -181,7 +215,7 @@ true
 {{- end -}}
 
 {{/*
-Validate the deployment mode.
+Validate the deployment mode and fail-closed security contracts.
 */}}
 {{- define "reddb.validateMode" -}}
 {{- if not (has .Values.mode (list "standalone" "serverless" "primary-replica" "cluster")) -}}
@@ -193,11 +227,21 @@ Validate the deployment mode.
 {{- if and (eq .Values.mode "cluster") .Values.auth.enabled -}}
 {{- fail "auth.enabled chart-managed bootstrap is not supported in mode=cluster: a symmetric member cannot prove it is the reserved global system range owner (ADR 0058), so the runtime fails closed on a cluster-shaped credentialled boot. This gate keeps the chart fail-closed in lockstep with the runtime until the reserved-range owner path lands (PRD #1227). Run a no-auth/dev cluster, or bootstrap auth on a non-cluster topology. See charts/reddb/README.md (Cluster) and docs/deployment/first-boot.md (Cluster Bootstrap Authority)." -}}
 {{- end -}}
+{{- $hasSupervisorSecret := or .Values.supervisor.sharedSecret.existingSecret .Values.supervisor.sharedSecret.value .Values.supervisor.sharedSecret.autoGenerate -}}
+{{- if and (eq .Values.mode "cluster") .Values.supervisor.sharedSecret.required (not $hasSupervisorSecret) -}}
+{{- fail "mode=cluster requires REDDB_SUPERVISOR_SHARED_SECRET: set supervisor.sharedSecret.existingSecret, supervisor.sharedSecret.value, or supervisor.sharedSecret.autoGenerate=true" -}}
+{{- end -}}
+{{- if and (eq .Values.mode "primary-replica") .Values.auth.enabled (not $hasSupervisorSecret) -}}
+{{- fail "mode=primary-replica with auth.enabled=true requires REDDB_SUPERVISOR_SHARED_SECRET: set supervisor.sharedSecret.existingSecret, supervisor.sharedSecret.value, or supervisor.sharedSecret.autoGenerate=true" -}}
+{{- end -}}
 {{- if .Values.auth.vault.bootstrapJob.enabled -}}
 {{- fail "auth.vault.bootstrapJob.enabled is disabled: the legacy hook bootstraps an emptyDir DB, not the StatefulSet PVC. Run red bootstrap against the real volume or use HTTP bootstrap after the writer starts." -}}
 {{- end -}}
 {{- if and .Values.grpc.tls.enabled .Values.http.tls.enabled (eq .Values.grpc.tls.bindAddr .Values.http.tls.bindAddr) -}}
 {{- fail "grpc.tls.bindAddr and http.tls.bindAddr cannot use the same address when both TLS listeners are enabled" -}}
+{{- end -}}
+{{- if and .Values.wire.tls.enabled (not .Values.wire.tls.secretName) -}}
+{{- fail "wire.tls.secretName is required when wire.tls.enabled=true" -}}
 {{- end -}}
 {{- $preset := default "" .Values.storage.preset -}}
 {{- if and $preset (not (has $preset (list "embedded" "serverless" "primary-replica-dev" "primary-replica-small" "primary-replica-production-ha" "primary-replica-backup" "primary-replica-wal-retention" "cluster"))) -}}
@@ -280,6 +324,10 @@ operational-directory
 {{- if ne (toString .Values.storage.walRetention) "" }}
 - name: REDDB_WAL_RETENTION
   value: {{ .Values.storage.walRetention | quote }}
+{{- end }}
+{{- with .Values.storage.memoryBudget }}
+- name: REDDB_MEMORY_BUDGET
+  value: {{ . | quote }}
 {{- end }}
 {{- end -}}
 
@@ -369,6 +417,10 @@ operational-directory
   value: {{ .Values.serverless.autoRestore | quote }}
 - name: RED_BACKUP_ON_SHUTDOWN
   value: {{ .Values.serverless.backupOnShutdown | quote }}
+- name: RED_SHUTDOWN_TIMEOUT_SECS
+  value: {{ .Values.serverless.shutdownTimeoutSeconds | quote }}
+- name: RED_DRAIN_TIMEOUT_SECS
+  value: {{ .Values.serverless.drainTimeoutSeconds | quote }}
 - name: RED_LEASE_REQUIRED
   value: {{ .Values.serverless.lease.required | quote }}
 - name: RED_LEASE_TTL_SECS
@@ -395,6 +447,10 @@ operational-directory
 {{- end }}
 {{- end -}}
 
+{{/*
+Cluster peer list in `node_id=http(s)://<pod>.<headless>.<ns>.svc.cluster.local:<grpcPort>`
+format understood by both `parse_cluster_peers` and `parse_supervisor_peers`.
+*/}}
 {{- define "reddb.clusterPeers" -}}
 {{- if .Values.cluster.discovery.staticPeers -}}
 {{- join "," .Values.cluster.discovery.staticPeers -}}
@@ -403,17 +459,31 @@ operational-directory
 {{- $fullname := include "reddb.cluster.fullname" . -}}
 {{- $headless := include "reddb.cluster.headless" . -}}
 {{- $namespace := .Release.Namespace -}}
-{{- $port := .Values.cluster.service.grpcPort -}}
+{{- $scheme := ternary "https" "http" .Values.grpc.tls.enabled -}}
+{{- $port := ternary .Values.cluster.service.grpcTlsPort .Values.cluster.service.grpcPort .Values.grpc.tls.enabled -}}
 {{- range $i := until (int .Values.cluster.replicaCount) -}}
-{{- $peers = append $peers (printf "%s-%d.%s.%s.svc.cluster.local:%v" $fullname $i $headless $namespace $port) -}}
+{{- $pod := printf "%s-%d" $fullname $i -}}
+{{- $peers = append $peers (printf "%s=%s://%s.%s.%s.svc.cluster.local:%v" $pod $scheme $pod $headless $namespace $port) -}}
 {{- end -}}
 {{- join "," $peers -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "reddb.clusterEnv" -}}
+{{- $headless := include "reddb.cluster.headless" . -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $grpcScheme := ternary "https" "http" .Values.grpc.tls.enabled -}}
+{{- $grpcPort := ternary .Values.cluster.service.grpcTlsPort .Values.cluster.service.grpcPort .Values.grpc.tls.enabled -}}
+{{- $httpScheme := ternary "https" "http" .Values.http.tls.enabled -}}
+{{- $httpPort := ternary .Values.cluster.service.httpTlsPort .Values.cluster.service.httpPort .Values.http.tls.enabled -}}
 - name: RED_CLUSTER_HA_INTENT
   value: "declared"
+- name: REDDB_CLUSTER_ID
+  value: {{ include "reddb.fullname" . | quote }}
+- name: REDDB_NODE_ID
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
 - name: REDDB_CLUSTER_NODE_ID
   valueFrom:
     fieldRef:
@@ -423,9 +493,36 @@ operational-directory
     fieldRef:
       fieldPath: metadata.namespace
 - name: REDDB_CLUSTER_HEADLESS_SERVICE
-  value: {{ include "reddb.cluster.headless" . | quote }}
+  value: {{ $headless | quote }}
+- name: REDDB_CLUSTER_REPLICATION_FACTOR
+  value: {{ .Values.cluster.replicationFactor | quote }}
+{{- with .Values.cluster.rangesPerCollection }}
+- name: REDDB_CLUSTER_RANGES_PER_COLLECTION
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.cluster.commitPolicy }}
+- name: REDDB_CLUSTER_COMMIT_POLICY
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.cluster.routingPolicy }}
+- name: REDDB_CLUSTER_ROUTING_POLICY
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.cluster.failoverMs }}
+- name: REDDB_CLUSTER_FAILOVER_MS
+  value: {{ . | quote }}
+{{- end }}
+- name: REDDB_GRPC_ADVERTISE_ADDR
+  value: {{ printf "%s://$(POD_NAME).%s.%s.svc.cluster.local:%v" $grpcScheme $headless $namespace $grpcPort | quote }}
+- name: REDDB_HTTP_ADVERTISE_ADDR
+  value: {{ printf "%s://$(POD_NAME).%s.%s.svc.cluster.local:%v" $httpScheme $headless $namespace $httpPort | quote }}
+- name: REDDB_REDWIRE_ADVERTISE_ADDR
+  value: {{ printf "$(POD_NAME).%s.%s.svc.cluster.local:%v" $headless $namespace .Values.cluster.service.wirePort | quote }}
 - name: REDDB_CLUSTER_PEERS
   value: {{ include "reddb.clusterPeers" . | quote }}
+- name: REDDB_SUPERVISOR_PEERS
+  value: {{ include "reddb.clusterPeers" . | quote }}
+{{- include "reddb.supervisorSecretEnv" . }}
 {{- end -}}
 
 {{- define "reddb.activeHttpServiceName" -}}
@@ -445,7 +542,29 @@ operational-directory
 {{- end -}}
 
 {{/*
-Common environment variables for both primary and replica pods.
+Server CLI args shared across StatefulSets (PGWire and RedWire TLS CLI flags).
+*/}}
+{{- define "reddb.serverArgs" -}}
+- server
+{{- if .Values.pgWire.enabled }}
+- --pg-bind
+- 0.0.0.0:{{ .Values.pgWire.port }}
+{{- end }}
+{{- if .Values.wire.tls.enabled }}
+- --wire-tls-bind
+- {{ .Values.wire.tls.bindAddr | quote }}
+- --wire-tls-cert
+- {{ printf "%s/%s" .Values.wire.tls.mountPath .Values.wire.tls.certKey | quote }}
+- --wire-tls-key
+- {{ printf "%s/%s" .Values.wire.tls.mountPath .Values.wire.tls.keyKey | quote }}
+{{- end }}
+{{- with .Values.config.extraArgs }}
+{{- toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Common environment variables for all RedDB pods.
 */}}
 {{- define "reddb.commonEnv" -}}
 - name: RUST_LOG
@@ -531,9 +650,25 @@ envFrom:
 {{- end }}
 {{- end -}}
 
+{{- define "reddb.wireTlsVolume" -}}
+{{- if .Values.wire.tls.enabled }}
+- name: wire-tls
+  secret:
+    secretName: {{ required "wire.tls.secretName is required when wire.tls.enabled" .Values.wire.tls.secretName }}
+    defaultMode: 0o400
+{{- end }}
+{{- end -}}
+
+{{- define "reddb.wireTlsVolumeMount" -}}
+{{- if .Values.wire.tls.enabled }}
+- name: wire-tls
+  mountPath: {{ .Values.wire.tls.mountPath }}
+  readOnly: true
+{{- end }}
+{{- end -}}
+
 {{/*
-Vault certificate volume + volumeMount snippets. Only emitted when
-fileMount is enabled. Pair the two helpers in the StatefulSet template.
+Vault certificate volume + volumeMount snippets.
 */}}
 {{- define "reddb.vaultVolume" -}}
 {{- if and (include "reddb.vaultCertConfigured" .) .Values.auth.vault.certificate.fileMount.enabled }}
@@ -578,22 +713,35 @@ Extra arbitrary secret mounts (operator-supplied list).
 {{- end -}}
 
 {{/*
-Probes block.
+Probes block — native HTTP GET against /health/{startup,live,ready} by default.
 Usage: {{ include "reddb.probes" . | nindent 10 }}
 */}}
 {{- define "reddb.probes" -}}
+{{- $probeType := default "httpGet" .Values.probes.type -}}
 {{- if .Values.probes.startup.enabled }}
 startupProbe:
+  {{- if eq $probeType "exec" }}
   exec:
     command: ["/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
+  {{- else }}
+  httpGet:
+    path: {{ default "/health/startup" .Values.probes.startup.path }}
+    port: http
+  {{- end }}
   periodSeconds: {{ .Values.probes.startup.periodSeconds }}
   failureThreshold: {{ .Values.probes.startup.failureThreshold }}
   timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
 {{- end }}
 {{- if .Values.probes.liveness.enabled }}
 livenessProbe:
+  {{- if eq $probeType "exec" }}
   exec:
     command: ["/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
+  {{- else }}
+  httpGet:
+    path: {{ default "/health/live" .Values.probes.liveness.path }}
+    port: http
+  {{- end }}
   initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
   periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
   timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
@@ -601,8 +749,14 @@ livenessProbe:
 {{- end }}
 {{- if .Values.probes.readiness.enabled }}
 readinessProbe:
+  {{- if eq $probeType "exec" }}
   exec:
     command: ["/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
+  {{- else }}
+  httpGet:
+    path: {{ default "/health/ready" .Values.probes.readiness.path }}
+    port: http
+  {{- end }}
   initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
   periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
   timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
@@ -611,9 +765,13 @@ readinessProbe:
 {{- end -}}
 
 {{/*
-Default soft pod anti-affinity for replicas (spread across nodes).
+Pod anti-affinity presets ("hard" = required 1 pod per node, "soft" = preferred, "none" = omitted).
+In primary-replica mode, both primary and replica match `reddb.selectorLabels` so
+a primary and any read replica are never scheduled onto the same node.
 */}}
-{{- define "reddb.replica.defaultAffinity" -}}
+{{- define "reddb.primary.defaultAffinity" -}}
+{{- if and (eq .Values.mode "primary-replica") (ne .Values.primary.podAntiAffinityPreset "none") }}
+{{- if eq .Values.primary.podAntiAffinityPreset "soft" }}
 podAntiAffinity:
   preferredDuringSchedulingIgnoredDuringExecution:
     - weight: 100
@@ -621,13 +779,43 @@ podAntiAffinity:
         topologyKey: kubernetes.io/hostname
         labelSelector:
           matchLabels:
-            {{- include "reddb.replica.selectorLabels" . | nindent 12 }}
+            {{- include "reddb.selectorLabels" . | nindent 12 }}
+{{- else }}
+podAntiAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector:
+        matchLabels:
+          {{- include "reddb.selectorLabels" . | nindent 10 }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
-{{/*
-Default soft pod anti-affinity for cluster members (spread across nodes).
-*/}}
+{{- define "reddb.replica.defaultAffinity" -}}
+{{- if ne .Values.replica.podAntiAffinityPreset "none" }}
+{{- if eq .Values.replica.podAntiAffinityPreset "soft" }}
+podAntiAffinity:
+  preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 100
+      podAffinityTerm:
+        topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            {{- include "reddb.selectorLabels" . | nindent 12 }}
+{{- else }}
+podAntiAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector:
+        matchLabels:
+          {{- include "reddb.selectorLabels" . | nindent 10 }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- define "reddb.cluster.defaultAffinity" -}}
+{{- if ne .Values.cluster.podAntiAffinityPreset "none" }}
+{{- if eq .Values.cluster.podAntiAffinityPreset "soft" }}
 podAntiAffinity:
   preferredDuringSchedulingIgnoredDuringExecution:
     - weight: 100
@@ -636,4 +824,13 @@ podAntiAffinity:
         labelSelector:
           matchLabels:
             {{- include "reddb.cluster.selectorLabels" . | nindent 12 }}
+{{- else }}
+podAntiAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: kubernetes.io/hostname
+      labelSelector:
+        matchLabels:
+          {{- include "reddb.cluster.selectorLabels" . | nindent 10 }}
+{{- end }}
+{{- end }}
 {{- end -}}

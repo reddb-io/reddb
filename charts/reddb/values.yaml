@@ -3,10 +3,10 @@
 # =============================================================================
 # Four deployment modes:
 #
-#   mode: standalone        -> single StatefulSet, role=standalone (dev/demo default)
-#   mode: serverless        -> single writer StatefulSet with serverless storage preset
-#   mode: primary-replica   -> primary StatefulSet (1 pod) + optional replica StatefulSet (N pods)
-#   mode: cluster           -> symmetric StatefulSet with stable identity + headless discovery
+#   mode: standalone        -> single writer StatefulSet (role=standalone)
+#   mode: serverless        -> single writer StatefulSet with serverless storage preset + bounded memory
+#   mode: primary-replica   -> 1 primary StatefulSet + configurable N-replica StatefulSet
+#   mode: cluster           -> 3N+ RF=3 symmetric StatefulSet with stable identity + private headless gRPC
 # =============================================================================
 
 mode: standalone
@@ -25,9 +25,10 @@ image:
   pullSecrets: []
 
 # -----------------------------------------------------------------------------
-# Storage/deploy profile
+# Storage / deploy profile & bounded disk residency
 # -----------------------------------------------------------------------------
-# These values compile to the REDDB_STORAGE_* env contract understood by `red`.
+# These values compile to the REDDB_STORAGE_* and REDDB_MEMORY_BUDGET env
+# contract understood by `red`.
 # When storage.preset is empty, the chart derives it from mode:
 #   standalone      -> embedded
 #   serverless      -> serverless
@@ -44,13 +45,15 @@ storage:
   packaging: ""
   managedBackup: ""
   walRetention: ""
+  # Explicit bounded-disk-residency memory budget (REDDB_MEMORY_BUDGET).
+  # Accepted suffixes: B, KB, MB, GB, TB, KiB, MiB, GiB, TiB (e.g. "1536MiB").
+  # Leave empty to defer to container cgroup limit detection (or serverless profile default).
+  memoryBudget: ""
 
 # -----------------------------------------------------------------------------
 # Remote backend / serverless storage
 # -----------------------------------------------------------------------------
 # Renders the cloud-agnostic RED_BACKEND / RED_REMOTE_KEY / RED_S3_* contract.
-# The binary also accepts older REDDB_REMOTE_* names, but the chart emits the
-# current names.
 remote:
   enabled: false
   backend: "" # s3 | fs | http | none
@@ -87,6 +90,9 @@ remote:
 serverless:
   autoRestore: true
   backupOnShutdown: true
+  # Fast drain / shutdown budgets for scale-to-zero / ephemeral environments.
+  shutdownTimeoutSeconds: 15
+  drainTimeoutSeconds: 10
   lease:
     required: false
     ttlSeconds: 60
@@ -103,6 +109,27 @@ replication:
   commitDeadlineMs: ""
 
 # -----------------------------------------------------------------------------
+# Internal cluster / replication supervisor shared secret (B-97)
+# -----------------------------------------------------------------------------
+# Protects internal gRPC / supervisor / replication RPCs with
+# REDDB_SUPERVISOR_SHARED_SECRET injected via Kubernetes Secret.
+# Required in `cluster` mode and in `primary-replica` mode when auth is enabled.
+supervisor:
+  sharedSecret:
+    # Pre-existing Secret name (recommended for production GitOps).
+    existingSecret: ""
+    # Key inside existingSecret or chart-managed Secret.
+    existingSecretKey: shared-secret
+    # Plaintext override (DEV ONLY — prefer existingSecret).
+    value: ""
+    # Automatically generate and persist a 32-character Secret on first install
+    # when neither existingSecret nor value is provided.
+    autoGenerate: true
+    # Require REDDB_SUPERVISOR_SHARED_SECRET fail-closed in cluster mode and
+    # authenticated primary-replica mode.
+    required: true
+
+# -----------------------------------------------------------------------------
 # Auth bootstrap
 # -----------------------------------------------------------------------------
 # When enabled, the writer pod receives REDDB_PRESET=production plus
@@ -117,8 +144,7 @@ auth:
   username: admin
   # Plain password — only used when existingSecret is empty. Leave empty to
   # have the chart generate a 32-character password on first install and reuse
-  # it on subsequent upgrades (read back from the cluster), which is stronger
-  # than most hand-picked values.
+  # it on subsequent upgrades (read back from the cluster).
   # Strongly recommend using existingSecret for production.
   password: ""
   # Reference an existing Secret. Must contain keys: username, password
@@ -127,10 +153,6 @@ auth:
   # ---------------------------------------------------------------------------
   # Encrypted vault certificate (REDDB_CERTIFICATE / REDDB_CERTIFICATE_FILE).
   # ---------------------------------------------------------------------------
-  # Required when config.vault=true. Three mutually-exclusive ways to provide
-  # the cert. existingSecret > value (plaintext, dev-only). fileMount is
-  # orthogonal — set it true to mount the secret as a file and pass
-  # REDDB_CERTIFICATE_FILE instead of REDDB_CERTIFICATE.
   vault:
     enabled: false
     certificate:
@@ -141,23 +163,17 @@ auth:
       # Key inside the existing/managed secret holding the cert.
       existingSecretKey: certificate
       # Mount the secret as a file at fileMount.path and pass
-      # REDDB_CERTIFICATE_FILE instead of REDDB_CERTIFICATE. Recommended
-      # for FIPS / strict envs that audit env-var leakage.
+      # REDDB_CERTIFICATE_FILE instead of REDDB_CERTIFICATE.
       fileMount:
         enabled: false
         path: /run/secrets/reddb_certificate
-    # Disabled fail-closed. The legacy hook bootstrapped an emptyDir DB,
-    # not the writer PVC, so it could publish a certificate unrelated to
-    # the real database. Bootstrap the writer volume manually instead.
+    # Disabled fail-closed. Bootstrap the writer volume manually instead.
     bootstrapJob:
       enabled: false
       username: admin
-      # Secret name carrying a `password` key (and optionally `username`).
       passwordSecret: ""
-      # Output Secret name written by the Job for the StatefulSet to consume.
       certificateSecretName: reddb-vault-cert
       backoffLimit: 0
-      # Override the image used for the Job (defaults to the chart image).
       image: ""
 
 # Arbitrary extra Secret/file mounts shared by all reddb pods.
@@ -165,32 +181,37 @@ auth:
 extraSecretMounts: []
 
 # -----------------------------------------------------------------------------
-# gRPC transport security (mutual TLS optional)
-#
-# When grpc.tls.enabled is true, the reddb pod also serves a TLS-terminated
-# gRPC listener on the address `grpc.tls.bindAddr`. The plaintext gRPC
-# listener can still be advertised on a separate port — operators commonly
-# pin 55055 plaintext + 55555 TLS during a rollout.
-#
-# Optional mTLS: when grpc.tls.clientCa.secretName is set, the gRPC server
-# requires every client to present a certificate that chains to a CA
-# bundle in that secret. Without `clientCa`, only one-way TLS is enforced.
+# Optional client protocol listeners (RedWire TLS, PGWire)
 # -----------------------------------------------------------------------------
-grpc:
+wire:
   tls:
     enabled: false
-    # In-pod bind address for the TLS gRPC listener. Plaintext gRPC
-    # continues to listen on `service.grpcPort` unless disabled.
-    bindAddr: "0.0.0.0:55555"
-    # Source of the server cert + key. Both keys are read from this secret.
+    # In-pod bind address for TLS RedWire listener (--wire-tls-bind).
+    bindAddr: "0.0.0.0:5051"
+    # Source of server cert + key.
     secretName: ""
     certKey: "tls.crt"
     keyKey: "tls.key"
-    # Mount path inside the pod (must be under /etc/reddb to satisfy the
-    # readOnlyRootFilesystem securityContext).
+    mountPath: "/etc/reddb/wire-tls"
+
+pgWire:
+  # Expose PostgreSQL wire protocol (--pg-bind 0.0.0.0:<port>) on Client Service.
+  enabled: false
+  port: 5432
+
+# -----------------------------------------------------------------------------
+# Internal gRPC transport security (mutual TLS optional)
+# -----------------------------------------------------------------------------
+# Internal gRPC/replication/supervisor traffic stays strictly on the private
+# headless Service and is NEVER exposed on Client Services or Ingress.
+grpc:
+  tls:
+    enabled: false
+    bindAddr: "0.0.0.0:55555"
+    secretName: ""
+    certKey: "tls.crt"
+    keyKey: "tls.key"
     mountPath: "/etc/reddb/grpc-tls"
-    # Optional client CA for mTLS. Pod boots without mTLS unless secretName
-    # is non-empty.
     clientCa:
       secretName: ""
       key: "ca.crt"
@@ -198,29 +219,15 @@ grpc:
 
 # -----------------------------------------------------------------------------
 # HTTP transport security (HTTPS termination)
-#
-# When http.tls.enabled is true, the reddb pod also serves a TLS-terminated
-# HTTP listener on the address `http.tls.bindAddr`. The cert + key are
-# mounted from a Kubernetes Secret in PEM form (one cert chain per secret).
-#
-# Optional mTLS: when http.tls.clientCa.secretName is set, every client
-# request must present a certificate that chains to a CA bundle in that
-# secret.
 # -----------------------------------------------------------------------------
 http:
   tls:
     enabled: false
-    # In-pod bind address for the HTTPS listener.
-    bindAddr: "0.0.0.0:55555"
-    # Source of the server cert + key. Both keys are read from this secret.
+    bindAddr: "0.0.0.0:5443"
     secretName: ""
     certKey: "tls.crt"
     keyKey: "tls.key"
-    # Mount path inside the pod (must be under /etc/reddb to satisfy the
-    # readOnlyRootFilesystem securityContext).
     mountPath: "/etc/reddb/http-tls"
-    # Optional client CA for mTLS. Pod boots without mTLS unless secretName
-    # is non-empty.
     clientCa:
       secretName: ""
       key: "ca.crt"
@@ -239,16 +246,11 @@ config:
   file:
     enabled: false
     mountPath: /etc/reddb/config.json
-    # Use an existing ConfigMap with key `key`, or provide `inline` below and
-    # let the chart create one.
     existingConfigMap: ""
     key: config.json
     inline: {}
-  # Extra envFrom entries appended to every RedDB container.
   extraEnvFrom: []
-  # Extra environment variables, list of {name, value} or {name, valueFrom}
   extraEnv: []
-  # Extra CLI args appended to the `red server` / `red replica` command
   extraArgs: []
 
 # -----------------------------------------------------------------------------
@@ -266,8 +268,6 @@ serviceAccount:
 podAnnotations: {}
 podLabels: {}
 
-# Non-root runtime defaults used by the chart. Override if your image variant
-# uses a different numeric user.
 podSecurityContext:
   fsGroup: 10001
   runAsNonRoot: true
@@ -288,7 +288,7 @@ securityContext:
 
 # -----------------------------------------------------------------------------
 # Primary node
-#   - In `standalone` mode this is the only StatefulSet rendered.
+#   - In `standalone` / `serverless` mode this is the only StatefulSet rendered.
 #   - In `primary-replica` mode this is the single writer.
 # -----------------------------------------------------------------------------
 primary:
@@ -312,23 +312,31 @@ primary:
 
   service:
     type: ClusterIP
+    # Strict client load-balancing (never pin connections to one pod).
+    sessionAffinity: None
     annotations: {}
+    # Client ports exposed on the Client Service (HTTP / RedWire / optional PGWire & TLS).
     wirePort: 5050
-    grpcPort: 55055
-    # gRPC TLS port — only exposed when grpc.tls.enabled is true.
-    grpcTlsPort: 55555
+    wireTlsPort: 5051
     httpPort: 5000
-    # HTTP TLS (HTTPS) port — only exposed when http.tls.enabled is true.
-    httpTlsPort: 55555
-    # Optional fixed nodePort values (only when type=NodePort)
+    httpTlsPort: 5443
+    pgPort: 5432
+    # Internal replication/supervisor gRPC ports — exposed ONLY on the private
+    # headless Service, NEVER on the Client Service or Ingress.
+    grpcPort: 55055
+    grpcTlsPort: 55555
+    # Optional fixed nodePort values (only when type=NodePort; client ports only)
     wireNodePort: ""
-    grpcNodePort: ""
-    grpcTlsNodePort: ""
+    wireTlsNodePort: ""
     httpNodePort: ""
     httpTlsNodePort: ""
+    pgNodePort: ""
 
   nodeSelector: {}
   tolerations: []
+  # In primary-replica mode, defaults to required 1-pod-per-node anti-affinity
+  # against all RedDB pods in this release ("hard" | "soft" | "none").
+  podAntiAffinityPreset: hard
   affinity: {}
   topologySpreadConstraints: []
   priorityClassName: ""
@@ -360,16 +368,23 @@ replica:
 
   service:
     type: ClusterIP
+    sessionAffinity: None
     annotations: {}
+    # Client ports exposed on the Replica RO Client Service.
     wirePort: 5050
+    wireTlsPort: 5051
+    httpPort: 5000
+    httpTlsPort: 5443
+    pgPort: 5432
+    # Internal gRPC ports — exposed ONLY on the private headless Service.
     grpcPort: 55055
     grpcTlsPort: 55555
-    httpPort: 5000
-    httpTlsPort: 55555
 
   nodeSelector: {}
   tolerations: []
-  # When empty, a soft pod anti-affinity across hostnames is injected.
+  # Required 1-pod-per-node anti-affinity by default ("hard" | "soft" | "none").
+  # Set to "soft" or "none" for single-node local dev clusters (e.g. kind/minikube).
+  podAntiAffinityPreset: hard
   affinity: {}
   topologySpreadConstraints: []
   priorityClassName: ""
@@ -381,15 +396,20 @@ replica:
       partition: 0
 
 # -----------------------------------------------------------------------------
-# Cluster members (only rendered when mode=cluster)
+# Cluster members (only rendered when mode=cluster, 3N+ RF=3)
 # -----------------------------------------------------------------------------
 cluster:
   replicaCount: 3
+  replicationFactor: 3
+  rangesPerCollection: ""
+  commitPolicy: ""
+  routingPolicy: ""
+  failoverMs: ""
 
   resources:
     requests:
-      cpu: 250m
-      memory: 512Mi
+      cpu: 500m
+      memory: 1Gi
     limits:
       cpu: "2"
       memory: 2Gi
@@ -398,26 +418,34 @@ cluster:
     enabled: true
     storageClass: ""
     accessModes: ["ReadWriteOnce"]
-    size: 10Gi
+    size: 20Gi
     annotations: {}
 
   service:
     type: ClusterIP
+    sessionAffinity: None
     annotations: {}
+    # Client ports exposed on the Cluster Client Service (NEVER gRPC).
     wirePort: 5050
+    wireTlsPort: 5051
+    httpPort: 5000
+    httpTlsPort: 5443
+    pgPort: 5432
+    # Internal cluster/supervisor/replication gRPC ports — exposed ONLY on the
+    # private headless Service (<release>-cluster-headless).
     grpcPort: 55055
     grpcTlsPort: 55555
-    httpPort: 5000
-    httpTlsPort: 55555
 
   discovery:
-    # Optional static peer list. Empty means the chart generates StatefulSet DNS
-    # names: <release>-cluster-0.<headless>.<namespace>.svc.cluster.local:55055
+    # Optional static peer list in `node_id=http://host:port` format.
+    # Empty generates StatefulSet headless DNS entries automatically.
     staticPeers: []
 
   nodeSelector: {}
   tolerations: []
-  # When empty, a soft pod anti-affinity across hostnames is injected.
+  # Required 1-pod-per-node anti-affinity by default ("hard" | "soft" | "none").
+  # Set to "soft" or "none" for single-node local dev clusters (e.g. kind/minikube).
+  podAntiAffinityPreset: hard
   affinity: {}
   topologySpreadConstraints: []
   priorityClassName: ""
@@ -427,46 +455,53 @@ cluster:
     type: RollingUpdate
 
 # -----------------------------------------------------------------------------
-# Probes — exec the local `red health` CLI against the in-pod HTTP port.
+# Probes — native HTTP GET probes against /health/{startup,live,ready}.
 # -----------------------------------------------------------------------------
 probes:
+  # "httpGet" (recommended, low-overhead, surfaces /health/ready cluster state)
+  # or "exec" (legacy `/usr/local/bin/red health` exec probe).
+  type: httpGet
   startup:
     enabled: true
+    path: /health/startup
     periodSeconds: 5
     failureThreshold: 30
     timeoutSeconds: 3
   liveness:
     enabled: true
+    path: /health/live
     initialDelaySeconds: 15
     periodSeconds: 10
     timeoutSeconds: 3
     failureThreshold: 5
   readiness:
     enabled: true
+    path: /health/ready
     initialDelaySeconds: 5
     periodSeconds: 5
     timeoutSeconds: 3
     failureThreshold: 3
 
 # -----------------------------------------------------------------------------
-# PodDisruptionBudget — applies to the replica StatefulSet in primary-replica
-# mode and to the cluster StatefulSet in cluster mode.
+# PodDisruptionBudget — enabled by default for multi-pod topologies
+# (cluster with replicaCount > 1, primary-replica with replicaCount > 1).
 # -----------------------------------------------------------------------------
 pdb:
-  enabled: false
-  minAvailable: 1
-  maxUnavailable: ""
+  enabled: true
+  # Leave minAvailable empty to default to maxUnavailable: 1 (quorum-safe for 3N/5N).
+  minAvailable: ""
+  maxUnavailable: 1
 
 # -----------------------------------------------------------------------------
-# NetworkPolicy
+# NetworkPolicy — enabled by default to isolate internal gRPC/replication
+# strictly to RedDB cluster/replication pods.
 # -----------------------------------------------------------------------------
 networkPolicy:
-  enabled: false
-  # Allow primary <-> replica traffic automatically (always added when enabled).
-  # Additional ingress sources for client traffic. When left empty, ingress is
-  # restricted to the release namespace rather than left open: a rule that
-  # lists ports with no `from` selector allows them from anywhere, which is not
-  # what enabling a NetworkPolicy is meant to do.
+  enabled: true
+  # Additional ingress sources for CLIENT ports ONLY (HTTP/HTTPS/RedWire/PGWire).
+  # Internal gRPC/supervisor port (55055) is ALWAYS isolated strictly to pods
+  # belonging to this RedDB release and is never opened to ingressFrom.
+  # When left empty, client ingress defaults to the release namespace.
   ingressFrom: []
   # Example:
   # ingressFrom:
@@ -478,7 +513,7 @@ networkPolicy:
   #         kubernetes.io/metadata.name: apps
 
 # -----------------------------------------------------------------------------
-# Ingress (HTTP only)
+# Ingress (Client HTTP/HTTPS only — never exposes internal gRPC)
 # -----------------------------------------------------------------------------
 ingress:
   enabled: false
@@ -489,7 +524,7 @@ ingress:
       paths:
         - path: /
           pathType: Prefix
-          # Routes to primary HTTP service. Use "primary" or "replica".
+          # Routes to Client HTTP Service ("primary", "replica", or "cluster").
           backend: primary
   tls: []
 

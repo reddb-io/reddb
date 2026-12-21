@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHART="${ROOT}/charts/reddb"
+K8S_EXAMPLES="${ROOT}/examples/kubernetes"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
@@ -67,7 +68,12 @@ helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/serverless-values.yaml" >"${TMP}/serverless.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" >"${TMP}/cluster.yaml"
+helm template smoke "${CHART}" --namespace reddb-test \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set pgWire.enabled=true \
+  --set storage.memoryBudget=1536MiB >"${TMP}/cluster-pgwire.yaml"
 
+# --- Core topology assertions -------------------------------------------------
 assert_grep 'value: "embedded"' "${TMP}/standalone.yaml"
 assert_grep 'value: "primary-replica-production-ha"' "${TMP}/primary-replica.yaml"
 assert_grep 'name: smoke-reddb-replica' "${TMP}/primary-replica.yaml"
@@ -78,11 +84,60 @@ assert_grep 'name: REDDB_CONFIG_FILE' "${TMP}/serverless.yaml"
 assert_grep 'value: "serverless"' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_BACKEND' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_LEASE_REQUIRED' "${TMP}/serverless.yaml"
+assert_grep 'name: RED_SHUTDOWN_TIMEOUT_SECS' "${TMP}/serverless.yaml"
+assert_grep 'name: RED_DRAIN_TIMEOUT_SECS' "${TMP}/serverless.yaml"
 
 assert_grep 'name: smoke-reddb-cluster' "${TMP}/cluster.yaml"
 assert_grep 'name: REDDB_CLUSTER_PEERS' "${TMP}/cluster.yaml"
+assert_grep 'name: REDDB_SUPERVISOR_PEERS' "${TMP}/cluster.yaml"
+assert_grep 'name: REDDB_NODE_ID' "${TMP}/cluster.yaml"
+assert_grep 'name: REDDB_CLUSTER_REPLICATION_FACTOR' "${TMP}/cluster.yaml"
 assert_grep 'value: "cluster"' "${TMP}/cluster.yaml"
 assert_grep 'name: RED_CLUSTER_HA_INTENT' "${TMP}/cluster.yaml"
+assert_grep 'smoke-reddb-cluster-0=http://smoke-reddb-cluster-0.smoke-reddb-cluster-headless.reddb-test.svc.cluster.local:55055' "${TMP}/cluster.yaml"
+
+# Optional PGWire + explicit REDDB_MEMORY_BUDGET
+assert_grep -- '--pg-bind' "${TMP}/cluster-pgwire.yaml"
+assert_grep '0.0.0.0:5432' "${TMP}/cluster-pgwire.yaml"
+assert_grep 'name: pgwire' "${TMP}/cluster-pgwire.yaml"
+assert_grep 'name: REDDB_MEMORY_BUDGET' "${TMP}/cluster-pgwire.yaml"
+assert_grep 'value: "1536MiB"' "${TMP}/cluster-pgwire.yaml"
+
+# --- Probes & Reliability defaults --------------------------------------------
+for mode_yaml in standalone serverless primary-replica cluster; do
+  assert_grep 'path: /health/ready' "${TMP}/${mode_yaml}.yaml"
+  assert_grep 'path: /health/live' "${TMP}/${mode_yaml}.yaml"
+  assert_grep 'path: /health/startup' "${TMP}/${mode_yaml}.yaml"
+  assert_grep 'kind: NetworkPolicy' "${TMP}/${mode_yaml}.yaml"
+done
+
+# Required pod anti-affinity & PDB in cluster and primary-replica modes
+assert_grep 'requiredDuringSchedulingIgnoredDuringExecution' "${TMP}/cluster.yaml"
+assert_grep 'kind: PodDisruptionBudget' "${TMP}/cluster.yaml"
+assert_grep 'requiredDuringSchedulingIgnoredDuringExecution' "${TMP}/primary-replica.yaml"
+assert_grep 'kind: PodDisruptionBudget' "${TMP}/primary-replica.yaml"
+
+# Primary-replica streams over the primary's PRIVATE headless gRPC Service
+assert_grep 'value: "http://smoke-reddb-primary-0.smoke-reddb-primary-headless.reddb-test.svc.cluster.local:55055"' "${TMP}/primary-replica.yaml"
+
+# --- Mandatory supervisor shared secret (B-97) --------------------------------
+assert_grep 'name: REDDB_SUPERVISOR_SHARED_SECRET' "${TMP}/cluster.yaml"
+assert_grep 'name: REDDB_SUPERVISOR_SHARED_SECRET' "${TMP}/primary-replica.yaml"
+assert_template_fails 'REDDB_SUPERVISOR_SHARED_SECRET' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set supervisor.sharedSecret.autoGenerate=false
+assert_template_fails 'REDDB_SUPERVISOR_SHARED_SECRET' \
+  -f "${CHART}/ci/primary-replica-values.yaml" \
+  --set auth.enabled=true \
+  --set supervisor.sharedSecret.autoGenerate=false
+
+# Ingress rejects internal gRPC/headless backends fail-closed
+assert_template_fails 'internal gRPC/replication services must never be exposed via Ingress' \
+  -f "${CHART}/ci/cluster-values.yaml" \
+  --set ingress.enabled=true \
+  --set 'ingress.hosts[0].host=reddb.example.com' \
+  --set 'ingress.hosts[0].paths[0].path=/' \
+  --set 'ingress.hosts[0].paths[0].backend=grpc'
 
 # --- Cluster bootstrap contract (issue #1234) ---------------------------------
 # Symmetric cluster members are non-owners: they must never receive auth
@@ -95,9 +150,7 @@ assert_not_grep 'name: REDDB_PASSWORD' "${TMP}/cluster.yaml"
 assert_not_grep 'name: REDDB_BOOTSTRAP_MANIFEST' "${TMP}/cluster.yaml"
 
 # Chart-managed auth bootstrap stays fail-closed in cluster mode until the
-# runtime reserved-range owner path lands (PRD #1227): rendering must fail with
-# the authority-aware message rather than emit a member that boots into a
-# CrashLoopBackOff on the runtime fail-closed seam.
+# runtime reserved-range owner path lands (PRD #1227).
 assert_template_fails 'reserved global system range owner' \
   -f "${CHART}/ci/cluster-values.yaml" --set auth.enabled=true
 
@@ -110,6 +163,151 @@ helm template smoke "${CHART}" --namespace reddb-test \
   >"${TMP}/cluster-vault.yaml"
 assert_grep 'name: REDDB_CERTIFICATE' "${TMP}/cluster-vault.yaml"
 assert_not_grep 'name: REDDB_PASSWORD' "${TMP}/cluster-vault.yaml"
+
+# --- Structural YAML validation (Services, NetworkPolicy, Examples) -----------
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "${TMP}" "${CHART}" "${K8S_EXAMPLES}" <<'PY'
+import json
+import pathlib
+import sys
+
+try:
+    import yaml
+except ImportError:
+    print("PyYAML not installed; skipping structural YAML check (helm lint/template already passed)")
+    sys.exit(0)
+
+tmp_dir = pathlib.Path(sys.argv[1])
+chart_dir = pathlib.Path(sys.argv[2])
+examples_dir = pathlib.Path(sys.argv[3])
+
+# 1. Validate values.schema.json parses as valid JSON and Chart.yaml has Artifact Hub metadata
+schema = json.loads((chart_dir / "values.schema.json").read_text(encoding="utf-8"))
+assert schema.get("type") == "object", "values.schema.json root must be object"
+
+chart_meta = yaml.safe_load((chart_dir / "Chart.yaml").read_text(encoding="utf-8"))
+for key in ("apiVersion", "name", "version", "appVersion", "home", "sources", "keywords", "maintainers", "icon", "annotations"):
+    assert chart_meta.get(key), f"Chart.yaml missing required metadata field: {key}"
+assert chart_meta["annotations"].get("artifacthub.io/category") == "database", "Chart.yaml missing artifacthub.io/category"
+
+try:
+    import jsonschema
+    default_values = yaml.safe_load((chart_dir / "values.yaml").read_text(encoding="utf-8"))
+    jsonschema.validate(default_values, schema)
+except ImportError:
+    pass
+
+
+def check_k8s_docs(label: str, path: pathlib.Path, require_anti_affinity: bool = False, require_pdb: bool = False, require_supervisor_secret: bool = False, expect_kind: str | None = None):
+    raw = path.read_text(encoding="utf-8")
+    docs = [d for d in yaml.safe_load_all(raw) if d]
+    assert docs, f"{label}: rendered empty YAML"
+
+    client_services = []
+    headless_services = []
+    workloads = []
+    pdbs = []
+    netpols = []
+
+    for doc in docs:
+        kind = doc.get("kind")
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        spec = doc.get("spec", {}) or {}
+        if kind == "Service":
+            if spec.get("clusterIP") == "None":
+                headless_services.append((name, spec))
+            else:
+                client_services.append((name, spec))
+        elif kind in ("StatefulSet", "Deployment"):
+            workloads.append((kind, name, spec))
+        elif kind == "PodDisruptionBudget":
+            pdbs.append((name, spec))
+        elif kind == "NetworkPolicy":
+            netpols.append((name, spec))
+
+    assert client_services, f"{label}: expected at least one Client Service"
+    for name, spec in client_services:
+        assert spec.get("sessionAffinity") == "None", f"{label}: Client Service {name} must set sessionAffinity: None"
+        for p in spec.get("ports", []) or []:
+            pname = str(p.get("name", ""))
+            pnum = p.get("port")
+            assert pnum not in (55055, 55555) and "grpc" not in pname.lower(), (
+                f"{label}: Client Service {name} MUST NOT expose internal gRPC port ({pname}:{pnum})"
+            )
+
+    for name, spec in headless_services:
+        for p in spec.get("ports", []) or []:
+            pname = str(p.get("name", ""))
+            pnum = p.get("port")
+            assert "grpc" in pname.lower() or pnum in (55055, 55555), (
+                f"{label}: Private Headless Service {name} should expose internal gRPC/replication ports only (got {pname}:{pnum})"
+            )
+
+    assert workloads, f"{label}: expected at least one StatefulSet or Deployment"
+    if expect_kind:
+        assert any(k == expect_kind for k, _, _ in workloads), f"{label}: expected workload kind {expect_kind}"
+
+    for kind, name, spec in workloads:
+        pod_spec = spec.get("template", {}).get("spec", {}) or {}
+        if require_anti_affinity:
+            anti = (pod_spec.get("affinity") or {}).get("podAntiAffinity") or {}
+            req_terms = anti.get("requiredDuringSchedulingIgnoredDuringExecution") or []
+            assert req_terms, f"{label}: {kind}/{name} must configure requiredDuringSchedulingIgnoredDuringExecution podAntiAffinity"
+        containers = pod_spec.get("containers") or []
+        assert containers, f"{label}: {kind}/{name} has no containers"
+        main = containers[0]
+        readiness = main.get("readinessProbe") or {}
+        assert (readiness.get("httpGet") or {}).get("path") == "/health/ready", (
+            f"{label}: {kind}/{name} readinessProbe must use httpGet /health/ready"
+        )
+        if require_supervisor_secret:
+            env = main.get("env") or []
+            sup = [e for e in env if e.get("name") == "REDDB_SUPERVISOR_SHARED_SECRET"]
+            assert sup and "secretKeyRef" in (sup[0].get("valueFrom") or {}), (
+                f"{label}: {kind}/{name} must inject REDDB_SUPERVISOR_SHARED_SECRET via secretKeyRef"
+            )
+
+    if require_pdb:
+        assert pdbs, f"{label}: expected PodDisruptionBudget"
+
+    # Verify NetworkPolicy never mixes port 55055 with external/namespace ingress
+    for name, spec in netpols:
+        for rule in spec.get("ingress", []) or []:
+            ports = [p.get("port") for p in (rule.get("ports") or [])]
+            if 55055 in ports or 55555 in ports:
+                from_peers = rule.get("from") or []
+                assert from_peers, f"{label}: NetworkPolicy {name} gRPC rule must restrict `from`"
+                for peer in from_peers:
+                    assert "podSelector" in peer and "namespaceSelector" not in peer, (
+                        f"{label}: NetworkPolicy {name} gRPC rule must restrict strictly to podSelector (got {peer})"
+                    )
+
+
+# Validate all 4 rendered Helm topologies
+check_k8s_docs("helm:standalone", tmp_dir / "standalone.yaml")
+check_k8s_docs("helm:serverless", tmp_dir / "serverless.yaml")
+check_k8s_docs("helm:primary-replica", tmp_dir / "primary-replica.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
+check_k8s_docs("helm:cluster", tmp_dir / "cluster.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True)
+
+# Validate curated plain Kubernetes examples for all 4 modes + legacy reference
+check_k8s_docs("examples:standalone", examples_dir / "standalone" / "manifest.yaml", expect_kind="StatefulSet")
+check_k8s_docs("examples:serverless", examples_dir / "serverless" / "manifest.yaml", expect_kind="Deployment")
+check_k8s_docs("examples:primary-replica", examples_dir / "primary-replica" / "manifest.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True, expect_kind="StatefulSet")
+check_k8s_docs("examples:cluster", examples_dir / "cluster" / "manifest.yaml", require_anti_affinity=True, require_pdb=True, require_supervisor_secret=True, expect_kind="StatefulSet")
+check_k8s_docs("examples:reddb.yaml", examples_dir / "reddb.yaml", expect_kind="StatefulSet")
+
+for required_doc in (
+    examples_dir / "README.md",
+    examples_dir / "standalone" / "README.md",
+    examples_dir / "serverless" / "README.md",
+    examples_dir / "primary-replica" / "README.md",
+    examples_dir / "cluster" / "README.md",
+):
+    assert required_doc.is_file(), f"missing required Kubernetes example doc: {required_doc}"
+
+print("structural Kubernetes YAML, network-separation, anti-affinity, and example checks passed")
+PY
+fi
 
 # --- Compose cluster bootstrap contract (issue #1234) -------------------------
 # The Compose cluster example mirrors the Helm contract: symmetric members carry

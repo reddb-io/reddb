@@ -1,26 +1,54 @@
 apiVersion: v2
 name: reddb
 description: |
-  RedDB — unified multi-model database (tables, documents, graphs, vectors, key-value).
-  Supports standalone, serverless, primary/read-replica, and cluster topologies.
+  RedDB — unified multi-model database (tables, documents, graphs, vectors, key-value, queues, time-series).
+  Production Helm chart supporting standalone, serverless, primary/read-replica (1P+NR), and 3N+ RF=3 cluster topologies.
 type: application
-version: 0.3.0
+version: 0.4.0
 appVersion: "1.62.20"
 kubeVersion: ">=1.23.0-0"
-home: https://github.com/reddb-io/reddb
+home: https://reddb.io
+icon: https://raw.githubusercontent.com/reddb-io/reddb/main/vendor/ds/kits/base/src/marks/reddb-icon-color.svg
 sources:
   - https://github.com/reddb-io/reddb
 keywords:
   - database
   - multi-model
-  - vector
-  - graph
+  - sql
   - document
+  - graph
+  - vector
   - key-value
+  - timeseries
+  - queue
   - rust
+  - high-availability
+  - cluster
 maintainers:
   - name: RedDB.io
     url: https://github.com/reddb-io/reddb
 annotations:
   category: Database
   licenses: BUSL-1.1
+  artifacthub.io/category: database
+  artifacthub.io/license: BUSL-1.1
+  artifacthub.io/operator: "false"
+  artifacthub.io/prerelease: "false"
+  artifacthub.io/containsSecurityUpdates: "true"
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://docs.reddb.io
+    - name: Source
+      url: https://github.com/reddb-io/reddb
+    - name: Releases
+      url: https://github.com/reddb-io/reddb/releases
+  artifacthub.io/images: |
+    - name: reddb
+      image: ghcr.io/reddb-io/reddb:1.62.20
+  artifacthub.io/changes: |
+    - kind: security
+      description: Separate client Services (HTTP/RedWire/PGWire, sessionAffinity None) from private headless gRPC/replication Services.
+    - kind: security
+      description: Wire REDDB_SUPERVISOR_SHARED_SECRET via Kubernetes Secret and default-on NetworkPolicy isolating internal gRPC/replication strictly to cluster/replication pods.
+    - kind: added
+      description: Default required pod anti-affinity (1 pod per node), PodDisruptionBudget, /health/ready probes, optional PGWire port, and REDDB_MEMORY_BUDGET support.
