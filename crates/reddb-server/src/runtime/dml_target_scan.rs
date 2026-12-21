@@ -177,6 +177,7 @@ impl<'a> DmlTargetScan<'a> {
     /// callers can treat this the same way the inline DELETE path
     /// did.
     pub(super) fn find_target_ids(&self) -> RedDBResult<Vec<EntityId>> {
+        let ddl_epoch = self.runtime.ddl_epoch();
         let db = self.runtime.db();
         let store = db.store();
         let manager = store
@@ -259,7 +260,17 @@ impl<'a> DmlTargetScan<'a> {
                 ctx.manager
                     .real_writer_of_began_after(&ctx.snapshot, self.table)
             });
-        if !scan_required {
+        if scan_required {
+            if self.target.is_none() && can_retry {
+                if let (Some(ctx), Some(compiled)) = (snapshot.as_ref(), compiled_filter.as_ref()) {
+                    if let Some(id) =
+                        self.positive_delete_target(&manager, ctx, compiled, generation, ddl_epoch)?
+                    {
+                        return Ok(vec![id]);
+                    }
+                }
+            }
+        } else {
             if let Some(filter) = self.filter {
                 #[cfg(test)]
                 index_store.mutation_test_hook(
@@ -390,6 +401,107 @@ impl<'a> DmlTargetScan<'a> {
             Some(error) => Err(error),
             None => Ok(ids),
         }
+    }
+
+    /// DELETE holds the collection topology read guard. While another writer
+    /// publishes, the index can omit an old version, so it can never prove
+    /// absence. A single original row, still live and visible to this exact
+    /// statement, exhausts an equality on a declared unique primary key.
+    fn positive_delete_target(
+        &self,
+        manager: &crate::storage::SegmentManager,
+        ctx: &super::impl_core::SnapshotContext,
+        compiled: &query_exec::CompiledEntityFilter,
+        generation: u64,
+        ddl_epoch: u64,
+    ) -> RedDBResult<Option<EntityId>> {
+        let Some(Filter::Compare {
+            field: FieldRef::TableColumn { table, column },
+            op: CompareOp::Eq,
+            value: Value::Integer(key) | Value::BigInt(key),
+        }) = self.filter
+        else {
+            return Ok(None);
+        };
+        if (!table.is_empty() && table != self.table)
+            || self.limit.is_some()
+            || self.delete_exists.is_some()
+            || ctx.branch.is_some()
+            || ctx.serializable_reader.is_some()
+            || !ctx.own_xids.is_empty()
+            || (ctx.requires_index_fallback && !ctx.hidden_writers_only)
+            || self.runtime.current_xid().is_some()
+        {
+            return Ok(None);
+        }
+        let db = self.runtime.db();
+        let Some(contract) = db.collection_contract_arc(self.table) else {
+            return Ok(None);
+        };
+        if contract.origin != reddb_engine::catalog::ContractOrigin::Explicit
+            || contract.version != 1
+            || contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || contract.default_ttl_ms.is_some()
+            || !contract.table_def.as_ref().is_some_and(|def| {
+                def.primary_key.as_slice() == [column.as_str()]
+                    && def.columns.iter().any(|field| {
+                        field.name == *column
+                            && matches!(field.data_type, DataType::Integer | DataType::BigInt)
+                    })
+            })
+            || db.collection_has_timed_visibility(self.table)
+            || self.runtime.vcs_is_versioned(self.table)?
+        {
+            return Ok(None);
+        }
+
+        let indexes = self.runtime.index_store_ref();
+        let topology = indexes.hash.topology_generation();
+        let stable = || {
+            indexes.indexed_mutation_generation_for(self.table) == generation
+                && indexes.hash.topology_generation() == topology
+                && self.runtime.ddl_epoch() == ddl_epoch
+                && query_exec::runtime_indexes_queryable(self.table, indexes)
+                && !indexes.has_pending_insert_publications(self.table)
+        };
+        let Some(index) = indexes.find_hash_index_for_column(self.table, column) else {
+            return Ok(None);
+        };
+        if !index.unique
+            || !index.is_hash()
+            || index.name.strip_prefix("__pk_idx_") != Some(self.table)
+            || !stable()
+        {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        indexes.mutation_test_hook(
+            self.table,
+            super::index_store::MutationTestPhase::DmlIndexLookupStarted,
+        );
+        let candidates = indexes
+            .hash_lookup(self.table, &index.name, &key.to_le_bytes())
+            .map_err(RedDBError::Internal)?;
+        let [id] = &*candidates else {
+            return Ok(None);
+        };
+        let Some(entity) = manager.try_get(*id, usize::MAX)? else {
+            return Ok(None);
+        };
+        if !matches!(entity.kind, EntityKind::TableRow { .. })
+            || !matches!(entity.data.as_row().and_then(|row| row.get_field(column)),
+                Some(Value::Integer(actual) | Value::BigInt(actual)) if actual == key)
+            || entity.logical_id() != *id
+            || entity.xmax != 0
+            || entity.branch_version().is_some()
+            || !self.candidate_visible(Some(ctx), &entity)
+            || !self.matches_filter(&entity, Some(compiled))?
+            || !stable()
+        {
+            return Ok(None);
+        }
+        super::query_budget::charge(1)?;
+        Ok(Some(*id))
     }
 
     /// Accept positive evidence for one row of a primary-key equality. A peer
@@ -933,8 +1045,11 @@ fn entity_row_snapshot(entity: &crate::storage::UnifiedEntity) -> Option<Vec<(St
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime::index_store::MutationTestPhase;
     use crate::runtime::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
         rt.execute_query(sql)
@@ -955,6 +1070,199 @@ mod tests {
             Some(Value::UnsignedInteger(v)) => i64::try_from(*v).expect("fits i64"),
             other => panic!("expected i64 {field}, got {other:?} in {record:?}"),
         }
+    }
+
+    fn count_delete_visits(rt: &RedDBRuntime) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let visits = Arc::new(AtomicUsize::new(0));
+        let (lookups, scans) = (probes.clone(), visits.clone());
+        *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |table, phase| {
+            if table == "pk_probe" {
+                match phase {
+                    MutationTestPhase::DmlIndexLookupStarted => &lookups,
+                    MutationTestPhase::DmlTargetScanCandidate => &scans,
+                    _ => return,
+                }
+                .fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        (probes, visits)
+    }
+
+    #[test]
+    fn b125_disjoint_deletes_use_positive_pk_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("deletes.rdb"));
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).unwrap();
+            exec(&rt, "CREATE TABLE pk_probe (id INT PRIMARY KEY, v INT)");
+            let rows = (1..=1792)
+                .map(|i| format!("({i},{i})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            exec(&rt, &format!("INSERT INTO pk_probe (id,v) VALUES {rows}"));
+            let (probes, visits) = count_delete_visits(&rt);
+            // Pin the publication window without relying on scheduling. A
+            // single stable hit inside this window used to decode every row.
+            let peer = rt.index_store_ref().begin_indexed_mutation("pk_probe");
+            assert_eq!(
+                exec(&rt, "DELETE FROM pk_probe WHERE id = 1").affected_rows,
+                1
+            );
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            assert_eq!(visits.load(Ordering::Relaxed), 0);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for worker in 0..4 {
+                    let (rt, start) = (&rt, &start);
+                    scope.spawn(move || {
+                        crate::runtime::execution_context::set_current_connection_id(10 + worker);
+                        start.wait();
+                        for id in (2 + worker..=17).step_by(4) {
+                            let sql = format!("DELETE FROM pk_probe WHERE id = {id}");
+                            assert_eq!(exec(rt, &sql).affected_rows, 1);
+                        }
+                    });
+                }
+            });
+            drop(peer);
+            *rt.index_store_ref().mutation_hook.lock() = None;
+            rt.checkpoint().unwrap();
+            rt.graceful_shutdown(true).unwrap();
+        }
+        let rt = RedDBRuntime::with_options(options).unwrap();
+        let rows = exec(&rt, "SELECT id FROM pk_probe ORDER BY id")
+            .result
+            .records;
+        assert_eq!(rows.len(), 1792 - 17);
+        for (id, row) in (18..=1792).zip(rows.iter()) {
+            assert_eq!(i64_field(row, "id"), id);
+        }
+        rt.graceful_shutdown(true).unwrap();
+    }
+
+    #[test]
+    fn b125_miss_or_publication_change_scans_before_delete() {
+        let rt = Arc::new(RedDBRuntime::in_memory().unwrap());
+        exec(&rt, "CREATE TABLE pk_probe (id INT PRIMARY KEY, v INT)");
+        exec(
+            &rt,
+            "INSERT INTO pk_probe (id,v) VALUES (1,10),(3,30),(5,50)",
+        );
+        let _peer = rt.index_store_ref().begin_indexed_mutation("pk_probe");
+        let (probes, visits) = count_delete_visits(&rt);
+        assert_eq!(
+            exec(&rt, "DELETE FROM pk_probe WHERE id = 2").affected_rows,
+            0
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert!(visits.load(Ordering::Relaxed) > 0);
+        for (id, ddl) in [(1, false), (3, true)] {
+            let weak = Arc::downgrade(&rt);
+            let scans = visits.clone();
+            let lookups = probes.clone();
+            visits.store(0, Ordering::Relaxed);
+            probes.store(0, Ordering::Relaxed);
+            *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |table, phase| {
+                if table != "pk_probe" {
+                    return;
+                }
+                if phase == MutationTestPhase::DmlIndexLookupStarted {
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                    let rt = weak.upgrade().unwrap();
+                    if ddl {
+                        rt.invalidate_plan_cache();
+                    } else {
+                        drop(rt.index_store_ref().begin_indexed_mutation(table));
+                    }
+                } else if phase == MutationTestPhase::DmlTargetScanCandidate {
+                    scans.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+            let result = exec(&rt, &format!("DELETE FROM pk_probe WHERE id = {id}"));
+            assert_eq!(result.affected_rows, 1);
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            assert!(visits.load(Ordering::Relaxed) > 0);
+        }
+    }
+
+    #[test]
+    fn b125_reused_key_and_invisible_insert_preserve_delete_snapshot() {
+        use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
+        let rt = RedDBRuntime::in_memory().unwrap();
+        exec(&rt, "CREATE TABLE pk_probe (id INT PRIMARY KEY, v INT)");
+        exec(&rt, "INSERT INTO pk_probe (id,v) VALUES (1,10),(3,30)");
+        let sql = "DELETE FROM pk_probe WHERE id = 1";
+        let reddb_rql::ast::QueryExpr::Delete(query) = reddb_rql::parse(sql).unwrap().query else {
+            panic!("DELETE")
+        };
+        let filter = reddb_rql::sql_lowering::effective_delete_filter(&query).unwrap();
+        let targets = || {
+            let topology = rt.index_store_ref().collection_topology_lock("pk_probe");
+            let _held = topology.read();
+            super::DmlTargetScan::new(&rt, "pk_probe", Some(&filter), None)
+                .find_target_ids()
+                .unwrap()
+        };
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).unwrap();
+        let original = {
+            let _guards = frame.install(&rt);
+            targets()
+        };
+        assert_eq!(original.len(), 1);
+        exec(&rt, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(
+            i64_field(
+                &exec(&rt, "SELECT v FROM pk_probe WHERE id = 1")
+                    .result
+                    .records[0],
+                "v"
+            ),
+            10
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                crate::runtime::execution_context::set_current_connection_id(22);
+                assert_eq!(exec(&rt, sql).affected_rows, 1);
+                exec(&rt, "INSERT INTO pk_probe (id,v) VALUES (1,100),(2,200)");
+            });
+        });
+        let (probes, visits) = count_delete_visits(&rt);
+        let rr = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).unwrap();
+        {
+            let _guards = rr.install(&rt);
+            assert_eq!(targets(), original);
+        }
+        assert_eq!(
+            exec(&rt, "DELETE FROM pk_probe WHERE id = 2").affected_rows,
+            0
+        );
+        assert_eq!(
+            exec(&rt, "DELETE FROM pk_probe WHERE id = 3").affected_rows,
+            1
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 0);
+        assert!(visits.load(Ordering::Relaxed) > 0);
+        exec(&rt, "ROLLBACK");
+        // The older autocommit frame is eligible to probe, but the current
+        // index cannot substitute a new incarnation for its old target.
+        {
+            let _peer = rt.index_store_ref().begin_indexed_mutation("pk_probe");
+            let _guards = frame.install(&rt);
+            visits.store(0, Ordering::Relaxed);
+            assert_eq!(targets(), original);
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            assert!(visits.load(Ordering::Relaxed) > 0);
+        }
+        let rows = exec(&rt, "SELECT v FROM pk_probe ORDER BY id")
+            .result
+            .records;
+        assert_eq!(
+            rows.iter()
+                .map(|row| i64_field(row, "v"))
+                .collect::<Vec<_>>(),
+            [100, 200, 30]
+        );
     }
 
     #[test]
