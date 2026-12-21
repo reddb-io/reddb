@@ -157,7 +157,13 @@ impl RedwireWaitProbe {
             let store = runtime.inner.db.snapshot().store();
             ensure_queue_exists(store.as_ref(), &self.queue)?;
             let config = load_queue_config(store.as_ref(), &self.queue);
-            resolve_read_group(store.as_ref(), &self.queue, group, &self.consumer, &config)
+            runtime.cached_resolve_read_group(
+                store.as_ref(),
+                &self.queue,
+                group,
+                &self.consumer,
+                &config,
+            )
         })
     }
 
@@ -1414,7 +1420,7 @@ impl RedDBRuntime {
             .snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        remove_queue_metadata(store.as_ref(), &query.name);
+        let deleted_meta_ids = remove_queue_metadata(store.as_ref(), &query.name);
         self.queue_hot_index().invalidate_queue(&query.name);
         self.invalidate_result_cache();
         self.inner
@@ -1428,6 +1434,15 @@ impl RedDBRuntime {
                 collection: query.name.clone(),
             },
         );
+        drop(_publication);
+        if self.primary_replication().is_some() && !deleted_meta_ids.is_empty() {
+            self.cdc_emit_batch_no_cache_invalidate(
+                crate::replication::cdc::ChangeOperation::Delete,
+                QUEUE_META_COLLECTION,
+                &deleted_meta_ids,
+                "queue_meta",
+            )?;
+        }
 
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
@@ -1499,7 +1514,13 @@ impl RedDBRuntime {
                     return Ok(WORK_DEFAULT_GROUP.to_string());
                 }
                 if !queue_group_exists(store, queue, WORK_DEFAULT_GROUP)? {
-                    save_queue_group(store, queue, WORK_DEFAULT_GROUP)?;
+                    let group_id = save_queue_group(store, queue, WORK_DEFAULT_GROUP)?;
+                    self.cdc_emit(
+                        crate::replication::cdc::ChangeOperation::Insert,
+                        QUEUE_META_COLLECTION,
+                        group_id.raw(),
+                        "queue_meta",
+                    )?;
                 }
                 if eligible {
                     self.queue_hot_index()
@@ -1513,7 +1534,13 @@ impl RedDBRuntime {
                     return Ok(fanout_group);
                 }
                 if !queue_group_exists(store, queue, &fanout_group)? {
-                    save_queue_group(store, queue, &fanout_group)?;
+                    let group_id = save_queue_group(store, queue, &fanout_group)?;
+                    self.cdc_emit(
+                        crate::replication::cdc::ChangeOperation::Insert,
+                        QUEUE_META_COLLECTION,
+                        group_id.raw(),
+                        "queue_meta",
+                    )?;
                 }
                 if eligible {
                     self.queue_hot_index()
@@ -2153,7 +2180,13 @@ impl RedDBRuntime {
                         "create",
                     ));
                 }
-                save_queue_group(store.as_ref(), queue, group)?;
+                let group_id = save_queue_group(store.as_ref(), queue, group)?;
+                self.cdc_emit(
+                    crate::replication::cdc::ChangeOperation::Insert,
+                    QUEUE_META_COLLECTION,
+                    group_id.raw(),
+                    "queue_meta",
+                )?;
                 if self.queue_hot_eligible(store.as_ref(), queue) {
                     self.queue_hot_index().record_known_group(queue, group);
                 }
@@ -2179,6 +2212,12 @@ impl RedDBRuntime {
                         queue,
                         config.mode.as_str()
                     )));
+                }
+                if self.current_xid().is_some() {
+                    return Err(RedDBError::InvalidOperation(
+                        "QUEUE GROUP SEEK is autocommit-only: explicit BEGIN/ROLLBACK transactions are not supported for FANOUT consumer-group progress"
+                            .to_string(),
+                    ));
                 }
                 self.cached_require_queue_group(store.as_ref(), queue, group)?;
                 let ps = PrimaryQueueStore::new(self.clone());
@@ -2476,6 +2515,13 @@ impl RedDBRuntime {
             } => {
                 let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
+                let ack_config = self.cached_queue_config(store.as_ref(), queue);
+                if ack_config.mode == QueueMode::Fanout && self.current_xid().is_some() {
+                    return Err(RedDBError::InvalidOperation(
+                        "QUEUE ACK on FANOUT queues is autocommit-only: explicit BEGIN/ROLLBACK transactions are not supported for FANOUT consumer-group progress"
+                            .to_string(),
+                    ));
+                }
                 if self.queue_hot_eligible(store.as_ref(), queue) {
                     if let Some(did) = delivery_id.as_deref() {
                         if super::queue_striped_volatile::QueueVolatileRegistry::parse_delivery_id(
@@ -2615,6 +2661,14 @@ impl RedDBRuntime {
                 }
                 let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
+                let config = self.cached_queue_config(store.as_ref(), queue);
+                let fanout = config.mode == crate::storage::queue::QueueMode::Fanout;
+                if fanout && self.current_xid().is_some() {
+                    return Err(RedDBError::InvalidOperation(
+                        "QUEUE ACK BATCH on FANOUT queues is autocommit-only: explicit BEGIN/ROLLBACK transactions are not supported for FANOUT consumer-group progress"
+                            .to_string(),
+                    ));
+                }
                 self.cached_require_queue_group(store.as_ref(), queue, group)?;
                 let mut parsed_ids = Vec::with_capacity(message_ids.len());
                 for message_id in message_ids {
@@ -2622,8 +2676,6 @@ impl RedDBRuntime {
                         resolve_ack_nack_handle(store.as_ref(), queue, group, message_id, None)?;
                     parsed_ids.push(message.raw());
                 }
-                let config = self.cached_queue_config(store.as_ref(), queue);
-                let fanout = config.mode == crate::storage::queue::QueueMode::Fanout;
                 let ps = PrimaryQueueStore::new(self.clone());
                 if config.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
                     && self.queue_hot_eligible(store.as_ref(), queue)
@@ -3445,7 +3497,7 @@ impl RedDBRuntime {
         // Attribute the delivery to the WORK default consumer group (the same
         // group an unqualified `QUEUE READ` uses), so the pending locks the
         // lifecycle records resolve for a later ACK/NACK by delivery id.
-        let group = resolve_read_group(store.as_ref(), queue, None, "", &config)?;
+        let group = self.cached_resolve_read_group(store.as_ref(), queue, None, "", &config)?;
         let count = query.claim_limit.unwrap_or(0) as usize;
         let (lifecycle, _ps, txn) = runtime_lifecycle(self, queue);
         let delivered = lifecycle
@@ -3599,10 +3651,12 @@ fn save_queue_config(
                 let _ = super::vcs_queue::delete_metadata(store, id);
             }
         }
-        None => remove_meta_rows(store, |row| {
-            row_text(row, "kind").as_deref() == Some("queue_config")
-                && row_text(row, "queue").as_deref() == Some(queue)
-        }),
+        None => {
+            let _ = remove_meta_rows(store, |row| {
+                row_text(row, "kind").as_deref() == Some("queue_config")
+                    && row_text(row, "queue").as_deref() == Some(queue)
+            });
+        }
     }
 
     let mut fields = HashMap::new();
@@ -3667,19 +3721,25 @@ fn save_queue_config(
 impl RedDBRuntime {
     pub(crate) fn sync_replicated_queue_meta(&self, entity_id: u64) {
         let store = self.inner.db.snapshot().store();
+        let _ = super::queue_storage_index::prepare_meta(self);
         let Some(entity) = store.get(QUEUE_META_COLLECTION, EntityId::new(entity_id)) else {
+            self.queue_hot_index().invalidate_all();
             return;
         };
         let EntityData::Row(row) = &entity.data else {
             return;
         };
+        if let Some(queue) = row_text(row, "queue") {
+            self.queue_hot_index().invalidate_queue(&queue);
+        } else {
+            self.queue_hot_index().invalidate_all();
+        }
         if row_text(row, "kind").as_deref() != Some("queue_config") {
             return;
         }
         let Some(queue) = row_text(row, "queue") else {
             return;
         };
-        self.queue_hot_index().invalidate_queue(&queue);
         let priority = row_bool(row, "priority").unwrap_or(false);
         let ttl_ms = row_u64(row, "ttl_ms");
         let _ = store.get_or_create_collection(&queue);
@@ -3718,10 +3778,10 @@ impl RedDBRuntime {
     }
 }
 
-fn remove_queue_metadata(store: &UnifiedStore, queue: &str) {
+fn remove_queue_metadata(store: &UnifiedStore, queue: &str) -> Vec<EntityId> {
     remove_meta_rows(store, |row| {
         row_text(row, "queue").as_deref() == Some(queue)
-    });
+    })
 }
 
 fn queue_group_exists(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResult<bool> {
@@ -3760,14 +3820,14 @@ pub(super) fn resolve_read_group(
     match config.mode {
         QueueMode::Work => {
             if !queue_group_exists(store, queue, WORK_DEFAULT_GROUP)? {
-                save_queue_group(store, queue, WORK_DEFAULT_GROUP)?;
+                let _ = save_queue_group(store, queue, WORK_DEFAULT_GROUP)?;
             }
             Ok(WORK_DEFAULT_GROUP.to_string())
         }
         QueueMode::Fanout => {
             let fanout_group = format!("{FANOUT_GROUP_PREFIX}{consumer}");
             if !queue_group_exists(store, queue, &fanout_group)? {
-                save_queue_group(store, queue, &fanout_group)?;
+                let _ = save_queue_group(store, queue, &fanout_group)?;
             }
             Ok(fanout_group)
         }
@@ -3818,7 +3878,7 @@ fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<Queue
     Ok(groups)
 }
 
-fn save_queue_group(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResult<()> {
+fn save_queue_group(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResult<EntityId> {
     let mut fields = HashMap::new();
     fields.insert("kind".to_string(), Value::text("queue_group".to_string()));
     fields.insert("queue".to_string(), Value::text(queue.to_string()));
@@ -3827,7 +3887,7 @@ fn save_queue_group(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResu
         "created_at_ns".to_string(),
         Value::UnsignedInteger(now_ns()),
     );
-    insert_meta_row(store, fields).map(|_| ())
+    insert_meta_row(store, fields)
 }
 
 pub(super) fn load_pending_entries(
@@ -4804,17 +4864,24 @@ pub(super) fn insert_meta_row(
     Ok(store.insert_auto(QUEUE_META_COLLECTION, entity)?)
 }
 
-pub(super) fn remove_meta_rows(store: &UnifiedStore, predicate: impl Fn(&RowData) -> bool + Sync) {
+pub(super) fn remove_meta_rows(
+    store: &UnifiedStore,
+    predicate: impl Fn(&RowData) -> bool + Sync,
+) -> Vec<EntityId> {
     let rows = match super::vcs_queue::metadata_rows(store, predicate) {
         Ok(rows) => rows,
         Err(error) => {
             super::vcs_queue::record_error(error);
-            return;
+            return Vec::new();
         }
     };
+    let mut deleted = Vec::with_capacity(rows.len());
     for (id, _) in rows {
-        let _ = super::vcs_queue::delete_metadata(store, id);
+        if super::vcs_queue::delete_metadata(store, id).is_ok() {
+            deleted.push(id);
+        }
     }
+    deleted
 }
 
 pub(super) fn reclaim_expired_queue_dedup(

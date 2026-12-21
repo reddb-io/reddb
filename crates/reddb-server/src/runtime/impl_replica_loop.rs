@@ -418,6 +418,31 @@ fn is_plain_dml_change(change: &ChangeRecord) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn finalize_replicated_queue_meta_delete(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    entity_id: u64,
+    entity_kind: &str,
+    operation: ChangeOperation,
+) {
+    if operation == ChangeOperation::Delete
+        && (collection == "red.queue.meta" || entity_kind == "queue_meta")
+    {
+        // `red.queue.meta` is non-MVCC internal queue metadata whose readers
+        // expect hard deletes matching Primary `publish_rows`/`delete_metadata`,
+        // whereas `LogicalChangeApplier` stamps soft `xmax` tombstones on
+        // `EntityKind::TableRow` deletes.
+        let _ = runtime
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .delete("red.queue.meta", EntityId::new(entity_id));
+        runtime.queue_hot_index().invalidate_all();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
     if change.operation == ChangeOperation::Transaction {
         if let Some(encoded) = change.refresh_records.as_ref() {
@@ -429,12 +454,26 @@ fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecor
                         &member.entity_kind,
                         member.operation,
                     );
+                    finalize_replicated_queue_meta_delete(
+                        runtime,
+                        &member.collection,
+                        member.entity_id,
+                        &member.entity_kind,
+                        member.operation,
+                    );
                 }
             }
         }
         return;
     }
     runtime.sync_replicated_aux_state(
+        &change.collection,
+        change.entity_id,
+        &change.entity_kind,
+        change.operation,
+    );
+    finalize_replicated_queue_meta_delete(
+        runtime,
         &change.collection,
         change.entity_id,
         &change.entity_kind,
@@ -4629,6 +4668,13 @@ impl RedDBRuntime {
                                 ) {
                                     Ok(crate::replication::logical::ApplyOutcome::Applied) => {
                                         self.sync_replicated_aux_state(
+                                            &change.collection,
+                                            change.entity_id,
+                                            &change.entity_kind,
+                                            change.operation,
+                                        );
+                                        finalize_replicated_queue_meta_delete(
+                                            self,
                                             &change.collection,
                                             change.entity_id,
                                             &change.entity_kind,

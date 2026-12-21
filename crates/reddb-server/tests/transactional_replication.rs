@@ -724,3 +724,570 @@ fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
         .expect("post-reopen kv put");
     assert!(reopened.primary_logical_head_lsn() > head_before_drop);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_reopen() {
+    use reddb_server::auth::{AuthConfig, AuthStore};
+    use reddb_server::grpc::RedDBGrpcServer;
+    use reddb_server::storage::profile::StorageDeployPreset;
+    use reddb_server::GrpcServerOptions;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn spawn_grpc(runtime: RedDBRuntime) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test primary");
+        let port = listener.local_addr().expect("bound primary addr").port();
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: false,
+            ..AuthConfig::default()
+        }));
+        let server = RedDBGrpcServer::with_options(
+            runtime,
+            GrpcServerOptions {
+                bind_addr: format!("127.0.0.1:{port}"),
+                tls: None,
+            },
+            auth,
+        );
+        let handle = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                return (format!("http://127.0.0.1:{port}"), handle);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("gRPC server did not listen on port {port}");
+    }
+
+    async fn wait_replica_lsn(replica: &RedDBRuntime, target_lsn: u64, label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let applied = match replica
+                .db()
+                .store()
+                .get_config("replication.last_applied_lsn")
+            {
+                Some(reddb_types::Value::UnsignedInteger(v)) => v,
+                Some(reddb_types::Value::Integer(v)) if v >= 0 => v as u64,
+                _ => 0,
+            };
+            if applied >= target_lsn {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: replica last_applied_lsn={applied} never reached target_lsn={target_lsn} (health={:?})",
+                replica.replica_apply_health()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn extract_payloads(res: &reddb_server::RuntimeQueryResult) -> Vec<String> {
+        res.result
+            .records
+            .iter()
+            .filter_map(|r| {
+                r.get("payload")
+                    .and_then(|v| v.as_text())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).expect("create verify dir");
+        for entry in std::fs::read_dir(src).expect("read dir") {
+            let entry = entry.expect("dir entry");
+            let ty = entry.file_type().expect("file type");
+            let target = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).expect("copy file");
+            }
+        }
+    }
+
+    // Cover BOTH groups created after follower connects AND pre-seeded groups
+    // created before follower connects, across BOTH DURABLE and VOLATILE FANOUT.
+    for (lease_mode, is_volatile, preseed_groups) in [
+        ("DURABLE", false, false),
+        ("VOLATILE", true, false),
+        ("VOLATILE", true, true),
+    ] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let primary_dir = directory.path().join("primary");
+        let replica_dir = directory.path().join("replica");
+        std::fs::create_dir_all(&primary_dir).expect("create primary dir");
+        std::fs::create_dir_all(&replica_dir).expect("create replica dir");
+        let primary_path = primary_dir.join("primary.rdb");
+        let replica_path = replica_dir.join("replica.rdb");
+
+        let primary_opts = RedDBOptions::persistent(&primary_path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+            .expect("primary profile")
+            .with_replication(ReplicationConfig::primary().with_term(1));
+        let replica_base_opts = RedDBOptions::persistent(&replica_path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+            .expect("replica profile");
+
+        let primary = tokio::task::spawn_blocking(move || {
+            RedDBRuntime::with_options(primary_opts).expect("open primary")
+        })
+        .await
+        .expect("join open primary");
+
+        let (endpoint, service) = spawn_grpc(primary.clone()).await;
+        let mut replica_cfg = ReplicationConfig::replica(endpoint).with_term(1);
+        replica_cfg.poll_interval_ms = 20;
+        let replica_opts = replica_base_opts.clone().with_replication(replica_cfg);
+
+        // Seed beacon table + FANOUT queue before follower connects.
+        let p_seed = primary.clone();
+        let seed_lsn = tokio::task::spawn_blocking(move || {
+            p_seed
+                .execute_query("CREATE TABLE beacon (id INT PRIMARY KEY)")
+                .expect("create beacon");
+            p_seed
+                .execute_query(&format!(
+                    "CREATE QUEUE events FANOUT LEASE_DURABILITY {lease_mode}"
+                ))
+                .expect("create fanout queue");
+            if preseed_groups {
+                p_seed
+                    .execute_query("QUEUE GROUP CREATE events grp")
+                    .expect("preseed grp");
+                p_seed
+                    .execute_query("QUEUE GROUP CREATE events untouched")
+                    .expect("preseed untouched");
+            }
+            p_seed
+                .execute_query("INSERT INTO beacon (id) VALUES (1)")
+                .expect("seed beacon");
+            p_seed.primary_logical_head_lsn()
+        })
+        .await
+        .expect("join seed");
+
+        let replica = tokio::task::spawn_blocking(move || {
+            RedDBRuntime::with_options(replica_opts).expect("open replica")
+        })
+        .await
+        .expect("join open replica");
+        wait_replica_lsn(&replica, seed_lsn, &format!("{lease_mode}:seed")).await;
+
+        // 1. GROUP CREATE for both `grp` and `untouched` must advance logical head & reach replica.
+        let p_ops = primary.clone();
+        let (mid_p0, mid_p1, after_ack_lsn) = tokio::task::spawn_blocking(move || {
+            if !preseed_groups {
+                let lsn_before_groups = p_ops.primary_logical_head_lsn();
+                p_ops
+                    .execute_query("QUEUE GROUP CREATE events grp")
+                    .expect("create grp");
+                let lsn_after_grp = p_ops.primary_logical_head_lsn();
+                assert!(
+                    lsn_after_grp > lsn_before_groups,
+                    "{lease_mode}: GROUP CREATE grp must advance primary logical head"
+                );
+                p_ops
+                    .execute_query("QUEUE GROUP CREATE events untouched")
+                    .expect("create untouched");
+                let lsn_after_untouched = p_ops.primary_logical_head_lsn();
+                assert!(
+                    lsn_after_untouched > lsn_after_grp,
+                    "{lease_mode}: GROUP CREATE untouched must advance primary logical head"
+                );
+            }
+
+            for payload in ["p0", "p1", "p2", "p3"] {
+                p_ops
+                    .execute_query(&format!("QUEUE PUSH events '{payload}'"))
+                    .expect("push msg");
+            }
+
+            let lsn_before_read = p_ops.primary_logical_head_lsn();
+            let read_res = p_ops
+                .execute_query("QUEUE READ events GROUP grp CONSUMER alice COUNT 2")
+                .expect("read p0,p1");
+            assert_eq!(extract_payloads(&read_res), vec!["p0", "p1"]);
+            let lsn_after_read = p_ops.primary_logical_head_lsn();
+            if is_volatile {
+                assert_eq!(
+                    lsn_after_read, lsn_before_read,
+                    "VOLATILE FANOUT READ must remain RAM-only and not emit red.queue.meta WAL"
+                );
+            } else {
+                assert!(
+                    lsn_after_read > lsn_before_read,
+                    "DURABLE FANOUT READ must replicate queue_pending_lc to primary outbox"
+                );
+            }
+
+            let mid_p0 = read_res.result.records[0]
+                .get("message_id")
+                .and_then(|v| v.as_text())
+                .expect("p0 id")
+                .to_string();
+            let mid_p1 = read_res.result.records[1]
+                .get("message_id")
+                .and_then(|v| v.as_text())
+                .expect("p1 id")
+                .to_string();
+
+            // Out-of-order hole: ACK ONLY `p1` (leaving `p0` unacked!).
+            let lsn_before_ack = p_ops.primary_logical_head_lsn();
+            p_ops
+                .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"))
+                .expect("ack p1 out-of-order");
+            let lsn_after_ack = p_ops.primary_logical_head_lsn();
+            assert!(
+                lsn_after_ack > lsn_before_ack,
+                "{lease_mode}: FANOUT out-of-order ACK must advance primary logical head"
+            );
+
+            // Witness write to confirm full barrier.
+            p_ops
+                .execute_query("INSERT INTO beacon (id) VALUES (2)")
+                .expect("witness write");
+            (mid_p0, mid_p1, p_ops.primary_logical_head_lsn())
+        })
+        .await
+        .expect("join primary ops");
+
+        wait_replica_lsn(&replica, after_ack_lsn, &format!("{lease_mode}:after_ack")).await;
+
+        // Live follower MUST know BOTH groups (zero NotFound!) and match pending count.
+        let r_check = replica.clone();
+        let mid_p0_chk = mid_p0.clone();
+        let mid_p1_chk = mid_p1.clone();
+        tokio::task::spawn_blocking(move || {
+            let pending_grp = r_check
+                .execute_query("QUEUE PENDING events GROUP grp")
+                .expect("replica must know group 'grp' without NotFound");
+            let pending_untouched = r_check
+                .execute_query("QUEUE PENDING events GROUP untouched")
+                .expect("replica must know group 'untouched' without NotFound");
+            assert!(pending_untouched.result.records.is_empty());
+            if !is_volatile {
+                let pending_ids: Vec<String> = pending_grp
+                    .result
+                    .records
+                    .iter()
+                    .filter_map(|r| {
+                        r.get("message_id")
+                            .and_then(|v| v.as_text())
+                            .map(str::to_string)
+                    })
+                    .collect();
+                assert_eq!(
+                    pending_ids,
+                    vec![mid_p0_chk],
+                    "DURABLE replica must have only p0 pending after p1 ACK (not {mid_p1_chk})"
+                );
+            }
+            r_check.flush().expect("checkpoint replica");
+        })
+        .await
+        .expect("join replica live check");
+
+        let p_flush = primary.clone();
+        tokio::task::spawn_blocking(move || {
+            p_flush.flush().expect("checkpoint primary");
+        })
+        .await
+        .expect("join primary flush");
+
+        // Clean shutdown + independent cold reopen of BOTH .rdb files on isolated
+        // copies (so destructive DURABLE `QUEUE READ` verification never mutates
+        // the live 1P+1R files before Phase 2).
+        service.abort();
+        drop(replica);
+        drop(primary);
+
+        let verify_p1_primary = directory.path().join("verify_p1_primary");
+        let verify_p1_replica = directory.path().join("verify_p1_replica");
+        copy_dir_all(&primary_dir, &verify_p1_primary);
+        copy_dir_all(&replica_dir, &verify_p1_replica);
+        let p_path = verify_p1_primary.join("primary.rdb");
+        let r_path = verify_p1_replica.join("replica.rdb");
+        let expected_grp: Vec<&str> = if is_volatile {
+            vec!["p0", "p2", "p3"]
+        } else {
+            vec!["p2", "p3"]
+        };
+        let expected_grp_owned: Vec<String> =
+            expected_grp.into_iter().map(str::to_string).collect();
+        tokio::task::spawn_blocking(move || {
+            for (role, path) in [("primary", &p_path), ("replica", &r_path)] {
+                let reopened = RedDBRuntime::with_options(
+                    RedDBOptions::persistent(path)
+                        .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+                        .expect("reopen profile"),
+                )
+                .expect("cold reopen");
+                let grp_read = reopened
+                    .execute_query("QUEUE READ events GROUP grp CONSUMER verifier COUNT 10")
+                    .unwrap_or_else(|e| panic!("{lease_mode} {role} cold grp read failed: {e}"));
+                assert_eq!(
+                    extract_payloads(&grp_read),
+                    expected_grp_owned,
+                    "{lease_mode} {role} cold reopen grp payloads mismatch"
+                );
+                let untouched_read = reopened
+                    .execute_query("QUEUE READ events GROUP untouched CONSUMER verifier COUNT 10")
+                    .unwrap_or_else(|e| {
+                        panic!("{lease_mode} {role} cold untouched read failed: {e}")
+                    });
+                assert_eq!(
+                    extract_payloads(&untouched_read),
+                    vec!["p0", "p1", "p2", "p3"],
+                    "{lease_mode} {role} cold reopen untouched group must stay independent"
+                );
+            }
+        })
+        .await
+        .expect("join cold reopen parity check");
+
+        // Phase 2: Reopen as 1P+1R again, close the hole (ACK p0) + GROUP SEEK TO EARLIEST,
+        // and verify replica stays 100% in parity after a second cold reopen.
+        let p_path2 = primary_path.clone();
+        let r_path2 = replica_path.clone();
+        let primary2 = tokio::task::spawn_blocking(move || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&p_path2)
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+                    .expect("primary2 profile")
+                    .with_replication(ReplicationConfig::primary().with_term(1)),
+            )
+            .expect("reopen primary2")
+        })
+        .await
+        .expect("join primary2");
+        let (endpoint2, svc2) = spawn_grpc(primary2.clone()).await;
+        let mut replica2_cfg = ReplicationConfig::replica(endpoint2).with_term(1);
+        replica2_cfg.poll_interval_ms = 20;
+        let replica2 = tokio::task::spawn_blocking(move || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&r_path2)
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+                    .expect("replica2 profile")
+                    .with_replication(replica2_cfg),
+            )
+            .expect("reopen replica2")
+        })
+        .await
+        .expect("join replica2");
+
+        let p2_ops = primary2.clone();
+        let mid_p0_close = mid_p0.clone();
+        let seek_lsn = tokio::task::spawn_blocking(move || {
+            // Close the out-of-order hole (`ACK p0`) before seeking to earliest.
+            if is_volatile {
+                let rr = p2_ops
+                    .execute_query("QUEUE READ events GROUP grp CONSUMER alice2 COUNT 1")
+                    .expect("re-read p0");
+                assert_eq!(extract_payloads(&rr), vec!["p0"]);
+            }
+            let before_close = p2_ops.primary_logical_head_lsn();
+            p2_ops
+                .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p0_close}'"))
+                .expect("ack p0 to close hole");
+            assert!(
+                p2_ops.primary_logical_head_lsn() > before_close,
+                "{lease_mode}: closing out-of-order hole must advance primary logical head"
+            );
+
+            let before_seek = p2_ops.primary_logical_head_lsn();
+            p2_ops
+                .execute_query("QUEUE GROUP SEEK events grp TO EARLIEST")
+                .expect("seek grp to earliest");
+            let after_seek = p2_ops.primary_logical_head_lsn();
+            assert!(
+                after_seek > before_seek,
+                "{lease_mode}: GROUP SEEK must advance primary logical head"
+            );
+            p2_ops
+                .execute_query("INSERT INTO beacon (id) VALUES (3)")
+                .expect("witness 3");
+            p2_ops.flush().expect("flush p2");
+            p2_ops.primary_logical_head_lsn()
+        })
+        .await
+        .expect("join p2 seek");
+
+        wait_replica_lsn(&replica2, seek_lsn, &format!("{lease_mode}:after_seek")).await;
+        let r2_flush = replica2.clone();
+        tokio::task::spawn_blocking(move || {
+            r2_flush.flush().expect("flush r2");
+        })
+        .await
+        .expect("join r2 flush");
+
+        svc2.abort();
+        drop(replica2);
+        drop(primary2);
+
+        let p_path3 = primary_path.clone();
+        let r_path3 = replica_path.clone();
+        tokio::task::spawn_blocking(move || {
+            for (role, path) in [("primary", &p_path3), ("replica", &r_path3)] {
+                let reopened = RedDBRuntime::with_options(
+                    RedDBOptions::persistent(path)
+                        .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+                        .expect("reopen profile 3"),
+                )
+                .expect("cold reopen 3");
+                let grp_read = reopened
+                    .execute_query("QUEUE READ events GROUP grp CONSUMER verifier2 COUNT 10")
+                    .expect("post-seek grp read");
+                assert_eq!(
+                    extract_payloads(&grp_read),
+                    vec!["p0", "p1", "p2", "p3"],
+                    "{lease_mode} {role} post-seek cold reopen must deliver all 4 messages"
+                );
+            }
+        })
+        .await
+        .expect("join post-seek cold reopen");
+    }
+}
+
+#[test]
+fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta() {
+    use reddb_server::storage::profile::StorageDeployPreset;
+
+    for (lease_mode, is_volatile) in [("DURABLE", false), ("VOLATILE", true)] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("primary_b86c.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+            .expect("profile")
+            .with_replication(ReplicationConfig::primary().with_term(1));
+        let primary = RedDBRuntime::with_options(opts.clone()).expect("open primary");
+
+        primary
+            .execute_query(&format!(
+                "CREATE QUEUE events FANOUT LEASE_DURABILITY {lease_mode}"
+            ))
+            .expect("create fanout queue");
+        primary
+            .execute_query("QUEUE GROUP CREATE events grp")
+            .expect("create grp");
+        for payload in ["p0", "p1", "p2"] {
+            primary
+                .execute_query(&format!("QUEUE PUSH events '{payload}'"))
+                .expect("push");
+        }
+        let read_res = primary
+            .execute_query("QUEUE READ events GROUP grp CONSUMER alice COUNT 2")
+            .expect("read p0,p1");
+        let mid_p1 = read_res.result.records[1]
+            .get("message_id")
+            .and_then(|v| v.as_text())
+            .expect("p1 id")
+            .to_string();
+
+        let lsn_before_txn = primary.primary_logical_head_lsn();
+        set_current_connection_id(9860 + u64::from(is_volatile));
+        primary.execute_query("BEGIN").expect("begin");
+
+        let ack_err = primary
+            .execute_query(&format!("QUEUE ACK events GROUP grp '{mid_p1}'"))
+            .expect_err("FANOUT QUEUE ACK inside BEGIN must fail closed");
+        assert!(
+            ack_err.to_string().contains("autocommit-only"),
+            "{lease_mode}: unexpected ACK error: {ack_err}"
+        );
+
+        let batch_err = primary
+            .execute_query(&format!("QUEUE ACK events BATCH GROUP grp ('{mid_p1}')"))
+            .expect_err("FANOUT QUEUE ACK BATCH inside BEGIN must fail closed");
+        assert!(
+            batch_err.to_string().contains("autocommit-only"),
+            "{lease_mode}: unexpected ACK BATCH error: {batch_err}"
+        );
+
+        let seek_err = primary
+            .execute_query("QUEUE GROUP SEEK events grp TO LATEST")
+            .expect_err("FANOUT QUEUE GROUP SEEK inside BEGIN must fail closed");
+        assert!(
+            seek_err.to_string().contains("autocommit-only"),
+            "{lease_mode}: unexpected GROUP SEEK error: {seek_err}"
+        );
+
+        primary.execute_query("ROLLBACK").expect("rollback");
+        clear_current_connection_id();
+
+        assert_eq!(
+            primary.primary_logical_head_lsn(),
+            lsn_before_txn,
+            "{lease_mode}: rejected FANOUT txn ops must not advance primary logical head"
+        );
+
+        // Verify ZERO `queue_acked_lc` or `queue_group_offset_lc` rows leaked into `red.queue.meta`.
+        let mut leaked_rows = 0usize;
+        if let Some(manager) = primary.db().store().get_collection("red.queue.meta") {
+            let _ = manager.try_for_each_entity(
+                usize::MAX,
+                &mut |entity: &reddb_server::storage::UnifiedEntity| {
+                    if let reddb_server::storage::EntityData::Row(row) = &entity.data {
+                        if matches!(
+                            row.get_field("kind").and_then(|v| v.as_text()),
+                            Some("queue_acked_lc" | "queue_group_offset_lc")
+                        ) {
+                            leaked_rows += 1;
+                        }
+                    }
+                    true
+                },
+            );
+        }
+        assert_eq!(
+            leaked_rows, 0,
+            "{lease_mode}: rejected FANOUT ACK/SEEK must leave zero queue_acked_lc/watermark rows"
+        );
+
+        // Clean flush + cold reopen must still preserve untouched pre-txn state.
+        primary.flush().expect("flush");
+        drop(primary);
+        let reopened = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaSmall.selection())
+                .expect("reopen profile"),
+        )
+        .expect("reopen");
+        if is_volatile {
+            let reread = reopened
+                .execute_query("QUEUE READ events GROUP grp CONSUMER verifier COUNT 10")
+                .expect("volatile cold read");
+            let payloads: Vec<String> = reread
+                .result
+                .records
+                .iter()
+                .filter_map(|r| {
+                    r.get("payload")
+                        .and_then(|v| v.as_text())
+                        .map(str::to_string)
+                })
+                .collect();
+            assert_eq!(payloads, vec!["p0", "p1", "p2"]);
+        } else {
+            let pending = reopened
+                .execute_query("QUEUE PENDING events GROUP grp")
+                .expect("durable cold pending");
+            assert_eq!(
+                pending.result.records.len(),
+                2,
+                "DURABLE cold reopen must retain both p0 and p1 pending after rejected txn ACK"
+            );
+        }
+    }
+}
