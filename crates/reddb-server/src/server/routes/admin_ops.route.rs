@@ -845,7 +845,10 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     }
 }
 
-fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+fn admin_cluster_range_backup(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
     let Some(coord) = server.runtime.cluster_coordinator() else {
         return Some(json_error(
             400,
@@ -879,7 +882,11 @@ fn admin_cluster_range_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> O
     let mode = body
         .get("mode")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or(if path_opt.is_some() { "file" } else { "erasure" });
+        .unwrap_or(if path_opt.is_some() {
+            "file"
+        } else {
+            "erasure"
+        });
 
     if mode.eq_ignore_ascii_case("file") {
         let Some(path) = path_opt.filter(|p| !p.trim().is_empty()) else {
@@ -1040,7 +1047,12 @@ fn admin_cluster_tiering_policy(
     };
     let policy: crate::cluster::WireTieringPolicy = match serde_json::from_slice(req.body) {
         Ok(p) => p,
-        Err(err) => return Some(json_error(400, &format!("invalid tiering policy JSON: {err}"))),
+        Err(err) => {
+            return Some(json_error(
+                400,
+                &format!("invalid tiering policy JSON: {err}"),
+            ))
+        }
     };
     match coord.set_tiering_policy_blocking(policy) {
         Ok(saved) => {
@@ -1216,9 +1228,67 @@ fn ops_ec_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpRe
     Some(handlers_ec::handle_ec_global_status(&server.runtime))
 }
 
+/// EC reads and writes bypass the normal query engine and touch raw rows.
+/// Gate the collection here, before any transaction is queued or field read.
+fn ec_collection_deny(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+    collection: &str,
+    action: reddb_rql::ast::PolicyAction,
+) -> Option<HttpResponse> {
+    let action_name = match action {
+        reddb_rql::ast::PolicyAction::Select => "select",
+        _ => "update",
+    };
+    if let Some(deny) = server.check_collection_http_policy(req.headers, action_name, collection) {
+        return Some(deny);
+    }
+    if let Err(error) = server
+        .runtime
+        .check_collection_privilege(action, collection)
+    {
+        return Some(json_error(403, error.to_string()));
+    }
+
+    let auth_enabled = server
+        .runtime
+        .auth_store()
+        .is_some_and(|store| store.is_enabled())
+        || server.runtime.oauth_validator().is_some();
+    if auth_enabled
+        && (server.runtime.tenant_column(collection).is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(&server.runtime, collection)
+            || server.runtime.is_rls_enabled(collection)
+            || server
+                .runtime
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    contract
+                        .declared_columns
+                        .iter()
+                        .any(|column| column.masking.is_some())
+                }))
+    {
+        return Some(json_error(
+            403,
+            "EC access to a tenant-scoped, RLS-protected, or masked collection is denied",
+        ));
+    }
+    None
+}
+
 fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
+    if let Some(deny) = ec_collection_deny(
+        server,
+        req,
+        collection,
+        reddb_rql::ast::PolicyAction::Update,
+    ) {
+        return Some(deny);
+    }
     let operation = match req.matched.spec.id {
         "ops.ec.add" => "add",
         "ops.ec.sub" => "sub",
@@ -1236,6 +1306,14 @@ fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespon
 fn ops_ec_consolidate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
+    if let Some(deny) = ec_collection_deny(
+        server,
+        req,
+        collection,
+        reddb_rql::ast::PolicyAction::Update,
+    ) {
+        return Some(deny);
+    }
     Some(handlers_ec::handle_ec_consolidate(
         &server.runtime,
         collection,
@@ -1246,6 +1324,14 @@ fn ops_ec_consolidate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
 fn ops_ec_field_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
+    if let Some(deny) = ec_collection_deny(
+        server,
+        req,
+        collection,
+        reddb_rql::ast::PolicyAction::Select,
+    ) {
+        return Some(deny);
+    }
     Some(handlers_ec::handle_ec_status(
         &server.runtime,
         collection,
