@@ -3311,6 +3311,81 @@ const INLINE_NUMERIC_SLOTS: usize = 4;
 const RADIX_AGG_BITS: u32 = 7;
 const RADIX_AGG_PARTITIONS: usize = 1 << RADIX_AGG_BITS;
 const RADIX_AGG_MIN_ROWS: usize = 65_536;
+const SINGLE_SEG_DIRECT_GROUP_BY_DISABLE_ENV: &str = "REDDB_DISABLE_SINGLE_SEG_DIRECT_GROUP_BY";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SINGLE_SEG_DIRECT_GROUP_BY_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_SINGLE_SEG_DIRECT_GROUP_BY_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static TEST_RADIX_GROUP_BY_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct ScopedSingleSegDirectGroupByOverride {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl ScopedSingleSegDirectGroupByOverride {
+    fn force(enabled: bool) -> Self {
+        let prev = TEST_SINGLE_SEG_DIRECT_GROUP_BY_OVERRIDE.with(|c| c.replace(Some(enabled)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedSingleSegDirectGroupByOverride {
+    fn drop(&mut self) {
+        TEST_SINGLE_SEG_DIRECT_GROUP_BY_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+fn reset_single_seg_group_by_route_counters() {
+    TEST_SINGLE_SEG_DIRECT_GROUP_BY_HITS.with(|c| c.set(0));
+    TEST_RADIX_GROUP_BY_HITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn single_seg_group_by_route_counters() -> (usize, usize) {
+    (
+        TEST_SINGLE_SEG_DIRECT_GROUP_BY_HITS.with(|c| c.get()),
+        TEST_RADIX_GROUP_BY_HITS.with(|c| c.get()),
+    )
+}
+
+#[inline]
+fn parse_disable_single_seg_direct_group_by_flag(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Returns `true` when single-segment resident `GROUP BY` queries should route
+/// directly to the single-pass `FastSingleGroupTable` path instead of 2-stage
+/// radix scatter/gather.
+///
+/// Active by default; set `REDDB_DISABLE_SINGLE_SEG_DIRECT_GROUP_BY=1` (or
+/// `true`/`yes`/`on`) to disable for A/B validation or rollback.
+#[inline]
+fn single_seg_direct_group_by_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_SINGLE_SEG_DIRECT_GROUP_BY_OVERRIDE.with(|c| c.get()) {
+        return forced;
+    }
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*DISABLED.get_or_init(|| {
+        let raw = std::env::var(SINGLE_SEG_DIRECT_GROUP_BY_DISABLE_ENV).ok();
+        parse_disable_single_seg_direct_group_by_flag(raw.as_deref())
+    })
+}
 
 /// Exact `i128` + `f64` inline numeric aggregate accumulator — avoids per-group
 /// heap `Vec` allocations for the common case of <= 4 numeric aggregates
@@ -3795,12 +3870,23 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
     let morsel_plan = resolve_htap_morsel_plan(db, manager.count());
-    // Both radix finish paths spawn threads. Keep WASM and Yielding / small
-    // scans (`morsel_plan.workers == 1`) strictly on the serial path.
+    // Single-segment resident collections (`!has_backing` with `<= 1` non-empty
+    // resident segment) cannot fan out Stage-1 across multiple segments in
+    // `scan_fold_parallel_mut`; routing them straight to the single-pass
+    // `FastSingleGroupTable` avoids radix scatter allocations and OS thread
+    // spawning while keeping multi-segment resident and paged/backed parallel
+    // execution untouched.
+    let single_seg_resident_direct = !has_backing
+        && single_seg_direct_group_by_enabled()
+        && manager.has_at_most_one_resident_segment();
+    // Both radix finish paths spawn threads. Keep WASM, Yielding / small
+    // scans (`morsel_plan.workers == 1`), and single-segment resident scans
+    // strictly on the serial direct path.
     let use_radix = !cfg!(target_family = "wasm")
         && morsel_plan.workers > 1
         && numeric_slots <= INLINE_NUMERIC_SLOTS
-        && manager.count() >= RADIX_AGG_MIN_ROWS;
+        && manager.count() >= RADIX_AGG_MIN_ROWS
+        && !single_seg_resident_direct;
 
     // Backed zero-allocation projected streaming fast path (`B-35c`):
     // Streams only the requested group + numeric columns straight out of pinned
@@ -4221,8 +4307,10 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     }
 
     // Direct single-pass L1/L2-resident fast path for small/medium resident tables
-    // (< 65,536 rows): avoids 2-stage radix scatter allocations, OS thread spawning,
-    // per-row Cow/Arc<str> clones, and supports both unordered and `ORDER BY group`.
+    // (< 65,536 rows) and single-segment resident tables (`!has_backing` with
+    // `<= 1` non-empty resident segment): avoids 2-stage radix scatter
+    // allocations, OS thread spawning, and per-row Cow/Arc<str> clones, and
+    // supports unordered, `ORDER BY group`, and projected `ORDER BY`.
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
         if let (Some(ref row_schema_arc), Some(g_idx_u16)) =
             (schema_cols.as_ref(), group_accessor.schema_idx)
@@ -4307,6 +4395,10 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                     return Err(err);
                 }
                 if !bail {
+                    #[cfg(test)]
+                    if single_seg_resident_direct {
+                        TEST_SINGLE_SEG_DIRECT_GROUP_BY_HITS.with(|c| c.set(c.get() + 1));
+                    }
                     return Ok(Some(table.into_result(
                         &outputs,
                         &output_slots,
@@ -4330,6 +4422,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     }
 
     if use_radix && matches!(order_by, FastGroupOrderBy::None) {
+        #[cfg(test)]
+        TEST_RADIX_GROUP_BY_HITS.with(|c| c.set(c.get() + 1));
         // Maor Kern L1/L2 cache-resident 2-stage radix-partitioned aggregation
         // with parallel Stage-2 columnar output materialization:
         // Stage 1: scatter compact entries sequentially into 128 L1-sized partitions.
@@ -4545,6 +4639,8 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     }
 
     let mut groups: Vec<(SingleGroupKey, FastNumericGroupState)> = if use_radix {
+        #[cfg(test)]
+        TEST_RADIX_GROUP_BY_HITS.with(|c| c.set(c.get() + 1));
         // Maor Kern L1/L2 cache-resident radix-partitioned aggregation:
         // Stage 1 (consume): parallel workers scatter compact entries sequentially
         // into 256 radix partitions (zero random HashMap probes in DRAM, zero
@@ -4716,10 +4812,11 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
             cancel.check()?;
         }
         results
-    } else if morsel_plan.workers <= 1 {
-        // Stress-first governor guard (`M-12`): when `Yielding` or below the
-        // `8,192`-row threshold, stay strictly single-threaded instead of
-        // waking the Rayon pool inside `scan_fold_parallel_mut`.
+    } else if morsel_plan.workers <= 1 || single_seg_resident_direct {
+        // Stress-first governor guard (`M-12`): when `Yielding`, below the
+        // `8,192`-row threshold, or scanning a single resident segment, stay
+        // strictly single-threaded instead of waking the Rayon pool inside
+        // `scan_fold_parallel_mut`.
         let mut local = FastNumericGroupAccumulator {
             groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
             unsupported_value: false,
@@ -12124,6 +12221,505 @@ mod b74b_subtree_range_agg_tests {
                 };
                 assert_eq!(got, expected, "cold reopen parity mismatch: {sql}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod b111_single_seg_group_by_tests {
+    use super::{
+        parse_disable_single_seg_direct_group_by_flag, reset_single_seg_group_by_route_counters,
+        single_seg_direct_group_by_enabled, single_seg_group_by_route_counters,
+        ScopedSingleSegDirectGroupByOverride, SINGLE_SEG_DIRECT_GROUP_BY_DISABLE_ENV,
+    };
+    use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+    use reddb_types::Value;
+
+    fn mk_runtime() -> RedDBRuntime {
+        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("memory runtime")
+    }
+
+    fn open_persistent(path: &std::path::Path) -> RedDBRuntime {
+        let options = RedDBOptions::persistent(path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("storage profile");
+        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            RedDBRuntime::with_options(options.clone())
+        })
+        .expect("open paged runtime")
+    }
+
+    fn snapshot_all_rows(rt: &RedDBRuntime, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
+        let res = rt.execute_query(sql).expect(sql);
+        let cols: Vec<String> = res
+            .result
+            .columns
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let rows: Vec<Vec<Value>> = res
+            .result
+            .records
+            .iter()
+            .map(|rec| {
+                res.result
+                    .columns
+                    .iter()
+                    .map(|c| rec.get(c).cloned().unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect();
+        (cols, rows)
+    }
+
+    #[test]
+    fn b111_kill_switch_env_parser_defaults_enabled_and_honors_disable_values() {
+        assert!(!parse_disable_single_seg_direct_group_by_flag(None));
+        assert!(!parse_disable_single_seg_direct_group_by_flag(Some("")));
+        assert!(!parse_disable_single_seg_direct_group_by_flag(Some("0")));
+        assert!(!parse_disable_single_seg_direct_group_by_flag(Some(
+            "false"
+        )));
+        assert!(!parse_disable_single_seg_direct_group_by_flag(Some("off")));
+        assert!(parse_disable_single_seg_direct_group_by_flag(Some("1")));
+        assert!(parse_disable_single_seg_direct_group_by_flag(Some(" 1 ")));
+        assert!(parse_disable_single_seg_direct_group_by_flag(Some("true")));
+        assert!(parse_disable_single_seg_direct_group_by_flag(Some("TRUE")));
+        assert!(parse_disable_single_seg_direct_group_by_flag(Some("yes")));
+        assert!(parse_disable_single_seg_direct_group_by_flag(Some("On")));
+        if std::env::var_os(SINGLE_SEG_DIRECT_GROUP_BY_DISABLE_ENV).is_none() {
+            assert!(
+                single_seg_direct_group_by_enabled(),
+                "single-segment direct GROUP BY should be enabled by default"
+            );
+        }
+    }
+
+    #[test]
+    fn b111_single_segment_resident_20_1k_10k_groups_routes_direct_with_radix_parity() {
+        let rt = mk_runtime();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query(
+            "CREATE TABLE m111_res (id INT, g20 INT, g1k INT, g10k TEXT, amt INT, wt FLOAT)",
+        )
+        .unwrap();
+
+        let total_rows = 70_000usize;
+        for base in (0..total_rows).step_by(1_000) {
+            let end = (base + 1_000).min(total_rows);
+            let values = (base..end)
+                .map(|i| {
+                    let g20 = (i % 20) as i64;
+                    let g1k = (i % 1_000) as i64;
+                    let g10k = i % 10_000;
+                    let amt = ((i % 250) as i64) - 50;
+                    let wt = ((i % 40) as f64) * 0.25;
+                    format!("({i}, {g20}, {g1k}, 'k{g10k:05}', {amt}, {wt})")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO m111_res (id, g20, g1k, g10k, amt, wt) VALUES {values}"
+            ))
+            .unwrap();
+        }
+
+        let manager = rt
+            .db()
+            .store()
+            .get_collection("m111_res")
+            .expect("collection");
+        assert!(!manager.has_backing(), "expected resident table");
+        assert!(
+            manager.has_at_most_one_resident_segment(),
+            "expected <= 1 resident segment before sealing"
+        );
+        let expect_radix_when_disabled =
+            super::resolve_htap_morsel_plan(&rt.db(), manager.count()).workers > 1;
+
+        let canonical = |mut rows: Vec<Vec<Value>>| -> Vec<Vec<Value>> {
+            rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            rows
+        };
+
+        let queries = [
+            (
+                "SELECT g20, COUNT(*) AS cnt, SUM(amt) AS s, AVG(wt) AS a FROM m111_res GROUP BY g20",
+                20usize,
+                false,
+            ),
+            (
+                "SELECT g20, COUNT(*) AS cnt, SUM(amt) AS s, AVG(wt) AS a FROM m111_res GROUP BY g20 ORDER BY g20 ASC",
+                20usize,
+                true,
+            ),
+            (
+                "SELECT g1k, COUNT(*) AS cnt, SUM(amt) AS s, AVG(wt) AS a FROM m111_res GROUP BY g1k",
+                1_000usize,
+                false,
+            ),
+            (
+                "SELECT g1k, COUNT(*) AS cnt, SUM(amt) AS s, AVG(wt) AS a FROM m111_res GROUP BY g1k ORDER BY s DESC, g1k ASC LIMIT 10 OFFSET 5",
+                10usize,
+                true,
+            ),
+            (
+                "SELECT g10k, COUNT(*) AS cnt, SUM(amt) AS s, AVG(wt) AS a FROM m111_res GROUP BY g10k",
+                10_000usize,
+                false,
+            ),
+            (
+                "SELECT g10k, COUNT(*) AS cnt, SUM(amt) AS s, AVG(wt) AS a FROM m111_res GROUP BY g10k ORDER BY g10k DESC LIMIT 12 OFFSET 3",
+                12usize,
+                true,
+            ),
+        ];
+
+        for (sql, expected_len, ordered) in queries {
+            let (direct_cols, direct_rows, direct_hits, direct_radix_hits) = {
+                let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+                reset_single_seg_group_by_route_counters();
+                let (cols, rows) = snapshot_all_rows(&rt, sql);
+                let (dh, rh) = single_seg_group_by_route_counters();
+                (cols, rows, dh, rh)
+            };
+            assert_eq!(direct_rows.len(), expected_len, "row count mismatch: {sql}");
+            assert_eq!(direct_hits, 1, "expected 1 direct hit for: {sql}");
+            assert_eq!(direct_radix_hits, 0, "expected 0 radix hits for: {sql}");
+
+            let (radix_cols, radix_rows, off_direct_hits, off_radix_hits) = {
+                let _off = ScopedSingleSegDirectGroupByOverride::force(false);
+                reset_single_seg_group_by_route_counters();
+                let (cols, rows) = snapshot_all_rows(&rt, sql);
+                let (dh, rh) = single_seg_group_by_route_counters();
+                (cols, rows, dh, rh)
+            };
+            assert_eq!(off_direct_hits, 0, "kill-switch must disable direct: {sql}");
+            if expect_radix_when_disabled {
+                assert_eq!(
+                    off_radix_hits, 1,
+                    "kill-switch must route to radix on multi-worker hosts: {sql}"
+                );
+            }
+            assert_eq!(direct_cols, radix_cols, "column mismatch: {sql}");
+            if ordered {
+                assert_eq!(direct_rows, radix_rows, "ordered parity mismatch: {sql}");
+            } else {
+                assert_eq!(
+                    canonical(direct_rows),
+                    canonical(radix_rows),
+                    "unordered parity mismatch: {sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b111_single_segment_direct_edge_cases_nulls_i128_floats_order_and_mvcc() {
+        let rt = mk_runtime();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query("CREATE TABLE m111_edge (id INT, gk INT, amt BIGINT, score DOUBLE)")
+            .unwrap();
+
+        // Seed 65,600 base rows (>= RADIX_AGG_MIN_ROWS = 65,536) across groups 1..=16.
+        let base_rows = 65_600usize;
+        for base in (0..base_rows).step_by(1_000) {
+            let end = (base + 1_000).min(base_rows);
+            let values = (base..end)
+                .map(|i| {
+                    let gk = ((i % 16) + 1) as i64;
+                    let amt = ((i % 20) as i64) - 5;
+                    format!("({i}, {gk}, {amt}, 1.0)")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO m111_edge (id, gk, amt, score) VALUES {values}"
+            ))
+            .unwrap();
+        }
+        // Add edge groups: NULL key, all-NULL numeric group, negative key/values,
+        // > 2^53 odd exact integer sum, and integral Float(4.0) preservation.
+        rt.execute_query(
+            "INSERT INTO m111_edge (id, gk, amt, score) VALUES \
+             (70001, NULL, 50, 2.0), \
+             (70002, NULL, NULL, 2.0), \
+             (70003, NULL, -10, NULL), \
+             (70004, 0, NULL, NULL), \
+             (70005, 0, NULL, NULL), \
+             (70006, -5, -30, 1.5), \
+             (70007, -5, -20, 2.5), \
+             (70008, 99, 9007199254740993, 2.0), \
+             (70009, 99, 2, 2.0)",
+        )
+        .unwrap();
+
+        let manager = rt
+            .db()
+            .store()
+            .get_collection("m111_edge")
+            .expect("collection");
+        assert!(!manager.has_backing());
+        assert!(manager.has_at_most_one_resident_segment());
+
+        let queries = [
+            "SELECT gk, COUNT(*) AS cnt, SUM(amt) AS s, SUM(score) AS fs FROM m111_edge GROUP BY gk ORDER BY gk ASC NULLS FIRST",
+            "SELECT gk, COUNT(*) AS cnt, SUM(amt) AS s, SUM(score) AS fs FROM m111_edge GROUP BY gk ORDER BY gk DESC NULLS FIRST LIMIT 5",
+            "SELECT gk, COUNT(*) AS cnt, SUM(amt) AS s, SUM(score) AS fs FROM m111_edge GROUP BY gk ORDER BY s DESC NULLS LAST, gk ASC LIMIT 6 OFFSET 1",
+            "SELECT gk, COUNT(*) AS cnt, SUM(amt) AS s, SUM(score) AS fs FROM m111_edge GROUP BY gk ORDER BY s DESC NULLS FIRST, gk ASC LIMIT 4",
+        ];
+
+        for sql in queries {
+            let direct = {
+                let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+                reset_single_seg_group_by_route_counters();
+                let res = snapshot_all_rows(&rt, sql);
+                let (dh, rh) = single_seg_group_by_route_counters();
+                assert_eq!(dh, 1, "expected direct hit for: {sql}");
+                assert_eq!(rh, 0, "expected 0 radix hits for: {sql}");
+                res
+            };
+            let radix = {
+                let _off = ScopedSingleSegDirectGroupByOverride::force(false);
+                snapshot_all_rows(&rt, sql)
+            };
+            assert_eq!(direct, radix, "edge-case parity mismatch: {sql}");
+        }
+
+        // Verify exact > 2^53 odd integer sum and Float(4.0) preservation on gk = 99 and gk = -5.
+        let full = {
+            let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+            snapshot_all_rows(&rt, queries[0])
+        };
+        let row_99 = full
+            .1
+            .iter()
+            .find(|r| r[0] == Value::Integer(99))
+            .expect("group 99");
+        assert_eq!(row_99[1], Value::Integer(2));
+        assert_eq!(row_99[2], Value::Integer(9_007_199_254_740_995));
+        assert_eq!(row_99[3], Value::Float(4.0));
+        let row_neg = full
+            .1
+            .iter()
+            .find(|r| r[0] == Value::Integer(-5))
+            .expect("group -5");
+        assert_eq!(row_neg[2], Value::Integer(-50));
+        assert_eq!(row_neg[3], Value::Float(4.0));
+        let row_zero = full
+            .1
+            .iter()
+            .find(|r| r[0] == Value::Integer(0))
+            .expect("group 0");
+        assert_eq!(row_zero[2], Value::Null);
+        assert_eq!(row_zero[3], Value::Null);
+
+        // MVCC active transaction: uncommitted insert/update/delete visible in-tx and clean on rollback.
+        rt.execute_query("BEGIN").unwrap();
+        rt.execute_query("INSERT INTO m111_edge (id, gk, amt, score) VALUES (70010, 99, 10, 1.0)")
+            .unwrap();
+        rt.execute_query("UPDATE m111_edge SET amt = -100 WHERE id = 70006")
+            .unwrap();
+        rt.execute_query("DELETE FROM m111_edge WHERE id = 70007")
+            .unwrap();
+        {
+            let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+            reset_single_seg_group_by_route_counters();
+            let in_tx = snapshot_all_rows(&rt, queries[0]);
+            let (dh, rh) = single_seg_group_by_route_counters();
+            assert_eq!(dh, 1, "in-tx query should use direct single-seg path");
+            assert_eq!(rh, 0);
+            let in_tx_99 = in_tx
+                .1
+                .iter()
+                .find(|r| r[0] == Value::Integer(99))
+                .expect("in-tx group 99");
+            assert_eq!(in_tx_99[1], Value::Integer(3));
+            assert_eq!(in_tx_99[2], Value::Integer(9_007_199_254_741_005));
+            let in_tx_neg = in_tx
+                .1
+                .iter()
+                .find(|r| r[0] == Value::Integer(-5))
+                .expect("in-tx group -5");
+            assert_eq!(in_tx_neg[1], Value::Integer(1));
+            assert_eq!(in_tx_neg[2], Value::Integer(-100));
+            let in_tx_radix = {
+                let _off = ScopedSingleSegDirectGroupByOverride::force(false);
+                snapshot_all_rows(&rt, queries[0])
+            };
+            assert_eq!(in_tx, in_tx_radix, "in-tx direct/radix parity mismatch");
+        }
+        rt.execute_query("ROLLBACK").unwrap();
+        let after_rb = {
+            let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+            snapshot_all_rows(&rt, queries[0])
+        };
+        assert_eq!(after_rb, full, "post-rollback mismatch");
+    }
+
+    #[test]
+    fn b111_multi_segment_resident_keeps_parallel_radix_path() {
+        let rt = mk_runtime();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query("CREATE TABLE m111_multi (id INT, grp INT, amt INT)")
+            .unwrap();
+
+        let insert_range = |start: usize, end: usize| {
+            for base in (start..end).step_by(1_000) {
+                let stop = (base + 1_000).min(end);
+                let values = (base..stop)
+                    .map(|i| format!("({i}, {}, {})", i % 32, (i % 50) as i64))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO m111_multi (id, grp, amt) VALUES {values}"
+                ))
+                .unwrap();
+            }
+        };
+
+        insert_range(0, 35_000);
+        let manager = rt
+            .db()
+            .store()
+            .get_collection("m111_multi")
+            .expect("collection");
+        assert!(manager.has_at_most_one_resident_segment());
+        manager.force_seal().expect("seal segment 1");
+        // 1 sealed segment + empty/no growing segment is still <= 1 non-empty resident segment.
+        assert!(
+            manager.has_at_most_one_resident_segment(),
+            "1 sealed + no growing should count as <= 1 resident segment"
+        );
+
+        // Add second batch so we have 1 sealed + 1 non-empty growing (>= 2 resident segments).
+        insert_range(35_000, 70_000);
+        assert!(
+            !manager.has_at_most_one_resident_segment(),
+            "1 sealed + 1 non-empty growing must not trigger single-segment direct path"
+        );
+
+        let sql = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS s FROM m111_multi GROUP BY grp ORDER BY grp ASC";
+        let oracle_sql = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS s FROM m111_multi GROUP BY grp HAVING COUNT(*) > 0 ORDER BY grp ASC";
+        let expect_radix = super::resolve_htap_morsel_plan(&rt.db(), manager.count()).workers > 1;
+
+        let oracle = snapshot_all_rows(&rt, oracle_sql);
+        {
+            let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+            reset_single_seg_group_by_route_counters();
+            let got = snapshot_all_rows(&rt, sql);
+            let (dh, rh) = single_seg_group_by_route_counters();
+            assert_eq!(
+                dh, 0,
+                "multi-segment (sealed+growing) must not take direct path"
+            );
+            if expect_radix {
+                assert_eq!(rh, 1, "multi-segment (sealed+growing) must use radix path");
+            }
+            assert_eq!(got, oracle);
+        }
+
+        // Seal second segment so we have 2 sealed segments + no growing segment.
+        manager.force_seal().expect("seal segment 2");
+        assert!(
+            !manager.has_at_most_one_resident_segment(),
+            "2 sealed segments must not trigger single-segment direct path"
+        );
+        {
+            let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+            reset_single_seg_group_by_route_counters();
+            let got = snapshot_all_rows(&rt, sql);
+            let (dh, rh) = single_seg_group_by_route_counters();
+            assert_eq!(dh, 0, "2 sealed segments must not take direct path");
+            if expect_radix {
+                assert_eq!(rh, 1, "2 sealed segments must use radix path");
+            }
+            assert_eq!(got, oracle);
+        }
+    }
+
+    #[test]
+    fn b111_backed_table_keeps_paged_path_untouched_before_and_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b111_backed.rdb");
+        let sql = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS s FROM m111_backed GROUP BY grp ORDER BY grp ASC";
+        let oracle_sql = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS s FROM m111_backed GROUP BY grp HAVING COUNT(*) > 0 ORDER BY grp ASC";
+
+        let expected = {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .unwrap();
+            rt.execute_query("CREATE TABLE m111_backed (id INT, grp INT, amt INT)")
+                .unwrap();
+            for base in (0..70_000usize).step_by(1_000) {
+                let end = (base + 1_000).min(70_000);
+                let values = (base..end)
+                    .map(|i| format!("({i}, {}, {})", i % 25, (i % 100) as i64))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO m111_backed (id, grp, amt) VALUES {values}"
+                ))
+                .unwrap();
+            }
+            rt.checkpoint().expect("checkpoint");
+            let manager = rt
+                .db()
+                .store()
+                .get_collection("m111_backed")
+                .expect("collection");
+            assert!(
+                manager.has_backing(),
+                "checkpointed persistent table should be backed"
+            );
+
+            let oracle = snapshot_all_rows(&rt, oracle_sql);
+            for forced in [true, false] {
+                let _guard = ScopedSingleSegDirectGroupByOverride::force(forced);
+                reset_single_seg_group_by_route_counters();
+                let got = snapshot_all_rows(&rt, sql);
+                let (dh, rh) = single_seg_group_by_route_counters();
+                assert_eq!(
+                    dh, 0,
+                    "backed table must keep paged path untouched (forced={forced})"
+                );
+                assert_eq!(
+                    rh, 0,
+                    "backed table must keep paged path untouched (forced={forced})"
+                );
+                assert_eq!(got, oracle, "backed parity mismatch (forced={forced})");
+            }
+            oracle
+        };
+
+        // Cold reopen parity: backed path stays untouched and matches oracle bit-for-bit.
+        {
+            let rt = open_persistent(&db_path);
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .unwrap();
+            let manager = rt
+                .db()
+                .store()
+                .get_collection("m111_backed")
+                .expect("collection");
+            assert!(manager.has_backing(), "reopened table should be backed");
+            let _on = ScopedSingleSegDirectGroupByOverride::force(true);
+            reset_single_seg_group_by_route_counters();
+            let got = snapshot_all_rows(&rt, sql);
+            let (dh, rh) = single_seg_group_by_route_counters();
+            assert_eq!(
+                dh, 0,
+                "reopened backed table must not take resident direct path"
+            );
+            assert_eq!(
+                rh, 0,
+                "reopened backed table must not take resident radix path"
+            );
+            assert_eq!(got, expected, "cold reopen backed parity mismatch");
         }
     }
 }
