@@ -79,6 +79,8 @@ fn redwire_frame_rejected_in_read_only(frame: &Frame) -> Option<&'static str> {
         | MessageKind::Delete
         | MessageKind::QueuePush
         | MessageKind::QueueAck
+        | MessageKind::QueueWaitOpen
+        | MessageKind::QueueSubscribe
         | MessageKind::StreamChunk => true,
         MessageKind::OpenStream => super::input_stream::open_stream_is_input(&frame.payload),
         _ => false,
@@ -3757,7 +3759,9 @@ mod tests {
     use super::*;
 
     use crate::runtime::RedDBRuntime;
+    use reddb_wire::redwire::FrameBuilder;
     use std::cell::Cell;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn all_message_kinds() -> Vec<MessageKind> {
@@ -5931,6 +5935,129 @@ mod tests {
         }
         ro_task.await.expect("ro join").expect("ro ok");
         rw_task.await.expect("rw join").expect("rw ok");
+    }
+
+    async fn b121_assert_read_only_queue_claim_rejected(kind: MessageKind, queue: &str) {
+        let runtime =
+            Arc::new(RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap());
+        runtime
+            .execute_query(&format!("CREATE QUEUE {queue}"))
+            .expect("create queue");
+        runtime
+            .execute_query(&format!("QUEUE GROUP CREATE {queue} workers"))
+            .expect("create group");
+        runtime
+            .execute_query(&format!("QUEUE PUSH {queue} 'seed'"))
+            .expect("seed queue");
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let rt = Arc::clone(&runtime);
+        let task = tokio::spawn(async move { handle_session(server, rt, None, None).await });
+        client.write_all(&[1u8]).await.expect("minor");
+        let hello = reddb_wire::redwire::build_client_hello_frame_with_read_only(
+            1,
+            ["anonymous"],
+            FEATURE_PARAMS,
+            Some("b121-read-only"),
+            true,
+        )
+        .expect("hello");
+        client
+            .write_all(&encode_frame(&hello))
+            .await
+            .expect("send hello");
+        assert_eq!(
+            read_frame_async(&mut client).await.unwrap().kind,
+            MessageKind::HelloAck
+        );
+        let auth = reddb_wire::redwire::build_auth_response_frame(2, b"{}".to_vec()).expect("auth");
+        client
+            .write_all(&encode_frame(&auth))
+            .await
+            .expect("send auth");
+        assert_eq!(
+            read_frame_async(&mut client).await.unwrap().kind,
+            MessageKind::AuthOk
+        );
+
+        let payload = match kind {
+            MessageKind::QueueWaitOpen => format!(
+                r#"{{"queue":"{queue}","group":"workers","consumer":"ro","count":1,"wait_ms":1000}}"#
+            )
+            .into_bytes(),
+            MessageKind::QueueSubscribe => reddb_wire::redwire::encode_queue_subscribe(
+                &reddb_wire::redwire::QueueSubscribeRequest {
+                    queue: queue.into(),
+                    group: "workers".into(),
+                    consumer: "ro".into(),
+                    prefetch_credits: 1,
+                    max_batch: 1,
+                },
+            )
+            .expect("encode subscribe"),
+            _ => panic!("unexpected test opcode"),
+        };
+        let request = FrameBuilder::request(3)
+            .kind(kind)
+            .stream_id(7)
+            .payload(payload)
+            .build()
+            .expect("request");
+        client
+            .write_all(&encode_frame(&request))
+            .await
+            .expect("send request");
+        let reply = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut client))
+            .await
+            .expect("queue response deadline")
+            .expect("queue response");
+        let observed = if reply.kind == MessageKind::OpenAck {
+            tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut client))
+                .await
+                .expect("subscription event deadline")
+                .expect("subscription event")
+                .kind
+        } else {
+            reply.kind
+        };
+        let pending = runtime
+            .execute_query(&format!("QUEUE PENDING {queue} GROUP workers"))
+            .expect("inspect pending")
+            .result
+            .records
+            .len();
+        assert_eq!(
+            reply.kind,
+            MessageKind::Error,
+            "read-only {kind:?} must fail before claiming a lease; observed {observed:?}, pending={pending}"
+        );
+        assert!(String::from_utf8_lossy(&reply.payload)
+            .to_ascii_lowercase()
+            .contains("read-only"));
+        assert_eq!(pending, 0, "read-only opcode must not create a queue lease");
+        let available = runtime
+            .execute_query(&format!(
+                "QUEUE READ {queue} GROUP workers CONSUMER rw COUNT 1"
+            ))
+            .expect("read-write consumer claim");
+        assert_eq!(available.result.records.len(), 1);
+
+        client
+            .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 4, Vec::new())))
+            .await
+            .expect("bye");
+        let _ = read_frame_async(&mut client).await;
+        task.await.expect("session join").expect("session ok");
+    }
+
+    #[tokio::test]
+    async fn b121_read_only_queue_wait_cannot_claim_durable_lease() {
+        b121_assert_read_only_queue_claim_rejected(MessageKind::QueueWaitOpen, "b121_wait").await;
+    }
+
+    #[tokio::test]
+    async fn b121_read_only_queue_subscribe_cannot_claim_durable_lease() {
+        b121_assert_read_only_queue_claim_rejected(MessageKind::QueueSubscribe, "b121_sub").await;
     }
 }
 
