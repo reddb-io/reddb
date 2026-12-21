@@ -25,6 +25,18 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_MOVED_RETRIES: usize = 4;
 type SharedTransport = Arc<dyn Transport>;
 
+/// Replaying a transactional statement on a different node would lose its
+/// transaction context. Reject it before mutating either routing cache.
+pub(crate) fn check_moved_redirect(moved: &reddb_wire::MovedRedirect) -> Result<()> {
+    if moved.reason.trim().eq_ignore_ascii_case("transaction") {
+        return Err(ClientError::new(
+            ErrorCode::Protocol,
+            "MOVED (transaction) is non-retryable",
+        ));
+    }
+    Ok(())
+}
+
 /// Per-connection access mode negotiated with the server (`B-118c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionMode {
@@ -1448,18 +1460,7 @@ impl RemoteRouter {
             match endpoint.query_envelope_or_moved(sql, params).await {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(moved)) => {
-                    // NEVER auto-retry a MOVED redirect whose reason is
-                    // "transaction": replaying a transactional query on another
-                    // node outside its active transaction violates atomicity.
-                    if moved.reason.trim().eq_ignore_ascii_case("transaction") {
-                        return Err(ClientError::new(
-                            ErrorCode::Protocol,
-                            format!(
-                                "MOVED (transaction) is non-retryable (owner {})",
-                                moved.owner_addr
-                            ),
-                        ));
-                    }
+                    crate::remote_routing::check_moved_redirect(&moved)?;
                     let next_owner = {
                         let mut state = self.state.lock().await;
                         let updated = state

@@ -334,18 +334,7 @@ impl ClusterRedWireClient {
             match self.send_on(&target, sql, params, commit_policy).await {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(moved)) => {
-                    // NEVER auto-retry a MOVED redirect whose reason is
-                    // "transaction": replaying a transactional query on another
-                    // node outside its active transaction violates atomicity.
-                    if moved.reason.trim().eq_ignore_ascii_case("transaction") {
-                        return Err(ClientError::new(
-                            ErrorCode::Protocol,
-                            format!(
-                                "RedWire MOVED (transaction) is non-retryable (owner {})",
-                                moved.owner_addr
-                            ),
-                        ));
-                    }
+                    crate::remote_routing::check_moved_redirect(&moved)?;
                     let retry_addr = {
                         let mut cache = self.cache.write().expect("routing cache lock");
                         normalize_redwire_addr(cache.retry_owner_after_moved(&moved))
