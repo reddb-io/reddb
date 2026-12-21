@@ -27,7 +27,7 @@ const OPS_ADMIN_MIDDLEWARE: &[RouteMiddleware] = &[
 const ADMIN_MUTATION: RouteGroupDefaults = RouteGroupDefaults {
     family: "admin",
     audience: RouteAudience::Operator,
-    auth: RouteAuth::AdminToken,
+    auth: RouteAuth::PlatformAdmin,
     surfaces: ADMIN_SURFACES,
     stability: RouteStability::Stable,
     middlewares: ADMIN_TOKEN_MIDDLEWARE,
@@ -36,7 +36,7 @@ const ADMIN_MUTATION: RouteGroupDefaults = RouteGroupDefaults {
 const ADMIN_POLICY: RouteGroupDefaults = RouteGroupDefaults {
     family: "admin",
     audience: RouteAudience::Operator,
-    auth: RouteAuth::AdminToken,
+    auth: RouteAuth::PlatformAdmin,
     surfaces: ADMIN_SURFACES,
     stability: RouteStability::Stable,
     middlewares: ADMIN_TOKEN_MIDDLEWARE,
@@ -611,7 +611,7 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(ADMIN_MUTATION, ADMIN_MUTATION_ROUTES);
     registry.routes(
         RouteGroupDefaults {
-            auth: RouteAuth::OpsCapability("ops:admin"),
+            auth: RouteAuth::PlatformAdmin,
             middlewares: OPS_ADMIN_MIDDLEWARE,
             ..ADMIN_POLICY
         },

@@ -140,8 +140,8 @@ impl RedDBServer {
             &request.headers,
         ) {
             Ok(caller) => caller,
-            Err(()) => {
-                json_error(401, "unauthorized").write_to(writer)?;
+            Err(response) => {
+                response.write_to(writer)?;
                 writer.flush()?;
                 return Ok(true);
             }
@@ -418,7 +418,7 @@ impl RedDBServer {
 
         let resolved_caller = match self.authorize_and_resolve_caller(&method, &path, &headers) {
             Ok(caller) => caller,
-            Err(()) => return json_error(401, "unauthorized"),
+            Err(response) => return response,
         };
 
         // Scope the runtime's thread-local identity (principal, role,
@@ -773,8 +773,9 @@ impl RedDBServer {
         method: &str,
         path: &str,
         headers: &BTreeMap<String, String>,
-    ) -> Result<Option<crate::server::handlers_auth::AuthCaller>, ()> {
+    ) -> Result<Option<crate::server::handlers_auth::AuthCaller>, HttpResponse> {
         let mut admin_role_required = false;
+        let mut platform_admin_required = false;
         let mut bearer_required = false;
         if let Some(matched) = Self::discovered_route(method, path) {
             if matches!(
@@ -791,7 +792,12 @@ impl RedDBServer {
             ) {
                 bearer_required = true;
             }
-            if matches!(matched.spec.auth, route_catalog::RouteAuth::AdminToken) {
+            if matches!(
+                matched.spec.auth,
+                route_catalog::RouteAuth::AdminToken | route_catalog::RouteAuth::PlatformAdmin
+            ) {
+                platform_admin_required =
+                    matches!(matched.spec.auth, route_catalog::RouteAuth::PlatformAdmin);
                 if let Some(expected) = read_admin_token() {
                     let presented = headers
                         .get("authorization")
@@ -805,11 +811,11 @@ impl RedDBServer {
                             self, headers,
                         ))
                     } else {
-                        Err(())
+                        Err(json_error(401, "unauthorized"))
                     };
                 }
                 if path.starts_with("/v1/_admin/") {
-                    return Err(());
+                    return Err(json_error(401, "unauthorized"));
                 }
                 admin_role_required = true;
             }
@@ -839,14 +845,14 @@ impl RedDBServer {
                     .and_then(|v| v.strip_prefix("Bearer "))
                     .unwrap_or("");
                 if !crate::crypto::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
-                    return Err(());
+                    return Err(json_error(401, "unauthorized"));
                 }
                 return Ok(crate::server::handlers_auth::resolve_auth_caller(
                     self, headers,
                 ));
             }
             if requires_admin_token {
-                return Err(());
+                return Err(json_error(401, "unauthorized"));
             }
             admin_role_required = true;
         }
@@ -894,7 +900,7 @@ impl RedDBServer {
                 let caller = match resolve_bearer_caller(tok, &self.runtime, auth_store) {
                     BearerCallerOutcome::Valid(caller) => caller,
                     BearerCallerOutcome::Invalid | BearerCallerOutcome::NoMatch => {
-                        return Err(());
+                        return Err(json_error(401, "unauthorized"));
                     }
                 };
                 let is_self_probe =
@@ -918,9 +924,13 @@ impl RedDBServer {
                     caller.role.can_read()
                 };
                 if allowed {
-                    Ok(Some(caller))
+                    if platform_admin_required && caller.id.tenant.is_some() {
+                        Err(json_error(403, "platform admin required"))
+                    } else {
+                        Ok(Some(caller))
+                    }
                 } else {
-                    Err(())
+                    Err(json_error(401, "unauthorized"))
                 }
             }
             None => {
@@ -931,7 +941,7 @@ impl RedDBServer {
                 {
                     Ok(None)
                 } else {
-                    Err(())
+                    Err(json_error(401, "unauthorized"))
                 }
             }
         }
@@ -6430,6 +6440,300 @@ mod tests {
             401,
             "an admin bearer must still reach /admin/*"
         );
+    }
+
+    #[test]
+    fn b119_tenant_admin_cannot_run_instance_admin_routes_over_http() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let (server, store, platform_admin, tenant_writer) = server_with_users();
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
+            .expect("tenant admin");
+        let tenant_admin = store
+            .create_api_key_in_tenant(
+                Some("acme"),
+                "tenant_admin",
+                "b119",
+                crate::auth::Role::Admin,
+            )
+            .expect("tenant admin key")
+            .key;
+        store
+            .put_policy(
+                crate::auth::policies::Policy::from_json_str(
+                    r#"{"id":"b119-other-tenant","version":1,"tenant":"widgets","statements":[{"effect":"allow","actions":["select"],"resources":["*"]}]}"#,
+                )
+                .expect("other tenant policy"),
+            )
+            .expect("store other tenant policy");
+
+        for (token, expected) in [
+            (None, 401),
+            (Some(tenant_writer.as_str()), 401),
+            (Some(tenant_admin.as_str()), 403),
+        ] {
+            assert_eq!(
+                b108_http(
+                    &server,
+                    token,
+                    "POST",
+                    "/admin/readonly",
+                    r#"{"enabled":true}"#
+                )
+                .0,
+                expected
+            );
+        }
+        assert!(!server.runtime().write_gate().is_read_only());
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&tenant_admin),
+                "POST",
+                "/v1/admin/readonly",
+                r#"{"enabled":true}"#,
+            )
+            .0,
+            403
+        );
+        assert_eq!(
+            b108_http(&server, Some(&tenant_admin), "GET", "/admin/audit", "").0,
+            403
+        );
+        assert_eq!(
+            b108_http(&server, Some(&tenant_admin), "POST", "/admin/shutdown", "").0,
+            403
+        );
+        assert_eq!(
+            b108_http(&server, Some(&platform_admin), "GET", "/admin/audit", "").0,
+            200
+        );
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&platform_admin),
+                "POST",
+                "/admin/readonly",
+                r#"{"enabled":true}"#
+            )
+            .0,
+            200
+        );
+        assert!(server.runtime().write_gate().is_read_only());
+
+        // Tenant admins retain their existing tenant-scoped management APIs.
+        assert_eq!(
+            b108_http(&server, Some(&tenant_admin), "GET", "/auth/tenants", "").0,
+            200
+        );
+        assert_eq!(
+            b108_http(&server, Some(&tenant_admin), "GET", "/admin/policies", "").0,
+            403
+        );
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&tenant_admin),
+                "GET",
+                "/v1/admin/policies",
+                ""
+            )
+            .0,
+            403
+        );
+        let tenant_policies = b108_http(&server, Some(&tenant_admin), "GET", "/auth/policies", "");
+        assert_eq!(tenant_policies.0, 200);
+        assert!(!tenant_policies.1.contains("b119-other-tenant"));
+        let platform_policies =
+            b108_http(&server, Some(&platform_admin), "GET", "/admin/policies", "");
+        assert_eq!(platform_policies.0, 200);
+        assert!(platform_policies.1.contains("b119-other-tenant"));
+    }
+
+    #[test]
+    fn b119_operator_secret_and_auth_disabled_controls_over_http() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let (server, store, _, _) = server_with_users();
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
+            .expect("tenant admin");
+        let tenant_admin = store
+            .create_api_key_in_tenant(
+                Some("acme"),
+                "tenant_admin",
+                "b119",
+                crate::auth::Role::Admin,
+            )
+            .expect("tenant admin key")
+            .key;
+
+        let no_auth = RedDBServer::new(
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime"),
+        );
+        assert_eq!(
+            b108_http(&no_auth, None, "POST", "/admin/readonly", "{}").0,
+            200
+        );
+
+        std::env::set_var("RED_ADMIN_TOKEN", "b119-operator-secret");
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&tenant_admin),
+                "POST",
+                "/admin/readonly",
+                "{}"
+            )
+            .0,
+            401
+        );
+        assert_eq!(
+            b108_http(
+                &server,
+                Some("b119-operator-secret"),
+                "POST",
+                "/admin/readonly",
+                "{}"
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            b108_http(
+                &server,
+                Some("b119-operator-secret"),
+                "GET",
+                "/admin/policies",
+                ""
+            )
+            .0,
+            200
+        );
+    }
+
+    #[test]
+    fn b119_tenant_admin_cannot_migrate_global_policy_mode_over_http() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let (server, store, platform_admin, _) = server_with_users();
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
+            .expect("tenant admin");
+        let tenant_admin = store
+            .create_api_key_in_tenant(
+                Some("acme"),
+                "tenant_admin",
+                "b119-migrate",
+                crate::auth::Role::Admin,
+            )
+            .expect("tenant admin key")
+            .key;
+        let allow_all = crate::auth::policies::Policy::from_json_str(
+            r#"{"id":"b119-migrate-allow","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+        )
+        .expect("allow policy");
+        store.put_policy(allow_all).expect("store allow policy");
+        for user in [
+            crate::auth::UserId::platform("root"),
+            crate::auth::UserId::platform("bob"),
+            crate::auth::UserId::from_parts(Some("acme"), "tenant_admin"),
+        ] {
+            store
+                .attach_policy(
+                    crate::auth::store::PrincipalRef::User(user),
+                    "b119-migrate-allow",
+                )
+                .expect("attach allow policy");
+        }
+        let before = store.enforcement_mode();
+        let body = r#"{"target":"policy_only","dry_run":false}"#;
+
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&tenant_admin),
+                "POST",
+                "/admin/policies/migrate-mode",
+                body,
+            )
+            .0,
+            403
+        );
+        assert_eq!(store.enforcement_mode(), before);
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&platform_admin),
+                "POST",
+                "/admin/policies/migrate-mode",
+                body,
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            store.enforcement_mode(),
+            crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly
+        );
+    }
+
+    #[test]
+    fn b119_tenant_admin_cannot_write_global_policy_over_http() {
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+        let (server, store, platform_admin, _) = server_with_users();
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", crate::auth::Role::Admin)
+            .expect("tenant admin");
+        let tenant_admin = store
+            .create_api_key_in_tenant(
+                Some("acme"),
+                "tenant_admin",
+                "b119-policy",
+                crate::auth::Role::Admin,
+            )
+            .expect("tenant admin key")
+            .key;
+        let policy = r#"{"id":"b119-global","version":1,"statements":[{"effect":"Allow","actions":["*"],"resources":["*"]}]}"#;
+
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&tenant_admin),
+                "PUT",
+                "/admin/policies/b119-global",
+                policy,
+            )
+            .0,
+            403
+        );
+        assert!(store.get_policy("b119-global").is_none());
+        assert_eq!(
+            b108_http(
+                &server,
+                Some(&platform_admin),
+                "PUT",
+                "/admin/policies/b119-global",
+                policy,
+            )
+            .0,
+            200
+        );
+        assert!(store.get_policy("b119-global").is_some());
     }
 
     #[test]
