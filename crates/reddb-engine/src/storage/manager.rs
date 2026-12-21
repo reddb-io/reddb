@@ -4607,6 +4607,26 @@ impl SegmentManager {
         self.total_entities_atomic.load(Ordering::Relaxed) as usize
     }
 
+    /// Returns `true` when this manager has at most one non-empty resident
+    /// segment across `growing` and `sealed`.
+    ///
+    /// Lock ordering matches `seal_current_if`: `growing`, then `sealed`.
+    #[inline]
+    pub fn has_at_most_one_resident_segment(&self) -> bool {
+        let growing = self.growing.read();
+        let sealed = self.sealed.read();
+        let mut non_empty = usize::from(growing.as_ref().is_some_and(|seg| seg.entity_count() > 0));
+        for seg in sealed.iter() {
+            if seg.entity_count() > 0 {
+                non_empty += 1;
+                if non_empty > 1 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Get all segment IDs
     pub fn segment_ids(&self) -> Vec<SegmentId> {
         let mut ids = Vec::new();
