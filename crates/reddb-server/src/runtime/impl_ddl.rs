@@ -131,6 +131,11 @@ impl RedDBRuntime {
                 "CREATE INDEX CONCURRENTLY cannot run inside a transaction block".into(),
             ));
         }
+        if self.current_xid().is_some() {
+            return Err(RedDBError::InvalidOperation(
+                "CREATE INDEX is not supported inside an explicit transaction".to_string(),
+            ));
+        }
         let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.table).is_none() {
             return Ok(None);
@@ -2245,6 +2250,11 @@ impl RedDBRuntime {
         self.check_legacy_uuid_writable(&query.table)?;
         if query.concurrently {
             return self.create_concurrent_btree(raw_query, query);
+        }
+        if self.current_xid().is_some() {
+            return Err(RedDBError::InvalidOperation(
+                "CREATE INDEX is not supported inside an explicit transaction".to_string(),
+            ));
         }
         let topology_lock = self
             .inner
@@ -6398,6 +6408,207 @@ mod tests {
                 .execute_query("SELECT doc_id FROM b93_rec WHERE doc_id >= 15")
                 .expect("range query after reopen");
             assert_eq!(range.result.records.len(), 1);
+        }
+    }
+
+    #[test]
+    fn b93b_create_index_fails_closed_in_explicit_tx_and_savepoint_preserving_duplicate_writes() {
+        use crate::api::RedDBError;
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("b93b_primary.rdb");
+        let replica_path = dir.path().join("b93b_replica.rdb");
+        let open_primary = || {
+            RedDBRuntime::with_options(
+                crate::api::RedDBOptions::persistent(&primary_path)
+                    .with_replication(crate::replication::ReplicationConfig::primary()),
+            )
+            .expect("open primary")
+        };
+        let open_replica = || {
+            RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&replica_path))
+                .expect("open replica")
+        };
+
+        let mut applied_lsn = 0u64;
+        {
+            let primary = open_primary();
+            let replica = open_replica();
+
+            primary
+                .execute_query(
+                    "CREATE TABLE b93b_tbl (id INT PRIMARY KEY, amount INT, status TEXT)",
+                )
+                .unwrap();
+            primary
+                .execute_query("INSERT INTO b93b_tbl (id, amount, status) VALUES (1, 10, 'open')")
+                .unwrap();
+
+            primary.execute_query("CREATE DOCUMENT b93b_doc").unwrap();
+            replica.execute_query("CREATE DOCUMENT b93b_doc").unwrap();
+            primary
+                .execute_query(
+                    r#"INSERT INTO b93b_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 10, "tag": "a"})"#,
+                )
+                .unwrap();
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+            let head_before = primary.primary_logical_head_lsn();
+
+            // 1. Plain BEGIN -> CREATE [UNIQUE] INDEX -> ROLLBACK fails closed for TABLE/DOCUMENT
+            //    x HASH/BTREE/UNIQUE/BITMAP without advancing head LSN or registering any index.
+            for (idx, sql) in [
+                "CREATE INDEX idx_t_hash ON b93b_tbl USING HASH (amount)",
+                "CREATE UNIQUE INDEX idx_t_uniq_hash ON b93b_tbl USING HASH (amount)",
+                "CREATE INDEX idx_t_btree ON b93b_tbl USING BTREE (amount)",
+                "CREATE INDEX idx_t_bitmap ON b93b_tbl USING BITMAP (status)",
+                "CREATE INDEX IF NOT EXISTS idx_t_ine_new ON b93b_tbl USING HASH (amount)",
+                "CREATE INDEX idx_d_hash ON b93b_doc USING HASH (amount)",
+                "CREATE UNIQUE INDEX idx_d_uniq_btree ON b93b_doc USING BTREE (amount)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_d_ine_new ON b93b_doc USING BTREE (amount)",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                set_current_connection_id(93_200 + idx as u64);
+                primary.execute_query("BEGIN").unwrap();
+                let outcome = primary.execute_query(sql);
+                let head_during = primary.primary_logical_head_lsn();
+                primary.execute_query("ROLLBACK").unwrap();
+                clear_current_connection_id();
+                assert!(
+                    matches!(outcome, Err(RedDBError::InvalidOperation(_))),
+                    "{sql}: expected InvalidOperation inside BEGIN, got {outcome:?}"
+                );
+                assert_eq!(
+                    head_during, head_before,
+                    "{sql}: must not advance head LSN inside BEGIN"
+                );
+                assert_eq!(primary.primary_logical_head_lsn(), head_before);
+            }
+
+            // 2. SAVEPOINT -> CREATE UNIQUE INDEX -> ROLLBACK TO SAVEPOINT -> COMMIT also fails closed.
+            set_current_connection_id(93_250);
+            primary.execute_query("BEGIN").unwrap();
+            primary.execute_query("SAVEPOINT sp1").unwrap();
+            let sp_tbl = primary.execute_query(
+                "CREATE UNIQUE INDEX idx_sp_tbl_uniq ON b93b_tbl USING HASH (amount)",
+            );
+            let sp_doc = primary.execute_query(
+                "CREATE UNIQUE INDEX idx_sp_doc_uniq ON b93b_doc USING BTREE (amount)",
+            );
+            assert!(matches!(sp_tbl, Err(RedDBError::InvalidOperation(_))));
+            assert!(matches!(sp_doc, Err(RedDBError::InvalidOperation(_))));
+            primary.execute_query("ROLLBACK TO SAVEPOINT sp1").unwrap();
+            primary.execute_query("COMMIT").unwrap();
+            clear_current_connection_id();
+            assert_eq!(primary.primary_logical_head_lsn(), head_before);
+
+            // 3. Write-impact assertion: subsequent duplicate `amount = 10` INSERTs MUST SUCCEED
+            //    on both TABLE and DOCUMENT (no leaked UNIQUE constraint!) and replicate identically.
+            primary
+                .execute_query("INSERT INTO b93b_tbl (id, amount, status) VALUES (37, 10, 'dup')")
+                .expect("duplicate amount=10 INSERT into TABLE must succeed after aborted CREATE UNIQUE INDEX");
+            primary
+                .execute_query(
+                    r#"INSERT INTO b93b_doc DOCUMENT VALUES ({"doc_id": 37, "amount": 10, "tag": "dup"})"#,
+                )
+                .expect("duplicate amount=10 INSERT into DOCUMENT must succeed after aborted CREATE UNIQUE INDEX");
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+
+            // 4. Autocommit CREATE INDEX positive controls still succeed and replicate.
+            primary
+                .execute_query("CREATE INDEX idx_t_live ON b93b_tbl USING HASH (amount)")
+                .expect("autocommit table CREATE INDEX");
+            primary
+                .execute_query("CREATE INDEX idx_d_live ON b93b_doc USING BTREE (amount)")
+                .expect("autocommit document CREATE INDEX");
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+
+            // 5. CREATE INDEX IF NOT EXISTS on an ALREADY-EXISTING index must also fail closed inside BEGIN.
+            let head_after_live = primary.primary_logical_head_lsn();
+            set_current_connection_id(93_260);
+            primary.execute_query("BEGIN").unwrap();
+            let ine_existing = primary.execute_query(
+                "CREATE INDEX IF NOT EXISTS idx_t_live ON b93b_tbl USING HASH (amount)",
+            );
+            primary.execute_query("ROLLBACK").unwrap();
+            clear_current_connection_id();
+            assert!(
+                matches!(ine_existing, Err(RedDBError::InvalidOperation(_))),
+                "CREATE INDEX IF NOT EXISTS on existing index inside BEGIN must fail closed"
+            );
+            assert_eq!(primary.primary_logical_head_lsn(), head_after_live);
+
+            primary.checkpoint().expect("primary checkpoint");
+            replica.checkpoint().expect("replica checkpoint");
+        }
+
+        // Cold reopen BOTH Primary and Replica: zero aborted indexes, both duplicate amount=10 rows
+        // present, and only the autocommit live indexes exist.
+        for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
+            let tbl_rows = rt
+                .execute_query("SELECT id FROM b93b_tbl WHERE amount = 10")
+                .expect("select table amount=10");
+            assert_eq!(
+                tbl_rows.result.records.len(),
+                2,
+                "{label}: both duplicate table rows must persist"
+            );
+            let doc_rows = rt
+                .execute_query("SELECT doc_id FROM b93b_doc WHERE amount = 10")
+                .expect("select doc amount=10");
+            assert_eq!(
+                doc_rows.result.records.len(),
+                2,
+                "{label}: both duplicate document rows must persist"
+            );
+
+            let tbl_idx_names: Vec<String> = rt
+                .index_store_ref()
+                .list_indices("b93b_tbl")
+                .into_iter()
+                .map(|i| i.name)
+                .collect();
+            assert!(
+                tbl_idx_names.contains(&"idx_t_live".to_string()),
+                "{label}: autocommit idx_t_live must persist"
+            );
+            for aborted in [
+                "idx_t_hash",
+                "idx_t_uniq_hash",
+                "idx_t_btree",
+                "idx_t_bitmap",
+                "idx_t_ine_new",
+                "idx_sp_tbl_uniq",
+            ] {
+                assert!(
+                    !tbl_idx_names.contains(&aborted.to_string()),
+                    "{label}: aborted index '{aborted}' must not persist"
+                );
+            }
+
+            let doc_idx_names: Vec<String> = rt
+                .index_store_ref()
+                .list_indices("b93b_doc")
+                .into_iter()
+                .map(|i| i.name)
+                .collect();
+            assert!(
+                doc_idx_names.contains(&"idx_d_live".to_string()),
+                "{label}: autocommit idx_d_live must persist"
+            );
+            for aborted in [
+                "idx_d_hash",
+                "idx_d_uniq_btree",
+                "idx_d_ine_new",
+                "idx_sp_doc_uniq",
+            ] {
+                assert!(
+                    !doc_idx_names.contains(&aborted.to_string()),
+                    "{label}: aborted index '{aborted}' must not persist"
+                );
+            }
         }
     }
 }
