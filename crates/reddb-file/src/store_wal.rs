@@ -8,6 +8,188 @@ use std::io;
 
 pub const STORE_WAL_ACTION_VERSION: u8 = 1;
 
+/// Magic prefix for an atomic multi-action embedded transaction WAL envelope.
+///
+/// The leading byte (`b'R' = 0x52`) is disjoint from [`STORE_WAL_ACTION_VERSION`]
+/// (`0x01`), preserving full backward compatibility with legacy single-action
+/// embedded WAL payloads while allowing a multi-statement transaction to occupy
+/// a single CRC-chained V3 embedded WAL frame.
+pub const STORE_WAL_TX_BATCH_MAGIC: [u8; 8] = *b"RDBETXB1";
+pub const STORE_WAL_TX_BATCH_VERSION: u16 = 1;
+const STORE_WAL_TX_BATCH_HEADER_BYTES: usize = 8 + 2 + 4;
+const STORE_WAL_TX_BATCH_CHECKSUM_BYTES: usize = 4;
+const STORE_WAL_TX_BATCH_MIN_BYTES: usize =
+    STORE_WAL_TX_BATCH_HEADER_BYTES + STORE_WAL_TX_BATCH_CHECKSUM_BYTES;
+
+/// Returns `true` if `bytes` begins with the atomic multi-action transaction
+/// envelope magic (`RDBETXB1`).
+#[inline]
+pub fn is_store_wal_tx_batch_envelope(bytes: &[u8]) -> bool {
+    bytes.len() >= STORE_WAL_TX_BATCH_MAGIC.len()
+        && bytes[..STORE_WAL_TX_BATCH_MAGIC.len()] == STORE_WAL_TX_BATCH_MAGIC
+}
+
+/// Encode one or more pre-encoded `StoreWalActionFrame` slices into a single
+/// checksummed atomic transaction batch envelope (`RDBETXB1`).
+///
+/// Layout:
+/// `[magic: 8][version: u16 LE][action_count: u32 LE]([len: u32 LE][bytes])*[crc32: u32 LE]`
+pub fn encode_store_wal_tx_batch_slices(actions: &[&[u8]]) -> io::Result<Vec<u8>> {
+    if actions.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "store wal tx batch cannot be empty",
+        ));
+    }
+    let count = u32::try_from(actions.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "store wal tx batch action count exceeds u32",
+        )
+    })?;
+    let mut total_len = STORE_WAL_TX_BATCH_MIN_BYTES;
+    for action in actions {
+        if action.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "store wal tx batch action cannot be empty",
+            ));
+        }
+        if is_store_wal_tx_batch_envelope(action) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nested store wal tx batch envelope is forbidden",
+            ));
+        }
+        let _ = u32::try_from(action.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "store wal tx batch action length exceeds u32",
+            )
+        })?;
+        total_len = total_len
+            .checked_add(4)
+            .and_then(|n| n.checked_add(action.len()))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "store wal tx batch size overflow",
+                )
+            })?;
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&STORE_WAL_TX_BATCH_MAGIC);
+    out.extend_from_slice(&STORE_WAL_TX_BATCH_VERSION.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for action in actions {
+        out.extend_from_slice(&(action.len() as u32).to_le_bytes());
+        out.extend_from_slice(action);
+    }
+    let checksum = crc32fast::hash(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
+}
+
+/// Encode owned pre-encoded `StoreWalActionFrame` buffers into a single
+/// checksummed atomic transaction batch envelope (`RDBETXB1`).
+pub fn encode_store_wal_tx_batch(actions: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    let slices: Vec<&[u8]> = actions.iter().map(Vec::as_slice).collect();
+    encode_store_wal_tx_batch_slices(&slices)
+}
+
+/// Verify magic, version, trailing CRC32, action count, exact framing, and
+/// return all contained raw `StoreWalActionFrame` byte slices without copying.
+///
+/// Rejects any truncated, bit-flipped, nested, empty, or trailing-garbage
+/// payload before the caller applies any sub-action.
+pub fn decode_store_wal_tx_batch_slices(bytes: &[u8]) -> io::Result<Vec<&[u8]>> {
+    if bytes.len() < STORE_WAL_TX_BATCH_MIN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "store wal tx batch envelope too short",
+        ));
+    }
+    if bytes[..STORE_WAL_TX_BATCH_MAGIC.len()] != STORE_WAL_TX_BATCH_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid store wal tx batch magic",
+        ));
+    }
+    let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if version != STORE_WAL_TX_BATCH_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported store wal tx batch version: {version}"),
+        ));
+    }
+    let body_end = bytes.len() - STORE_WAL_TX_BATCH_CHECKSUM_BYTES;
+    let stored_crc = u32::from_le_bytes([
+        bytes[body_end],
+        bytes[body_end + 1],
+        bytes[body_end + 2],
+        bytes[body_end + 3],
+    ]);
+    let computed_crc = crc32fast::hash(&bytes[..body_end]);
+    if stored_crc != computed_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "store wal tx batch checksum mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
+            ),
+        ));
+    }
+    let count = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "store wal tx batch action count cannot be zero",
+        ));
+    }
+    let body = &bytes[..body_end];
+    let payload_bytes = body_end - STORE_WAL_TX_BATCH_HEADER_BYTES;
+    // Each sub-action needs at least a 4-byte length prefix plus 1 byte of data.
+    if count > payload_bytes / 5 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "store wal tx batch implausible action count",
+        ));
+    }
+    let mut pos = STORE_WAL_TX_BATCH_HEADER_BYTES;
+    let mut slices = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = read_u32(body, &mut pos)? as usize;
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "store wal tx batch contains empty action",
+            ));
+        }
+        if body.len().saturating_sub(pos) < len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated store wal tx batch action",
+            ));
+        }
+        let slice = &body[pos..pos + len];
+        if is_store_wal_tx_batch_envelope(slice) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nested store wal tx batch envelope is forbidden",
+            ));
+        }
+        slices.push(slice);
+        pos += len;
+    }
+    if pos != body_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes in store wal tx batch envelope",
+        ));
+    }
+    Ok(slices)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreWalActionFrame {
     CreateCollection {
@@ -771,5 +953,82 @@ mod tests {
                 .to_string(),
             "unsupported store wal action tag: 99"
         );
+    }
+
+    #[test]
+    fn b73_store_wal_tx_batch_envelope_round_trip_and_strict_validation() {
+        assert_ne!(
+            STORE_WAL_TX_BATCH_MAGIC[0], STORE_WAL_ACTION_VERSION,
+            "batch envelope magic must stay disjoint from legacy single-action version byte"
+        );
+        let a1 = encode_store_wal_action_frame(&StoreWalActionFrame::CreateCollection {
+            name: "accounts".into(),
+        })
+        .unwrap();
+        let a2 = encode_store_wal_action_frame(&StoreWalActionFrame::UpsertEntityRecord {
+            collection: "accounts".into(),
+            record: vec![10, 20, 30, 40],
+        })
+        .unwrap();
+        let a3 = encode_store_wal_action_frame(&StoreWalActionFrame::DeleteEntityRecord {
+            collection: "accounts".into(),
+            entity_id: 9,
+        })
+        .unwrap();
+        assert!(!is_store_wal_tx_batch_envelope(&a1));
+
+        let envelope = encode_store_wal_tx_batch(&[a1.clone(), a2.clone(), a3.clone()]).unwrap();
+        assert!(is_store_wal_tx_batch_envelope(&envelope));
+        let decoded = decode_store_wal_tx_batch_slices(&envelope).unwrap();
+        assert_eq!(decoded, vec![a1.as_slice(), a2.as_slice(), a3.as_slice()]);
+
+        // Every truncated prefix must fail cleanly.
+        for cut in 0..envelope.len() {
+            assert!(
+                decode_store_wal_tx_batch_slices(&envelope[..cut]).is_err(),
+                "truncated prefix len={cut} must be rejected"
+            );
+        }
+
+        // Any 1-bit corruption anywhere in the envelope must fail CRC/magic/version.
+        for pos in [0, 7, 8, 10, 14, envelope.len() / 2, envelope.len() - 1] {
+            let mut bad = envelope.clone();
+            bad[pos] ^= 0x01;
+            assert!(
+                decode_store_wal_tx_batch_slices(&bad).is_err(),
+                "corrupted byte at {pos} must be rejected"
+            );
+        }
+
+        // Trailing bytes (even with recomputed CRC) must be rejected.
+        let mut with_trailing = envelope[..envelope.len() - 4].to_vec();
+        with_trailing.push(0xAA);
+        let crc = crc32fast::hash(&with_trailing);
+        with_trailing.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            decode_store_wal_tx_batch_slices(&with_trailing)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Zero count and impossible count (with valid CRC) must be rejected before allocation.
+        for bogus_count in [0u32, u32::MAX] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&STORE_WAL_TX_BATCH_MAGIC);
+            bad.extend_from_slice(&STORE_WAL_TX_BATCH_VERSION.to_le_bytes());
+            bad.extend_from_slice(&bogus_count.to_le_bytes());
+            let crc = crc32fast::hash(&bad);
+            bad.extend_from_slice(&crc.to_le_bytes());
+            assert_eq!(
+                decode_store_wal_tx_batch_slices(&bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+
+        // Empty batch, empty action, and nested batch envelopes must be rejected.
+        assert!(encode_store_wal_tx_batch(&[]).is_err());
+        assert!(encode_store_wal_tx_batch(&[Vec::new()]).is_err());
+        assert!(encode_store_wal_tx_batch(&[envelope]).is_err());
     }
 }

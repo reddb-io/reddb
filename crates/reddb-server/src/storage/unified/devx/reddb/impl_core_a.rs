@@ -2173,3 +2173,696 @@ mod qualification_scope_tests {
         assert_eq!(selected(), None);
     }
 }
+
+#[cfg(test)]
+mod b73_embedded_atomicity_tests {
+    use super::*;
+    use crate::api::DurabilityMode;
+    use crate::storage::EmbeddedRdbArtifact;
+    use reddb_types::Value;
+
+    fn query_count(rt: &crate::RedDBRuntime, table: &str) -> i64 {
+        let res = rt
+            .execute_query(&format!("SELECT COUNT(*) AS n FROM {table}"))
+            .expect("count query");
+        match res.result.records[0].get("n") {
+            Some(Value::Integer(n)) => *n,
+            other => panic!("unexpected count value: {other:?}"),
+        }
+    }
+
+    fn verify_baseline_rows(rt: &crate::RedDBRuntime, table: &str, baseline: i64) {
+        let res = rt
+            .execute_query(&format!("SELECT id, val FROM {table} ORDER BY id"))
+            .expect("baseline rows query");
+        assert_eq!(res.result.records.len(), baseline as usize);
+        for (idx, row) in res.result.records.iter().enumerate() {
+            let expected_id = (idx as i64) + 1;
+            assert_eq!(row.get("id"), Some(&Value::Integer(expected_id)));
+            assert_eq!(row.get("val"), Some(&Value::Integer(expected_id * 10)));
+        }
+    }
+
+    fn torn_cuts(diff_start: usize, diff_end: usize) -> Vec<(&'static str, usize)> {
+        let mut cuts = Vec::new();
+        let mut push_in_range = |label: &'static str, cut: usize| {
+            if cut > diff_start && cut < diff_end {
+                cuts.push((label, cut));
+            }
+        };
+        push_in_range("plus_1b", diff_start + 1);
+        push_in_range("plus_396b", diff_start + 396);
+        push_in_range("plus_512b", diff_start + 512);
+        push_in_range("plus_4096b", diff_start + 4096);
+        let aligned_4k = ((diff_start + 4095) / 4096) * 4096;
+        push_in_range("aligned_4k", aligned_4k);
+        push_in_range("aligned_4k_plus_4k", aligned_4k + 4096);
+        push_in_range("midpoint", diff_start + (diff_end - diff_start) / 2);
+        push_in_range("len_minus_1", diff_end - 1);
+        cuts
+    }
+
+    #[test]
+    fn b73_embedded_multi_statement_txn_torn_prefix_is_strictly_atomic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("txn_atomic.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_bounded_disk_residency(false)
+                .with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .expect("open embedded runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)")
+            .expect("create table");
+
+        // Committed baseline in snapshot (25 rows) + prior acknowledged WAL txn (25 rows).
+        rt.execute_query("BEGIN").expect("begin seed1");
+        for id in 1..=25_i64 {
+            rt.execute_query_with_params(
+                "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id % 7),
+                    Value::Integer(id * 10),
+                    Value::text(format!("seed-{id:04}-payload-0123456789abcdef")),
+                ],
+            )
+            .expect("insert seed1");
+        }
+        rt.execute_query("COMMIT").expect("commit seed1");
+        rt.checkpoint().expect("checkpoint seed1");
+
+        rt.execute_query("BEGIN").expect("begin seed2");
+        for id in 26..=50_i64 {
+            rt.execute_query_with_params(
+                "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id % 7),
+                    Value::Integer(id * 10),
+                    Value::text(format!("ack-{id:04}-payload-0123456789abcdef")),
+                ],
+            )
+            .expect("insert seed2");
+        }
+        rt.execute_query("COMMIT").expect("commit seed2");
+
+        let baseline = 50_i64;
+        let before_artifact = EmbeddedRdbArtifact::open(&path).expect("open before");
+        let before_wal_frames = EmbeddedRdbArtifact::read_wal_payloads(&before_artifact)
+            .expect("read wal before")
+            .len();
+        let before = std::fs::read(&path).expect("read before image");
+
+        // Unacknowledged multi-statement transaction: 100 individual prepared INSERTs.
+        rt.execute_query("BEGIN").expect("begin txn");
+        for i in 1..=100_i64 {
+            let id = baseline + i;
+            rt.execute_query_with_params(
+                "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id % 7),
+                    Value::Integer(id * 10),
+                    Value::text(format!("txn-{id:04}-payload-0123456789abcdef")),
+                ],
+            )
+            .expect("insert txn row");
+        }
+        rt.execute_query("COMMIT").expect("commit txn");
+
+        let after_artifact = EmbeddedRdbArtifact::open(&path).expect("open after");
+        let after_wal_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
+            .expect("read wal after")
+            .len();
+        let after = std::fs::read(&path).expect("read after image");
+        drop(rt);
+
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "append stayed inside preallocated WAL ring"
+        );
+        let diff_positions: Vec<usize> = before
+            .iter()
+            .zip(after.iter())
+            .enumerate()
+            .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
+            .collect();
+        assert!(!diff_positions.is_empty(), "commit must write WAL bytes");
+        let diff_start = *diff_positions.first().unwrap();
+        let diff_end = *diff_positions.last().unwrap() + 1;
+        let wal_start = after_artifact.manifest.wal_region_offset as usize;
+        let wal_end = wal_start + after_artifact.manifest.wal_region_bytes as usize;
+        assert!(
+            diff_start >= wal_start && diff_end <= wal_end,
+            "diff [{diff_start}, {diff_end}) must stay inside WAL ring [{wal_start}, {wal_end})"
+        );
+        assert_eq!(
+            after_wal_frames,
+            before_wal_frames + 1,
+            "100-statement transaction must emit exactly ONE V3 WAL frame (before={before_wal_frames}, after={after_wal_frames})"
+        );
+
+        // Every torn prefix must reopen cleanly to strictly baseline + 0 rows.
+        for (label, cut) in torn_cuts(diff_start, diff_end) {
+            let torn_path = dir.path().join(format!("torn_{label}.rdb"));
+            let mut torn = before.clone();
+            torn[..cut].copy_from_slice(&after[..cut]);
+            std::fs::write(&torn_path, &torn).expect("write torn image");
+
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&torn_path).with_bounded_disk_residency(false),
+            )
+            .unwrap_or_else(|err| panic!("reopen torn {label} failed: {err}"));
+            let recovered_count = query_count(&reopened, "items");
+            assert_eq!(
+                recovered_count,
+                baseline,
+                "torn prefix {label} (cut={cut}, delta={}) leaked {} partial rows",
+                cut - diff_start,
+                recovered_count - baseline
+            );
+            verify_baseline_rows(&reopened, "items", baseline);
+        }
+
+        // Corrupted last byte of the committed frame must also roll back completely.
+        {
+            let corrupt_path = dir.path().join("corrupt_tail.rdb");
+            let mut corrupt = after.clone();
+            corrupt[diff_end - 1] ^= 0xFF;
+            std::fs::write(&corrupt_path, &corrupt).expect("write corrupt tail image");
+
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&corrupt_path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen corrupt tail");
+            assert_eq!(query_count(&reopened, "items"), baseline);
+            verify_baseline_rows(&reopened, "items", baseline);
+        }
+
+        // Intact post-commit image must recover all baseline + 100 rows.
+        {
+            let intact_path = dir.path().join("intact.rdb");
+            std::fs::write(&intact_path, &after).expect("write intact image");
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&intact_path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen intact");
+            assert_eq!(query_count(&reopened, "items"), baseline + 100);
+        }
+    }
+
+    #[test]
+    fn b73_embedded_strict_async_and_result_cache_modes_preserve_txn_atomicity() {
+        // 1. Strict durability + result cache enabled (exercises extra_actions epoch bundling).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("strict_cache.rdb");
+            let rt = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_bounded_disk_residency(false)
+                    .with_durability_mode(DurabilityMode::Strict),
+            )
+            .expect("open strict runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = true")
+                .expect("enable result cache");
+            rt.execute_query(
+                "CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, payload TEXT)",
+            )
+            .expect("create table");
+            rt.execute_query("BEGIN").expect("begin seed");
+            for id in 1..=10_i64 {
+                rt.execute_query_with_params(
+                    "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(id % 3),
+                        Value::Integer(id * 10),
+                        Value::text(format!("strict-seed-{id:04}")),
+                    ],
+                )
+                .expect("seed row");
+            }
+            rt.execute_query("COMMIT").expect("commit seed");
+            // Warm result cache so subsequent write appends a ResultCacheEpoch extra action.
+            assert_eq!(query_count(&rt, "items"), 10);
+            rt.checkpoint().expect("checkpoint seed");
+
+            let before_frames = EmbeddedRdbArtifact::read_wal_payloads(
+                &EmbeddedRdbArtifact::open(&path).expect("open before"),
+            )
+            .expect("wal before")
+            .len();
+            let before = std::fs::read(&path).expect("read before");
+
+            rt.execute_query("BEGIN").expect("begin strict txn");
+            for id in 11..=70_i64 {
+                rt.execute_query_with_params(
+                    "INSERT INTO items (id, grp, val, payload) VALUES ($1, $2, $3, $4)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(id % 3),
+                        Value::Integer(id * 10),
+                        Value::text(format!("strict-txn-{id:04}-payload-abcdef0123456789")),
+                    ],
+                )
+                .expect("insert strict row");
+            }
+            rt.execute_query("COMMIT").expect("commit strict txn");
+
+            let after_frames = EmbeddedRdbArtifact::read_wal_payloads(
+                &EmbeddedRdbArtifact::open(&path).expect("open after"),
+            )
+            .expect("wal after")
+            .len();
+            let after = std::fs::read(&path).expect("read after");
+            drop(rt);
+
+            assert_eq!(
+                after_frames,
+                before_frames + 1,
+                "strict multi-statement txn (+ epoch extra action) must emit ONE V3 frame"
+            );
+            let diff_positions: Vec<usize> = before
+                .iter()
+                .zip(after.iter())
+                .enumerate()
+                .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
+                .collect();
+            let diff_start = *diff_positions.first().unwrap();
+            let diff_end = *diff_positions.last().unwrap() + 1;
+            for (label, cut) in torn_cuts(diff_start, diff_end) {
+                let torn_path = dir.path().join(format!("strict_torn_{label}.rdb"));
+                let mut torn = before.clone();
+                torn[..cut].copy_from_slice(&after[..cut]);
+                std::fs::write(&torn_path, &torn).expect("write torn");
+                let reopened = crate::RedDBRuntime::with_options(
+                    RedDBOptions::persistent(&torn_path).with_bounded_disk_residency(false),
+                )
+                .expect("reopen torn strict");
+                assert_eq!(query_count(&reopened, "items"), 10, "strict torn {label}");
+                verify_baseline_rows(&reopened, "items", 10);
+            }
+            let intact_path = dir.path().join("strict_intact.rdb");
+            std::fs::write(&intact_path, &after).expect("write intact");
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&intact_path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen intact strict");
+            assert_eq!(query_count(&reopened, "items"), 70);
+        }
+
+        // 2. Async durability mode: two multi-statement txns flushed together preserve per-txn atomicity.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("async_atomic.rdb");
+            let rt = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path)
+                    .with_bounded_disk_residency(false)
+                    .with_durability_mode(DurabilityMode::Async),
+            )
+            .expect("open async runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)")
+                .expect("create table");
+            rt.execute_query("BEGIN").expect("begin seed");
+            for id in 1..=10_i64 {
+                rt.execute_query_with_params(
+                    "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(id * 10),
+                        Value::text(format!("async-seed-{id:04}")),
+                    ],
+                )
+                .expect("insert seed");
+            }
+            rt.execute_query("COMMIT").expect("commit seed");
+            rt.checkpoint().expect("checkpoint seed");
+
+            let before = std::fs::read(&path).expect("read before async");
+            for tx in 0..2_i64 {
+                rt.execute_query("BEGIN").expect("begin async tx");
+                for i in 1..=30_i64 {
+                    let id = 10 + tx * 30 + i;
+                    rt.execute_query_with_params(
+                        "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
+                        &[
+                            Value::Integer(id),
+                            Value::Integer(id * 10),
+                            Value::text(format!("async-tx{tx}-{id:04}-payload-0123456789")),
+                        ],
+                    )
+                    .expect("insert async row");
+                }
+                rt.execute_query("COMMIT").expect("commit async tx");
+            }
+            // Flush async buffer to WAL without checkpointing so both envelopes sit in WAL.
+            rt.db()
+                .store()
+                .flush_embedded_async_buffer(&path)
+                .expect("flush async wal");
+
+            let after_artifact = EmbeddedRdbArtifact::open(&path).expect("open async after");
+            let after_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
+                .expect("read async wal")
+                .len();
+            assert_eq!(
+                after_frames, 2,
+                "two async multi-statement txns must emit exactly 2 V3 frames"
+            );
+            let after = std::fs::read(&path).expect("read after async");
+            drop(rt);
+
+            let diff_positions: Vec<usize> = before
+                .iter()
+                .zip(after.iter())
+                .enumerate()
+                .filter_map(|(idx, (a, b))| (a != b).then_some(idx))
+                .collect();
+            let diff_start = *diff_positions.first().unwrap();
+            let diff_end = *diff_positions.last().unwrap() + 1;
+            for (label, cut) in torn_cuts(diff_start, diff_end) {
+                let torn_path = dir.path().join(format!("async_torn_{label}.rdb"));
+                let mut torn = before.clone();
+                torn[..cut].copy_from_slice(&after[..cut]);
+                std::fs::write(&torn_path, &torn).expect("write async torn");
+                let reopened = crate::RedDBRuntime::with_options(
+                    RedDBOptions::persistent(&torn_path).with_bounded_disk_residency(false),
+                )
+                .expect("reopen async torn");
+                let count = query_count(&reopened, "items");
+                assert!(
+                    count == 10 || count == 40,
+                    "async torn {label} must recover strictly whole txn boundaries (10 or 40), got {count}"
+                );
+            }
+            let intact_path = dir.path().join("async_intact.rdb");
+            std::fs::write(&intact_path, &after).expect("write async intact");
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&intact_path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen async intact");
+            assert_eq!(query_count(&reopened, "items"), 70);
+        }
+    }
+
+    #[test]
+    fn b73_embedded_multi_statement_txn_wal_ring_wraparound_is_atomic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wraparound.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_bounded_disk_residency(false)
+                .with_durability_mode(DurabilityMode::WalDurableGrouped),
+        )
+        .expect("open runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, val INT, payload TEXT)")
+            .expect("create table");
+        rt.checkpoint().expect("initial checkpoint");
+
+        // Advance the circular WAL append pointer until it sits within 3 KiB of the
+        // end of the 64 KiB WAL ring, then checkpoint so wal_live_bytes == 0 while
+        // wal_recovery_boundary stays right near the tail of the ring.
+        let mut next_id = 1_i64;
+        let filler_payload = "W".repeat(900);
+        loop {
+            let open = EmbeddedRdbArtifact::open(&path).expect("open ring probe");
+            let wal_end = open.manifest.wal_region_offset + open.manifest.wal_region_bytes;
+            let remaining_to_tail = wal_end - open.manifest.wal_recovery_boundary;
+            if remaining_to_tail <= 3072 && remaining_to_tail >= 512 {
+                break;
+            }
+            assert!(
+                next_id < 500,
+                "failed to position WAL boundary near ring end"
+            );
+            rt.execute_query_with_params(
+                "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(next_id),
+                    Value::Integer(next_id * 10),
+                    Value::text(filler_payload.clone()),
+                ],
+            )
+            .expect("advance ring pointer");
+            next_id += 1;
+        }
+        rt.checkpoint().expect("quiesce ring at tail boundary");
+
+        let baseline = next_id - 1;
+        let before_open = EmbeddedRdbArtifact::open(&path).expect("open before wrap");
+        assert_eq!(before_open.manifest.wal_live_bytes, 0);
+        let wal_start = before_open.manifest.wal_region_offset as usize;
+        let wal_len = before_open.manifest.wal_region_bytes as usize;
+        let wal_end = wal_start + wal_len;
+        let tail_start = before_open.manifest.wal_recovery_boundary as usize;
+        assert!(
+            wal_end - tail_start <= 3072 && wal_end - tail_start >= 512,
+            "expected append boundary near ring end, got remaining={}",
+            wal_end - tail_start
+        );
+        let before = std::fs::read(&path).expect("read before wrap");
+
+        // Commit a 100-statement transaction (~10 KiB) that MUST wrap around the ring.
+        rt.execute_query("BEGIN").expect("begin wrapped txn");
+        for i in 0..100_i64 {
+            let id = baseline + 1 + i;
+            rt.execute_query_with_params(
+                "INSERT INTO items (id, val, payload) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(id * 10),
+                    Value::text(format!("wrap-{id:04}-payload-0123456789abcdef0123456789")),
+                ],
+            )
+            .expect("insert wrapped row");
+        }
+        rt.execute_query("COMMIT").expect("commit wrapped txn");
+
+        let after_open = EmbeddedRdbArtifact::open(&path).expect("open after wrap");
+        let after_boundary = after_open.manifest.wal_recovery_boundary as usize;
+        assert!(
+            after_boundary < tail_start,
+            "wrapped single-frame txn must wrap boundary past ring end (before={tail_start}, after={after_boundary})"
+        );
+        assert_eq!(
+            EmbeddedRdbArtifact::read_wal_payloads(&after_open)
+                .expect("read wrapped wal")
+                .len(),
+            1,
+            "wrapped 100-statement txn must occupy exactly ONE V3 frame"
+        );
+        let after = std::fs::read(&path).expect("read after wrap");
+        drop(rt);
+        assert_eq!(before.len(), after.len());
+
+        // Tear 1: partial tail written before wrap boundary (512 B).
+        let tear_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("tail_512b", {
+                let mut img = before.clone();
+                img[tail_start..tail_start + 512]
+                    .copy_from_slice(&after[tail_start..tail_start + 512]);
+                img
+            }),
+            // Tear 2: entire tail segment written, wrapped head segment completely unwritten.
+            ("tail_only_no_head", {
+                let mut img = before.clone();
+                img[tail_start..wal_end].copy_from_slice(&after[tail_start..wal_end]);
+                img
+            }),
+            // Tear 3: entire tail segment + first 512 B of wrapped head written.
+            ("tail_plus_head_512b", {
+                let mut img = before.clone();
+                img[tail_start..wal_end].copy_from_slice(&after[tail_start..wal_end]);
+                let head_cut = (wal_start + 512).min(after_boundary - 1);
+                img[wal_start..head_cut].copy_from_slice(&after[wal_start..head_cut]);
+                img
+            }),
+            // Tear 4: entire tail + all of wrapped head except the very last byte.
+            ("tail_plus_head_minus_1", {
+                let mut img = before.clone();
+                img[tail_start..wal_end].copy_from_slice(&after[tail_start..wal_end]);
+                img[wal_start..after_boundary - 1]
+                    .copy_from_slice(&after[wal_start..after_boundary - 1]);
+                img
+            }),
+            // Tear 5: intact wrapped write with corrupted final byte.
+            ("corrupt_wrapped_last_byte", {
+                let mut img = after.clone();
+                img[after_boundary - 1] ^= 0x5A;
+                img
+            }),
+        ];
+
+        for (label, img) in tear_cases {
+            let torn_path = dir.path().join(format!("wrap_torn_{label}.rdb"));
+            std::fs::write(&torn_path, &img).expect("write wrapped torn image");
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&torn_path).with_bounded_disk_residency(false),
+            )
+            .unwrap_or_else(|err| panic!("reopen wrapped torn {label} failed: {err}"));
+            assert_eq!(
+                query_count(&reopened, "items"),
+                baseline,
+                "wrapped torn {label} must recover strictly baseline + 0 rows"
+            );
+            verify_baseline_rows(&reopened, "items", baseline);
+        }
+
+        // Intact wrapped image recovers baseline + 100 rows cleanly.
+        let intact_path = dir.path().join("wrap_intact.rdb");
+        std::fs::write(&intact_path, &after).expect("write wrapped intact");
+        let reopened = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&intact_path).with_bounded_disk_residency(false),
+        )
+        .expect("reopen wrapped intact");
+        assert_eq!(query_count(&reopened, "items"), baseline + 100);
+    }
+
+    #[test]
+    fn b73_embedded_oversized_multi_statement_txn_overflow_and_reopen() {
+        for mode in [DurabilityMode::WalDurableGrouped, DurabilityMode::Strict] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(format!("oversized_{mode:?}.rdb"));
+            {
+                let rt = crate::RedDBRuntime::with_options(
+                    RedDBOptions::persistent(&path)
+                        .with_bounded_disk_residency(false)
+                        .with_durability_mode(mode),
+                )
+                .expect("open runtime");
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .expect("disable result cache");
+                rt.execute_query("CREATE TABLE blobs (id INT PRIMARY KEY, body TEXT)")
+                    .expect("create table");
+                rt.checkpoint().expect("checkpoint empty table");
+
+                // Incompressible ~900 B rows * 120 statements > initial 64 KiB WAL region.
+                rt.execute_query("BEGIN").expect("begin oversized txn");
+                for id in 1..=120_i64 {
+                    let mut state = (id as u64)
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1);
+                    let body: String = (0..900)
+                        .map(|_| {
+                            state = state
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
+                            char::from(b'!' + ((state >> 32) % 90) as u8)
+                        })
+                        .collect();
+                    rt.execute_query_with_params(
+                        "INSERT INTO blobs (id, body) VALUES ($1, $2)",
+                        &[Value::Integer(id), Value::text(body)],
+                    )
+                    .expect("insert oversized row");
+                }
+                rt.execute_query("COMMIT").expect("commit oversized txn");
+
+                // Follow up with a second multi-statement txn into the expanded WAL.
+                rt.execute_query("BEGIN").expect("begin followup txn");
+                for id in 121..=140_i64 {
+                    rt.execute_query_with_params(
+                        "INSERT INTO blobs (id, body) VALUES ($1, $2)",
+                        &[
+                            Value::Integer(id),
+                            Value::text(format!("after-expand-{id}")),
+                        ],
+                    )
+                    .expect("insert followup row");
+                }
+                rt.execute_query("COMMIT").expect("commit followup txn");
+            }
+
+            let open = EmbeddedRdbArtifact::open(&path).expect("open after oversized");
+            assert!(
+                open.manifest.wal_region_bytes > 64 * 1024,
+                "oversized multi-statement txn must expand WAL region cleanly ({mode:?})"
+            );
+            let reopened = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen after oversized");
+            assert_eq!(query_count(&reopened, "blobs"), 140, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn b73_embedded_legacy_single_frame_wal_replays_alongside_tx_batch_envelope() {
+        use crate::storage::{EntityId, UnifiedEntity};
+        use reddb_engine::storage::store_wal::StoreWalAction;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy_compat.rdb");
+        let format_version = {
+            let rt = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("open runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, val INT)")
+                .expect("create table");
+            rt.execute_query("INSERT INTO items (id, val) VALUES (1, 10)")
+                .expect("seed row");
+            rt.checkpoint().expect("checkpoint seed");
+            rt.db().store().format_version()
+        };
+
+        // Append two legacy raw single-action V3 WAL frames directly (first byte == 0x01).
+        let legacy_1 = {
+            let mut e = UnifiedEntity::table_row(
+                EntityId::new(1001),
+                "items",
+                1001,
+                vec![Value::Integer(2), Value::Integer(20)],
+            );
+            e.ensure_table_logical_id();
+            StoreWalAction::upsert_entity("items", &e, None, format_version).encode()
+        };
+        let legacy_2 = {
+            let mut e = UnifiedEntity::table_row(
+                EntityId::new(1002),
+                "items",
+                1002,
+                vec![Value::Integer(3), Value::Integer(30)],
+            );
+            e.ensure_table_logical_id();
+            StoreWalAction::upsert_entity("items", &e, None, format_version).encode()
+        };
+        assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_1));
+        assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_2));
+        EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy_1, legacy_2])
+            .expect("append legacy v3 frames");
+
+        // Reopen, verify legacy frames replayed, then commit a new RDBETXB1 batch txn.
+        {
+            let rt = crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen with legacy frames");
+            assert_eq!(query_count(&rt, "items"), 3);
+            rt.execute_query("BEGIN").expect("begin mixed txn");
+            rt.execute_query("INSERT INTO items (id, val) VALUES (4, 40)")
+                .expect("insert 4");
+            rt.execute_query("INSERT INTO items (id, val) VALUES (5, 50)")
+                .expect("insert 5");
+            rt.execute_query("COMMIT").expect("commit mixed txn");
+        }
+
+        // Verify all 5 rows (snapshot + legacy single frames + new RDBETXB1 batch) survive reopen.
+        let rt = crate::RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("final reopen");
+        assert_eq!(query_count(&rt, "items"), 5);
+        verify_baseline_rows(&rt, "items", 5);
+    }
+}

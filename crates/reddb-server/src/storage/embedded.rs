@@ -58,6 +58,7 @@ struct EmbeddedAsyncState {
     window_ms: AtomicU64,
     #[cfg(not(target_family = "wasm"))]
     wal_flush_count: Arc<AtomicU64>,
+    wal_free_bytes: Arc<AtomicU64>,
     inner: Mutex<EmbeddedAsyncBuffer>,
     changed: Condvar,
 }
@@ -132,7 +133,8 @@ impl EmbeddedAsyncState {
             let mut buf = state.lock_buf();
             buf.flushing = false;
             match result {
-                Ok(_) => {
+                Ok(open) => {
+                    update_wal_free_bytes(&state.wal_free_bytes, &open);
                     state.wal_flush_count.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(RedDBError::InvalidOperation(msg))
@@ -182,6 +184,7 @@ impl EmbeddedSnapshotFence {
             buf.oldest = None;
             buf.needs_overflow_checkpoint = false;
             buf.snapshot_in_progress = false;
+            state.wal_free_bytes.store(u64::MAX, Ordering::Release);
             state.changed.notify_all();
         }
     }
@@ -202,8 +205,17 @@ pub(crate) struct EmbeddedCommitSession {
     path: PathBuf,
     live_mode: AtomicU8,
     wal_flush_count: Arc<AtomicU64>,
+    wal_free_bytes: Arc<AtomicU64>,
     async_state: Arc<EmbeddedAsyncState>,
     collection_async_windows: parking_lot::RwLock<HashMap<String, u64>>,
+}
+
+fn update_wal_free_bytes(slot: &AtomicU64, open: &EmbeddedRdbOpen) {
+    let free = open
+        .manifest
+        .wal_region_bytes
+        .saturating_sub(open.manifest.wal_live_bytes);
+    slot.store(free, Ordering::Release);
 }
 
 impl EmbeddedCommitSession {
@@ -278,6 +290,10 @@ impl EmbeddedCommitSession {
         self.wal_flush_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn note_wal_free_bytes(&self, open: &EmbeddedRdbOpen) {
+        update_wal_free_bytes(&self.wal_free_bytes, open);
+    }
+
     pub(crate) fn async_buffered_count(&self) -> u64 {
         self.async_state.lock_buf().payloads.len() as u64
     }
@@ -345,7 +361,10 @@ impl EmbeddedCommitSession {
         #[cfg(not(target_family = "wasm"))]
         let wasm_window_elapsed = false;
 
+        let known_free = self.wal_free_bytes.load(Ordering::Acquire);
+        let exceeds_known_wal_free = known_free != u64::MAX && buf.bytes > known_free;
         let flush_now = buf.needs_overflow_checkpoint
+            || exceeds_known_wal_free
             || buf.bytes >= EMBEDDED_ASYNC_MAX_BYTES
             || buf.statements >= EMBEDDED_ASYNC_MAX_STATEMENTS
             || wasm_window_elapsed;
@@ -422,6 +441,7 @@ impl EmbeddedCommitSession {
         options: reddb_file::embedded::EmbeddedGroupCommitOptions,
     ) -> RedDBResult<EmbeddedRdbOpen> {
         let out = map_result(self.inner.append(payloads, options))?;
+        update_wal_free_bytes(&self.wal_free_bytes, &out);
         self.wal_flush_count.fetch_add(1, Ordering::Relaxed);
         Ok(out)
     }
@@ -433,6 +453,7 @@ impl EmbeddedCommitSession {
         map_result(self.inner.enqueue(payloads, options)).map(|inner| PendingEmbeddedAppend {
             inner,
             wal_flush_count: Arc::clone(&self.wal_flush_count),
+            wal_free_bytes: Arc::clone(&self.wal_free_bytes),
         })
     }
     pub(crate) fn enqueue_owned(
@@ -443,6 +464,7 @@ impl EmbeddedCommitSession {
         map_result(self.inner.enqueue_owned(payloads, options)).map(|inner| PendingEmbeddedAppend {
             inner,
             wal_flush_count: Arc::clone(&self.wal_flush_count),
+            wal_free_bytes: Arc::clone(&self.wal_free_bytes),
         })
     }
 }
@@ -484,11 +506,13 @@ impl Drop for EmbeddedCommitSession {
 pub(crate) struct PendingEmbeddedAppend {
     inner: reddb_file::embedded::PendingEmbeddedAppend,
     wal_flush_count: Arc<AtomicU64>,
+    wal_free_bytes: Arc<AtomicU64>,
 }
 
 impl PendingEmbeddedAppend {
     pub(crate) fn wait(&self) -> RedDBResult<EmbeddedRdbOpen> {
         let out = map_result(self.inner.wait())?;
+        update_wal_free_bytes(&self.wal_free_bytes, &out);
         self.wal_flush_count.fetch_add(1, Ordering::Relaxed);
         Ok(out)
     }
@@ -498,6 +522,7 @@ impl EmbeddedRdbArtifact {
     pub(crate) fn group_commit_session(path: impl AsRef<Path>) -> EmbeddedCommitSession {
         let path_buf = path.as_ref().to_path_buf();
         let wal_flush_count = Arc::new(AtomicU64::new(0));
+        let wal_free_bytes = Arc::new(AtomicU64::new(u64::MAX));
         EmbeddedCommitSession {
             inner: reddb_file::EmbeddedRdbArtifact::group_commit_session(&path_buf),
             async_state: Arc::new(EmbeddedAsyncState {
@@ -506,12 +531,14 @@ impl EmbeddedRdbArtifact {
                 window_ms: AtomicU64::new(DEFAULT_EMBEDDED_ASYNC_WINDOW_MS),
                 #[cfg(not(target_family = "wasm"))]
                 wal_flush_count: Arc::clone(&wal_flush_count),
+                wal_free_bytes: Arc::clone(&wal_free_bytes),
                 inner: Mutex::new(EmbeddedAsyncBuffer::default()),
                 changed: Condvar::new(),
             }),
             path: path_buf,
             live_mode: AtomicU8::new(EMBEDDED_MODE_UNSET),
             wal_flush_count,
+            wal_free_bytes,
             collection_async_windows: parking_lot::RwLock::new(HashMap::new()),
         }
     }

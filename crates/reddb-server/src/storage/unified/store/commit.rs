@@ -4841,7 +4841,7 @@ impl UnifiedStore {
         has_user_action.then_some(min_window?)
     }
 
-    fn flush_embedded_async_buffer(&self, path: &Path) -> Result<(), StoreError> {
+    pub(crate) fn flush_embedded_async_buffer(&self, path: &Path) -> Result<(), StoreError> {
         let Some(session) = self.embedded_commit_session.get() else {
             return Ok(());
         };
@@ -5195,7 +5195,70 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// Pack an embedded transaction's logical WAL actions into a single WAL
+    /// payload so a multi-action commit occupies ONE V3 `RDBEWAL1` frame
+    /// (all-or-nothing under torn writes), while single-action commits retain
+    /// their exact legacy zero-overhead encoding.
+    fn encode_embedded_wal_transaction_payload(
+        actions: &[StoreWalAction],
+        extra_actions: &[StoreWalAction],
+    ) -> Result<Vec<u8>, StoreError> {
+        let total = actions.len() + extra_actions.len();
+        debug_assert!(total > 0);
+        if total == 1 {
+            let single = actions
+                .first()
+                .or_else(|| extra_actions.first())
+                .ok_or_else(|| {
+                    StoreError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "empty embedded wal transaction",
+                    ))
+                })?;
+            return Ok(single.encode());
+        }
+        let mut encoded = Vec::with_capacity(total);
+        for action in actions {
+            encoded.push(action.encode());
+        }
+        for action in extra_actions {
+            encoded.push(action.encode());
+        }
+        reddb_file::encode_store_wal_tx_batch(&encoded).map_err(StoreError::Io)
+    }
+
+    fn encode_embedded_preframed_wal_payload(
+        primary_action_bytes: &[u8],
+        extra_actions: &[StoreWalAction],
+    ) -> Result<Vec<u8>, StoreError> {
+        if extra_actions.is_empty() {
+            return Ok(primary_action_bytes.to_vec());
+        }
+        let extra_encoded: Vec<Vec<u8>> =
+            extra_actions.iter().map(StoreWalAction::encode).collect();
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + extra_encoded.len());
+        slices.push(primary_action_bytes);
+        for bytes in &extra_encoded {
+            slices.push(bytes.as_slice());
+        }
+        reddb_file::encode_store_wal_tx_batch_slices(&slices).map_err(StoreError::Io)
+    }
+
     pub(crate) fn apply_encoded_store_wal_action(&self, payload: &[u8]) -> Result<(), StoreError> {
+        if reddb_file::is_store_wal_tx_batch_envelope(payload) {
+            let slices =
+                reddb_file::decode_store_wal_tx_batch_slices(payload).map_err(StoreError::Io)?;
+            let mut decoded = Vec::with_capacity(slices.len());
+            for slice in slices {
+                decoded.push(StoreWalAction::decode(slice).map_err(StoreError::Io)?);
+            }
+            // Apply only after the entire transaction envelope (magic, version,
+            // CRC32, exact framing, and every sub-action) has decoded cleanly.
+            for action in &decoded {
+                self.apply_replayed_action(action, true)?;
+            }
+            return Ok(());
+        }
         let action = StoreWalAction::decode(payload).map_err(StoreError::Io)?;
         self.apply_replayed_action(&action, true)
     }
@@ -5221,13 +5284,8 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
-        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
-        for action in actions {
-            payloads.push(action.encode());
-        }
-        for action in &extra_actions {
-            payloads.push(action.encode());
-        }
+        let tx_payload = Self::encode_embedded_wal_transaction_payload(actions, &extra_actions)?;
+        let mut payloads: Vec<Vec<u8>> = vec![tx_payload];
         let async_window_override = if self.effective_durability_mode() == DurabilityMode::Async {
             Some(None)
         } else {
@@ -5337,6 +5395,7 @@ impl UnifiedStore {
         .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
         snap_fence.commit_snapshot();
         if let Some(session) = self.embedded_commit_session.get() {
+            session.note_wal_free_bytes(&checkpoint);
             session.note_physical_flush();
         }
         fence.0 = None;
@@ -5422,15 +5481,11 @@ impl UnifiedStore {
             let mut extra_actions = Vec::new();
             let epoch_guard =
                 self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
-            let mut payloads: Vec<Vec<u8>> =
-                Vec::with_capacity(prior.len() + actions.len() + extra_actions.len());
+            let tx_payload =
+                Self::encode_embedded_wal_transaction_payload(actions, &extra_actions)?;
+            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(prior.len() + 1);
             payloads.extend(prior);
-            for action in actions {
-                payloads.push(action.encode());
-            }
-            for action in &extra_actions {
-                payloads.push(action.encode());
-            }
+            payloads.push(tx_payload);
             let options = self.config.group_commit;
             return session
                 .enqueue_owned(
@@ -5521,13 +5576,13 @@ impl UnifiedStore {
                 &prepared.collection,
                 &mut extra_actions,
             )?;
-            let mut payloads: Vec<Vec<u8>> =
-                Vec::with_capacity(prior.len() + 1 + extra_actions.len());
+            let tx_payload = Self::encode_embedded_preframed_wal_payload(
+                prepared.action_bytes(),
+                &extra_actions,
+            )?;
+            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(prior.len() + 1);
             payloads.extend(prior);
-            payloads.push(prepared.action_bytes().to_vec());
-            for action in &extra_actions {
-                payloads.push(action.encode());
-            }
+            payloads.push(tx_payload);
             let options = self.config.group_commit;
             return session
                 .enqueue_owned(
@@ -5660,11 +5715,9 @@ impl UnifiedStore {
             &prepared.collection,
             &mut extra_actions,
         )?;
-        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(1 + extra_actions.len());
-        payloads.push(prepared.action_bytes().to_vec());
-        for action in &extra_actions {
-            payloads.push(action.encode());
-        }
+        let tx_payload =
+            Self::encode_embedded_preframed_wal_payload(prepared.action_bytes(), &extra_actions)?;
+        let mut payloads: Vec<Vec<u8>> = vec![tx_payload];
         let async_window_override = if self.effective_durability_mode() == DurabilityMode::Async {
             Some(None)
         } else {
@@ -7758,6 +7811,47 @@ mod tests {
                     .get_field("value")
             );
         }
+    }
+
+    #[test]
+    fn b73_corrupt_subaction_in_tx_batch_envelope_applies_zero_actions() {
+        let (_directory, _path, store) = embedded_fixture(DurabilityMode::WalDurableGrouped, 0);
+        store.create_collection("items").expect("create collection");
+        let make_row = |id: u64| {
+            let entity = UnifiedEntity::table_row(
+                EntityId::new(id),
+                "items",
+                id,
+                vec![Value::Integer(id as i64)],
+            );
+            StoreWalAction::upsert_entity("items", &entity, None, store.format_version()).encode()
+        };
+        let valid_1 = make_row(1);
+        let valid_2 = make_row(2);
+        // Valid outer envelope CRC, but the 3rd action has an unsupported tag.
+        let corrupt_3 = vec![reddb_file::STORE_WAL_ACTION_VERSION, 99u8];
+        let bad_envelope =
+            reddb_file::encode_store_wal_tx_batch(&[valid_1.clone(), valid_2.clone(), corrupt_3])
+                .expect("encode envelope");
+        assert!(
+            store.apply_encoded_store_wal_action(&bad_envelope).is_err(),
+            "envelope with corrupt 3rd sub-action must fail replay"
+        );
+        assert_eq!(
+            store.get_collection("items").expect("collection").count(),
+            0,
+            "zero sub-actions may be applied when any sub-action in the envelope fails decode"
+        );
+
+        let good_envelope =
+            reddb_file::encode_store_wal_tx_batch(&[valid_1, valid_2]).expect("good envelope");
+        store
+            .apply_encoded_store_wal_action(&good_envelope)
+            .expect("good envelope applies atomically");
+        assert_eq!(
+            store.get_collection("items").expect("collection").count(),
+            2
+        );
     }
 
     /// Serialise tests that mutate `REDDB_GROUP_COMMIT_WINDOW_US`.
