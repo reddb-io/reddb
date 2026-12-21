@@ -1,0 +1,40 @@
+# RedDB Cluster (`3N+ RF=3`) on Kubernetes
+
+Symmetric 3-node (or `3N+`, e.g. 5-node) HA cluster with replication factor `3`:
+
+- **Strict Network Separation:**
+  - Client Service (`reddb-cluster`, `sessionAffinity: None`) exposes **RedWire (`5050`), HTTP (`5000`), and optional PGWire (`5432`) ONLY** — NEVER internal gRPC (`55055`).
+  - Private Headless Cluster Service (`reddb-cluster-headless`, `clusterIP: None`) exposes internal gRPC / supervisor / replication (`55055`) ONLY.
+- **Default `NetworkPolicy`:** Restricts port `55055` strictly to `reddb-cluster` pods.
+- **Mandatory `REDDB_SUPERVISOR_SHARED_SECRET`:** Injected via Kubernetes Secret `reddb-supervisor`.
+- **Production Reliability:** Required `1`-pod-per-node anti-affinity (`requiredDuringSchedulingIgnoredDuringExecution`), `PodDisruptionBudget` (`maxUnavailable: 1`), `/health/ready` readiness probes, bounded disk residency (`REDDB_MEMORY_BUDGET=1536MiB`).
+
+## Deploy with `kubectl`
+
+```bash
+kubectl create namespace reddb-cluster
+
+# 1. Create required supervisor shared secret out-of-band
+kubectl -n reddb-cluster create secret generic reddb-supervisor \
+  --from-literal=shared-secret="$(openssl rand -hex 32)"
+
+# 2. Apply 3N+ RF=3 cluster manifests
+kubectl apply -f examples/kubernetes/cluster/manifest.yaml
+
+# 3. Verify all 3 pods spread across 3 distinct nodes and reach Ready
+kubectl -n reddb-cluster get pods -o wide
+```
+
+## Deploy with Helm
+
+```bash
+helm install reddb ./charts/reddb \
+  --namespace reddb-cluster --create-namespace \
+  --set mode=cluster \
+  --set cluster.replicaCount=3 \
+  --set cluster.replicationFactor=3 \
+  --set storage.memoryBudget=1536MiB \
+  --set supervisor.sharedSecret.existingSecret=reddb-supervisor
+```
+
+*(For single-node dev clusters such as `kind` or `minikube`, override anti-affinity with `--set cluster.podAntiAffinityPreset=soft`.)*

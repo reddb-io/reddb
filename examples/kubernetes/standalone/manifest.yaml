@@ -1,0 +1,262 @@
+# RedDB Standalone — StatefulSet + PVC + Client Service + Secret + NetworkPolicy
+# Create the auth secret before applying:
+#   kubectl create namespace reddb-standalone
+#   kubectl -n reddb-standalone create secret generic reddb-auth \
+#     --from-literal=username=admin \
+#     --from-literal=password="$(openssl rand -base64 24)"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: reddb-standalone
+  labels:
+    kubernetes.io/metadata.name: reddb-standalone
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reddb-standalone
+  namespace: reddb-standalone
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reddb-standalone-config
+  namespace: reddb-standalone
+data:
+  RUST_LOG: "info"
+  REDDB_TOPOLOGY: "standalone"
+  REDDB_NODE_ROLE: "standalone"
+  REDDB_STORAGE_PRESET: "embedded"
+  REDDB_STORAGE_PROFILE: "embedded"
+  REDDB_STORAGE_PACKAGING: "single-file"
+  REDDB_DATA_PATH: "/data/data.rdb"
+  REDDB_MEMORY_BUDGET: "1536MiB"
+  REDDB_WIRE_BIND_ADDR: "0.0.0.0:5050"
+  REDDB_HTTP_BIND_ADDR: "0.0.0.0:5000"
+  REDDB_GRPC_BIND_ADDR: "0.0.0.0:55055"
+---
+# Client Service — exposes ONLY client ports (RedWire, HTTP; optional PGWire).
+# Internal gRPC (55055) is NEVER exposed on the Client Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-standalone
+  namespace: reddb-standalone
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-standalone
+    app.kubernetes.io/component: primary
+    reddb.io/service-role: client
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-standalone
+    app.kubernetes.io/component: primary
+  ports:
+    - name: wire
+      port: 5050
+      targetPort: wire
+      protocol: TCP
+      appProtocol: tcp
+    - name: http
+      port: 5000
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+    # Uncomment when enabling `--pg-bind 0.0.0.0:5432` below:
+    # - name: pgwire
+    #   port: 5432
+    #   targetPort: pgwire
+    #   protocol: TCP
+    #   appProtocol: tcp
+---
+# Private Headless Service — internal gRPC port ONLY.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-standalone-headless
+  namespace: reddb-standalone
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-standalone
+    app.kubernetes.io/component: primary
+    reddb.io/service-role: internal-replication
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-standalone
+    app.kubernetes.io/component: primary
+  ports:
+    - name: grpc
+      port: 55055
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: reddb-standalone
+  namespace: reddb-standalone
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-standalone
+    app.kubernetes.io/component: primary
+spec:
+  serviceName: reddb-standalone-headless
+  replicas: 1
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-standalone
+      app.kubernetes.io/component: primary
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: reddb
+        app.kubernetes.io/instance: reddb-standalone
+        app.kubernetes.io/component: primary
+    spec:
+      serviceAccountName: reddb-standalone
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reddb
+          image: ghcr.io/reddb-io/reddb:1.62.20
+          imagePullPolicy: IfNotPresent
+          args:
+            - server
+            # - --pg-bind
+            # - 0.0.0.0:5432
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: reddb-standalone-config
+          env:
+            - name: REDDB_PRESET
+              value: "production"
+            - name: REDDB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: username
+            - name: REDDB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-auth
+                  key: password
+          ports:
+            - name: wire
+              containerPort: 5050
+              protocol: TCP
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+            - name: grpc
+              containerPort: 55055
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: reddb-standalone
+  namespace: reddb-standalone
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-standalone
+  policyTypes:
+    - Ingress
+  ingress:
+    # Internal gRPC stays isolated strictly to RedDB pods in this instance.
+    - ports:
+        - port: 55055
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: reddb
+              app.kubernetes.io/instance: reddb-standalone
+    # Client ports (RedWire + HTTP) allowed within the namespace.
+    - ports:
+        - port: 5050
+          protocol: TCP
+        - port: 5000
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: reddb-standalone

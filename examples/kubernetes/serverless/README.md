@@ -1,0 +1,41 @@
+# RedDB Serverless on Kubernetes
+
+Single-writer `Deployment` tuned for ephemeral / scale-to-zero / remote-backed
+environments:
+
+- **Bounded memory (`REDDB_MEMORY_BUDGET=256MiB`):** Explicit memory budget matching container limits (`256Mi` request / `512Mi` limit).
+- **Fast drain & shutdown:** `RED_DRAIN_TIMEOUT_SECS=10`, `RED_SHUTDOWN_TIMEOUT_SECS=15`, `terminationGracePeriodSeconds: 20`, with `RED_AUTO_RESTORE=true` and `RED_BACKUP_ON_SHUTDOWN=true`.
+- **Strict network separation:** Client Service (`sessionAffinity: None`) exposes HTTP and RedWire ONLY (never internal gRPC `55055`).
+
+## Deploy with `kubectl`
+
+```bash
+# Apply serverless manifests (defaults to local emptyDir + optional remote backend)
+kubectl apply -f examples/kubernetes/serverless/manifest.yaml
+
+# Wait for rollout
+kubectl -n reddb-serverless rollout status deployment/reddb-serverless
+```
+
+For remote object storage (S3/R2/MinIO), create an S3 credentials Secret and
+set `RED_BACKEND: "s3"`, `RED_S3_BUCKET`, `RED_S3_ENDPOINT`, and `RED_LEASE_REQUIRED: "true"`
+in `reddb-serverless-config`.
+
+## Deploy with Helm
+
+```bash
+helm install reddb ./charts/reddb \
+  --namespace reddb-serverless --create-namespace \
+  --set mode=serverless \
+  --set storage.memoryBudget=256MiB \
+  --set primary.resources.requests.memory=256Mi \
+  --set primary.resources.limits.memory=512Mi \
+  --set primary.terminationGracePeriodSeconds=20 \
+  --set serverless.shutdownTimeoutSeconds=15 \
+  --set serverless.drainTimeoutSeconds=10 \
+  --set remote.enabled=true \
+  --set remote.backend=s3 \
+  --set remote.s3.bucket=reddb-serverless \
+  --set remote.s3.existingSecret=reddb-s3 \
+  --set serverless.lease.required=true
+```

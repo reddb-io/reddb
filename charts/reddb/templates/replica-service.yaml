@@ -1,4 +1,6 @@
 {{- if and (eq .Values.mode "primary-replica") (gt (int .Values.replica.replicaCount) 0) -}}
+# Replica Read-Only Client Service — exposes ONLY client-facing protocols.
+# Internal gRPC/supervisor ports stay strictly on the private headless Service.
 apiVersion: v1
 kind: Service
 metadata:
@@ -7,29 +9,26 @@ metadata:
   labels:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: replica
+    reddb.io/service-role: client
   {{- with .Values.replica.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
   type: {{ .Values.replica.service.type }}
+  sessionAffinity: {{ default "None" .Values.replica.service.sessionAffinity }}
   ports:
     - name: wire
       port: {{ .Values.replica.service.wirePort }}
       targetPort: wire
       protocol: TCP
       appProtocol: tcp
-    - name: grpc
-      port: {{ .Values.replica.service.grpcPort }}
-      targetPort: grpc
+    {{- if .Values.wire.tls.enabled }}
+    - name: wire-tls
+      port: {{ .Values.replica.service.wireTlsPort }}
+      targetPort: wire-tls
       protocol: TCP
-      appProtocol: grpc
-    {{- if .Values.grpc.tls.enabled }}
-    - name: grpc-tls
-      port: {{ .Values.replica.service.grpcTlsPort }}
-      targetPort: grpc-tls
-      protocol: TCP
-      appProtocol: grpc
+      appProtocol: tls
     {{- end }}
     - name: http
       port: {{ .Values.replica.service.httpPort }}
@@ -43,9 +42,17 @@ spec:
       protocol: TCP
       appProtocol: https
     {{- end }}
+    {{- if .Values.pgWire.enabled }}
+    - name: pgwire
+      port: {{ .Values.replica.service.pgPort }}
+      targetPort: pgwire
+      protocol: TCP
+      appProtocol: tcp
+    {{- end }}
   selector:
     {{- include "reddb.replica.selectorLabels" . | nindent 4 }}
 ---
+# Private Headless Replica Service — internal gRPC/replication port ONLY.
 apiVersion: v1
 kind: Service
 metadata:
@@ -54,34 +61,23 @@ metadata:
   labels:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: replica
+    reddb.io/service-role: internal-replication
 spec:
   type: ClusterIP
   clusterIP: None
   publishNotReadyAddresses: true
   ports:
-    - name: wire
-      port: {{ .Values.replica.service.wirePort }}
-      targetPort: wire
-      protocol: TCP
     - name: grpc
       port: {{ .Values.replica.service.grpcPort }}
       targetPort: grpc
       protocol: TCP
+      appProtocol: grpc
     {{- if .Values.grpc.tls.enabled }}
     - name: grpc-tls
       port: {{ .Values.replica.service.grpcTlsPort }}
       targetPort: grpc-tls
       protocol: TCP
-    {{- end }}
-    - name: http
-      port: {{ .Values.replica.service.httpPort }}
-      targetPort: http
-      protocol: TCP
-    {{- if .Values.http.tls.enabled }}
-    - name: https
-      port: {{ .Values.replica.service.httpTlsPort }}
-      targetPort: https
-      protocol: TCP
+      appProtocol: grpc
     {{- end }}
   selector:
     {{- include "reddb.replica.selectorLabels" . | nindent 4 }}

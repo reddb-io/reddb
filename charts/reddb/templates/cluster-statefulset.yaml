@@ -25,7 +25,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        checksum/auth: {{ include (print $.Template.BasePath "/secret-auth.yaml") . | sha256sum }}
+        checksum/supervisor-name: {{ include "reddb.supervisorSecretName" . | sha256sum }}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -51,12 +51,14 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- $defaultClusterAffinity := include "reddb.cluster.defaultAffinity" . }}
+      {{- if .Values.cluster.affinity }}
       affinity:
-        {{- if .Values.cluster.affinity }}
         {{- toYaml .Values.cluster.affinity | nindent 8 }}
-        {{- else }}
-        {{- include "reddb.cluster.defaultAffinity" . | nindent 8 }}
-        {{- end }}
+      {{- else if $defaultClusterAffinity }}
+      affinity:
+        {{- $defaultClusterAffinity | nindent 8 }}
+      {{- end }}
       {{- with .Values.cluster.topologySpreadConstraints }}
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
@@ -68,10 +70,7 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           args:
-            - server
-            {{- with .Values.config.extraArgs }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
+            {{- include "reddb.serverArgs" . | nindent 12 }}
           env:
             {{- include "reddb.commonEnv" . | nindent 12 }}
             - name: REDDB_WIRE_BIND_ADDR
@@ -112,6 +111,11 @@ spec:
             - name: wire
               containerPort: {{ .Values.cluster.service.wirePort }}
               protocol: TCP
+            {{- if .Values.wire.tls.enabled }}
+            - name: wire-tls
+              containerPort: {{ .Values.cluster.service.wireTlsPort | default 5051 }}
+              protocol: TCP
+            {{- end }}
             - name: grpc
               containerPort: {{ .Values.cluster.service.grpcPort }}
               protocol: TCP
@@ -125,7 +129,12 @@ spec:
               protocol: TCP
             {{- if .Values.http.tls.enabled }}
             - name: https
-              containerPort: {{ .Values.cluster.service.httpTlsPort | default 55555 }}
+              containerPort: {{ .Values.cluster.service.httpTlsPort | default 5443 }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.pgWire.enabled }}
+            - name: pgwire
+              containerPort: {{ .Values.pgWire.port }}
               protocol: TCP
             {{- end }}
           {{- include "reddb.probes" . | nindent 10 }}
@@ -156,6 +165,7 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- include "reddb.wireTlsVolumeMount" . | nindent 12 }}
             {{- include "reddb.configFileVolumeMount" . | nindent 12 }}
             {{- include "reddb.vaultVolumeMount" . | nindent 12 }}
             {{- include "reddb.extraSecretVolumeMounts" . | nindent 12 }}
@@ -190,6 +200,7 @@ spec:
             defaultMode: 0o444
         {{- end }}
         {{- end }}
+        {{- include "reddb.wireTlsVolume" . | nindent 8 }}
         {{- include "reddb.configFileVolume" . | nindent 8 }}
         {{- include "reddb.vaultVolume" . | nindent 8 }}
         {{- include "reddb.extraSecretVolumes" . | nindent 8 }}

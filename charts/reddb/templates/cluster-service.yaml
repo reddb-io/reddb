@@ -1,5 +1,8 @@
 {{- include "reddb.validateMode" . -}}
 {{- if eq .Values.mode "cluster" -}}
+# Cluster Client Service — exposes ONLY client-facing protocols (RedWire, HTTP/HTTPS, optional PGWire)
+# with sessionAffinity: None for even multi-node load distribution.
+# Internal cluster/supervisor gRPC is NEVER exposed here; it lives exclusively on the private headless Service.
 apiVersion: v1
 kind: Service
 metadata:
@@ -8,29 +11,26 @@ metadata:
   labels:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: cluster
+    reddb.io/service-role: client
   {{- with .Values.cluster.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
   type: {{ .Values.cluster.service.type }}
+  sessionAffinity: {{ default "None" .Values.cluster.service.sessionAffinity }}
   ports:
     - name: wire
       port: {{ .Values.cluster.service.wirePort }}
       targetPort: wire
       protocol: TCP
       appProtocol: tcp
-    - name: grpc
-      port: {{ .Values.cluster.service.grpcPort }}
-      targetPort: grpc
+    {{- if .Values.wire.tls.enabled }}
+    - name: wire-tls
+      port: {{ .Values.cluster.service.wireTlsPort }}
+      targetPort: wire-tls
       protocol: TCP
-      appProtocol: grpc
-    {{- if .Values.grpc.tls.enabled }}
-    - name: grpc-tls
-      port: {{ .Values.cluster.service.grpcTlsPort }}
-      targetPort: grpc-tls
-      protocol: TCP
-      appProtocol: grpc
+      appProtocol: tls
     {{- end }}
     - name: http
       port: {{ .Values.cluster.service.httpPort }}
@@ -44,9 +44,17 @@ spec:
       protocol: TCP
       appProtocol: https
     {{- end }}
+    {{- if .Values.pgWire.enabled }}
+    - name: pgwire
+      port: {{ .Values.cluster.service.pgPort }}
+      targetPort: pgwire
+      protocol: TCP
+      appProtocol: tcp
+    {{- end }}
   selector:
     {{- include "reddb.cluster.selectorLabels" . | nindent 4 }}
 ---
+# Private Headless Cluster Service — internal peer-to-peer gRPC, replication, and supervisor port ONLY.
 apiVersion: v1
 kind: Service
 metadata:
@@ -55,34 +63,23 @@ metadata:
   labels:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: cluster
+    reddb.io/service-role: internal-cluster
 spec:
   type: ClusterIP
   clusterIP: None
   publishNotReadyAddresses: true
   ports:
-    - name: wire
-      port: {{ .Values.cluster.service.wirePort }}
-      targetPort: wire
-      protocol: TCP
     - name: grpc
       port: {{ .Values.cluster.service.grpcPort }}
       targetPort: grpc
       protocol: TCP
+      appProtocol: grpc
     {{- if .Values.grpc.tls.enabled }}
     - name: grpc-tls
       port: {{ .Values.cluster.service.grpcTlsPort }}
       targetPort: grpc-tls
       protocol: TCP
-    {{- end }}
-    - name: http
-      port: {{ .Values.cluster.service.httpPort }}
-      targetPort: http
-      protocol: TCP
-    {{- if .Values.http.tls.enabled }}
-    - name: https
-      port: {{ .Values.cluster.service.httpTlsPort }}
-      targetPort: https
-      protocol: TCP
+      appProtocol: grpc
     {{- end }}
   selector:
     {{- include "reddb.cluster.selectorLabels" . | nindent 4 }}

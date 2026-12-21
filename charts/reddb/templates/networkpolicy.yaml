@@ -15,18 +15,38 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # Rule 1: Internal gRPC / replication / supervisor plane — strictly isolated to
+    # RedDB pods in this release. NEVER opened to client ingressFrom sources.
     - ports:
-        - port: 5050
+        - port: {{ .Values.primary.service.grpcPort }}
           protocol: TCP
-        - port: 55055
+        {{- if .Values.grpc.tls.enabled }}
+        - port: {{ .Values.primary.service.grpcTlsPort }}
           protocol: TCP
-        - port: 5000
+        {{- end }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "reddb.selectorLabels" . | nindent 14 }}
+    # Rule 2: Client ports ONLY (RedWire, HTTP/HTTPS, optional PGWire).
+    # Defaults to the release namespace when networkPolicy.ingressFrom is empty.
+    - ports:
+        - port: {{ .Values.primary.service.wirePort }}
           protocol: TCP
-      # An ingress rule with ports but no `from` selector allows those ports
-      # from every source in the cluster. A policy that names ports and nothing
-      # else therefore protects nothing, while looking like it does — so the
-      # chart always emits a `from`, defaulting to the release namespace when
-      # the operator has not narrowed it further.
+        {{- if .Values.wire.tls.enabled }}
+        - port: {{ .Values.primary.service.wireTlsPort }}
+          protocol: TCP
+        {{- end }}
+        - port: {{ .Values.primary.service.httpPort }}
+          protocol: TCP
+        {{- if .Values.http.tls.enabled }}
+        - port: {{ .Values.primary.service.httpTlsPort }}
+          protocol: TCP
+        {{- end }}
+        {{- if .Values.pgWire.enabled }}
+        - port: {{ .Values.primary.service.pgPort }}
+          protocol: TCP
+        {{- end }}
       from:
         {{- if and (eq .Values.mode "primary-replica") (gt (int .Values.replica.replicaCount) 0) }}
         - podSelector:
@@ -36,11 +56,9 @@ spec:
         {{- with .Values.networkPolicy.ingressFrom }}
         {{- toYaml . | nindent 8 }}
         {{- else }}
-        {{- if not (and (eq .Values.mode "primary-replica") (gt (int .Values.replica.replicaCount) 0)) }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
-        {{- end }}
         {{- end }}
 {{- if and (eq .Values.mode "primary-replica") (gt (int .Values.replica.replicaCount) 0) }}
 ---
@@ -59,17 +77,44 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # Rule 1: Internal gRPC / replication plane — strictly isolated to release pods.
     - ports:
-        - port: 5050
+        - port: {{ .Values.replica.service.grpcPort }}
           protocol: TCP
-        - port: 55055
+        {{- if .Values.grpc.tls.enabled }}
+        - port: {{ .Values.replica.service.grpcTlsPort }}
           protocol: TCP
-        - port: 5000
-          protocol: TCP
-      {{- with .Values.networkPolicy.ingressFrom }}
+        {{- end }}
       from:
+        - podSelector:
+            matchLabels:
+              {{- include "reddb.selectorLabels" . | nindent 14 }}
+    # Rule 2: Client read-only ports ONLY (RedWire, HTTP/HTTPS, optional PGWire).
+    - ports:
+        - port: {{ .Values.replica.service.wirePort }}
+          protocol: TCP
+        {{- if .Values.wire.tls.enabled }}
+        - port: {{ .Values.replica.service.wireTlsPort }}
+          protocol: TCP
+        {{- end }}
+        - port: {{ .Values.replica.service.httpPort }}
+          protocol: TCP
+        {{- if .Values.http.tls.enabled }}
+        - port: {{ .Values.replica.service.httpTlsPort }}
+          protocol: TCP
+        {{- end }}
+        {{- if .Values.pgWire.enabled }}
+        - port: {{ .Values.replica.service.pgPort }}
+          protocol: TCP
+        {{- end }}
+      from:
+        {{- with .Values.networkPolicy.ingressFrom }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- end }}
 {{- end }}
 {{- end }}
 {{- if eq .Values.mode "cluster" }}
@@ -88,19 +133,47 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # Rule 1: Internal cluster / supervisor / replication gRPC — strictly isolated
+    # to cluster member pods in this release. NEVER opened to external clients.
     - ports:
-        - port: 5050
+        - port: {{ .Values.cluster.service.grpcPort }}
           protocol: TCP
-        - port: 55055
+        {{- if .Values.grpc.tls.enabled }}
+        - port: {{ .Values.cluster.service.grpcTlsPort }}
           protocol: TCP
-        - port: 5000
+        {{- end }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "reddb.cluster.selectorLabels" . | nindent 14 }}
+    # Rule 2: Client ports ONLY (RedWire, HTTP/HTTPS, optional PGWire).
+    - ports:
+        - port: {{ .Values.cluster.service.wirePort }}
           protocol: TCP
+        {{- if .Values.wire.tls.enabled }}
+        - port: {{ .Values.cluster.service.wireTlsPort }}
+          protocol: TCP
+        {{- end }}
+        - port: {{ .Values.cluster.service.httpPort }}
+          protocol: TCP
+        {{- if .Values.http.tls.enabled }}
+        - port: {{ .Values.cluster.service.httpTlsPort }}
+          protocol: TCP
+        {{- end }}
+        {{- if .Values.pgWire.enabled }}
+        - port: {{ .Values.cluster.service.pgPort }}
+          protocol: TCP
+        {{- end }}
       from:
         - podSelector:
             matchLabels:
               {{- include "reddb.cluster.selectorLabels" . | nindent 14 }}
         {{- with .Values.networkPolicy.ingressFrom }}
         {{- toYaml . | nindent 8 }}
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
         {{- end }}
 {{- end }}
 {{- end }}

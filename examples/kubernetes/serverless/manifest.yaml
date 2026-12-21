@@ -1,0 +1,202 @@
+# RedDB Serverless — Deployment + Bounded Memory + Fast Shutdown + Client Service + NetworkPolicy
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: reddb-serverless
+  labels:
+    kubernetes.io/metadata.name: reddb-serverless
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reddb-serverless
+  namespace: reddb-serverless
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reddb-serverless-config
+  namespace: reddb-serverless
+data:
+  RUST_LOG: "info"
+  REDDB_TOPOLOGY: "serverless"
+  REDDB_NODE_ROLE: "serverless"
+  REDDB_STORAGE_PRESET: "serverless"
+  REDDB_STORAGE_PROFILE: "serverless"
+  REDDB_STORAGE_PACKAGING: "operational-directory"
+  REDDB_DATA_PATH: "/data/data.rdb"
+  # Explicit bounded-disk-residency budget (parseable MiB/GiB format)
+  REDDB_MEMORY_BUDGET: "256MiB"
+  # Fast shutdown / drain for scale-to-zero and rapid rescheduling
+  RED_AUTO_RESTORE: "true"
+  RED_BACKUP_ON_SHUTDOWN: "true"
+  RED_DRAIN_TIMEOUT_SECS: "10"
+  RED_SHUTDOWN_TIMEOUT_SECS: "15"
+  RED_LEASE_REQUIRED: "false"
+  RED_LEASE_TTL_SECS: "60"
+  RED_LEASE_PREFIX: "leases/"
+  REDDB_WIRE_BIND_ADDR: "0.0.0.0:5050"
+  REDDB_HTTP_BIND_ADDR: "0.0.0.0:5000"
+  REDDB_GRPC_BIND_ADDR: "0.0.0.0:55055"
+---
+# Client Service — HTTP and RedWire ONLY (sessionAffinity: None, NEVER exposes gRPC 55055).
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-serverless
+  namespace: reddb-serverless
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-serverless
+    app.kubernetes.io/component: serverless
+    reddb.io/service-role: client
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-serverless
+    app.kubernetes.io/component: serverless
+  ports:
+    - name: wire
+      port: 5050
+      targetPort: wire
+      protocol: TCP
+      appProtocol: tcp
+    - name: http
+      port: 5000
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reddb-serverless
+  namespace: reddb-serverless
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-serverless
+    app.kubernetes.io/component: serverless
+spec:
+  replicas: 1
+  # Single-writer serverless replacement strategy avoids dual-writer races.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-serverless
+      app.kubernetes.io/component: serverless
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: reddb
+        app.kubernetes.io/instance: reddb-serverless
+        app.kubernetes.io/component: serverless
+    spec:
+      serviceAccountName: reddb-serverless
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reddb
+          image: ghcr.io/reddb-io/reddb:1.62.20
+          imagePullPolicy: IfNotPresent
+          args:
+            - server
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: reddb-serverless-config
+          # For production auth/S3 credentials, mount from Secrets (e.g. REDDB_USERNAME/REDDB_PASSWORD, RED_S3_ACCESS_KEY/RED_S3_SECRET_KEY).
+          ports:
+            - name: wire
+              containerPort: 5050
+              protocol: TCP
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            periodSeconds: 2
+            failureThreshold: 15
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: reddb-serverless
+  namespace: reddb-serverless
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-serverless
+  policyTypes:
+    - Ingress
+  ingress:
+    # Client ports ONLY (RedWire + HTTP) allowed within the namespace.
+    - ports:
+        - port: 5050
+          protocol: TCP
+        - port: 5000
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: reddb-serverless

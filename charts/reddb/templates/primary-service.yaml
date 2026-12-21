@@ -1,5 +1,7 @@
 {{- include "reddb.validateMode" . -}}
 {{- if ne .Values.mode "cluster" -}}
+# Client Service — exposes ONLY client-facing protocols (RedWire, HTTP/HTTPS, optional PGWire).
+# Internal replication/supervisor gRPC stays strictly on the private headless Service below.
 apiVersion: v1
 kind: Service
 metadata:
@@ -8,12 +10,14 @@ metadata:
   labels:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: primary
+    reddb.io/service-role: client
   {{- with .Values.primary.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
   type: {{ .Values.primary.service.type }}
+  sessionAffinity: {{ default "None" .Values.primary.service.sessionAffinity }}
   ports:
     - name: wire
       port: {{ .Values.primary.service.wirePort }}
@@ -23,22 +27,14 @@ spec:
       {{- if and (eq .Values.primary.service.type "NodePort") (.Values.primary.service.wireNodePort) }}
       nodePort: {{ .Values.primary.service.wireNodePort }}
       {{- end }}
-    - name: grpc
-      port: {{ .Values.primary.service.grpcPort }}
-      targetPort: grpc
+    {{- if .Values.wire.tls.enabled }}
+    - name: wire-tls
+      port: {{ .Values.primary.service.wireTlsPort }}
+      targetPort: wire-tls
       protocol: TCP
-      appProtocol: grpc
-      {{- if and (eq .Values.primary.service.type "NodePort") (.Values.primary.service.grpcNodePort) }}
-      nodePort: {{ .Values.primary.service.grpcNodePort }}
-      {{- end }}
-    {{- if .Values.grpc.tls.enabled }}
-    - name: grpc-tls
-      port: {{ .Values.primary.service.grpcTlsPort }}
-      targetPort: grpc-tls
-      protocol: TCP
-      appProtocol: grpc
-      {{- if and (eq .Values.primary.service.type "NodePort") (.Values.primary.service.grpcTlsNodePort) }}
-      nodePort: {{ .Values.primary.service.grpcTlsNodePort }}
+      appProtocol: tls
+      {{- if and (eq .Values.primary.service.type "NodePort") (.Values.primary.service.wireTlsNodePort) }}
+      nodePort: {{ .Values.primary.service.wireTlsNodePort }}
       {{- end }}
     {{- end }}
     - name: http
@@ -59,9 +55,20 @@ spec:
       nodePort: {{ .Values.primary.service.httpTlsNodePort }}
       {{- end }}
     {{- end }}
+    {{- if .Values.pgWire.enabled }}
+    - name: pgwire
+      port: {{ .Values.primary.service.pgPort }}
+      targetPort: pgwire
+      protocol: TCP
+      appProtocol: tcp
+      {{- if and (eq .Values.primary.service.type "NodePort") (.Values.primary.service.pgNodePort) }}
+      nodePort: {{ .Values.primary.service.pgNodePort }}
+      {{- end }}
+    {{- end }}
   selector:
     {{- include "reddb.primary.selectorLabels" . | nindent 4 }}
 ---
+# Private Headless Replication/Supervisor Service — internal gRPC port ONLY.
 apiVersion: v1
 kind: Service
 metadata:
@@ -70,34 +77,23 @@ metadata:
   labels:
     {{- include "reddb.labels" . | nindent 4 }}
     app.kubernetes.io/component: primary
+    reddb.io/service-role: internal-replication
 spec:
   type: ClusterIP
   clusterIP: None
   publishNotReadyAddresses: true
   ports:
-    - name: wire
-      port: {{ .Values.primary.service.wirePort }}
-      targetPort: wire
-      protocol: TCP
     - name: grpc
       port: {{ .Values.primary.service.grpcPort }}
       targetPort: grpc
       protocol: TCP
+      appProtocol: grpc
     {{- if .Values.grpc.tls.enabled }}
     - name: grpc-tls
       port: {{ .Values.primary.service.grpcTlsPort }}
       targetPort: grpc-tls
       protocol: TCP
-    {{- end }}
-    - name: http
-      port: {{ .Values.primary.service.httpPort }}
-      targetPort: http
-      protocol: TCP
-    {{- if .Values.http.tls.enabled }}
-    - name: https
-      port: {{ .Values.primary.service.httpTlsPort }}
-      targetPort: https
-      protocol: TCP
+      appProtocol: grpc
     {{- end }}
   selector:
     {{- include "reddb.primary.selectorLabels" . | nindent 4 }}

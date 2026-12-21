@@ -84,15 +84,16 @@ metadata:
     app.kubernetes.io/name: reddb
 spec:
   type: ClusterIP
+  sessionAffinity: None
   selector:
     app.kubernetes.io/name: reddb
   ports:
+    - name: wire
+      port: 5050
+      targetPort: wire
     - name: http
       port: 5000
       targetPort: http
-    - name: grpc
-      port: 55055
-      targetPort: grpc
 ---
 apiVersion: v1
 kind: Service
@@ -101,12 +102,10 @@ metadata:
   namespace: reddb
 spec:
   clusterIP: None
+  publishNotReadyAddresses: true
   selector:
     app.kubernetes.io/name: reddb
   ports:
-    - name: http
-      port: 5000
-      targetPort: http
     - name: grpc
       port: 55055
       targetPort: grpc
@@ -144,13 +143,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: reddb
-          image: reddb-benchmark/reddb:latest   # replace with your registry
+          image: ghcr.io/reddb-io/reddb:1.62.20
           imagePullPolicy: IfNotPresent
           args:
             - server
             - --vault
             - --path
             - /data/data.rdb
+            - --wire-bind
+            - 0.0.0.0:5050
             - --grpc-bind
             - 0.0.0.0:55055
             - --http-bind
@@ -164,6 +165,8 @@ spec:
             capabilities:
               drop: ["ALL"]
           ports:
+            - name: wire
+              containerPort: 5050
             - name: http
               containerPort: 5000
             - name: grpc
@@ -198,11 +201,6 @@ spec:
               port: http
             periodSeconds: 10
             failureThreshold: 6
-          lifecycle:
-            preStop:
-              httpGet:
-                path: /admin/drain
-                port: http
           resources:
             requests:
               cpu: "500m"

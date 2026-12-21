@@ -1,0 +1,311 @@
+# RedDB 3N+ RF=3 Cluster — StatefulSet + Required Anti-Affinity + Private Headless gRPC
+# + Client Service (sessionAffinity: None) + NetworkPolicy + PDB + Supervisor Secret
+#
+# Create the supervisor secret out-of-band before applying:
+#   kubectl create namespace reddb-cluster
+#   kubectl -n reddb-cluster create secret generic reddb-supervisor \
+#     --from-literal=shared-secret="$(openssl rand -hex 32)"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: reddb-cluster
+  labels:
+    kubernetes.io/metadata.name: reddb-cluster
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reddb-cluster
+  namespace: reddb-cluster
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reddb-cluster-config
+  namespace: reddb-cluster
+data:
+  RUST_LOG: "info"
+  REDDB_TOPOLOGY: "cluster"
+  REDDB_NODE_ROLE: "cluster-member"
+  REDDB_STORAGE_PRESET: "cluster"
+  REDDB_STORAGE_PROFILE: "cluster"
+  REDDB_STORAGE_PACKAGING: "operational-directory"
+  RED_CLUSTER_HA_INTENT: "declared"
+  REDDB_CLUSTER_ID: "reddb-cluster"
+  REDDB_CLUSTER_REPLICATION_FACTOR: "3"
+  REDDB_CLUSTER_HEADLESS_SERVICE: "reddb-cluster-headless"
+  REDDB_CLUSTER_PEERS: "reddb-cluster-0=http://reddb-cluster-0.reddb-cluster-headless.reddb-cluster.svc.cluster.local:55055,reddb-cluster-1=http://reddb-cluster-1.reddb-cluster-headless.reddb-cluster.svc.cluster.local:55055,reddb-cluster-2=http://reddb-cluster-2.reddb-cluster-headless.reddb-cluster.svc.cluster.local:55055"
+  REDDB_SUPERVISOR_PEERS: "reddb-cluster-0=http://reddb-cluster-0.reddb-cluster-headless.reddb-cluster.svc.cluster.local:55055,reddb-cluster-1=http://reddb-cluster-1.reddb-cluster-headless.reddb-cluster.svc.cluster.local:55055,reddb-cluster-2=http://reddb-cluster-2.reddb-cluster-headless.reddb-cluster.svc.cluster.local:55055"
+  REDDB_DATA_PATH: "/data/data.rdb"
+  REDDB_MEMORY_BUDGET: "1536MiB"
+  REDDB_WIRE_BIND_ADDR: "0.0.0.0:5050"
+  REDDB_HTTP_BIND_ADDR: "0.0.0.0:5000"
+  REDDB_GRPC_BIND_ADDR: "0.0.0.0:55055"
+---
+# Client Service — sessionAffinity: None, exposes ONLY client ports (RedWire, HTTP; optional PGWire).
+# Internal gRPC (55055) is NEVER exposed here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-cluster
+  namespace: reddb-cluster
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-cluster
+    app.kubernetes.io/component: cluster
+    reddb.io/service-role: client
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-cluster
+    app.kubernetes.io/component: cluster
+  ports:
+    - name: wire
+      port: 5050
+      targetPort: wire
+      protocol: TCP
+      appProtocol: tcp
+    - name: http
+      port: 5000
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+    # Uncomment when enabling `--pg-bind 0.0.0.0:5432`:
+    # - name: pgwire
+    #   port: 5432
+    #   targetPort: pgwire
+    #   protocol: TCP
+    #   appProtocol: tcp
+---
+# Private Headless Cluster Service — internal peer gRPC / supervisor / replication port ONLY.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reddb-cluster-headless
+  namespace: reddb-cluster
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-cluster
+    app.kubernetes.io/component: cluster
+    reddb.io/service-role: internal-cluster
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-cluster
+    app.kubernetes.io/component: cluster
+  ports:
+    - name: grpc
+      port: 55055
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: reddb-cluster
+  namespace: reddb-cluster
+  labels:
+    app.kubernetes.io/name: reddb
+    app.kubernetes.io/instance: reddb-cluster
+    app.kubernetes.io/component: cluster
+spec:
+  serviceName: reddb-cluster-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-cluster
+      app.kubernetes.io/component: cluster
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: reddb
+        app.kubernetes.io/instance: reddb-cluster
+        app.kubernetes.io/component: cluster
+    spec:
+      serviceAccountName: reddb-cluster
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # Required 1-pod-per-node anti-affinity so no single host failure loses >1 replica.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: reddb
+                  app.kubernetes.io/instance: reddb-cluster
+                  app.kubernetes.io/component: cluster
+      containers:
+        - name: reddb
+          image: ghcr.io/reddb-io/reddb:1.62.20
+          imagePullPolicy: IfNotPresent
+          args:
+            - server
+            # - --pg-bind
+            # - 0.0.0.0:5432
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: reddb-cluster-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDDB_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDDB_CLUSTER_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REDDB_GRPC_ADVERTISE_ADDR
+              value: "http://$(POD_NAME).reddb-cluster-headless.reddb-cluster.svc.cluster.local:55055"
+            - name: REDDB_HTTP_ADVERTISE_ADDR
+              value: "http://$(POD_NAME).reddb-cluster-headless.reddb-cluster.svc.cluster.local:5000"
+            - name: REDDB_REDWIRE_ADVERTISE_ADDR
+              value: "$(POD_NAME).reddb-cluster-headless.reddb-cluster.svc.cluster.local:5050"
+            - name: REDDB_SUPERVISOR_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: reddb-supervisor
+                  key: shared-secret
+          ports:
+            - name: wire
+              containerPort: 5050
+              protocol: TCP
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+            - name: grpc
+              containerPort: 55055
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: reddb-cluster
+  namespace: reddb-cluster
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-cluster
+      app.kubernetes.io/component: cluster
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: reddb-cluster-isolation
+  namespace: reddb-cluster
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: reddb
+      app.kubernetes.io/instance: reddb-cluster
+      app.kubernetes.io/component: cluster
+  policyTypes:
+    - Ingress
+  ingress:
+    # Rule 1: Internal cluster / supervisor / replication gRPC — strictly limited to cluster members.
+    - ports:
+        - port: 55055
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: reddb
+              app.kubernetes.io/instance: reddb-cluster
+              app.kubernetes.io/component: cluster
+    # Rule 2: Client ports ONLY (RedWire + HTTP) allowed from cluster peers + namespace clients.
+    - ports:
+        - port: 5050
+          protocol: TCP
+        - port: 5000
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: reddb
+              app.kubernetes.io/instance: reddb-cluster
+              app.kubernetes.io/component: cluster
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: reddb-cluster

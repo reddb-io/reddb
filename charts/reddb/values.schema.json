@@ -21,6 +21,21 @@
         "pullSecrets": { "type": "array" }
       }
     },
+    "supervisor": {
+      "type": "object",
+      "properties": {
+        "sharedSecret": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "existingSecretKey": { "type": "string", "minLength": 1 },
+            "value": { "type": "string" },
+            "autoGenerate": { "type": "boolean" },
+            "required": { "type": "boolean" }
+          }
+        }
+      }
+    },
     "auth": {
       "type": "object",
       "properties": {
@@ -76,6 +91,63 @@
         }
       }
     },
+    "wire": {
+      "type": "object",
+      "properties": {
+        "tls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "bindAddr": { "type": "string" },
+            "secretName": { "type": "string" },
+            "certKey": { "type": "string" },
+            "keyKey": { "type": "string" },
+            "mountPath": { "type": "string" }
+          }
+        }
+      }
+    },
+    "pgWire": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "grpc": {
+      "type": "object",
+      "properties": {
+        "tls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "bindAddr": { "type": "string" },
+            "secretName": { "type": "string" },
+            "certKey": { "type": "string" },
+            "keyKey": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "clientCa": { "type": "object" }
+          }
+        }
+      }
+    },
+    "http": {
+      "type": "object",
+      "properties": {
+        "tls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "bindAddr": { "type": "string" },
+            "secretName": { "type": "string" },
+            "certKey": { "type": "string" },
+            "keyKey": { "type": "string" },
+            "mountPath": { "type": "string" },
+            "clientCa": { "type": "object" }
+          }
+        }
+      }
+    },
     "storage": {
       "type": "object",
       "properties": {
@@ -96,7 +168,11 @@
         "profile": { "type": "string", "enum": ["", "embedded", "serverless", "primary-replica", "cluster"] },
         "packaging": { "type": "string", "enum": ["", "single-file", "operational-directory"] },
         "managedBackup": { "type": ["boolean", "string"] },
-        "walRetention": { "type": ["boolean", "string"] }
+        "walRetention": { "type": ["boolean", "string"] },
+        "memoryBudget": {
+          "type": "string",
+          "pattern": "^([1-9][0-9]*([kKmMgGtT][iI]?[bB]|[bB])?)?$"
+        }
       }
     },
     "remote": {
@@ -115,6 +191,8 @@
       "properties": {
         "autoRestore": { "type": "boolean" },
         "backupOnShutdown": { "type": "boolean" },
+        "shutdownTimeoutSeconds": { "type": "integer", "minimum": 1 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 1 },
         "lease": { "type": "object" }
       }
     },
@@ -162,15 +240,25 @@
           "type": "object",
           "properties": {
             "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "sessionAffinity": { "type": "string", "enum": ["None", "ClientIP"] },
             "annotations": { "type": "object" },
-            "grpcPort": { "type": "integer" },
+            "wirePort": { "type": "integer" },
+            "wireTlsPort": { "type": "integer" },
             "httpPort": { "type": "integer" },
-            "grpcNodePort": { "type": ["integer", "string"] },
-            "httpNodePort": { "type": ["integer", "string"] }
+            "httpTlsPort": { "type": "integer" },
+            "pgPort": { "type": "integer" },
+            "grpcPort": { "type": "integer" },
+            "grpcTlsPort": { "type": "integer" },
+            "wireNodePort": { "type": ["integer", "string"] },
+            "wireTlsNodePort": { "type": ["integer", "string"] },
+            "httpNodePort": { "type": ["integer", "string"] },
+            "httpTlsNodePort": { "type": ["integer", "string"] },
+            "pgNodePort": { "type": ["integer", "string"] }
           }
         },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
+        "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "type": "array" },
         "priorityClassName": { "type": "string" },
@@ -185,9 +273,24 @@
         "replicaCount": { "type": "integer", "minimum": 0 },
         "resources": { "type": "object" },
         "persistence": { "type": "object" },
-        "service": { "type": "object" },
+        "service": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "sessionAffinity": { "type": "string", "enum": ["None", "ClientIP"] },
+            "annotations": { "type": "object" },
+            "wirePort": { "type": "integer" },
+            "wireTlsPort": { "type": "integer" },
+            "httpPort": { "type": "integer" },
+            "httpTlsPort": { "type": "integer" },
+            "pgPort": { "type": "integer" },
+            "grpcPort": { "type": "integer" },
+            "grpcTlsPort": { "type": "integer" }
+          }
+        },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
+        "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "type": "array" },
         "priorityClassName": { "type": "string" },
@@ -200,12 +303,32 @@
       "required": ["replicaCount", "resources", "persistence", "service"],
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "replicationFactor": { "type": "integer", "minimum": 1 },
+        "rangesPerCollection": { "type": ["integer", "string"] },
+        "commitPolicy": { "type": "string" },
+        "routingPolicy": { "type": "string" },
+        "failoverMs": { "type": ["integer", "string"] },
         "resources": { "type": "object" },
         "persistence": { "type": "object" },
-        "service": { "type": "object" },
+        "service": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "sessionAffinity": { "type": "string", "enum": ["None", "ClientIP"] },
+            "annotations": { "type": "object" },
+            "wirePort": { "type": "integer" },
+            "wireTlsPort": { "type": "integer" },
+            "httpPort": { "type": "integer" },
+            "httpTlsPort": { "type": "integer" },
+            "pgPort": { "type": "integer" },
+            "grpcPort": { "type": "integer" },
+            "grpcTlsPort": { "type": "integer" }
+          }
+        },
         "discovery": { "type": "object" },
         "nodeSelector": { "type": "object" },
         "tolerations": { "type": "array" },
+        "podAntiAffinityPreset": { "type": "string", "enum": ["hard", "soft", "none"] },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "type": "array" },
         "priorityClassName": { "type": "string" },
@@ -213,7 +336,15 @@
         "updateStrategy": { "type": "object" }
       }
     },
-    "probes": { "type": "object" },
+    "probes": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["httpGet", "exec"] },
+        "startup": { "type": "object" },
+        "liveness": { "type": "object" },
+        "readiness": { "type": "object" }
+      }
+    },
     "pdb": {
       "type": "object",
       "properties": {
@@ -222,7 +353,13 @@
         "maxUnavailable": { "type": ["integer", "string"] }
       }
     },
-    "networkPolicy": { "type": "object" },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingressFrom": { "type": "array" }
+      }
+    },
     "ingress": { "type": "object" },
     "metrics": { "type": "object" }
   }
