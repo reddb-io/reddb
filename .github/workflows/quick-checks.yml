@@ -83,6 +83,8 @@ jobs:
         run: |
           python -m unittest discover -s .github/scripts -p test_dead_code_ratchet.py -v
           python .github/scripts/dead-code-ratchet.py
+      - name: Check that no-auth demos publish only loopback ports
+        run: python -B -m unittest discover -s scripts -p test_no_auth_ports.py -v
       - name: Verify performance gate contract
         run: python -m unittest discover -s scripts -p test_perf_gate.py -v
       - name: Check benchmark comparisons and pod cleanup offline
