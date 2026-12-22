@@ -177,6 +177,7 @@ fn with_read_frame<R>(runtime: &RedDBRuntime, frame: &dyn ReadFrame, run: impl F
         // The frame is opened on the request thread, where a transport marks
         // an anonymous request; keep that mark inside the bridge.
         anonymous: super::execution_context::anonymous_request_active(),
+        peer: Default::default(),
     };
     super::execution_context::with_snapshot_bundle(&bundle, run)
 }
@@ -654,6 +655,7 @@ mod frame_regression_tests {
             tenant: Some("other".into()),
             snapshot: None,
             anonymous: false,
+            peer: Default::default(),
         };
         with_snapshot_bundle(&outer, || {
             let caller = rt.ai_scope();

@@ -216,7 +216,7 @@ Policy:
       "effect": "allow",
       "actions": ["select", "insert", "update", "delete"],
       "resources": ["table:*"],
-      "condition": { "tenant_match": true, "mfa": true }
+      "condition": { "tenant_match": true }
     },
     {
       "sid": "no-platform-admin",
@@ -246,7 +246,7 @@ POST /admin/policies/simulate
   "principal": "acme_owner",
   "action": "update",
   "resource": { "kind": "table", "name": "orders", "tenant": "acme" },
-  "ctx": { "current_tenant": "acme", "mfa": true }
+  "ctx": { "current_tenant": "acme" }
 }
 ```
 
@@ -901,7 +901,7 @@ SIMULATE authz_admin ACTION select ON table:orders;
 
 ## 14. Break-Glass Access
 
-Intent: a short-lived admin path for incidents, gated by MFA, source IP, and an
+Intent: a short-lived admin path for incidents, gated by source IP and an
 expiry timestamp.
 
 Status:
@@ -909,7 +909,7 @@ Status:
 | Surface | Status |
 |---|---|
 | `admin:*`, `*` | Runtime-enforced where IAM policy hooks exist; use operational controls for role-gated paths. |
-| `mfa`, `source_ip`, `expires_at` | Policy conditions evaluated by the policy engine. |
+| `source_ip`, `expires_at` | Policy conditions evaluated by the policy engine. |
 
 Policy:
 
@@ -924,7 +924,6 @@ Policy:
       "actions": ["*"],
       "resources": ["*"],
       "condition": {
-        "mfa": true,
         "source_ip": ["10.0.10.0/24"],
         "expires_at": "2026-05-01T00:00:00Z"
       }
@@ -950,7 +949,7 @@ POST /admin/policies/simulate
   "principal": "breakglass_inc_7421",
   "action": "admin:reload",
   "resource": { "kind": "system", "name": "runtime" },
-  "ctx": { "mfa": true, "source_ip": "10.0.10.42" }
+  "ctx": { "source_ip": "10.0.10.42" }
 }
 ```
 
@@ -961,7 +960,7 @@ Expected: `decision=allow`, `matched_sid=incident-window`.
   "principal": "breakglass_inc_7421",
   "action": "admin:reload",
   "resource": { "kind": "system", "name": "runtime" },
-  "ctx": { "mfa": false, "source_ip": "10.0.10.42" }
+  "ctx": { "source_ip": "203.0.113.5" }
 }
 ```
 
@@ -982,7 +981,7 @@ Use this checklist for every permission set before it reaches production:
 2. Verify whether the live path is runtime-enforced, RLS-enforced, or role-gated today.
 3. Prefer groups over direct user attachments for durable access.
 4. Split service accounts by workflow: ingest, read, worker, admin.
-5. Pair wildcard allows with `expires_at`, `mfa`, `source_ip`, or `time_window`.
+5. Pair wildcard allows with `expires_at`, `source_ip` or `time_window`.
 6. Use RLS for row, document, node, edge, vector metadata, point, and message filtering.
 7. Do not rely on `PUBLIC` for production access.
 8. For model-specific resources that are simulator/audit vocabulary today, use table-level hooks, safe views, RLS, or dedicated service accounts until the direct hook lands.

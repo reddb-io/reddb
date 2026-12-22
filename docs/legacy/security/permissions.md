@@ -64,7 +64,7 @@ Keep the two decisions separate when designing access:
 |---|---|---|
 | Can this principal call this operation on this resource at all? | IAM-style policy | Fast, auditable, simulatable, Git-friendly. |
 | Which rows/documents/nodes/edges/vectors/messages are visible? | RLS / tenancy | Depends on entity content and session context. |
-| Does this need a temporary or network-bound exception? | Policy condition | `expires_at`, `source_ip`, `mfa`, and `time_window` live with the statement. |
+| Does this need a temporary or network-bound exception? | Policy condition | `expires_at`, `source_ip` and `time_window` live with the statement. |
 | Does this path lack a direct IAM hook today? | Service-account split, safe view, or RLS | Keeps production behavior honest while the canonical vocabulary stays stable. |
 
 ## Current enforcement map
@@ -136,7 +136,7 @@ Evaluation is easier to reason about if you keep the layers distinct.
 | Group | Shared policy attachment target | `analysts`, `tenant_admins`, `ingest_workers` |
 | Legacy role | Coarse compatibility fallback | `read`, `write`, `admin` |
 | IAM policy | Explicit allow/deny on action/resource | allow `select` on `table:orders` |
-| Conditions | Context gates attached to a statement | `source_ip`, `mfa`, `expires_at` |
+| Conditions | Context gates attached to a statement | `source_ip`, `expires_at`, `time_window` |
 | RLS | Entity-level predicate | `tenant_id = CURRENT_TENANT()` |
 | Tenancy | Namespace and auto-RLS | `SET TENANT 'acme'`, `TENANT BY (tenant_id)` |
 
@@ -924,7 +924,6 @@ documents and attachments. Give data access separately.
       "resources": ["*"],
       "condition": {
         "expires_at": "2026-04-26T18:00:00Z",
-        "mfa": true,
         "source_ip": ["10.0.0.0/8"]
       }
     }
@@ -1013,7 +1012,6 @@ POST /admin/policies/simulate
   "resource": { "kind": "table", "name": "orders" },
   "ctx": {
     "source_ip": "10.0.0.5",
-    "mfa": true,
     "current_tenant": "acme"
   }
 }
@@ -1035,7 +1033,7 @@ Before shipping a permission set, answer these:
 2. Should access be direct user attachment or group attachment?
 3. What is the narrowest resource kind that names the data?
 4. Is the operation coarse enough for IAM, or does it need RLS?
-5. Does this policy need `expires_at`, `source_ip`, `mfa`, or `time_window`?
+5. Does this policy need `expires_at`, `source_ip` or `time_window`?
 6. What happens after the first policy is created and the cluster becomes
    deny-by-default?
 7. Have you simulated allow, explicit deny, and default deny cases?
@@ -1051,7 +1049,7 @@ Avoid these unless you have a documented reason:
 | Anti-pattern | Better |
 |---|---|
 | Attach a broad policy directly to many users | Attach to a group |
-| Use `actions:["*"], resources:["*"]` without conditions | Scope resource, add `expires_at`/`mfa`/`source_ip` |
+| Use `actions:["*"], resources:["*"]` without conditions | Scope resource, add `expires_at`/`source_ip` |
 | Put tenant ids only in collection names | Use `SET TENANT` and RLS too |
 | Rely on PUBLIC in production | Use a group with explicit membership |
 | Reuse one service account for read and write paths | Split `svc_ingest`, `svc_reader`, `svc_worker` |

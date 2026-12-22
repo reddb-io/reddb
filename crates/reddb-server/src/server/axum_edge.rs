@@ -445,6 +445,7 @@ impl RedDBServer {
         transport: HttpTransport,
     ) -> Response {
         let started = std::time::Instant::now();
+        let peer = req.extensions().get::<std::net::IpAddr>().copied();
         let request = match read_edge_request(req, self.options.max_body_bytes).await {
             Ok(request) => request,
             Err(response) => return response,
@@ -506,11 +507,19 @@ impl RedDBServer {
         };
 
         let response = if self.is_streaming_request(&request) {
-            self.serve_streaming_request(request, permit, principal_permit, transport, started)
-                .await
+            self.serve_streaming_request(
+                request,
+                peer,
+                permit,
+                principal_permit,
+                transport,
+                started,
+            )
+            .await
         } else {
             self.serve_buffered_request(
                 request,
+                peer,
                 permit,
                 principal_permit,
                 transport,
@@ -529,6 +538,7 @@ impl RedDBServer {
     async fn serve_buffered_request(
         self: &Arc<Self>,
         request: HttpRequest,
+        peer: Option<std::net::IpAddr>,
         permit: HttpConnectionPermit,
         principal_permit: Option<PrincipalInflightPermit>,
         transport: HttpTransport,
@@ -613,6 +623,7 @@ impl RedDBServer {
             && tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE))
         .then(Instant::now);
         let execute = move |execution_permit: Option<ExecutionPermit>| {
+            let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
             if let Some(permit) = &execution_permit {
                 server
                     .http_metrics
@@ -787,6 +798,7 @@ impl RedDBServer {
     async fn serve_streaming_request(
         &self,
         request: HttpRequest,
+        peer: Option<std::net::IpAddr>,
         permit: HttpConnectionPermit,
         principal_permit: Option<PrincipalInflightPermit>,
         transport: HttpTransport,
@@ -871,6 +883,7 @@ impl RedDBServer {
             let _permit = permit;
             let _principal_permit = principal_permit;
             let _txn_permit = txn_permit;
+            let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
             let mut sink = StreamSink::new(head_tx);
             // Errors here are connection-level (client gone / broken
             // pipe); the sync handler already wrote what it could.
@@ -1814,6 +1827,80 @@ mod tests {
                 let status = server.route(request).status;
                 assert_eq!(status, expected, "{path} {peer:?} forwarded={forwarded}");
                 assert_eq!(auth.needs_bootstrap(), expected != 200, "{path} {peer:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b172_http_policies_use_the_socket_address() {
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
+            .expect("row");
+        auth.create_user("alice", "secret", crate::auth::Role::Write)
+            .expect("user");
+        auth.put_policy(
+            crate::auth::policies::Policy::from_json_str(
+                r#"{"id":"net","version":1,"statements":[
+                {"effect":"allow","actions":["*"],"resources":["*"]},
+                {"effect":"deny","actions":["select"],"resources":["table:b172"],
+                 "condition":{"source_ip":["127.0.0.2"]}}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("alice")),
+            "net",
+        )
+        .expect("attach policy");
+        runtime.set_auth_store(Arc::clone(&auth));
+        let token = auth.authenticate("alice", "secret").expect("login").token;
+        let server = Arc::new(RedDBServer::new(runtime).with_auth(auth));
+        // The allowed address reads first, so a shared cached result would
+        // reach the refused one.
+        for accept in ["application/json", "application/x-ndjson"] {
+            for (peer, forged, allowed) in [
+                (Some("127.0.0.1"), "127.0.0.2", true),
+                (Some("127.0.0.2"), "127.0.0.1", false),
+                (Some("::ffff:127.0.0.2"), "127.0.0.1", false),
+                (None, "127.0.0.1", false),
+                (Some("127.0.0.1"), "127.0.0.2", true),
+            ] {
+                let mut request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/query")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .header(http::header::ACCEPT, accept)
+                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header("x-forwarded-for", forged)
+                    .header("forwarded", format!("for={forged}"))
+                    .body(Body::from(r#"{"query":"SELECT note FROM b172"}"#))
+                    .expect("request");
+                if let Some(peer) = peer {
+                    let peer: std::net::IpAddr = peer.parse().expect("ip");
+                    request.extensions_mut().insert(peer);
+                }
+                let response = server
+                    .handle_edge_request(request, HttpTransport::Http)
+                    .await;
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("body");
+                let body = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    body.contains("canary"),
+                    allowed,
+                    "{accept} {peer:?}: {body}"
+                );
             }
         }
     }

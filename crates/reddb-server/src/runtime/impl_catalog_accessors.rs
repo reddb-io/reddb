@@ -888,6 +888,7 @@ mod security_boundary_tests {
 
         let bundle = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -985,6 +986,7 @@ mod security_boundary_tests {
 
         let bundle = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),
@@ -1099,6 +1101,7 @@ mod security_boundary_tests {
 
                 let admin_scope = SnapshotBundle {
                     anonymous: false,
+                    peer: Default::default(),
                     snapshot: None,
                     auth: Some(("b128_admin".to_string(), Role::Admin)),
                     auth_principal: Some(crate::auth::UserId::platform("b128_admin")),

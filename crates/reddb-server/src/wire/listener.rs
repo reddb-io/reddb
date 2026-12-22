@@ -1680,6 +1680,7 @@ mod tests {
         );
         let reader = crate::runtime::mvcc::SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("reader".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),
@@ -1717,6 +1718,7 @@ mod tests {
 
         let reader = crate::runtime::mvcc::SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("reader".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),

@@ -236,6 +236,64 @@ thread_local! {
     /// has no identity, like an embedded call, but must never be trusted
     /// like one.
     static ANONYMOUS_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Transport address of the client this thread is working for.
+    static REQUEST_PEER: std::cell::Cell<RequestPeer> =
+        const { std::cell::Cell::new(RequestPeer::Inherit) };
+}
+
+/// Client address used by the `source_ip` policy condition.
+///
+/// It is the address of the socket that reached this server. Headers such as
+/// `X-Forwarded-For` never set it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RequestPeer {
+    /// Keep whatever the surrounding request installed.
+    #[default]
+    Inherit,
+    /// A request whose client address this server does not know.
+    Unknown,
+    Known(std::net::IpAddr),
+}
+
+impl From<Option<std::net::IpAddr>> for RequestPeer {
+    fn from(peer: Option<std::net::IpAddr>) -> Self {
+        peer.map_or(Self::Unknown, Self::Known)
+    }
+}
+
+/// Client address of the current request. A session task that installed
+/// nothing falls back to the peer its accept loop recorded.
+pub(crate) fn current_peer_ip() -> Option<std::net::IpAddr> {
+    match REQUEST_PEER.with(std::cell::Cell::get) {
+        RequestPeer::Known(ip) => Some(ip),
+        RequestPeer::Unknown => None,
+        RequestPeer::Inherit => crate::wire::admission::connection_peer(),
+    }
+}
+
+/// Scopes the client address to one unit of work on this thread and restores
+/// the previous one on drop. Worker threads do not inherit the address, so
+/// whoever hands work to one captures [`current_peer_ip`] first.
+pub(crate) struct RequestPeerGuard {
+    previous: RequestPeer,
+}
+
+impl RequestPeerGuard {
+    pub(crate) fn install(peer: impl Into<RequestPeer>) -> Self {
+        let previous = REQUEST_PEER.with(std::cell::Cell::get);
+        match peer.into() {
+            RequestPeer::Inherit => {}
+            peer => REQUEST_PEER.with(|cell| cell.set(peer)),
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for RequestPeerGuard {
+    fn drop(&mut self) {
+        REQUEST_PEER.with(|cell| cell.set(self.previous));
+    }
 }
 
 /// Mark or unmark the current thread's request as anonymous (see
@@ -1514,6 +1572,8 @@ pub struct SnapshotBundle {
     /// An anonymous request on a server with auth enabled (see
     /// [`anonymous_request_active`]); reinstalled with the identity.
     pub anonymous: bool,
+    /// Client address, for policies with a `source_ip` condition.
+    pub peer: RequestPeer,
 }
 
 /// Capture the three read-path thread-locals into a `SnapshotBundle`.
@@ -1525,6 +1585,9 @@ pub fn snapshot_bundle() -> SnapshotBundle {
         auth_principal: current_auth_principal(),
         tenant: CURRENT_TENANT_ID.with(|cell| cell.borrow().clone()),
         anonymous: anonymous_request_active(),
+        // Never `Inherit`: the bundle may be reinstalled on a thread that is
+        // serving another client.
+        peer: current_peer_ip().into(),
     }
 }
 
@@ -1539,6 +1602,7 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
         prev_auth_principal: Option<crate::auth::UserId>,
         prev_tenant: Option<String>,
         prev_anonymous: bool,
+        _peer: RequestPeerGuard,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1568,6 +1632,7 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
         CURRENT_AUTH_PRINCIPAL.with(|cell| *cell.borrow_mut() = bundle.auth_principal.clone());
         CURRENT_TENANT_ID.with(|cell| *cell.borrow_mut() = bundle.tenant.clone());
         let prev_anonymous = set_anonymous_request(bundle.anonymous);
+        let peer = RequestPeerGuard::install(bundle.peer);
 
         Guard {
             prev_snapshot,
@@ -1575,6 +1640,7 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
             prev_auth_principal,
             prev_tenant,
             prev_anonymous,
+            _peer: peer,
         }
     };
     f()

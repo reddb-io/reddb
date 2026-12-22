@@ -5639,6 +5639,7 @@ mod tests {
     ) -> Result<T, tonic::Code> {
         let bundle = crate::runtime::execution_context::SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some((id.username.clone(), role)),
             tenant: id.tenant.clone(),

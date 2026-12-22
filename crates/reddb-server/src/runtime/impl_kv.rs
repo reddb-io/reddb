@@ -5431,6 +5431,7 @@ mod tests {
 
         let bundle = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),

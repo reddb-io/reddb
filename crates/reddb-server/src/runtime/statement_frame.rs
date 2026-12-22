@@ -534,7 +534,17 @@ impl StatementExecutionFrame {
         };
         let (cache_key, is_volatile_query) = match identity_source {
             StatementIdentity::Text(_) if uses_result_cache => {
-                (result_cache_key(query), has_volatile_plan)
+                let mut key = result_cache_key(query);
+                // A hit skips the privilege check, and a `source_ip` policy
+                // can answer the same caller differently per address.
+                if runtime
+                    .auth_store()
+                    .is_some_and(|store| store.iam_authorization_enabled())
+                {
+                    let peer = super::execution_context::current_peer_ip();
+                    key.push_str(&format!("\u{001e}{peer:?}"));
+                }
+                (key, has_volatile_plan)
             }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from

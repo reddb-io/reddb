@@ -3342,6 +3342,7 @@ mod collection_boundary_tests {
 
         let reader = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(principal),
@@ -3396,6 +3397,7 @@ mod collection_boundary_tests {
 
         let writer = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
@@ -3414,6 +3416,7 @@ mod collection_boundary_tests {
 
         let reader = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),
@@ -3530,6 +3533,7 @@ mod b155_tests {
     ) -> Result<String, String> {
         let bundle = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some((user.to_string(), Role::Write)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
@@ -3722,6 +3726,7 @@ mod b163_tests {
     ) -> Result<T, String> {
         let bundle = SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some((user.to_string(), Role::Write)),
             auth_principal: Some(UserId::from_parts(tenant, user)),

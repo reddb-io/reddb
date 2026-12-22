@@ -19,8 +19,8 @@ and only the explicit allow / deny statements you write are honored.
 
 Compared with what you already know:
 
-- **Postgres GRANT** is action-on-resource, but is global, has no expiry, no
-  IP gating, and no MFA gating. RedDB policies cover all of those.
+- **Postgres GRANT** is action-on-resource, but is global, has no expiry and
+  no IP gating. RedDB policies cover both.
 - **AWS IAM** has all the gates but takes 80 lines of JSON for "give Alice
   read-only on this table". RedDB drops the unused IAM ceremony (`Sid` is
   optional, no `Principal` block — the principal is whoever attached the
@@ -126,7 +126,6 @@ reference; the cookbook is the implementation playbook.
       "condition": {                // supported keys optional; AND-combined
         "expires_at": "2026-12-31T23:59:59Z",
         "source_ip": ["10.0.0.0/8"],
-        "mfa": true,
         "time_window": { "from": "09:00", "to": "17:00", "tz": "UTC" }
       }
     }
@@ -286,10 +285,23 @@ principal flag.
 - **Type**: array of CIDR strings or single IP strings (IPv4 or IPv6).
 - **Semantics**: OR-of-allow. The statement matches if the client's source IP
   is in *any* CIDR. An empty array matches nothing.
-- **Edge cases**: behind a reverse proxy, RedDB honours `X-Forwarded-For`
-  only when the immediate peer is in the configured trusted-proxy list (see
-  [Transport TLS](transport-tls.md#reverse-proxy-patterns)). Otherwise the
-  raw socket peer address is used.
+- **Address used**: the peer of the socket that reached RedDB, on HTTP, gRPC,
+  RedWire, WebSocket and the PostgreSQL protocol. IPv4 clients of a dual-stack
+  listener are compared as IPv4.
+- **Behind a proxy, load balancer or ingress**: RedDB sees the address of that
+  proxy, not the client's. `X-Forwarded-For` and similar headers are ignored,
+  because any client can send them. To restrict real clients, preserve the
+  source address at the network layer or filter at the proxy.
+- **Unknown address**: Unix sockets and internal calls have no client address.
+  A `deny` with `source_ip` then applies and an `allow` with `source_ip` does
+  not.
+- **Clusters**: the node that receives the request sends the client address to
+  the node that owns the data. During a rolling upgrade, a node on an older
+  version does not send it, so the rule for unknown addresses applies to the
+  requests it forwards. Finish the upgrade before relying on `source_ip`.
+- **Self-lock**: a `deny` on policy administration that also covers loopback
+  (`127.0.0.1`), such as `0.0.0.0/0`, is rejected so that the platform owner
+  can still recover from the server's own host.
 
 ### `mfa`
 
@@ -298,11 +310,11 @@ principal flag.
 ```
 
 - **Type**: boolean.
-- **Semantics**: when `true`, the statement only matches if the session was
-  authenticated with a second factor (TOTP / WebAuthn / mTLS client cert with
-  the `mfa=1` OID extension).
-- **Edge cases**: `mfa: false` is a no-op (does not *forbid* MFA — it just
-  doesn't require it). To deny MFA-elevated calls, write an explicit `deny`.
+- **Not available on live requests yet**: RedDB does not verify a second
+  factor, so no session counts as MFA-authenticated. A statement with
+  `mfa: true` never matches outside the simulator. An `allow` that requires it
+  grants nothing. Do not use it in a `deny`: that `deny` would never apply.
+- **Edge cases**: `mfa: false` is a no-op.
 
 ### `time_window`
 
@@ -535,9 +547,12 @@ curl -sX POST http://localhost:5000/admin/policies/simulate \
     "principal": "alice",
     "action":    "select",
     "resource":  "column:users.email",
-    "ctx":       { "source_ip": "10.0.4.7", "mfa": true }
+    "ctx":       { "source_ip": "10.0.4.7" }
   }'
 ```
+
+The simulator uses only the address in `ctx.source_ip`, never the address of
+the administrator who runs it. Without one, the address counts as unknown.
 
 ```json
 {
@@ -636,7 +651,7 @@ For write paths, deny the target column on the matching write action:
 |---|---|
 | **Postgres** | Not built in — needs an external app gate. |
 | **AWS IAM** | `Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }` |
-| **RedDB** | `"condition": { "mfa": true }` on the write statement. |
+| **RedDB** | Not available yet. See [`mfa`](#mfa). |
 
 ### 5. VPN CIDR allowlist
 
@@ -676,7 +691,7 @@ For write paths, deny the target column on the matching write action:
 |---|---|
 | **Postgres** | `ALTER USER ops SUPERUSER;` |
 | **AWS IAM** | `AdministratorAccess` managed policy. |
-| **RedDB** | `{"effect":"allow","actions":["*"],"resources":["*"]}` (recommend pairing with `mfa: true`). |
+| **RedDB** | `{"effect":"allow","actions":["*"],"resources":["*"]}` (recommend pairing with `source_ip` and `expires_at`). |
 
 ### 10. Delegate (WITH GRANT OPTION)
 
@@ -749,7 +764,7 @@ SIMULATE ext.bob ACTION select ON table:billing.invoices;
 -- allowed only inside the window.
 ```
 
-### Recipe 4 — On-call SRE (admin during business hours, MFA)
+### Recipe 4 — On-call SRE (admin during business hours)
 
 ```json
 {
@@ -757,14 +772,13 @@ SIMULATE ext.bob ACTION select ON table:billing.invoices;
   "statements": [
     { "sid":"daytime-admin","effect":"allow","actions":["admin:*"],"resources":["*"],
       "condition": {
-        "time_window": { "from":"08:00","to":"20:00","tz":"UTC" },
-        "mfa": true
+        "time_window": { "from":"08:00","to":"20:00","tz":"UTC" }
       } }
   ]
 }
 ```
 
-### Recipe 5 — Service account (no MFA, IP allowlisted, no admin)
+### Recipe 5 — Service account (IP allowlisted, no admin)
 
 ```json
 {
@@ -838,8 +852,7 @@ SIMULATE ci_runner ACTION select ON table:ci.events;
     { "effect":"allow","actions":["*"],"resources":["*"],
       "condition": {
         "valid_from":  "2026-04-26T14:31:00Z",
-        "expires_at":  "2026-04-26T15:01:00Z",
-        "mfa": true
+        "expires_at":  "2026-04-26T15:01:00Z"
       } }
   ]
 }
@@ -934,9 +947,9 @@ evaluation costs predictable.
 - **Explicit deny supersedes** — useful for blanket "no PII anywhere" rules
   that you can attach via a group and never have to remember when writing a
   per-team policy.
-- **Conditions evaluated server-side** — `mfa`, `source_ip`, `time_window`,
-  and `expires_at` are read from server-side context, never from the
-  request body. The client cannot lie about MFA.
+- **Conditions evaluated server-side** — `source_ip`, `time_window` and
+  `expires_at` are read from server-side context, never from the request body
+  or its headers. `mfa` is not available on live requests yet.
 - **Audit log carries `matched_sid`** — postmortems can pinpoint *which
   statement* allowed or denied something, not just *which policy*.
 - **Tenant scoping** — engine refuses cross-tenant resources unless the

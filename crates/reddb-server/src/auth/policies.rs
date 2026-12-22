@@ -193,8 +193,13 @@ pub struct EvalContext {
     pub principal_tenant: Option<String>,
     /// Tenant the request is currently operating in (`SET TENANT`).
     pub current_tenant: Option<String>,
-    /// Source IP of the connection (for `source_ip` conditions).
+    /// Client address for `source_ip` conditions. `None` makes [`evaluate`]
+    /// use the address of the current request; [`simulate`] treats it as
+    /// unknown. An unknown address never satisfies an `Allow` and always
+    /// satisfies a `Deny`.
     pub peer_ip: Option<IpAddr>,
+    /// No transport verifies a second factor yet, so request contexts leave
+    /// this `false`.
     pub mfa_present: bool,
     /// Wall clock at decision time (unix ms).
     pub now_ms: u128,
@@ -941,24 +946,33 @@ fn parse_cidr(s: &str) -> Result<IpCidr, PolicyError> {
 }
 
 fn cidr_contains(cidr: &IpCidr, ip: IpAddr) -> bool {
-    match (cidr.addr, ip) {
+    // A dual-stack listener reports an IPv4 client as `::ffff:a.b.c.d`, and a
+    // block may be written that way too. Compare both as IPv4.
+    let (net, prefix_len) = match cidr.addr {
+        IpAddr::V6(net) if cidr.prefix_len >= 96 => match net.to_ipv4_mapped() {
+            Some(v4) => (IpAddr::V4(v4), cidr.prefix_len - 96),
+            None => (cidr.addr, cidr.prefix_len),
+        },
+        _ => (cidr.addr, cidr.prefix_len),
+    };
+    match (net, ip.to_canonical()) {
         (IpAddr::V4(net), IpAddr::V4(ip)) => {
             let n = u32::from_be_bytes(net.octets());
             let i = u32::from_be_bytes(ip.octets());
-            let mask = if cidr.prefix_len == 0 {
+            let mask = if prefix_len == 0 {
                 0u32
             } else {
-                u32::MAX << (32 - cidr.prefix_len)
+                u32::MAX << (32 - prefix_len)
             };
             (n & mask) == (i & mask)
         }
         (IpAddr::V6(net), IpAddr::V6(ip)) => {
             let n = u128::from_be_bytes(net.octets());
             let i = u128::from_be_bytes(ip.octets());
-            let mask = if cidr.prefix_len == 0 {
+            let mask = if prefix_len == 0 {
                 0u128
             } else {
-                u128::MAX << (128 - cidr.prefix_len)
+                u128::MAX << (128 - prefix_len)
             };
             (n & mask) == (i & mask)
         }
@@ -1041,7 +1055,25 @@ fn qualified_name(kind: &str, name: &str, tenant: Option<&str>) -> String {
 // Condition evaluator
 // ---------------------------------------------------------------------------
 
-fn condition_holds(cond: Option<&Condition>, resource: &ResourceRef, ctx: &EvalContext) -> bool {
+/// The address a live decision uses: the caller's own, else the request's.
+fn request_peer(ctx: &EvalContext) -> Option<IpAddr> {
+    ctx.peer_ip
+        .or_else(crate::runtime::execution_context::current_peer_ip)
+}
+
+/// The address a simulation uses: only the one it was given. The request's
+/// address belongs to whoever runs the simulator, not to the principal.
+fn stated_peer(ctx: &EvalContext) -> Option<IpAddr> {
+    ctx.peer_ip
+}
+
+fn condition_holds(
+    cond: Option<&Condition>,
+    effect: Effect,
+    resource: &ResourceRef,
+    ctx: &EvalContext,
+    peer: fn(&EvalContext) -> Option<IpAddr>,
+) -> bool {
     let Some(c) = cond else { return true };
     if let Some(exp) = c.expires_at {
         if ctx.now_ms >= exp {
@@ -1069,10 +1101,13 @@ fn condition_holds(cond: Option<&Condition>, resource: &ResourceRef, ctx: &EvalC
         }
     }
     if let Some(cidrs) = &c.source_ip {
-        let Some(ip) = ctx.peer_ip else {
-            return false;
+        let applies = match peer(ctx) {
+            Some(ip) => cidrs.iter().any(|c| cidr_contains(c, ip)),
+            // Without an address the restriction cannot be checked, so a
+            // `Deny` applies and an `Allow` does not.
+            None => effect == Effect::Deny,
         };
-        if !cidrs.iter().any(|c| cidr_contains(c, ip)) {
+        if !applies {
             return false;
         }
     }
@@ -1168,7 +1203,13 @@ pub fn evaluate(
             continue;
         }
         for st in &p.statements {
-            if !condition_holds(st.condition.as_ref(), resource, ctx) {
+            if !condition_holds(
+                st.condition.as_ref(),
+                st.effect,
+                resource,
+                ctx,
+                request_peer,
+            ) {
                 continue;
             }
             if !statement_matches(st, action, resource, ctx) {
@@ -1248,7 +1289,8 @@ pub fn simulate(
                 .is_some_and(|tenant| resource.tenant.as_ref() != Some(tenant))
             {
                 why = Some("outside policy tenant");
-            } else if !condition_holds(st.condition.as_ref(), resource, ctx) {
+            } else if !condition_holds(st.condition.as_ref(), st.effect, resource, ctx, stated_peer)
+            {
                 why = Some("condition not met");
             } else if statement_matches(st, action, resource, ctx) {
                 matched = true;
@@ -1790,6 +1832,10 @@ mod tests {
     // Conditions
     // -----------------------------------------------------------------
 
+    fn condition_holds(c: Option<&Condition>, r: &ResourceRef, ctx: &EvalContext) -> bool {
+        super::condition_holds(c, Effect::Allow, r, ctx, stated_peer)
+    }
+
     #[test]
     fn condition_expires_at() {
         let c = Condition {
@@ -1865,6 +1911,67 @@ mod tests {
         assert!(condition_holds(Some(&c), &r, &ctx));
         ctx.peer_ip = Some(IpAddr::from_str("192.168.1.6").unwrap());
         assert!(!condition_holds(Some(&c), &r, &ctx));
+    }
+
+    #[test]
+    fn b172_source_ip_uses_the_request_address_and_denies_when_unknown() {
+        use crate::runtime::execution_context::RequestPeerGuard;
+
+        let policy = |id: &str, effect: &str, blocks: &str| {
+            Policy::from_json_str(&format!(
+                r#"{{"id":"{id}","version":1,"statements":[{{"effect":"{effect}",
+                "actions":["select"],"resources":["table:x"],
+                "condition":{{"source_ip":[{blocks}]}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let any = Policy::from_json_str(
+            r#"{"id":"any","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+        )
+        .unwrap();
+        let ip = |raw: &str| Some(IpAddr::from_str(raw).unwrap());
+        let r = ResourceRef::new("table", "x");
+        let ctx = ctx_now(1);
+        let allowed = |policies: &[&Policy], peer: Option<IpAddr>| {
+            let _peer = RequestPeerGuard::install(peer);
+            matches!(
+                evaluate(policies, "select", &r, &ctx),
+                Decision::Allow { .. }
+            )
+        };
+
+        for blocks in [r#""10.0.0.0/8""#, r#""::ffff:10.0.0.0/104""#] {
+            let deny = policy("deny", "deny", blocks);
+            let allow = policy("allow", "allow", blocks);
+            for (peer, inside) in [
+                (ip("10.1.2.3"), true),
+                (ip("::ffff:10.1.2.3"), true),
+                (ip("11.0.0.1"), false),
+                (ip("::ffff:11.0.0.1"), false),
+                (ip("::1"), false),
+            ] {
+                assert_eq!(allowed(&[&any, &deny], peer), !inside, "{blocks} {peer:?}");
+                assert_eq!(allowed(&[&allow], peer), inside, "{blocks} {peer:?}");
+            }
+            assert!(!allowed(&[&any, &deny], None), "unknown address: deny");
+            assert!(!allowed(&[&allow], None), "unknown address: no allow");
+        }
+
+        // An address stated by the caller wins over the request's, and the
+        // simulator never sees the address of whoever runs it.
+        let deny = policy("deny", "deny", r#""10.0.0.0/8""#);
+        let _peer = RequestPeerGuard::install(ip("11.0.0.1"));
+        let mut stated = ctx.clone();
+        stated.peer_ip = ip("10.1.2.3");
+        assert!(matches!(
+            evaluate(&[&any, &deny], "select", &r, &stated),
+            Decision::Deny { .. }
+        ));
+        let simulated = |ctx: &EvalContext| simulate(&[&any, &deny], "select", &r, ctx).decision;
+        assert!(matches!(simulated(&ctx), Decision::Deny { .. }));
+        assert!(matches!(simulated(&stated), Decision::Deny { .. }));
+        stated.peer_ip = ip("11.0.0.1");
+        assert!(matches!(simulated(&stated), Decision::Allow { .. }));
     }
 
     #[test]

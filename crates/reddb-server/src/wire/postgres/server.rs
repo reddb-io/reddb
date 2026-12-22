@@ -4668,6 +4668,71 @@ mod tests {
         assert_pg_password_rejected(auth, "alice", "secret").await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b172_pgwire_policies_use_the_connection_address() {
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
+            .expect("row");
+        auth.create_user("alice", "secret", crate::auth::Role::Write)
+            .expect("user");
+        auth.put_policy(
+            crate::auth::policies::Policy::from_json_str(
+                r#"{"id":"net","version":1,"statements":[
+                {"effect":"allow","actions":["*"],"resources":["*"]},
+                {"effect":"deny","actions":["select"],"resources":["table:b172"],
+                 "condition":{"source_ip":["127.0.0.2"]}}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("alice")),
+            "net",
+        )
+        .expect("attach policy");
+        runtime.set_auth_store(Arc::clone(&auth));
+        let runtime = Arc::new(runtime);
+        for (peer, allowed) in [
+            (Some("127.0.0.1"), true),
+            (Some("127.0.0.2"), false),
+            (None, false),
+            (Some("127.0.0.1"), true),
+        ] {
+            let peer = peer.map(|ip| ip.parse().expect("ip"));
+            let config = Arc::new(PgWireConfig::default());
+            let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+            let rt = Arc::clone(&runtime);
+            let server = tokio::spawn(crate::wire::admission::with_connection_peer(
+                peer,
+                async move {
+                    let _ =
+                        handle_connection(server_io, rt, config, None, Default::default()).await;
+                },
+            ));
+            write_startup_params(&mut client, &[("user", "alice")]).await;
+            read_backend_frame(&mut client).await;
+            write_frontend_frame(&mut client, b'p', cstring_body("secret")).await;
+            read_until_ready(&mut client).await;
+            write_frontend_frame(&mut client, b'Q', cstring_body("SELECT note FROM b172")).await;
+            let seen = read_until_ready(&mut client)
+                .await
+                .iter()
+                .any(|(_, body)| body.windows(6).any(|part| part == b"canary"));
+            assert_eq!(seen, allowed, "{peer:?}");
+            write_frontend_frame(&mut client, b'X', Vec::new()).await;
+            server.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn pgwire_password_auth_installs_statement_identity() {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
