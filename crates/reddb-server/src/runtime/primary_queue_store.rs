@@ -848,8 +848,8 @@ impl PrimaryQueueStore {
         self.runtime.current_xid().is_none()
             && !UnifiedStore::deferred_store_wal_capture_active()
             && !self.runtime.is_rls_enabled(queue)
-            && !super::impl_core::capture_current_snapshot()
-                .is_some_and(|snapshot| snapshot.branch.is_some())
+            && super::impl_core::capture_current_snapshot()
+                .is_none_or(|snapshot| snapshot.branch.is_none())
             && super::vcs_queue::runtime(store.as_ref()).is_none()
     }
 

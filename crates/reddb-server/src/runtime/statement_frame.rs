@@ -384,6 +384,9 @@ pub(super) struct PreparedStatement {
     pub(super) mode: QueryMode,
 }
 
+// Every statement returns one by value and matches on it at once, so the size
+// costs nothing. Boxing the result would add an allocation to each short circuit.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum DispatchPreparation {
     Proceed(Option<crate::runtime::locking::LockerGuard>),
     ShortCircuit(super::RuntimeQueryResult),

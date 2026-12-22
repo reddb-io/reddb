@@ -6856,7 +6856,7 @@ impl LiveClusterCoordinator {
         // Distribute all `k + m` shards in parallel to distinct data nodes.
         let mut set = JoinSet::new();
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
-        for (shard, peer) in shards.into_iter().zip(target_peers.into_iter()) {
+        for (shard, peer) in shards.into_iter().zip(target_peers) {
             let coord = Arc::clone(self);
             let coll = collection.to_string();
             let aid = archive_id.clone();
@@ -8463,7 +8463,7 @@ impl LiveClusterCoordinator {
                 if in_transaction {
                     self.txn_aborted.lock().insert(connection_id);
                 }
-                return Err(RedDBError::InvalidOperation(reason));
+                Err(RedDBError::InvalidOperation(reason))
             }
             ClusterStatement::Ddl {
                 collection,
@@ -18823,11 +18823,9 @@ fn extract_single_chunk_bucket_from_where(
                                     reddb_rql::ast::BinOp::Le => {
                                         *upper = Some(upper.map_or(ts, |v| v.min(ts)));
                                     }
-                                    reddb_rql::ast::BinOp::Lt => {
-                                        if ts > 0 {
-                                            let v = ts - 1;
-                                            *upper = Some(upper.map_or(v, |cur| cur.min(v)));
-                                        }
+                                    reddb_rql::ast::BinOp::Lt if ts > 0 => {
+                                        let v = ts - 1;
+                                        *upper = Some(upper.map_or(v, |cur| cur.min(v)));
                                     }
                                     _ => {}
                                 }

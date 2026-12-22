@@ -3590,7 +3590,7 @@ fn execute_runtime_canonical_table_query_inner(
             if !filter_touches_masked && time_filter.is_none() && tag_series_candidates.is_none() {
                 if let Some(doc_filter) = residual_filter.as_ref() {
                     crate::runtime::function_budget::try_scan_result(
-                        |mut visit| {
+                        |visit| {
                             if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
                                 db,
                                 &manager,
@@ -3602,7 +3602,7 @@ fn execute_runtime_canonical_table_query_inner(
                                 explicit_limit.is_none(),
                                 !scatter_scoped && super::document_scan::borrowed_doc_scan_enabled(),
                                 None,
-                                &mut visit,
+                                visit,
                             )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
                             {
                                 bitmap_handled = true;

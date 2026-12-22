@@ -1347,9 +1347,9 @@ impl RedDBRuntime {
             for table in table_refs.iter().chain(&read) {
                 // In a statement, the documented views have their own rules,
                 // even where a stored collection has the same name.
-                if !crate::runtime::impl_kv::is_red_config_name(table)
-                    && !crate::runtime::red_schema::is_virtual_table(table)
-                    && !(vault_surface && table == "red.vault")
+                if !(crate::runtime::impl_kv::is_red_config_name(table)
+                    || crate::runtime::red_schema::is_virtual_table(table)
+                    || (vault_surface && table == "red.vault"))
                 {
                     check_system_catalog_access(table, false)?;
                 }
