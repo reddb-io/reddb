@@ -2256,7 +2256,15 @@ impl RedDBRuntime {
                                 let fields = output
                                     .entity
                                     .as_ref()
-                                    .map(entity_row_fields_snapshot)
+                                    .map(|entity| {
+                                        let documents =
+                                            crate::runtime::record_search::DocumentProjection::for_table(
+                                                &self.db(),
+                                                &query.table,
+                                            );
+                                        let row = documents.prepare(std::borrow::Cow::Borrowed(entity));
+                                        entity_row_fields_snapshot(&row)
+                                    })
                                     .filter(|fields| !fields.is_empty())
                                     .unwrap_or(document_values);
                                 returning_field_snaps.push(fields);
@@ -6652,6 +6660,106 @@ mod tests {
         }
     }
 
+    fn b159_check_documents(rt: &RedDBRuntime) {
+        let query = |sql: &str| {
+            rt.execute_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+                .result
+                .records
+        };
+        let titles = |sql: &str| {
+            query(sql)
+                .iter()
+                .map(|row| row.get("title").cloned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles("SELECT title FROM docs ORDER BY title"),
+            [Some(Value::text("alpha")), Some(Value::text("zulu"))]
+        );
+        assert_eq!(
+            titles("SELECT title FROM docs WHERE title = 'zulu'"),
+            [Some(Value::text("zulu"))]
+        );
+        assert_eq!(
+            titles("SELECT title FROM docs WHERE info.tag = 'a'"),
+            [Some(Value::text("alpha"))]
+        );
+        let rows = query("SELECT info.tag AS tag, score, active FROM docs ORDER BY title");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("tag"), Some(&Value::text("a")));
+        assert_eq!(rows[1].get("tag"), Some(&Value::text("z")));
+        assert_eq!(rows[0].get("score"), Some(&Value::Integer(7)));
+        assert_eq!(rows[1].get("active"), Some(&Value::Boolean(false)));
+        let all = query("SELECT * FROM docs ORDER BY title");
+        assert_eq!(all[0].get("title"), Some(&Value::text("alpha")));
+        let Some(Value::Json(body)) = all[0].get("body") else {
+            panic!("missing document body")
+        };
+        let body = crate::json::from_slice::<crate::json::Value>(body).unwrap();
+        assert_eq!(body.get("title").and_then(|v| v.as_str()), Some("alpha"));
+    }
+
+    #[test]
+    fn b159_plain_and_binary_document_reads_and_returning() {
+        for binary in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("projection.rdb");
+            for memory in [true, false] {
+                let options = || {
+                    if memory {
+                        RedDBOptions::in_memory()
+                    } else {
+                        RedDBOptions::persistent(&path).with_bounded_disk_residency(true)
+                    }
+                };
+                let rt = RedDBRuntime::with_options(options()).unwrap();
+                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                    .unwrap();
+                rt.execute_query("CREATE DOCUMENT docs").unwrap();
+                rt.execute_query(&format!(
+                    "SET CONFIG storage.binary_document_body = {binary}"
+                ))
+                .unwrap();
+                let inserted = rt.execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"title":"zulu","info":{"tag":"z"},"active":false,"score":9}),({"title":"alpha","info":{"tag":"a"},"active":true,"score":7}) RETURNING title, score"#).unwrap();
+                assert_eq!(inserted.result.records.len(), 2);
+                assert_eq!(
+                    inserted.result.records[0].get("title"),
+                    Some(&Value::text("zulu"))
+                );
+                assert_eq!(
+                    inserted.result.records[1].get("score"),
+                    Some(&Value::Integer(7))
+                );
+                b159_check_documents(&rt);
+                if !memory {
+                    rt.checkpoint().unwrap();
+                    b159_check_documents(&rt);
+                    drop(rt);
+                    let reopened = RedDBRuntime::with_options(options()).unwrap();
+                    b159_check_documents(&reopened);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b159_table_json_body_does_not_promote_document_fields() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE TABLE ordinary (body JSON, title TEXT)")
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO ordinary (body, title) VALUES ({"title":"inside","nested":123}, 'outside')"#).unwrap();
+        let rows = rt
+            .execute_query("SELECT * FROM ordinary")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0].get("body"), Some(Value::Json(_))));
+        assert_eq!(rows[0].get("title"), Some(&Value::text("outside")));
+        assert!(rows[0].get("nested").is_none());
+    }
+
     #[test]
     fn b147e_document_returning_and_rollback_survive_reopen() {
         for binary in [false, true] {
@@ -6719,9 +6827,6 @@ mod tests {
                     body,
                     crate::json::from_str::<crate::json::Value>(expected).unwrap()
                 );
-            }
-            if !binary {
-                continue;
             }
             let hits = rt
                 .execute_query("SELECT title FROM docs WHERE info.tag = 'b'")

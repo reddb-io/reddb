@@ -15,6 +15,65 @@ pub(super) use reddb_engine::query::records::{
 };
 use reddb_rql::sql_lowering::effective_table_projections;
 
+/// Only a declared DOCUMENT makes a textual JSON body a source of columns.
+/// A TABLE with a JSON column named body has exactly the same row shape.
+#[derive(Clone, Copy)]
+pub(super) struct DocumentProjection(bool);
+
+impl DocumentProjection {
+    pub(super) fn for_table(db: &RedDB, table: &str) -> Self {
+        Self(db.collection_contract_arc(table).is_some_and(|contract| {
+            contract.declared_model == crate::catalog::CollectionModel::Document
+        }))
+    }
+
+    pub(super) fn is_document(self) -> bool {
+        self.0
+    }
+
+    /// Use the same field lookup, precedence and nested-path handling as an
+    /// RDOC row, without changing the stored body or the collection's format.
+    /// Already encoded rows and non-object bodies pass through unchanged.
+    pub(super) fn prepare<'a>(
+        self,
+        mut entity: std::borrow::Cow<'a, UnifiedEntity>,
+    ) -> std::borrow::Cow<'a, UnifiedEntity> {
+        if !self.0 {
+            return entity;
+        }
+        let Some(Value::Json(bytes)) = entity.data.as_row().and_then(|row| row.get_field("body"))
+        else {
+            return entity;
+        };
+        if crate::document_body::is_binary_container(bytes) {
+            return entity;
+        }
+        let Ok(body @ crate::json::Value::Object(_)) = crate::json::from_slice(bytes) else {
+            return entity;
+        };
+        let Ok(encoded) = crate::document_body::serialize_document_body(&body, true) else {
+            return entity;
+        };
+        let owned = entity.to_mut();
+        if let EntityData::Row(row) = &mut owned.data {
+            if let Some(named) = row.named.as_mut() {
+                named.insert("body".into(), Value::Json(encoded));
+            } else if let Some(index) = row
+                .schema
+                .as_ref()
+                .and_then(|s| s.iter().position(|name| name == "body"))
+            {
+                row.columns[index] = Value::Json(encoded);
+            }
+            // The stored bloom covers the envelope only. Compiled predicates
+            // must also consider the names in the document body.
+            owned.field_bloom =
+                reddb_engine::storage::entity::compute_entity_field_bloom(&owned.data);
+        }
+        entity
+    }
+}
+
 pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
     let prev_rcollection = record.get("rcollection").cloned();
     let val = Value::text(collection);
@@ -78,6 +137,7 @@ pub(super) fn scan_runtime_table_source_records_limited(
         cancel.check()?;
         let schema = manager.column_schema();
         let table_name = table.to_string();
+        let documents = DocumentProjection::for_table(db, table);
         let hydrate_store = db.store();
         let mut entities: Vec<crate::storage::unified::entity::UnifiedEntity> =
             Vec::with_capacity(entity_count);
@@ -109,10 +169,11 @@ pub(super) fn scan_runtime_table_source_records_limited(
                             return out;
                         }
                     }
-                    let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+                    let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
                         hydrate_store.as_ref(),
                         e,
                     );
+                    let hydrated = documents.prepare(hydrated);
                     if let Some(mut record) =
                         runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
                     {
@@ -186,6 +247,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
     }
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let schema = manager.column_schema();
+    let documents = DocumentProjection::for_table(db, table);
     let mut remaining_offset = offset;
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
@@ -197,6 +259,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
                 store.as_ref(),
                 entity,
             );
+            let hydrated = documents.prepare(hydrated);
             if let Some(mut record) =
                 runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
             {
@@ -346,6 +409,7 @@ pub(crate) fn stream_runtime_table_source_scan(
         .ok_or_else(|| RedDBError::NotFound(table.to_string()))?;
     let schema = manager.column_schema();
     let table_name = table.to_string();
+    let documents = DocumentProjection::for_table(db, table);
     let table_mask = crate::runtime::masking::active_plan_for_table(&table_name);
 
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
@@ -385,10 +449,11 @@ pub(crate) fn stream_runtime_table_source_scan(
                 }) {
                     return None;
                 }
-                let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+                let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
                     store.as_ref(),
                     &entity,
                 );
+                let hydrated = documents.prepare(hydrated);
                 let mut record =
                     runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())?;
                 if let Some(mask) = table_mask.as_deref() {
@@ -432,10 +497,11 @@ pub(crate) fn stream_runtime_table_source_scan(
     let columns: Vec<String> = entities
         .first()
         .and_then(|entity| {
-            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
                 db.store().as_ref(),
                 entity,
             );
+            let hydrated = documents.prepare(hydrated);
             runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
         })
         .map(|mut record| {
@@ -453,10 +519,11 @@ pub(crate) fn stream_runtime_table_source_scan(
     let map_mask = table_mask.clone();
     let hydrate_store = db.store();
     let source = entities.into_iter().filter_map(move |entity| {
-        let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+        let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity_ref(
             hydrate_store.as_ref(),
             &entity,
         );
+        let hydrated = documents.prepare(hydrated);
         let mut record =
             runtime_table_record_from_entity_ref_with_schema(&hydrated, map_schema.as_ref())?;
         if let Some(mask) = map_mask.as_deref() {

@@ -20,6 +20,7 @@ use super::indexed_scan::{
     try_sorted_index_filtered_by_set, try_sorted_index_lookup,
 };
 use super::*;
+use crate::runtime::record_search::DocumentProjection;
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
@@ -133,6 +134,7 @@ fn scan_cluster_scatter_owned_records(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let schema = manager.column_schema();
     let mut remaining_offset = offset;
+    let documents = DocumentProjection::for_table(db, table);
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
@@ -150,6 +152,7 @@ fn scan_cluster_scatter_owned_records(
             ) {
                 return Ok(true);
             }
+            let hydrated = documents.prepare(hydrated);
             if let Some(mut record) =
                 super::super::record_search::runtime_table_record_from_entity_ref_with_schema(
                     &hydrated,
@@ -1002,6 +1005,7 @@ fn indexed_table_records_from_rows(
         return Ok(Some(Vec::new()));
     };
     let schema = manager.column_schema();
+    let documents = DocumentProjection::for_table(db, table);
     let sorted_doc_cols: Option<Vec<String>> = if !columns.is_empty()
         && !columns
             .iter()
@@ -1033,6 +1037,7 @@ fn indexed_table_records_from_rows(
         ) {
             return Ok(true);
         }
+        let hydrated = documents.prepare(hydrated);
         let masked_entity = crate::runtime::masking::mask_entity_cow(
             table,
             hydrated,
@@ -1413,6 +1418,7 @@ fn execute_geo_candidate_scan(
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hydrate_store = db.store();
+    let documents = DocumentProjection::for_table(db, table_name);
     let schema = manager.column_schema();
     let mut records = Vec::new();
     crate::runtime::function_budget::try_scan(
@@ -1435,6 +1441,7 @@ fn execute_geo_candidate_scan(
             ) {
                 return true;
             }
+            let hydrated = documents.prepare(hydrated);
             let hydrated = crate::runtime::masking::mask_entity_cow(
                 table_name,
                 hydrated,
@@ -2292,6 +2299,9 @@ fn execute_runtime_canonical_table_query_inner(
                     cluster_scatter_read_mark_enforced(&query.table);
                     return Ok(Vec::new());
                 }
+                let entity = DocumentProjection::for_table(db, &query.table)
+                    .prepare(std::borrow::Cow::Owned(entity))
+                    .into_owned();
                 let entity = crate::runtime::masking::mask_entity_owned(
                     &query.table,
                     entity,
@@ -3441,11 +3451,9 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(table_alias),
             )
         });
-        let is_document_collection = db
-            .collection_contract(table_name)
-            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+        let documents = DocumentProjection::for_table(db, table_name);
         let use_parallel = !manager.has_backing()
-            && !is_document_collection
+            && !documents.is_document()
             && !scatter_scoped
             && !crate::runtime::function_budget::stored_function_active()
             && !crate::runtime::masking::active_table_has_masking(table_name)
@@ -3628,6 +3636,7 @@ fn execute_runtime_canonical_table_query_inner(
                             ) {
                                 return Ok(true);
                             }
+                            let hydrated = documents.prepare(hydrated);
                             let hydrated = crate::runtime::masking::mask_entity_cow(
                                 table_name,
                                 hydrated,
@@ -3751,6 +3760,7 @@ fn execute_runtime_canonical_table_query_inner(
                         ) {
                             return Ok(true);
                         }
+                        let hydrated = documents.prepare(hydrated);
                         let hydrated = crate::runtime::masking::mask_entity_cow(
                             table_name,
                             hydrated,
@@ -4339,6 +4349,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         cluster_scatter_read_mark_enforced(&context.query.table);
                         return Ok(Vec::new());
                     }
+                    let entity = DocumentProjection::for_table(db, &context.query.table)
+                        .prepare(std::borrow::Cow::Owned(entity))
+                        .into_owned();
                     let entity = crate::runtime::masking::mask_entity_owned(
                         &context.query.table,
                         entity,
@@ -4437,6 +4450,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
                 let hydrate_store = db.store();
+                let documents = DocumentProjection::for_table(db, table_name);
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
                 let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
@@ -4494,6 +4508,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     ) {
                         return Ok(true);
                     }
+                    let hydrated = documents.prepare(hydrated);
                     let masked_entity = crate::runtime::masking::mask_entity_cow(
                         table_name,
                         hydrated,
@@ -4600,6 +4615,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         cluster_scatter_read_mark_enforced(&context.query.table);
                         return Ok(Some(Vec::new()));
                     }
+                    let entity = DocumentProjection::for_table(db, &context.query.table)
+                        .prepare(std::borrow::Cow::Owned(entity))
+                        .into_owned();
                     let entity = crate::runtime::masking::mask_entity_owned(
                         &context.query.table,
                         entity,
