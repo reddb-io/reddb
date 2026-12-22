@@ -695,6 +695,7 @@ impl RedDB {
                     .as_deref()
                     .is_some_and(|collection| removed.contains(collection))
             });
+            self.list_document_indexes(&previous.collection_contracts, &mut indexes);
         }
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "index-state");
@@ -716,6 +717,48 @@ impl RedDB {
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "native-header");
         Ok(())
+    }
+
+    /// Add the full-text and path indexes of document collections.
+    ///
+    /// A document is stored as a table row, so `physical_index_state` can't
+    /// tell from the rows that a collection holds documents.
+    fn list_document_indexes(
+        &self,
+        contracts: &[crate::physical::CollectionContract],
+        indexes: &mut Vec<PhysicalIndexState>,
+    ) {
+        if !self.options.has_capability(Capability::FullText) {
+            return;
+        }
+        for contract in contracts {
+            if contract.declared_model != CollectionModel::Document {
+                continue;
+            }
+            for (index_name, kind) in [
+                ("text-fulltext", IndexKind::FullText),
+                ("document-pathvalue", IndexKind::DocumentPathValue),
+            ] {
+                let name = format!("{}::{index_name}", contract.name);
+                if indexes.iter().any(|index| index.name == name) {
+                    continue;
+                }
+                indexes.push(PhysicalIndexState {
+                    name,
+                    kind,
+                    collection: Some(contract.name.clone()),
+                    enabled: true,
+                    entries: 0,
+                    estimated_memory_bytes: 0,
+                    last_refresh_ms: None,
+                    backend: index_backend_name(kind).to_string(),
+                    artifact_kind: None,
+                    artifact_root_page: None,
+                    artifact_checksum: None,
+                    build_state: "catalog-derived".to_string(),
+                });
+            }
+        }
     }
 
     fn bootstrap_metadata_from_native_state(&self) -> Result<bool, Box<dyn std::error::Error>> {
