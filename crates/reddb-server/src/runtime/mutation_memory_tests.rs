@@ -1410,6 +1410,100 @@ fn native_artifact_budget_deferral_is_visible_recoverable_and_reversible() {
 }
 
 #[test]
+fn t5_probe() {
+    let directory = tempfile::tempdir().expect("directory");
+    let options = RedDBOptions::persistent(directory.path().join("artifact-budget.rdb"))
+        .with_capability(crate::api::Capability::FullText)
+        .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
+        .expect("paged profile")
+        .with_memory_budget(32 * 1024 * 1024);
+    let payload = "alpha beta ".repeat(1024);
+    let state = |runtime: &RedDBRuntime| {
+        let metadata = runtime
+            .db()
+            .physical_metadata()
+            .expect("published metadata");
+        for index in metadata.indexes.iter().filter(|i| i.collection.as_deref() == Some("artifact_budget")) {
+            eprintln!("T5   {} kind={:?} backend={} artifact={:?} state={}", index.name, index.kind, index.backend, index.artifact_kind, index.build_state);
+        }
+        let found = metadata.indexes.iter()
+            .find(|index| {
+                index.collection.as_deref() == Some("artifact_budget")
+                    && index.artifact_kind.as_deref() == Some("text.fulltext")
+            })
+            .map(|index| index.build_state.clone());
+        let backed = runtime.db().store().get_collection("artifact_budget").map(|m| m.has_backing());
+        eprintln!("T5 state={found:?} backed={backed:?} indexes={}", metadata.indexes.len());
+    };
+    {
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        runtime
+            .execute_query("CREATE DOCUMENT artifact_budget")
+            .expect("document collection");
+        let manager = runtime
+            .db()
+            .store()
+            .get_collection("artifact_budget")
+            .expect("manager");
+        for id in 0..32 {
+            // A legacy document can retain promoted named fields alongside
+            // its canonical JSON body. This exercises both native artifacts.
+            let mut entity = crate::storage::UnifiedEntity::table_row(
+                crate::storage::EntityId::new(1000 + id),
+                "artifact_budget",
+                id,
+                vec![],
+            );
+            entity.data = crate::storage::EntityData::Row(
+                crate::storage::unified::entity::RowData::with_names(
+                    vec![
+                        reddb_types::Value::Integer(id as i64),
+                        reddb_types::Value::text(payload.as_str()),
+                        reddb_types::Value::Json(br#"{"legacy":true}"#.to_vec()),
+                    ],
+                    vec!["id".into(), "payload".into(), "body".into()],
+                ),
+            );
+            manager.insert(entity).expect("legacy source row");
+        }
+        runtime.checkpoint().expect("bounded publication");
+        state(&runtime);
+    }
+    let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+    state(&runtime);
+    let records = runtime
+        .execute_query("SELECT id,payload FROM artifact_budget ORDER BY id")
+        .expect("canonical query after deferral")
+        .result
+        .records;
+    eprintln!("T5 rows after reopen: {}", records.len());
+    assert_eq!(records.len(), 32);
+    assert!(records
+        .iter()
+        .all(|row| row.get("payload") == Some(&reddb_types::Value::text(payload.as_str()))));
+    runtime
+        .execute_query("DELETE FROM artifact_budget WHERE id >= 1")
+        .expect("delete");
+    runtime
+        .execute_query("VACUUM artifact_budget")
+        .expect("reclaim");
+    runtime.checkpoint().expect("publish smaller artifact");
+    state(&runtime);
+    let left = runtime.execute_query("SELECT id FROM artifact_budget").unwrap().result.records.len();
+    eprintln!("T5 rows after delete and vacuum: {left}");
+    let store = runtime.db().store();
+    let header = store.physical_file_header().expect("header");
+    eprintln!("T5 artifact present: {}", store
+        .read_native_vector_artifact_blob(
+            header.vector_artifact_page,
+            "artifact_budget",
+            Some("text.fulltext")
+        )
+        .expect("artifact read")
+        .is_some());
+}
+
+#[test]
 fn native_kv_reads_recovered_shapes_without_copying_unrelated_payloads() {
     use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_types::Value;
