@@ -228,13 +228,13 @@ fn h3_index_survives_restart_rebuilt_from_catalog() {
 // disk B-tree) or no index at all (full collection scan + haversine). The
 // parity is asserted on the SAME table and the SAME runtime: the queries run
 // once with no index (full scan), then again after `CREATE INDEX … USING H3`
-// (the ring scan), so the underlying entity store — and therefore the
-// `entity_id` ordering for equidistant ties — is identical between the two
-// runs. Only the index mechanism changes.
+// (the ring scan), so the underlying entity store is identical between the
+// two runs. Only the index mechanism changes. Equidistant ties order by
+// `entity_id`, not by the order in which either path reads the rows.
 
 /// A geo corpus chosen to exercise cell boundaries: points cluster around
 /// central Paris in *different* res-9 cells, plus an exact duplicate of the
-/// centre (a 0-km tie that must keep its store order on both paths) and
+/// centre (a 0-km tie that must order by `entity_id` on both paths) and
 /// far-away outliers in other regions.
 const GEO_CORPUS: &[(i64, &str)] = &[
     (1, "48.8566,2.3522"),     // Notre-Dame (centre)
@@ -1420,6 +1420,129 @@ fn h3_nearest_parity_with_full_scan() {
     })
     .collect();
     assert_h3_parity("CREATE INDEX idx ON places (loc) USING H3 (9)", &queries);
+}
+
+/// Two circles of rows around `0,0`, 12 rows each, every row of a circle at
+/// exactly the same distance but spread over four directions and H3 cells.
+/// `far_rows` picks the H3 route: with many of them the candidates are fetched
+/// by id, with none they filter a scan.
+fn seed_tied_places(far_rows: usize) -> RedDBRuntime {
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
+        .unwrap();
+    let mut points = Vec::new();
+    for _ in 0..3 {
+        for degrees in [0.006, 0.003] {
+            for (lat, lon) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+                points.push(format!("{},{}", lat * degrees, lon * degrees));
+            }
+        }
+    }
+    points.extend((0..far_rows).map(|_| "51.5074,-0.1278".to_string()));
+    for (id, point) in points.iter().enumerate() {
+        rt.execute_query(&format!(
+            "INSERT INTO places (id, loc) VALUES ({id}, '{point}')"
+        ))
+        .unwrap();
+    }
+    rt
+}
+
+#[test]
+fn spatial_ties_keep_one_order_at_every_limit_with_and_without_h3() {
+    const NEAR_ROWS: usize = 24;
+    for far_rows in [0, 200] {
+        let rt = seed_tied_places(far_rows);
+        let nearest = |k: usize| {
+            spatial_rows(
+                &rt,
+                &format!("SEARCH SPATIAL NEAREST 0.0 0.0 K {k} COLLECTION places COLUMN loc"),
+            )
+        };
+
+        // The reference is the documented order itself, not one of the routes.
+        let mut by_distance = nearest(NEAR_ROWS + far_rows);
+        assert_eq!(by_distance.len(), NEAR_ROWS + far_rows);
+        by_distance.sort_by(|left, right| {
+            f64::from_bits(left.1)
+                .total_cmp(&f64::from_bits(right.1))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let circles: HashSet<u64> = by_distance[..NEAR_ROWS].iter().map(|row| row.1).collect();
+        assert_eq!(circles.len(), 2, "each circle must be one exact tie");
+        let mut by_id: Vec<u64> = by_distance[..NEAR_ROWS].iter().map(|row| row.0).collect();
+        by_id.sort_unstable();
+
+        for route in ["full scan", "H3"] {
+            if route == "H3" {
+                rt.execute_query("CREATE INDEX idx ON places (loc) USING H3 (9)")
+                    .unwrap();
+            }
+            for limit in 1..=NEAR_ROWS {
+                let context = format!("{route}, {far_rows} far rows, limit {limit}");
+                assert_eq!(nearest(limit), by_distance[..limit], "NEAREST, {context}");
+                assert_eq!(
+                    spatial_rows(
+                        &rt,
+                        &format!(
+                            "SEARCH SPATIAL RADIUS 0.0 0.0 2.0 \
+                             COLLECTION places COLUMN loc LIMIT {limit}"
+                        )
+                    ),
+                    by_distance[..limit],
+                    "RADIUS, {context}"
+                );
+                for area in [
+                    "BBOX -0.01 -0.01 0.01 0.01",
+                    "WITHIN POLYGON ((-0.01 -0.01), (-0.01 0.01), (0.01 0.01), (0.01 -0.01))",
+                ] {
+                    assert_eq!(
+                        spatial_entity_ids(
+                            &rt,
+                            &format!(
+                                "SEARCH SPATIAL {area} \
+                                 COLLECTION places COLUMN loc LIMIT {limit}"
+                            )
+                        ),
+                        by_id[..limit],
+                        "{area}, {context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn h3_nearest_finds_a_closer_row_two_rings_away() {
+    // Central Buenos Aires, where cell edges are about 0.83 of the average for
+    // the resolution. The query point sits next to a cell corner: the closest
+    // row is one short edge away in the second ring, the other one is farther
+    // away but in the first ring.
+    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    rt.execute_query("CREATE TABLE places (id INT, loc GEOPOINT)")
+        .unwrap();
+    for (id, loc) in [
+        (1, "-34.61113,-58.38155"), // ~191 m, first ring
+        (2, "-34.61060,-58.38297"), // ~165 m, second ring
+    ] {
+        rt.execute_query(&format!(
+            "INSERT INTO places (id, loc) VALUES ({id}, '{loc}')"
+        ))
+        .unwrap();
+    }
+    let query = "SEARCH SPATIAL NEAREST -34.60943 -58.38186 K 1 COLLECTION places COLUMN loc";
+    let expected = spatial_rows(&rt, query);
+    assert_eq!(expected.len(), 1);
+    let distance_km = f64::from_bits(expected[0].1);
+    assert!(
+        (0.160..0.170).contains(&distance_km),
+        "the full scan must return the closest row, got {distance_km} km"
+    );
+
+    rt.execute_query("CREATE INDEX idx ON places (loc) USING H3")
+        .unwrap();
+    assert_eq!(spatial_rows(&rt, query), expected);
 }
 
 #[test]
