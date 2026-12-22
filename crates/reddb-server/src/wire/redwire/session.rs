@@ -5355,6 +5355,19 @@ mod tests {
         assert!(!redwire_is_fast_point_select(&insert_q));
     }
 
+    /// The server answers first and frees the slot right after that, so a fast
+    /// client can look too early. A slot that is never freed still fails.
+    async fn wait_until_free(slot: &str, active: impl Fn() -> usize) {
+        let start = std::time::Instant::now();
+        while active() != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the {slot} slot was not freed"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redwire_wires_pre_auth_and_transaction_admission_gate_with_rollback() {
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
@@ -5433,9 +5446,9 @@ mod tests {
             read_frame_async(&mut client).await.expect("auth ok").kind,
             MessageKind::AuthOk
         );
-        let pre_snap = runtime.execution_admission().pre_auth().snapshot();
-        assert_eq!(pre_snap.admitted_total, 2); // held_pre + normal handshake
-        assert_eq!(pre_snap.active, 0);
+        let pre_auth = || runtime.execution_admission().pre_auth().snapshot();
+        assert_eq!(pre_auth().admitted_total, 2); // held_pre + normal handshake
+        wait_until_free("pre-auth", || pre_auth().active).await;
 
         // 3. Autocommit Query acquires and immediately releases TransactionPermit.
         client
@@ -5448,9 +5461,9 @@ mod tests {
             .expect("select 1");
         let q1 = read_frame_async(&mut client).await.expect("q1");
         assert_eq!(q1.kind, MessageKind::Result);
-        let txn_snap = runtime.execution_admission().transaction_gate().snapshot();
-        assert_eq!(txn_snap.admitted_total, 1);
-        assert_eq!(txn_snap.active, 0);
+        let transactions = || runtime.execution_admission().transaction_gate().snapshot();
+        assert_eq!(transactions().admitted_total, 1);
+        wait_until_free("transaction", || transactions().active).await;
 
         // 4. Explicit BEGIN -> SELECT -> COMMIT reuses single permit under
         //    active_max=1, queued_max=0 without deadlock and drops on COMMIT.
@@ -5503,9 +5516,8 @@ mod tests {
                 .kind,
             MessageKind::Result
         );
-        let txn_after_commit = runtime.execution_admission().transaction_gate().snapshot();
-        assert_eq!(txn_after_commit.active, 0);
-        assert_eq!(txn_after_commit.admitted_total, 2);
+        wait_until_free("transaction", || transactions().active).await;
+        assert_eq!(transactions().admitted_total, 2);
 
         // 5. Saturated gate rejects idle Query with `transaction_queue_full`,
         //    then rollback switch bypasses cleanly.
