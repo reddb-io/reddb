@@ -43,16 +43,31 @@ one identity per workload -> groups for durable access -> policies for decisions
 Users are identities. Prefer one user per human and one service account per
 automation workload.
 
-```bash
-# Via CLI
-red auth create-user alice --password secret --role read
+Create the first admin before the server starts, on the same database file. The
+`--vault` flag is required, and the command prints the certificate that the
+server needs to open the [vault](vault.md) later:
 
-# Via HTTP
+```bash
+red bootstrap --path ./data/reddb.rdb --vault --username admin --password-stdin < admin-password.txt
+```
+
+After that, an admin can create users over HTTP or with SQL:
+
+```bash
 curl -X POST http://127.0.0.1:5000/auth/users \
   -H 'content-type: application/json' \
   -H 'Authorization: Bearer <admin-token>' \
   -d '{"username": "alice", "password": "secret", "role": "read"}'
 ```
+
+```sql
+CREATE USER alice PASSWORD 'secret' ROLE read;
+```
+
+> [!WARNING]
+> `red auth bootstrap` and `red auth create-user` don't create an account on a
+> server. In v1.62.23 both only print their help text, and they still exit with
+> code 0. Use the commands above instead.
 
 The `role` field is still required by older auth paths and remains useful
 before policies exist. Treat it as bootstrap posture, not as the long-term
@@ -154,10 +169,6 @@ named group and add users deliberately.
 ## Listing Users
 
 ```bash
-# Via CLI
-red auth list-users
-
-# Via HTTP
 curl http://127.0.0.1:5000/auth/users \
   -H 'Authorization: Bearer <admin-token>'
 ```
@@ -182,11 +193,20 @@ POST /admin/policies/simulate
 
 ## Changing Passwords
 
+Over HTTP, send the old and the new password. In v1.62.23, this request needs a
+token with the `write` or `admin` role:
+
 ```bash
 curl -X POST http://127.0.0.1:5000/auth/change-password \
   -H 'content-type: application/json' \
   -H 'Authorization: Bearer <token>' \
-  -d '{"username": "alice", "password": "new-secret"}'
+  -d '{"username": "alice", "old_password": "secret", "new_password": "new-secret"}'
+```
+
+An admin can also set a new password with SQL, without the old one:
+
+```sql
+ALTER USER alice PASSWORD 'new-secret';
 ```
 
 ## Deleting Users
