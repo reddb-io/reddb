@@ -372,6 +372,7 @@ pub(super) struct StatementFrameGuards {
     _sql_time: SqlTimeGuard,
     _tx_local_guard: TxLocalTenantGuard,
     _config_snapshot_guard: ConfigSnapshotGuard,
+    _universal_source_guard: super::execution_context::UniversalSourceGuard,
     _secret_store_guard: SecretStoreGuard,
     _kv_store_guard: KvStoreGuard,
     _masking_guard: super::masking::ActiveMaskingGuard,
@@ -621,6 +622,9 @@ impl StatementExecutionFrame {
                 Arc::clone(&self.db_snapshot),
                 self.auth_store.clone(),
             ),
+            _universal_source_guard: super::execution_context::UniversalSourceGuard::install(
+                runtime,
+            ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
             _kv_store_guard: KvStoreGuard::install(self.auth_store.clone()),
             _masking_guard: super::masking::ActiveMaskingGuard::enter(runtime),
@@ -652,6 +656,7 @@ impl StatementExecutionFrame {
         // (statement shape, result size) that aren't part of the
         // safety contract.
         <Self as ReadFrame>::should_cache_result(self)
+            && !super::execution_context::universal_source_was_read()
             && result.statement_type == "select"
             && result.engine != "vault"
             && result.engine != "runtime-rank"

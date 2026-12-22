@@ -231,10 +231,11 @@ pub(super) fn scan_runtime_universal_source_records_limited(
     // the snapshot so worker threads see the same MVCC view instead of
     // defaulting to "no snapshot" (every row visible).
     let snapshot = capture_current_snapshot();
-    // `FROM any` must not surface system collections to a non-admin.
-    let hide_system = super::execution_context::system_collections_hidden_from_current_caller();
-    let readable =
-        |collection: &str| !hide_system || !super::impl_ddl::is_system_schema_name(collection);
+    // Each collection is read under the caller's own rights on it, as if the
+    // statement had named it. The scans below stay on this thread.
+    let runtime = super::execution_context::begin_universal_source_read().ok_or_else(|| {
+        RedDBError::Query("the universal source can only be read inside a statement".into())
+    })?;
     let budget_collections = (crate::runtime::function_budget::active()
         || db.store().config().resident_memory_bytes_max.is_some())
     .then(|| db.store().list_collections());
@@ -247,9 +248,9 @@ pub(super) fn scan_runtime_universal_source_records_limited(
             None => Vec::new(),
         };
         for collection in collections {
-            if !readable(collection) {
+            let Some(reader) = runtime.universal_collection_reader(collection) else {
                 continue;
-            }
+            };
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
@@ -262,11 +263,17 @@ pub(super) fn scan_runtime_universal_source_records_limited(
                     if !db.entity_visible_at_read(collection, entity) {
                         return true;
                     }
-                    let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+                    let mut hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
                         store.as_ref(),
                         entity,
                     );
+                    if !reader.admits_entity(&mut hydrated) {
+                        return true;
+                    }
                     if let Some(mut record) = runtime_any_record_from_entity_ref(&hydrated) {
+                        if !reader.admits_columns(&record) {
+                            return true;
+                        }
                         crate::runtime::masking::mask_record_in_place(collection, &mut record);
                         set_source_collection(&mut record, collection);
                         records.push(record);
@@ -278,19 +285,32 @@ pub(super) fn scan_runtime_universal_source_records_limited(
         return Ok(records);
     }
 
+    let mut readers = HashMap::new();
     let records: Vec<UnifiedRecord> = db
         .store()
         .scan(snapshot.as_ref(), |_| true)
         .into_iter()
         .filter_map(|(collection, entity)| {
-            if !readable(&collection) || !db.entity_visible_at_read(&collection, &entity) {
+            let reader = readers
+                .entry(collection.clone())
+                .or_insert_with_key(|name| runtime.universal_collection_reader(name))
+                .as_ref()?;
+            if !db.entity_visible_at_read(&collection, &entity) {
                 return None;
             }
-            let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
+            let mut hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
                 db.store().as_ref(),
                 &entity,
             );
-            let mut record = runtime_any_record_from_entity(hydrated)?;
+            if !reader.admits_entity(&mut hydrated) {
+                return None;
+            }
+            // The owned variant drops the row's column names, which column
+            // policies and masks need.
+            let mut record = runtime_any_record_from_entity_ref(&hydrated)?;
+            if !reader.admits_columns(&record) {
+                return None;
+            }
             crate::runtime::masking::mask_record_in_place(&collection, &mut record);
             set_source_collection(&mut record, &collection);
             Some(record)

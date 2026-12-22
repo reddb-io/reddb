@@ -76,6 +76,7 @@ only checks policies on the surfaces that have been wired.
 | Surface | IAM policy checked today | RLS checked today | Fallback gate | Notes |
 |---|---:|---:|---|---|
 | SQL `SELECT table` | Yes, `select` on `table:<name>` plus `column:<table>.<column>` | Yes | Legacy GRANT/RBAC until first policy | Covers explicit projections and `SELECT *` expansion. |
+| SQL `FROM ANY` and `SELECT … WHERE …` without `FROM` | Yes, `select` on the source name and on every collection it reads | Yes | Legacy GRANT/RBAC until first policy | Returns only the rows a direct read of each collection would return. See [Reading across collections](#reading-across-collections). |
 | SQL `INSERT table` | Yes, `insert` on `table:<name>` plus target `column:<table>.<column>` | Tenancy auto-fill and RLS where applicable | Legacy GRANT/RBAC until first policy | Also covers `INSERT ... DOCUMENT/KV/NODE/EDGE/VECTOR` because those parse as inserts into a collection. |
 | SQL `UPDATE table` | Yes, `update` on `table:<name>` plus `SET` target `column:<table>.<column>` | Yes | Legacy GRANT/RBAC until first policy | Any denied target column blocks the update. Use RLS for row ownership checks. |
 | SQL `DELETE table` | Yes, `delete` on `table:<name>` | Yes | Legacy GRANT/RBAC until first policy | Use RLS for row ownership checks. |
@@ -103,6 +104,26 @@ Use the status words consistently:
 | RLS-enforced | Entity-level visibility is controlled by row/entity predicates. |
 | Simulator/audit vocabulary | The resource name is valid and stable, but the live path may not check it yet. |
 | Role-gated today | The path still relies on legacy role/admin gates or operational controls. |
+
+### Reading across collections
+
+`FROM ANY` (also `ALL`, `ENTITY`, `UNIVERSAL`, `MIXED`) and `SELECT … WHERE …`
+without a `FROM` read every collection the caller may read:
+
+- A collection that the caller could not read with `SELECT * FROM <collection>`
+  is left out. The statement does not fail because of it.
+- Row policies and `TENANT BY` apply to each row, and `MASKED` columns stay
+  masked.
+- When a policy denies a named column of a collection, such as
+  `column:orders.ssn`, the whole collection is left out. When the denial uses a
+  wildcard for the collection, such as `column:*.ssn`, only the rows that have
+  that field are left out.
+- An entry of a CONFIG collection is left out when a policy denies
+  `config:read` on it.
+- Vault collections are never included.
+- While authentication is enabled, a materialized view cannot be created from,
+  or refreshed from, this source: its stored rows would be shared by callers
+  with different rights. Name the collections instead.
 
 ## Permission layers
 

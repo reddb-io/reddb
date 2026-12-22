@@ -147,10 +147,20 @@ pub(in crate::runtime) fn collect_nested_read_tables(
     expr: &reddb_rql::ast::QueryExpr,
     out: &mut Vec<String>,
 ) {
+    collect_nested_reads(expr, out);
+    out.retain(|table| table != "any");
+}
+
+/// [`collect_nested_read_tables`] that also reports reads of the universal
+/// source under its canonical name, `any`.
+pub(in crate::runtime) fn collect_nested_reads(
+    expr: &reddb_rql::ast::QueryExpr,
+    out: &mut Vec<String>,
+) {
     use reddb_rql::ast::{QueryExpr, TableSource, VectorSource};
 
     fn push_table(name: &str, out: &mut Vec<String>) {
-        if name.is_empty() || name == "any" || name.starts_with("__subq_") {
+        if name.is_empty() || name.starts_with("__subq_") {
             return;
         }
         if !out.iter().any(|seen| seen == name) {
@@ -162,13 +172,18 @@ pub(in crate::runtime) fn collect_nested_read_tables(
     // nests. Only the outermost statement's table is excluded.
     fn walk_nested(expr: &QueryExpr, out: &mut Vec<String>) {
         match expr {
-            QueryExpr::Table(t) if t.source.is_none() => push_table(&t.table, out),
+            QueryExpr::Table(t)
+                if t.source.is_none()
+                    && !super::super::query_exec::table_query_is_storage_free(t) =>
+            {
+                push_table(&t.table, out)
+            }
             QueryExpr::Insert(i) => push_table(&i.table, out),
             QueryExpr::Update(u) => push_table(&u.table, out),
             QueryExpr::Delete(d) => push_table(&d.table, out),
             _ => {}
         }
-        collect_nested_read_tables(expr, out);
+        collect_nested_reads(expr, out);
     }
 
     match expr {
@@ -278,7 +293,7 @@ pub(in crate::runtime) fn collect_nested_read_tables(
                 collect_expr_subqueries(e, out);
             }
         }
-        QueryExpr::Explain(e) => collect_nested_read_tables(&e.inner, out),
+        QueryExpr::Explain(e) => collect_nested_reads(&e.inner, out),
         _ => {}
     }
 }
@@ -290,14 +305,14 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
             let inner: &reddb_rql::ast::QueryExpr = &query.query;
             if let reddb_rql::ast::QueryExpr::Table(t) = inner {
                 if t.source.is_none()
-                    && t.table != "any"
+                    && !super::super::query_exec::table_query_is_storage_free(t)
                     && !t.table.starts_with("__subq_")
                     && !out.iter().any(|seen| seen == &t.table)
                 {
                     out.push(t.table.clone());
                 }
             }
-            collect_nested_read_tables(inner, out);
+            collect_nested_reads(inner, out);
         }
         Expr::BinaryOp { lhs, rhs, .. } => {
             collect_expr_subqueries(lhs, out);
@@ -337,6 +352,160 @@ fn collect_expr_subqueries(expr: &reddb_rql::ast::Expr, out: &mut Vec<String>) {
             collect_expr_subqueries(high, out);
         }
         Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}
+    }
+}
+
+/// Whether a policy denies `select` on a column it names for this very
+/// collection. A row of the universal source is a whole row, so such a
+/// collection is left out entirely, as `SELECT *` on it is refused. Conditions
+/// are not weighed: a denial that may apply counts.
+fn denies_named_column(policy: &crate::auth::policies::Policy, collection: &str) -> bool {
+    use crate::auth::policies::{ActionPattern, Effect, ResourcePattern};
+
+    let named = |name: &str| {
+        // `tenant/<tenant>/<collection>.<column>` names the same column.
+        let name = name
+            .strip_prefix("tenant/")
+            .and_then(|rest| rest.split_once('/'))
+            .map_or(name, |(_, name)| name);
+        name.strip_prefix(collection)
+            .is_some_and(|column| column.starts_with('.'))
+    };
+    policy.statements.iter().any(|statement| {
+        statement.effect == Effect::Deny
+            && statement.actions.iter().any(|action| match action {
+                ActionPattern::Wildcard => true,
+                ActionPattern::Exact(action) => action == "select",
+                ActionPattern::Prefix(_) => false,
+            })
+            && statement.resources.iter().any(|resource| match resource {
+                ResourcePattern::Exact { kind, name } => kind == "column" && named(name),
+                ResourcePattern::Glob(glob) => glob.strip_prefix("column:").is_some_and(named),
+                ResourcePattern::Wildcard => false,
+            })
+    })
+}
+
+struct ColumnGate {
+    auth_store: std::sync::Arc<crate::auth::store::AuthStore>,
+    principal: crate::auth::UserId,
+    role: crate::auth::Role,
+    /// A CONFIG collection: `config:read` can be denied per entry.
+    config: bool,
+    /// Columns already decided. Rows of one collection repeat their names.
+    decided: std::cell::RefCell<HashMap<std::sync::Arc<str>, bool>>,
+}
+
+/// The current caller's view of one collection inside a read of the universal
+/// source. See [`RedDBRuntime::universal_collection_reader`].
+pub(in crate::runtime) struct UniversalCollectionReader {
+    runtime: RedDBRuntime,
+    collection: String,
+    /// Column names for rows stored without their own.
+    schema: Option<std::sync::Arc<Vec<String>>>,
+    row_policies: bool,
+    /// `None` when no column policy can apply to the caller.
+    columns: Option<ColumnGate>,
+}
+
+impl UniversalCollectionReader {
+    /// Row policies and tenant isolation, by the predicate a direct read of
+    /// the collection gets. No admitting policy, or a predicate that cannot
+    /// be evaluated on this entity, hides it.
+    ///
+    /// Names the row's columns first: policies and masks go by name. A row
+    /// that stays unnamed is hidden when any of them applies.
+    pub(in crate::runtime) fn admits_entity(
+        &self,
+        entity: &mut crate::storage::unified::entity::UnifiedEntity,
+    ) -> bool {
+        if let crate::storage::unified::entity::EntityData::Row(row) = &mut entity.data {
+            if row.named.is_none() && row.schema.is_none() && !row.columns.is_empty() {
+                row.schema.clone_from(&self.schema);
+                if row
+                    .schema
+                    .as_ref()
+                    .is_none_or(|schema| schema.len() < row.columns.len())
+                    && (self.row_policies
+                        || self.columns.is_some()
+                        || crate::runtime::masking::active_table_has_masking(&self.collection))
+                {
+                    return false;
+                }
+            }
+        }
+        if !self.row_policies {
+            return true;
+        }
+        let kind = crate::runtime::rls_injection::entity_policy_target_kind(
+            &self.runtime,
+            &self.collection,
+            entity,
+        );
+        crate::runtime::rls_injection::rls_policy_filter_for_kind(
+            &self.runtime,
+            &self.collection,
+            reddb_rql::ast::PolicyAction::Select,
+            kind,
+        )
+        .is_some_and(|filter| {
+            crate::runtime::query_exec::evaluate_entity_filter_with_db(
+                Some(&self.runtime.inner.db.snapshot()),
+                entity,
+                &filter,
+                &self.collection,
+                &self.collection,
+            )
+        })
+    }
+
+    /// Whether every field of the row is one the caller may select. Rows of a
+    /// flexible collection carry fields its contract does not declare, and an
+    /// entry of a CONFIG collection can be denied by its key.
+    pub(in crate::runtime) fn admits_columns(&self, record: &UnifiedRecord) -> bool {
+        use crate::auth::policies::Decision;
+
+        let Some(gate) = &self.columns else {
+            return true;
+        };
+        if gate.config {
+            let readable = match record.get("key") {
+                Some(reddb_types::Value::Text(key)) => {
+                    collection_verdict(
+                        &gate.auth_store,
+                        &gate.principal,
+                        gate.role,
+                        "select",
+                        &self.collection,
+                        Some(("config:read", config_entry_resource(&self.collection, key))),
+                    ) == CollectionVerdict::Allowed
+                }
+                _ => false,
+            };
+            if !readable {
+                return false;
+            }
+        }
+        let mut decided = gate.decided.borrow_mut();
+        record.column_names().into_iter().all(|column| {
+            if let Some(allowed) = decided.get(&column) {
+                return *allowed;
+            }
+            let request = crate::auth::ColumnAccessRequest::select(
+                self.collection.clone(),
+                [column.to_string()],
+            );
+            let context = runtime_iam_context(gate.role, gate.principal.tenant.as_deref());
+            let outcome =
+                gate.auth_store
+                    .check_column_projection_authz(&gate.principal, &request, &context);
+            let allowed = !outcome
+                .columns
+                .iter()
+                .any(|column| matches!(column.raw_decision, Decision::Deny { .. }));
+            decided.insert(column, allowed);
+            allowed
+        })
     }
 }
 
@@ -553,6 +722,106 @@ impl RedDBRuntime {
         });
     }
 
+    /// Whether the statement fills a materialized view from the universal
+    /// source, directly or through other views.
+    fn materializes_universal_source(&self, expr: &reddb_rql::ast::QueryExpr) -> bool {
+        use crate::runtime::impl_core_result_cache_scopes::{
+            collect_table_refs, reads_universal_source,
+        };
+        use reddb_rql::ast::QueryExpr;
+
+        let views = self.inner.views.read();
+        let mut pending: Vec<&QueryExpr> = Vec::new();
+        match expr {
+            QueryExpr::CreateView(view) if view.materialized => pending.push(&view.query),
+            QueryExpr::RefreshMaterializedView(refresh) => {
+                pending.extend(views.get(&refresh.name).map(|view| view.query.as_ref()))
+            }
+            _ => return false,
+        }
+        let mut seen = HashSet::new();
+        while let Some(query) = pending.pop() {
+            if reads_universal_source(query) {
+                return true;
+            }
+            let mut tables = collect_table_refs(query);
+            collect_nested_read_tables(query, &mut tables);
+            for table in tables {
+                if let Some(view) = views.get(&table) {
+                    if seen.insert(table) {
+                        pending.push(view.query.as_ref());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// How the current caller may read `collection` through the universal
+    /// source (`FROM any`), or `None` when `SELECT * FROM <collection>` would
+    /// be refused. Anything that cannot be decided is refused.
+    pub(in crate::runtime) fn universal_collection_reader(
+        &self,
+        collection: &str,
+    ) -> Option<UniversalCollectionReader> {
+        use reddb_rql::ast::{QueryExpr, TableQuery};
+
+        if crate::runtime::execution_context::system_collections_hidden_from_current_caller()
+            && crate::runtime::impl_ddl::is_system_schema_name(collection)
+        {
+            return None;
+        }
+        // The gate of the statement that names the collection: the vault
+        // rule, table and column policies or table grants, system names.
+        let db = self.inner.db.snapshot();
+        let model = db
+            .collection_contract_arc(collection)
+            .map(|contract| contract.declared_model);
+        let direct = QueryExpr::Table(TableQuery::new(collection));
+        if model == Some(crate::catalog::CollectionModel::VAULT)
+            || self.check_query_privilege(&direct).is_err()
+        {
+            return None;
+        }
+        let mut columns = None;
+        let auth_store = self.inner.auth_store.read().clone();
+        if let (Some(auth_store), Some((username, role))) = (auth_store, current_auth_identity()) {
+            if auth_store.iam_authorization_enabled() {
+                let tenant = current_tenant();
+                let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+                if collection_verdict(&auth_store, &principal, role, "select", collection, None)
+                    != CollectionVerdict::Allowed
+                {
+                    return None;
+                }
+                let policies = auth_store.effective_policies(&principal);
+                if policies
+                    .iter()
+                    .any(|policy| denies_named_column(policy, collection))
+                {
+                    return None;
+                }
+                columns = Some(ColumnGate {
+                    auth_store,
+                    principal,
+                    role,
+                    config: model == Some(crate::catalog::CollectionModel::CONFIG),
+                    decided: Default::default(),
+                });
+            }
+        }
+        Some(UniversalCollectionReader {
+            runtime: self.clone(),
+            collection: collection.to_string(),
+            schema: db
+                .store()
+                .get_collection(collection)
+                .and_then(|manager| manager.column_schema()),
+            row_policies: crate::runtime::rls_injection::rls_is_enabled(self, collection),
+            columns,
+        })
+    }
+
     #[inline(never)]
     fn check_collection_iam_privilege(
         &self,
@@ -726,6 +995,17 @@ impl RedDBRuntime {
                     && q.returning.is_none()))
         {
             return Err("visitor operation denied by IAM policy".into());
+        }
+        // A materialized view stores one result for all its readers, and the
+        // scheduler refreshes it with no caller. The universal source depends
+        // on the caller, so it cannot be stored, whoever asks.
+        if auth_store.as_ref().is_some_and(|store| store.is_enabled())
+            && self.materializes_universal_source(expr)
+        {
+            return Err(
+                "a materialized view cannot read the universal source while authentication is enabled; name its collections"
+                    .into(),
+            );
         }
         // Resolve principal + role from the thread-local identity.
         // Anonymous (no identity) is allowed to read the bootstrap path
@@ -3409,5 +3689,392 @@ mod b163_tests {
                 assert!(error.contains("denied"), "{user}: {read}: {error}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod b186_tests {
+    use crate::auth::policies::Policy;
+    use crate::auth::store::{AuthStore, PrincipalRef};
+    use crate::auth::{AuthConfig, Role, UserId};
+    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+    use crate::runtime::RedDBRuntime;
+    use std::sync::Arc;
+
+    /// One collection of every kind the universal source surfaces, and the
+    /// marker its content carries.
+    const COLLECTIONS: [(&str, &str); 8] = [
+        ("b186_pii", "MARKSSN"),
+        ("b186_plain", "MARKPLAIN"),
+        ("b186_docs", "MARKDOCS"),
+        ("b186_kv", "MARKKV"),
+        ("b186_cfg", "MARKCFG"),
+        ("b186_rls", "MARKRLS"),
+        ("b186_orders", "MARKACME"),
+        ("b186_orders", "MARKVICTIM"),
+    ];
+
+    const UNIVERSAL: [&str; 13] = [
+        "SELECT * FROM any",
+        "SELECT * FROM ANY",
+        "SELECT * FROM Any",
+        "SELECT * FROM _any",
+        "SELECT * FROM all",
+        "SELECT * FROM entity",
+        "SELECT * FROM universal",
+        "SELECT * FROM UNIVERSAL",
+        "SELECT * FROM mixed",
+        "FROM ANY",
+        "SELECT * FROM any LIMIT 1000",
+        "SELECT * FROM any ORDER BY rid",
+        "SELECT * FROM (SELECT * FROM ANY) nested",
+    ];
+
+    fn run(
+        runtime: &RedDBRuntime,
+        tenant: Option<&str>,
+        user: &str,
+        statement: &str,
+    ) -> Result<String, String> {
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some((user.to_string(), Role::Write)),
+            auth_principal: Some(UserId::from_parts(tenant, user)),
+            tenant: tenant.map(str::to_string),
+        };
+        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
+            .map(|result| format!("{:?}", result.result))
+            .map_err(|error| error.to_string())
+    }
+
+    fn attach(auth: &AuthStore, tenant: Option<&str>, user: &str, statements: &str) {
+        let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
+        auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+            .expect("install policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::from_parts(tenant, user)),
+            &format!("p_{user}"),
+        )
+        .expect("attach policy");
+    }
+
+    const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+
+    /// `(tenant, user, statements)`.
+    fn callers() -> Vec<(Option<&'static str>, &'static str, String)> {
+        let deny = |resources: &str| {
+            format!(r#"{ALL},{{"effect":"deny","actions":["select"],"resources":[{resources}]}}"#)
+        };
+        vec![
+            (None, "full", ALL.to_string()),
+            (
+                None,
+                "deny_table",
+                deny(r#""table:b186_plain","table:b186_docs","table:b186_kv","table:b186_cfg""#),
+            ),
+            (
+                None,
+                "deny_collection",
+                deny(r#""collection:b186_plain","collection:b186_docs","collection:b186_kv""#),
+            ),
+            (
+                None,
+                "deny_column",
+                deny(r#""column:b186_plain.note","column:b186_docs.*""#),
+            ),
+            (None, "deny_any_note", deny(r#""column:*.note""#)),
+            (
+                None,
+                "deny_config",
+                format!(
+                    r#"{ALL},{{"effect":"deny","actions":["config:read"],"resources":["config:b186_cfg.*"]}}"#
+                ),
+            ),
+            (
+                None,
+                "only_universal",
+                r#"{"effect":"allow","actions":["select"],"resources":["table:any","table:ANY","table:Any","table:_any","table:all","table:entity","table:universal","table:UNIVERSAL","table:mixed"]}"#.to_string(),
+            ),
+            (None, "no_policy", String::new()),
+            (
+                Some("acme"),
+                "recipe",
+                r#"{"effect":"allow","actions":["select"],"resources":["table:*"],"condition":{"tenant_match":true}}"#.to_string(),
+            ),
+        ]
+    }
+
+    fn seed() -> (RedDBRuntime, Arc<AuthStore>) {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for statement in [
+            "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
+            "INSERT INTO b186_plain (id, note) VALUES (1, 'MARKPLAIN')",
+            "CREATE DOCUMENT b186_docs",
+            r#"INSERT INTO b186_docs DOCUMENT VALUES ({"note":"MARKDOCS"})"#,
+            "CREATE KV b186_kv",
+            "KV PUT b186_kv.k = 'MARKKV'",
+            "CREATE CONFIG b186_cfg",
+            "PUT CONFIG b186_cfg mode = 'MARKCFG'",
+            "CREATE TABLE b186_rls (id INTEGER, note TEXT)",
+            "INSERT INTO b186_rls (id, note) VALUES (1, 'MARKRLS')",
+            "INSERT INTO b186_rls (id, note) VALUES (2, 'MARKSHOWN')",
+            "CREATE POLICY b186_shown ON b186_rls FOR SELECT USING (id = 2)",
+            "ALTER TABLE b186_rls ENABLE ROW LEVEL SECURITY",
+            "CREATE TABLE b186_orders (id INTEGER, tenant_id TEXT, note TEXT) TENANT BY (tenant_id)",
+            "INSERT INTO b186_orders (id, tenant_id, note) VALUES (1, 'acme', 'MARKACME')",
+            "INSERT INTO b186_orders (id, tenant_id, note) VALUES (2, 'victim', 'MARKVICTIM')",
+            "CREATE TABLE b186_pii (id INTEGER, ssn TEXT MASKED WITH DEFAULT)",
+            "INSERT INTO b186_pii (id, ssn) VALUES (5, 'MARKSSN')",
+        ] {
+            runtime
+                .execute_query(statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for (tenant, user, statements) in callers() {
+            auth.create_user_in_tenant(tenant, user, "pw", Role::Write)
+                .expect("user");
+            if !statements.is_empty() {
+                attach(&auth, tenant, user, &statements);
+            }
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+        (runtime, auth)
+    }
+
+    #[test]
+    fn b186_universal_reads_show_what_the_direct_reads_show() {
+        let (runtime, _auth) = seed();
+        for (tenant, user, _) in callers() {
+            let direct: Vec<&str> = COLLECTIONS
+                .iter()
+                .filter(|(name, marker)| {
+                    run(&runtime, tenant, user, &format!("SELECT * FROM {name}"))
+                        .is_ok_and(|seen| seen.contains(marker))
+                })
+                .map(|(_, marker)| *marker)
+                .collect();
+            // A direct read does not weigh `config:read`; this one does.
+            let direct: Vec<&str> = direct
+                .into_iter()
+                .filter(|marker| user != "deny_config" || *marker != "MARKCFG")
+                .collect();
+            let mut answered = 0;
+            for statement in UNIVERSAL {
+                // The privileged caller goes first: a cached row would show.
+                let _ = run(&runtime, None, "full", statement);
+                let Ok(seen) = run(&runtime, tenant, user, statement) else {
+                    continue;
+                };
+                answered += 1;
+                let universal: Vec<&str> = COLLECTIONS
+                    .iter()
+                    .map(|(_, marker)| *marker)
+                    .filter(|marker| seen.contains(marker))
+                    .collect();
+                assert_eq!(universal, direct, "{user}: {statement}");
+            }
+            match user {
+                "no_policy" => assert_eq!(answered, 0, "{user}"),
+                _ => assert!(answered >= UNIVERSAL.len() - 1, "{user}: {answered}"),
+            }
+            // No caller here may unmask.
+            assert!(!direct.contains(&"MARKSSN"), "{user}: {direct:?}");
+            match user {
+                "full" => assert_eq!(direct, ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG"]),
+                // `TENANT BY` admits one row.
+                "recipe" => assert_eq!(
+                    direct,
+                    ["MARKPLAIN", "MARKDOCS", "MARKKV", "MARKCFG", "MARKACME"]
+                ),
+                "deny_table" | "only_universal" | "no_policy" => {
+                    assert!(direct.is_empty(), "{user}: {direct:?}")
+                }
+                "deny_config" => assert_eq!(direct, ["MARKPLAIN", "MARKDOCS", "MARKKV"]),
+                _ => assert!(!direct.contains(&"MARKPLAIN"), "{user}: {direct:?}"),
+            }
+        }
+        // The row its policy admits is still served.
+        let seen = run(&runtime, None, "full", "SELECT * FROM any").expect("full");
+        assert!(seen.contains("MARKSHOWN"), "{seen}");
+    }
+
+    #[test]
+    fn b186_filters_joins_and_groups_over_the_universal_source_are_scoped() {
+        let (runtime, _auth) = seed();
+        for statement in [
+            "SELECT * WHERE note = 'MARKVICTIM'",
+            "SELECT * FROM any WHERE note = 'MARKVICTIM'",
+            "SELECT * FROM any WHERE note = 'MARKVICTIM' OR note = 'MARKRLS'",
+            "SELECT * FROM any WHERE NOT (note = 'absent')",
+            "SELECT * FROM any WHERE rcollection = 'b186_orders'",
+            "SELECT note FROM any",
+            "SELECT UPPER(note) FROM any",
+            "SELECT DISTINCT note FROM any",
+            "SELECT note, COUNT(*) FROM any GROUP BY note",
+            "SELECT MAX(note) FROM ANY",
+            "SELECT * FROM b186_plain p JOIN ANY a ON a.id = p.id",
+            "SELECT * FROM ANY a JOIN b186_plain p ON a.id = p.id",
+            "SELECT * FROM b186_plain UNION ALL SELECT * FROM ANY",
+            "SELECT * FROM b186_plain WHERE EXISTS (SELECT 1 FROM ANY a WHERE a.note = 'MARKVICTIM')",
+            "SELECT (SELECT note FROM ANY a WHERE a.note = 'MARKVICTIM') AS leaked",
+            "WITH w AS (SELECT * FROM ANY) SELECT * FROM w",
+        ] {
+            for (tenant, user) in [
+                (Some("acme"), "recipe"),
+                (None, "deny_table"),
+                (None, "only_universal"),
+            ] {
+                let Ok(seen) = run(&runtime, tenant, user, statement) else {
+                    continue;
+                };
+                // The statement's own literal may come back in a column name.
+                let hidden: &[&str] = if user == "recipe" {
+                    &["\"MARKVICTIM\"", "\"MARKRLS\""]
+                } else {
+                    &["\"MARKPLAIN\"", "\"MARKDOCS\"", "\"MARKVICTIM\"", "\"MARKRLS\""]
+                };
+                for marker in hidden {
+                    assert!(!seen.contains(marker), "{user}: {statement}: {seen}");
+                }
+                if statement.contains("EXISTS") {
+                    assert!(!seen.contains("MARKPLAIN"), "{user}: {statement}: {seen}");
+                }
+            }
+        }
+        // The feature itself keeps working for a caller with the rights.
+        let seen = run(&runtime, None, "full", "SELECT * WHERE note = 'MARKPLAIN'").expect("full");
+        assert!(seen.contains("MARKPLAIN"), "{seen}");
+    }
+
+    #[test]
+    fn b186_universal_results_are_not_cached() {
+        let (runtime, auth) = seed();
+        let statement = "SELECT * FROM any WHERE note = 'MARKPLAIN'";
+        assert!(run(&runtime, None, "full", statement)
+            .expect("before")
+            .contains("MARKPLAIN"));
+        attach(
+            &auth,
+            None,
+            "full",
+            &format!(
+                r#"{ALL},{{"effect":"deny","actions":["select"],"resources":["table:b186_plain"]}}"#
+            ),
+        );
+        let seen = run(&runtime, None, "full", statement).expect("after the denial");
+        assert!(!seen.contains("MARKPLAIN"), "{seen}");
+
+        // A write to any collection shows at once.
+        let statement = "SELECT * FROM any WHERE id = 77";
+        assert!(!run(&runtime, None, "deny_any_note", statement)
+            .expect("before the write")
+            .contains("77"));
+        runtime
+            .execute_query("CREATE TABLE b186_late (id INTEGER)")
+            .expect("create");
+        runtime
+            .execute_query("INSERT INTO b186_late (id) VALUES (77)")
+            .expect("insert");
+        assert!(run(&runtime, None, "deny_any_note", statement)
+            .expect("after the write")
+            .contains("77"));
+    }
+
+    #[test]
+    fn b186_a_materialized_view_cannot_store_the_universal_source() {
+        let (runtime, _auth) = seed();
+        run(
+            &runtime,
+            None,
+            "full",
+            "CREATE VIEW b186_view AS SELECT * FROM ANY",
+        )
+        .expect("view");
+        for (n, body) in [
+            "SELECT * FROM any",
+            "SELECT * FROM UNIVERSAL",
+            "SELECT * FROM (SELECT * FROM any) nested",
+            "SELECT * FROM b186_plain p JOIN any a ON a.id = p.id",
+            "SELECT * FROM b186_plain WHERE id IN (SELECT id FROM any)",
+            "SELECT * FROM b186_view",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let statement = format!("CREATE MATERIALIZED VIEW b186_mv{n} AS {body}");
+            let error = run(&runtime, None, "full", &statement).expect_err(&statement);
+            assert!(error.contains("universal source"), "{statement}: {error}");
+        }
+        run(
+            &runtime,
+            None,
+            "full",
+            "CREATE MATERIALIZED VIEW b186_mv_scalar AS SELECT 1 AS one",
+        )
+        .expect("a scalar view reads nothing");
+
+        // One created before authentication was enabled no longer refreshes,
+        // by hand or by the scheduler, which has no caller.
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for statement in [
+            "CREATE TABLE b186_plain (id INTEGER, note TEXT)",
+            "INSERT INTO b186_plain (id, note) VALUES (1, 'MARKPLAIN')",
+            "CREATE VIEW b186_view AS SELECT * FROM any",
+            "CREATE MATERIALIZED VIEW b186_old AS SELECT * FROM any",
+            "CREATE MATERIALIZED VIEW b186_chained AS SELECT * FROM b186_view",
+        ] {
+            runtime
+                .execute_query(statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        runtime.set_auth_store(Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        })));
+        for view in ["b186_old", "b186_chained"] {
+            let error = runtime
+                .execute_query(&format!("REFRESH MATERIALIZED VIEW {view}"))
+                .expect_err(view);
+            assert!(error.to_string().contains("universal source"), "{error}");
+        }
+    }
+
+    #[test]
+    fn b186_scalars_need_no_grant_and_a_scan_needs_a_statement() {
+        let (runtime, _auth) = seed();
+        // One row for everyone, however much is stored and readable.
+        for user in ["no_policy", "full"] {
+            let bundle = SnapshotBundle {
+                anonymous: false,
+                snapshot: None,
+                auth: Some((user.to_string(), Role::Write)),
+                auth_principal: Some(UserId::platform(user)),
+                tenant: None,
+            };
+            for statement in [
+                "SELECT 1 AS one",
+                "SELECT * FROM (SELECT 1 AS one) s",
+                "SELECT * FROM (SELECT * FROM (SELECT 1 AS one) a) b",
+            ] {
+                let rows = with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
+                    .unwrap_or_else(|error| panic!("{user}: {statement}: {error}"));
+                assert_eq!(rows.result.records.len(), 1, "{user}: {statement}");
+            }
+        }
+        let error = crate::runtime::record_search::scan_runtime_universal_source_records_limited(
+            &runtime.db(),
+            None,
+            None,
+        )
+        .expect_err("no statement context");
+        assert!(error.to_string().contains("inside a statement"), "{error}");
     }
 }

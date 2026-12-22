@@ -1,8 +1,16 @@
 use super::graph_tvf::is_graph_tvf_name;
 use super::*;
 
+/// Stands for the universal source while collecting. No collection can have
+/// this name, and it never leaves this module.
+const UNIVERSAL_SOURCE_MARK: &str = "\0universal";
+
 fn cache_scope_insert(scopes: &mut HashSet<String>, name: &str) {
-    if name.is_empty() || name.starts_with("__subq_") || is_universal_query_source(name) {
+    if name.is_empty() || name.starts_with("__subq_") {
+        return;
+    }
+    if is_universal_query_source(name) {
+        scopes.insert(UNIVERSAL_SOURCE_MARK.to_string());
         return;
     }
     scopes.insert(name.to_string());
@@ -46,6 +54,8 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         Some(
             reddb_rql::ast::TableSource::Values { .. } | reddb_rql::ast::TableSource::Unnest { .. },
         ) => {}
+        // `SELECT 1` parses to the universal source but reads nothing.
+        None if super::query_exec::table_query_is_storage_free(query) => {}
         None => cache_scope_insert(scopes, &query.table),
     }
 }
@@ -301,13 +311,26 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
 /// tables a query pulls from. Does not descend into projections/filters;
 /// only the `FROM` side.
 pub(crate) fn collect_table_refs(expr: &QueryExpr) -> Vec<String> {
-    let mut scopes: HashSet<String> = HashSet::new();
+    query_expr_result_cache_scopes(expr).into_iter().collect()
+}
+
+/// Whether the statement reads the universal source (`FROM any`), directly,
+/// in a join or in a subquery.
+pub(super) fn reads_universal_source(expr: &QueryExpr) -> bool {
+    let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
-    scopes.into_iter().collect()
+    if scopes.contains(UNIVERSAL_SOURCE_MARK) {
+        return true;
+    }
+    // Predicates and projections are not cache scopes.
+    let mut nested = Vec::new();
+    super::authz::privilege::collect_nested_reads(expr, &mut nested);
+    nested.iter().any(|table| is_universal_query_source(table))
 }
 
 pub(super) fn query_expr_result_cache_scopes(expr: &QueryExpr) -> HashSet<String> {
     let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
+    scopes.remove(UNIVERSAL_SOURCE_MARK);
     scopes
 }

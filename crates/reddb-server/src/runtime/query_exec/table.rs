@@ -2178,6 +2178,8 @@ fn execute_runtime_canonical_table_query_inner(
                 let mut records = if !inner_table.distinct_on.is_empty()
                     || !inner_table.grouping_sets.is_empty()
                     || super::cron_occurrences::projection_index(inner_table).is_some()
+                    // `SELECT 1` has no source: one row, not one per entity.
+                    || super::table_query_is_storage_free(inner_table)
                 {
                     super::execute_runtime_table_query_materialized(db, inner_table, index_store)?
                         .records

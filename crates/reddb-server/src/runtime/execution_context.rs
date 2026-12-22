@@ -1237,6 +1237,76 @@ pub(crate) fn kv_read_permitted(collection: &str, key: &str) -> bool {
     }
 }
 
+/// The runtime behind the current statement, for reads of the universal source
+/// (`FROM any`), which resolve their collections while scanning.
+struct UniversalSourceContext {
+    runtime: super::RedDBRuntime,
+    /// Such a read ran. Its result depends on every collection and on the
+    /// caller's grants, so it must not enter the result cache.
+    scanned: bool,
+}
+
+thread_local! {
+    static UNIVERSAL_SOURCE: std::cell::RefCell<Option<UniversalSourceContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct UniversalSourceGuard {
+    previous: Option<Box<UniversalSourceContext>>,
+}
+
+impl UniversalSourceGuard {
+    pub(super) fn install(runtime: &super::RedDBRuntime) -> Self {
+        let previous = UNIVERSAL_SOURCE.with(|cell| {
+            cell.replace(Some(UniversalSourceContext {
+                runtime: runtime.clone(),
+                scanned: false,
+            }))
+        });
+        Self {
+            previous: previous.map(Box::new),
+        }
+    }
+}
+
+impl Drop for UniversalSourceGuard {
+    fn drop(&mut self) {
+        let mut previous = self.previous.take().map(|boxed| *boxed);
+        let finished = UNIVERSAL_SOURCE.with(|cell| {
+            let finished = cell.take();
+            if let (Some(outer), Some(inner)) = (previous.as_mut(), finished.as_ref()) {
+                outer.scanned |= inner.scanned;
+            }
+            cell.replace(previous);
+            finished
+        });
+        // Released outside the borrow.
+        drop(finished);
+    }
+}
+
+/// Start a read of the universal source: marks the statement and returns its
+/// runtime. `None` outside a statement or on a thread without its context;
+/// the caller's rights are unknown there, so the read must be refused.
+pub(crate) fn begin_universal_source_read() -> Option<super::RedDBRuntime> {
+    UNIVERSAL_SOURCE.with(|cell| {
+        cell.borrow_mut().as_mut().map(|context| {
+            context.scanned = true;
+            context.runtime.clone()
+        })
+    })
+}
+
+/// Whether the current statement, or one nested in it, read the universal
+/// source.
+pub(crate) fn universal_source_was_read() -> bool {
+    UNIVERSAL_SOURCE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|context| context.scanned)
+    })
+}
+
 pub(crate) struct ConfigSnapshotGuard {
     previous: Option<Box<ConfigResolver>>,
 }
