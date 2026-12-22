@@ -1,5 +1,105 @@
 # Changelog
 
+## 1.62.23
+
+### Patch Changes
+
+- [#3764](https://github.com/reddb-io/reddb/pull/3764) [`63f5560`](https://github.com/reddb-io/reddb/commit/63f55600e43635ec1a20935616917918c389db77) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Restore WAL group commit for concurrent single-document inserts while preserving repeatable-read isolation and checkpoint recovery.
+
+- [#3768](https://github.com/reddb-io/reddb/pull/3768) [`6a6792f`](https://github.com/reddb-io/reddb/commit/6a6792ffa2ac1d7cd4315fa57f134eb946ab8b43) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Make multi-row SQL inserts into vector collections atomic so a failed or interrupted statement cannot commit a partial batch.
+
+- [#3776](https://github.com/reddb-io/reddb/pull/3776) [`40fe835`](https://github.com/reddb-io/reddb/commit/40fe835f47b27dc031abf62a854b144a595a0aa4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Skip unnecessary virtual table rewrites and catalog command tokenization for ordinary SQL statements.
+
+- [#3769](https://github.com/reddb-io/reddb/pull/3769) [`704056c`](https://github.com/reddb-io/reddb/commit/704056c3a151d81452df55bb772dbe96f3026547) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Commit multi-row document inserts and their replication records together so a rejected statement cannot leave partial data on replicas.
+
+- [#3779](https://github.com/reddb-io/reddb/pull/3779) [`4f3caf7`](https://github.com/reddb-io/reddb/commit/4f3caf73cb309c0b6ba43f1fdca75eabfb80afc7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Apply collection privileges consistently to index, vector artifact and manifest metadata in the gRPC API (B-161).
+
+- [#3781](https://github.com/reddb-io/reddb/pull/3781) [`0db69a5`](https://github.com/reddb-io/reddb/commit/0db69a5306559058cf62f87687c175f157eb788b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Apply graph and collection privileges consistently to graph reads in SQL, HTTP and gRPC (B-163).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Collection, catalog, index, manifest and change listings return only the collections the caller may read. `GET /physical/*` and its gRPC equivalents now require a platform administrator, so monitoring accounts that read them need that role. Health and readiness probes keep their status codes and no longer name collections to other callers (B-164).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Evaluate the `source_ip` policy condition with the client address on every transport and in cluster forwarding, and apply time conditions without the result cache delay (B-172).
+
+- [#3783](https://github.com/reddb-io/reddb/pull/3783) [`8a563ce`](https://github.com/reddb-io/reddb/commit/8a563ceacf9b9c881c60a8f48f555a3c57506f96) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Docker examples that run without auth now publish their ports on `127.0.0.1` only, so other machines on the network cannot reach them. This covers the Compose cluster demo and the Docker quickstart. The Kubernetes example READMEs now match Helm chart 0.4.3, which turns auth on by default.
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Check the recipient and the granted privileges when a tenant administrator uses `GRANT` and `REVOKE` (B-178).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `GRANT` accepts a column list only for `UNMASK`. Earlier versions ignored the list for other privileges and granted the whole table, so review such grants (B-180).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reads across collections (`FROM ANY`, and `SELECT` with a `WHERE` but no `FROM`) now follow the access rules of each collection they cover, and their results are not kept in the result cache. While authentication is enabled, a materialized view must name its collections instead of using this source. A `SELECT` without a `FROM` returns one row when used as a derived table (B-186).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - While authentication is enabled, creating a materialized view requires the right to read its sources, and every refresh reads with the current rights of the user who created it. Views without a recorded owner keep their stored rows but are not refreshed until they are recreated with `CREATE OR REPLACE MATERIALIZED VIEW` (B-187).
+
+- [#3808](https://github.com/reddb-io/reddb/pull/3808) [`418acb7`](https://github.com/reddb-io/reddb/commit/418acb726e8e144d83fa3a7b49bc363e3ddabda0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix `SEARCH CONTEXT` and multimodal search missing rows that were stored on disk in collections without a context index. Text search now runs one collection at a time and applies its result limit while reading (B-188).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A policy that denies `config:read` on an entry also applies when the CONFIG collection is read as a table (B-189).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - System collections (`red`, `red.*`, `__red_schema_*`) are read-only for every request on every interface, and their undocumented stored records can only be read by a platform administrator. The documented `red.*` views, `SHOW CONFIG` / `SET CONFIG`, `VAULT` commands and `red restore` work as before (B-192).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - While authentication is enabled, a materialized view created by a user of a tenant can only be used by that tenant and by platform administrators. After an upgrade, users of a tenant cannot use a materialized view without a recorded owner until a platform administrator recreates it with `CREATE OR REPLACE MATERIALIZED VIEW`. Replacing a materialized view with another definition or owner empties it until its next refresh (B-196).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `red.stats` and `SHOW STATS` return `most_common_values` to platform administrators only. Every other statistic is returned as before (B-198).
+
+- [#3809](https://github.com/reddb-io/reddb/pull/3809) [`e0c72d2`](https://github.com/reddb-io/reddb/commit/e0c72d2d25eb2b7ec4fbbd36b31cf288226c8c71) Thanks [@filipeforattini](https://github.com/filipeforattini)! - CSV foreign tables only read files below the `base_path` of their server. `base_path` is now required, `path` must be relative and cannot contain `..`, and only a platform administrator can create or drop a foreign server (B-204).
+
+- [#3752](https://github.com/reddb-io/reddb/pull/3752) [`e7bddc3`](https://github.com/reddb-io/reddb/commit/e7bddc3475a21041ada5278213f5a114e5b77054) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Avoid full table scans for concurrent deletes when a unique integer primary key identifies one live row visible to the statement. Keep the original scan whenever the lookup is uncertain.
+
+- [#3756](https://github.com/reddb-io/reddb/pull/3756) [`bad1761`](https://github.com/reddb-io/reddb/commit/bad176160ef38868ddaa2070cf0d08d228bb3967) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce parsing for point reads with a single `?` parameter. Small paged BTREE `BETWEEN` queries can reuse rows already decoded for index validation, while larger ranges keep the existing ID lookup.
+
+- [#3751](https://github.com/reddb-io/reddb/pull/3751) [`1a169cb`](https://github.com/reddb-io/reddb/commit/1a169cb7e899e30a5233bce70e22f4944b804132) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Enforce collection IAM Select policy on the versioned KV watch HTTP route so denied readers cannot recover historical values (B-130).
+
+- [#3750](https://github.com/reddb-io/reddb/pull/3750) [`b18dc97`](https://github.com/reddb-io/reddb/commit/b18dc972e04b9370222b72a0947924293b86c23d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Set `REDDB_EXPERIMENTAL_UNIVERSAL_SCAN_ONCE=1` before startup to avoid repeating unindexed cross-collection scans during concurrent writes. This experiment is off by default because sustained reads can increase write latency. Indexed reads retain their retry checks.
+
+- [#3760](https://github.com/reddb-io/reddb/pull/3760) [`399eb0e`](https://github.com/reddb-io/reddb/commit/399eb0e645ee1725515fca0625eb04c16eeb1912) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow the opt-in single-pass universal scan to run when unrelated collections have paged indexes. The experiment remains off by default.
+
+- [#3755](https://github.com/reddb-io/reddb/pull/3755) [`35c03f2`](https://github.com/reddb-io/reddb/commit/35c03f28af459a96155504dd4ed6370c549b6430) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The JavaScript SDK now opens standard Windows file URIs such as `file:///C:/data/app.rdb`. They previously failed with a path syntax error. `file://C:/data/app.rdb` still works.
+
+- [#3757](https://github.com/reddb-io/reddb/pull/3757) [`232d1ed`](https://github.com/reddb-io/reddb/commit/232d1ed431447afdd6ba07a36222e4a7881158e7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Helm chart 0.4.3 works on official release images and turns auth on by default.
+
+  - **Action needed:** `auth.enabled` now defaults to `true`. Set `auth.vaultPassphrase.existingSecret`, or set `auth.enabled=false` to keep anonymous access. Clusters do not support auth yet and need `auth.enabled=false`.
+  - **Action needed for `primary-replica`:** replicas now replicate. Before, each one ran as a separate standalone database. When you upgrade, delete the old replica volumes, or replicas miss rows the primary wrote earlier.
+  - With auth on, each replica needs its own replication API key. The chart README has the steps.
+  - Cluster members and routers no longer crash at startup.
+  - `replication.commitPolicy=quorum` now sets the synchronous quorum it needs. Before, the primary rejected writes.
+
+- [#3759](https://github.com/reddb-io/reddb/pull/3759) [`f48ff77`](https://github.com/reddb-io/reddb/commit/f48ff77cd550a94aa7b889cc67eebbf21e966865) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The Kubernetes example manifests and the Compose cluster example now start on official release images. The primary-replica example now replicates, with a separate replication user for each replica, and the Compose cluster members now share data. The standalone, serverless, and primary-replica examples need a new `vault-passphrase` key in the `reddb-auth` Secret. The Compose cluster now needs `REDDB_SUPERVISOR_SHARED_SECRET` to be set.
+
+- [#3758](https://github.com/reddb-io/reddb/pull/3758) [`27b784e`](https://github.com/reddb-io/reddb/commit/27b784e32c127390f812d767664adf32ef4aee84) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Update the docs build parser to parse5 8.1.1 to resolve GHSA-wp8c-jm64-5g84 (B-136).
+
+- [#3762](https://github.com/reddb-io/reddb/pull/3762) [`21a9004`](https://github.com/reddb-io/reddb/commit/21a90043e31f13ddab8f31536091eff0a769f7e7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `red server` now honors `REDDB_NODE_ROLE` and `--node-role` when `--role` is not passed. Before, primaries and replicas configured this way, including those from the Helm chart, ran as separate standalone databases and did not replicate. An explicit `--role` still takes precedence.
+
+  **Before upgrading primary-replica deployments:** if replicas were started without `red replica` or `--role replica`, save any data written directly to them, then empty their volumes so that they copy the primary on first start. A replica that keeps its old volume reports `healthy` but is missing the primary's earlier rows. Replicas now need a reachable primary to start, plus replication credentials if the primary requires auth.
+
+- [#3761](https://github.com/reddb-io/reddb/pull/3761) [`99f6a26`](https://github.com/reddb-io/reddb/commit/99f6a26cca6de33a8716edd5beeb38b557e2aa69) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Stop the stateless router cleanly on SIGTERM or Ctrl-C even when its data nodes are shutting down or unreachable.
+
+- [#3763](https://github.com/reddb-io/reddb/pull/3763) [`1507f6f`](https://github.com/reddb-io/reddb/commit/1507f6f7e5a2091ff6ad90d01b8c84d1d98bffd8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Honor operator-supplied first-admin credentials when authentication is required, and require `REDDB_BOOTSTRAP_TOKEN` for bootstrap calls that do not come from loopback (B-140).
+
+- [#3780](https://github.com/reddb-io/reddb/pull/3780) [`fcf254e`](https://github.com/reddb-io/reddb/commit/fcf254e91e54eda78b719b1bf60681b1a69e60e0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Update Rust, Go and npm dependencies with published security advisories and audit every Rust lockfile. The Go driver now requires Go 1.26, the oldest release the fixed `golang.org/x/net` supports (B-141).
+
+- [#3765](https://github.com/reddb-io/reddb/pull/3765) [`bd0587c`](https://github.com/reddb-io/reddb/commit/bd0587cbb3c7f112f7371b553774876533918e22) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Prevent concurrent writes from leaving stale results in opt-in adaptive time-series windows. Queries fall back to a raw scan when their snapshot cannot cover the cached data. Adaptive regions remain off by default.
+
+- [#3778](https://github.com/reddb-io/reddb/pull/3778) [`d47ec63`](https://github.com/reddb-io/reddb/commit/d47ec6395af26c4210ba8d3e4e82067f41e18609) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up vector search on collections with a quantized cache. Searches no longer sort every candidate, and metadata filters run before a vector is copied. Results, scores, and tie order do not change.
+
+- [#3777](https://github.com/reddb-io/reddb/pull/3777) [`0f6a356`](https://github.com/reddb-io/reddb/commit/0f6a356d1f212739136ad14b28750156b2a3f94c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow the first disk checkpoint to install a base while keeping a bounded set of uncommitted or rolled-back vector and table inserts in memory.
+
+- [#3785](https://github.com/reddb-io/reddb/pull/3785) [`3f51073`](https://github.com/reddb-io/reddb/commit/3f51073c002599055f8a60e1cf7233bb5b719965) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep the checkpoint catalog count in sync with stored rows when a transaction is open or an insert has rolled back.
+
+- [#3771](https://github.com/reddb-io/reddb/pull/3771) [`80b6939`](https://github.com/reddb-io/reddb/commit/80b6939ce6d338cf88fea4e2fba29616e58d7f18) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Apply collection privileges consistently across collection lifecycle, index maintenance, tree, log and clustering endpoints (B-146).
+
+- [#3767](https://github.com/reddb-io/reddb/pull/3767) [`bc82b04`](https://github.com/reddb-io/reddb/commit/bc82b04d44e77b0aa298e35d3ba736faca6b2fb8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Skip provably out-of-range integer scores in document bitmap scans and compare simple nested JSON strings without building a JSON tree. Ambiguous values retain the existing evaluation path.
+
+- [#3773](https://github.com/reddb-io/reddb/pull/3773) [`af6c720`](https://github.com/reddb-io/reddb/commit/af6c720f34a51448f2b7186812be3f16f4690d27) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse validated document rows in selective BTREE range queries to avoid a second disk read when the query memory budget permits.
+
+- [#3775](https://github.com/reddb-io/reddb/pull/3775) [`90676a6`](https://github.com/reddb-io/reddb/commit/90676a60a144d7df347d0865757299e3ef6bf742) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce CPU use for multi-row document inserts by encoding unscoped bodies once and preparing conflict fields only for statements with ON CONFLICT.
+
+- [#3772](https://github.com/reddb-io/reddb/pull/3772) [`c3f933f`](https://github.com/reddb-io/reddb/commit/c3f933fd451c99fcaae844cd39d5da5ec33cbeac) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reject out-of-range `WIDTH`, `DEPTH`, `CAPACITY` and `DIM` values in `CREATE SKETCH`, `CREATE FILTER` and `CREATE VECTOR` with a clear error (B-148).
+
+- [#3770](https://github.com/reddb-io/reddb/pull/3770) [`d9285ee`](https://github.com/reddb-io/reddb/commit/d9285ee0e91213b33146277502cc2c1986a20894) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Restore block skipping for filtered hypertable queries ordered by descending time when all base timestamps are proven non-null.
+
+- [#3774](https://github.com/reddb-io/reddb/pull/3774) [`b5f950d`](https://github.com/reddb-io/reddb/commit/b5f950d4d091b8011f8cc7cc8ad64bef505ad7a4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Apply collection policies consistently to keyed SQL and probabilistic commands (B-155).
+
+- [#3748](https://github.com/reddb-io/reddb/pull/3748) [`bdcef77`](https://github.com/reddb-io/reddb/commit/bdcef77163c62b324cfd48d3cb12649212035bb5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Avoid premature checkpoint waits when an insert and its metadata change the same row. Keep the existing writer limits and fall back to conservative pacing when the mutation journal is incomplete.
+
 ## 1.62.22
 
 ### Patch Changes
