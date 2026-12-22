@@ -3386,6 +3386,25 @@ impl AuthStore {
                 granter.tenant, tenant
             )));
         }
+        // The grant's tenant comes from the granter, so on its own the check
+        // above says nothing about who receives the grant or about what the
+        // granter may pass on.
+        if let Some(granter_tenant) = granter.tenant.as_deref() {
+            if let GrantPrincipal::User(uid) = &principal {
+                if uid.tenant.as_deref() != Some(granter_tenant) {
+                    return Err(AuthError::Forbidden(format!(
+                        "cross-tenant GRANT denied: `{uid}` is not a user of tenant \
+                         `{granter_tenant}`; name the user as `{granter_tenant}.<user>`"
+                    )));
+                }
+            }
+            if !self.tenant_admin_may_delegate(granter, &resource, &actions) {
+                return Err(AuthError::Forbidden(format!(
+                    "GRANT denied: `{granter}` can only grant privileges it holds without \
+                     time, network or MFA conditions and without a deny on the same object"
+                )));
+            }
+        }
 
         let mut actions_set = std::collections::BTreeSet::new();
         for a in actions {
@@ -3448,6 +3467,72 @@ impl AuthStore {
         Ok(())
     }
 
+    /// Whether a tenant administrator holds, for good, everything a grant
+    /// would pass on. A grant becomes an unconditional policy, so an allow
+    /// that depends on time, address or MFA does not count, and any deny that
+    /// could touch the object does.
+    fn tenant_admin_may_delegate(
+        &self,
+        granter: &UserId,
+        resource: &Resource,
+        actions: &[Action],
+    ) -> bool {
+        use crate::auth::policies::Effect;
+
+        // Without policies the Admin role itself holds every privilege.
+        if !self.iam_authorization_enabled() {
+            return true;
+        }
+        let tenant = granter.tenant.as_deref();
+        // In this mode the Admin role allows what no policy denies.
+        let role_allows = self.enforcement_mode() == PolicyEnforcementMode::LegacyRbac;
+        let policies = self.effective_policies(granter);
+        let statements = |effect: Effect| {
+            policies
+                .iter()
+                .filter(move |policy| policy.tenant.is_none() || policy.tenant.as_deref() == tenant)
+                .flat_map(|policy| policy.statements.iter())
+                .filter(move |statement| statement.effect == effect)
+        };
+        actions.iter().all(|action| {
+            // UNMASK only reveals columns of a table its holder can read.
+            let verb = match action {
+                Action::All => None,
+                Action::Unmask => Some("select".to_string()),
+                other => Some(other.as_str().to_ascii_lowercase()),
+            };
+            let verb = verb.as_deref();
+            let denied = statements(Effect::Deny).any(|statement| {
+                statement
+                    .actions
+                    .iter()
+                    .any(|pattern| delegated_action_overlaps(pattern, verb))
+                    && statement
+                        .resources
+                        .iter()
+                        .any(|pattern| delegated_resource_overlaps(pattern, resource, tenant))
+            });
+            let allowed = statements(Effect::Allow).any(|statement| {
+                statement.condition.as_ref().is_none_or(|condition| {
+                    condition.expires_at.is_none()
+                        && condition.valid_from.is_none()
+                        && condition.time_window.is_none()
+                        && condition.source_ip.is_none()
+                        && condition.mfa.is_none()
+                        && condition.platform_scoped != Some(true)
+                }) && statement
+                    .actions
+                    .iter()
+                    .any(|pattern| delegated_action_covers(pattern, verb))
+                    && statement
+                        .resources
+                        .iter()
+                        .any(|pattern| delegated_resource_covers(pattern, resource, tenant))
+            });
+            !denied && (allowed || role_allows)
+        })
+    }
+
     /// Drop matching grants from a principal. Returns the number of
     /// grants removed or narrowed.
     pub fn revoke(
@@ -3483,7 +3568,8 @@ impl AuthStore {
         // touch grants of principals in its own tenant. The target tenant
         // comes from the statement text, so without this a tenant admin could
         // strip another tenant's grants. Platform admin (tenant=None) may
-        // revoke anywhere.
+        // revoke anywhere. PUBLIC spans tenants, so there each grant's own
+        // tenant decides.
         if let GrantPrincipal::User(uid) = principal {
             if granter.tenant.is_some() && granter.tenant != uid.tenant {
                 return Err(AuthError::Forbidden(format!(
@@ -3499,6 +3585,12 @@ impl AuthStore {
             let has_non_unmask = actions.iter().any(|a| *a != Action::Unmask);
             list.retain_mut(|gr| {
                 if gr.resource != *resource {
+                    return true;
+                }
+                if matches!(principal, GrantPrincipal::Public)
+                    && granter.tenant.is_some()
+                    && gr.tenant != granter.tenant
+                {
                     return true;
                 }
                 let action_matches = actions.iter().any(|a| gr.actions.contains(a))
@@ -3750,7 +3842,15 @@ impl AuthStore {
         let result = check_grant(ctx, action, resource, &view);
 
         if result.is_ok() {
-            let pc = PermissionCache::build(&user_grants, &public_grants);
+            // Cache hits skip the tenant comparison `check_grant` just made.
+            let own = |grants: &[Grant]| -> Vec<Grant> {
+                grants
+                    .iter()
+                    .filter(|grant| grant.tenant == uid.tenant)
+                    .cloned()
+                    .collect()
+            };
+            let pc = PermissionCache::build(&own(&user_grants), &own(&public_grants));
             if let Ok(mut cache) = self.permission_cache.write() {
                 cache.insert(uid, pc);
             }
@@ -5136,11 +5236,15 @@ impl AuthStore {
     /// Delete synthetic policies produced by SQL GRANT translation.
     /// REVOKE uses this to keep the IAM lane and the legacy grant table
     /// in lock-step.
+    ///
+    /// `revoker_tenant` is the tenant of a tenant administrator: PUBLIC spans
+    /// tenants, and only the grants of that tenant are theirs to remove.
     pub fn delete_synthetic_grant_policies(
         &self,
         principal: &GrantPrincipal,
         resource: &Resource,
         actions: &[Action],
+        revoker_tenant: Option<&str>,
     ) -> usize {
         let attached = match principal {
             GrantPrincipal::User(uid) => self
@@ -5173,6 +5277,12 @@ impl AuthStore {
                     continue;
                 };
                 if !policy.id.starts_with("_grant_") {
+                    continue;
+                }
+                if matches!(principal, GrantPrincipal::Public)
+                    && revoker_tenant.is_some()
+                    && policy.tenant.as_deref() != revoker_tenant
+                {
                     continue;
                 }
                 if synthetic_grant_matches(policy, resource, actions) {
@@ -5755,6 +5865,122 @@ impl AuthStore {
             crate::serde_json::Value::Object(obj).to_string_compact()
         };
         self.vault_kv_set("red.iam.attachments.groups".to_string(), groups_obj);
+    }
+}
+
+/// `verb` is `None` for a grant of every action.
+fn delegated_action_covers(
+    pattern: &crate::auth::policies::ActionPattern,
+    verb: Option<&str>,
+) -> bool {
+    use crate::auth::policies::ActionPattern;
+    match pattern {
+        ActionPattern::Wildcard => true,
+        ActionPattern::Exact(action) => verb == Some(action.as_str()),
+        ActionPattern::Prefix(_) => false,
+    }
+}
+
+fn delegated_action_overlaps(
+    pattern: &crate::auth::policies::ActionPattern,
+    verb: Option<&str>,
+) -> bool {
+    verb.is_none() || delegated_action_covers(pattern, verb)
+}
+
+/// The kind and name of a policy resource, without the tenant qualifier the
+/// evaluator adds. `None` when the pattern names another tenant.
+fn delegated_pattern_parts<'a>(
+    pattern: &'a crate::auth::policies::ResourcePattern,
+    tenant: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
+    use crate::auth::policies::ResourcePattern;
+    let (kind, name) = match pattern {
+        ResourcePattern::Wildcard => return Some(("*", "*")),
+        ResourcePattern::Exact { kind, name } => (kind.as_str(), name.as_str()),
+        ResourcePattern::Glob(raw) => raw.split_once(':')?,
+    };
+    let kind = if kind.is_empty() { "*" } else { kind };
+    match name.strip_prefix("tenant/") {
+        None => Some((kind, name)),
+        Some(scoped) => {
+            let (owner, name) = scoped.split_once('/')?;
+            (Some(owner) == tenant).then_some((kind, name))
+        }
+    }
+}
+
+/// The kind and name a grant on `resource` allows, as its policy spells them.
+fn delegated_target(resource: &Resource) -> (String, String) {
+    use crate::auth::policies::ResourcePattern;
+    match grant_resource_pattern(resource) {
+        ResourcePattern::Exact { kind, name } => (kind, name),
+        ResourcePattern::Glob(raw) => match raw.split_once(':') {
+            Some((kind, name)) => (kind.to_string(), name.to_string()),
+            None => ("*".to_string(), raw),
+        },
+        ResourcePattern::Wildcard => ("*".to_string(), "*".to_string()),
+    }
+}
+
+/// Every object the grant reaches is inside `pattern`. A `*` in the grant is
+/// compared as a plain character: only a `*` in the pattern can absorb it.
+fn delegated_resource_covers(
+    pattern: &crate::auth::policies::ResourcePattern,
+    resource: &Resource,
+    tenant: Option<&str>,
+) -> bool {
+    use crate::auth::policies::{compile_glob, glob_matches};
+    let Some((kind, name)) = delegated_pattern_parts(pattern, tenant) else {
+        return false;
+    };
+    let (target_kind, target) = delegated_target(resource);
+    (kind == "*" || kind == target_kind)
+        && if name.contains('*') {
+            glob_matches(&compile_glob(name), &target)
+        } else {
+            name == target
+        }
+}
+
+/// Some object the grant reaches may be inside `pattern`. Errs on the side of
+/// an overlap.
+fn delegated_resource_overlaps(
+    pattern: &crate::auth::policies::ResourcePattern,
+    resource: &Resource,
+    tenant: Option<&str>,
+) -> bool {
+    use crate::auth::policies::{compile_glob, glob_matches, ResourcePattern};
+    let (kind, name) = match delegated_pattern_parts(pattern, tenant) {
+        Some(parts) => parts,
+        // Another tenant's object, unless the owner itself is a glob.
+        None => {
+            return matches!(pattern, ResourcePattern::Glob(raw)
+                if raw
+                    .split_once(":tenant/")
+                    .is_some_and(|(_, scoped)| scoped.split('/').next().unwrap_or("").contains('*')))
+        }
+    };
+    let (target_kind, target) = delegated_target(resource);
+    // A table grant also reaches the collection behind the name, its columns
+    // and its keys.
+    let part = target_kind == "table" && matches!(kind, "column" | "kv" | "config");
+    let same =
+        kind == "*" || kind == target_kind || (target_kind == "table" && kind == "collection");
+    if !(same || part) {
+        return false;
+    }
+    // The text every object the grant reaches starts with.
+    let reach = match target.split_once('*') {
+        Some((prefix, _)) => prefix.to_string(),
+        None if part && name == target => return true,
+        None if part => format!("{target}."),
+        None if name.contains('*') => return glob_matches(&compile_glob(name), &target),
+        None => return name == target,
+    };
+    match name.split_once('*') {
+        Some((prefix, _)) => prefix.starts_with(&reach) || reach.starts_with(prefix),
+        None => name.starts_with(&reach),
     }
 }
 
@@ -6344,6 +6570,41 @@ mod tests {
                 &[Action::Select],
             )
             .expect("platform admin revokes anywhere");
+    }
+
+    #[test]
+    fn b178_permission_cache_keeps_other_tenants_public_grants_out() {
+        let store = AuthStore::new(test_config());
+        let grant = |tenant: &str, principal: GrantPrincipal, table: &str| {
+            store
+                .grant(
+                    &UserId::platform("root"),
+                    Role::Admin,
+                    principal,
+                    Resource::table_from_name(table),
+                    vec![Action::Select],
+                    false,
+                    Some(tenant.to_string()),
+                )
+                .expect("grant");
+        };
+        let gus = UserId::scoped("globex", "gus");
+        grant("acme", GrantPrincipal::Public, "acme_catalog");
+        grant("globex", GrantPrincipal::User(gus), "orders");
+        let ctx = AuthzContext {
+            principal: "gus",
+            effective_role: Role::Read,
+            tenant: Some("globex"),
+        };
+        let select = |table: &str| {
+            store
+                .check_grant(&ctx, Action::Select, &Resource::table_from_name(table))
+                .is_ok()
+        };
+        assert!(!select("acme_catalog"));
+        // An allowed check fills the cache for this user.
+        assert!(select("orders") && select("orders"));
+        assert!(!select("acme_catalog"), "another tenant's PUBLIC grant");
     }
 
     #[test]

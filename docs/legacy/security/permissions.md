@@ -218,6 +218,24 @@ GRANT SELECT ON TABLE product_catalog TO PUBLIC;
 REVOKE SELECT ON TABLE product_catalog FROM PUBLIC;
 ```
 
+### GRANT by a tenant administrator
+
+A platform administrator can grant any privilege to any user. A user with the
+`admin` role that belongs to a tenant has these limits:
+
+- The recipient must be a user of the same tenant, written `<tenant>.<user>`,
+  or `PUBLIC`, which then means the users of that tenant.
+- The administrator can only grant privileges it holds. An allow with
+  `expires_at`, `valid_from`, `time_window`, `source_ip` or `mfa` does not
+  count, because the grant itself has no condition.
+- A deny that could touch the same object blocks the grant. `GRANT ALL` is
+  blocked by any such deny, whatever its action: name the privileges instead.
+- `REVOKE ... FROM PUBLIC` removes only the grants made for that tenant.
+
+Grants issued before these limits existed stay in effect. Review the
+`_grant_*` policies attached to tenant users and revoke the ones a platform
+administrator did not intend.
+
 ## Resource naming
 
 Resources use the shape:

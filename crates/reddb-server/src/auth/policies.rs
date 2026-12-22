@@ -751,7 +751,7 @@ pub fn compile_glob(pattern: &str) -> CompiledPattern {
     }
 }
 
-fn glob_matches(pat: &CompiledPattern, input: &str) -> bool {
+pub(crate) fn glob_matches(pat: &CompiledPattern, input: &str) -> bool {
     if !input.starts_with(&pat.prefix) {
         return false;
     }
