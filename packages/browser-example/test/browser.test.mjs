@@ -90,7 +90,14 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
     const instance = await browser.launch()
     try {
       const page = await instance.newPage()
+      const syntax = []
+      page.on('request', request => {
+        if (request.url().includes('/assets/syntax/')) syntax.push(request.url())
+      })
       await ready(page)
+      await page.locator('[data-code-field] [data-token-kind=keyword]').first().waitFor()
+      await page.locator('#query-result [data-code-token=string]').first().waitFor()
+      assert.deepEqual(syntax, [], 'SQL and JSON must use the built-in grammars')
       const tab = label => page.getByRole('tab', { name: label, exact: true }).click()
       const publish = page.getByRole('button', { name: 'Publicar localmente', exact: true })
       await transaction(page, 'BEGIN')
@@ -103,6 +110,9 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       await tab('REST')
       await publish.click()
       await page.locator('[data-rest-response]').filter({ hasText: 'Minha nota offline' }).waitFor()
+      await page.locator('[data-callout] pre code [data-code-token=string]').first().waitFor()
+      assert.equal(syntax.filter(url => url.includes('/javascript-')).length, 1)
+      assert.ok(syntax.every(url => /\/syntax\/(javascript|code-engine-grammar)-/.test(url)), syntax.join(', '))
       await page.getByText('PATCH', { exact: true }).click()
       await page.locator('#rest-body').fill('{"body":"REST edit"}')
       await page.getByRole('button', { name: 'Enviar PATCH' }).click()

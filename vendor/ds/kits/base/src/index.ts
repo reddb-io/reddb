@@ -884,7 +884,10 @@ export {
 
 export { jsonCodeGrammar } from "./core/json-code";
 export { sqlCodeGrammar } from "./core/sql-code";
-export { CODE_LANGUAGES, codeGrammar, codeLanguage, resolveCodeGrammar, type CodeLanguage } from "./core/code-languages";
+export { CODE_LANGUAGES, codeLanguage, type CodeLanguage } from "./core/code-language-names";
+export { codeGrammar, resolveCodeGrammar } from "./core/code-languages";
+export { encodeCode } from "./core/code-html";
+export { codeHighlight, loadCodeEngine } from "./core/code-highlight";
 export { highlightCodeHtml } from "./core/highlight-html";
 export { checkCodeColors } from "./core/development";
 

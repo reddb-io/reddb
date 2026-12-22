@@ -22,7 +22,12 @@ export default defineConfig({
         'docs-engine': fileURLToPath(new URL('./src/docs-engine.ts', import.meta.url)),
       },
       preserveEntrySignatures: 'strict',
-      output: { entryFileNames: chunk => ['docs-engine', 'docs-ui', 'docs-reader', 'fare-db-worker'].includes(chunk.name) ? '[name].js' : 'assets/[name]-[hash].js' },
+      output: {
+        entryFileNames: chunk => ['docs-engine', 'docs-ui', 'docs-reader', 'fare-db-worker'].includes(chunk.name) ? '[name].js' : 'assets/[name]-[hash].js',
+        // Give both offline installers a stable way to recognise optional syntax chunks.
+        chunkFileNames: chunk => chunk.moduleIds.some(id => id.replaceAll('\\', '/').includes('/highlight.js/'))
+          ? 'assets/syntax/[name]-[hash].js' : 'assets/[name]-[hash].js',
+      },
     },
   },
 })

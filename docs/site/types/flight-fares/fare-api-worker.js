@@ -40,7 +40,8 @@ self.addEventListener('fetch', event => {
   url.hash = ''
   url.search = ''
   const target = request.mode === 'navigate' && url.href === self.registration.scope ? shell : url.href
-  if (assets.has(target)) event.respondWith(readAsset(request, target))
+  if (syntaxFiles.has(request.url)) event.respondWith(readSyntax(request, cacheName))
+  else if (assets.has(target)) event.respondWith(readAsset(request, target))
 })
 
 // Keep the installed snapshot intact for offline sessions. While online, the stable

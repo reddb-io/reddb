@@ -1,41 +1,41 @@
 import { fetchEngine, initialEngine } from "#base/code-engine";
 import type { CodeTokenizer } from "../code-block.variants";
-import { BUILT_IN_GRAMMARS, CODE_HIGHLIGHT_LIMIT, codeLanguage, warnUnknownLanguage } from "./code-language-names";
+import { BUILT_IN_GRAMMARS, CODE_HIGHLIGHT_LIMIT, codeLanguage, warnUnknownLanguage, type EngineLanguage } from "./code-language-names";
 import { warnDevelopment } from "./development";
 
-// The package's `imports` map picks the start: every language on a server,
-// none in a browser build, whose bundler then keeps them in their own chunk.
-let engine = initialEngine;
-let loading: Promise<boolean> | undefined;
+// Keys are canonical language names, shared by all components on the page.
+const ready = new Map<EngineLanguage, CodeTokenizer>();
+const loading = new Map<EngineLanguage, Promise<boolean>>();
 
-/** Whether every language can be coloured now, without a request. */
-export const codeEngineReady = (): boolean => engine !== undefined;
+export const codeEngineReady = (language: EngineLanguage): boolean => Boolean(initialEngine) || ready.has(language);
 
-/** Fetches the languages the DS does not build in. Resolves to `false` when the request fails; the next call tries again. */
-export function loadCodeEngine(): Promise<boolean> {
-  loading ??= fetchEngine().then(
-    (fetched) => {
-      engine = fetched;
+/** Share in-flight loads. Failure leaves the source readable and the language retryable. */
+export function loadCodeEngine(language: EngineLanguage): Promise<boolean> {
+  if (codeEngineReady(language)) return Promise.resolve(true);
+  const pending = loading.get(language);
+  if (pending) return pending;
+  const request = fetchEngine(language).then(
+    (grammar) => {
+      ready.set(language, grammar);
       return true;
     },
     () => {
-      loading = undefined;
-      warnDevelopment("CodeBlock", "could not load its languages, so the code stays plain", "Check that the page can reach the application's own script chunks.");
+      warnDevelopment("Code", "could not load " + language + ", so the code stays plain", "Check that the page can reach the application's own script chunks.");
       return false;
     },
-  );
-  return loading;
+  ).finally(() => loading.delete(language));
+  loading.set(language, request);
+  return request;
 }
 
 export interface CodeHighlight {
   /** What colours the code now, or `undefined` for plain text. */
   grammar: CodeTokenizer | undefined;
   /** The language is known and its colours need `loadCodeEngine`. */
-  pending: boolean;
+  pending?: EngineLanguage;
 }
 
-const PLAIN: CodeHighlight = { grammar: undefined, pending: false };
-const PENDING: CodeHighlight = { grammar: undefined, pending: true };
+const PLAIN: CodeHighlight = { grammar: undefined };
 
 /** How a component colours `code` now: the caller's grammar, a built-in one, or the engine's once it is here. */
 export function codeHighlight(
@@ -45,13 +45,14 @@ export function codeHighlight(
   code: string,
 ): CodeHighlight {
   if (grammar === false) return PLAIN;
-  if (grammar) return { grammar, pending: false };
+  if (grammar) return { grammar };
   warnUnknownLanguage(component, language);
   const known = codeLanguage(language);
   if (!known || known === "text") return PLAIN;
-  const now = BUILT_IN_GRAMMARS[known] ?? engine?.(known);
-  if (now) return { grammar: now, pending: false };
-  return code.length > CODE_HIGHLIGHT_LIMIT ? PLAIN : PENDING;
+  if (known === "sql" || known === "json") return { grammar: BUILT_IN_GRAMMARS[known] };
+  if (code.length > CODE_HIGHLIGHT_LIMIT) return PLAIN;
+  const now = initialEngine?.(known) ?? ready.get(known);
+  return now ? { grammar: now } : { grammar: undefined, pending: known };
 }
 
 /** Whether the server already coloured this block, so a page that only shows it fetches nothing. */

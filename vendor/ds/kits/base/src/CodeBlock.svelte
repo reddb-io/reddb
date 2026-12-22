@@ -1,9 +1,10 @@
 <!-- Preformatted source with a canonical Button copy affordance. -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
   import Button from "./Button.svelte";
   import { copyCodeSource, observeCodeOverflow } from "./core/code-block";
-  import { codeEngineReady, codeHighlight, isCodeColoured, loadCodeEngine } from "./core/code-highlight";
+  import { codeHighlight, isCodeColoured, loadCodeEngine } from "./core/code-highlight";
   import { codeBlockHtml } from "./core/code-html";
   import { checkCodeColors, checkStyles } from "./core/development";
   import {
@@ -85,11 +86,12 @@
   let request = 0;
   const copyText = $derived(copyState === "copied" ? copiedLabel : copyState === "failed" ? copyErrorLabel : copyLabel);
   const slots = $derived(codeBlock({ flush, toolbar }));
-  let engineReady = $state(codeEngineReady());
+  let version = $state(0);
   const active = $derived.by(() => {
-    engineReady;
+    version;
     return codeHighlight("CodeBlock", language, grammar, code);
   });
+  const initialLanguage = untrack(() => active.pending);
   const tokens = $derived(codeTokens(code, active.grammar));
   const ranges = $derived(highlight ?? codeMatchRanges(code, query ?? ""));
   const html = $derived(codeBlockHtml(
@@ -113,9 +115,9 @@
   // one that can be searched will, so it asks ahead.
   $effect(() => {
     html;
-    if (!active.pending || (isCodeColoured(pre) && query === undefined && !highlight)) return;
+    if (!active.pending || (active.pending === initialLanguage && isCodeColoured(pre) && query === undefined && !highlight)) return;
     let mounted = true;
-    void loadCodeEngine().then((loaded) => { if (mounted && loaded) engineReady = true; });
+    void loadCodeEngine(active.pending).then((loaded) => { if (mounted && loaded) version++; });
     return () => { mounted = false; };
   });
 

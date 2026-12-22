@@ -8,6 +8,7 @@ export const CODE_LANGUAGES = [
   "bash", "css", "go", "javascript", "json", "python", "rust", "sql", "toml", "typescript", "xml", "yaml",
 ] as const;
 export type CodeLanguage = (typeof CODE_LANGUAGES)[number];
+export type EngineLanguage = Exclude<CodeLanguage, "sql" | "json">;
 
 /** Other names a language goes by: a Markdown fence, a file extension or a reader's label. */
 const ALIASES: Readonly<Record<string, CodeLanguage | "text">> = {
