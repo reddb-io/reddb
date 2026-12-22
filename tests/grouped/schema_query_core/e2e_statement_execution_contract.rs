@@ -727,7 +727,7 @@ fn range_cache_survives_disjoint_updates_and_reloads_on_row_entry() {
     }
     runtime.checkpoint().expect("checkpoint setup");
     let low = "SELECT id, amount FROM range_orders WHERE store_id < 15 ORDER BY id";
-    let empty = "SELECT id FROM range_orders WHERE store_id = 30";
+    let empty = "SELECT id FROM range_orders WHERE store_id > 25";
     let read = |sql| runtime.execute_query(sql).expect("cached or uncached read");
     assert_eq!(read(low).result.records.len(), 1);
     assert!(read(empty).result.records.is_empty());
