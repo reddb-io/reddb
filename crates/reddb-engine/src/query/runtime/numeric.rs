@@ -18,6 +18,11 @@ pub fn arith_binop(op: &str, a: Value, b: Value) -> Value {
             return result.unwrap_or(Value::Null);
         }
     }
+    if let Some(exact) = super::expression::lowered_arithmetic(op)
+        .and_then(|op| super::expression::exact_integer_arith(op, &a, &b))
+    {
+        return Value::Integer(exact);
+    }
 
     let (lhs, rhs) = match (value_as_number(&a), value_as_number(&b)) {
         (Some(l), Some(r)) => (l, r),

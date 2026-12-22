@@ -803,6 +803,117 @@ fn integer_division_preserves_precision_in_aggregates_and_updates() {
 }
 
 #[test]
+fn aggregates_accept_arithmetic_and_casts() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE readings (id INTEGER, kind TEXT, n INTEGER, wide BIGINT, label TEXT)",
+        "INSERT INTO readings (id, kind, n, wide, label) VALUES (1,'a',10,9007199254740993,'5'), (2,'a',NULL,NULL,'x'), (3,'b',30,2,'7')",
+        "CREATE DOCUMENT events",
+        r#"INSERT INTO events DOCUMENT VALUES ({"n":1}), ({"n":5}), ({"other":2})"#,
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let values = |sql: &str| {
+        let result = runtime.execute_query(sql).expect(sql);
+        result
+            .result
+            .records
+            .iter()
+            .map(|record| record.get("x").cloned().unwrap_or(Value::Null))
+            .collect::<Vec<_>>()
+    };
+    for (expression, expected) in [
+        ("SUM(n + 1)", Value::Integer(42)),
+        ("SUM(n - 1)", Value::Integer(38)),
+        ("SUM(n * 2)", Value::Integer(80)),
+        ("SUM(n % 7)", Value::Integer(5)),
+        ("MIN(-n)", Value::Integer(-30)),
+        ("MAX(ABS(-n) + 1)", Value::Integer(31)),
+        ("COUNT(n + 1)", Value::Integer(2)),
+        ("COUNT(DISTINCT n * 0)", Value::Integer(1)),
+        ("SUM(COALESCE(n + 1, 0))", Value::Integer(42)),
+        ("SUM(n + 1) FILTER (WHERE kind = 'b')", Value::Integer(31)),
+        ("SUM(n * wide / wide)", Value::Integer(40)),
+        ("COUNT(DISTINCT n % 7)", Value::Integer(2)),
+        ("SUM(wide + 0)", Value::Integer(9_007_199_254_740_995)),
+        ("MAX(CAST(label AS INTEGER))", Value::Integer(7)),
+        ("COUNT(CAST(label AS INTEGER))", Value::Integer(2)),
+        ("COUNT(CAST(n AS TEXT))", Value::Integer(2)),
+    ] {
+        assert_eq!(
+            values(&format!("SELECT {expression} AS x FROM readings")),
+            [expected],
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        values("SELECT kind, SUM(n + 1) AS x FROM readings GROUP BY kind ORDER BY kind"),
+        [Value::Integer(11), Value::Integer(31)]
+    );
+    assert_eq!(
+        values("SELECT kind AS x FROM readings GROUP BY kind HAVING SUM(n + 1) > 15"),
+        [Value::text("b")]
+    );
+    assert_eq!(
+        values("SELECT SUM(n + 1) OVER (PARTITION BY kind) AS x FROM readings ORDER BY id"),
+        [Value::Integer(11), Value::Integer(11), Value::Integer(31)]
+    );
+    assert_eq!(
+        values("SELECT SUM(n + 1) AS x FROM events"),
+        [Value::Integer(8)]
+    );
+    assert_eq!(
+        values("SELECT wide + 0 AS x FROM readings WHERE id = 1"),
+        [Value::Integer(9_007_199_254_740_993)]
+    );
+}
+
+#[test]
+fn groups_accept_expressions_in_having_and_order_by() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE orders (id INTEGER, n INTEGER, note TEXT, price FLOAT, qty INTEGER)",
+        "INSERT INTO orders (id, n, note, price, qty) VALUES (1,1,'b',1.5,2), (2,2,'A',2.0,3), (3,3,'a',4.0,1), (4,5,'C',0.5,4), (5,NULL,NULL,NULL,NULL)",
+        "CREATE DOCUMENT events",
+        r#"INSERT INTO events DOCUMENT VALUES ({"n":1,"note":"b"}), ({"n":2,"note":"A"}), ({"n":3,"note":"a"}), ({"other":2})"#,
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let groups = |sql: &str| {
+        let result = runtime.execute_query(sql).expect(sql);
+        result
+            .result
+            .records
+            .iter()
+            .map(|record| {
+                let text = |name: &str| match record.get(name) {
+                    None | Some(Value::Null) => "NULL".to_string(),
+                    Some(value) => value.plain_text(),
+                };
+                format!("{}:{}", text("x"), text("c"))
+            })
+            .collect::<Vec<_>>()
+    };
+    for (sql, expected) in [
+        ("SELECT n % 2 AS x, COUNT(*) AS c FROM orders GROUP BY n % 2 ORDER BY n % 2", vec!["0:1", "1:3", "NULL:1"]),
+        ("SELECT n % 2 AS x, COUNT(*) AS c FROM orders GROUP BY x ORDER BY x", vec!["0:1", "1:3", "NULL:1"]),
+        ("SELECT n % 2 AS x, SUM(price * qty) AS c FROM orders WHERE n > 0 GROUP BY n % 2 ORDER BY n % 2 DESC", vec!["1:9", "0:6"]),
+        ("SELECT n % 2 AS x, COUNT(*) AS c FROM orders GROUP BY n % 2 HAVING n % 2 = 1", vec!["1:3"]),
+        ("SELECT n % 2 AS x, COUNT(*) AS c FROM orders GROUP BY n % 2 HAVING COUNT(*) > 1", vec!["1:3"]),
+        ("SELECT n + 1 AS x, COUNT(*) AS c FROM orders WHERE n < 3 GROUP BY n + 1 ORDER BY (n + 1) * 2 DESC", vec!["3:1", "2:1"]),
+        ("SELECT UPPER(note) AS x, COUNT(*) AS c FROM orders GROUP BY UPPER(note) ORDER BY UPPER(note)", vec!["A:2", "B:1", "C:1", "NULL:1"]),
+        ("SELECT UPPER(note) AS x, COUNT(*) AS c FROM orders WHERE n > 0 GROUP BY UPPER(note) ORDER BY UPPER(note) DESC", vec!["C:1", "B:1", "A:2"]),
+        ("SELECT UPPER(note) AS x, COUNT(*) AS c FROM orders WHERE n > 0 GROUP BY UPPER(note) ORDER BY COUNT(*) DESC, UPPER(note) DESC LIMIT 2", vec!["A:2", "C:1"]),
+        ("SELECT UPPER(note) AS x, COUNT(*) AS c FROM orders GROUP BY UPPER(note) HAVING UPPER(note) = 'A'", vec!["A:2"]),
+        ("SELECT CAST(n AS TEXT) AS x, COUNT(*) AS c FROM orders WHERE n < 3 GROUP BY CAST(n AS TEXT) ORDER BY x", vec!["1:1", "2:1"]),
+        ("SELECT n % 2 AS x, COUNT(*) AS c FROM events GROUP BY n % 2 ORDER BY n % 2", vec!["0:1", "1:2", "NULL:1"]),
+        ("SELECT UPPER(note) AS x, COUNT(*) AS c FROM events WHERE n > 0 GROUP BY UPPER(note) ORDER BY UPPER(note) DESC", vec!["B:1", "A:2"]),
+    ] {
+        assert_eq!(groups(sql), expected, "{sql}");
+    }
+}
+
+#[test]
 fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
     let runtime = runtime_with_rows();
     let result = runtime
