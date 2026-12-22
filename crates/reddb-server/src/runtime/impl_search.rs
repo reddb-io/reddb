@@ -2551,8 +2551,13 @@ impl RedDBRuntime {
         // Production and unit tests share this state machine. The executor is
         // deliberately narrow: fixed parameterized metadata reads and
         // parser-validated exploratory reads can run between planner rounds.
-        let tool_executor =
-            |call: &ask_planner::PlannerToolCall| self.execute_ask_planner_tool(&scope, call);
+        let tools = ask_planner::ask_tool_definitions();
+        let tool_executor = |call: &ask_planner::PlannerToolCall,
+                             messages: &[crate::ai::AiChatMessage]| {
+            let sent = flatten_ask_chat(messages, &tools).len();
+            let limit = planner_observation_limit(settings.max_prompt_tokens, sent);
+            self.execute_ask_planner_tool(&scope, call, limit)
+        };
         let (route, observations) = match ask_planner::run_bounded_chat_agent_loop(
             question,
             &slice,
@@ -2894,6 +2899,7 @@ impl RedDBRuntime {
         &self,
         scope: &crate::runtime::statement_frame::EffectiveScope,
         call: &crate::runtime::ai::ask_planner::PlannerToolCall,
+        observation_limit: usize,
     ) -> RedDBResult<String> {
         if matches!(
             call,
@@ -2912,7 +2918,7 @@ impl RedDBRuntime {
             crate::runtime::agent_tools::ToolExecutionProfile::Ask,
         )
         .execute(call)?;
-        Ok(planner_tool_observation(&result.result))
+        Ok(planner_tool_observation(&result.result, observation_limit))
     }
 
     /// One synthesis attempt against a single provider: cost-metered LLM
@@ -3813,7 +3819,13 @@ impl RedDBRuntime {
             };
         }
 
-        let decision = crate::runtime::ai::cost_guard::evaluate(usage, state, settings, now);
+        // The prompt limit was checked before the call. The provider's own count
+        // can be higher than that estimate, but by now the reply is paid for.
+        let checked = crate::runtime::ai::cost_guard::Usage {
+            prompt_tokens: 0,
+            ..*usage
+        };
+        let decision = crate::runtime::ai::cost_guard::evaluate(&checked, state, settings, now);
         if usage.estimated_cost_usd.is_finite() && usage.estimated_cost_usd > 0.0 {
             state.spent_usd += usage.estimated_cost_usd;
         }
@@ -4834,9 +4846,10 @@ fn duration_millis_u32(duration: std::time::Duration) -> u32 {
     duration.as_millis().min(u128::from(u32::MAX)) as u32
 }
 
+const PROMPT_BYTES_PER_TOKEN: usize = 4;
+
 fn estimate_prompt_tokens(prompt: &str) -> u32 {
-    let bytes = prompt.len().saturating_add(3) / 4;
-    saturating_u32(bytes).max(1)
+    saturating_u32(prompt.len().div_ceil(PROMPT_BYTES_PER_TOKEN)).max(1)
 }
 
 fn ask_cost_guard_now() -> crate::runtime::ai::cost_guard::Now {
@@ -5327,17 +5340,30 @@ fn planner_value_to_json(value: &Value) -> crate::json::Value {
 }
 
 const PLANNER_TOOL_OBSERVATION_BYTES_MAX: usize = 32 * 1024;
+/// Prompt bytes that a tool result leaves for the rest of the planning.
+const PLANNER_PROMPT_BYTES_KEPT: usize = 4 * 1024;
+
+/// How many bytes the next tool result may add to a prompt that already has
+/// `sent` bytes. When little room is left, it takes at most half of it.
+fn planner_observation_limit(max_prompt_tokens: u32, sent: usize) -> usize {
+    let room = (max_prompt_tokens as usize)
+        .saturating_mul(PROMPT_BYTES_PER_TOKEN)
+        .saturating_sub(sent);
+    (room - (room / 2).min(PLANNER_PROMPT_BYTES_KEPT)).min(PLANNER_TOOL_OBSERVATION_BYTES_MAX)
+}
 
 /// Serialize metadata tool rows into a valid, bounded JSON observation. The
 /// bound covers database-controlled names as well as row count, so a planner
 /// round cannot grow without limit even when the visible catalog is large.
-fn planner_tool_observation(result: &UnifiedResult) -> String {
+/// `limit` counts the observation as it is sent: inside a JSON string.
+fn planner_tool_observation(result: &UnifiedResult, limit: usize) -> String {
     const PREFIX: &str = "{\"rows\":[";
     const COMPLETE_SUFFIX: &str = "],\"truncated\":false}";
     const TRUNCATED_SUFFIX: &str = "],\"truncated\":true}";
 
-    let mut observation = String::with_capacity(PLANNER_TOOL_OBSERVATION_BYTES_MAX);
-    observation.push_str(PREFIX);
+    let sent_bytes = |json: &str| json.len() + json.matches(['"', '\\']).count();
+    let mut observation = String::from(PREFIX);
+    let mut sent = sent_bytes(PREFIX) + sent_bytes(COMPLETE_SUFFIX);
     let mut truncated = false;
     for record in &result.records {
         let mut row = crate::json::Map::new();
@@ -5346,14 +5372,12 @@ fn planner_tool_observation(result: &UnifiedResult) -> String {
         }
         let row = crate::json::to_string(&crate::json::Value::Object(row))
             .expect("invariant: a JSON value must serialize");
-        let separator_bytes = usize::from(observation.len() > PREFIX.len());
-        if observation.len() + separator_bytes + row.len() + COMPLETE_SUFFIX.len()
-            > PLANNER_TOOL_OBSERVATION_BYTES_MAX
-        {
+        sent += sent_bytes(&row) + 1;
+        if sent > limit {
             truncated = true;
             break;
         }
-        if separator_bytes == 1 {
+        if observation.len() > PREFIX.len() {
             observation.push(',');
         }
         observation.push_str(&row);
@@ -5364,7 +5388,6 @@ fn planner_tool_observation(result: &UnifiedResult) -> String {
     } else {
         COMPLETE_SUFFIX
     });
-    assert!(observation.len() <= PLANNER_TOOL_OBSERVATION_BYTES_MAX);
     observation
 }
 
@@ -6166,6 +6189,7 @@ mod planner_scope_tests {
                     purpose: "resolve the visible traveler".to_string(),
                     phase: QueryPhase::Explore,
                 },
+                PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
             .expect("execute exploratory query");
         assert!(exploration.contains("Alice"), "{exploration}");
@@ -6214,6 +6238,7 @@ mod planner_scope_tests {
                 &PlannerToolCall::FindField {
                     field: "passport_number' OR name = 'arrived_at".to_string(),
                 },
+                PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
             .expect("metadata tool result");
 
@@ -6240,6 +6265,7 @@ mod planner_scope_tests {
                     purpose: "attempt a mutation".to_string(),
                     phase: QueryPhase::Explore,
                 },
+                PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
             .expect_err("the ASK executor must enforce read-only queries itself");
 
@@ -6262,7 +6288,7 @@ mod planner_scope_tests {
         );
         result.push(oversized);
 
-        let observation = planner_tool_observation(&result);
+        let observation = planner_tool_observation(&result, PLANNER_TOOL_OBSERVATION_BYTES_MAX);
         assert!(observation.len() <= PLANNER_TOOL_OBSERVATION_BYTES_MAX);
         let parsed: crate::json::Value =
             crate::json::from_str(&observation).expect("bounded observation must be valid JSON");
@@ -6280,6 +6306,32 @@ mod planner_scope_tests {
         assert_eq!(rows.len(), 1);
         assert!(observation.contains("visible"));
         assert!(!observation.contains(&"x".repeat(1024)));
+    }
+
+    #[test]
+    fn planner_tool_observation_fits_the_room_left_in_the_prompt() {
+        let mut result = UnifiedResult::with_columns(vec!["note".to_string()]);
+        for _ in 0..1000 {
+            let mut record = UnifiedRecord::new();
+            record.set("note", Value::text(r#"a "quoted" \ path"#.to_string()));
+            result.push(record);
+        }
+        let prompt_limit = 8192 * PROMPT_BYTES_PER_TOKEN;
+        let mut sent = 10_000;
+        for _ in 0..4 {
+            let limit = planner_observation_limit(8192, sent);
+            let observation = planner_tool_observation(&result, limit);
+            assert!(observation.contains(r#""truncated":true"#));
+            assert!(
+                observation.contains("quoted"),
+                "every look-up gets some room"
+            );
+            sent += crate::json::Value::String(observation)
+                .to_string_compact()
+                .len();
+            assert!(sent < prompt_limit, "{sent}");
+        }
+        assert_eq!(planner_observation_limit(8192, prompt_limit + 1), 0);
     }
 }
 
@@ -6812,6 +6864,28 @@ mod citation_wedge_tests {
             .expect("tenant b has independent spend");
         rt.check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, day1)
             .expect("tenant a resets after UTC midnight");
+    }
+
+    #[test]
+    fn a_paid_reply_survives_a_higher_prompt_count_from_the_provider() {
+        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let settings = crate::runtime::ai::cost_guard::Settings {
+            daily_cost_cap_usd: Some(0.000_020),
+            ..Default::default()
+        };
+        let usage = crate::runtime::ai::cost_guard::Usage {
+            prompt_tokens: settings.max_prompt_tokens + 1,
+            estimated_cost_usd: 0.000_015,
+            ..Default::default()
+        };
+        let now = crate::runtime::ai::cost_guard::Now { epoch_secs: 1 };
+
+        rt.check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
+            .expect("the prompt limit applies before the call");
+        let err = rt
+            .check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
+            .expect_err("the first call's cost was recorded");
+        assert!(err.to_string().contains("daily_cost_cap_usd"), "{err}");
     }
 
     #[test]

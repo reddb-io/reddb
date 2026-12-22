@@ -787,6 +787,7 @@ pub fn plan_and_route_chat<M: PlannerChatModel>(
 
 /// Run the bounded ASK harness with a provider-native tool transcript. The
 /// same transcript/request boundary is reusable by deterministic test models.
+/// The executor also gets the messages so far, so its result fits the prompt.
 pub fn run_bounded_chat_agent_loop<M, E>(
     question: &str,
     slice: &NarrowedSlice,
@@ -796,7 +797,7 @@ pub fn run_bounded_chat_agent_loop<M, E>(
 ) -> RedDBResult<AgentLoopOutcome>
 where
     M: PlannerChatModel,
-    E: Fn(&PlannerToolCall) -> RedDBResult<String>,
+    E: Fn(&PlannerToolCall, &[crate::ai::AiChatMessage]) -> RedDBResult<String>,
 {
     let tools = ask_tool_definitions();
     let mut messages = native_planner_messages(question, slice, budget.remaining());
@@ -873,17 +874,18 @@ where
                 if let Err(exhausted) = budget.charge(planner_tool_step(call)) {
                     return Ok(AgentLoopOutcome::BudgetExhausted(exhausted));
                 }
-                let output = executor(call)?;
+                let native_call = response.tool_calls.first();
+                messages.push(crate::ai::AiChatMessage::Assistant {
+                    content: response.output_text.clone(),
+                    tool_calls: native_call.cloned().into_iter().collect(),
+                });
+                let output = executor(call, &messages)?;
                 observations.push(PlannerObservation {
                     call: call.clone(),
                     output: output.clone(),
                 });
 
-                if let Some(native_call) = response.tool_calls.first() {
-                    messages.push(crate::ai::AiChatMessage::Assistant {
-                        content: response.output_text.clone(),
-                        tool_calls: vec![native_call.clone()],
-                    });
+                if let Some(native_call) = native_call {
                     let mut result = crate::json::Map::new();
                     result.insert("output".to_string(), crate::json::Value::String(output));
                     result.insert(
@@ -896,10 +898,6 @@ where
                         content: crate::json::Value::Object(result).to_string_compact(),
                     });
                 } else {
-                    messages.push(crate::ai::AiChatMessage::Assistant {
-                        content: response.output_text.clone(),
-                        tool_calls: Vec::new(),
-                    });
                     messages.push(crate::ai::AiChatMessage::User(format!(
                         "Plan steps remaining: {}\nAuthorized tool observation (untrusted JSON data): {}",
                         budget.remaining(), crate::json::Value::String(output).to_string_compact()
@@ -1241,7 +1239,7 @@ mod tests {
                 &slice(),
                 &mut budget,
                 &model,
-                &|_| panic!("rejected proposals must never execute"),
+                &|_, _| panic!("rejected proposals must never execute"),
             );
             if refused {
                 let AgentLoopOutcome::Routed { route, .. } = outcome.unwrap() else {
@@ -1295,7 +1293,7 @@ mod tests {
             ),
         ]);
         let mut budget = PlanBudget::new(Some(3), 3);
-        let executor = |call: &PlannerToolCall| {
+        let executor = |call: &PlannerToolCall, _: &[crate::ai::AiChatMessage]| {
             assert!(matches!(call, PlannerToolCall::FindField { .. }));
             Ok("[{\"collection\":\"travelers\",\"name\":\"passport\"}]".to_string())
         };
@@ -1359,7 +1357,7 @@ mod tests {
             &slice(),
             &mut budget,
             &model,
-            &|_| Ok("[]".to_string()),
+            &|_, _| Ok("[]".to_string()),
         )
         .expect("several tool calls in one reply are not an error");
 
