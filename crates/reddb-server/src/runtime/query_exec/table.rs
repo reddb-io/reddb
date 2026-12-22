@@ -2455,12 +2455,21 @@ fn execute_runtime_canonical_table_query_inner(
             } else {
                 None
             };
+        // The provider restricts comparison reuse to document indexes.
+        let reuse_rows = matches!(
+            filter,
+            Filter::Between { .. }
+                | Filter::Compare {
+                    op: CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
+                    ..
+                }
+        );
         let mut validated = None;
         let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_with_rows(
             &query.table,
             filter,
             &query.order_by,
-            matches!(filter, Filter::Between { .. }).then_some(&mut validated),
+            reuse_rows.then_some(&mut validated),
         )?;
         let uses_paged_range = paged_result.is_some();
         let sorted_res = match paged_result {

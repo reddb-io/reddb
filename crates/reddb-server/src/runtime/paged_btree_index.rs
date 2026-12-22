@@ -476,10 +476,12 @@ const UNFENCED_ATTEMPTS: usize = 3;
 /// has projected the validated rows. Larger ranges retain only the usual IDs.
 pub(super) struct ValidatedRangeRows {
     pub(super) rows: Vec<UnifiedEntity>,
+    limit_bytes: usize,
     _charge: super::memory_admission::QueryBufferReservation,
 }
 
 const RANGE_REUSE_BYTES: usize = 64 * 1024;
+const DOCUMENT_RANGE_REUSE_BYTES: usize = 512 * 1024;
 
 /// What a range read without the publication lock found.
 enum Unfenced {
@@ -2134,7 +2136,7 @@ impl RuntimeBtreeIndex {
             .len()
             .saturating_mul(std::mem::size_of::<UnifiedEntity>());
         if let Some(batch) = staged {
-            if retained > RANGE_REUSE_BYTES
+            if retained > batch.limit_bytes
                 || batch.rows.try_reserve_exact(candidates.len()).is_err()
             {
                 *staged = None;
@@ -2181,7 +2183,7 @@ impl RuntimeBtreeIndex {
                 retained = retained.saturating_add(
                     required_bytes.saturating_sub(std::mem::size_of::<UnifiedEntity>()),
                 );
-                if retained <= RANGE_REUSE_BYTES
+                if retained <= batch.limit_bytes
                     && matches!(entity.kind, EntityKind::TableRow { .. })
                 {
                     batch.rows.push(entity);
@@ -2229,10 +2231,16 @@ impl RuntimeBtreeIndex {
         if distinct.is_none() && !preserve_index_order {
             for _ in 0..UNFENCED_ATTEMPTS {
                 let mut staged = if reuse.is_some() && manager.has_backing() {
+                    let limit_bytes = if self.projection.is_document {
+                        DOCUMENT_RANGE_REUSE_BYTES
+                    } else {
+                        RANGE_REUSE_BYTES
+                    };
                     runtime
-                        .try_reserve_query_buffer(RANGE_REUSE_BYTES)
+                        .try_reserve_query_buffer(limit_bytes)
                         .map(|charge| ValidatedRangeRows {
                             rows: Vec::new(),
+                            limit_bytes,
                             _charge: charge,
                         })
                 } else {
@@ -3364,7 +3372,9 @@ impl IndexStore {
                 ordered,
                 &not_selective,
                 None,
-                reuse.as_deref_mut(),
+                reuse.as_deref_mut().filter(|_| {
+                    provider.projection.is_document || matches!(filter, Filter::Between { .. })
+                }),
             )? {
                 Some(candidates) => return Ok((Some(candidates), ordered)),
                 None if not_selective.get() => {}
@@ -5870,6 +5880,142 @@ mod tests {
         );
         all.sort();
         assert_eq!(all, (100..140).collect::<Vec<_>>());
+    }
+
+    fn document_range_fixture() -> (tempfile::TempDir, RedDBRuntime) {
+        let directory = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(directory.path().join("ranges.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .unwrap();
+        let seed = RedDBRuntime::with_options(options.clone()).unwrap();
+        seed.execute_query("CREATE DOCUMENT range_docs").unwrap();
+        seed.execute_query("CREATE INDEX range_score ON range_docs (score) USING BTREE")
+            .unwrap();
+        // Repeated text compresses inside the encoded document body. Keep the
+        // fixture above the retention limits even with compression enabled.
+        let mut state = 0x3141_5926_5358_9793u64;
+        let payload: String = (0..14 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'A' + (state % 26) as u8)
+            })
+            .collect();
+        for score in 0..64 {
+            seed.execute_query(&format!(
+                r#"INSERT INTO range_docs DOCUMENT VALUES ({{"score":{score},"payload":"{payload}"}})"#
+            )).unwrap();
+        }
+        seed.flush().unwrap();
+        drop(seed);
+        let runtime = open(&options);
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        deny_scan_table(&runtime, "range_docs");
+        (directory, runtime)
+    }
+
+    #[test]
+    fn b147b_document_comparisons_reuse_only_complete_batches() {
+        use crate::storage::memory_pools::MemoryPool;
+        let (_directory, runtime) = document_range_fixture();
+        let accounting = runtime.memory_accounting();
+        let before = accounting.used_bytes(MemoryPool::QueryBuffers);
+        // Twelve payloads exceed the table cap. Sixty exceed even the document cap.
+        for (predicate, expected, fetches) in [
+            ("< 12", 0..12, 12),
+            ("<= 11", 0..12, 12),
+            ("> 51", 52..64, 12),
+            (">= 52", 52..64, 12),
+            ("< 60", 0..60, 120),
+        ] {
+            let sql = format!("SELECT score FROM range_docs WHERE score {predicate}");
+            POINT_FETCHES.set(0);
+            let result = runtime
+                .execute_query(&sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            let mut scores = result
+                .result
+                .records
+                .iter()
+                .map(|row| match row.get("score") {
+                    Some(Value::Integer(n) | Value::BigInt(n)) => *n,
+                    other => panic!("unexpected score {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            scores.sort_unstable();
+            assert_eq!(scores, expected.collect::<Vec<_>>(), "{sql}");
+            assert_eq!(POINT_FETCHES.get(), fetches, "{sql}");
+            drop(result);
+            assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
+        }
+    }
+
+    #[test]
+    fn b147b_document_ranges_discard_retired_and_unaffordable_batches() {
+        use crate::storage::memory_pools::MemoryPool;
+        use reddb_rql::ast::CompareOp;
+        let (_directory, runtime) = document_range_fixture();
+        let filter = Filter::Compare {
+            field: FieldRef::column("range_docs", "score"),
+            op: CompareOp::Lt,
+            value: Value::Integer(12),
+        };
+        let store = runtime.index_store_ref();
+        let (provider, _) = store
+            .paged_btree_choices("range_docs", &filter)
+            .pop()
+            .unwrap();
+        let accounting = runtime.memory_accounting();
+        let before = accounting.used_bytes(MemoryPool::QueryBuffers);
+        let lookup = || {
+            let mut batch = None;
+            let (ids, _) = store
+                .paged_btree_lookup_with_rows("range_docs", &filter, &[], Some(&mut batch))
+                .unwrap();
+            let ids = ids.expect("selective document range");
+            assert_eq!(ids.len(), 12);
+            (ids.iter().copied().collect::<Vec<_>>(), batch)
+        };
+        RETIRE_ON_FETCH.set(Some(provider));
+        POINT_FETCHES.set(0);
+        let (expected, batch) = lookup();
+        let batch = batch.expect("reuse the fresh generation");
+        assert_eq!(POINT_FETCHES.get(), 24);
+        let retained: usize = batch
+            .rows
+            .iter()
+            .map(crate::storage::unified::memory_size::entity_bytes)
+            .sum();
+        assert!(retained > super::RANGE_REUSE_BYTES);
+        assert!(retained <= super::DOCUMENT_RANGE_REUSE_BYTES);
+        assert!(batch
+            .rows
+            .iter()
+            .map(|row| row.id)
+            .eq(expected.iter().copied()));
+        assert_eq!(
+            accounting.used_bytes(MemoryPool::QueryBuffers) - before,
+            512 * 1024
+        );
+        drop(batch);
+        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
+
+        // Leave enough for the scan workspace and IDs but not the optional rows.
+        let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
+        let pressure = runtime
+            .try_reserve_query_buffer((available - 640 * 1024) as usize)
+            .unwrap();
+        let (actual, batch) = lookup();
+        assert_eq!(actual, expected);
+        assert!(batch.is_none());
+        drop(pressure);
+        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
     }
 
     /// Bounds no key lies between answer no rows; they used to panic in the
