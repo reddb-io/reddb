@@ -3207,6 +3207,175 @@ mod receipt_tests {
         (applied_lsn, decoded)
     }
 
+    fn document_values(last: &str) -> String {
+        let values = (1..100)
+            .map(|i| format!(r#"({{"doc_id":{i},"score":{}}})"#, i * 10))
+            .chain(std::iter::once(last.to_owned()))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("INSERT INTO docs DOCUMENT VALUES {values}")
+    }
+
+    fn assert_documents(rt: &RedDBRuntime, last_id: i64) {
+        let result = rt
+            .execute_query("SELECT doc_id, score FROM docs ORDER BY doc_id")
+            .unwrap();
+        let number = |value: Option<&reddb_types::Value>| match value {
+            Some(reddb_types::Value::Integer(n)) => *n,
+            Some(reddb_types::Value::UnsignedInteger(n)) => *n as i64,
+            other => panic!("unexpected document field {other:?}"),
+        };
+        let actual: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| (number(row.get("doc_id")), number(row.get("score"))))
+            .collect();
+        let expected: Vec<_> = (0..=last_id).map(|i| (i, i * 10)).collect();
+        assert_eq!(actual, expected);
+    }
+
+    // Both stores start with the same document contract. Replicate the seed
+    // and all subsequent mutations through the durable logical WAL and applier.
+    fn seed_documents(primary: &RedDBRuntime, replica: &RedDBRuntime, unique: bool) -> u64 {
+        for rt in [primary, replica] {
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .unwrap();
+            rt.execute_query("CREATE COLLECTION docs KIND document")
+                .unwrap();
+            if unique {
+                rt.execute_query("CREATE UNIQUE INDEX doc_score ON docs (score) USING BTREE")
+                    .unwrap();
+            }
+        }
+        let before = primary.primary_replication().unwrap().current_logical_lsn();
+        primary
+            .execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":0,"score":0})"#)
+            .unwrap();
+        let (cursor, records) = b91_apply_spool_to_replica(primary, replica, before);
+        assert_eq!(records.len(), 1);
+        assert_documents(primary, 0);
+        assert_documents(replica, 0);
+        cursor
+    }
+
+    fn assert_last_document_rejected(last: &str, expected_error: &str, unique: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+        let cursor;
+        {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+            cursor = seed_documents(&primary, &replica, unique);
+            let err = primary.execute_query(&document_values(last)).unwrap_err();
+            assert!(err.to_string().contains(expected_error), "{err}");
+            assert!(primary.current_xid().is_none());
+            let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            assert_eq!(end, cursor);
+            assert!(records.is_empty());
+            assert_eq!(
+                primary.primary_replication().unwrap().current_logical_lsn(),
+                cursor
+            );
+            assert_documents(&primary, 0);
+            assert_documents(&replica, 0);
+        }
+        let primary = b91_open_primary(&primary_path);
+        let replica = b91_open_replica(&replica_path);
+        assert_eq!(
+            primary.primary_replication().unwrap().current_logical_lsn(),
+            cursor
+        );
+        let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+        assert_eq!(end, cursor);
+        assert!(records.is_empty());
+        assert_documents(&primary, 0);
+        assert_documents(&replica, 0);
+    }
+
+    #[test]
+    fn b150_last_document_reserved_field_does_not_replicate_prefix() {
+        assert_last_document_rejected(
+            r#"({"doc_id":100,"rid":99})"#,
+            "reserved system field",
+            false,
+        );
+    }
+
+    #[test]
+    fn b150_last_document_unique_conflict_does_not_replicate_prefix() {
+        assert_last_document_rejected(
+            r#"({"doc_id":100,"score":0})"#,
+            "duplicate key violates unique index",
+            true,
+        );
+    }
+
+    #[test]
+    fn b150_documents_share_one_sync_and_one_replication_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+        let cursor;
+        {
+            let primary = b91_open_primary(&primary_path);
+            let replica = b91_open_replica(&replica_path);
+            cursor = seed_documents(&primary, &replica, false);
+            let store = primary.db().store();
+            let syncs = store.wal_fsync_count();
+            let result = primary
+                .execute_query(&document_values(r#"({"doc_id":100,"score":1000})"#))
+                .unwrap();
+            assert_eq!(result.affected_rows, 100);
+            assert_eq!(store.wal_fsync_count() - syncs, 1);
+            assert_eq!(
+                primary.primary_replication().unwrap().current_logical_lsn(),
+                cursor + 1
+            );
+            let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+            assert_eq!(end, cursor + 1);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].operation, ChangeOperation::Transaction);
+            assert_eq!(records[0].refresh_records.as_ref().unwrap().len(), 100);
+            assert_documents(&primary, 100);
+            assert_documents(&replica, 100);
+        }
+        let primary = b91_open_primary(&primary_path);
+        let replica = b91_open_replica(&replica_path);
+        assert_eq!(
+            primary.primary_replication().unwrap().current_logical_lsn(),
+            cursor + 1
+        );
+        assert_documents(&primary, 100);
+        assert_documents(&replica, 100);
+    }
+
+    #[test]
+    fn b150_bare_documents_respect_explicit_transaction_and_autocommit() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = b91_open_primary(&dir.path().join("primary.rdb"));
+        let replica = b91_open_replica(&dir.path().join("replica.rdb"));
+        let cursor = seed_documents(&primary, &replica, false);
+        let sql = r#"INSERT INTO docs VALUES ({"doc_id":1,"score":10}),({"doc_id":2,"score":20})"#;
+        primary.execute_query("BEGIN").unwrap();
+        let xid = primary.current_xid().unwrap();
+        primary.execute_query(sql).unwrap();
+        assert_eq!(primary.current_xid(), Some(xid));
+        assert_eq!(
+            primary.primary_replication().unwrap().current_logical_lsn(),
+            cursor
+        );
+        primary.execute_query("ROLLBACK").unwrap();
+        assert_documents(&primary, 0);
+        primary.execute_query(sql).unwrap();
+        let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+        assert_eq!(end, cursor + 1);
+        assert_eq!(records.len(), 1);
+        assert_documents(&primary, 2);
+        assert_documents(&replica, 2);
+    }
+
     fn b91_assert_kv_state_parity(
         rt: &RedDBRuntime,
         collection: &str,
