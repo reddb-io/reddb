@@ -15,6 +15,8 @@ audit:
 	cargo audit --deny warnings --file drivers/python/Cargo.lock
 	cargo audit --deny warnings --file drivers/node/Cargo.lock
 	cargo audit --deny warnings --file fuzz/Cargo.lock
+	cargo audit --deny warnings --file scripts/primitive_compat/Cargo.lock
+	cargo audit --deny warnings --file crates/reddb-mcu/firmware/nano-esp32/Cargo.lock
 
 coverage-crypto coverage-types:
 	cargo llvm-cov -p reddb-io-$(@:coverage-%=%) --summary-only --fail-under-lines 90
