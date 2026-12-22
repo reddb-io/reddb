@@ -2,8 +2,11 @@ use crate::server::route_catalog::{
     ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
     RouteMethod, RouteRegistry, RouteRequest, RouteStability,
 };
-use crate::server::routes::common::{PUBLIC_ADMIN_SURFACES, STANDARD_MIDDLEWARE};
+use crate::server::routes::common::{
+    collection_access_deny, PUBLIC_ADMIN_SURFACES, STANDARD_MIDDLEWARE,
+};
 use crate::server::*;
+use reddb_rql::ast::PolicyAction;
 
 const COLLECTIONS_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public];
 
@@ -421,6 +424,9 @@ fn collections_scan(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Http
 
 fn collections_chain_tip(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Select, collection) {
+        return Some(deny);
+    }
     Some(server.local_collection_read(collection, || handle_chain_tip(&server.runtime, collection)))
 }
 
@@ -487,6 +493,9 @@ fn collections_clear_integrity_flag(
 
 fn collections_trees_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
+    if let Some(deny) = server.check_collection_http_policy(req.headers, "create", collection) {
+        return Some(deny);
+    }
     Some(server.handle_create_tree(collection, req.body.to_vec()))
 }
 
@@ -496,12 +505,18 @@ fn collections_trees_nodes_insert(
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let tree = req.matched.params.get("tree")?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Insert, collection) {
+        return Some(deny);
+    }
     Some(server.handle_tree_insert_node(collection, tree, req.body.to_vec()))
 }
 
 fn collections_trees_move(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let tree = req.matched.params.get("tree")?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Update, collection) {
+        return Some(deny);
+    }
     Some(server.handle_tree_move(collection, tree, req.body.to_vec()))
 }
 
@@ -511,6 +526,9 @@ fn collections_trees_validate(
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let tree = req.matched.params.get("tree")?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Select, collection) {
+        return Some(deny);
+    }
     Some(server.handle_tree_validate(collection, tree))
 }
 
@@ -520,6 +538,9 @@ fn collections_trees_rebalance(
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let tree = req.matched.params.get("tree")?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Update, collection) {
+        return Some(deny);
+    }
     Some(server.handle_tree_rebalance(collection, tree, req.body.to_vec()))
 }
 
@@ -530,12 +551,18 @@ fn collections_trees_nodes_delete(
     let collection = req.matched.params.get("collection")?;
     let tree = req.matched.params.get("tree")?;
     let node = req.matched.params.get("node")?.parse::<u64>().ok()?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Delete, collection) {
+        return Some(deny);
+    }
     Some(server.handle_tree_delete_node(collection, tree, node))
 }
 
 fn collections_trees_drop(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let tree = req.matched.params.get("tree")?;
+    if let Some(deny) = server.check_collection_http_policy(req.headers, "drop", collection) {
+        return Some(deny);
+    }
     Some(server.handle_drop_tree(collection, tree))
 }
 

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::id::{LogId, LogIdGenerator};
+use crate::runtime::execution_context::entity_visible_under_current_snapshot;
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use crate::storage::unified::store::{StoreError, UnifiedStore};
 use reddb_types::Value;
@@ -212,10 +213,18 @@ impl LogCollection {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
+        // `limit` comes from the request, so it must not size an allocation:
+        // the heap grows to at most the number of matching entries.
+        if limit == 0 {
+            return Vec::new();
+        }
         let mut heap: BinaryHeap<Reverse<(u64, crate::storage::unified::entity::EntityId)>> =
-            BinaryHeap::with_capacity(limit + 1);
+            BinaryHeap::new();
 
         manager.for_each_entity(|entity| {
+            if !entity_visible_under_current_snapshot(entity) {
+                return true;
+            }
             if let Some(row) = entity.data.as_row() {
                 let id_val = row
                     .get_field("id")
@@ -275,6 +284,9 @@ impl LogCollection {
 
         let mut entries = Vec::new();
         manager.for_each_entity(|entity| {
+            if !entity_visible_under_current_snapshot(entity) {
+                return true;
+            }
             if let Some(row) = entity.data.as_row() {
                 let id_val = row
                     .get_field("id")

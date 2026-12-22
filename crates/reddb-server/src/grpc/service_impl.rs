@@ -1,3 +1,19 @@
+/// Status for an endpoint that authorizes a named collection itself: a refusal
+/// is reported as such instead of as an internal error.
+fn collection_access_status(error: crate::RedDBError) -> Status {
+    match error {
+        crate::RedDBError::NotFound(message) => Status::not_found(message),
+        crate::RedDBError::Query(message)
+            if message.starts_with("permission denied")
+                || message.starts_with("principal=`")
+                || message.contains("denied by IAM policy") =>
+        {
+            Status::permission_denied(message)
+        }
+        other => to_status(other),
+    }
+}
+
 /// Translate a shared `BatchOutcome` (HTTP-shaped JSON envelope) into
 /// the typed gRPC reply or a `Status` with the row-pinpoint metadata
 /// the brief asks for (`x-row-index`, `x-batch-error-code`). Used by
@@ -1867,6 +1883,9 @@ impl RedDb for GrpcRuntime {
         if request.name.trim().is_empty() {
             return Err(Status::invalid_argument("index name cannot be empty"));
         }
+        self.runtime
+            .authorize_named_index_maintenance(request.name.trim())
+            .map_err(collection_access_status)?;
         let index = self
             .admin_use_cases()
             .set_index_enabled(request.name.trim(), request.enabled)
@@ -1884,6 +1903,9 @@ impl RedDb for GrpcRuntime {
         if request.name.trim().is_empty() {
             return Err(Status::invalid_argument("index name cannot be empty"));
         }
+        self.runtime
+            .authorize_named_index_maintenance(request.name.trim())
+            .map_err(collection_access_status)?;
         let index = self
             .admin_use_cases()
             .mark_index_building(request.name.trim())
@@ -1901,6 +1923,9 @@ impl RedDb for GrpcRuntime {
         if request.name.trim().is_empty() {
             return Err(Status::invalid_argument("index name cannot be empty"));
         }
+        self.runtime
+            .authorize_named_index_maintenance(request.name.trim())
+            .map_err(collection_access_status)?;
         let index = self
             .admin_use_cases()
             .mark_index_ready(request.name.trim())
@@ -1918,6 +1943,9 @@ impl RedDb for GrpcRuntime {
         if request.name.trim().is_empty() {
             return Err(Status::invalid_argument("index name cannot be empty"));
         }
+        self.runtime
+            .authorize_named_index_maintenance(request.name.trim())
+            .map_err(collection_access_status)?;
         let index = self
             .admin_use_cases()
             .fail_index(request.name.trim())
@@ -1935,6 +1963,9 @@ impl RedDb for GrpcRuntime {
         if request.name.trim().is_empty() {
             return Err(Status::invalid_argument("index name cannot be empty"));
         }
+        self.runtime
+            .authorize_named_index_maintenance(request.name.trim())
+            .map_err(collection_access_status)?;
         let index = self
             .admin_use_cases()
             .mark_index_stale(request.name.trim())
@@ -1952,6 +1983,9 @@ impl RedDb for GrpcRuntime {
         if request.name.trim().is_empty() {
             return Err(Status::invalid_argument("index name cannot be empty"));
         }
+        self.runtime
+            .authorize_named_index_maintenance(request.name.trim())
+            .map_err(collection_access_status)?;
         let index = self
             .admin_use_cases()
             .warmup_index(request.name.trim())
@@ -1966,6 +2000,9 @@ impl RedDb for GrpcRuntime {
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
+        self.runtime
+            .authorize_index_maintenance(none_if_empty(&request.collection))
+            .map_err(collection_access_status)?;
         let indexes = self
             .admin_use_cases()
             .rebuild_indexes(none_if_empty(&request.collection))
@@ -4708,19 +4745,8 @@ impl RedDb for GrpcRuntime {
                 .map_err(entity_error_to_status)?;
 
         self.runtime
-            .db()
-            .store()
-            .create_collection(&name)
-            .map_err(|e| crate::grpc::control_support::internal_status(format!("{e:?}")))?;
-        if let Some(default_ttl_ms) = default_ttl_ms {
-            self.runtime
-                .db()
-                .set_collection_default_ttl_ms(&name, default_ttl_ms);
-        }
-        self.runtime
-            .db()
-            .persist_metadata()
-            .map_err(|err| crate::grpc::control_support::internal_status(&err))?;
+            .create_untyped_collection(&name, default_ttl_ms)
+            .map_err(collection_access_status)?;
 
         let mut map = Map::new();
         map.insert("ok".into(), JsonValue::Bool(true));
@@ -4748,16 +4774,13 @@ impl RedDb for GrpcRuntime {
         let name = json_string_field(&payload, "name")
             .ok_or_else(|| Status::invalid_argument("missing field: name"))?;
 
-        self.runtime
-            .db()
-            .store()
-            .drop_collection(&name)
-            .map_err(|e| crate::grpc::control_support::internal_status(format!("{e:?}")))?;
-        self.runtime.db().clear_collection_default_ttl_ms(&name);
-        self.runtime
-            .db()
-            .persist_metadata()
-            .map_err(|err| crate::grpc::control_support::internal_status(&err))?;
+        let runtime = self.runtime.clone();
+        let target = name.clone();
+        grpc_spawn_blocking(&self.runtime, move || {
+            runtime.drop_named_collection(&target)
+        })
+        .await?
+        .map_err(collection_access_status)?;
 
         Ok(Response::new(OperationReply {
             ok: true,
@@ -4770,6 +4793,9 @@ impl RedDb for GrpcRuntime {
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let collection = &request.into_inner().collection;
+        self.runtime
+            .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+            .map_err(collection_access_status)?;
         let store = self.runtime.db().store();
 
         let manager = store
@@ -5563,5 +5589,149 @@ mod tests {
 
         assert!(auth_store.get_user(Some("acme"), "minted").is_some());
         assert!(auth_store.get_user(None, "minted").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn b146_grpc_collection_lifecycle_enforces_the_callers_privileges() {
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::UserId;
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("b146.rdb")))
+                .expect("runtime");
+        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        for (id, statement) in [
+            (
+                "b146_allow",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+            ),
+            (
+                "b146_deny",
+                r#"{"effect":"deny","actions":["*"],"resources":["collection:b146_*"]}"#,
+            ),
+        ] {
+            let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statement}]}}"#);
+            auth_store
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+        }
+        for (user, role, policies) in [
+            ("denied", Role::Admin, &["b146_allow", "b146_deny"][..]),
+            ("writer", Role::Write, &["b146_allow"][..]),
+        ] {
+            auth_store.create_user(user, "p", role).expect("user");
+            for policy in policies {
+                auth_store
+                    .attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
+                    .expect("attach policy");
+            }
+        }
+        auth_store
+            .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth_store));
+        runtime
+            .db()
+            .store()
+            .create_collection("b146_g")
+            .expect("collection");
+        let grpc = GrpcRuntime {
+            runtime: runtime.clone(),
+            auth_store,
+            prepared_registry: Arc::new(PreparedRegistry::new()),
+            oauth_validator: None,
+        };
+
+        // Poll under the caller's identity, as the dispatch layer does.
+        async fn run_as<T>(
+            id: UserId,
+            role: Role,
+            call: impl std::future::Future<Output = Result<Response<T>, Status>>,
+        ) -> tonic::Code {
+            let bundle = crate::runtime::execution_context::SnapshotBundle {
+                anonymous: false,
+                snapshot: None,
+                auth: Some((id.username.clone(), role)),
+                tenant: id.tenant.clone(),
+                auth_principal: Some(id),
+            };
+            let mut call = Box::pin(call);
+            std::future::poll_fn(move |cx| {
+                crate::runtime::execution_context::with_snapshot_bundle(&bundle, || {
+                    call.as_mut().poll(cx)
+                })
+            })
+            .await
+            .map_or_else(
+                |status| {
+                    eprintln!("{status}");
+                    status.code()
+                },
+                |_| tonic::Code::Ok,
+            )
+        }
+        let json = |body: &str| {
+            Request::new(JsonPayloadRequest {
+                payload_json: body.to_string(),
+            })
+        };
+        let named = || {
+            Request::new(CollectionRequest {
+                collection: "b146_g".to_string(),
+                ..Default::default()
+            })
+        };
+
+        for (id, role) in [
+            (UserId::platform("denied"), Role::Admin),
+            (UserId::platform("nopolicy"), Role::Write),
+            (UserId::scoped("acme", "writer"), Role::Write),
+            (UserId::platform("reader"), Role::Read),
+        ] {
+            let codes = [
+                run_as(
+                    id.clone(),
+                    role,
+                    grpc.create_collection(json(r#"{"name":"b146_new"}"#)),
+                )
+                .await,
+                run_as(
+                    id.clone(),
+                    role,
+                    grpc.drop_collection(json(r#"{"name":"b146_g"}"#)),
+                )
+                .await,
+                run_as(id.clone(), role, grpc.describe_collection(named())).await,
+                run_as(id.clone(), role, grpc.rebuild_indexes(named())).await,
+            ];
+            assert_eq!(codes, [tonic::Code::PermissionDenied; 4], "{id}");
+        }
+        assert!(runtime.db().store().get_collection("b146_g").is_some());
+        assert!(runtime.db().store().get_collection("b146_new").is_none());
+
+        let writer = || UserId::platform("writer");
+        for code in [
+            run_as(writer(), Role::Write, grpc.describe_collection(named())).await,
+            run_as(writer(), Role::Write, grpc.rebuild_indexes(named())).await,
+            run_as(
+                writer(),
+                Role::Write,
+                grpc.create_collection(json(r#"{"name":"b146_new"}"#)),
+            )
+            .await,
+            run_as(
+                writer(),
+                Role::Write,
+                grpc.drop_collection(json(r#"{"name":"b146_g"}"#)),
+            )
+            .await,
+        ] {
+            assert_eq!(code, tonic::Code::Ok);
+        }
+        assert!(runtime.db().store().get_collection("b146_g").is_none());
     }
 }

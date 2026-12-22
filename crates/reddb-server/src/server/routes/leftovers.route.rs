@@ -19,8 +19,11 @@ use crate::server::route_catalog::{
     RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteMethod, RouteRegistry,
     RouteRequest, RouteStability,
 };
-use crate::server::routes::common::{PUBLIC_SURFACES, STANDARD_MIDDLEWARE};
+use crate::server::routes::common::{
+    collection_access_deny, raw_collection_access_deny, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
+};
 use crate::server::*;
+use reddb_rql::ast::PolicyAction;
 
 const LEFTOVERS_USER: RouteGroupDefaults = RouteGroupDefaults {
     family: "leftovers",
@@ -173,19 +176,33 @@ fn kv_dynamic_kvs(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRe
 fn logs_dynamic(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let name = req.matched.params.get("name")?;
     let action = req.matched.params.get("action")?;
-    Some(match (req.method, action.as_str()) {
-        ("POST", "append") => {
+    let policy_action = match (req.method, action.as_str()) {
+        ("POST", "append") => PolicyAction::Insert,
+        ("GET", "query") => PolicyAction::Select,
+        ("POST", "retention") => PolicyAction::Delete,
+        _ => {
+            return Some(json_error(405, "method not allowed for log endpoint"));
+        }
+    };
+    if let Some(deny) = raw_collection_access_deny(server, req, policy_action, name) {
+        return Some(deny);
+    }
+    Some(match policy_action {
+        PolicyAction::Insert => {
             handlers_log::handle_log_append(&server.runtime, name, req.body.to_vec())
         }
-        ("GET", "query") => handlers_log::handle_log_query(&server.runtime, name, req.query),
-        ("POST", "retention") => handlers_log::handle_log_retention(&server.runtime, name),
-        _ => json_error(405, "method not allowed for log endpoint"),
+        PolicyAction::Select => handlers_log::handle_log_query(&server.runtime, name, req.query),
+        _ => handlers_log::handle_log_retention(&server.runtime, name),
     })
 }
 
 fn indexes_action(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let name = req.matched.params.get("name")?;
     let action = req.matched.params.get("action")?;
+    if let Err(error) = server.runtime.authorize_named_index_maintenance(name) {
+        let (status, message) = crate::server::transport::map_runtime_error(&error);
+        return Some(json_error(status, message));
+    }
     server.handle_index_action_route(req.method, name, action)
 }
 
@@ -213,6 +230,9 @@ fn physical_native_vector_artifacts_by_collection(
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Select, collection) {
+        return Some(deny);
+    }
     Some(
         match server
             .native_use_cases()
@@ -236,6 +256,9 @@ fn physical_native_vector_artifacts_by_collection_warmup(
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
+    if let Some(deny) = collection_access_deny(server, req, PolicyAction::Select, collection) {
+        return Some(deny);
+    }
     Some(
         match server
             .native_use_cases()

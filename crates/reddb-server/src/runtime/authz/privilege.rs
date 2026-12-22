@@ -1447,11 +1447,22 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::TreeCommand(cmd) => {
-                return if matches!(cmd, TreeCommand::Validate { .. }) {
-                    Ok(())
-                } else {
-                    require_role_tier(&username, role, crate::auth::Role::Write, "tree command")
+                use reddb_rql::ast::PolicyAction;
+                let (action, collection) = match cmd {
+                    TreeCommand::Insert { collection, .. } => (PolicyAction::Insert, collection),
+                    TreeCommand::Move { collection, .. }
+                    | TreeCommand::Rebalance { collection, .. } => {
+                        (PolicyAction::Update, collection)
+                    }
+                    TreeCommand::Delete { collection, .. } => (PolicyAction::Delete, collection),
+                    TreeCommand::Validate { collection, .. } => (PolicyAction::Select, collection),
                 };
+                return self
+                    .check_collection_privilege(action, collection)
+                    .map_err(|error| match error {
+                        RedDBError::Query(message) => message,
+                        other => other.to_string(),
+                    });
             }
             QueryExpr::ProbabilisticCommand(cmd) => {
                 let read_only = matches!(

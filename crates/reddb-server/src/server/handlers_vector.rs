@@ -1,8 +1,14 @@
 use super::transport::{json_response, HttpResponse};
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
+use crate::runtime::execution_context::{
+    entity_visible_under_current_snapshot, CurrentSnapshotGuard,
+};
+use crate::runtime::masking::{mask_entity_owned, ActiveMaskingGuard};
+use crate::runtime::rls_injection::entity_passes_rls_action;
 use crate::runtime::RedDBRuntime;
 use crate::storage::engine::clustering;
 use crate::storage::unified::{MetadataValue, RefType};
+use reddb_rql::ast::PolicyAction;
 use reddb_types::Value;
 
 struct ClusterVectorItem {
@@ -24,17 +30,43 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     let field = str_field(obj, "field").unwrap_or_else(|| "embedding".to_string());
     let algorithm = str_field(obj, "algorithm").unwrap_or_else(|| "kmeans".to_string());
 
-    // Collect vectors from the collection
+    // Read as the caller: collection privilege, row policies, masking and
+    // snapshot visibility all apply before a vector is used or returned.
+    if let Err(error) = runtime.check_collection_privilege(PolicyAction::Select, &collection) {
+        return json_response(403, err(&error.to_string()));
+    }
+    let _masking = ActiveMaskingGuard::enter(runtime);
+    let (snapshot, _retention) = match runtime.native_read_snapshot() {
+        Ok(read) => read,
+        Err(error) => return json_response(500, err(&error.to_string())),
+    };
+    let _snapshot = CurrentSnapshotGuard::install(snapshot.clone());
+
     let store = runtime.db().store();
     let manager = match store.get_collection(&collection) {
         Some(m) => m,
         None => return json_response(404, err(&format!("collection '{}' not found", collection))),
     };
 
+    let schema = manager.column_schema();
+    let masked = crate::runtime::masking::active_plan_for_table(&collection).is_some();
     let mut vectors: Vec<ClusterVectorItem> = Vec::new();
     let mut collect_entity =
         |entity: &crate::storage::UnifiedEntity,
          preloaded_metadata: Option<Option<&crate::storage::Metadata>>| {
+            if !entity_visible_under_current_snapshot(entity)
+                || !entity_passes_rls_action(runtime, &collection, PolicyAction::Select, entity)
+            {
+                return;
+            }
+            let masked_entity = masked.then(|| {
+                mask_entity_owned(
+                    &collection,
+                    entity.clone(),
+                    schema.as_deref().map(Vec::as_slice),
+                )
+            });
+            let entity = masked_entity.as_ref().unwrap_or(entity);
             let linked_row_from_refs = entity
                 .cross_refs()
                 .iter()
@@ -117,16 +149,13 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
 
     let cold_cursor = {
         let _publication = store.vault_publication_lock.lock();
-        manager.try_paged_entity_cursor(None)
+        manager.try_paged_entity_cursor(Some(snapshot.clone()))
     };
     match cold_cursor {
         Ok(Some(cursor)) => {
             for record in cursor {
                 match record {
                     Ok((entity, metadata)) => {
-                        if entity.xmax != 0 {
-                            continue;
-                        }
                         collect_entity(&entity, Some(metadata.as_ref()));
                     }
                     Err(error) => {

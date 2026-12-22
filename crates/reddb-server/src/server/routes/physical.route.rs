@@ -726,6 +726,14 @@ fn physical_collections_indexes(
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
+    if let Some(deny) = crate::server::routes::common::collection_access_deny(
+        server,
+        req,
+        reddb_rql::ast::PolicyAction::Select,
+        collection,
+    ) {
+        return Some(deny);
+    }
     Some(json_response(
         200,
         crate::presentation::admin_json::indexes_json(
