@@ -556,6 +556,8 @@ for labelled groups and native Buttons or DropdownMenu for panel actions.
 
 `backHref` and `ondismiss` are opt-in. Supplying `toolbar` replaces the complete
 contextual row, so custom actions never duplicate built-in Back or Close controls.
+In a SidebarPanel, SidebarNavigation takes the panel's ground; on its own it draws
+the sunken one. It never casts a shadow.
 SidebarNavigation also accepts a toolbar for a simpler destination-only panel.
 The `/kit/sidebar-panel` specimen exercises both forms and a rich grouped list.
 

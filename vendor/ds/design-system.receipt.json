@@ -1,6 +1,6 @@
 {
-  "version": "v2026.12.83",
-  "revision": "b1e8ed88abe494529315f311400ebbdad80bd128",
+  "version": "v2026.12.84",
+  "revision": "69be780ac545e0cdd84a0cba27d355eb65d42cb7",
   "distribution": {
     "format": "source",
     "minify": false,
@@ -16,7 +16,7 @@
   ],
   "layers": [],
   "files": {
-    "kits/app/README.md": "9b6a051b248d07e0436573d193547d739aeaf9330fa01790744265bdc497e47e",
+    "kits/app/README.md": "228618c6690a0ba4ed8ab4eca790c1bd70c667a4c63bb2aeff07d66d38d09f9f",
     "kits/app/composition-boundary-ledger.json": "01a6dc9035b1ee62c36a065bcca45d01dec3341f47c87f6011e744f77a987078",
     "kits/app/interaction-allowlist.json": "7d29216392231a4e0950b53d996d4a00b45d6272b2c0a387f45f6df58e362712",
     "kits/app/kit.json": "63edaf308e400305dab1dedf1220307cc9fe0f8dce2dfb7e0e1407933c5a96b8",
@@ -130,7 +130,7 @@
     "kits/app/src/composites/shopping-cart.variants.ts": "f7c9c719881f0e073d070c6dc92f9a34ce40a10d61032b69400e43c9d5e0fb1f",
     "kits/app/src/composites/sidebar-layout.variants.ts": "83e85028b35cd7f2995fa2f78c91040785e7575610f74290e98b2926376d129e",
     "kits/app/src/composites/sidebar-navigation.spec-recipe.ts": "0d22128cc907dc0d98e98f32f7144012527890d13f791f1db8571d6d06716b54",
-    "kits/app/src/composites/sidebar-navigation.variants.ts": "4e6c4b6b3e0d53e4c9a65214ae245ac0a8412df85d39b2c4f69d2d046ee4be10",
+    "kits/app/src/composites/sidebar-navigation.variants.ts": "10b1542c15b7527cd36b834ef8d154a24b6382c29a8eb105775e0042975bdc7e",
     "kits/app/src/composites/sidebar-panel.spec-recipe.ts": "706f1d1d2450f6d45237a69e112106fa2d2de41c4f1e995578713ab4e53433e9",
     "kits/app/src/composites/sidebar-panel.variants.ts": "3d929414c048834b25081e611e6f58a8fb2dd4c9e306626242523761b594b455",
     "kits/app/src/composites/sidebar-rail.spec-recipe.ts": "e0cb5e043b90fa2a9272192eb27b0359535809ed162b8b65bb59d62e43328294",
