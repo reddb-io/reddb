@@ -8069,12 +8069,18 @@ mod tests {
             let action = StoreWalAction::CreateCollection {
                 name: "keys".into(),
             };
-            let payloads = vec![action.encode()];
-            let length = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                .expect("encoded length");
+            let length = |copies: usize| {
+                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&vec![
+                    action.encode();
+                    copies
+                ])
+                .expect("encoded length")
+            };
+            let free = initial.manifest.wal_region_bytes - length(2);
+            let copies = 2 + (free / (length(3) - length(2))) as usize;
             crate::storage::EmbeddedRdbArtifact::append_wal_payloads(
                 &path,
-                &vec![payloads[0].clone(); (initial.manifest.wal_region_bytes / length) as usize],
+                &vec![action.encode(); copies],
             )
             .expect("fill the initial region with valid records");
             store
