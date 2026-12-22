@@ -1,6 +1,6 @@
 # `cargo audit` configuration.
 #
-# Run `make audit` to check all four lockfiles with cargo-audit. Every
+# Run `make audit` to check all six lockfiles with cargo-audit. Every
 # entry below is an advisory we have assessed and accepted, with the reason
 # and the condition that would make us revisit it. Nothing is ignored to make
 # the build quiet.
@@ -31,4 +31,29 @@ ignore = [
     # has moved into `rustls-pki-types`. Revisit when our rustls dependency
     # drops it.
     "RUSTSEC-2025-0134",
+
+    # RUSTSEC-2026-0574 to -0582 — unsound APIs in `heapless` 0.8, fixed in
+    # 0.9.4. It arrives only through `rstar` 0.12 (via `geo`/`h3o`), which uses
+    # one fixed-size `BinaryHeap` in nearest-neighbor search. Eight advisories
+    # cover types `rstar` never touches (sorted lists, deques, index maps, spsc
+    # queues, pools). The ninth (-0577) needs an element whose `Drop` panics;
+    # the heap holds R-tree node references. Revisit when `geo` accepts an
+    # `rstar` built on `heapless` 0.9.4 or later.
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+
+    # RUSTSEC-2026-0542, RUSTSEC-2026-0543 — `humantime` and `chrono` are
+    # unmaintained (not vulnerabilities). In the main workspace they are
+    # optional dependencies recorded in the lockfile but absent from every
+    # compiled graph; the ESP32 firmware lockfile also records `chrono`.
+    # Revisit if either gains a vulnerability or enters a shipped build.
+    "RUSTSEC-2026-0542",
+    "RUSTSEC-2026-0543",
 ]
