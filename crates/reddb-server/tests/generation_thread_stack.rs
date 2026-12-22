@@ -65,6 +65,8 @@ fn publish_and_restore(root: &Path) {
         written += 1;
         std::thread::sleep(Duration::from_millis(5));
     }
+    std::thread::sleep(Duration::from_millis(1500));
+    report_stacks();
     writer.graceful_shutdown(false).expect("shut down");
     drop(archive);
     drop(writer);
@@ -103,7 +105,7 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
             "--nocapture",
         ])
         .env(CHILD, name)
-        .env("RUST_MIN_STACK", DEFAULT_STACK_BYTES.to_string())
+        .env("RUST_MIN_STACK", std::env::var("B226_DEFAULT").unwrap_or(DEFAULT_STACK_BYTES.to_string()))
         .env("RED_LEASE_REQUIRED", "true")
         .env("RED_LEASE_TTL_SECS", "30")
         .env("RED_LEASE_PREFIX", format!("{}/leases/", name.display()))
@@ -112,6 +114,9 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
         .env("RED_SERVERLESS_GENERATION_WAL_BYTES", "65536")
         .output()
         .expect("run the child");
+    for line in String::from_utf8_lossy(&output.stderr).lines().chain(String::from_utf8_lossy(&output.stdout).lines()) {
+        if line.contains("STACK") || line.contains("overflow") { println!("{line}"); }
+    }
     assert!(
         output.status.success(),
         "{}\n{}\n{}",
@@ -119,4 +124,27 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn report_stacks() {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let task = task.unwrap().path();
+        let name = std::fs::read_to_string(task.join("comm")).unwrap_or_default();
+        let call = std::fs::read_to_string(task.join("syscall")).unwrap_or_default();
+        let fields: Vec<&str> = call.split_whitespace().collect();
+        if fields.len() < 3 { println!("STACK {:16} running", name.trim()); continue; }
+        let sp = u64::from_str_radix(fields[fields.len() - 2].trim_start_matches("0x"), 16).unwrap();
+        let (mut inside, mut size) = (false, 0u64);
+        for line in smaps.lines() {
+            if let Some((range, _)) = line.split_once(' ') {
+                if let Some((a, b)) = range.split_once('-') {
+                    if let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) { inside = a <= sp && sp < b; size = b - a; continue; }
+                }
+            }
+            if inside && (line.starts_with("Rss:") || line.starts_with("AnonHugePages:")) {
+                println!("STACK {:16} size {:6} KiB  {}", name.trim(), size / 1024, line);
+            }
+        }
+    }
 }
