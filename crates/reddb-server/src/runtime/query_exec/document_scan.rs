@@ -655,6 +655,83 @@ impl<'a> ResolvedDocValue<'a> {
     }
 }
 
+/// Compare a single string member without building a JSON tree. Accept only
+/// compact, unescaped ASCII objects with string, boolean, null or object values.
+/// Any uncertainty (including a malformed suffix) leaves the normal resolver
+/// in charge. Bounds keep both stack use and duplicate checks small.
+fn compact_json_text_eq(raw: &[u8], key: &str, expected: &str) -> Option<bool> {
+    fn string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let bytes = input.strip_prefix(b"\"")?;
+        for (i, byte) in bytes.iter().copied().enumerate() {
+            match byte {
+                b'"' => {
+                    *input = &bytes[i + 1..];
+                    return Some(&bytes[..i]);
+                }
+                b'\\' | 0..=31 | 127..=255 => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn object<'a>(
+        input: &mut &'a [u8],
+        key: &[u8],
+        depth: u8,
+        found: &mut Option<&'a [u8]>,
+    ) -> Option<()> {
+        if depth >= 6 {
+            return None;
+        }
+        *input = input.strip_prefix(b"{")?;
+        if let Some(rest) = input.strip_prefix(b"}") {
+            *input = rest;
+            return Some(());
+        }
+        let mut keys: [&[u8]; 8] = [&[]; 8];
+        for index in 0..keys.len() {
+            let name = string(input)?;
+            if keys[..index]
+                .iter()
+                .any(|other| name.eq_ignore_ascii_case(other))
+            {
+                return None;
+            }
+            keys[index] = name;
+            *input = input.strip_prefix(b":")?;
+            if depth == 0 && name.eq_ignore_ascii_case(key) {
+                if name != key {
+                    return None;
+                }
+                *found = Some(string(input)?);
+            } else {
+                match input.first()? {
+                    b'"' => {
+                        string(input)?;
+                    }
+                    b'{' => object(input, key, depth + 1, found)?,
+                    b't' => *input = input.strip_prefix(b"true")?,
+                    b'f' => *input = input.strip_prefix(b"false")?,
+                    b'n' => *input = input.strip_prefix(b"null")?,
+                    _ => return None,
+                }
+            }
+            if let Some(rest) = input.strip_prefix(b"}") {
+                *input = rest;
+                return Some(());
+            }
+            *input = input.strip_prefix(b",")?;
+        }
+        None
+    }
+
+    let mut input = raw;
+    let mut found = None;
+    object(&mut input, key.as_bytes(), 0, &mut found)?;
+    input.is_empty().then_some(found? == expected.as_bytes())
+}
+
 #[inline]
 fn resolve_nested_from_borrowed(
     root_val: BorrowedDocValue<'_>,
@@ -987,6 +1064,35 @@ impl DocFilterNode {
                 FilterVerdict::BailSecret => Ok(FilterVerdict::BailSecret),
             },
             Self::Compare { field, op, value } => {
+                if let (
+                    DocFieldSource::NestedPath {
+                        literal_slot,
+                        root_slot,
+                        tail,
+                    },
+                    CompareOp::Eq,
+                    Value::Text(expected),
+                ) = (field, op, value)
+                {
+                    // A literal dotted field always wins over path traversal.
+                    if let ([key], None, Some(off)) = (
+                        tail.as_slice(),
+                        literal_slot.and_then(|slot| offsets[slot]),
+                        offsets[*root_slot],
+                    ) {
+                        if let BorrowedDocValue::Json(bytes) =
+                            decode_borrowed_value_at_offset(doc.body, off)?
+                        {
+                            if let Some(equal) = compact_json_text_eq(bytes, key, expected) {
+                                return Ok(if equal {
+                                    FilterVerdict::True
+                                } else {
+                                    FilterVerdict::False
+                                });
+                            }
+                        }
+                    }
+                }
                 let resolved = resolve_doc_field(field, doc, offsets, table_name)?;
                 compare_resolved_value(&resolved, doc.body, *op, value)
             }
@@ -3366,6 +3472,189 @@ mod tests {
         runtime.invalidate_result_cache();
         runtime.inner.query_cache.write().clear();
         runtime.execute_query(sql).expect(sql).result.records
+    }
+
+    #[test]
+    fn b147c_compact_equality_validates_the_whole_object() {
+        for (raw, expected) in [
+            (r#"{"org":"org_7"}"#, true),
+            (r#"{"other":"org_7","org":"other"}"#, false),
+            (
+                r#"{"flags":{"admin":false,"x":null},"org":"org_7","ok":true}"#,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                compact_json_text_eq(raw.as_bytes(), "org", "org_7"),
+                Some(expected)
+            );
+        }
+        for raw in [
+            r#"{"org":"org_7","org":"other"}"#,
+            r#"{"Org":"org_7"}"#,
+            r#"{"org":"org_7","ORG":"other"}"#,
+            r#"{"org":"org_7","a":true,"A":false}"#,
+            r#"{"org":"org\u005f7"}"#,
+            r#"{"org":"café"}"#,
+            r#"{"org":null}"#,
+            r#"{"org":["org_7"]}"#,
+            r#"{"org":"org_7","tier":4}"#,
+            r#"{"org":"org_7","nested":{"a":{"b":{"c":{"d":{"e":{}}}}}}}"#,
+            r#"{"org":"org_7","x":false,}"#,
+            r#"{"org":"org_7"}trailing"#,
+            r#"{"org":"org_7","x":"unterminated}"#,
+            r#"{"x":{"org":"org_7"}}"#,
+            r#"{"org": "org_7"}"#,
+        ] {
+            assert_eq!(
+                compact_json_text_eq(raw.as_bytes(), "org", "org_7"),
+                None,
+                "{raw}"
+            );
+        }
+    }
+
+    fn insert_scan_fixture(rt: &RedDBRuntime, id: u64, fields: &[(&str, &Value)]) {
+        let mut body = Vec::new();
+        document_body_codec::encode(fields, &mut body).expect("encode document");
+        let mut map = StdHashMap::new();
+        map.insert("body".into(), Value::Json(body));
+        insert_raw_document_entity(rt, "catalog_fixture_rows", id, map);
+    }
+
+    #[test]
+    fn b147c_nested_sql_matches_canonical_select_and_count() {
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .expect("collection");
+        for (i, raw) in [
+            r#"{"org":"org_7","active":true}"#,
+            r#"{"org":"other"}"#,
+            r#"{"org":"org\u005f7"}"#,
+            r#"{"Org":"org_7"}"#,
+            r#"{"org":"org_7","Org":"other"}"#,
+            r#"{"org":"org_7","tier":4}"#,
+            r#"{"org":"café"}"#,
+            r#"{"org":null}"#,
+            r#"{"org":["org_7"]}"#,
+            r#"{"org":"org_7","org":"other"}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert_scan_fixture(
+                &rt,
+                i as u64 + 1,
+                &[
+                    ("doc_id", &Value::Integer(i as i64)),
+                    ("profile", &Value::Json(raw.as_bytes().to_vec())),
+                ],
+            );
+        }
+        rt.checkpoint().expect("page documents");
+        for sql in [
+            "SELECT doc_id FROM catalog_fixture_rows WHERE profile.org = 'org_7' ORDER BY doc_id",
+            "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE profile.org = 'org_7'",
+        ] {
+            let expected = {
+                let _off = ScopedBorrowedDocScanOverride::force(false);
+                query_records(&rt, sql)
+            };
+            let _on = ScopedBorrowedDocScanOverride::force(true);
+            let _ = take_last_borrowed_doc_scan_metrics();
+            let actual = query_records(&rt, sql);
+            assert_records_eq(&actual, &expected, sql);
+            assert_eq!(
+                take_last_borrowed_doc_scan_metrics()
+                    .expect("borrowed scan")
+                    .borrowed_rows,
+                10
+            );
+        }
+    }
+
+    #[test]
+    fn b147a_wide_scores_prune_decodes_and_unknown_scores_use_borrowed_scan() {
+        use crate::storage::doc_bitmap_cache::{
+            try_scan_document_collection_with_bitmap, DocBitmapScanOutcome,
+        };
+        use reddb_engine::storage::scan_metrics::CountScan;
+        let _lock = borrowed_doc_scan_override_lock();
+        let _bmp_lock = doc_bitmap_override_lock();
+        let _btc = ScopedDocBitmapCacheOverride::force(true);
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let (_dir, rt) = make_paged_runtime();
+        rt.execute_query("CREATE DOCUMENT catalog_fixture_rows")
+            .expect("collection");
+        for i in 0..1000i64 {
+            let other = if i < 600 {
+                Value::Float(7.5)
+            } else {
+                Value::Integer(42)
+            };
+            insert_scan_fixture(
+                &rt,
+                i as u64 + 1,
+                &[("score", &Value::Integer(i)), ("other", &other)],
+            );
+        }
+        rt.checkpoint().expect("page documents");
+        let db = rt.db();
+        let manager = db
+            .store()
+            .get_collection("catalog_fixture_rows")
+            .expect("manager");
+        let probe = |name: &str, observed: &mut CountScan| {
+            let filter = Filter::Compare {
+                field: FieldRef::TableColumn {
+                    table: String::new(),
+                    column: name.into(),
+                },
+                op: CompareOp::Lt,
+                value: Value::Integer(10),
+            };
+            try_scan_document_collection_with_bitmap(
+                &db,
+                &manager,
+                "catalog_fixture_rows",
+                "catalog_fixture_rows",
+                &filter,
+                None,
+                usize::MAX,
+                true,
+                true,
+                Some(observed),
+                |_| true,
+            )
+            .expect("probe")
+        };
+        for _ in 0..2 {
+            probe("score", &mut CountScan::default());
+        }
+        let mut counters = CountScan::default();
+        assert_eq!(probe("score", &mut counters), DocBitmapScanOutcome::Handled);
+        // The byte-only mask also decoded every score in 256..1000.
+        assert_eq!(counters.decoded, 10);
+        let sql = "SELECT COUNT(*) AS n FROM catalog_fixture_rows WHERE other < 10";
+        let expected = {
+            let _off = ScopedBorrowedDocScanOverride::force(false);
+            let _bmp_off = ScopedDocBitmapCacheOverride::force(false);
+            query_records(&rt, sql)
+        };
+        for _ in 0..4 {
+            query_records(&rt, sql);
+        }
+        let _ = take_last_borrowed_doc_scan_metrics();
+        assert_records_eq(&query_records(&rt, sql), &expected, sql);
+        assert_eq!(
+            take_last_borrowed_doc_scan_metrics()
+                .expect("dense borrowed fallback")
+                .borrowed_rows,
+            1000
+        );
     }
 
     /// 1. Duplicate keys (`score=10` then `score=90` with `score >= 50`):

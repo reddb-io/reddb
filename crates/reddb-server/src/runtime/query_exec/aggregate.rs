@@ -1348,6 +1348,7 @@ fn aggregate_rows(
                                     snapshot.as_ref(),
                                     usize::MAX,
                                     true,
+                                    !initial_sensitive_query && !table_masked && super::document_scan::borrowed_doc_scan_enabled(),
                                     observed.as_mut(),
                                     &mut visit,
                                 )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled

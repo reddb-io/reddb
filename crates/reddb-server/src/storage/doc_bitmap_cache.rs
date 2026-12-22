@@ -344,9 +344,8 @@ pub(crate) struct FieldBits {
 
 /// 8-bitplane bit-slice over `0..=255` integer values in one 64-row word.
 ///
-/// Values outside `0..=255` or non-integer types leave their `valid` bit clear
-/// so numeric comparisons conservatively retain them as candidates whenever
-/// their `nonnull` bit is set.
+/// For invalid bytes only, plane 7 marks integers known to be at least 256.
+/// Negative and non-integer values carry neither flag. No extra plane is stored.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct NumericPlanes {
     pub valid: u64,
@@ -356,7 +355,13 @@ pub(crate) struct NumericPlanes {
 impl NumericPlanes {
     #[inline]
     pub(crate) fn add(&mut self, value: &Value, bit: u64) {
+        // Each bit is populated once in a zeroed word of an immutable image.
+        // The high plane is free when the value is outside the byte domain.
         let byte = match value {
+            Value::Integer(256..) | Value::BigInt(256..) | Value::UnsignedInteger(256..) => {
+                self.bits[7] |= bit;
+                return;
+            }
             Value::Integer(x) | Value::BigInt(x) => u8::try_from(*x).ok(),
             Value::UnsignedInteger(x) => u8::try_from(*x).ok(),
             _ => None,
@@ -498,6 +503,7 @@ pub struct DocBitmapQuery {
     pub(crate) geo: Vec<Option<usize>>,
     pub(crate) h3: Vec<Option<usize>>,
     pub(crate) expr: BitmapExpr,
+    prefer_borrowed: bool,
 }
 
 impl DocBitmapQuery {
@@ -514,6 +520,7 @@ impl DocBitmapQuery {
             geo: vec![Some(0)],
             h3: vec![None],
             expr: BitmapExpr::GeoWithinRegion { field: 0, region },
+            prefer_borrowed: false,
         })
     }
 
@@ -1041,6 +1048,7 @@ impl DocBitmapQuery {
             geo,
             h3,
             expr,
+            prefer_borrowed: false,
         })
     }
 
@@ -1256,7 +1264,12 @@ impl BitmapExpr {
                         CompareOp::Ge => p.ge(*bound),
                         CompareOp::Ne => unreachable!(),
                     } & w.live;
-                    let uncertain = bits.nonnull & !p.valid & w.live;
+                    let mut uncertain = bits.nonnull & !p.valid & w.live;
+                    // Only eliminate a proven non-match. Keep the negative mask
+                    // conservative so NOT and compound expressions stay sound.
+                    if *op == CompareOp::Lt && *bound <= 256 {
+                        uncertain &= !p.bits[7];
+                    }
                     return MaybeMask {
                         yes: (match_valid | uncertain) & w.live,
                         no: (!match_valid) & w.live,
@@ -1716,7 +1729,7 @@ impl DocBitmapIndex {
         slot_offset: usize,
         plan: &ResolvedQueryPlan,
         query: &DocBitmapQuery,
-    ) -> u64 {
+    ) -> MaybeMask {
         let word_idx = leaf.word_start + slot_offset / 64;
         let width = self.names.len();
         let exact_word =
@@ -1742,7 +1755,7 @@ impl DocBitmapIndex {
             geo_slots: plan.geo_slots,
             h3_slots: plan.h3_slots,
         };
-        query.expr.eval_mask(&ctx).yes
+        query.expr.eval_mask(&ctx)
     }
 
     /// Compute per-leaf candidate word masks and summary counts in one pure
@@ -1759,6 +1772,7 @@ impl DocBitmapIndex {
         let mut leaves = Vec::with_capacity(self.pages.len());
         let mut words = Vec::with_capacity(self.pages.len());
         let mut eligible = 0usize;
+        let mut unknown = 0usize;
         #[cfg(test)]
         let mut empty_leaves = 0usize;
         for (leaf_idx, leaf) in self.pages.iter().enumerate() {
@@ -1766,8 +1780,11 @@ impl DocBitmapIndex {
             let mut count = 0usize;
             for off in (0..leaf.slots).step_by(64) {
                 let m = self.evaluate_word(leaf_idx, leaf, off, &plan, query);
-                count += m.count_ones() as usize;
-                words.push(m);
+                count += m.yes.count_ones() as usize;
+                if query.prefer_borrowed {
+                    unknown += (m.yes & m.no).count_ones() as usize;
+                }
+                words.push(m.yes);
             }
             leaves.push((word_start, count));
             eligible += count;
@@ -1782,6 +1799,7 @@ impl DocBitmapIndex {
             leaves,
             words,
             eligible,
+            unknown,
             #[cfg(test)]
             empty_leaves,
         }
@@ -1794,6 +1812,7 @@ struct CandidatePlan {
     leaves: Vec<(usize, usize)>,
     words: Vec<u64>,
     eligible: usize,
+    unknown: usize,
     #[cfg(test)]
     empty_leaves: usize,
 }
@@ -2376,6 +2395,7 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
     limit_bytes: usize,
     allow_learn: bool,
+    borrowed_fallback: bool,
     mut observed: Option<&mut CountScan>,
     mut visit: impl FnMut(&UnifiedEntity) -> bool,
 ) -> Result<DocBitmapScanOutcome, StoreError> {
@@ -2446,9 +2466,14 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
         }
     }
 
-    let Some(query) = DocBitmapQuery::compile(filter, table_name, table_alias) else {
+    let Some(mut query) = DocBitmapQuery::compile(filter, table_name, table_alias) else {
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     };
+    query.prefer_borrowed = borrowed_fallback
+        && matches!(
+            query.expr,
+            BitmapExpr::CompareInt { .. } | BitmapExpr::BetweenInt { .. }
+        );
     let cache = db.doc_bitmap_cache();
     let outcome = manager.try_with_pinned_backing(|view| {
         try_scan_pinned_document_backing(
@@ -2539,7 +2564,11 @@ pub fn try_scan_pinned_document_backing(
             );
             // Dense-scan / hollow-ring guard: fall back gracefully to stock
             // sequential scan when >= 75% of physical base rows survive.
+            // A numeric probe with at least half the rows unresolved pays for
+            // full record decoding just to recheck them. Let the caller try
+            // its guarded borrowed scan before visiting any rows.
             if candidates.eligible.saturating_mul(4) >= (total_entities as usize).saturating_mul(3)
+                || candidates.unknown.saturating_mul(2) >= total_entities as usize
             {
                 DOC_BITMAP_DENSE_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
                 if query.geo_count() > 0 && geo_envelope_enabled() {
@@ -3301,6 +3330,86 @@ mod tests {
             }
         }
         ids
+    }
+
+    #[test]
+    fn b147a_wide_tag_preserves_mixed_type_and_negated_oracles() {
+        assert_eq!(size_of::<NumericPlanes>(), 9 * size_of::<u64>());
+        let values = [
+            Value::Integer(0),
+            Value::Integer(128),
+            Value::Integer(255),
+            Value::Integer(256),
+            Value::BigInt(i64::MAX),
+            Value::UnsignedInteger(256),
+            Value::UnsignedInteger(u64::MAX),
+            Value::Integer(-1),
+            Value::Float(7.5),
+            Value::text("2"),
+            Value::Boolean(true),
+            Value::Null,
+        ];
+        let docs = (0..131u64)
+            .map(|i| {
+                let mut fields = vec![("rid", Value::Integer(i as i64))];
+                if let Some(score) = values.get(i as usize % (values.len() + 1)) {
+                    fields.push(("score", score.clone()));
+                }
+                (i + 1, fields)
+            })
+            .collect::<Vec<_>>();
+        let (_store, source) = build_sealed_paged_docs(&docs);
+        let overlay = Arc::new(FrozenOverlay::new());
+        let less = |bound| Filter::Compare {
+            field: col("score"),
+            op: CompareOp::Lt,
+            value: Value::Integer(bound),
+        };
+        let seed = DocBitmapQuery::compile(&less(10), "docs", "docs").expect("query");
+        let index = learn_from_frozen_source(
+            &source,
+            &overlay,
+            TEST_VERSION,
+            TEST_LIMIT,
+            docs.len() as u64,
+            &seed,
+            64 * 1024,
+        )
+        .expect("learn numeric planes");
+        assert_eq!(index.level(), 3);
+        for bound in [i64::MIN, -1, 0, 10, 128, 255, 256, 257, i64::MAX] {
+            for filter in [
+                less(bound),
+                Filter::Not(Box::new(less(bound))),
+                Filter::Or(
+                    Box::new(less(bound)),
+                    Box::new(Filter::IsNull(col("score"))),
+                ),
+            ] {
+                let query = DocBitmapQuery::compile(&filter, "docs", "docs").expect("compile");
+                let mut actual = Vec::new();
+                probe_frozen_source(
+                    &source,
+                    &overlay,
+                    &index,
+                    TEST_VERSION,
+                    TEST_LIMIT,
+                    &query,
+                    None,
+                    |entity| {
+                        if eval_filter_oracle(entity, &filter) {
+                            actual.push(entity.id.raw());
+                        }
+                    },
+                )
+                .expect("probe");
+                assert_eq!(
+                    actual,
+                    scan_oracle_ids(&source, &overlay, &filter),
+                    "{filter:?}"
+                );
+            }
+        }
     }
 
     #[test]
