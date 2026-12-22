@@ -24,7 +24,7 @@ red <command> [args] [flags]
 | `tick` | Run maintenance/reclaim tick operations |
 | `service` | Install or inspect a systemd service |
 | `mcp` | Start MCP server for AI agent integration |
-| `auth` | Authentication commands (bootstrap implemented) |
+| `bootstrap` | Create the first administrator in a new vault before starting the server |
 | `admin` | Operator catalog and cache commands |
 | `connect` | Connect to a remote RedDB server (interactive REPL) |
 | `version` | Show version information |
@@ -498,21 +498,37 @@ attachment. For remote databases, use authenticated MCP and its `reddb.ask`
 tool. See [ACP (ASK sessions)](/api/acp.md) for the ASK/MCP/ACP decision guide,
 provider setup, host configuration, and protocol lifecycle.
 
+## red bootstrap
+
+Create the first administrator offline. Start in a private directory with a
+`data` subdirectory, a new database path and a protected `admin-password.txt`
+containing one line. The vault certificate goes to standard output. Use a
+new, owner-only destination for it and keep a separate secure copy.
+Never redirect another bootstrap into an existing certificate file.
+
+```bash
+red bootstrap --path ./data/reddb.rdb --vault --username admin \
+  --password-stdin < admin-password.txt > vault.cert
+```
+
+Start the server with the same database file and certificate. This example
+uses a loopback listener and requires authentication.
+
+```bash
+REDDB_CERTIFICATE_FILE=./vault.cert red server --http --bind 127.0.0.1:5000 \
+  --path ./data/reddb.rdb --vault --require-auth
+```
+
+[Log in as admin](../security/tokens.md#login) and check the identity
+before creating other users. See [vault startup](../security/vault.md)
+for certificate storage and unsealing.
+
 ## red auth
 
-Manage authentication.
-
-```bash
-red auth <subcommand>
-```
-
-Implemented today:
-
-```bash
-red auth bootstrap --password s3cret!
-```
-
-`create-user`, `list-users`, and `login` are listed in help output but are not wired in the current CLI command dispatcher.
+`red auth` displays command help. A zero exit status or `"ok": true` in
+JSON output can describe that help even when no account was created.
+Use [red bootstrap](#red-bootstrap) for first use, [account management](../security/rbac.md)
+for users, and [HTTP authentication](../security/tokens.md) for sessions and keys.
 
 ## red admin
 

@@ -38,10 +38,6 @@ Production-style first boot can use all three explicitly, or use
 `--bootstrap-preset production` / `REDDB_BOOTSTRAP_PRESET=production`
 which enables them unless `--no-auth` is set.
 
-```bash
-red server --http --path ./data/reddb.rdb --vault --bind 0.0.0.0:5000
-```
-
 The first-boot presets are `simple` (default, creates nothing), `production`
 (one policy-governed admin with an allow-all policy), `cloud` (a head admin
 plus a customer admin), and `regulated` (no admin; installs audit/evidence
@@ -52,15 +48,10 @@ per-preset behavior and credential flags.
 
 ## Bootstrap
 
-When no users exist, bootstrap the first admin:
-
-```bash
-curl -X POST http://127.0.0.1:5000/auth/bootstrap \
-  -H 'content-type: application/json' \
-  -d '{"username": "admin", "password": "changeme"}'
-```
-
-This returns the admin user and an initial API key.
+On a new database, [create the first administrator](../api/cli.md#red-bootstrap)
+before starting the server. Save the vault certificate and supply it when
+opening the same file. [Log in](tokens.md#login) and verify the returned
+identity before provisioning application accounts.
 
 ## Authorization model
 
@@ -97,8 +88,8 @@ policies for any production deployment.
 
 | Method | Header | Persistence |
 |:-------|:-------|:------------|
-| API Key | `Authorization: Bearer <key>` | Persistent until revoked |
-| Session Token | `Authorization: Bearer <token>` | Expires after session |
+| API Key | `Authorization: Bearer <key>` | Optional expiration (`expires_in_secs`) |
+| Session Token | `Authorization: Bearer <token>` | Valid until `expires_at` or earlier invalidation |
 | Client Certificate (mTLS) | TLS handshake | Per-connection |
 | OAuth / OIDC JWT | `Authorization: Bearer <jwt>` | Token lifetime |
 | SCRAM-SHA-256 | RedWire handshake / PG SASL | Per-connection |
@@ -148,12 +139,13 @@ validator path is used by HTTP, gRPC, and the RedWire handshake.
 
 ### SCRAM-SHA-256
 
-Stored credentials live in the user vault as
-`SCRAM-SHA-256$<iter>:<salt>:<stored-key>:<server-key>`. The same
-state machine drives the PG-wire SASL flow and the
-`AuthStart`/`AuthChallenge`/`AuthResponse` frames in RedWire.
-Provision with `red auth set-scram <user>`. Spec: RFC 5802. Details:
-[`tokens.md`](tokens.md#scram-sha-256).
+Creating a password user also creates the SCRAM verifier. Changing or
+resetting that password replaces it. Use the same password for SCRAM
+on RedWire or a PostgreSQL listener configured for SCRAM. A verifier
+does not enable SCRAM on the listener by itself.
+
+See [password rotation](../operations/secrets.md#change-a-password) and
+[SCRAM connections](tokens.md#scram-sha-256).
 
 ### HMAC-signed requests
 
@@ -185,7 +177,7 @@ Per-row authorization on top of authentication:
 - **Row-Level Security**: Per-row predicates via CREATE POLICY
 - **Multi-Tenancy**: Declarative `TENANT BY` + session tenant handle
 - **Encrypted Vault / Secret values**: Auth secrets and `Secret` values use the vault/secret encryption pipeline when configured
-- **At-rest posture**: v1.0 relies on infrastructure encryption for full database files; pager-level encryption is foundation-only
+- **At-rest posture**: Use infrastructure encryption to protect complete database files.
 - **Password Hashing**: Secure password storage
 - **`Secret` column type**: Transparent AES-256-GCM field-level encryption, keyed by the vault
 - **`Password` column type**: argon2id hashing with `VERIFY_PASSWORD()` comparator
