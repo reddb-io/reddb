@@ -299,8 +299,7 @@ fn try_scan_hypertable_filtered_top_k_records(
     }
 
     let first_clause = &query.order_by[0];
-    let effective_nulls_first = first_clause.nulls_first;
-    if first_clause.expr.is_some() || first_clause.ascending || effective_nulls_first {
+    if first_clause.expr.is_some() || first_clause.ascending {
         return Ok(None);
     }
     let order_col = match &first_clause.field {
@@ -379,6 +378,11 @@ fn try_scan_hypertable_filtered_top_k_records(
         else {
             return Ok(None);
         };
+        // Fence learning accepts only exact i64 timestamps. An aggregate can
+        // publish a partial fence, leaving an unseen NULL that would sort first.
+        if first_clause.nulls_first && fence.total_rows != view.total_entities() {
+            return Ok(None);
+        }
         if fence.is_top_k_auto_disabled() || fence.blocks.len() < 4 {
             return Ok(None);
         }
@@ -7170,6 +7174,134 @@ mod tests {
                 .used_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers),
             0,
             "all candidate workspaces must be released"
+        );
+    }
+
+    #[test]
+    fn b152_filtered_topk_requires_complete_non_null_timestamps() {
+        use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
+
+        // Admission and skip counters are process-wide.
+        if crate::ran_with_test_env(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("topk.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0),
+        )
+        .expect("runtime");
+        exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+        exec(
+            &rt,
+            "CREATE HYPERTABLE ht_chrono TIME_COLUMN ts CHUNK_INTERVAL '10s'",
+        );
+        const BASE: i64 = 1_700_000_000_000_000_000;
+        for start in (0..2600).step_by(200) {
+            let rows = (start..start + 200)
+                .map(|i| format!("({},{},{i})", BASE + i * 1_000_000, i % 16))
+                .collect::<Vec<_>>();
+            exec(
+                &rt,
+                &format!(
+                    "INSERT INTO ht_chrono (ts,device_id,metric_val) VALUES {}",
+                    rows.join(",")
+                ),
+            );
+        }
+        rt.checkpoint().expect("checkpoint non-null base");
+        let check = |device: i64, order: &str, null_first: bool| {
+            let sql = format!(
+                "SELECT ts, metric_val FROM ht_chrono WHERE device_id = {device} ORDER BY ts {order} LIMIT 10"
+            );
+            let records = rt
+                .execute_query(&sql)
+                .expect("filtered top ten")
+                .result
+                .records;
+            assert_eq!(records.len(), 10);
+            let mut rows = (device..2600).step_by(16).collect::<Vec<_>>();
+            if order.starts_with("DESC") {
+                rows.reverse();
+            }
+            for (rank, record) in records.iter().enumerate() {
+                let is_null = null_first && rank == 0;
+                let expected = if is_null {
+                    999555
+                } else {
+                    rows[rank - usize::from(null_first)]
+                };
+                assert_eq!(
+                    record.get("metric_val"),
+                    Some(&Value::Integer(expected)),
+                    "{sql} rank {rank}"
+                );
+                assert_eq!(
+                    record.get("ts") == Some(&Value::Null),
+                    is_null,
+                    "{sql} rank {rank}"
+                );
+            }
+        };
+        let before = ht_cache::telemetry_snapshot();
+        for device in 0..16 {
+            check(device, "DESC", false);
+        }
+        let after = ht_cache::telemetry_snapshot();
+        assert_eq!(after.topk_admitted - before.topk_admitted, 16);
+        assert_eq!(after.topk_blocks_skipped - before.topk_blocks_skipped, 144);
+        assert_eq!(after.topk_blocks_total - before.topk_blocks_total, 176);
+
+        // First the matching NULL is resident, then it is in the sealed base.
+        exec(
+            &rt,
+            "INSERT INTO ht_chrono (ts,device_id,metric_val) VALUES (NULL,7,999555)",
+        );
+        for checkpoint in [false, true] {
+            if checkpoint {
+                rt.checkpoint().expect("checkpoint NULL");
+            }
+            for (order, first) in [
+                ("DESC", true),
+                ("DESC NULLS FIRST", true),
+                ("DESC NULLS LAST", false),
+                ("ASC NULLS FIRST", true),
+            ] {
+                check(7, order, first);
+            }
+            assert_eq!(
+                ht_cache::telemetry_snapshot().topk_admitted,
+                after.topk_admitted
+            );
+        }
+
+        // An aggregate can publish a partial fence missing the final NULL row.
+        let manager = rt
+            .db()
+            .store()
+            .get_collection("ht_chrono")
+            .expect("hypertable");
+        manager
+            .try_with_pinned_backing(|view| {
+                assert_eq!(view.total_entities(), 2601);
+                let mut learner = ht_cache::HypertableFenceLearner::new("ts");
+                let mut cursor = view.source().cursor()?;
+                for _ in 0..2600 {
+                    let record = cursor.next_record(usize::MAX)?.expect("base row");
+                    learner.observe(&view.decode_base_record(&record, usize::MAX)?);
+                }
+                let partial = learner.finish_in_range(2600, 2601).expect("partial fence");
+                ht_cache::store_cached_fence("ht_chrono", "ts", view, partial, true);
+                Ok(())
+            })
+            .expect("read backing")
+            .expect("paged base");
+        check(7, "DESC", true);
+        assert_eq!(
+            ht_cache::telemetry_snapshot().topk_admitted,
+            after.topk_admitted
         );
     }
 
