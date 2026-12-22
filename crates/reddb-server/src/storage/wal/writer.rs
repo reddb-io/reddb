@@ -1359,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_all_is_used_for_metadata_only_preallocation() {
+    fn first_commit_after_metadata_only_preallocation_uses_sync_all() {
         let (_guard, path) = temp_wal("sync_all_prealloc_metadata");
         let mut writer = WalWriter::open(&path).expect("open() should succeed");
         if !writer.prealloc_supported {
@@ -1369,6 +1369,15 @@ mod tests {
         assert_eq!(writer.current_lsn(), 8);
         assert!(writer.prealloc_metadata_dirty);
 
+        // Nothing to confirm yet, so there is no barrier and the preallocation
+        // still waits for one.
+        writer.sync().expect("sync() should succeed");
+        assert_eq!(writer.last_sync_method, None);
+        assert!(writer.prealloc_metadata_dirty);
+
+        writer
+            .append(&WalRecord::Begin { tx_id: 1 })
+            .expect("append() should succeed");
         writer.sync().expect("sync() should succeed");
 
         assert_eq!(writer.last_sync_method, Some(WalSyncMethod::All));
