@@ -121,10 +121,15 @@ fn proto_reply_view(
     let engine = value.engine;
     let affected_rows = value.affected_rows;
 
-    if statement == "ask" {
-        let result_json = ask_json(&value.result.records)
-            .unwrap_or_else(empty_ask_json)
-            .to_string_compact();
+    // `ASK ... PLAN` has no answer and renders as an ordinary record.
+    let ask = if statement == "ask" {
+        ask_json(&value.result.records)
+            .or_else(|| value.result.records.is_empty().then(empty_ask_json))
+    } else {
+        None
+    };
+    if let Some(ask) = ask {
+        let result_json = ask.to_string_compact();
         let columns = match value {
             Cow::Owned(value) => value.result.columns,
             Cow::Borrowed(value) => value.result.columns.clone(),
@@ -616,13 +621,33 @@ pub(crate) fn ask_answer_tokens_from_unified_result(result: &UnifiedResult) -> O
     (!tokens.is_empty()).then_some(tokens)
 }
 
+/// Fields that only some ASK outcomes carry, such as a how-to suggestion or a
+/// refused change. They join the shared envelope when the record has them.
+const ASK_OUTCOME_FIELDS: [&str; 7] = [
+    "advisory",
+    "candidate",
+    "candidate_type",
+    "executed",
+    "intent",
+    "refused",
+    "suggestion",
+];
+
 pub(super) fn ask_json(records: &[UnifiedRecord]) -> Option<JsonValue> {
     let ask = ask_result_from_records(records)?;
     let mut envelope = crate::runtime::ai::ask_response_envelope::build(&ask);
-    if let (JsonValue::Object(fields), Some(token)) =
-        (&mut envelope, text_field(&records[0], "continuation"))
-    {
-        fields.insert("continuation".into(), JsonValue::String(token));
+    if let JsonValue::Object(fields) = &mut envelope {
+        if let Some(token) = text_field(&records[0], "continuation") {
+            fields.insert("continuation".into(), JsonValue::String(token));
+        }
+        for name in ASK_OUTCOME_FIELDS {
+            if let Some(value) = field(&records[0], name) {
+                fields.insert(
+                    name.into(),
+                    super::entity_json::storage_value_to_json(value),
+                );
+            }
+        }
     }
     Some(envelope)
 }
@@ -1174,6 +1199,76 @@ mod tests {
         assert_eq!(http_record, expected);
         assert_eq!(grpc, expected);
         assert_eq!(stdio, expected);
+    }
+
+    fn ask_result(columns: &[&str], values: Vec<Value>) -> RuntimeQueryResult {
+        RuntimeQueryResult {
+            result: result_with(columns, values),
+            ..ask_fixture()
+        }
+    }
+
+    fn http_ask_record(result: &RuntimeQueryResult) -> JsonValue {
+        let http = json(result, &None, &None);
+        let mut streamed = String::new();
+        crate::presentation::query_result_json::write_runtime_query_json(
+            result,
+            &None,
+            &None,
+            &mut streamed,
+        )
+        .unwrap();
+        assert_eq!(streamed, http.to_string_compact());
+        http.get("result")
+            .and_then(|result| result.get("records"))
+            .and_then(JsonValue::as_array)
+            .and_then(|records| records.first())
+            .expect("one ASK record")
+            .clone()
+    }
+
+    #[test]
+    fn ask_how_to_suggestion_reaches_every_json_transport() {
+        let how_to = ask_result(
+            &["answer", "intent", "suggestion", "advisory", "executed"],
+            vec![
+                Value::text("Add a column."),
+                Value::text("how_to"),
+                Value::Json(
+                    br#"[{"mutating":true,"rql":"ALTER TABLE t ADD COLUMN phone TEXT"}]"#.to_vec(),
+                ),
+                Value::Boolean(true),
+                Value::Boolean(false),
+            ],
+        );
+        let http = http_ask_record(&how_to).to_string_compact();
+        for expected in [
+            r#""intent":"how_to""#,
+            r#""suggestion":[{"mutating":true,"rql":"ALTER TABLE t ADD COLUMN phone TEXT"}]"#,
+            r#""executed":false"#,
+        ] {
+            assert!(http.contains(expected), "missing {expected}: {http}");
+        }
+        assert_eq!(tagged_summary(&how_to).to_string_compact(), http);
+        assert_eq!(proto_reply(how_to, &None, &None).result_json, http);
+    }
+
+    #[test]
+    fn ask_plan_without_an_answer_renders_as_a_record() {
+        let plan = || {
+            ask_result(
+                &["plan_only", "intent", "candidate_query"],
+                vec![
+                    Value::Boolean(true),
+                    Value::text("factual"),
+                    Value::text("SELECT 1"),
+                ],
+            )
+        };
+        let http = http_ask_record(&plan()).to_string_compact();
+        assert!(http.contains(r#""candidate_query":"SELECT 1""#), "{http}");
+        let grpc = proto_reply(plan(), &None, &None).result_json;
+        assert!(grpc.contains(r#""candidate_query":"SELECT 1""#), "{grpc}");
     }
 
     #[test]

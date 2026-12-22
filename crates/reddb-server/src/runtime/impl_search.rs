@@ -3244,13 +3244,20 @@ impl RedDBRuntime {
         answer: &str,
         suggestion: &[crate::runtime::ai::ask_planner::SuggestedStatement],
     ) -> RedDBResult<RuntimeQueryResult> {
-        let answer = if answer.is_empty() {
-            "Here is how you could approach this. The suggested statements below are advisory \
-             and are not executed."
-                .to_string()
-        } else {
-            answer.to_string()
-        };
+        let mut answer = answer.to_string();
+        if suggestion.is_empty() {
+            answer.push_str(
+                "\n\nRedDB could not confirm a statement for this question, so none is suggested.",
+            );
+        }
+        // Some transports carry only the answer text, so it holds the
+        // statements as well.
+        for statement in suggestion {
+            answer.push_str("\n\n");
+            answer.push_str(&statement.rql);
+            answer.push(';');
+        }
+        let answer = answer.trim_start().to_string();
 
         // Structured suggestion array: one object per validated statement,
         // carrying the mutating flag, canonical kind, and rationale.

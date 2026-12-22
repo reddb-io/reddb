@@ -746,11 +746,9 @@ fn native_planner_messages(
 }
 
 fn plan_from_chat_response(response: &crate::ai::AiChatResponse) -> RedDBResult<AskPlan> {
-    if response.tool_calls.len() > 1 {
-        return Err(RedDBError::Query(
-            "ASK planner must call exactly one tool per round".to_string(),
-        ));
-    }
+    // Many models call several tools at once although the prompt asks for one.
+    // Only the first call runs and enters the transcript, so the model sees its
+    // result and can ask for the next one.
     if let Some(tool_call) = response.tool_calls.first() {
         let call = parse_native_tool_call(tool_call)?;
         return Ok(AskPlan {
@@ -1331,6 +1329,57 @@ mod tests {
             .0
             .iter()
             .any(|message| matches!(message, crate::ai::AiChatMessage::ToolResult { call_id, .. } if call_id == "call_1")));
+    }
+
+    #[test]
+    fn native_harness_runs_only_the_first_of_several_tool_calls() {
+        let find_field = |id: &str| {
+            tool_response(
+                id,
+                "reddb_find_field",
+                vec![("field", crate::json::Value::String("passport".to_string()))],
+            )
+        };
+        let mut parallel = find_field("call_1");
+        parallel.tool_calls.extend(find_field("call_2").tool_calls);
+        let model = TestChatModel::new(vec![
+            parallel,
+            tool_response(
+                "call_3",
+                "reddb_final_query",
+                vec![(
+                    "sql",
+                    crate::json::Value::String("SELECT name FROM travelers".to_string()),
+                )],
+            ),
+        ]);
+        let mut budget = PlanBudget::new(Some(3), 3);
+        let outcome = run_bounded_chat_agent_loop(
+            "who has a passport?",
+            &slice(),
+            &mut budget,
+            &model,
+            &|_| Ok("[]".to_string()),
+        )
+        .expect("several tool calls in one reply are not an error");
+
+        let AgentLoopOutcome::Routed { observations, .. } = outcome else {
+            panic!("expected routed outcome")
+        };
+        assert_eq!(observations.len(), 1);
+        // Providers reject a transcript in which a tool call has no result.
+        let requests = model.requests.borrow();
+        let calls: Vec<&str> = requests[1]
+            .0
+            .iter()
+            .filter_map(|message| match message {
+                crate::ai::AiChatMessage::Assistant { tool_calls, .. } => Some(tool_calls),
+                _ => None,
+            })
+            .flatten()
+            .map(|call| call.id.as_str())
+            .collect();
+        assert_eq!(calls, ["call_1"]);
     }
 
     #[test]
