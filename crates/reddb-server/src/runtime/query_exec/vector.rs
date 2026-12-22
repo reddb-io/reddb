@@ -1538,3 +1538,277 @@ mod b144_vector_topk_tests {
         }
     }
 }
+
+/// B-234: the SQ8 cache is shared by every later search, so a statement must not
+/// store it without a vector that only its own snapshot cannot see. A statement
+/// frame fixes the snapshot first; running the search inside it later puts the
+/// write exactly between the snapshot and the cache, without any timing.
+#[cfg(test)]
+mod b234_vector_cache_snapshot_tests {
+    use super::*;
+    use crate::application::entity::{
+        PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
+    };
+    use crate::application::ports::RuntimeEntityPort;
+    use crate::runtime::execution_context::{current_connection_id, set_current_connection_id};
+    use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
+    use crate::storage::engine::vector_sq8::{vector_sq8_override_lock, ScopedVectorSq8Override};
+    use crate::RedDBOptions;
+
+    const ROWS: usize = 200;
+    const READER: u64 = 20;
+    const WRITER: u64 = 10;
+    const EXACT: &str = "VECTOR SEARCH v SIMILAR TO [1.0, 0.0, 0.0, 0.0] MODE EXACT LIMIT 5";
+    const APPROXIMATE: &str =
+        "VECTOR SEARCH v SIMILAR TO [1.0, 0.0, 0.0, 0.0] MODE APPROXIMATE LIMIT 5";
+    const INSERT_BEST: &str =
+        "INSERT INTO v VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0, 0.0], 'best')";
+
+    struct Connection(u64);
+
+    impl Connection {
+        fn enter(id: u64) -> Self {
+            let previous = current_connection_id();
+            set_current_connection_id(id);
+            Self(previous)
+        }
+    }
+
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            set_current_connection_id(self.0);
+        }
+    }
+
+    /// `c0` is the closest row and each following one is a little farther.
+    fn seed(rt: &RedDBRuntime) {
+        // No `CREATE VECTOR`: without a turbo index, approximate searches also
+        // use the SQ8 cache.
+        for row in 0..ROWS {
+            let angle = 0.2 + row as f32 * 0.005;
+            rt.execute_query(&format!(
+                "INSERT INTO v VECTOR (dense, content) VALUES ([{}, {}, 0.0, 0.0], 'c{row}')",
+                angle.cos(),
+                angle.sin()
+            ))
+            .expect("insert");
+        }
+    }
+
+    fn frame(rt: &RedDBRuntime) -> StatementExecutionFrame {
+        StatementExecutionFrame::build(rt, StatementIdentity::Text(EXACT)).expect("frame")
+    }
+
+    fn search(
+        rt: &RedDBRuntime,
+        frame: &StatementExecutionFrame,
+        sql: &str,
+        sq8: bool,
+    ) -> (Vec<(u64, u32, String)>, VectorQueryStats) {
+        let _switch = ScopedVectorSq8Override::force(sq8);
+        let _guards = frame.install(rt);
+        let QueryExpr::Vector(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
+            panic!("expected a vector query");
+        };
+        let mut stats = VectorQueryStats::default();
+        let hits = runtime_vector_matches(rt, &query, &[1.0, 0.0, 0.0, 0.0], &mut stats)
+            .expect("search")
+            .into_iter()
+            .map(|hit| {
+                let EntityData::Vector(data) = &hit.entity.data else {
+                    panic!("expected a vector");
+                };
+                (
+                    hit.entity_id.raw(),
+                    hit.distance.to_bits(),
+                    data.content.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        (hits, stats)
+    }
+
+    /// Run `write` between the snapshot of a search and the cache it stores,
+    /// then `settle`. Returns what the earlier statement and a new one find.
+    fn write_in_the_gap(
+        paged: bool,
+        write: impl Fn(&RedDBRuntime),
+        settle: impl Fn(&RedDBRuntime),
+    ) -> (Vec<String>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rt = if paged {
+            let options = RedDBOptions::persistent(dir.path().join("vectors.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0);
+            {
+                let first = RedDBRuntime::with_options(options.clone()).expect("runtime");
+                seed(&first);
+                first.checkpoint().expect("checkpoint");
+            }
+            RedDBRuntime::with_options(options).expect("reopen")
+        } else {
+            let rt = RedDBRuntime::in_memory().expect("runtime");
+            seed(&rt);
+            rt
+        };
+        rt.stop_background_tasks_for_test();
+        let manager = rt.db().store().get_collection("v").expect("collection");
+        assert_eq!(manager.has_backing(), paged);
+
+        let _reader = Connection::enter(READER);
+        let early = frame(&rt);
+        {
+            let _writer = Connection::enter(WRITER);
+            write(&rt);
+        }
+        let stored = search(&rt, &early, EXACT, true).0;
+        let early_hits = search(&rt, &early, EXACT, false).0;
+        assert_eq!(stored, early_hits, "the search that stores the cache");
+
+        {
+            let _writer = Connection::enter(WRITER);
+            settle(&rt);
+        }
+        let late = frame(&rt);
+        let late_hits = search(&rt, &late, EXACT, false).0;
+        assert_eq!(
+            search(&rt, &late, EXACT, true).0,
+            late_hits,
+            "first search after the write"
+        );
+        let (hits, stats) = search(&rt, &late, EXACT, true);
+        assert_eq!(hits, late_hits, "cached search after the write");
+        assert!(
+            stats.candidates_examined < ROWS as u64,
+            "this search must use the cache, examined {}",
+            stats.candidates_examined
+        );
+        let (hits, stats) = search(&rt, &late, APPROXIMATE, true);
+        assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
+        assert_eq!(hits, late_hits, "approximate search after the write");
+
+        // The cache now comes from a later statement than this one.
+        assert_eq!(
+            search(&rt, &early, EXACT, true).0,
+            early_hits,
+            "an earlier statement on a newer cache"
+        );
+        let contents = |hits: Vec<(u64, u32, String)>| hits.into_iter().map(|hit| hit.2).collect();
+        (contents(early_hits), contents(late_hits))
+    }
+
+    fn sql(statement: &'static str) -> impl Fn(&RedDBRuntime) {
+        move |rt| {
+            rt.execute_query(statement).expect(statement);
+        }
+    }
+
+    fn nothing(_: &RedDBRuntime) {}
+
+    const SEEDED: [&str; 5] = ["c0", "c1", "c2", "c3", "c4"];
+    const WITH_BEST: [&str; 5] = ["best", "c0", "c1", "c2", "c3"];
+    const WITHOUT_C0: [&str; 5] = ["c1", "c2", "c3", "c4", "c5"];
+
+    #[test]
+    fn b234_transaction_committed_in_the_gap_is_found_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let commit = |rt: &RedDBRuntime| {
+                for statement in ["BEGIN", INSERT_BEST, "COMMIT"] {
+                    rt.execute_query(statement).expect(statement);
+                }
+            };
+            let (early, late) = write_in_the_gap(paged, commit, nothing);
+            assert_eq!(early, SEEDED, "paged={paged}");
+            assert_eq!(late, WITH_BEST, "paged={paged}");
+        }
+    }
+
+    // Vector writes outside a transaction are not versioned, so the earlier
+    // statement can already see them. `write_in_the_gap` checks that it sees
+    // the same rows with and without the cache.
+    #[test]
+    fn b234_autocommit_insert_in_the_gap_is_found_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let (_, late) = write_in_the_gap(paged, sql(INSERT_BEST), nothing);
+            assert_eq!(late, WITH_BEST, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_transaction_open_in_the_gap_is_found_after_commit() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let begin = |rt: &RedDBRuntime| {
+                rt.execute_query("BEGIN").expect("begin");
+                rt.execute_query(INSERT_BEST).expect("insert");
+            };
+            let (early, late) = write_in_the_gap(paged, begin, sql("COMMIT"));
+            assert_eq!(early, SEEDED, "paged={paged}");
+            assert_eq!(late, WITH_BEST, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_rolled_back_insert_in_the_gap_is_never_found() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let begin = |rt: &RedDBRuntime| {
+                rt.execute_query("BEGIN").expect("begin");
+                rt.execute_query(INSERT_BEST).expect("insert");
+            };
+            let (early, late) = write_in_the_gap(paged, begin, sql("ROLLBACK"));
+            assert_eq!(early, SEEDED, "paged={paged}");
+            assert_eq!(late, SEEDED, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_delete_in_the_gap_hides_the_row_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let (_, late) =
+                write_in_the_gap(paged, sql("DELETE FROM v WHERE content = 'c0'"), nothing);
+            assert_eq!(late, WITHOUT_C0, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_update_in_the_gap_is_found_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            // The farthest row becomes the closest one.
+            let last = format!("c{}", ROWS - 1);
+            let move_last = |rt: &RedDBRuntime| {
+                let manager = rt.db().store().get_collection("v").expect("collection");
+                let mut id = None;
+                manager
+                    .try_for_each_entity(usize::MAX, |entity| {
+                        if let EntityData::Vector(data) = &entity.data {
+                            if data.content.as_deref() == Some(last.as_str()) {
+                                id = Some(entity.id);
+                            }
+                        }
+                        true
+                    })
+                    .expect("find the last row");
+                rt.patch_entity(PatchEntityInput {
+                    collection: "v".to_string(),
+                    id: id.expect("last row"),
+                    payload: crate::json::Value::Null,
+                    operations: vec![PatchEntityOperation {
+                        op: PatchEntityOperationType::Set,
+                        path: vec!["fields".to_string(), "dense".to_string()],
+                        value: Some(crate::json::from_str("[1.0, 0.0, 0.0, 0.0]").expect("vector")),
+                    }],
+                })
+                .expect("patch");
+            };
+            let (_, late) = write_in_the_gap(paged, move_last, nothing);
+            assert_eq!(late[0], last, "paged={paged}");
+            assert_eq!(late[1..], SEEDED[..4], "paged={paged}");
+        }
+    }
+}
