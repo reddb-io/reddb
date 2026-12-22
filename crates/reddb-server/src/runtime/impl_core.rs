@@ -3455,7 +3455,7 @@ impl RedDBRuntime {
         }
         if let Some(where_expr) = table.where_expr.take() {
             table.where_expr =
-                Some(self.resolve_expr_subqueries(where_expr, &outer_scopes, frame)?);
+                Some(self.resolve_where_subqueries(where_expr, &outer_scopes, frame)?);
             table.filter = None;
         }
         if let Some(having_expr) = table.having_expr.take() {
@@ -3938,6 +3938,7 @@ impl RedDBRuntime {
                 "NOT_YET_SUPPORTED: correlated subqueries are not supported yet; track follow-up issue #470-correlated-subqueries".to_string(),
             ));
         }
+        self.refuse_unqualified_outer_columns(&query, outer_scopes)?;
         let query = self.rewrite_view_refs(query);
         let query = self.resolve_select_expr_subqueries(query, frame)?;
         let query = self.authorize_relational_select_expr(query, frame)?;

@@ -27,6 +27,48 @@ pub(in crate::runtime) struct RecordRow<'a> {
     pub(in crate::runtime) exists: Option<&'a ExistsEvaluator<'a>>,
 }
 
+/// Whether rows of a collection can hold a field that it does not declare:
+/// always in a dynamic one such as a document collection, and in a flexible
+/// table when a row with that field was written.
+pub(in crate::runtime) fn may_have_undeclared_field(
+    db: &RedDB,
+    contract: &crate::physical::CollectionContract,
+    column: &str,
+) -> bool {
+    match contract.schema_mode {
+        crate::catalog::SchemaMode::Strict => false,
+        crate::catalog::SchemaMode::Dynamic => true,
+        crate::catalog::SchemaMode::SemiStructured => {
+            let store = db.store();
+            let Some(manager) = store.get_collection(&contract.name) else {
+                return false;
+            };
+            if manager.has_observed_row_field(column) {
+                return true;
+            }
+            if manager.try_mark_custom_fields_hydrated() {
+                if let Ok(Some(Value::Array(items))) = store
+                    .try_get_storage_metadata(&format!("table_custom_fields.{}", contract.name))
+                {
+                    let fields: Vec<String> = items
+                        .into_iter()
+                        .filter_map(|v| match v {
+                            Value::Text(name) => Some(name.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !fields.is_empty() {
+                        manager.mark_custom_fields_persisted(&fields);
+                        manager.register_observed_row_fields(fields);
+                        return manager.has_observed_row_field(column);
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
 impl crate::storage::query::evaluator::Row for RecordRow<'_> {
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.resolve(
@@ -99,38 +141,7 @@ impl RecordRow<'_> {
                 {
                     return !declared.not_null;
                 }
-                match contract.schema_mode {
-                    crate::catalog::SchemaMode::Strict => false,
-                    crate::catalog::SchemaMode::Dynamic => true,
-                    crate::catalog::SchemaMode::SemiStructured => {
-                        let store = db.store();
-                        let Some(manager) = store.get_collection(collection) else {
-                            return false;
-                        };
-                        if manager.has_observed_row_field(column) {
-                            return true;
-                        }
-                        if manager.try_mark_custom_fields_hydrated() {
-                            if let Ok(Some(Value::Array(items))) = store.try_get_storage_metadata(
-                                &format!("table_custom_fields.{collection}"),
-                            ) {
-                                let fields: Vec<String> = items
-                                    .into_iter()
-                                    .filter_map(|v| match v {
-                                        Value::Text(name) => Some(name.to_string()),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                if !fields.is_empty() {
-                                    manager.mark_custom_fields_persisted(&fields);
-                                    manager.register_observed_row_fields(fields);
-                                    return manager.has_observed_row_field(column);
-                                }
-                            }
-                        }
-                        false
-                    }
-                }
+                may_have_undeclared_field(db, &contract, column)
             },
         )
     }
