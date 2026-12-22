@@ -85,6 +85,7 @@ impl BackupScheduler {
 
         std::thread::Builder::new()
             .name("reddb-backup-scheduler".into())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 while running.load(Ordering::SeqCst) {
                     let secs = *interval.read().unwrap_or_else(|e| e.into_inner());
