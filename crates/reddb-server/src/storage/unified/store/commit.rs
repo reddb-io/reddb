@@ -821,6 +821,9 @@ impl CheckpointWalBoundary {
 
 pub(crate) struct StoreCommitCoordinator {
     mode: AtomicU8,
+    // A hint only. Count overlapping document statements before they queue,
+    // so the first leader can distinguish a burst from a lone writer.
+    document_writers: AtomicU64,
     config: crate::api::GroupCommitOptions,
     window: Duration,
     has_background_flusher: std::sync::atomic::AtomicBool,
@@ -1339,6 +1342,7 @@ impl StoreCommitCoordinator {
 
         Ok(Self {
             mode: AtomicU8::new(encode_durability_mode(mode)),
+            document_writers: AtomicU64::new(0),
             config,
             window,
             has_background_flusher: std::sync::atomic::AtomicBool::new(has_background_flusher),
@@ -4060,12 +4064,46 @@ impl StoreCommitCoordinator {
         async_override_ms: Option<u64>,
         sync_coalesce_target: usize,
     ) -> io::Result<()> {
-        let lane = &self.lanes[lane_id];
         let effective_mode = if async_override_ms.is_some() {
             DurabilityMode::Async
         } else {
             self.effective_mode()
         };
+        self.wait_on_lane_in_mode(
+            lane_id,
+            target_lsn,
+            wal_bytes,
+            ready,
+            effective_mode,
+            sync_coalesce_target,
+        )
+    }
+
+    // With a zero window a leader can drain before siblings finish enqueue.
+    // Only count overlapping inserts on one lane. Aim for a small group so a
+    // slow writer cannot hold up the whole burst until the linger deadline.
+    fn document_coalesce_target(&self) -> usize {
+        if self.lanes.len() != 1 {
+            return 0;
+        }
+        let writers = self.document_writers.load(Ordering::Relaxed);
+        if writers < 2 {
+            0
+        } else {
+            writers.min(4) as usize
+        }
+    }
+
+    fn wait_on_lane_in_mode(
+        &self,
+        lane_id: usize,
+        target_lsn: u64,
+        wal_bytes: u64,
+        ready: bool,
+        effective_mode: DurabilityMode,
+        sync_coalesce_target: usize,
+    ) -> io::Result<()> {
+        let lane = &self.lanes[lane_id];
         match effective_mode {
             DurabilityMode::Strict => self.sync_wal_lane(lane, None, 0),
             // Opt-in delayed durability (`DurabilityMode::Async` / `ASYNC_WINDOW(ms)` /
@@ -4200,7 +4238,7 @@ impl StoreCommitCoordinator {
                             // up to `target` concurrent writers (or one 4 KiB sector)
                             // with a bounded `300–600 µs` ceiling on `lane.linger_cond`
                             // (Linux nanosecond futex), exiting immediately once target
-                            // hits and adding `0 µs` for Standalone, Cluster, 1w serial
+                            // hits and adding `0 µs` for Cluster, 1w serial
                             // (`<= 1`), or batches (`>= 4 KiB`).
                             if sync_coalesce_target >= 2 {
                                 let target_statements = sync_coalesce_target
@@ -4694,6 +4732,41 @@ pub(crate) struct PendingResultCacheAppend {
 }
 
 impl PendingResultCacheAppend {
+    /// A checkpoint takes each lane's exclusive epoch before it snapshots MVCC
+    /// visibility. Publish the XID under the shared epoch so a cut cannot drop
+    /// this WAL frame while still excluding its row. The callback must only
+    /// commit the XID and must never reacquire the store publication fence.
+    pub(crate) fn complete_document_insert(
+        self,
+        publish_xid: impl FnOnce(),
+    ) -> Result<(), StoreError> {
+        let PendingGroupedBackend::Paged(Some(paged)) = self.backend else {
+            return Err(StoreError::Io(io::Error::other(
+                "expected a paged document commit",
+            )));
+        };
+        // Pin the enqueue-time guarantee even if live durability changes now.
+        // Do not use the thread-local deferred fsync queue for an MVCC commit.
+        let target = paged.commit.document_coalesce_target();
+        paged
+            .commit
+            .wait_on_lane_in_mode(
+                paged.lane_id,
+                paged.target_lsn,
+                paged.wal_bytes,
+                false,
+                DurabilityMode::WalDurableGrouped,
+                target,
+            )
+            .map_err(StoreError::Io)?;
+        publish_xid();
+        drop(paged._epoch);
+        if let Some(guard) = self.epoch_guard {
+            guard.commit();
+        }
+        Ok(())
+    }
+
     /// Returns `(lane_id, wal_generation, target_lsn)` when backed by a paged
     /// WAL lane so synchronous Primary replication can fuse sibling outboxes
     /// that completed in the same coalesced `.rdb` WAL `fdatasync` wave (`B-39`).
@@ -5123,6 +5196,43 @@ impl UnifiedStore {
             return None;
         }
         Some(state.durable_lsn)
+    }
+
+    pub(crate) fn track_document_writer(&self) -> impl Drop + '_ {
+        struct Writer<'a>(Option<&'a AtomicU64>);
+        impl Drop for Writer<'_> {
+            fn drop(&mut self) {
+                if let Some(count) = self.0 {
+                    count.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+        Writer(self.commit.as_ref().map(|commit| {
+            commit.document_writers.fetch_add(1, Ordering::Relaxed);
+            &commit.document_writers
+        }))
+    }
+
+    /// Check the actual captured write set and live settings under the same
+    /// publication fence as enqueue. Complex statements keep the usual path.
+    pub(crate) fn can_group_document_insert(
+        &self,
+        table: &str,
+        actions: &DeferredStoreWalActions,
+    ) -> bool {
+        debug_assert!(self
+            .vault_publication_lock
+            .is_exclusively_owned_by_current_thread());
+        matches!(actions.actions.as_slice(),
+            [StoreWalAction::UpsertEntityRecord { collection, .. }]
+            if Self::canonical_collection(collection) == Self::canonical_collection(table))
+            && self.can_use_collection_publication_fence(table)
+            && matches!(
+                self.effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped
+            )
+            && self.collection_async_window_ms(table).is_none()
+            && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
     }
 
     /// Split-phase variant of [`Self::append_deferred_store_wal_actions`]:
@@ -9313,6 +9423,51 @@ mod tests {
         assert_eq!(coordinator.fsync_count(), 1);
         drop(coordinator);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn b138_document_wait_keeps_epoch_until_durable_xid_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UnifiedStore::open(dir.path().join("document-wait.rdb")).unwrap();
+        store
+            .set_live_durability(DurabilityMode::WalDurableGrouped, None)
+            .unwrap();
+        let commit = store.commit.as_ref().unwrap();
+        let writer = store.track_document_writer();
+        assert_eq!(commit.document_coalesce_target(), 0);
+        {
+            let _other = store.track_document_writer();
+            assert_eq!(commit.document_coalesce_target(), 2);
+        }
+        assert_eq!(commit.document_coalesce_target(), 0);
+        let entity = UnifiedEntity::table_row(EntityId::new(1), "docs", 1, vec![]);
+        let mut actions = DeferredStoreWalActions::default();
+        actions.push(StoreWalAction::UpsertEntityRecord {
+            collection: "docs".into(),
+            record: UnifiedStore::serialize_entity_record(&entity, None, store.format_version()),
+        });
+        let (pending, _) = store
+            .enqueue_deferred_store_wal_actions(actions)
+            .unwrap()
+            .unwrap();
+        let (lane, generation, target) = pending.paged_wal_coords().unwrap();
+        // A mode change after enqueue must not convert this wait to an async ACK.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                store
+                    .set_live_durability(DurabilityMode::Async, Some(1000))
+                    .unwrap()
+            });
+        });
+        pending
+            .complete_document_insert(|| {
+                assert!(store.paged_wal_durable_lsn(lane, generation).unwrap() >= target);
+                assert!(commit.lanes[lane].queue.epoch.try_write().is_none());
+            })
+            .unwrap();
+        assert!(commit.lanes[lane].queue.epoch.try_write().is_some());
+        drop(writer);
+        assert_eq!(commit.document_writers.load(Ordering::Relaxed), 0);
     }
 
     /// Concurrent autocommits MUST coalesce into far fewer fsyncs

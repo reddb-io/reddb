@@ -23,6 +23,8 @@ use super::memory_admission::CheckpointBoundary;
 use super::*;
 
 thread_local! {
+    #[cfg(test)]
+    static DOCUMENT_BEFORE_WAIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static DEFERRED_UPDATES: std::cell::RefCell<Option<Vec<DeferredUpdate>>> = const { std::cell::RefCell::new(None) };
     static GRAPH_INSERT_WRITER: std::cell::Cell<Option<(usize, u64, u64)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_OWNER: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
@@ -349,6 +351,14 @@ impl RedDBRuntime {
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
+        self.with_insert_writer(None, f)
+    }
+
+    fn with_insert_writer<T>(
+        &self,
+        document: Option<&InsertQuery>,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
         let identity = std::sync::Arc::as_ptr(&self.inner) as usize;
         let connection_id = current_connection_id();
         if self.current_xid().is_some() {
@@ -386,6 +396,11 @@ impl RedDBRuntime {
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
+        let store = self.db().store();
+        let document = document.filter(|query| {
+            query.values.len().max(query.value_exprs.len()) == 1 && query.on_conflict.is_none()
+        });
+        let _document_writer = document.map(|_| store.track_document_writer());
         let capture = DmlWalCapture::begin(self, false);
         let result = f();
         let CapturedDmlWal {
@@ -396,21 +411,64 @@ impl RedDBRuntime {
             self.flush_deferred_cache_invalidation();
             return result;
         }
-        let published = deletions.publish(self, || {
-            updates.prepare()?;
-            self.inner
-                .db
-                .snapshot()
-                .store()
-                .append_deferred_store_wal_actions(actions)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(writer) = &mut graph_writer {
-                writer.commit();
-            }
-            writer.commit();
-            updates.commit();
-            Ok(())
+        let simple_document = document.filter(|query| {
+            graph_writer.is_none()
+                && !deletions.has_pending()
+                && DEFERRED_UPDATES.with(|slot| slot.borrow().as_ref().is_some_and(Vec::is_empty))
+                && !store.vault_publication_lock.is_owned_by_current_thread()
+                && matches!(
+                    self.replication_role(),
+                    crate::replication::ReplicationRole::Standalone
+                )
+                && !self.has_cluster_coordinator()
+                && self.primary_replication().is_none()
+                && !self.insert_may_emit_events(query)
+                && !self.needs_constraint_publication(&query.table)
+                && !self.index_store_ref().has_unique_index(&query.table)
+                && matches!(self.vcs_is_versioned(&query.table), Ok(false))
         });
+        let mut pending = None;
+        let published = deletions
+            .publish(self, || {
+                updates.prepare()?;
+                if simple_document
+                    .is_some_and(|q| store.can_group_document_insert(&q.table, &actions))
+                {
+                    // The outer delete scope and the nested enqueue fence must
+                    // both be gone before waiting for other document writers.
+                    pending = store
+                        .enqueue_deferred_store_wal_actions(actions)
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    if pending.is_none() {
+                        writer.commit();
+                    }
+                    updates.commit();
+                    return Ok(());
+                }
+                store
+                    .append_deferred_store_wal_actions(actions)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                if let Some(writer) = &mut graph_writer {
+                    writer.commit();
+                }
+                writer.commit();
+                updates.commit();
+                Ok(())
+            })
+            .and_then(|()| {
+                if let Some((append, _)) = pending {
+                    #[cfg(test)]
+                    DOCUMENT_BEFORE_WAIT.with(|hook| {
+                        if let Some(pause) = hook.take() {
+                            pause();
+                        }
+                    });
+                    append
+                        .complete_document_insert(|| writer.commit())
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                }
+                Ok(())
+            });
         self.flush_deferred_cache_invalidation();
         published?;
         result
@@ -421,7 +479,7 @@ impl RedDBRuntime {
         query: &InsertQuery,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        // Always wrap DOCUMENT autocommit inserts in `with_versioned_graph_insert`
+        // Always wrap DOCUMENT autocommit inserts in `with_insert_writer`
         // so single-row and multi-row inserts share ONE commit-boundary MVCC XID
         // (`xmin > 0`, published atomically after WAL commit) instead of leaving
         // `xmin = 0` (`XID_NONE`) visible to concurrent `REPEATABLE READ` snapshots.
@@ -435,12 +493,13 @@ impl RedDBRuntime {
                     .is_some_and(|c| {
                         c.declared_model == crate::catalog::CollectionModel::Document
                     }));
-        if is_document_insert
-            || (matches!(
-                query.entity_type,
-                InsertEntityType::Node | InsertEntityType::Edge | InsertEntityType::Vector
-            ) && (self.vcs_is_versioned(&query.table)?
-                || self.has_graph_contract(&query.table)))
+        if is_document_insert {
+            self.with_insert_writer(Some(query), f)
+        } else if matches!(
+            query.entity_type,
+            InsertEntityType::Node | InsertEntityType::Edge | InsertEntityType::Vector
+        ) && (self.vcs_is_versioned(&query.table)?
+            || self.has_graph_contract(&query.table))
         {
             self.with_versioned_graph_insert(f)
         } else {
@@ -1637,6 +1696,182 @@ mod b109a_document_mvcc_tests {
                 (doc_id, score)
             })
             .collect()
+    }
+
+    fn b138_open(path: &std::path::Path) -> RedDBRuntime {
+        let rt = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(path)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
+        )
+        .unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt
+    }
+
+    const B138_READ: &str = "SELECT doc_id, score FROM docs ORDER BY doc_id";
+    const B138_INSERT: &str = r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":1,"score":10})"#;
+
+    #[test]
+    fn b138_grouped_documents_coalesce_eight_writers() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("group.rdb");
+        let rt = b138_open(&path);
+        exec_conn(&rt, 1, "CREATE COLLECTION docs KIND document");
+        let store = rt.db().store();
+        let before = store.wal_fsync_count();
+        // Park each writer *after* enqueue. The first writer retaining either
+        // publication fence would prevent the other seven from arriving.
+        std::thread::scope(|scope| {
+            let (ready, arrivals) = mpsc::channel();
+            let mut releases = Vec::new();
+            for id in 1..=8 {
+                let (release, wait) = mpsc::channel();
+                releases.push(release);
+                let ready = ready.clone();
+                let rt = &rt;
+                scope.spawn(move || {
+                    DOCUMENT_BEFORE_WAIT.with(|hook| {
+                        hook.set(Some(Box::new(move || {
+                            ready.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+                        })))
+                    });
+                    exec_conn(
+                        rt,
+                        id,
+                        &format!(
+                            r#"INSERT INTO docs DOCUMENT VALUES ({{"doc_id":{id},"score":10}})"#
+                        ),
+                    );
+                });
+            }
+            drop(ready);
+            for _ in 0..8 {
+                arrivals
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("all writers enqueued");
+            }
+            for release in releases {
+                release.send(()).unwrap();
+            }
+        });
+        let syncs = store.wal_fsync_count() - before;
+        assert!(
+            (1..8).contains(&syncs),
+            "expected shared durability, got {syncs} syncs"
+        );
+        assert_eq!(
+            doc_tuples(&exec_conn(&rt, 9, B138_READ)),
+            (1..=8).map(|id| (id, 10)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn b138_checkpoint_and_repeatable_read_during_document_commit() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cut.rdb");
+        {
+            let rt = b138_open(&path);
+            exec_conn(&rt, 1, "CREATE COLLECTION docs KIND document");
+            let store = rt.db().store();
+            std::thread::scope(|scope| {
+                let (ready, arrived) = mpsc::channel();
+                let (release, wait) = mpsc::channel();
+                let writer = &rt;
+                scope.spawn(move || {
+                    DOCUMENT_BEFORE_WAIT.with(|hook| {
+                        hook.set(Some(Box::new(move || {
+                            ready.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+                        })))
+                    });
+                    exec_conn(writer, 2, B138_INSERT);
+                });
+                arrived.recv_timeout(Duration::from_secs(30)).unwrap();
+                exec_conn(&rt, 3, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+                assert!(doc_tuples(&exec_conn(&rt, 3, B138_READ)).is_empty());
+                // The writer must be able to finish and publish while the
+                // checkpoint thread owns the exclusive publication fence.
+                let _guard = store.vault_publication_lock.lock();
+                release.send(()).unwrap();
+                store.persist().unwrap();
+            });
+            assert!(doc_tuples(&exec_conn(&rt, 3, B138_READ)).is_empty());
+            exec_conn(&rt, 3, "COMMIT");
+            assert_eq!(doc_tuples(&exec_conn(&rt, 3, B138_READ)), vec![(1, 10)]);
+        }
+        let reopened = b138_open(&path);
+        assert_eq!(
+            doc_tuples(&exec_conn(&reopened, 4, B138_READ)),
+            vec![(1, 10)]
+        );
+    }
+
+    #[test]
+    fn b138_failed_document_append_rolls_back_xid_and_reopens_empty() {
+        use std::sync::atomic::Ordering;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("failure.rdb");
+        {
+            let rt = b138_open(&path);
+            exec_conn(&rt, 1, "CREATE COLLECTION docs KIND document");
+            let store = rt.db().store();
+            store
+                .test_require_deferred_publication_fence
+                .store(true, Ordering::Release);
+            store
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::Release);
+            let err = rt.execute_query(B138_INSERT).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("injected deferred WAL append failure"),
+                "{err}"
+            );
+            assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
+            assert!(doc_tuples(&exec_conn(&rt, 1, B138_READ)).is_empty());
+            rt.checkpoint().unwrap();
+        }
+        assert!(doc_tuples(&exec_conn(&b138_open(&path), 2, B138_READ)).is_empty());
+    }
+
+    #[test]
+    fn b138_noneligible_document_inserts_keep_fenced_publication() {
+        use crate::api::DurabilityMode;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b138_open(&directory.path().join("fallback.rdb"));
+        exec_conn(&rt, 1, "CREATE COLLECTION docs KIND document");
+        let store = rt.db().store();
+        DOCUMENT_BEFORE_WAIT
+            .with(|hook| hook.set(Some(Box::new(|| panic!("unexpected grouped document")))));
+        let scope = store.begin_deferred_fsync_scope();
+        exec_conn(&rt, 1, B138_INSERT);
+        assert_eq!(scope.finish().len(), 0);
+        store
+            .set_live_durability(DurabilityMode::Strict, None)
+            .unwrap();
+        exec_conn(&rt, 1, B138_INSERT);
+        store
+            .set_live_durability(DurabilityMode::WalDurableGrouped, None)
+            .unwrap();
+        store.set_collection_async_window_ms("docs", Some(10));
+        exec_conn(&rt, 1, B138_INSERT);
+        store.set_collection_async_window_ms("docs", None);
+        exec_conn(
+            &rt,
+            1,
+            &format!(r#"{B138_INSERT}, ({{"doc_id":2,"score":20}})"#),
+        );
+        exec_conn(&rt, 1, "BEGIN");
+        exec_conn(&rt, 1, B138_INSERT);
+        exec_conn(&rt, 1, "ROLLBACK");
+        DOCUMENT_BEFORE_WAIT.with(|hook| assert!(hook.take().is_some()));
+        assert_eq!(doc_tuples(&exec_conn(&rt, 1, B138_READ)).len(), 5);
     }
 
     fn verify_rr_cycle(rt: &RedDBRuntime, insert_id: i64, update_id: i64, delete_id: i64) {
