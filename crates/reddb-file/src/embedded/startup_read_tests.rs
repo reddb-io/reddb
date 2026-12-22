@@ -192,7 +192,7 @@ fn v2_legacy_embedded_wal_recovers_and_upgrades_to_v3_seamlessly() {
 }
 
 #[test]
-fn encode_wal_frame_combined_crc_matches_full_frame_crc() {
+fn append_wal_frame_combined_crc_matches_full_frame_crc() {
     for (base_gen, seq, prev_crc, payload) in [
         (2u64, 1u64, 0u32, Vec::new()),
         (2, 2, 0x1234_5678, vec![0xAB]),
@@ -210,8 +210,14 @@ fn encode_wal_frame_combined_crc_matches_full_frame_crc() {
             (0..131_072).map(|i| (i % 251) as u8).collect(),
         ),
     ] {
-        let (frame, combined_crc) =
-            encode_wal_frame(base_gen, seq, prev_crc, &payload).expect("encode_wal_frame");
+        let mut frame = Vec::new();
+        let combined_crc = append_wal_frame(&mut frame, base_gen, seq, prev_crc, |out| {
+            out.extend_from_slice(&payload);
+            let mut hash = crc32fast::Hasher::new();
+            hash.update(&payload);
+            Ok(hash)
+        })
+        .expect("append_wal_frame");
         assert_eq!(
             combined_crc,
             crc32(&frame),

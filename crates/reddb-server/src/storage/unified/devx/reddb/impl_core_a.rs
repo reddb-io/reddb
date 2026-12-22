@@ -2609,10 +2609,9 @@ mod b73_embedded_atomicity_tests {
             let after_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
                 .expect("read async wal")
                 .len();
-            assert_eq!(
-                after_frames, 2,
-                "two async multi-statement txns must emit exactly 2 V3 frames"
-            );
+            // One flush is one frame. The async window may expire in between and
+            // flush the first transaction on its own.
+            assert!((1..=2).contains(&after_frames), "{after_frames} V3 frames");
             let after = std::fs::read(&path).expect("read after async");
             drop(rt);
 
@@ -2917,8 +2916,11 @@ mod b73_embedded_atomicity_tests {
         };
         assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_1));
         assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_2));
-        EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy_1, legacy_2])
-            .expect("append legacy v3 frames");
+        // One append each: payloads of the same append would share a frame.
+        for legacy in [legacy_1, legacy_2] {
+            EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy])
+                .expect("append legacy v3 frame");
+        }
 
         // Reopen, verify legacy frames replayed, then commit a new RDBETXB1 batch txn.
         {
