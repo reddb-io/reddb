@@ -20,6 +20,18 @@ use reddb_types::Value;
 /// keyed system collections (`red.config`, `red.vault`) at boot.
 pub const CATALOG_COLLECTION: &str = "red.materialized_view.definitions";
 
+/// Whose rights a refresh runs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaterializedViewOwner {
+    /// The authenticated user who created the view, and the role of the
+    /// credential used. An API key can have a lower role than its user.
+    User(crate::auth::UserId, crate::auth::Role),
+    /// The embedding application, which called without an identity.
+    System,
+    /// A request without credentials on a server that accepts them.
+    Anonymous,
+}
+
 /// Persisted shape of a single `CREATE MATERIALIZED VIEW`.
 ///
 /// The descriptor stores the original SQL source so the body AST can
@@ -43,6 +55,9 @@ pub struct MaterializedViewDescriptor {
     /// `WITH RETENTION <duration>` clause in milliseconds, or `None`
     /// when no retention policy was declared on the view.
     pub retention_duration_ms: Option<u64>,
+    /// `None` when the view was created without authentication, or by a
+    /// version that did not record it.
+    pub owner: Option<MaterializedViewOwner>,
 }
 
 impl MaterializedViewDescriptor {
@@ -81,6 +96,28 @@ impl MaterializedViewDescriptor {
                 None => Value::Null,
             },
         );
+        let (kind, tenant, user, role) = match &self.owner {
+            None => (Value::Null, Value::Null, Value::Null, Value::Null),
+            Some(MaterializedViewOwner::System) => {
+                (Value::text("system"), Value::Null, Value::Null, Value::Null)
+            }
+            Some(MaterializedViewOwner::Anonymous) => (
+                Value::text("anonymous"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+            Some(MaterializedViewOwner::User(user, role)) => (
+                Value::text("user"),
+                user.tenant.clone().map_or(Value::Null, Value::text),
+                Value::text(user.username.clone()),
+                Value::text(role.as_str()),
+            ),
+        };
+        named.insert("owner_kind".to_string(), kind);
+        named.insert("owner_tenant".to_string(), tenant);
+        named.insert("owner_user".to_string(), user);
+        named.insert("owner_role".to_string(), role);
         UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -140,12 +177,31 @@ fn decode_row_with_schema(
         Some(Value::Integer(ms)) if *ms >= 0 => Some(*ms as u64),
         _ => None,
     };
+    let text = |column: &str| match field(row, schema, column) {
+        Some(Value::Text(text)) => Some(text.to_string()),
+        _ => None,
+    };
+    let owner = match text("owner_kind").as_deref() {
+        Some("system") => Some(MaterializedViewOwner::System),
+        Some("anonymous") => Some(MaterializedViewOwner::Anonymous),
+        // Anything missing or unknown leaves the view without an owner.
+        Some("user") => text("owner_user")
+            .zip(text("owner_role").and_then(|role| crate::auth::Role::from_str(&role)))
+            .map(|(user, role)| {
+                MaterializedViewOwner::User(
+                    crate::auth::UserId::from_parts(text("owner_tenant").as_deref(), &user),
+                    role,
+                )
+            }),
+        _ => None,
+    };
     Some(MaterializedViewDescriptor {
         name,
         source_sql,
         source_collections,
         refresh_every_ms,
         retention_duration_ms,
+        owner,
     })
 }
 
@@ -253,6 +309,10 @@ mod tests {
             source_collections: vec!["t".into(), "u".into()],
             refresh_every_ms: Some(60_000),
             retention_duration_ms: Some(7 * 24 * 3_600_000),
+            owner: Some(MaterializedViewOwner::User(
+                crate::auth::UserId::from_parts(Some("acme"), "ann"),
+                crate::auth::Role::Write,
+            )),
         };
         let entity = d.to_row_entity();
         let back = decode_row(&entity).expect("decode");
@@ -267,6 +327,7 @@ mod tests {
             source_collections: vec![],
             refresh_every_ms: None,
             retention_duration_ms: None,
+            owner: None,
         };
         let entity = d.to_row_entity();
         let back = decode_row(&entity).expect("decode");

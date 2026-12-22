@@ -1656,6 +1656,12 @@ impl RedDBRuntime {
                 );
             }
             QueryExpr::CreateView(q) => {
+                // Its rows are stored for every reader of the view, so the
+                // creator needs the rights to read them. Refreshes check the
+                // owner's rights again.
+                if q.materialized {
+                    self.check_query_privilege(&self.rewrite_view_refs((*q.query).clone()))?;
+                }
                 return self.check_ddl_object_privilege(
                     &auth_store,
                     &principal_id,
@@ -4076,5 +4082,369 @@ mod b186_tests {
         )
         .expect_err("no statement context");
         assert!(error.to_string().contains("inside a statement"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod b187_tests {
+    use crate::auth::policies::Policy;
+    use crate::auth::store::{AuthStore, PrincipalRef};
+    use crate::auth::{AuthConfig, Role, UserId};
+    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+    use crate::runtime::RedDBRuntime;
+    use std::sync::Arc;
+
+    const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+
+    fn run(
+        runtime: &RedDBRuntime,
+        tenant: Option<&str>,
+        user: &str,
+        statement: &str,
+    ) -> Result<String, String> {
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some((user.to_string(), Role::Write)),
+            auth_principal: Some(UserId::from_parts(tenant, user)),
+            tenant: tenant.map(str::to_string),
+        };
+        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
+            .map(|result| format!("{:?}", result.result))
+            .map_err(|error| error.to_string())
+    }
+
+    fn policy(auth: &AuthStore, tenant: Option<&str>, user: &str, statements: &str) {
+        let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
+        auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+            .expect("install policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::from_parts(tenant, user)),
+            &format!("p_{user}"),
+        )
+        .expect("attach policy");
+    }
+
+    fn deny(resources: &str) -> String {
+        format!(r#"{ALL},{{"effect":"deny","actions":["select"],"resources":[{resources}]}}"#)
+    }
+
+    fn auth_store() -> Arc<AuthStore> {
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        auth
+    }
+
+    fn seed() -> (RedDBRuntime, Arc<AuthStore>) {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for statement in [
+            "CREATE TABLE b187_secret (id INTEGER, note TEXT)",
+            "INSERT INTO b187_secret (id, note) VALUES (1, 'MARKSECRET')",
+            "CREATE TABLE b187_open (id INTEGER, note TEXT)",
+            "INSERT INTO b187_open (id, note) VALUES (1, 'MARKOPEN')",
+            "CREATE TABLE b187_pii (id INTEGER, ssn TEXT MASKED WITH DEFAULT)",
+            "INSERT INTO b187_pii (id, ssn) VALUES (1, 'MARKSSN')",
+            "CREATE KV b187_kv",
+            "KV PUT b187_kv.k = 'MARKKV'",
+            "CREATE CONFIG b187_cfg",
+            "PUT CONFIG b187_cfg mode = 'MARKCFG'",
+            "CREATE TABLE b187_orders (id INTEGER, tenant_id TEXT, note TEXT) TENANT BY (tenant_id)",
+            "INSERT INTO b187_orders (id, tenant_id, note) VALUES (1, 'acme', 'MARKACME')",
+            "INSERT INTO b187_orders (id, tenant_id, note) VALUES (2, 'victim', 'MARKVICTIM')",
+        ] {
+            runtime
+                .execute_query(statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        let auth = auth_store();
+        for (tenant, user) in [
+            (None, "root"),
+            (None, "writer"),
+            (Some("acme"), "ann"),
+            (Some("victim"), "vic"),
+        ] {
+            auth.create_user_in_tenant(tenant, user, "pw", Role::Write)
+                .expect("user");
+        }
+        policy(&auth, None, "root", ALL);
+        policy(
+            &auth,
+            None,
+            "writer",
+            &deny(r#""table:b187_secret","table:b187_kv","table:b187_cfg""#),
+        );
+        policy(&auth, Some("acme"), "ann", ALL);
+        policy(&auth, Some("victim"), "vic", ALL);
+        runtime.set_auth_store(Arc::clone(&auth));
+        (runtime, auth)
+    }
+
+    /// What the background scheduler does: no caller at all.
+    fn scheduled_refresh(runtime: &RedDBRuntime, view: &str) -> Result<(), String> {
+        runtime
+            .execute_query(&format!("REFRESH MATERIALIZED VIEW {view}"))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn b187_creating_a_view_needs_the_rights_to_read_its_sources() {
+        let (runtime, _auth) = seed();
+        for (n, body) in [
+            "SELECT * FROM b187_secret",
+            "SELECT note FROM b187_secret WHERE id = 1",
+            "SELECT * FROM (SELECT * FROM b187_secret) nested",
+            "SELECT s.note FROM b187_open o JOIN b187_secret s ON s.id = o.id",
+            "SELECT * FROM b187_open WHERE id IN (SELECT id FROM b187_secret)",
+            "SELECT * FROM b187_kv",
+            "SELECT * FROM b187_cfg",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let statement =
+                format!("CREATE MATERIALIZED VIEW b187_mv{n} AS {body} REFRESH EVERY 1 s");
+            let error = run(&runtime, None, "writer", &statement).expect_err(&statement);
+            assert!(error.contains("denied"), "{statement}: {error}");
+            assert!(scheduled_refresh(&runtime, &format!("b187_mv{n}")).is_err());
+        }
+        run(
+            &runtime,
+            None,
+            "writer",
+            "CREATE MATERIALIZED VIEW b187_ok AS SELECT * FROM b187_open",
+        )
+        .expect("a readable source");
+        scheduled_refresh(&runtime, "b187_ok").expect("refresh");
+        let seen = run(&runtime, None, "writer", "SELECT * FROM b187_ok").expect("read");
+        assert!(seen.contains("MARKOPEN"), "{seen}");
+    }
+
+    #[test]
+    fn b187_every_refresh_uses_the_current_rights_of_the_owner() {
+        let (runtime, auth) = seed();
+        let read = |view: &str| {
+            run(&runtime, None, "root", &format!("SELECT * FROM {view}")).expect("root reads")
+        };
+        for (view, body) in [
+            ("b187_mask", "SELECT * FROM b187_pii"),
+            ("b187_expr", "SELECT KV('b187_kv', 'k') AS v"),
+            ("b187_live", "SELECT * FROM b187_open"),
+        ] {
+            run(
+                &runtime,
+                None,
+                "writer",
+                &format!("CREATE MATERIALIZED VIEW {view} AS {body}"),
+            )
+            .unwrap_or_else(|error| panic!("{view}: {error}"));
+            scheduled_refresh(&runtime, view).unwrap_or_else(|error| panic!("{view}: {error}"));
+            // An unrestricted caller's own refresh stores no more than that.
+            run(
+                &runtime,
+                None,
+                "root",
+                &format!("REFRESH MATERIALIZED VIEW {view}"),
+            )
+            .unwrap_or_else(|error| panic!("{view}: {error}"));
+        }
+        assert!(!read("b187_mask").contains("MARKSSN"));
+        assert!(!read("b187_expr").contains("MARKKV"));
+        assert!(read("b187_live").contains("MARKOPEN"));
+
+        // A source view replaced by someone else is read as the owner too.
+        run(
+            &runtime,
+            None,
+            "root",
+            "CREATE VIEW b187_src AS SELECT * FROM b187_open",
+        )
+        .expect("source view");
+        run(
+            &runtime,
+            None,
+            "writer",
+            "CREATE MATERIALIZED VIEW b187_over AS SELECT * FROM b187_src",
+        )
+        .expect("view over a view");
+        run(
+            &runtime,
+            None,
+            "root",
+            "CREATE OR REPLACE VIEW b187_src AS SELECT * FROM b187_secret",
+        )
+        .expect("replace");
+        let error = scheduled_refresh(&runtime, "b187_over").expect_err("replaced source");
+        assert!(error.contains("denied"), "{error}");
+        assert!(!read("b187_over").contains("MARKSECRET"));
+
+        // A right lost after creation stops the refresh; the rows stay.
+        policy(
+            &auth,
+            None,
+            "writer",
+            &deny(r#""table:b187_secret","table:b187_open""#),
+        );
+        runtime
+            .execute_query("INSERT INTO b187_open (id, note) VALUES (2, 'MARKLATER')")
+            .expect("insert");
+        let error = scheduled_refresh(&runtime, "b187_live").expect_err("revoked");
+        assert!(error.contains("denied"), "{error}");
+        let seen = read("b187_live");
+        assert!(
+            seen.contains("MARKOPEN") && !seen.contains("MARKLATER"),
+            "{seen}"
+        );
+
+        // So does losing the owner.
+        policy(&auth, None, "writer", ALL);
+        scheduled_refresh(&runtime, "b187_live").expect("granted again");
+        assert!(read("b187_live").contains("MARKLATER"));
+        auth.delete_user("writer").expect("delete user");
+        let error = scheduled_refresh(&runtime, "b187_live").expect_err("no owner");
+        assert!(error.contains("no longer an enabled user"), "{error}");
+    }
+
+    #[test]
+    fn b187_a_tenant_view_holds_only_its_owners_rows() {
+        let (runtime, _auth) = seed();
+        run(
+            &runtime,
+            Some("acme"),
+            "ann",
+            "CREATE MATERIALIZED VIEW b187_mine AS SELECT * FROM b187_orders",
+        )
+        .expect("create");
+        let check = |by: &str| {
+            let seen = run(&runtime, None, "root", "SELECT * FROM b187_mine").expect("read");
+            assert!(seen.contains("MARKACME"), "{by}: {seen}");
+            assert!(!seen.contains("MARKVICTIM"), "{by}: {seen}");
+        };
+        scheduled_refresh(&runtime, "b187_mine").expect("scheduled");
+        check("scheduler");
+        let refresh = "REFRESH MATERIALIZED VIEW b187_mine";
+        for (tenant, user, statement) in [
+            (Some("victim"), "vic", refresh.to_string()),
+            (None, "root", refresh.to_string()),
+            (None, "root", format!("WITHIN TENANT 'victim' {refresh}")),
+        ] {
+            // Whether the caller may refresh is not the point; the rows are.
+            let _ = run(&runtime, tenant, user, &statement);
+            check(user);
+        }
+    }
+
+    #[test]
+    fn b187_a_refresh_has_no_more_than_the_role_of_the_creating_credential() {
+        let (runtime, auth) = seed();
+        auth.create_user("boss", "pw", Role::Admin).expect("user");
+        policy(&auth, None, "boss", ALL);
+        // `run` authenticates with the write role, as an API key can.
+        run(
+            &runtime,
+            None,
+            "boss",
+            "CREATE MATERIALIZED VIEW b187_role AS SELECT CURRENT_ROLE() AS r",
+        )
+        .expect("create");
+        scheduled_refresh(&runtime, "b187_role").expect("refresh");
+        let seen = run(&runtime, None, "root", "SELECT * FROM b187_role").expect("read");
+        assert!(
+            seen.contains("\"write\"") && !seen.contains("\"admin\""),
+            "{seen}"
+        );
+    }
+
+    /// A refresh during `CREATE OR REPLACE` must not run the new definition
+    /// with the rights of the previous owner.
+    #[test]
+    fn b187_a_replaced_view_never_runs_with_the_previous_owners_rights() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (runtime, _auth) = seed();
+        let create = |tenant: &str, user: &str| {
+            run(
+                &runtime,
+                Some(tenant),
+                user,
+                &format!(
+                    "CREATE OR REPLACE MATERIALIZED VIEW b187_race AS SELECT note, 'BY{tenant}' AS made FROM b187_orders"
+                ),
+            )
+            .expect("replace");
+        };
+        create("acme", "ann");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..150 {
+                    create("victim", "vic");
+                    create("acme", "ann");
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut refreshed = 0;
+            while !done.load(Ordering::Acquire) {
+                refreshed += usize::from(scheduled_refresh(&runtime, "b187_race").is_ok());
+                let seen = run(&runtime, None, "root", "SELECT * FROM b187_race").expect("read");
+                assert!(
+                    !(seen.contains("BYacme") && seen.contains("MARKVICTIM"))
+                        && !(seen.contains("BYvictim") && seen.contains("MARKACME")),
+                    "{seen}"
+                );
+            }
+            assert!(refreshed > 0, "no refresh ran");
+        });
+    }
+
+    #[test]
+    fn b187_a_view_without_a_recorded_owner_stops_refreshing_until_recreated() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for statement in [
+            "CREATE TABLE b187_t (id INTEGER, note TEXT)",
+            "INSERT INTO b187_t (id, note) VALUES (1, 'MARKOLD')",
+            "CREATE MATERIALIZED VIEW b187_legacy AS SELECT * FROM b187_t",
+            "REFRESH MATERIALIZED VIEW b187_legacy",
+            "INSERT INTO b187_t (id, note) VALUES (2, 'MARKNEW')",
+        ] {
+            runtime
+                .execute_query(statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        let auth = auth_store();
+        auth.create_user("root", "pw", Role::Write).expect("user");
+        policy(&auth, None, "root", ALL);
+        runtime.set_auth_store(auth);
+
+        let error = scheduled_refresh(&runtime, "b187_legacy").expect_err("no owner");
+        assert!(error.contains("no recorded owner"), "{error}");
+        let error = run(
+            &runtime,
+            None,
+            "root",
+            "REFRESH MATERIALIZED VIEW b187_legacy",
+        )
+        .expect_err("no owner, by hand");
+        assert!(error.contains("CREATE OR REPLACE"), "{error}");
+        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("still served");
+        assert!(
+            seen.contains("MARKOLD") && !seen.contains("MARKNEW"),
+            "{seen}"
+        );
+
+        run(
+            &runtime,
+            None,
+            "root",
+            "CREATE OR REPLACE MATERIALIZED VIEW b187_legacy AS SELECT * FROM b187_t",
+        )
+        .expect("recreate");
+        scheduled_refresh(&runtime, "b187_legacy").expect("refresh");
+        let seen = run(&runtime, None, "root", "SELECT * FROM b187_legacy").expect("read");
+        assert!(seen.contains("MARKNEW"), "{seen}");
     }
 }

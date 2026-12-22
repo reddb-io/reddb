@@ -2346,6 +2346,11 @@ impl RedDBRuntime {
             // Materialized views additionally allocate a slot in
             // `MaterializedViewCache`; a REFRESH repopulates that slot.
             QueryExpr::CreateView(ref q) => {
+                let owner = if q.materialized {
+                    self.materialized_view_owner()?
+                } else {
+                    None
+                };
                 let mut views = self.inner.views.write();
                 if views.contains_key(&q.name) && !q.or_replace {
                     if q.if_not_exists {
@@ -2360,6 +2365,35 @@ impl RedDBRuntime {
                         q.name
                     )));
                 }
+                let dependencies = if q.materialized {
+                    collect_table_refs(&q.query)
+                } else {
+                    Vec::new()
+                };
+                if q.materialized {
+                    // Issue #593 slice 9a — persist the descriptor to
+                    // the system catalog so the definition survives a
+                    // restart. Upsert semantics (delete-then-insert by
+                    // name) keep the catalog free of duplicate rows
+                    // across `CREATE OR REPLACE` churn.
+                    //
+                    // Under the lock, with the insertion below: a refresh
+                    // must not pair one definition with the owner of another.
+                    let descriptor =
+                        crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
+                            name: q.name.clone(),
+                            source_sql: query.to_string(),
+                            source_collections: dependencies.clone(),
+                            refresh_every_ms: q.refresh_every_ms,
+                            retention_duration_ms: q.retention_duration_ms,
+                            owner,
+                        };
+                    let store = self.inner.db.snapshot().store();
+                    crate::runtime::continuous_materialized_view::persist_descriptor(
+                        store.as_ref(),
+                        &descriptor,
+                    )?;
+                }
                 views.insert(q.name.clone(), Arc::new(q.clone()));
                 drop(views);
 
@@ -2370,34 +2404,14 @@ impl RedDBRuntime {
                         Some(ms) => RefreshPolicy::Periodic(std::time::Duration::from_millis(ms)),
                         None => RefreshPolicy::Manual,
                     };
-                    let dependencies = collect_table_refs(&q.query);
                     let def = MaterializedViewDef {
                         name: q.name.clone(),
                         query: format!("<parsed view {}>", q.name),
-                        dependencies: dependencies.clone(),
+                        dependencies,
                         refresh,
                         retention_duration_ms: q.retention_duration_ms,
                     };
                     self.inner.materialized_views.write().register(def);
-
-                    // Issue #593 slice 9a — persist the descriptor to
-                    // the system catalog so the definition survives a
-                    // restart. Upsert semantics (delete-then-insert by
-                    // name) keep the catalog free of duplicate rows
-                    // across `CREATE OR REPLACE` churn.
-                    let descriptor =
-                        crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
-                            name: q.name.clone(),
-                            source_sql: query.to_string(),
-                            source_collections: dependencies,
-                            refresh_every_ms: q.refresh_every_ms,
-                            retention_duration_ms: q.retention_duration_ms,
-                        };
-                    let store = self.inner.db.snapshot().store();
-                    crate::runtime::continuous_materialized_view::persist_descriptor(
-                        store.as_ref(),
-                        &descriptor,
-                    )?;
 
                     // Issue #594 slice 9b — provision a Table-shaped
                     // backing collection named after the view. The
@@ -2469,10 +2483,7 @@ impl RedDBRuntime {
             QueryExpr::RefreshMaterializedView(ref q) => {
                 // Look up the view definition, execute its underlying query,
                 // and stash the serialized result in the materialised cache.
-                let view = {
-                    let views = self.inner.views.read();
-                    views.get(&q.name).cloned()
-                };
+                let (view, owner) = self.materialized_view_to_refresh(&q.name)?;
                 let view = match view {
                     Some(v) => v,
                     None => {
@@ -2495,7 +2506,7 @@ impl RedDBRuntime {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                match self.execute_query_expr((*view.query).clone()) {
+                match self.run_materialized_view_body(&q.name, &view.query, owner) {
                     Ok(inner_result) => {
                         // Issue #595 slice 9c — atomically replace the
                         // backing collection's contents under a single
