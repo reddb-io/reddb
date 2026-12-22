@@ -207,7 +207,6 @@ pub struct Sq8Index {
     /// Contiguous row-major `u8` codes of length `meta.len() * dim`.
     codes: Vec<u8>,
     meta: Vec<Sq8Meta>,
-    hidden: usize,
     payload_bytes: usize,
 }
 
@@ -217,7 +216,6 @@ pub struct Sq8Builder {
     max_bytes: usize,
     codes: Vec<u8>,
     meta: Vec<Sq8Meta>,
-    hidden: usize,
     aborted: bool,
 }
 
@@ -235,7 +233,6 @@ impl Sq8Builder {
             max_bytes,
             codes: Vec::with_capacity(prealloc.saturating_mul(dim)),
             meta: Vec::with_capacity(prealloc),
-            hidden: 0,
             aborted: dim == 0 || max_bytes == 0,
         }
     }
@@ -247,9 +244,8 @@ impl Sq8Builder {
 
     /// Quantize and append one full-precision vector into the contiguous `SQ8` arena.
     /// Aborts cleanly without error if a vector is non-finite, has mismatched dim,
-    /// or would exceed `max_bytes`. `visible` is whether the building statement
-    /// can see the vector; the index holds it either way.
-    pub fn push(&mut self, entity_id: EntityId, vector: &[f32], visible: bool) {
+    /// or would exceed `max_bytes`.
+    pub fn push(&mut self, entity_id: EntityId, vector: &[f32]) {
         if self.aborted {
             return;
         }
@@ -318,7 +314,6 @@ impl Sq8Builder {
             norm_sq,
             err_l2,
         });
-        self.hidden += usize::from(!visible);
     }
 
     pub fn finish(mut self, generation: VectorCollectionGeneration) -> Option<Sq8Index> {
@@ -338,7 +333,6 @@ impl Sq8Builder {
             generation,
             codes: self.codes,
             meta: self.meta,
-            hidden: self.hidden,
             payload_bytes,
         })
     }
@@ -355,7 +349,7 @@ impl Sq8Index {
         let iter = vectors.into_iter();
         let mut builder = Sq8Builder::new(dim, iter.size_hint().0, max_bytes);
         for (id, v) in iter {
-            builder.push(id, v, true);
+            builder.push(id, v);
             if builder.is_aborted() {
                 return None;
             }
@@ -366,13 +360,6 @@ impl Sq8Index {
     #[inline]
     pub fn len(&self) -> usize {
         self.meta.len()
-    }
-
-    /// Indexed vectors the building statement could not see: deleted, or
-    /// written by a transaction its snapshot does not include.
-    #[inline]
-    pub fn hidden(&self) -> usize {
-        self.hidden
     }
 
     #[inline]

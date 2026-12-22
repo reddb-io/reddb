@@ -340,8 +340,8 @@ pub(crate) fn runtime_vector_matches(
     // - EXACT mode: mathematically provable Cauchy-Schwarz lower-bound pruning
     //   (strict `lower_bound > worst_distance` so recall & tie-breaking stay
     //   100% identical to full FP32 exact scan)
-    // - APPROXIMATE mode: top `k * overfetch` selection + exact FP32 rerank
-    //   (widened to full collection when RLS or metadata filter is active)
+    // - APPROXIMATE mode: exact FP32 rerank of the `k * overfetch` nearest
+    //   visible rows (the full collection when RLS or metadata filter is active)
     let snapshot_blocks_sq8 = snapshot.as_ref().is_some_and(|ctx| {
         ctx.branch.is_some()
             || ctx.requires_index_fallback
@@ -389,29 +389,18 @@ pub(crate) fn runtime_vector_matches(
                 let mut pruned = 0u64;
                 let mut reranked = 0u64;
                 let is_approx = query.mode == VectorSearchMode::Approximate;
+                // An approximate search compares only this many of the nearest
+                // rows at full precision. Rows hidden from this statement do not
+                // count: they must not take the place of rows it can return.
+                let mut rerank_left = (is_approx && !rls_enabled && filter.is_none()).then(|| {
+                    k.saturating_mul(crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH)
+                });
                 if is_approx {
                     stats.access_path = "vector_sq8_approx_rerank".to_string();
                     stats.mode_executed = "approximate".to_string();
                     stats.index_used = true;
                     stats.fallback_reason = None;
                     stats.approximate_distance_evaluations = sq8_index.len() as u64;
-                    let fetch_k = if rls_enabled || filter.is_some() {
-                        candidates.len()
-                    } else {
-                        // Hidden rows are rejected below; do not let them take
-                        // the place of rows this search can return.
-                        k.saturating_mul(crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH)
-                            .saturating_add(sq8_index.hidden())
-                            .min(candidates.len())
-                    };
-                    if fetch_k > 0 && fetch_k < candidates.len() {
-                        candidates.select_nth_unstable_by(
-                            fetch_k - 1,
-                            crate::storage::engine::vector_sq8::cmp_sq8_candidate,
-                        );
-                        pruned += (candidates.len() - fetch_k) as u64;
-                        candidates.truncate(fetch_k);
-                    }
                 } else {
                     stats.access_path = "vector_exact_scan".to_string();
                     stats.mode_executed = "exact".to_string();
@@ -420,7 +409,7 @@ pub(crate) fn runtime_vector_matches(
                 // Visit the nearest candidates first, in batches, instead of
                 // sorting all of them. Results do not depend on the visit order:
                 // `VectorTopK` ranks by exact score, then entity ID.
-                let mut batch_len = k.saturating_mul(4).max(64);
+                let mut batch_len = rerank_left.unwrap_or(k.saturating_mul(4).max(64));
                 let mut sort_batch = true;
                 while !candidates.is_empty() {
                     if !is_approx {
@@ -451,7 +440,7 @@ pub(crate) fn runtime_vector_matches(
                             crate::storage::engine::vector_sq8::cmp_sq8_candidate,
                         );
                     }
-                    if is_approx {
+                    if is_approx && rerank_left.is_none() {
                         // Every remaining candidate is visited, so ordering the
                         // rest would not save any work.
                         batch_len = usize::MAX;
@@ -459,7 +448,12 @@ pub(crate) fn runtime_vector_matches(
                     } else {
                         batch_len = batch_len.saturating_mul(2);
                     }
-                    for cand in candidates.drain(..batch) {
+                    let mut nearest = candidates.drain(..batch);
+                    while let Some(cand) = nearest.next() {
+                        if rerank_left == Some(0) {
+                            pruned += 1 + nearest.len() as u64;
+                            break;
+                        }
                         crate::runtime::function_budget::charge(1)?;
                         if threshold_max_dist.is_some_and(|max_d| cand.lower_bound > max_d)
                             || (!is_approx
@@ -468,6 +462,7 @@ pub(crate) fn runtime_vector_matches(
                                     .is_some_and(|worst_d| cand.lower_bound > worst_d))
                         {
                             pruned += 1;
+                            rerank_left = rerank_left.map(|left| left - 1);
                             continue;
                         }
                         stats.candidates_examined += 1;
@@ -507,7 +502,9 @@ pub(crate) fn runtime_vector_matches(
                                 visible,
                                 &mut rank,
                             )? {
-                                VectorCandidate::Visited => {}
+                                VectorCandidate::Visited => {
+                                    rerank_left = rerank_left.map(|left| left - 1);
+                                }
                                 VectorCandidate::NotVisible => stats.visibility_rejected += 1,
                                 VectorCandidate::Filtered => stats.metadata_rejected += 1,
                             }
@@ -544,6 +541,11 @@ pub(crate) fn runtime_vector_matches(
                             continue;
                         }
                         rank(&entity);
+                    }
+                    drop(nearest);
+                    if rerank_left == Some(0) {
+                        pruned += candidates.len() as u64;
+                        break;
                     }
                 }
                 crate::storage::engine::vector_sq8::record_sq8_search_stats(pruned, reranked);
@@ -604,7 +606,7 @@ pub(crate) fn runtime_vector_matches(
         if let EntityData::Vector(data) = &entity.data {
             if data.dense.len() == vector.len() {
                 if let Some(builder) = sq8_builder.as_mut() {
-                    builder.push(entity.id, &data.dense, visible);
+                    builder.push(entity.id, &data.dense);
                 }
             }
         }
