@@ -1275,14 +1275,46 @@ mod tests {
             let bytes = std::env::var(CHILD_BYTES).unwrap().parse().unwrap();
             // The checkpoint's WAL writes stop `bytes` into it, as a process
             // killed in the middle of a write would leave the file.
-            runtime.db().store().test_fail_wal_flush_after(bytes);
+            let wal = reddb_file::layout::unified_wal_path(std::path::Path::new(&path));
+            let end = |wal: &std::path::Path| {
+                let mut records = crate::storage::wal::WalReader::open(wal).unwrap().iter();
+                for record in records.by_ref() { if record.is_err() { break; } }
+                records.next_record_lsn()
+            };
+            let start = end(&wal);
+            let copy = std::path::Path::new(&path).with_extension("walcopy");
+            if bytes == usize::MAX {
+                let (wal, copy) = (wal.clone(), copy.clone());
+                std::thread::spawn(move || {
+                    let mut best = 0;
+                    loop {
+                        if let Ok(file) = std::fs::read(&wal) {
+                            let used = file.iter().rposition(|b| *b != 0).unwrap_or(0);
+                            if used > best { best = used; std::fs::write(&copy, &file).unwrap(); }
+                        }
+                    }
+                });
+            } else {
+                runtime.db().store().test_fail_wal_flush_after(bytes);
+            }
             let outcome = runtime.checkpoint();
+            let image = if bytes == usize::MAX { &copy } else { &wal };
+            let mut records = crate::storage::wal::WalReader::open(image).unwrap().iter();
+            let mut last = (String::new(), 0u64, 0u32);
+            for record in records.by_ref() {
+                let Ok((lsn, record)) = record else { break };
+                if lsn < start { continue; }
+                let mut kind = format!("{record:?}"); kind.truncate(kind.find(|c: char| !c.is_alphanumeric()).unwrap_or(kind.len()));
+                if kind != last.0 { if last.2 > 0 { eprintln!("TORN {bytes} {} x{} from +{}", last.0, last.2, last.1); } last = (kind, lsn - start, 0); }
+                last.2 += 1;
+            }
+            eprintln!("TORN {bytes} {} x{} from +{}; readable to +{}", last.0, last.2, last.1, records.next_record_lsn().saturating_sub(start));
             eprintln!("TORN checkpoint after {bytes} bytes: {outcome:?}");
             std::process::exit(73);
         }
         let mut torn_kinds = std::collections::BTreeSet::new();
         for bytes in [
-            0usize, 17, 200, 3_000, 12_000, 30_000, 60_000, 120_000, 250_000,
+            usize::MAX, 0usize, 17, 200, 3_000, 12_000, 30_000, 60_000, 120_000, 250_000,
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("torn.rdb");
@@ -1302,6 +1334,7 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&child.stderr)
             );
+            for line in String::from_utf8_lossy(&child.stderr).lines().filter(|l| l.contains("TORN")) { println!("{line}"); }
             // The kind of frame the file ends inside.
             let wal = reddb_file::layout::unified_wal_path(&path);
             let mut records = crate::storage::wal::WalReader::open(&wal).unwrap().iter();
@@ -1314,6 +1347,7 @@ mod tests {
             let at = records.next_record_lsn() as usize;
             if at < file.len() {
                 torn_kinds.insert(file[at]);
+                println!("TORN {bytes} parent: kind {} at {at} of {}", file[at], file.len());
             }
             let recovered = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path)
