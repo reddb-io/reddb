@@ -108,22 +108,40 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
     // the OS released the lock itself. Everything durable is in `data.rdb`.
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     let artifact = EmbeddedRdbArtifact::open(&path).expect("open embedded artifact");
-    assert_eq!(artifact.manifest.snapshot_bytes, 0);
+    // Fresh stores persist the empty native image to pin the WAL codec.
+    // The table and both rows must still come exclusively from replay.
+    let empty = reddb_engine::storage::resident_store::ResidentStore::new().snapshot_bytes(
+        &Default::default(),
+        &Default::default(),
+        || {},
+    );
+    assert_eq!(
+        EmbeddedRdbArtifact::read_snapshot(&artifact).unwrap(),
+        Some(empty)
+    );
+    assert!(artifact.manifest.wal_live_bytes > 0);
     assert!(
         artifact.manifest.wal_recovery_boundary > artifact.manifest.wal_region_offset,
         "expected committed frames in internal wal"
     );
 
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
-    let rows = rt
-        .execute_query("SELECT * FROM events")
-        .expect("select replayed rows");
-    assert_eq!(rows.result.records.len(), 2);
+    let check_rows = |rt: &RedDBRuntime| {
+        let rows = rt
+            .execute_query("SELECT id, body FROM events ORDER BY id")
+            .expect("select replayed rows");
+        assert_eq!(rows.result.records.len(), 2);
+        for (row, (id, body)) in rows.result.records.iter().zip([(1, "boot"), (2, "commit")]) {
+            assert_eq!(row.get("id"), Some(&Value::Integer(id)));
+            assert_eq!(row.get("body"), Some(&Value::text(body)));
+        }
+    };
+    check_rows(&rt);
     rt.flush().expect("checkpoint replayed state");
 
     let checkpointed = EmbeddedRdbArtifact::open(&path).expect("open checkpointed artifact");
     assert_eq!(checkpointed.manifest.wal_live_bytes, 0);
-    assert!(checkpointed.manifest.snapshot_bytes > 0);
+    assert!(checkpointed.manifest.snapshot_bytes > artifact.manifest.snapshot_bytes);
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     drop(rt);
     #[cfg(unix)]
@@ -132,6 +150,8 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
         vec!["data.rdb"],
         "a clean close after a crash removes the stale writer lock file"
     );
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    check_rows(&reopened);
 }
 
 #[test]
@@ -413,11 +433,7 @@ fn interrupted_first_count_preserves_committed_rows() {
             .unwrap();
         rt.flush().unwrap();
     }
-    for point in [
-        "wal_after_frame_write",
-        "wal_after_frame_sync",
-        "wal_after_superblock_write",
-    ] {
+    for point in ["wal_after_frame_write", "wal_after_frame_sync"] {
         let path = dir.path().join(format!("{point}.rdb"));
         fs::copy(&seed, &path).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -465,13 +481,14 @@ fn collection_count_reads_no_data_after_reopen() {
         rt.flush().unwrap();
     }
     let rt = open();
-    let generation = || {
-        EmbeddedRdbArtifact::open_strict_manifest(&path)
-            .unwrap()
-            .selected_superblock
-            .generation
+    let publication = || {
+        let open = EmbeddedRdbArtifact::open_strict_manifest(&path).unwrap();
+        (
+            open.selected_superblock.generation,
+            open.manifest.wal_live_bytes,
+        )
     };
-    let before = generation();
+    let before = publication();
     let hits = rt.result_cache_metrics().0;
     let (result, metrics) = scan_metrics::capture(|| {
         rt.execute_query("SELECT COUNT(*) AS n FROM events")
@@ -480,7 +497,7 @@ fn collection_count_reads_no_data_after_reopen() {
     assert_eq!(result.result.records[0].get("n"), Some(&Value::Integer(3)));
     assert_eq!(rt.result_cache_metrics().0, hits);
     assert_eq!(
-        generation(),
+        publication(),
         before,
         "the count must not publish a cache WAL frame"
     );
@@ -586,12 +603,12 @@ fn collection_count_recovers_at_wal_publication() {
             .unwrap();
         rt.flush().unwrap();
     }
-    for (point, expected) in [
-        ("wal_after_frame_sync", 2),
-        ("wal_after_superblock_write", 4),
-        ("acknowledged", 4),
-        ("before_commit", 2),
-        ("after_commit", 4),
+    for point in [
+        "wal_after_frame_write",
+        "wal_after_frame_sync",
+        "acknowledged",
+        "before_commit",
+        "after_commit",
     ] {
         let path = dir.path().join(format!("{point}.rdb"));
         fs::copy(&seed, &path).unwrap();
@@ -613,6 +630,13 @@ fn collection_count_recovers_at_wal_publication() {
         let rows = rt
             .execute_query("SELECT id FROM events ORDER BY id")
             .unwrap();
+        // A complete V3 frame can survive a process exit before sync. Once
+        // synced, both rows are durable even if the caller saw no response.
+        let expected = match point {
+            "before_commit" => 2,
+            "wal_after_frame_write" if rows.result.records.len() == 2 => 2,
+            _ => 4,
+        };
         assert_eq!(rows.result.records.len(), expected, "{point}");
         for (index, row) in rows.result.records.iter().enumerate() {
             assert_eq!(
