@@ -151,9 +151,11 @@ WHERE category = 'tutorial' LIMIT 5;
 ```
 
 `VECTOR SEARCH` defaults to `MODE EXACT`, including collections created with
-`CREATE VECTOR`. Exact search evaluates every eligible vector at full precision,
-applying visibility, row policies, and metadata filters before selecting the best
-`k` results. Equal scores prefer the smaller entity id.
+`CREATE VECTOR`. Exact search returns the same rows as comparing every eligible
+vector at full precision, after visibility, row policies, and metadata filters.
+Equal scores prefer the smaller entity id. When a compact copy of the vectors is
+in memory, exact search uses it to skip vectors that cannot be in the result and
+compares the others at full precision.
 
 Use `MODE APPROXIMATE` to opt into TurboQuant candidate selection followed by
 full-precision reranking:
@@ -169,9 +171,10 @@ prove sublinear search. Without an operational TurboQuant route, execution falls
 back to exact search and reports why. Registered HNSW/IVF indexes do not change
 this runtime route.
 
-Exact selection retains at most `k` results. It gathers visible entity ids and
-fetches vector payloads in batches of 256 before evaluating policies, so the
-working set includes O(N) ids, one payload batch, and O(k) retained results.
+The memory an exact search needs for its candidates does not grow with the
+collection. It scores the compact copy 4,096 vectors at a time, or reads stored
+vectors in batches when there is no copy, and retains at most `k` results. The
+compact copy itself counts toward index memory.
 
 ANALYZE returns one measured row with `metrics_scope = vector_pipeline`:
 
@@ -184,7 +187,7 @@ ANALYZE returns one measured row with `metrics_scope = vector_pipeline`:
 | `approximate_distance_evaluations` | Vectors scored by the packed index |
 | `metadata_rejected`, `rls_rejected` | Candidates rejected by predicates or row policies |
 | `visibility_rejected` | Candidates missing or invisible in the statement snapshot |
-| `exact_distance_evaluations` | Exact distance calls, including reranking |
+| `exact_distance_evaluations` | Exact distance calls, including reranking. Exact search can need fewer than there are eligible vectors |
 | `peak_topk_entries` | Maximum retained selection entries, bounded by k |
 | `actual_rows` | Rows returned after filtering and top-k |
 | `actual_ms` | Vector pipeline time, excluding surrounding authorization/frame overhead |

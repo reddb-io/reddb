@@ -210,6 +210,20 @@ pub struct Sq8Index {
     payload_bytes: usize,
 }
 
+/// Rows scored before a search drops the candidates that cannot be a result:
+/// 64 KiB of candidates.
+pub const SQ8_SCORE_BLOCK: usize = 4096;
+
+/// A query prepared by [`Sq8Index::prepare`].
+pub struct Sq8Query<'q> {
+    vector: &'q [f32],
+    metric: DistanceMetric,
+    sum: f64,
+    l1: f64,
+    norm: f64,
+    norm_sq: f64,
+}
+
 /// Incremental builder that piggybacks on a collection scan with zero extra I/O.
 pub struct Sq8Builder {
     dim: usize,
@@ -382,101 +396,122 @@ impl Sq8Index {
         &self.generation
     }
 
-    /// Score every quantized vector using the **4-way cache-tiled asymmetric
-    /// `f32 × u8` SIMD kernel**, returning `(entity_id, approx_distance, lower_bound)`.
-    ///
-    /// Returns `None` if `query.len() != self.dim` or `query` contains non-finite
-    /// values (caller falls back to exact `f32` scan).
-    pub fn score_all(&self, query: &[f32], metric: DistanceMetric) -> Option<Vec<Sq8Candidate>> {
+    /// Precompute what every row needs from `query`. `None` when the index
+    /// cannot bound its distances: another dimension or a non-finite value.
+    pub fn prepare<'q>(&self, query: &'q [f32], metric: DistanceMetric) -> Option<Sq8Query<'q>> {
         if query.len() != self.dim {
             return None;
         }
-        let mut q_sum = 0.0f64;
-        let mut q_l1 = 0.0f64;
-        let mut q_norm_sq = 0.0f64;
+        let mut sum = 0.0f64;
+        let mut l1 = 0.0f64;
+        let mut norm_sq = 0.0f64;
         for &x in query {
             if !x.is_finite() {
                 return None;
             }
             let xf = x as f64;
-            q_sum += xf;
-            q_l1 += xf.abs();
-            q_norm_sq += xf * xf;
+            sum += xf;
+            l1 += xf.abs();
+            norm_sq += xf * xf;
         }
-        let q_norm = q_norm_sq.sqrt();
-        if !q_norm.is_finite() {
-            return None;
-        }
+        let norm = norm_sq.sqrt();
+        norm.is_finite().then_some(Sq8Query {
+            vector: query,
+            metric,
+            sum,
+            l1,
+            norm,
+            norm_sq,
+        })
+    }
 
-        let n = self.meta.len();
+    /// Append one candidate for each vector in `rows` to `out`. Score at most
+    /// [`SQ8_SCORE_BLOCK`] rows at a time and drop what cannot be a result, so
+    /// a search does not hold a list as long as the collection.
+    pub fn score_rows(
+        &self,
+        query: &Sq8Query<'_>,
+        rows: std::ops::Range<usize>,
+        out: &mut Vec<Sq8Candidate>,
+    ) {
         let dim = self.dim;
-        let mut out = Vec::with_capacity(n);
+        let codes = |row: usize| &self.codes[row * dim..(row + 1) * dim];
+        out.reserve(rows.len());
 
         // Process 4 contiguous quantized vectors at a time so `query` stays hot
         // in registers/L1 and we sustain 4 independent FMA accumulator streams.
-        let tiles = n / 4;
-        for tile in 0..tiles {
-            let base = tile * 4;
-            let off0 = base * dim;
-            let off1 = off0 + dim;
-            let off2 = off1 + dim;
-            let off3 = off2 + dim;
+        let mut row = rows.start;
+        while row + 4 <= rows.end {
             let raw_dots = sq8_dot_tile4(
-                query,
-                [
-                    &self.codes[off0..off1],
-                    &self.codes[off1..off2],
-                    &self.codes[off2..off3],
-                    &self.codes[off3..off3 + dim],
-                ],
+                query.vector,
+                [codes(row), codes(row + 1), codes(row + 2), codes(row + 3)],
             );
             for (lane, raw_dot) in raw_dots.into_iter().enumerate() {
-                let meta = self.meta[base + lane];
                 out.push(finalize_sq8_candidate(
-                    meta, raw_dot, q_sum, q_l1, q_norm, q_norm_sq, metric,
+                    self.meta[row + lane],
+                    raw_dot,
+                    query,
                 ));
             }
+            row += 4;
         }
-
-        for idx in (tiles * 4)..n {
-            let off = idx * dim;
-            let raw_dot = sq8_dot_one(query, &self.codes[off..off + dim]);
-            out.push(finalize_sq8_candidate(
-                self.meta[idx],
-                raw_dot,
-                q_sum,
-                q_l1,
-                q_norm,
-                q_norm_sq,
-                metric,
-            ));
+        for row in row..rows.end {
+            let raw_dot = sq8_dot_one(query.vector, codes(row));
+            out.push(finalize_sq8_candidate(self.meta[row], raw_dot, query));
         }
+    }
 
-        Some(out)
+    /// The first `count` candidates that follow `after` in
+    /// [`cmp_sq8_candidate`] order, unsorted. Scores every row and holds at
+    /// most `2 * count` candidates plus one block.
+    pub fn nearest_after(
+        &self,
+        query: &Sq8Query<'_>,
+        after: Option<&Sq8Candidate>,
+        count: usize,
+    ) -> Vec<Sq8Candidate> {
+        let rows = self.len();
+        let mut kept = Vec::new();
+        let mut row = 0;
+        while row < rows {
+            let end = row.saturating_add(SQ8_SCORE_BLOCK).min(rows);
+            let mut scored = kept.len();
+            self.score_rows(query, row..end, &mut kept);
+            row = end;
+            if let Some(after) = after {
+                while scored < kept.len() {
+                    if cmp_sq8_candidate(&kept[scored], after).is_gt() {
+                        scored += 1;
+                    } else {
+                        kept.swap_remove(scored);
+                    }
+                }
+            }
+            // Selecting only once the list has doubled keeps the total work
+            // linear in the number of rows.
+            if kept.len() > count && (row == rows || kept.len() >= count.saturating_mul(2)) {
+                kept.select_nth_unstable_by(count, cmp_sq8_candidate);
+                kept.truncate(count);
+            }
+        }
+        kept
     }
 }
 
 #[inline]
-fn finalize_sq8_candidate(
-    meta: Sq8Meta,
-    raw_dot: f32,
-    q_sum: f64,
-    q_l1: f64,
-    q_norm: f64,
-    q_norm_sq: f64,
-    metric: DistanceMetric,
-) -> Sq8Candidate {
+fn finalize_sq8_candidate(meta: Sq8Meta, raw_dot: f32, query: &Sq8Query<'_>) -> Sq8Candidate {
+    let (q_norm, q_norm_sq) = (query.norm, query.norm_sq);
     let v_norm_sq = meta.norm_sq as f64;
     let v_norm = v_norm_sq.sqrt();
-    let approx_dot = (meta.min as f64) * q_sum + (meta.scale as f64) * (raw_dot as f64);
+    let approx_dot = (meta.min as f64) * query.sum + (meta.scale as f64) * (raw_dot as f64);
 
     // Conservative IEEE-754 f32 accumulation margin on top of the exact
     // Cauchy-Schwarz residual bound `||q||_2 * ||v - v_hat||_2`.
-    let fp_slack = (q_norm * v_norm + (meta.min.abs() as f64) * q_l1) * 1.5e-5 + 1.0e-5;
+    let fp_slack = (q_norm * v_norm + (meta.min.abs() as f64) * query.l1) * 1.5e-5 + 1.0e-5;
     let eps = q_norm * (meta.err_l2 as f64) + fp_slack;
     let upper_dot = approx_dot + eps;
 
-    let (approx_distance, lower_bound) = match metric {
+    let (approx_distance, lower_bound) = match query.metric {
         DistanceMetric::InnerProduct => (-(approx_dot as f32), -(upper_dot as f32)),
         DistanceMetric::Cosine => {
             let denom = q_norm * v_norm;
@@ -1092,7 +1127,13 @@ mod tests {
                         a.1.total_cmp(&b.1).then_with(|| a.0.raw().cmp(&b.0.raw()))
                     });
 
-                    let mut candidates = idx.score_all(query, metric).expect("score_all");
+                    let sq8_query = idx.prepare(query, metric).expect("prepare");
+                    let mut candidates = Vec::new();
+                    // Uneven blocks: the 4-row tiles must not depend on them.
+                    for rows in [0..1, 1..7, 7..n] {
+                        idx.score_rows(&sq8_query, rows, &mut candidates);
+                    }
+                    assert_eq!(candidates.len(), n);
                     // Every single vector MUST satisfy exact_dist >= lower_bound!
                     for cand in &candidates {
                         let exact =
@@ -1134,6 +1175,61 @@ mod tests {
                         assert!(
                             pruned > n / 2,
                             "expected >50% exact-bound pruning at dim={dim} metric={metric:?}, got pruned={pruned}/{n}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sq8_nearest_matches_a_full_sort_over_several_blocks() {
+        let (n, dim) = (SQ8_SCORE_BLOCK * 2 + 777, 8);
+        let mut dataset = make_synthetic_vectors(n, dim, 0x5EED);
+        // Equal distances across blocks are decided by entity id.
+        for row in (0..n).step_by(5) {
+            dataset[row].1 = dataset[2].1.clone();
+        }
+        let generation = VectorCollectionGeneration {
+            dim,
+            count: n,
+            backing: None,
+            segment_revisions: vec![(1, n as u64)],
+        };
+        let rows = dataset.iter().map(|(id, v)| (*id, v.as_slice()));
+        let idx = Sq8Index::build_from_iter(dim, generation, 8 << 20, rows).expect("sq8 index");
+        let order = |candidates: &[Sq8Candidate]| -> Vec<u64> {
+            candidates.iter().map(|c| c.entity_id.raw()).collect()
+        };
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::L2,
+            DistanceMetric::InnerProduct,
+        ] {
+            // The last query is the vector that repeats.
+            for row in [SQ8_SCORE_BLOCK + 1, n - 1, 2] {
+                let query = idx.prepare(&dataset[row].1, metric).expect("prepare");
+                let mut all = Vec::new();
+                idx.score_rows(&query, 0..n, &mut all);
+                all.sort_by(cmp_sq8_candidate);
+                for count in [
+                    1,
+                    16,
+                    160,
+                    SQ8_SCORE_BLOCK,
+                    SQ8_SCORE_BLOCK + 9,
+                    n - 1,
+                    n,
+                    n + 5,
+                ] {
+                    for start in [0, 1, 1000, n - 3, n] {
+                        let after = start.checked_sub(1).map(|last| &all[last]);
+                        let mut nearest = idx.nearest_after(&query, after, count);
+                        nearest.sort_by(cmp_sq8_candidate);
+                        assert_eq!(
+                            order(&nearest),
+                            order(&all[start..(start + count).min(n)]),
+                            "{metric:?}, row {row}, start {start}, count {count}"
                         );
                     }
                 }
