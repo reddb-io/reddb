@@ -375,7 +375,7 @@ pub(crate) fn runtime_vector_matches(
             .vector_sq8_cache()
             .get_if_fresh(&query.collection, generation)
         {
-            if let Some(mut candidates) = sq8_index.score_all(vector, metric) {
+            if let Some(sq8_query) = sq8_index.prepare(vector, metric) {
                 let score_of = |distance: f32| match metric {
                     DistanceMetric::Cosine => 1.0 - distance,
                     DistanceMetric::InnerProduct | DistanceMetric::L2 => -distance,
@@ -386,7 +386,8 @@ pub(crate) fn runtime_vector_matches(
                     DistanceMetric::InnerProduct => (-t) + 1e-6,
                 });
 
-                let mut pruned = 0u64;
+                let rows = sq8_index.len();
+                let mut examined = 0u64;
                 let mut reranked = 0u64;
                 let is_approx = query.mode == VectorSearchMode::Approximate;
                 // An approximate search compares only this many of the nearest
@@ -400,7 +401,7 @@ pub(crate) fn runtime_vector_matches(
                     stats.mode_executed = "approximate".to_string();
                     stats.index_used = true;
                     stats.fallback_reason = None;
-                    stats.approximate_distance_evaluations = sq8_index.len() as u64;
+                    stats.approximate_distance_evaluations = rows as u64;
                 } else {
                     stats.access_path = "vector_exact_scan".to_string();
                     stats.mode_executed = "exact".to_string();
@@ -409,9 +410,39 @@ pub(crate) fn runtime_vector_matches(
                 // Visit the nearest candidates first, in batches, instead of
                 // sorting all of them. Results do not depend on the visit order:
                 // `VectorTopK` ranks by exact score, then entity ID.
-                let mut batch_len = rerank_left.unwrap_or(k.saturating_mul(4).max(64));
+                let first_batch = rerank_left.unwrap_or(k.saturating_mul(4).max(64));
+                let mut batch_len = first_batch;
                 let mut sort_batch = true;
-                while !candidates.is_empty() {
+                // Hold one block of candidates, or one batch of the nearest ones,
+                // at a time: a full list would grow with the collection.
+                let mut candidates = Vec::new();
+                let mut next_row = 0usize;
+                let mut last_visited = None;
+                loop {
+                    if candidates.is_empty() {
+                        if rerank_left.is_some() {
+                            candidates = sq8_index.nearest_after(
+                                &sq8_query,
+                                last_visited.as_ref(),
+                                batch_len,
+                            );
+                            last_visited = candidates
+                                .iter()
+                                .copied()
+                                .max_by(crate::storage::engine::vector_sq8::cmp_sq8_candidate);
+                        } else {
+                            let end = next_row
+                                .saturating_add(crate::storage::engine::vector_sq8::SQ8_SCORE_BLOCK)
+                                .min(rows);
+                            sq8_index.score_rows(&sq8_query, next_row..end, &mut candidates);
+                            next_row = end;
+                            batch_len = first_batch;
+                            sort_batch = true;
+                        }
+                        if candidates.is_empty() {
+                            break;
+                        }
+                    }
                     if !is_approx {
                         if let Some(worst) = top.worst_distance() {
                             // The worst retained score never drops, so candidates
@@ -425,7 +456,6 @@ pub(crate) fn runtime_vector_matches(
                             });
                             let dropped = (before - candidates.len()) as u64;
                             crate::runtime::function_budget::charge(dropped)?;
-                            pruned += dropped;
                         }
                     }
                     let batch = batch_len.min(candidates.len());
@@ -448,10 +478,8 @@ pub(crate) fn runtime_vector_matches(
                     } else {
                         batch_len = batch_len.saturating_mul(2);
                     }
-                    let mut nearest = candidates.drain(..batch);
-                    while let Some(cand) = nearest.next() {
+                    for cand in candidates.drain(..batch) {
                         if rerank_left == Some(0) {
-                            pruned += 1 + nearest.len() as u64;
                             break;
                         }
                         crate::runtime::function_budget::charge(1)?;
@@ -461,10 +489,10 @@ pub(crate) fn runtime_vector_matches(
                                     .worst_distance()
                                     .is_some_and(|worst_d| cand.lower_bound > worst_d))
                         {
-                            pruned += 1;
                             rerank_left = rerank_left.map(|left| left - 1);
                             continue;
                         }
+                        examined += 1;
                         stats.candidates_examined += 1;
                         let visible = |entity: &UnifiedEntity| {
                             (snapshot.is_some() || entity.xmax == 0)
@@ -542,13 +570,14 @@ pub(crate) fn runtime_vector_matches(
                         }
                         rank(&entity);
                     }
-                    drop(nearest);
                     if rerank_left == Some(0) {
-                        pruned += candidates.len() as u64;
                         break;
                     }
                 }
-                crate::storage::engine::vector_sq8::record_sq8_search_stats(pruned, reranked);
+                crate::storage::engine::vector_sq8::record_sq8_search_stats(
+                    rows as u64 - examined,
+                    reranked,
+                );
                 stats.peak_topk_entries = top.len() as u64;
                 return Ok(top.finish());
             }
@@ -1280,14 +1309,18 @@ mod b144_vector_topk_tests {
     const DIM: usize = 8;
 
     /// Every fifth vector repeats, so equal scores must fall back to entity ID.
-    fn vector(row: usize) -> String {
+    fn values(row: usize) -> Vec<f32> {
         let seed = if row % 5 == 0 { 0 } else { row };
-        let values: Vec<String> = (0..DIM)
+        (0..DIM)
             .map(|dim| {
                 let mixed = (seed * 31 + dim * 17 + 7).wrapping_mul(2_654_435_761) >> 7;
-                format!("{:.4}", (mixed % 2000) as f32 / 1000.0 - 1.0)
+                (mixed % 2000) as f32 / 1000.0 - 1.0
             })
-            .collect();
+            .collect()
+    }
+
+    fn vector(row: usize) -> String {
+        let values: Vec<String> = values(row).iter().map(|x| format!("{x:.4}")).collect();
         format!("[{}]", values.join(", "))
     }
 
@@ -1473,6 +1506,66 @@ mod b144_vector_topk_tests {
                         assert_eq!(stats.candidates_examined, visited as u64);
                         assert_eq!(hits, full, "{filter} {limit}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b228_search_over_several_blocks_matches_the_full_scan() {
+        use crate::storage::engine::vector_sq8::{SQ8_APPROX_OVERFETCH, SQ8_SCORE_BLOCK};
+        const MANY: usize = SQ8_SCORE_BLOCK * 2 + 777;
+
+        let _lock = vector_sq8_override_lock();
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        // Without `CREATE VECTOR`, approximate searches use the SQ8 cache too.
+        rt.execute_query(&format!(
+            "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'first')",
+            vector(0)
+        ))
+        .expect("insert");
+        let store = rt.db().store();
+        let entities = (1..MANY)
+            .map(|row| UnifiedEntity::vector(store.next_entity_id(), "v", values(row)))
+            .collect();
+        store.bulk_insert("v", entities).expect("bulk insert");
+
+        // The nearest rows are in the first, the second or the last block.
+        for row in [42, SQ8_SCORE_BLOCK + 1, MANY - 1] {
+            // The largest limits keep more candidates than one block holds.
+            for limit in [1, 10, 100, 300, SQ8_SCORE_BLOCK + 10] {
+                let sql = |mode: &str| {
+                    format!(
+                        "VECTOR SEARCH v SIMILAR TO {} MODE {mode} LIMIT {limit}",
+                        vector(row)
+                    )
+                };
+                let full = {
+                    let _off = ScopedVectorSq8Override::force(false);
+                    search(&rt, &sql("EXACT")).0
+                };
+                let _on = ScopedVectorSq8Override::force(true);
+                // The first search builds the cache when it is missing.
+                search(&rt, &sql("EXACT"));
+                let (hits, stats) = search(&rt, &sql("EXACT"));
+                assert_eq!(hits, full, "row {row}, limit {limit}");
+                if limit <= 10 {
+                    assert!(
+                        stats.candidates_examined < (MANY / 2) as u64,
+                        "row {row}, limit {limit}: examined {}",
+                        stats.candidates_examined
+                    );
+                }
+                let (hits, stats) = search(&rt, &sql("APPROXIMATE"));
+                assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
+                assert_eq!(hits.len(), limit, "approximate, row {row}");
+                let window = (limit * SQ8_APPROX_OVERFETCH).min(MANY);
+                assert_eq!(
+                    stats.candidates_examined, window as u64,
+                    "approximate, row {row}, limit {limit}"
+                );
+                if window == MANY {
+                    assert_eq!(hits, full, "approximate, row {row}, limit {limit}");
                 }
             }
         }
