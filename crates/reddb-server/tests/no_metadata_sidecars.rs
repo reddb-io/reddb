@@ -1,5 +1,6 @@
 //! Database metadata belongs to the database's own recovery boundary.
 use reddb_server::api::DurabilityMode;
+use reddb_server::storage::engine::pager_warmup::warmup_manifest_path;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use std::path::Path;
 
@@ -29,10 +30,12 @@ fn assert_database_state_files_only(root: &Path) {
             let name = name.to_str().expect("file name");
             // Security audit output is diagnostic evidence, not a recovery
             // sidecar. Preserve the independent security evidence sink.
+            // The warmup file only names pages to read early on the next open.
             assert!(
                 name == "data.rdb"
                     || Some(entry.file_name().as_os_str())
                         == reddb_file::unified_wal_path(&root.join("data.rdb")).file_name()
+                    || path == warmup_manifest_path(&root.join("data.rdb"))
                     || name == ".audit.log",
                 "unexpected database sidecar: {}",
                 path.display()
@@ -726,4 +729,60 @@ fn queue_table_relevance_join_survives_cold_boot() {
             assert_database_state_files_only(directory.path());
         }
     }
+}
+
+#[test]
+fn a_missing_stale_or_foreign_warmup_file_does_not_change_what_a_database_returns() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = |name: &str| directory.path().join(name).join("data.rdb");
+    let open = |name: &str| {
+        RedDBRuntime::with_options(options(&path(name), false)).expect("open the database")
+    };
+    let sum = |rt: &RedDBRuntime| {
+        let read = rt
+            .execute_query("SELECT id, note FROM warm ORDER BY id")
+            .expect("read");
+        read.result
+            .records
+            .iter()
+            .map(|row| (row.get("id").cloned(), row.get("note").cloned()))
+            .collect::<Vec<_>>()
+    };
+    let fill = |name: &str, rows: usize| {
+        std::fs::create_dir(directory.path().join(name)).expect("database directory");
+        let rt = open(name);
+        rt.execute_query("CREATE TABLE warm (id INT, note TEXT)")
+            .expect("table");
+        for id in 0..rows {
+            let note = format!("{name}-{id}-").repeat(100);
+            rt.execute_query(&format!(
+                "INSERT INTO warm (id, note) VALUES ({id}, '{note}')"
+            ))
+            .expect("row");
+        }
+        rt.checkpoint().expect("checkpoint");
+    };
+    fill("small", 20);
+    fill("large", 400);
+    let warmup = |name: &str| warmup_manifest_path(&path(name));
+    let stale = std::fs::read(warmup("small")).expect("warmup file");
+    let foreign = std::fs::read(warmup("large")).expect("warmup file");
+    assert_ne!(stale, foreign);
+
+    let mut expected = sum(&open("small"));
+    assert_eq!(expected.len(), 20);
+    for hint in [None, Some(&stale), Some(&foreign)] {
+        match hint {
+            Some(bytes) => std::fs::write(warmup("small"), bytes).expect("replace the file"),
+            None => std::fs::remove_file(warmup("small")).expect("remove the file"),
+        }
+        let rt = open("small");
+        assert_eq!(sum(&rt), expected);
+        // The stale list is older than these pages on the next pass.
+        rt.execute_query("UPDATE warm SET note = 'changed' WHERE id < 10")
+            .expect("update");
+        rt.checkpoint().expect("checkpoint");
+        expected = sum(&rt);
+    }
+    assert_eq!(sum(&open("small")), expected);
 }

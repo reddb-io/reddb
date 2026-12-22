@@ -528,6 +528,7 @@ impl RedDBRuntime {
         for owned in [
             reddb_file::unified_wal_path(&path),
             reddb_file::engine_wal_path(&path),
+            crate::storage::engine::pager_warmup::warmup_manifest_path(&path),
             path.clone(),
         ] {
             match std::fs::symlink_metadata(&owned) {
