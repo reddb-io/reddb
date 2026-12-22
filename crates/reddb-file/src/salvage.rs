@@ -142,6 +142,9 @@ pub fn salvage_embedded_store(
     }
     EmbeddedRdbArtifact::create_with_snapshot(destination, &snapshot)?;
     if !wal_payloads.is_empty() {
+        // The source log may be larger than the one a new file starts with.
+        let wal_bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(&wal_payloads)?;
+        EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(destination, &snapshot, wal_bytes)?;
         EmbeddedRdbArtifact::append_wal_payloads(destination, &wal_payloads)?;
     }
 
