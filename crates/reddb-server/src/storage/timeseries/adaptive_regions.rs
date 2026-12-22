@@ -1316,6 +1316,32 @@ fn entity_visible_under_current_snapshot_fast(entity: &UnifiedEntity) -> bool {
     crate::runtime::execution_context::entity_visible_under_current_snapshot(entity)
 }
 
+/// A shared region claims the whole source revision, including rows outside
+/// this window. A visible predecessor with a newer deletion is unsafe too.
+fn cacheable_version(
+    entity: &UnifiedEntity,
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+    snapshot_mgr: Option<&reddb_engine::transaction::snapshot::SnapshotManager>,
+) -> bool {
+    if snapshot_mgr.is_some_and(|sm| {
+        (entity.xmin != 0 && sm.is_active(entity.xmin))
+            || (entity.xmax != 0 && sm.is_active(entity.xmax))
+    }) {
+        return false;
+    }
+    if entity.xmax == 0 {
+        return entity_is_visible(entity, snapshot);
+    }
+    // A committed tombstone is safe to omit only if the statement sees
+    // both the insertion and deletion. Otherwise it may still need the row.
+    snapshot.is_some_and(|ctx| {
+        ctx.snapshot.sees(entity.xmin, 0)
+            && ctx.snapshot.sees(entity.xmax, 0)
+            && !ctx.manager.is_aborted(entity.xmin)
+            && !ctx.manager.is_aborted(entity.xmax)
+    })
+}
+
 /// Raw oracle scan over `manager` for exact window `[start_ns, end_ns)`.
 /// Returns `Ok(None)` if a row fails exact numeric/HLL eligibility (e.g. float
 /// or NULL in numeric mode) so SQL callers can fall back seamlessly to the
@@ -1541,25 +1567,14 @@ fn build_region_from_source(
                 return false;
             }
             seen += 1;
+            // Skipping even one invisible row would mark its revision as consumed.
+            if !cacheable_version(entity, snapshot, snapshot_mgr) {
+                abort_build = true;
+                return false;
+            }
             let raw_id = entity.id.raw();
-            if raw_id > max_eid {
-                max_eid = raw_id;
-            }
-            // Never cache uncommitted / active-writer rows into shared rings.
-            if let Some(sm) = snapshot_mgr {
-                if (entity.xmin != 0 && sm.is_active(entity.xmin))
-                    || (entity.xmax != 0 && sm.is_active(entity.xmax))
-                {
-                    if let Some(ts) = extract_entity_ts_any(entity, req, cols) {
-                        if ts >= req.end_ns {
-                            return true;
-                        }
-                    }
-                    abort_build = true;
-                    return false;
-                }
-            }
-            if !entity_is_visible(entity, snapshot) {
+            max_eid = max_eid.max(raw_id);
+            if entity.xmax != 0 {
                 return true;
             }
             let ts = match extract_entity_ts_if_matching(entity, req, cols) {
@@ -1761,7 +1776,6 @@ fn sync_and_evaluate_region(
         .map(|m| m.saturating_add(1))
         .unwrap_or(decomp.last_full_min);
 
-    let mut advance_checkpoint_revs = true;
     let mut new_max_eid = region.max_entity_id;
 
     if backing_changed || current_ckpts != region.checkpoint_revisions {
@@ -1875,6 +1889,16 @@ fn sync_and_evaluate_region(
             }
         };
 
+        // Validate the entire suffix before mutating any slot or watermark.
+        // A writer may already have committed but still be hidden by this read.
+        if items.iter().any(|(_, entity)| {
+            entity
+                .as_ref()
+                .is_some_and(|row| !cacheable_version(row, snapshot, snapshot_mgr))
+        }) {
+            return Ok(None);
+        }
+
         for (eid, ent_opt) in items {
             let raw_id = eid.raw();
             let Some(entity) = ent_opt else {
@@ -1889,11 +1913,6 @@ fn sync_and_evaluate_region(
                 continue;
             };
 
-            let active_xmin =
-                snapshot_mgr.is_some_and(|sm| entity.xmin != 0 && sm.is_active(entity.xmin));
-            let active_xmax =
-                snapshot_mgr.is_some_and(|sm| entity.xmax != 0 && sm.is_active(entity.xmax));
-
             let ts = match extract_entity_ts_if_matching(&entity, req, cols) {
                 Ok(Some(ts)) => ts,
                 Ok(None) => continue,
@@ -1901,27 +1920,7 @@ fn sync_and_evaluate_region(
             };
             let m = ts / ADAPTIVE_SEGMENT_NS;
 
-            if active_xmin || active_xmax {
-                if !backing_changed
-                    && ts >= req.end_ns
-                    && raw_id > region.max_entity_id
-                    && !active_xmax
-                {
-                    // Concurrent post-cutoff writer: do not advance checkpoint
-                    // cursor past this active entity so the next tick folds it.
-                    advance_checkpoint_revs = false;
-                    continue;
-                }
-                // Active uncommitted write inside our window (or across a
-                // backing revision cut): fail closed!
-                return Ok(None);
-            }
-
-            let is_pure_append = raw_id > region.max_entity_id
-                && entity.xmax == 0
-                && entity_is_visible(&entity, snapshot);
-
-            if is_pure_append {
+            if raw_id > region.max_entity_id && entity.xmax == 0 {
                 if raw_id > new_max_eid {
                     new_max_eid = raw_id;
                 }
@@ -2008,13 +2007,11 @@ fn sync_and_evaluate_region(
         if suffix_applied {
             inc(&counters.suffix_updates, &GLOBAL_COUNTERS.suffix_updates);
         }
-        if advance_checkpoint_revs {
-            region.backing_revision = backing_rev;
-            region.checkpoint_revisions = current_ckpts;
-            region.source_count = current_count;
-            region.next_eid_watermark = current_next_eid;
-            region.max_entity_id = new_max_eid;
-        }
+        region.backing_revision = backing_rev;
+        region.checkpoint_revisions = current_ckpts;
+        region.source_count = current_count;
+        region.next_eid_watermark = current_next_eid;
+        region.max_entity_id = new_max_eid;
     }
 
     // Determine which full minutes in `[first_full_min, last_full_min)` are
@@ -2114,6 +2111,13 @@ fn sync_and_evaluate_region(
             if !ok {
                 return Ok(None);
             }
+        }
+        // An edge probe or refill may have raced a change after the suffix
+        // was validated. Do not combine data from two different revisions.
+        if manager.backing_revision() != region.backing_revision
+            || manager.checkpoint_revisions() != region.checkpoint_revisions
+        {
+            return Ok(None);
         }
     }
 
@@ -2386,6 +2390,8 @@ pub fn evaluate_window(
     let engine = engine_for_store(&store);
     let config = resolve_config(&store, &engine);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    #[cfg(test)]
+    b78c_tests::pause_after_snapshot();
     let snapshot_mgr = db
         .runtime
         .get()
@@ -2490,7 +2496,19 @@ pub fn evaluate_window(
     let mut used_fallback = false;
     let mut revision_confirmed = true;
 
-    if let Some(mut region) = existing_slot {
+    // Another reader can publish a newer slot after our snapshot, leaving
+    // no suffix to inspect. Check after taking the slot, outside the engine
+    // lock. Reserved autocommit IDs can be issued below the snapshot's xid.
+    let stale_snapshot = existing_slot.is_some()
+        && snapshot.as_ref().is_some_and(|ctx| {
+            ctx.manager.peek_next_xid().saturating_sub(1) > ctx.snapshot.xid
+                || ctx.manager.snapshot_hides_writers(&ctx.snapshot)
+        });
+    if stale_snapshot {
+        candidate_region = existing_slot;
+        used_fallback = true;
+        revision_confirmed = false;
+    } else if let Some(mut region) = existing_slot {
         region.last_used_tick = tick;
         match sync_and_evaluate_region(
             db,
@@ -2728,6 +2746,145 @@ mod b78c_tests {
             &format!("SET CONFIG {CONFIG_HLL_MIN_ROWS_KEY} = {hll_min_rows}"),
         );
         exec(rt, "SELECT TS_ADAPTIVE_RESET() AS j");
+    }
+
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
+
+    thread_local! {
+        static SNAPSHOT_PAUSE: std::cell::Cell<Option<(Sender<()>, Receiver<()>)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn pause_after_snapshot() {
+        if let Some((ready, resume)) = SNAPSHOT_PAUSE.take() {
+            ready.send(()).expect("writer waiting");
+            resume
+                .recv_timeout(Duration::from_secs(10))
+                .expect("writer committed");
+        }
+    }
+
+    fn race_window(mode: &str, kind: &str, warm: usize, mutation: &str) {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        // Repeated SQL must reach the adaptive engine on every observation.
+        exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+        exec(
+            &rt,
+            "CREATE TABLE samples (id INT PRIMARY KEY, series INT, ts BIGINT, val INT)",
+        );
+        exec(&rt, "INSERT INTO samples (id,series,ts,val) VALUES (1,0,61000000000,11),(2,0,121000000000,22)");
+        configure_adaptive(&rt, mode, true, 1);
+        let query = |end: u64| {
+            format!(
+                "SELECT TS_ADAPTIVE_WINDOW('samples','ts','series',0,'val',\
+                 60000000000,{end},'{kind}',14) AS j"
+            )
+        };
+        let sql = query(135_000_000_000);
+        let next = query(165_000_000_000);
+        let mut before = query_adaptive_json(&rt, &sql);
+        for _ in 1..warm {
+            before = query_adaptive_json(&rt, &sql);
+        }
+        assert_eq!(before["slots"].as_u64(), Some(u64::from(warm == 3)));
+
+        // A real SQL reader retains the old statement snapshot while the writer
+        // commits. No sleeps or process-wide hooks shared with unrelated tests.
+        let paused = std::thread::scope(|scope| {
+            let (ready, wait) = channel();
+            let (resume, committed) = channel();
+            let reader = scope.spawn(|| {
+                SNAPSHOT_PAUSE.set(Some((ready, committed)));
+                query_adaptive_json(&rt, &sql)
+            });
+            wait.recv_timeout(Duration::from_secs(10))
+                .expect("reader took snapshot");
+            match mutation {
+                "ttl" => rt.db().set_collection_default_ttl_ms("samples", 60_000),
+                "newer reader" => {
+                    exec(&rt, APPEND);
+                    let advanced = query_adaptive_json(&rt, &sql);
+                    assert_eq!(advanced["served"].as_str(), Some("candidate"));
+                    assert_eq!(advanced["value"]["n"].as_u64(), Some(3));
+                }
+                sql => {
+                    exec(&rt, sql);
+                }
+            }
+            resume.send(()).expect("resume reader");
+            reader.join().expect("reader completed")
+        });
+        let fresh = query_adaptive_json(&rt, &next);
+        let repeated = query_adaptive_json(&rt, &next);
+        configure_adaptive(&rt, "off", true, 1);
+        let oracle = query_adaptive_json(&rt, &next);
+        assert_eq!(
+            paused["value"], before["value"],
+            "statement snapshot: {mutation}"
+        );
+        for result in [&fresh, &repeated] {
+            assert_eq!(result["value"], oracle["value"], "fresh read: {mutation}");
+            if result["shadow"] != crate::serde_json::Value::Null {
+                assert_eq!(result["shadow"], oracle["value"], "shadow: {mutation}");
+            }
+        }
+        assert_eq!(paused["served"].as_str(), Some("raw"), "{mutation}");
+        assert_eq!(paused["fallback"].as_bool(), Some(true), "{mutation}");
+        assert_eq!(paused["shadow"], crate::serde_json::Value::Null);
+        assert_eq!(paused["source_revision_confirmed"].as_bool(), Some(false));
+        assert_eq!(paused["slots"], before["slots"], "keep the proven cut");
+        if mutation == APPEND || mutation == "newer reader" {
+            if mode == "shadow" {
+                assert_ne!(repeated["shadow"], crate::serde_json::Value::Null);
+            } else {
+                assert_eq!(repeated["served"].as_str(), Some("candidate"));
+            }
+        }
+        if mutation == "ttl" {
+            assert_eq!(repeated["served"].as_str(), Some("raw"));
+        }
+    }
+
+    const APPEND: &str = "INSERT INTO samples (id,series,ts,val) VALUES (3,0,130000000000,33)";
+
+    #[test]
+    fn b142_admission_rejects_invisible_append() {
+        race_window("opt_in", "numeric", 2, APPEND);
+    }
+
+    #[test]
+    fn b142_hit_rejects_invisible_append_and_future_edge() {
+        race_window("opt_in", "numeric", 3, APPEND);
+        race_window(
+            "opt_in",
+            "numeric",
+            3,
+            "INSERT INTO samples (id,series,ts,val) VALUES (3,0,145000000000,33)",
+        );
+    }
+
+    #[test]
+    fn b142_old_reader_cannot_reuse_a_newer_readers_slot() {
+        race_window("opt_in", "numeric", 3, "newer reader");
+    }
+
+    #[test]
+    fn b142_shadow_and_hll_reject_invisible_versions() {
+        race_window("shadow", "numeric", 3, APPEND);
+        race_window("shadow", "hll", 2, APPEND);
+        race_window("opt_in", "hll", 3, APPEND);
+    }
+
+    #[test]
+    fn b142_update_delete_and_ttl_fail_closed() {
+        for mutation in [
+            "UPDATE samples SET val = 77 WHERE id = 1",
+            "DELETE FROM samples WHERE id = 2",
+            "ttl",
+        ] {
+            race_window("opt_in", "numeric", 3, mutation);
+        }
     }
 
     #[test]
