@@ -46,8 +46,8 @@ jobs:
       - if: matrix.code == 'without'
         run: |
           git fetch --no-tags origin main
-          git checkout "$(git merge-base HEAD origin/main)" -- crates/reddb-server/src crates/reddb-file/src
+          git checkout "$(git merge-base HEAD origin/main)" -- crates
           git status --short
-      - run: cargo nextest run --workspace --locked --profile ci --no-run -E 'binary(runtime_query_behavior)'
+      - run: cargo nextest run -p reddb-io-server --test runtime_query_behavior --locked --profile ci --no-run -E 'binary(runtime_query_behavior)'
       - run: |
-          for i in $(seq 40); do echo "== try $i"; cargo nextest run --workspace --locked --profile ci --no-fail-fast -E 'binary(runtime_query_behavior)' || true; done
+          for i in $(seq 40); do echo "== try $i"; cargo nextest run -p reddb-io-server --test runtime_query_behavior --locked --profile ci --no-fail-fast -E 'binary(runtime_query_behavior)' || true; done
