@@ -1,19 +1,20 @@
-//! Accounts and access rights are saved in the vault. With login on and no
-//! vault they exist only in memory, so every place that accepts a change to
-//! them says that it won't survive a restart.
+//! Accounts and access rights are saved in the vault. Without a vault they
+//! exist only in memory, so every place that accepts a change to them says that
+//! it won't survive a restart. That includes a server with login off, because
+//! it still accepts new accounts.
 
 use super::AuthStore;
 use crate::json::{Map, Value as JsonValue};
 
 const UNSAVED_ACCOUNTS_WARNING: &str = "the vault is off, so users, passwords, roles, API keys and access rights are kept only in memory and are lost when the server stops; to save them, start the server on a database file with --vault (or REDDB_VAULT=true) and REDDB_VAULT_PASSPHRASE";
 
-/// The warning to show when login is on and `store` can't save accounts.
+/// The warning to show when `store` can't save accounts.
 ///
 /// A vault that still waits for its first administrator counts as saved: it is
 /// written together with that administrator.
 pub(crate) fn unsaved_accounts_warning(store: &AuthStore) -> Option<&'static str> {
     let has_vault = store.is_vault_backed() || store.bootstrap_requires_certificate_delivery();
-    (store.is_enabled() && !has_vault).then_some(UNSAVED_ACCOUNTS_WARNING)
+    (!has_vault).then_some(UNSAVED_ACCOUNTS_WARNING)
 }
 
 /// Like [`unsaved_accounts_warning`], for a change that was just accepted. It
@@ -46,9 +47,10 @@ mod tests {
     }
 
     #[test]
-    fn warns_only_when_login_is_on_and_there_is_no_vault() {
-        assert!(unsaved_accounts_warning(&AuthStore::new(config(false))).is_none());
-        assert!(unsaved_accounts_warning(&AuthStore::new(config(true))).is_some());
+    fn warns_only_without_a_vault() {
+        for login in [false, true] {
+            assert!(unsaved_accounts_warning(&AuthStore::new(config(login))).is_some());
+        }
 
         let directory = tempfile::tempdir().expect("directory");
         let open = |name: &str| {

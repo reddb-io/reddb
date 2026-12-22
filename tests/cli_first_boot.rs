@@ -1370,6 +1370,45 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
     );
 }
 
+/// A server with login off still accepts new accounts, so it must say that they
+/// are lost. It has nothing to warn about before that.
+#[test]
+fn server_with_login_off_warns_when_an_account_is_created() {
+    const WARNING: &str = "the vault is off, so users, passwords";
+    let dir = support::temp_data_dir("unsaved-accounts-login-off");
+    let db_path = dir.join("data.rdb").display().to_string();
+    let http_addr = format!("127.0.0.1:{}", free_port());
+    let args = [
+        "server",
+        "--path",
+        &db_path,
+        "--no-log-file",
+        "--http",
+        "--http-bind",
+        &http_addr,
+    ];
+    let mut server =
+        spawn_server_with_envs(&args, &dir.join("server.stderr"), &[("RUST_LOG", "warn")]);
+    assert!(
+        wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+        "server must serve; stderr:\n{}",
+        server.stderr()
+    );
+    assert!(!server.stderr().contains(WARNING), "{}", server.stderr());
+
+    let ann = r#"{"username":"ann","password":"ann-secret","role":"write"}"#;
+    let (status, text) = http_post(&http_addr, "/auth/users", None, ann);
+    assert_eq!(status, 201, "{text}");
+    let answer: serde_json::Value = serde_json::from_str(&text).expect("json answer");
+    let warning = answer["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(WARNING), "{text}");
+    assert!(
+        wait_for_stderr_contains(&mut server, WARNING, Duration::from_secs(10)),
+        "the log must have the warning too; stderr:\n{}",
+        server.stderr()
+    );
+}
+
 /// With login on and no vault, accounts exist only in memory. The server says
 /// so at startup and when an account changes, and stops once the vault is on.
 #[test]
