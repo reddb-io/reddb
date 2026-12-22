@@ -7406,40 +7406,53 @@ mod search_scan_tests {
         );
     }
 
-    #[test]
-    fn b188_multimodal_limit_and_types_rank_the_same_on_disk_and_in_memory() {
-        let directory = tempfile::tempdir().expect("temporary database");
-        let runtime = open_paged(&directory.path().join("search.rdb"));
+    /// 60 table rows and 60 nodes. The best matches do not come first.
+    fn ranking_fixture(path: &std::path::Path) -> RedDBRuntime {
+        let runtime = open_paged(path);
         execute(&runtime, "CREATE TABLE people (name TEXT)");
         for index in 0..60 {
             let name = ["one", "one two", "one two three"][index % 3];
-            execute(
-                &runtime,
-                &format!("INSERT INTO people (name) VALUES ('{name}')"),
-            );
-            execute(
-                &runtime,
-                &format!("INSERT INTO links NODE (label, node_type) VALUES ('{name}', 'n')"),
-            );
-        }
-        let searches = || {
-            let mut results = Vec::new();
-            for limit in [1, 7, 25, 45, 200] {
-                for types in [None, Some(&["graph_node"][..]), Some(&["table"][..])] {
-                    results.push(multimodal(&runtime, "one two three", None, types, limit));
-                }
+            for query in [
+                format!("INSERT INTO people (name) VALUES ('{name}')"),
+                format!(
+                    "INSERT INTO links NODE (label, node_type, name) VALUES ('p', 'n', '{name}')"
+                ),
+            ] {
+                execute(&runtime, &query);
             }
-            results
-        };
-        let in_memory = searches();
-        assert_eq!(in_memory[0].len(), 1);
-        assert_eq!(in_memory.last().expect("tables").len(), 60);
-        assert_eq!(rows_on_disk(&runtime, "people"), 0);
-        runtime.checkpoint().expect("move rows to disk");
-        assert_eq!(rows_on_disk(&runtime, "people"), 60);
-        assert_eq!(searches(), in_memory);
+        }
+        runtime
+    }
+
+    /// Every limit returns the start of the complete ranking, in memory and on
+    /// disk.
+    fn assert_limits_cut_the_full_ranking(types: Option<&[&str]>, matches: usize) {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = ranking_fixture(&directory.path().join("search.rdb"));
+        let search = |limit| multimodal(&runtime, "one two three", None, types, limit);
+        let full = search(200);
+        assert_eq!(full.len(), matches);
+        for on_disk in [0, 60] {
+            assert_eq!(rows_on_disk(&runtime, "people"), on_disk);
+            assert_eq!(search(200), full);
+            for limit in [1, 7, 25, 45] {
+                assert_eq!(search(limit), full[..limit], "limit {limit}, {on_disk}");
+            }
+            runtime.checkpoint().expect("move rows to disk");
+        }
         // The context scan stops after twice the limit.
         assert_eq!(context(&runtime, "one", Some(&["people"]), 5).len(), 5);
+    }
+
+    #[test]
+    fn b188_multimodal_limits_keep_the_best_matches() {
+        assert_limits_cut_the_full_ranking(None, 120);
+    }
+
+    #[test]
+    fn b188_multimodal_limits_count_only_the_requested_types() {
+        assert_limits_cut_the_full_ranking(Some(&["graph_node"]), 60);
+        assert_limits_cut_the_full_ranking(Some(&["table"]), 60);
     }
 
     #[test]
