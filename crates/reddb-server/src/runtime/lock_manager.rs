@@ -447,7 +447,7 @@ impl LockManager {
                 let previous_mode = lock.holders.get(&txn_id).copied();
                 let already_held = previous_mode.is_some();
                 lock.grant(txn_id, mode);
-                if is_non_intent && !previous_mode.is_some_and(|m| !is_intent_only_mode(m)) {
+                if is_non_intent && previous_mode.is_none_or(is_intent_only_mode) {
                     self.non_intent_held.fetch_add(1, Ordering::AcqRel);
                 }
 

@@ -652,10 +652,10 @@ impl LiveClusterCoordinator {
     // the vacancy and triggers fence release + eviction.
     pub(super) fn retain_displaced_base(&self, wire: &WireRangeOwnership) -> bool {
         if wire.hot_mirror_replicas.len() + 2 != usize::from(wire.replication_factor)
-            || !self
+            || self
                 .runtime
                 .get()
-                .is_some_and(|r| r.db().options().data_path.is_some())
+                .is_none_or(|r| r.db().options().data_path.is_none())
         {
             return false;
         }

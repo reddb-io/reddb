@@ -4883,14 +4883,10 @@ impl RedDBRuntime {
                                         relay_deferral,
                                         super::impl_primary_replica_file::RelayDeferral::SealReady
                                     );
-                                    if matches!(
+                                    has_buffered_relay = matches!(
                                         relay_deferral,
                                         super::impl_primary_replica_file::RelayDeferral::Buffered
-                                    ) {
-                                        has_buffered_relay = true;
-                                    } else {
-                                        has_buffered_relay = false;
-                                    }
+                                    );
                                     let hold_relay_for_crash = deferred_relay
                                         && replica_loop_crash_matches(
                                             REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY,

@@ -489,12 +489,10 @@ impl<'a> CheckpointWalReader<'a> {
         if lane_id >= self.lanes.len() {
             return Ok(None);
         }
-        let needs_refresh = match &self.lanes[lane_id] {
-            Some(open) if open.generation == generation && required_end <= open.durable_lsn => {
-                false
-            }
-            _ => true,
-        };
+        let needs_refresh = !matches!(
+            &self.lanes[lane_id],
+            Some(open) if open.generation == generation && required_end <= open.durable_lsn
+        );
         if needs_refresh {
             let Some(durable_lsn) = self.store.paged_wal_durable_lsn(lane_id, generation) else {
                 self.lanes[lane_id] = None;

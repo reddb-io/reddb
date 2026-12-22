@@ -181,7 +181,7 @@ fn zero_fill_file_to(file: &mut std::fs::File, target_len: u64) -> std::io::Resu
     if current_len >= target_len {
         return Ok(current_len);
     }
-    const ZERO_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    static ZERO_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
     let mut remaining = target_len - current_len;
     while remaining > 0 {
         let to_write =
@@ -206,6 +206,7 @@ impl ReplicaStageWal {
         // so fixed-extent in-place overwrites and resets work on both Windows and Unix.
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false) // Recover the valid prefix before resuming in-place writes.
             .read(true)
             .write(true)
             .open(path)?;

@@ -829,42 +829,40 @@ pub(crate) fn execute_runtime_indexed_join(
                                 cur = next[pos];
                             }
                         }
-                    } else if let Some(key) = runtime_join_lookup_key(v) {
-                        if let RuntimeJoinKey::Number(bits) = key {
-                            let f = f64::from_bits(bits);
-                            if f.is_finite()
-                                && f.fract() == 0.0
-                                && f >= i64::MIN as f64
-                                && f < 9_223_372_036_854_775_808.0
-                            {
-                                let n = f as i64;
-                                if let Some(&head) = heads.get(&n) {
-                                    let mut cur = head;
-                                    while cur != FLAT_CHAIN_END {
-                                        crate::runtime::function_budget::charge(1)?;
-                                        let pos = cur as usize;
-                                        let idx = right_int_keys[pos].1 as usize;
-                                        let right_record = &right_records[idx];
-                                        if join_condition_matches(
-                                            left_record,
-                                            left_table_name,
-                                            left_table_alias,
-                                            left_join_field,
-                                            right_record,
-                                            right_table_name,
-                                            right_table_alias,
-                                            right_join_field,
-                                        ) {
-                                            matched = true;
-                                            if need_matched_right {
-                                                matched_right[idx] = true;
-                                            }
-                                            records.push(
-                                                merger.merge(Some(left_record), Some(right_record)),
-                                            );
+                    } else if let Some(RuntimeJoinKey::Number(bits)) = runtime_join_lookup_key(v) {
+                        let f = f64::from_bits(bits);
+                        if f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= i64::MIN as f64
+                            && f < 9_223_372_036_854_775_808.0
+                        {
+                            let n = f as i64;
+                            if let Some(&head) = heads.get(&n) {
+                                let mut cur = head;
+                                while cur != FLAT_CHAIN_END {
+                                    crate::runtime::function_budget::charge(1)?;
+                                    let pos = cur as usize;
+                                    let idx = right_int_keys[pos].1 as usize;
+                                    let right_record = &right_records[idx];
+                                    if join_condition_matches(
+                                        left_record,
+                                        left_table_name,
+                                        left_table_alias,
+                                        left_join_field,
+                                        right_record,
+                                        right_table_name,
+                                        right_table_alias,
+                                        right_join_field,
+                                    ) {
+                                        matched = true;
+                                        if need_matched_right {
+                                            matched_right[idx] = true;
                                         }
-                                        cur = next[pos];
+                                        records.push(
+                                            merger.merge(Some(left_record), Some(right_record)),
+                                        );
                                     }
+                                    cur = next[pos];
                                 }
                             }
                         }

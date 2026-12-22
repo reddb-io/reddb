@@ -788,7 +788,7 @@ impl UnifiedStore {
                     // Only pre-verify strictly append-only rows above `base_max_id`
                     // so updates/deletes/deferred rows pass through authoritative
                     // under-lock handling without extra base B-tree reads off-lock.
-                    if !base_max_id.is_some_and(|max_id| id.raw() > max_id)
+                    if base_max_id.is_none_or(|max_id| id.raw() <= max_id)
                         || pending_vault.contains(&id)
                         || superseded_during_prep.contains(&id)
                     {
@@ -1449,7 +1449,7 @@ impl UnifiedStore {
                                     normalized.xmax = 0;
                                     after_key = key_posting(&normalized);
                                     if let Some(specs) = specs {
-                                        for (name, _) in &keys.secondary {
+                                        for name in keys.secondary.keys() {
                                             match posting(
                                                 specs[name].projector.as_ref(),
                                                 &normalized,
@@ -1465,7 +1465,7 @@ impl UnifiedStore {
                                 } else {
                                     after_key = key_posting(entity);
                                     if let Some(specs) = specs {
-                                        for (name, _) in &keys.secondary {
+                                        for name in keys.secondary.keys() {
                                             match posting(specs[name].projector.as_ref(), entity) {
                                                 Ok(p) => secondary_after.push(p),
                                                 Err(err) => {
