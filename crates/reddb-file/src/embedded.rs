@@ -4,6 +4,7 @@
 //! carries its superblock pair, internal manifest, WAL reservation, and current
 //! store snapshot inside the `.rdb` file itself.
 
+use crate::store_wal::{append_merged_store_wal_payloads, merged_store_wal_payloads_len};
 use crate::vfs::VfsFile;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -372,7 +373,11 @@ impl EmbeddedRdbArtifact {
         })
     }
 
+    /// WAL bytes that one append of `payloads` takes.
     pub fn wal_payloads_encoded_len(payloads: &[Vec<u8>]) -> RdbFileResult<u64> {
+        if let Some(merged) = merged_store_wal_payloads_len(payloads) {
+            return Ok(WAL_FRAME_HEADER_BYTES as u64 + u64::from(merged));
+        }
         let mut len = 0u64;
         for payload in payloads {
             let payload_len = u32::try_from(payload.len()).map_err(|_| {
@@ -1113,38 +1118,42 @@ fn decode_legacy_wal_frame(bytes: &[u8], start: usize) -> Option<DecodedWalFrame
     })
 }
 
-fn encode_wal_frame(
+/// Append one frame to `out` and return its checksum, which the next frame
+/// names. `write_payload` writes the payload in place and returns its hash.
+fn append_wal_frame(
+    out: &mut Vec<u8>,
     base_generation: u64,
     sequence: u64,
     previous_frame_crc: u32,
-    payload: &[u8],
-) -> RdbFileResult<(Vec<u8>, u32)> {
-    let payload_len = u32::try_from(payload.len())
+    write_payload: impl FnOnce(&mut Vec<u8>) -> std::io::Result<crc32fast::Hasher>,
+) -> RdbFileResult<u32> {
+    let start = out.len();
+    let payload_start = start + WAL_FRAME_HEADER_BYTES;
+    out.resize(payload_start, 0);
+    let payload_hasher = write_payload(out)?;
+    let payload_len = u32::try_from(out.len() - payload_start)
         .map_err(|_| RdbFileError::InvalidOperation("embedded wal payload too large".into()))?;
-    let mut payload_hasher = crc32fast::Hasher::new();
-    payload_hasher.update(payload);
     let payload_crc = payload_hasher.clone().finalize();
-    let mut frame = Vec::with_capacity(WAL_FRAME_HEADER_BYTES + payload.len());
-    frame.extend_from_slice(WAL_FRAME_MAGIC);
-    frame.extend_from_slice(&WAL_FRAME_VERSION.to_le_bytes());
-    frame.extend_from_slice(&(WAL_FRAME_HEADER_BYTES as u16).to_le_bytes());
-    frame.extend_from_slice(&base_generation.to_le_bytes());
-    frame.extend_from_slice(&sequence.to_le_bytes());
-    frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.extend_from_slice(&payload_crc.to_le_bytes());
-    frame.extend_from_slice(&previous_frame_crc.to_le_bytes());
+    let mut header = Vec::with_capacity(WAL_FRAME_HEADER_BYTES);
+    header.extend_from_slice(WAL_FRAME_MAGIC);
+    header.extend_from_slice(&WAL_FRAME_VERSION.to_le_bytes());
+    header.extend_from_slice(&(WAL_FRAME_HEADER_BYTES as u16).to_le_bytes());
+    header.extend_from_slice(&base_generation.to_le_bytes());
+    header.extend_from_slice(&sequence.to_le_bytes());
+    header.extend_from_slice(&payload_len.to_le_bytes());
+    header.extend_from_slice(&payload_crc.to_le_bytes());
+    header.extend_from_slice(&previous_frame_crc.to_le_bytes());
     let mut header_hasher = crc32fast::Hasher::new();
-    header_hasher.update(&frame);
+    header_hasher.update(&header);
     let header_crc = header_hasher.clone().finalize();
-    frame.extend_from_slice(&header_crc.to_le_bytes());
+    header.extend_from_slice(&header_crc.to_le_bytes());
+    out[start..payload_start].copy_from_slice(&header);
     // Combine the 44-byte header CRC with the already-computed payload CRC so
     // `payload` is hashed once instead of twice; mathematically identical to
-    // `crc32(&frame)`.
+    // hashing the whole frame.
     header_hasher.update(&header_crc.to_le_bytes());
     header_hasher.combine(&payload_hasher);
-    let frame_crc = header_hasher.finalize();
-    frame.extend_from_slice(payload);
-    Ok((frame, frame_crc))
+    Ok(header_hasher.finalize())
 }
 
 fn encode_superblock(superblock: EmbeddedRdbSuperblock) -> RdbFileResult<Vec<u8>> {
@@ -1815,13 +1824,36 @@ fn append_file(
     let mut sequence = wal_scan.next_sequence;
     let mut previous_frame_crc = wal_scan.previous_frame_crc;
     let mut encoded = Vec::with_capacity(encoded_len as usize);
-    for payload in payloads {
-        let (frame, frame_crc) =
-            encode_wal_frame(base_generation, sequence, previous_frame_crc, payload)?;
-        encoded.extend_from_slice(&frame);
-        previous_frame_crc = frame_crc;
+    if merged_store_wal_payloads_len(payloads).is_some() {
+        // One durability barrier confirms the whole append, so it shares one
+        // frame. A complete later frame then always belongs to a later append,
+        // and recovery can tell damage from an interrupted commit.
+        previous_frame_crc = append_wal_frame(
+            &mut encoded,
+            base_generation,
+            sequence,
+            previous_frame_crc,
+            |out| append_merged_store_wal_payloads(out, payloads),
+        )?;
         sequence = sequence.saturating_add(1);
+    } else {
+        for payload in payloads {
+            previous_frame_crc = append_wal_frame(
+                &mut encoded,
+                base_generation,
+                sequence,
+                previous_frame_crc,
+                |out| {
+                    out.extend_from_slice(payload);
+                    let mut hash = crc32fast::Hasher::new();
+                    hash.update(payload);
+                    Ok(hash)
+                },
+            )?;
+            sequence = sequence.saturating_add(1);
+        }
     }
+    debug_assert_eq!(encoded.len() as u64, encoded_len);
     let next_live_bytes = wal_scan.valid_bytes + encoded_len;
     let next_boundary = wal_boundary_after_live_bytes(&open, next_live_bytes)?;
 

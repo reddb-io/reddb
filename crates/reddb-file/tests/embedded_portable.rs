@@ -2,7 +2,10 @@ use std::cell::RefCell;
 use std::io::{self, SeekFrom};
 use std::rc::Rc;
 
-use reddb_file::{EmbeddedRdbArtifact, EmbeddedRdbFile, OpenMode, StdVfs, Vfs, VfsFile};
+use reddb_file::{
+    decode_store_wal_tx_batch_slices, encode_store_wal_action_frame, encode_store_wal_tx_batch,
+    EmbeddedRdbArtifact, EmbeddedRdbFile, OpenMode, StdVfs, StoreWalActionFrame, Vfs, VfsFile,
+};
 
 #[test]
 fn portable_and_native_share_snapshots_and_wal_in_both_directions() {
@@ -529,4 +532,152 @@ fn a_stored_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
         vec![b"confirmed".to_vec()]
     );
     assert!(file.state().expect("state").ignored_wal_tail.is_some());
+}
+
+fn action(name_len: usize, seed: u8) -> Vec<u8> {
+    encode_store_wal_action_frame(&StoreWalActionFrame::CreateCollection {
+        name: value(name_len)
+            .into_iter()
+            .map(|byte| char::from(b'a' + byte.wrapping_add(seed) % 26))
+            .collect(),
+    })
+    .expect("action")
+}
+
+/// Three transactions that one append makes durable, and their actions.
+fn batch(name_len: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let actions: Vec<Vec<u8>> = (0..4).map(|seed| action(name_len, seed)).collect();
+    let payloads = vec![
+        actions[0].clone(),
+        encode_store_wal_tx_batch(&actions[1..3]).expect("envelope"),
+        actions[3].clone(),
+    ];
+    (payloads, actions)
+}
+
+fn recovered_actions(payloads: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    payloads
+        .iter()
+        .flat_map(|payload| match decode_store_wal_tx_batch_slices(payload) {
+            Ok(actions) => actions.into_iter().map(<[u8]>::to_vec).collect(),
+            Err(_) => vec![payload.clone()],
+        })
+        .collect()
+}
+
+#[test]
+fn one_append_is_recovered_completely_or_not_at_all() {
+    let first = action(20, 9);
+    let next = action(20, 11);
+    let old = file_with(std::slice::from_ref(&first));
+    for name_len in [30, 3000] {
+        let (payloads, actions) = batch(name_len);
+        let mut file = open_bytes(old.clone()).expect("open");
+        let state = file.append_wal_payloads(&payloads).expect("one append");
+        let live_bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).expect("length");
+        assert_eq!(
+            state.manifest.wal_live_bytes,
+            (FRAME_HEADER + first.len()) as u64 + live_bytes
+        );
+        let new = {
+            let file = file.into_inner();
+            let bytes = file.image.borrow().durable.clone();
+            bytes
+        };
+        let start = wal_offset(&old) + FRAME_HEADER + first.len();
+        let end = start + live_bytes as usize;
+        assert_eq!(old[end..], new[end..]);
+
+        let recovers = |bytes: Vec<u8>, complete: bool, context: &str| {
+            let mut expected = vec![first.clone()];
+            if complete {
+                expected.extend_from_slice(&actions);
+            }
+            let mut file = open_bytes(bytes).unwrap_or_else(|error| panic!("{context}: {error}"));
+            let payloads = file.read_wal_payloads().expect("WAL");
+            assert_eq!(recovered_actions(&payloads), expected, "{context}");
+            file.append_wal_payloads(std::slice::from_ref(&next))
+                .expect("next commit");
+            expected.push(next.clone());
+            let bytes = file.into_inner().image.borrow().durable.clone();
+            let mut file = open_bytes(bytes).expect("reopen");
+            let payloads = file.read_wal_payloads().expect("WAL");
+            assert_eq!(recovered_actions(&payloads), expected, "{context}");
+        };
+        // Cut at every byte of the small batch, and around the edges and every
+        // 97th byte of the large one.
+        let step = if name_len < 100 { 1 } else { 97 };
+        for cut in (start..=end).filter(|cut| (cut - start) % step == 0 || end - cut < 4) {
+            let mut bytes = old.clone();
+            bytes[start..cut].copy_from_slice(&new[start..cut]);
+            recovers(bytes, cut == end, &format!("cut {}", cut - start));
+        }
+        let pages: Vec<usize> = (start / PAGE..=(end - 1) / PAGE)
+            .map(|page| page * PAGE)
+            .collect();
+        for written in 0..1_u32 << pages.len() {
+            let mut bytes = old.clone();
+            for (bit, &at) in pages.iter().enumerate() {
+                if written & (1 << bit) != 0 {
+                    bytes[at..at + PAGE].copy_from_slice(&new[at..at + PAGE]);
+                }
+            }
+            let complete = bytes == new;
+            recovers(bytes, complete, &format!("pages {written:b}"));
+        }
+    }
+}
+
+#[test]
+fn sharing_a_frame_never_needs_more_space() {
+    let separate = |payloads: &[Vec<u8>]| -> u64 {
+        payloads
+            .iter()
+            .map(|payload| (FRAME_HEADER + payload.len()) as u64)
+            .sum()
+    };
+    let shared = |payloads: &[Vec<u8>]| {
+        EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads).expect("length")
+    };
+    let (payloads, _) = batch(700);
+    for end in 2..=payloads.len() {
+        assert!(shared(&payloads[..end]) < separate(&payloads[..end]));
+    }
+    let smallest = vec![vec![1, 0], vec![1, 0]];
+    assert!(shared(&smallest) < separate(&smallest));
+
+    // A batch fits when exactly its length is free, and not with a byte less.
+    let needed = shared(&payloads);
+    for (missing, fits) in [(0, true), (1, false)] {
+        let image = Rc::new(RefCell::new(Image::default()));
+        let mut file =
+            EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", &[], 1).expect("create");
+        let region = file.state().expect("state").manifest.wal_region_bytes;
+        let filler = usize::try_from(region - needed + missing).expect("length") - FRAME_HEADER;
+        file.append_wal_payloads(&[vec![0xA5; filler]])
+            .expect("fill the log");
+        let before = image.borrow().bytes.clone();
+        match file.append_wal_payloads(&payloads) {
+            Ok(state) => {
+                assert!(fits);
+                assert_eq!(state.manifest.wal_live_bytes, region);
+            }
+            Err(error) => {
+                assert!(!fits, "{error}");
+                assert!(error.to_string().contains("wal region full"), "{error}");
+                assert_eq!(image.borrow().bytes, before);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_envelope_is_never_confirmed_as_part_of_a_batch() {
+    let (mut payloads, _) = batch(40);
+    let middle = payloads[1].len() / 2;
+    payloads[1][middle] ^= 0xFF;
+    let (image, mut file) = seeded_file();
+    let before = image.borrow().bytes.clone();
+    assert!(file.append_wal_payloads(&payloads).is_err());
+    assert_eq!(image.borrow().bytes, before);
 }
