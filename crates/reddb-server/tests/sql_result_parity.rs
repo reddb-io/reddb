@@ -1393,6 +1393,24 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
         let sql = format!("SELECT row_no FROM acct WHERE id IN ({subquery})");
         assert_eq!(integers(&runtime, &sql, "row_no"), *expected, "{sql}");
     }
+
+    // Neither is a field that the inner rows have without declaring it.
+    for sql in [
+        "CREATE DOCUMENT notes",
+        "ALTER TABLE notes ADD COLUMN email TEXT",
+        r#"INSERT INTO notes DOCUMENT VALUES ({"n": 3, "plan": "x"})"#,
+        r#"INSERT INTO notes DOCUMENT VALUES ({"n": 1, "plan": "z"})"#,
+        "CREATE TABLE loose (n INT)",
+        "ALTER TABLE loose SET FLEXIBLE = true",
+        "INSERT INTO loose (n, plan) VALUES (3, 'x'), (1, 'z')",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    for inner in ["notes", "loose"] {
+        let sql =
+            format!("SELECT row_no FROM acct WHERE id IN (SELECT n FROM {inner} WHERE plan = 'x')");
+        assert_eq!(integers(&runtime, &sql, "row_no"), [3], "{sql}");
+    }
 }
 
 #[test]

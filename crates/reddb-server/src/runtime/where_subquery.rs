@@ -1,6 +1,7 @@
 //! Run the subqueries of a WHERE clause once, before any row is read.
 
 use super::authz::policy_columns::returning_public_envelope_column;
+use super::join_filter::may_have_undeclared_field;
 use super::statement_frame::ReadFrame;
 use super::RedDBRuntime;
 use crate::{RedDBError, RedDBResult};
@@ -165,12 +166,12 @@ impl RedDBRuntime {
                     .any(|column| column.name.eq_ignore_ascii_case(name))
             })
         };
-        if db
+        let Some(contract) = db
             .collection_contract_arc(&inner.table)
-            .is_none_or(|contract| contract.declared_columns.is_empty())
-        {
+            .filter(|contract| !contract.declared_columns.is_empty())
+        else {
             return Ok(());
-        }
+        };
 
         let mut names = BTreeSet::new();
         let mut aliases = BTreeSet::new();
@@ -197,7 +198,10 @@ impl RedDBRuntime {
         names.extend(grouped.difference(&aliases).cloned());
 
         for name in &names {
-            if is_row_field(name) || declares(&inner.table, name) == Some(true) {
+            if is_row_field(name)
+                || declares(&inner.table, name) == Some(true)
+                || may_have_undeclared_field(&db, &contract, name)
+            {
                 continue;
             }
             if let Some(outer) = outer_scopes
