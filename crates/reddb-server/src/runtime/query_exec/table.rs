@@ -3585,6 +3585,7 @@ fn execute_runtime_canonical_table_query_inner(
                                 snapshot.as_ref(),
                                 usize::MAX,
                                 explicit_limit.is_none(),
+                                !scatter_scoped && super::document_scan::borrowed_doc_scan_enabled(),
                                 None,
                                 &mut visit,
                             )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
@@ -4451,6 +4452,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         snapshot.as_ref(),
                         usize::MAX,
                         limit == usize::MAX,
+                        false,
                         None,
                         &mut visit,
                     )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
