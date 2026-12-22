@@ -1,7 +1,9 @@
 use super::transport::{json_response, HttpResponse};
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::log::id::LogId;
-use crate::log::store::{LogCollection, LogCollectionConfig, LogRetention};
+use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry, LogRetention};
+use crate::runtime::execution_context::CurrentSnapshotGuard;
+use crate::runtime::write_gate::WriteKind;
 use crate::runtime::RedDBRuntime;
 use reddb_types::Value;
 use std::collections::HashMap;
@@ -12,6 +14,12 @@ pub(crate) fn handle_log_append(
     collection: &str,
     body: Vec<u8>,
 ) -> HttpResponse {
+    if crate::runtime::is_system_schema_name(collection) {
+        return json_response(403, err("system schema is read-only"));
+    }
+    if let Err(error) = runtime.check_write(WriteKind::Dml) {
+        return runtime_error(&error);
+    }
     handle_log_append_with_store(runtime.db().store(), collection, body)
 }
 
@@ -57,6 +65,15 @@ pub(crate) fn handle_log_query(
     collection: &str,
     query: &std::collections::BTreeMap<String, String>,
 ) -> HttpResponse {
+    // A read must not create the collection it names.
+    if runtime.db().store().get_collection(collection).is_none() {
+        return log_entries_response(&[]);
+    }
+    let (snapshot, _retention) = match runtime.native_read_snapshot() {
+        Ok(read) => read,
+        Err(error) => return runtime_error(&error),
+    };
+    let _snapshot = CurrentSnapshotGuard::install(snapshot);
     let log = get_or_create_log(runtime, collection);
 
     let limit = query
@@ -71,7 +88,10 @@ pub(crate) fn handle_log_query(
     } else {
         log.recent(limit)
     };
+    log_entries_response(&entries)
+}
 
+fn log_entries_response(entries: &[LogEntry]) -> HttpResponse {
     let items: Vec<JsonValue> = entries
         .iter()
         .map(|entry| {
@@ -96,6 +116,12 @@ pub(crate) fn handle_log_query(
 }
 
 pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> HttpResponse {
+    if crate::runtime::is_system_schema_name(collection) {
+        return json_response(403, err("system schema is read-only"));
+    }
+    if let Err(error) = runtime.check_write(WriteKind::Dml) {
+        return runtime_error(&error);
+    }
     let log = get_or_create_log(runtime, collection);
     let deleted = log.apply_retention();
 
@@ -104,6 +130,11 @@ pub(crate) fn handle_log_retention(runtime: &RedDBRuntime, collection: &str) -> 
     out.insert("deleted".to_string(), JsonValue::Number(deleted as f64));
     out.insert("remaining".to_string(), JsonValue::Number(log.len() as f64));
     json_response(200, JsonValue::Object(out))
+}
+
+fn runtime_error(error: &crate::RedDBError) -> HttpResponse {
+    let (status, message) = super::transport::map_runtime_error(error);
+    json_response(status, err(&message))
 }
 
 fn get_or_create_log(runtime: &RedDBRuntime, collection: &str) -> LogCollection {

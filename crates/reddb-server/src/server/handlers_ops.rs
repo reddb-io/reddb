@@ -1,5 +1,103 @@
 use super::*;
 use crate::application::ttl_payload::{format_ttl_ms, parse_collection_default_ttl_ms};
+use reddb_rql::ast::{AlterTableQuery, CreateCollectionQuery, QueryExpr};
+
+/// Collection lifecycle and index maintenance shared by the HTTP and gRPC
+/// endpoints. Every entry point authorizes the caller the same way the
+/// equivalent statement does.
+impl RedDBRuntime {
+    fn authorize_statement(&self, expr: &QueryExpr) -> RedDBResult<()> {
+        self.check_query_privilege(expr)
+            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
+    }
+
+    /// Create a collection with no declared model.
+    pub(crate) fn create_untyped_collection(
+        &self,
+        name: &str,
+        default_ttl_ms: Option<u64>,
+    ) -> RedDBResult<()> {
+        self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
+            name: name.to_string(),
+            description: None,
+            kind: String::new(),
+            if_not_exists: false,
+            vector_dimension: None,
+            vector_metric: None,
+            allowed_signers: Vec::new(),
+        }))?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if crate::runtime::is_system_schema_name(name) {
+            return Err(RedDBError::Query("system schema is read-only".to_string()));
+        }
+        self.db()
+            .store()
+            .create_collection(name)
+            .map_err(|error| RedDBError::InvalidOperation(format!("{error:?}")))?;
+        if let Some(default_ttl_ms) = default_ttl_ms {
+            self.db()
+                .set_collection_default_ttl_ms(name, default_ttl_ms);
+        }
+        self.db()
+            .persist_metadata()
+            .map_err(|error| RedDBError::Internal(error.to_string()))
+    }
+
+    /// Run `DROP COLLECTION` for a collection of any model, so authorization,
+    /// locking, auditing, protected names and dependent objects are handled by
+    /// the statement itself.
+    pub(crate) fn drop_named_collection(&self, name: &str) -> RedDBResult<()> {
+        let quoted = name.replace('\\', "\\\\").replace('"', "\"\"");
+        let statement = format!("DROP COLLECTION \"{quoted}\"");
+        // The name is caller input. Run the statement only if it parses back to
+        // a drop of exactly this collection.
+        let parsed = reddb_rql::parser::parse(&statement)
+            .map_err(|error| RedDBError::Query(error.to_string()))?;
+        if !matches!(&parsed.query, QueryExpr::DropCollection(drop) if drop.name == name) {
+            return Err(RedDBError::Query(
+                "collection name cannot be used in DROP COLLECTION".to_string(),
+            ));
+        }
+        self.execute_query(&statement)?;
+        self.db().clear_collection_default_ttl_ms(name);
+        self.db()
+            .persist_metadata()
+            .map_err(|error| RedDBError::Internal(error.to_string()))
+    }
+
+    /// Index maintenance alters the collection. Without a name it covers every
+    /// collection, so the caller needs the privilege on all of them.
+    /// `red.config` exists in every database and nobody holds DDL privileges
+    /// on it through a policy, so it does not decide that case.
+    pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
+        let collections = match collection {
+            Some(collection) => vec![collection.to_string()],
+            None => {
+                let mut collections = self.db().collections();
+                collections.retain(|name| !crate::runtime::impl_kv::is_red_config_name(name));
+                collections
+            }
+        };
+        for name in collections {
+            self.authorize_statement(&QueryExpr::AlterTable(AlterTableQuery {
+                name,
+                operations: Vec::new(),
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// Same as [`Self::authorize_index_maintenance`], for the collections that
+    /// own an index called `index`.
+    pub(crate) fn authorize_named_index_maintenance(&self, index: &str) -> RedDBResult<()> {
+        for state in self.declared_indexes() {
+            if state.name == index {
+                self.authorize_index_maintenance(state.collection.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+}
 
 impl RedDBServer {
     pub(crate) fn handle_export(&self, body: Vec<u8>) -> HttpResponse {
@@ -559,6 +657,14 @@ impl RedDBServer {
             .map(|value| value.to_string())
             .or(body_collection);
 
+        if let Err(err) = self
+            .runtime
+            .authorize_index_maintenance(collection.as_deref())
+        {
+            let (status, message) = map_runtime_error(&err);
+            return json_error(status, message);
+        }
+
         // TODO(cluster-5-sweep): explicit 400 disagrees with map_runtime_error
         // (Engine/Io → 500). Migrate after auditing wire contract.
         match self
@@ -593,17 +699,8 @@ impl RedDBServer {
             Err(err) => return json_error(400, err.to_string()),
         };
 
-        match self.runtime.db().store().create_collection(name) {
+        match self.runtime.create_untyped_collection(name, default_ttl_ms) {
             Ok(()) => {
-                if let Some(default_ttl_ms) = default_ttl_ms {
-                    self.runtime
-                        .db()
-                        .set_collection_default_ttl_ms(name, default_ttl_ms);
-                }
-                if let Err(err) = self.runtime.db().persist_metadata() {
-                    return json_error(500, err.to_string());
-                }
-
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
                 object.insert(
@@ -622,7 +719,10 @@ impl RedDBServer {
                 }
                 json_response(200, JsonValue::Object(object))
             }
-            Err(err) => json_error(400, format!("{err:?}")),
+            Err(err) => {
+                let (status, message) = map_runtime_error(&err);
+                json_error(status, message)
+            }
         }
     }
 
@@ -631,18 +731,17 @@ impl RedDBServer {
             return json_error(400, "collection name cannot be empty");
         }
 
-        match self.runtime.db().store().drop_collection(name) {
+        match self.runtime.drop_named_collection(name) {
             Ok(()) => {
-                self.runtime.db().clear_collection_default_ttl_ms(name);
-                if let Err(err) = self.runtime.db().persist_metadata() {
-                    return json_error(500, err.to_string());
-                }
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
                 object.insert("dropped".to_string(), JsonValue::String(name.to_string()));
                 json_response(200, JsonValue::Object(object))
             }
-            Err(err) => json_error(400, format!("{err:?}")),
+            Err(err) => {
+                let (status, message) = map_runtime_error(&err);
+                json_error(status, message)
+            }
         }
     }
 
@@ -762,5 +861,349 @@ impl RedDBServer {
             }
             None => json_error(404, format!("collection '{}' not found", name)),
         }
+    }
+}
+
+#[cfg(test)]
+mod b146_tests {
+    use super::*;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
+    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+    use crate::RedDBOptions;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    const CANARY: &str = "B146_PRIVATE_CANARY";
+
+    fn on_large_stack(body: fn()) {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(body)
+            .expect("spawn fixture")
+            .join()
+            .expect("fixture");
+    }
+
+    /// One request over a real socket.
+    fn call(
+        server: &RedDBServer,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTP");
+        let address = listener.local_addr().expect("local address");
+        let server = server.clone();
+        let serving = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || server.serve_one_on(listener).expect("serve"))
+            .expect("server thread");
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .expect("read timeout");
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).expect("request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("response");
+        serving.join().expect("server thread");
+        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("HTTP status");
+        (status, body.to_string())
+    }
+
+    struct Fixture {
+        server: RedDBServer,
+        /// (label, token) of every caller that must be refused.
+        refused: Vec<(&'static str, String)>,
+        writer: String,
+        admin: String,
+        // Last, so the server closes its files before the directory goes.
+        _dir: tempfile::TempDir,
+    }
+
+    fn sql(runtime: &RedDBRuntime, statement: &str) {
+        runtime
+            .execute_query(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let options = RedDBOptions::persistent(dir.path().join("b146.rdb"));
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        sql(&runtime, "CREATE TABLE b146_t (id INTEGER, note TEXT)");
+        sql(
+            &runtime,
+            &format!("INSERT INTO b146_t (id, note) VALUES (1, '{CANARY}')"),
+        );
+        sql(&runtime, "CREATE VECTOR b146_v DIM 2 METRIC cosine");
+        sql(
+            &runtime,
+            &format!("INSERT INTO b146_v VECTOR (dense, content) VALUES ([1.0, 0.0], '{CANARY}')"),
+        );
+        sql(&runtime, "CREATE COLLECTION b146_chain KIND blockchain");
+        sql(
+            &runtime,
+            "CREATE TREE org IN b146_tree ROOT LABEL company MAX_CHILDREN 4",
+        );
+
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for (name, role) in [
+            ("denied", Role::Write),
+            ("nopolicy", Role::Write),
+            ("reader", Role::Read),
+            ("writer", Role::Write),
+            ("root", Role::Admin),
+        ] {
+            auth.create_user(name, "pw", role).expect("user");
+        }
+        auth.create_user_in_tenant(Some("acme"), "tenant_writer", "pw", Role::Write)
+            .expect("tenant user");
+        for (id, statement) in [
+            (
+                "b146_allow",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+            ),
+            (
+                "b146_deny",
+                r#"{"effect":"deny","actions":["*"],"resources":["collection:b146_*"]}"#,
+            ),
+        ] {
+            let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statement}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+        }
+        for (user, policy) in [
+            ("denied", "b146_allow"),
+            ("denied", "b146_deny"),
+            ("writer", "b146_allow"),
+            ("root", "b146_allow"),
+        ] {
+            auth.attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
+                .expect("attach policy");
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+        let login = |name: &str| auth.authenticate(name, "pw").expect("login").token;
+        Fixture {
+            refused: vec![
+                ("explicit deny", login("denied")),
+                ("no policy", login("nopolicy")),
+                ("read role", login("reader")),
+                (
+                    "other tenant",
+                    auth.authenticate_in_tenant(Some("acme"), "tenant_writer", "pw")
+                        .expect("tenant login")
+                        .token,
+                ),
+            ],
+            writer: login("writer"),
+            admin: login("root"),
+            server,
+            _dir: dir,
+        }
+    }
+
+    fn refused(status: u16) -> bool {
+        matches!(status, 401 | 403)
+    }
+
+    #[test]
+    fn b146_collection_routes_enforce_the_callers_privileges() {
+        on_large_stack(|| {
+            let f = fixture();
+            let store = f.server.runtime.db().store();
+            let rows = |name: &str| store.get_collection(name).map(|manager| manager.count());
+            let (table_rows, vector_rows) = (rows("b146_t"), rows("b146_v"));
+            let node = r#"{"parent_id":1,"node":{"label":"x"}}"#;
+            for (who, token) in &f.refused {
+                for (method, path, body) in [
+                    ("DELETE", "/collections/b146_t", ""),
+                    ("DELETE", "/v1/collections/b146_v", ""),
+                    ("POST", "/collections", r#"{"name":"b146_new"}"#),
+                    (
+                        "POST",
+                        "/vectors/cluster",
+                        r#"{"collection":"b146_v","k":1}"#,
+                    ),
+                    ("GET", "/logs/b146_t/query", ""),
+                    ("GET", "/logs/b146_t/query?since=0", ""),
+                    ("GET", "/logs/b146_t/query?limit=18446744073709551614", ""),
+                    ("POST", "/logs/b146_t/append", r#"{"note":"forged"}"#),
+                    ("POST", "/logs/b146_t/retention", ""),
+                    ("GET", "/collections/b146_chain/chain-tip", ""),
+                    ("GET", "/collections/b146_t/indexes", ""),
+                    ("POST", "/collections/b146_t/indexes/rebuild", ""),
+                    ("POST", "/indexes/rebuild", r#"{"collection":"b146_t"}"#),
+                    ("POST", "/indexes/rebuild", ""),
+                    (
+                        "POST",
+                        "/collections/b146_tree/trees",
+                        r#"{"name":"other","root":{"label":"r"},"default_max_children":2}"#,
+                    ),
+                    ("POST", "/collections/b146_tree/trees/org/nodes", node),
+                    (
+                        "POST",
+                        "/collections/b146_tree/trees/org/move",
+                        r#"{"node_id":1,"parent_id":1}"#,
+                    ),
+                    ("POST", "/collections/b146_tree/trees/org/validate", ""),
+                    ("POST", "/collections/b146_tree/trees/org/rebalance", ""),
+                    ("DELETE", "/collections/b146_tree/trees/org/nodes/1", ""),
+                    ("DELETE", "/collections/b146_tree/trees/org", ""),
+                    (
+                        "POST",
+                        "/query",
+                        r#"{"query":"TREE VALIDATE b146_tree.org"}"#,
+                    ),
+                    (
+                        "POST",
+                        "/query",
+                        r#"{"query":"TREE REBALANCE b146_tree.org"}"#,
+                    ),
+                ] {
+                    let (status, text) = call(&f.server, token, method, path, body);
+                    assert!(
+                        refused(status),
+                        "{who}: {method} {path} {body}: {status} {text}"
+                    );
+                    assert!(
+                        !text.contains(CANARY),
+                        "{who}: {method} {path} leaked: {text}"
+                    );
+                }
+            }
+            assert_eq!(rows("b146_t"), table_rows, "no refused call may write");
+            assert_eq!(rows("b146_v"), vector_rows, "no refused call may drop");
+            assert!(rows("b146_new").is_none(), "no refused call may create");
+
+            // The same routes keep working for a caller that holds the privilege.
+            for token in [&f.writer, &f.admin] {
+                for (method, path, body, canary) in [
+                    (
+                        "POST",
+                        "/vectors/cluster",
+                        r#"{"collection":"b146_v","k":1}"#,
+                        true,
+                    ),
+                    ("GET", "/logs/b146_t/query", "", true),
+                    (
+                        "GET",
+                        "/logs/b146_t/query?limit=18446744073709551614",
+                        "",
+                        true,
+                    ),
+                    ("GET", "/collections/b146_chain/chain-tip", "", false),
+                    ("GET", "/collections/b146_t/indexes", "", false),
+                    ("POST", "/collections/b146_t/indexes/rebuild", "", false),
+                    ("POST", "/indexes/rebuild", "", false),
+                    (
+                        "POST",
+                        "/collections/b146_tree/trees/org/validate",
+                        "",
+                        false,
+                    ),
+                    ("POST", "/collections", r#"{"name":"b146_made"}"#, false),
+                    ("DELETE", "/collections/b146_made", "", false),
+                ] {
+                    let (status, text) = call(&f.server, token, method, path, body);
+                    assert_eq!(status, 200, "{method} {path}: {text}");
+                    assert_eq!(text.contains(CANARY), canary, "{method} {path}: {text}");
+                }
+            }
+            let (status, text) = call(&f.server, &f.writer, "DELETE", "/collections/b146_t", "");
+            assert_eq!(status, 200, "{text}");
+            assert!(rows("b146_t").is_none());
+        });
+    }
+
+    #[test]
+    fn b146_log_routes_protect_system_and_row_restricted_collections() {
+        on_large_stack(|| {
+            let f = fixture();
+            let store = f.server.runtime.db().store();
+            store
+                .try_set_config_tree("b146.setting", &crate::json!(CANARY))
+                .expect("config");
+            for name in ["red.config", "red_config"] {
+                let path = format!("/logs/{name}/query");
+                for (who, token) in f.refused.iter().chain([&("writer", f.writer.clone())]) {
+                    let (status, text) = call(&f.server, token, "GET", &path, "");
+                    assert!(refused(status), "{who} {name}: {status} {text}");
+                    assert!(!text.contains(CANARY));
+                }
+                for token in [&f.writer, &f.admin] {
+                    let path = format!("/logs/{name}/append");
+                    let (status, text) = call(&f.server, token, "POST", &path, r#"{"key":"x"}"#);
+                    assert_eq!(status, 403, "{name}: {text}");
+                }
+            }
+
+            // Reading a log that does not exist must not create it.
+            let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_absent/query", "");
+            assert_eq!(status, 200, "{text}");
+            assert!(store.get_collection("b146_absent").is_none());
+
+            // Raw rows cannot honor row policies, so the route refuses them;
+            // clustering applies the policy and returns only permitted rows.
+            sql(
+                &f.server.runtime,
+                "ALTER TABLE b146_t ENABLE ROW LEVEL SECURITY",
+            );
+            let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_t/query", "");
+            assert_eq!(status, 403, "{text}");
+            sql(
+                &f.server.runtime,
+                "ALTER TABLE b146_v ENABLE ROW LEVEL SECURITY",
+            );
+            let body = r#"{"collection":"b146_v","k":1}"#;
+            let (_, text) = call(&f.server, &f.writer, "POST", "/vectors/cluster", body);
+            assert!(!text.contains(CANARY), "{text}");
+        });
+    }
+
+    #[test]
+    fn b146_drop_by_name_targets_only_that_collection() {
+        on_large_stack(|| {
+            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let store = runtime.db().store();
+            store.create_collection("keep").expect("collection");
+            for name in [
+                "Mixed-Case",
+                "with space",
+                "table",
+                "dotted.name",
+                "sales_2026",
+            ] {
+                store.create_collection(name).expect(name);
+                runtime.drop_named_collection(name).expect(name);
+                assert!(store.get_collection(name).is_none(), "{name}");
+            }
+            for name in [
+                "keep\"; DROP COLLECTION \"keep",
+                "x\\\"; DROP COLLECTION keep; --",
+                "keep\" --",
+                "red.config",
+            ] {
+                assert!(runtime.drop_named_collection(name).is_err(), "{name}");
+            }
+            assert!(store.get_collection("keep").is_some());
+        });
     }
 }

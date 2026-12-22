@@ -1250,26 +1250,7 @@ fn ec_collection_deny(
         return Some(json_error(403, error.to_string()));
     }
 
-    let auth_enabled = server
-        .runtime
-        .auth_store()
-        .is_some_and(|store| store.is_enabled())
-        || server.runtime.oauth_validator().is_some();
-    if auth_enabled
-        && (server.runtime.tenant_column(collection).is_some()
-            || crate::runtime::rls_injection::rls_is_enabled(&server.runtime, collection)
-            || server.runtime.is_rls_enabled(collection)
-            || server
-                .runtime
-                .db()
-                .collection_contract_arc(collection)
-                .is_some_and(|contract| {
-                    contract
-                        .declared_columns
-                        .iter()
-                        .any(|column| column.masking.is_some())
-                }))
-    {
+    if crate::server::routes::common::collection_restricts_rows(server, collection) {
         return Some(json_error(
             403,
             "EC access to a tenant-scoped, RLS-protected, or masked collection is denied",
