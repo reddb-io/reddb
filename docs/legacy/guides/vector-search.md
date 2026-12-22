@@ -202,7 +202,7 @@ caller transaction.
 - **Dimension consistency**: All vectors in a collection should have the same dimension
 - **Normalization**: Cosine similarity works best with normalized vectors
 - **Metadata filtering**: Use metadata to filter results by category, date, or author
-- **Searching during inserts**: Exact search is much slower while the same collection receives writes, because after a write it has to read every vector again. In our test with 10,000 vectors, 8 clients and 10 inserts per second, a typical search took 72 to 79 ms instead of about 2 ms (server limited to 2 CPUs on a 15 W laptop)
+- **Searching during inserts**: Exact search is much slower while the same collection receives writes, because after a write it has to read every vector again. In our test with 10,000 vectors, 8 clients and 10 inserts per second, a typical search took 72 to 97 ms instead of about 2 ms (server limited to 2 CPUs on a 15 W laptop). With steady inserts it can also be slower than in versions before v1.62.13: under the same load, v1.62.23 answered 98 searches per second and v1.62.12 answered 184, although v1.62.12 finished only about 57% of the inserts. Without inserts, v1.62.23 was 9.6 times faster
 - **Hybrid search**: Combines the semantic understanding of vectors with the precision of keyword matching
 
 
