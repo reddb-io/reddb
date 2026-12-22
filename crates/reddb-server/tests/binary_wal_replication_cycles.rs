@@ -291,13 +291,7 @@ async fn join_child(child: tokio::task::JoinHandle<ExitStatus>, phase: &str, exp
     );
 }
 
-fn assert_persisted_replica(
-    path: &Path,
-    phase: u8,
-    first_replayed_lsn: u64,
-    target_lsn: u64,
-    minimum_segments: usize,
-) {
+fn assert_persisted_replica(path: &Path, phase: u8, first_replayed_lsn: u64, target_lsn: u64) {
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_replication(ReplicationConfig::replica("127.0.0.1:1".to_string()))
@@ -338,11 +332,31 @@ fn assert_persisted_replica(
     assert_eq!(manifest.received_lsn, target_lsn);
     assert_eq!(manifest.flushed_lsn, target_lsn);
     assert_eq!(manifest.applied_lsn, target_lsn);
-    assert!(
-        manifest.segments.len() >= minimum_segments,
-        "phase {phase} must persist at least {minimum_segments} bounded relay batches, got {}",
-        manifest.segments.len()
+    // The number of segments is not part of the contract: a replica may persist
+    // several received batches as one. Every replayed position must be in
+    // exactly one of them, and the stored bytes must match the manifest.
+    let mut next_lsn = first_replayed_lsn;
+    for segment in &manifest.segments {
+        assert_eq!(
+            segment.start_lsn, next_lsn,
+            "phase {phase} relay has a gap or an overlap: {:?}",
+            manifest.segments
+        );
+        assert!(segment.end_lsn >= segment.start_lsn);
+        next_lsn = segment.end_lsn + 1;
+    }
+    assert_eq!(
+        next_lsn,
+        target_lsn + 1,
+        "phase {phase} relay must end at the target: {:?}",
+        manifest.segments
     );
+    let manifest_path = replica
+        .replica_relay_manifest_path(REPLICA_ID)
+        .expect("relay manifest path");
+    manifest
+        .validate_segments(manifest_path.parent().expect("relay directory"))
+        .expect("persisted relay segments match their checksums");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -433,7 +447,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         replica_ack_lsn(&primary) < phase1_target,
         "crash point must stop the process after cursor persistence and before ACK"
     );
-    assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target, 3);
+    assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target);
 
     let recovery_child = spawn_replica_child(
         child_context.clone(),
@@ -447,7 +461,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     wait_for_ack(&primary, phase1_target).await;
     release_child(&directory.path().join("phase1-recovery.release"));
     join_child(recovery_child, "1 recovery", 0).await;
-    assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target, 3);
+    assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target);
 
     primary
         .execute_query("UPDATE cycle_items SET value = 100 WHERE id = 'phase1-0'")
@@ -527,7 +541,7 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     wait_for_ack(&primary, phase2_target).await;
     release_child(&directory.path().join("phase2.release"));
     join_child(phase2_child, "2 restart", 0).await;
-    assert_persisted_replica(&replica_path, 2, phase1_baseline + 1, phase2_target, 6);
+    assert_persisted_replica(&replica_path, 2, phase1_baseline + 1, phase2_target);
 
     server_task.abort();
     let _ = server_task.await;

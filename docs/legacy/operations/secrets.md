@@ -21,8 +21,8 @@ Pair this with:
 | `REDDB_CERTIFICATE` / `_FILE` | Cloud secret manager + offline copy  | RedDB process at boot (derives `vault_key`)  | High (re-bootstrap)      | Full read of vault: users, SCRAM, API keys, `red.secret.*`, `Value::Secret` columns |
 | `REDDB_USERNAME` / `_PASSWORD` | Cloud secret manager (bootstrap only) | Auto-bootstrap path on a fresh DB            | Low — bootstrap is one-time | Initial admin account  |
 | `RED_ADMIN_TOKEN`            | Cloud secret manager                  | Operators + automation calling `/admin/*`    | Low (revoke + re-issue)  | Full admin access to one DB |
-| API keys (`rdb_k_*`)         | Application secret stores             | Application code calling RedDB               | Low (revoke + re-issue)  | Scoped to the user/role on the key |
-| Session tokens (`rdb_s_*`)   | Browser / app memory                  | Interactive logins                            | Trivial (logout)         | Until expiration       |
+| API keys (`rk_*`) | Application secret stores | Application code calling RedDB | Issue a replacement before expiry | Scoped to the user and key role |
+| Session tokens (`rs_*`)   | Browser / app memory                  | Interactive logins                            | Trivial (logout)         | Until expiration       |
 | SCRAM verifiers              | Inside the vault                      | RedWire + PG wire SCRAM auth                 | Set new password         | Same as user password  |
 | OAuth/OIDC issuer keys       | Your IdP (Auth0, Cognito, Keycloak, …) | RedDB's `JwtVerifier`                       | IdP-managed              | All federated logins   |
 | mTLS server cert + key       | Cert manager / cloud KMS              | TLS listener (HTTPS, RedWire-TLS, gRPC-TLS)  | Medium (cert-manager auto-rotates) | Server identity     |
@@ -71,10 +71,10 @@ type from [section 1](#1-inventory).
 | Secret                      | Recommended cadence | Procedure                                                             | Rollback                                              |
 |:----------------------------|:--------------------|:----------------------------------------------------------------------|:------------------------------------------------------|
 | `REDDB_CERTIFICATE`         | Quarterly + on suspected leak | See [vault.md §12](../security/vault.md#rotation-procedure): bootstrap fresh DB, restore from logical backup, cut over | Restore old volume; the old cert still works on it    |
-| Bootstrap admin password    | Once (you set a strong one) + on personnel change | `red auth set-password admin --password <new>` then update secret manager | Re-set previous password from your password vault    |
-| `RED_ADMIN_TOKEN`           | Monthly             | Mint new key → update secret manager → `kill -HUP <pid>` → revoke old via `/auth/api-keys/<id>` | Re-fetch old key from secret manager history (if your store retains versions) |
-| API keys                    | Per app's policy (90 days typical) | `red auth create-api-key <user>` → update app config → revoke old key | Re-mint and update the app                            |
-| SCRAM password (per user)   | Per identity policy | `red auth set-scram <user> --password <new>`                          | Re-set old password — but old SCRAM verifier is gone after a new one is set |
+| Administrator password | On personnel change or suspected exposure | [Change the account password](#change-a-password), then update the secret manager | Use an authorized administrator to reset the password if needed |
+| `RED_ADMIN_TOKEN` | Per operator policy | Replace the credential in the secret manager and verify the operator identity | Keep the previous credential only while valid and uncompromised |
+| API keys | Before expiry | [Issue a replacement](../security/tokens.md#create-an-api-key), switch the application and check its identity | A replacement does not invalidate an existing key. [Check expiration and revocation](../security/tokens.md#revoking-an-api-key). |
+| SCRAM | With the account password | [Change the password](#change-a-password) and update clients using SCRAM | Test a new connection with the updated password |
 | mTLS server cert            | 90 days (Let's Encrypt-style) | cert-manager auto-renew + reload via SIGHUP (mTLS files are `*_FILE`) | Restore previous cert from cert-manager history       |
 | mTLS client CA              | Annually + on private-key compromise | Generate new CA → bridge period serving both → cut over | Keep old CA in trust bundle for the bridge window     |
 | OAuth/OIDC keys             | IdP-managed         | IdP rotates JWKS → RedDB picks up via JWKS URL refresh                 | IdP rolls back to previous key                         |
@@ -83,6 +83,36 @@ type from [section 1](#1-inventory).
 | `RED_D1_TOKEN`              | 90 days             | Cloudflare API → rotate → update → SIGHUP                              | Same                                                   |
 | LUKS / KMS data-volume keys | KMS-managed         | KMS rotates underlying key automatically; no app action required       | KMS rolls back to previous version                     |
 | AI provider keys            | Per provider policy | Provider portal → rotate → update via `/ai/credentials` POST → SIGHUP optional | Provider re-issue old key                          |
+
+### Change a password
+
+For a platform user with the `write` or `admin` role, [log in](../security/tokens.md#login)
+as that user. Prepare `session.headers` as described there and put the
+following fields in a private `change.json`. Replace the sample values
+with the account name and its current and new passwords.
+
+```json
+{"username":"alice","old_password":"<current-password>","new_password":"<new-password>"}
+```
+
+```bash
+curl --fail-with-body -sS -H @session.headers --json @change.json \
+  http://127.0.0.1:5000/auth/change-password
+```
+
+A `read` user cannot change their own password over HTTP. An administrator
+can reset a user's password without the old password. Send this statement
+through an authenticated SQL connection, replacing the placeholder.
+When using `POST /query`, omit the trailing semicolon. Keep the statement
+and response out of query history and logs.
+
+```sql
+ALTER USER bob PASSWORD '<new-password>'
+```
+
+Verify a fresh login with the new password. The server also replaces the
+[SCRAM verifier](../security/tokens.md#scram-sha-256), so update any SCRAM
+clients that share the account. Remove temporary password files after use.
 
 ### What "SIGHUP" buys you
 
@@ -107,7 +137,7 @@ is rare by design.
 
 | Failure mode                    | Detection                              | Mitigation                                                  |
 |:--------------------------------|:---------------------------------------|:------------------------------------------------------------|
-| New API key not propagated to all clients | App returns 401 after rotation | Keep both keys live during a bridge window (24-72h); revoke old after observation |
+| New API key not propagated to all clients | App returns 401 after rotation | Verify the replacement on each client before the old key expires |
 | SIGHUP picked up partial / corrupt secret file | Process logs `secret_file_read_error` | Restore the previous file, SIGHUP again; investigate the writer |
 | New mTLS cert wrong CN          | TLS handshake fails                    | Roll back the cert in cert-manager; investigate the issuance |
 | Cert rotation mid-restart, replicas can't reconnect | Replicas log `vault_open_error` | Push the new cert to replicas first; restart primary last  |

@@ -113,7 +113,16 @@ curl -s http://<host>:<port>/metrics -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 
 ## 2. Backup and Restore
 
+Use a [complete physical backup](https://docs.reddb.io/guide/server/#backup)
+for paged stores and operational directories. Stop all writers before copying
+the store, including its companion files. A [logical JSONL export](cli-logical-export.md)
+omits schema and data needed for recovery.
+
 ### Trigger a backup
+
+The online procedure below requires a supported single-file layout with a
+configured remote backend. Verify that `uploaded` is true and test recovery in
+isolation before relying on the archive.
 
 ```bash
 curl -X POST http://<host>:<port>/admin/backup \

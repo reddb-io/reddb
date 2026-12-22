@@ -36,7 +36,7 @@ CREATE OR REPLACE VIEW active_users AS
 Drop (also clears caches):
 
 ```sql
-DROP VIEW [IF EXISTS] active_users;
+DROP VIEW IF EXISTS active_users;
 ```
 
 ### Stacked views
@@ -89,30 +89,23 @@ SELECT * FROM user_stats;
 REFRESH MATERIALIZED VIEW user_stats;
 ```
 
-### Refresh policies
+### Schedule a refresh
 
-Materialized views track a refresh policy in the cache layer
-(`MaterializedViewCache`). Three modes:
-
-| Policy | Trigger |
-|--------|---------|
-| **Manual** (default) | Only `REFRESH MATERIALIZED VIEW` |
-| **On-write** | Auto-refresh when any source table is written |
-| **Interval** | Auto-refresh every N seconds |
+By default the stored rows change when you run `REFRESH MATERIALIZED VIEW`.
+To refresh on a schedule, put `REFRESH EVERY` after the defining query.
+This view counts all events per service and refreshes once an hour.
 
 ```sql
-CREATE MATERIALIZED VIEW user_stats
-  WITH REFRESH POLICY on_write
-  AS
-  SELECT tenant_id, count(*) FROM users GROUP BY tenant_id;
-
-CREATE MATERIALIZED VIEW hourly_activity
-  WITH REFRESH POLICY every 3600 seconds
-  AS
-  SELECT date_trunc('hour', ts) AS bucket, count(*)
-  FROM events
-  GROUP BY bucket;
+CREATE MATERIALIZED VIEW service_activity AS
+SELECT service, COUNT(*) AS hits
+FROM events
+GROUP BY service
+REFRESH EVERY 1 h;
 ```
+
+The interval controls when the query runs. It does not filter the rows
+to the last hour. For a dashboard that must reflect each write immediately,
+use a regular view.
 
 ### Whose rights a refresh uses
 
@@ -148,7 +141,7 @@ time. A view over a tenant-scoped table is automatically
 tenant-scoped:
 
 ```sql
-CREATE TABLE orders (...) TENANT BY (org);
+CREATE TABLE orders (id INT, org TEXT, placed_at TIMESTAMP) TENANT BY (org);
 
 CREATE VIEW recent_orders AS
   SELECT * FROM orders WHERE placed_at > now() - interval '7 days';
@@ -164,9 +157,9 @@ SELECT * FROM recent_orders;   -- only 'acme' orders
 | Logical rename / projection of columns | Regular view |
 | Hide columns from clients | Regular view |
 | Precompute an expensive aggregate | Materialized view |
-| Refresh cached dashboards at fixed intervals | Materialized view + interval policy |
+| Refresh cached dashboards at fixed intervals | Materialized view with `REFRESH EVERY` |
 | Always-fresh reads | Regular view |
-| Results must survive source-table deletes | Materialized view |
+| Keep results after the source rows expire | Write the summary to a separate table |
 
 ## Limitations
 

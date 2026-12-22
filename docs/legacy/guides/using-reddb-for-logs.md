@@ -24,11 +24,8 @@ Most stacks glue together:
 RedDB collapses those into one engine with **one SQL surface**:
 
 * Append-only tables + hypertables → ingest path
-* Per-column codecs (Dict / LZ4 / ZSTD / Delta / DoubleDelta) → 5–20×
-  compression on typical log shapes
-* Continuous aggregates → dashboards that don't rescan
-* `quantileTDigest` / `uniq` / `topK` / `count_if` → p99, unique
-  users, top endpoints
+* Materialized views for dashboards refreshed on a schedule
+* `APPROX_PERCENTILE` for tail latency and `SUM(CASE ... END)` for error counts
 * Vector + hybrid search → semantic log search (`"logs parecidos
   com este incidente"`)
 * Graph store → trace / span traversal
@@ -49,7 +46,7 @@ RedDB has three append-flavoured models; pick based on shape:
 |-----------------------------------------------------|-----|
 | Free-form JSON / text, millions of lines/s, no SQL  | **Log Collections** (`POST /logs/{name}/append`) |
 | Typed rows (status, latency, service, user_id)      | **`CREATE TABLE ... APPEND ONLY`** |
-| Has a dominant time axis + need time_bucket / retention / drop_chunks | **`CREATE HYPERTABLE`** |
+| Has a dominant time axis + need time_bucket / retention | **`CREATE HYPERTABLE`** |
 
 **Rule of thumb**: use **hypertables** for anything you'd put in
 Prometheus / Timescale / Influx — that's 80% of log workloads. Use
@@ -96,44 +93,19 @@ tenancy on existing tables still require a base backup with the new policy.
 
 ### HTTP access logs
 
-Let's model an HTTP access log with traces:
+Create one collection for HTTP requests. Record `ts` as Unix nanoseconds.
+The `bucket` field is the start of the five-minute interval used in the
+dashboard below. Include it in each write that feeds the chart.
 
 ```sql
-CREATE HYPERTABLE access_log (
-  ts          BIGINT           CODEC(DoubleDelta, ZSTD(3)),
-  service     TEXT             CODEC(Dict, LZ4),
-  severity    INT              CODEC(T64),
-  status      INT              CODEC(T64),
-  method      TEXT             CODEC(Dict),
-  path        TEXT             CODEC(Dict, LZ4),
-  latency_ms  INT              CODEC(Delta),
-  bytes_out   BIGINT           CODEC(Delta, ZSTD(3)),
-  user_id     BIGINT           CODEC(Delta),
-  region      TEXT             CODEC(Dict),
-  client_ip   TEXT             CODEC(Dict, LZ4),
-  trace_id    TEXT             CODEC(LZ4),
-  span_id     TEXT             CODEC(LZ4),
-  message     TEXT             CODEC(ZSTD(6))
-) CHUNK_INTERVAL '1d';
+CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d';
+INSERT INTO access_log (ts, bucket, service, status, path, latency_ms) VALUES
+  (1714000000000000000, 1713999900000000000, 'api', 200, '/health', 3),
+  (1714000000100000000, 1713999900000000000, 'api', 500, '/checkout', 842);
 ```
 
-Codec choice rationale:
-
-* **`Dict`** on `service` / `method` / `region` / `path` — cardinality
-  is tiny compared to the row count. Expect 20–50× reduction.
-* **`T64`** on `status` / `severity` — values fit in 10 bits, dictionary
-  overhead isn't worth it.
-* **`Delta`** / **`DoubleDelta`** on `ts`, `latency_ms`, `bytes_out`,
-  `user_id` — typically monotonic or slowly drifting.
-* **`ZSTD`** on `message` — high-entropy free text; still wins 2–3×.
-* **`LZ4`** on `trace_id` / `span_id` — UUID-like strings with
-  byte-level repetition only.
-
-> **Landing status**: the `CODEC(...)` DDL syntax is parsed by the
-> B3 codec pipeline but the parser bridge lands in the next sprint.
-> Until then declare the columns without `CODEC(...)` and call
-> [`encode_bytes`](../engine/columnar-execution.md#codecs) from the
-> ingest path.
+The example uses fixed times for clarity. Use current timestamps in a live
+pipeline so the rows fall inside the retention window.
 
 Indexes worth declaring now:
 
@@ -156,8 +128,8 @@ Don't synthesise INSERT statements from your log pipeline. Use the
 curl -X POST http://localhost:5000/ingest/access_log \
   -H 'Content-Type: application/json' \
   -d '[
-    {"ts": 1714000000000000000, "service": "api", "severity": 2, "status": 200, "method": "GET", "path": "/health", "latency_ms": 3},
-    {"ts": 1714000000100000000, "service": "api", "severity": 3, "status": 500, "method": "POST", "path": "/checkout", "latency_ms": 842}
+    {"ts": 1714000000000000000, "bucket": 1713999900000000000, "service": "api", "severity": 2, "status": 200, "method": "GET", "path": "/health", "latency_ms": 3},
+    {"ts": 1714000000100000000, "bucket": 1713999900000000000, "service": "api", "severity": 3, "status": 500, "method": "POST", "path": "/checkout", "latency_ms": 842}
   ]'
 ```
 
@@ -175,9 +147,9 @@ auth, troubleshooting).
 ### HTTP — SQL (when you need expressions)
 
 ```bash
-curl -X POST http://localhost:5000/sql \
+curl -X POST http://localhost:5000/query \
   -H 'Content-Type: application/json' \
-  -d '{"query":"INSERT INTO access_log (ts, service, severity, status, method, path, latency_ms) VALUES (1714000000000000000, '\''api'\'', 2, 200, '\''GET'\'', '\''/health'\'', 3)"}'
+  -d '{"query":"INSERT INTO access_log (ts, bucket, service, severity, status, method, path, latency_ms) VALUES (1714000000000000000, 1713999900000000000, '\''api'\'', 2, 200, '\''GET'\'', '\''/health'\'', 3)"}'
 ```
 
 ### gRPC / drivers
@@ -189,7 +161,7 @@ from reddb import Client
 
 db = Client("localhost:55055")
 db.insert_many("access_log", [
-    {"ts": 1_714_000_000_000_000_000, "service": "api", "severity": 2,
+    {"ts": 1_714_000_000_000_000_000, "bucket": 1_713_999_900_000_000_000, "service": "api", "severity": 2,
      "status": 200, "method": "GET", "path": "/health",
      "latency_ms": 3},
     ...  # hundreds per batch for best throughput
@@ -249,66 +221,53 @@ WHERE trace_id = 'c4fc28e8-9a1e-4a7e-9a5f-e4c3b8f2a1d9'
 ORDER BY ts;
 ```
 
-Partition pruning drops every chunk whose time range can't contain
-rows for that trace.
+When you know the incident window, add `AND ts >= $1 AND ts < $2`
+to the filter so the engine can skip chunks outside that window.
 
 ### Time-series dashboards
 
-```sql
-SELECT time_bucket('1m', ts)                  AS bucket,
-       service,
-       count(*)                                AS hits,
-       count_if(status >= 500)                 AS errors_5xx,
-       quantileTDigest(0.50, latency_ms)       AS p50,
-       quantileTDigest(0.99, latency_ms)       AS p99,
-       uniq(user_id)                           AS unique_users,
-       sum(bytes_out)                          AS bytes_served
-FROM access_log
-WHERE ts >= NOW() - INTERVAL '24 hours'
-GROUP BY bucket, service
-ORDER BY bucket DESC;
-```
-
-Every aggregate in that query is native: `count_if`, `quantileTDigest`,
-`uniq`, `sum` — you don't need a separate analytics engine.
-
-### Continuous aggregates (pre-materialised)
+For a five-minute chart, store the interval start on every incoming
+request as `bucket = ts - (ts % 300000000000)` using integer nanoseconds.
+Group on that field and `service`. The refresh interval controls how
+often the server runs the query independently of the bucket width.
 
 ```sql
-CREATE CONTINUOUS AGGREGATE access_5m AS
-SELECT time_bucket('5m', ts)              AS bucket,
-       service,
-       count(*)                            AS hits,
-       count_if(status >= 500)             AS errors,
-       avg(latency_ms)                     AS avg_lat,
-       quantileTDigest(0.99, latency_ms)   AS p99
+CREATE MATERIALIZED VIEW access_5m AS
+SELECT bucket, service, COUNT(*) AS hits,
+       SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) AS errors,
+       AVG(latency_ms) AS avg_lat,
+       APPROX_PERCENTILE(latency_ms, 0.99) AS p99
 FROM access_log
 GROUP BY bucket, service
-WITH (refresh_lag = '30s', max_interval_per_job = '1h');
+REFRESH EVERY 5 m;
+
+REFRESH MATERIALIZED VIEW access_5m;
+SELECT bucket, service, hits, errors, avg_lat, p99
+FROM access_5m ORDER BY bucket DESC;
 ```
 
-Dashboards hit `access_5m` — instant, constant-time response even on
-billions of rows. The refresh daemon fills new buckets every
-refresh cycle; **you never hand-schedule anything**.
+For a single incremental measure, see
+[continuous aggregates](../data-models/continuous-aggregates.md).
 
-### Error ranking ("what's blowing up")
+### Rank endpoints by server errors
+
+Bind the start of the incident window to `$1` in Unix nanoseconds.
 
 ```sql
-SELECT path, count(*) AS bad, topK(5, client_ip) AS top_offenders
+SELECT path, COUNT(*) AS errors
 FROM access_log
-WHERE ts >= NOW() - INTERVAL '1 hour'
-  AND status >= 500
+WHERE ts >= $1 AND status >= 500
 GROUP BY path
-ORDER BY bad DESC
+ORDER BY errors DESC
 LIMIT 10;
 ```
 
 ### Tail (`tail -f`-style)
 
 ```sql
--- Poll-based (every dashboard does this)
+-- Bind the last timestamp read, in Unix nanoseconds.
 SELECT * FROM access_log
-WHERE ts > $last_ts_watermark
+WHERE ts > $1
 ORDER BY ts
 LIMIT 500;
 ```
@@ -322,120 +281,54 @@ let new_lines = pipe.tail_since(last_watermark_ns);
 It's back-pressured by `recent_capacity` (default 4096) so a slow
 consumer can't grow unbounded.
 
-### Semantic search ("logs like this one")
+### Semantic search
 
-```sql
-SELECT id, ts, message,
-       SIMILARITY(message_vec, EMBEDDING('payment refused', 'openai')) AS score
-FROM access_log
-WHERE ts >= NOW() - INTERVAL '7 days'
-  AND SIMILARITY(message_vec, EMBEDDING('payment refused', 'openai')) > 0.75
-ORDER BY score DESC
-LIMIT 20
-RERANK WITH (provider = 'cohere', model = 'rerank-english-v3.0');
-```
-
-Embedding columns keep themselves in sync via the managed lifecycle
-(CDC-backed refresh). Re-ranking is declarative; the planner
-batches + caches calls.
+To retrieve logs by meaning, index the message embeddings and keep the
+trace ID alongside each vector. Follow the [vector search guide](./vector-search.md)
+to load vectors and query the nearest matches. Use the trace ID to fetch
+the original requests.
 
 ---
 
 ## 5. Retention
 
-Four knobs — pick the one that matches your needs; they stack
-cleanly.
+The `TTL '90d'` in the declaration applies to the daily chunks. The
+newest timestamp in each chunk determines when it can expire. Use
+[partition TTL](../data-models/partition-ttl.md) to inspect the policy
+before changing it.
 
-### Partition TTL (declarative, fastest)
-
-The simplest form: declare the TTL in the DDL itself, and RedDB
-drops whole chunks once their newest row is older than the TTL.
-O(1) per chunk — no row scans, no DELETE tombstones.
-
-```sql
--- Shipped form (no column list, TTL keyword instead of WITH (...)):
-CREATE HYPERTABLE logs TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d';
-```
-
-See [Partition TTL](../data-models/partition-ttl.md) for the full
-semantics including per-chunk overrides (mixed-TTL hypertables),
-preview sweep, and comparison against TimescaleDB / ClickHouse.
-
-### Chunk-based drop (fastest, O(1))
-
-```sql
-SELECT drop_chunks('access_log', INTERVAL '90 days');
-```
-
-Chunks whose `max_ts` is older than 90 days disappear — no row scan.
-
-### Automatic retention policy
-
-```sql
-SELECT add_retention_policy('access_log', INTERVAL '90 days');
-```
-
-The retention daemon scans policies every 60s (configurable via
-`retention.interval_ms` in `red.config`) and drops chunks as they age.
-Stats are queryable:
-
-```sql
-SELECT * FROM ML_JOBS WHERE kind = 'retention' ORDER BY started_at DESC LIMIT 10;
-```
-
-### Tiered — hot to cold
-
-```sql
--- Downsample raw-resolution data after 7 days into a 1-minute rollup
-CREATE CONTINUOUS AGGREGATE access_1m AS
-SELECT time_bucket('1m', ts) bk, service, count(*) c, ...
-FROM access_log GROUP BY bk, service;
-
-SELECT add_retention_policy('access_log', INTERVAL '7 days');
--- access_1m has no retention — it's your long-term history.
-```
-
-7 days of raw detail + infinite 1-minute rollup. Storage flatlines
-at whatever the rollup weighs, irrespective of ingest rate.
+A refresh of `access_5m` recomputes the result from the remaining rows.
+For longer history, write each completed interval to a separate summary
+table before the raw rows expire. Use the bucket and service as the key
+so a retry can replace the same summary.
 
 ---
 
-## 6. Correlation across models — the differentiator
+## 6. Correlate errors with later requests
 
-A classic incident question: *"For this slow endpoint, which users
-saw errors and what did they click next?"*
+Find slow checkout failures first. Bind the lower timestamp bound in
+nanoseconds to `$1`.
 
 ```sql
-WITH slow_requests AS (
-  SELECT trace_id, user_id, ts
-  FROM access_log
-  WHERE path = '/checkout'
-    AND latency_ms > 2000
-    AND status >= 500
-    AND ts >= NOW() - INTERVAL '1 hour'
-)
-SELECT s.user_id,
-       s.ts                                  AS error_ts,
-       next_click.path                       AS next_path,
-       next_click.latency_ms                 AS next_latency,
-       FOLLOW(user_graph, s.user_id, 'same_device', UP TO 1) AS related_users
-FROM slow_requests s
-JOIN LATERAL (
-  SELECT path, ts, latency_ms
-  FROM access_log
-  WHERE user_id = s.user_id
-    AND ts > s.ts
-  ORDER BY ts
-  LIMIT 1
-) AS next_click ON true;
+SELECT trace_id, user_id, ts
+FROM access_log
+WHERE path = '/checkout' AND latency_ms > 2000 AND status >= 500
+  AND ts >= $1
+ORDER BY ts DESC
+LIMIT 20;
 ```
 
-* SQL table (`access_log`) → facts
-* Graph (`user_graph`) → related users via `same_device` edges
-* LATERAL join → "next row per user"
+For a selected failure, bind its user ID and timestamp to find the next
+request from that user. A shared user ID gives a timeline. Use the trace
+ID instead when you need to follow one request across services.
 
-Try expressing that across Loki + Elasticsearch + Neo4j + your
-in-house Python script.
+```sql
+SELECT path, ts, latency_ms
+FROM access_log
+WHERE user_id = $1 AND ts > $2
+ORDER BY ts
+LIMIT 1;
+```
 
 ---
 
@@ -451,39 +344,28 @@ datasources:
     database: prod
 ```
 
-Panel query:
+The bucket holds Unix nanoseconds. In Grafana, convert it to seconds
+and use the Unix epoch macros for the selected range.
 
-```sql
-SELECT bucket AS time,
-       service,
-       hits
+```text
+SELECT bucket / 1000000000 AS time, service, hits
 FROM access_5m
-WHERE bucket > $__timeFrom()
+WHERE bucket >= $__unixEpochFrom() * 1000000000
+  AND bucket < $__unixEpochTo() * 1000000000
 ORDER BY bucket;
 ```
 
-Time-series panel renders instantly from the continuous aggregate.
+Grafana expands the macros before sending the query.
 
 ---
 
 ## 8. Observability: watching RedDB itself
 
+Inspect the refresh status after a scheduled run. Check `last_error`
+if the dashboard has stopped updating.
+
 ```sql
--- Ingest rate
-SELECT count(*) AS lines_last_min
-FROM access_log
-WHERE ts > (NOW() - INTERVAL '1 minute');
-
--- Chunk count + size
-SELECT * FROM show_chunks('access_log');
-
--- Retention activity
-SELECT * FROM ML_JOBS WHERE kind = 'retention' ORDER BY started_at DESC LIMIT 5;
-
--- Continuous aggregate freshness
-SELECT name, last_refreshed_bucket
-FROM ML_MODELS_DASHBOARD   -- reused view for all incremental engines
-WHERE name LIKE '%access%';
+SELECT * FROM red.materialized_views WHERE name = 'access_5m';
 ```
 
 ---
@@ -552,13 +434,14 @@ Check that the `WHERE` filter uses the partition key column
 directly (`WHERE ts >= ... AND ts < ...`). Function-wrapped
 predicates (`WHERE date_trunc('hour', ts) = ...`) don't prune.
 
-**Q: Continuous aggregate lags behind.**
-Inspect `refresh_lag` — the daemon deliberately stays that far behind
-`NOW()` to let in-flight writes settle. Shrink it (min: 1 s).
+**Q: The dashboard is stale.**
+Check `last_error` in `red.materialized_views` and run
+`REFRESH MATERIALIZED VIEW access_5m` to see any refresh error directly.
 
 **Q: Disk usage keeps climbing.**
-`add_retention_policy` OR `drop_chunks` OR set up a downsample +
-retention pair (§ 5). Each chunk is independent; drop is instant.
+Check the [partition TTL](../data-models/partition-ttl.md) and timestamps
+of the newest samples in each chunk. A chunk stays while it contains
+samples inside the retention period.
 
 **Q: I need `DELETE FROM log WHERE user_id = ...` for GDPR.**
 Append-only blocks ad-hoc DELETEs. The GDPR-compatible pattern is:
@@ -573,7 +456,7 @@ declare the table without `APPEND ONLY` and accept the UPDATE cost.
 
 Core primitives this guide uses:
 
-* [Hypertables](../data-models/hypertables.md) — chunking, drop_chunks.
+* [Hypertables](../data-models/hypertables.md) — chunking and retention.
 * [Continuous aggregates](../data-models/continuous-aggregates.md) — incremental MVs.
 * [Append-only tables](../data-models/append-only-tables.md) — declarative immutability.
 * [Columnar execution + codecs](../engine/columnar-execution.md) — compression.

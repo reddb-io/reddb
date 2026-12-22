@@ -71,20 +71,17 @@ SELECT HYPERTABLE_PRUNE_CHUNKS('metrics', lo_ns, hi_ns);
 DROP HYPERTABLE metrics;
 ```
 
-### Extended column syntax (planned)
+### Sample fields
+
+Declare the time column and chunk interval when you create the hypertable.
+Supply the remaining fields on insert. The hypertable owns the collection
+name, so start with an unused name.
 
 ```sql
-CREATE HYPERTABLE metrics (
-  ts    BIGINT,
-  host  TEXT,
-  value DOUBLE
-) CHUNK_INTERVAL '1d';
+CREATE HYPERTABLE host_samples TIME_COLUMN ts CHUNK_INTERVAL '1d';
+INSERT INTO host_samples (ts, host, value)
+VALUES (1714000000000000000, 'api-1', 0.42);
 ```
-
-Column lists alongside the DDL land with the unified
-`CREATE TABLE ... PARTITION BY TIME` rewrite in a follow-on sprint.
-Until then declare schemas via `CREATE TABLE` + `CREATE HYPERTABLE`
-pointing at the same name, or rely on dynamic typing.
 
 ## Columnar storage
 

@@ -24,7 +24,7 @@ create_migration :=
 
 apply_migration :=
     APPLY MIGRATION ( <name> | * )
-    [ FOR TENANT ( <id> | * ) ]
+    [ FOR TENANT ( <id> | '*' ) ]
 
 rollback_migration :=
     ROLLBACK MIGRATION <name>
@@ -36,7 +36,7 @@ name   := identifier | quoted_identifier
 dep    := identifier | quoted_identifier
 n      := positive_integer
 body   := sql_statement [ ; sql_statement ... ]
-id     := literal_string | integer
+id     := literal_string | identifier
 ```
 
 ---
@@ -240,7 +240,7 @@ The migration sees only rows belonging to `<id>`.
 APPLY MIGRATION backfill_scores FOR TENANT 'tenant-42';
 ```
 
-`<id>` may be a string or integer, matching the type of your RLS tenant key.
+Use a quoted string or identifier. Quote numeric IDs as strings, for example `FOR TENANT '42'`.
 
 Current limitation: migration status is still global in `red_migrations`.
 After a tenant-scoped apply succeeds, the migration is `status = 'applied'`
@@ -248,7 +248,7 @@ for the whole database and later attempts for other tenants are treated as
 already applied. There is no `red_migration_tenants` per-tenant status table
 yet.
 
-### `FOR TENANT *`
+### `FOR TENANT '*'`
 
 Iterates known tenants and sets the RLS context for each tenant in turn.
 Because migration status is global today, this is not an independent
@@ -257,7 +257,7 @@ migration, subsequent tenants may see the migration as already applied.
 Use this form carefully until per-tenant migration state is implemented.
 
 ```sql
-APPLY MIGRATION backfill_scores FOR TENANT *;
+APPLY MIGRATION backfill_scores FOR TENANT '*';
 ```
 
 The result is a textual per-tenant summary, not a durable per-tenant progress
@@ -295,7 +295,7 @@ APPLY MIGRATION *;
 APPLY MIGRATION backfill_display_name FOR TENANT 'acme-corp';
 
 -- Iterate known tenants with the same global migration status limitation.
-APPLY MIGRATION backfill_display_name FOR TENANT *;
+APPLY MIGRATION backfill_display_name FOR TENANT '*';
 ```
 
 ---
