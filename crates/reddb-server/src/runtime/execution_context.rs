@@ -268,7 +268,11 @@ pub(crate) fn current_peer_ip() -> Option<std::net::IpAddr> {
     match REQUEST_PEER.with(std::cell::Cell::get) {
         RequestPeer::Known(ip) => Some(ip),
         RequestPeer::Unknown => None,
+        #[cfg(not(target_family = "wasm"))]
         RequestPeer::Inherit => crate::wire::admission::connection_peer(),
+        // No listener is compiled for WebAssembly, so no peer was recorded.
+        #[cfg(target_family = "wasm")]
+        RequestPeer::Inherit => None,
     }
 }
 
