@@ -131,6 +131,7 @@ pub struct OperationalBootstrapPlan {
 
 /// Drop the `--role` default from a flag schema, so a parsed `role` is always
 /// one the user passed. Otherwise the default hides `REDDB_NODE_ROLE`.
+#[cfg(not(target_family = "wasm"))]
 pub fn without_role_default(
     mut flags: Vec<crate::cli::types::FlagSchema>,
 ) -> Vec<crate::cli::types::FlagSchema> {
@@ -516,7 +517,10 @@ mod tests {
                 assert_eq!(plan.node_role.as_str(), role, "--role over {node_role}");
             }
         }
-        assert_eq!(resolve(None, None, None).unwrap().process_role, "standalone");
+        assert_eq!(
+            resolve(None, None, None).unwrap().process_role,
+            "standalone"
+        );
 
         // `--role standalone` is also how cluster members and serverless nodes run.
         for (topology, node_role) in [("cluster", "cluster-member"), ("serverless", "serverless")] {
