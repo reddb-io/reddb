@@ -360,7 +360,8 @@ impl CommitWaiter {
         }
     }
 
-    /// Wait until the named commit watermark reaches `target_lsn`.
+    /// Wait until the named commit watermark reaches `target_lsn`. Returns
+    /// false on timeout or [`cancel_all`](Self::cancel_all).
     pub fn wait_for_commit_watermark(
         &self,
         target_lsn: u64,
@@ -375,6 +376,9 @@ impl CommitWaiter {
         loop {
             if commit_watermark(&state.durable_lsn, required) >= target_lsn {
                 return true;
+            }
+            if state.cancelled {
+                return false;
             }
             let Some(limit) = timeout else {
                 state = self.cond.wait(state).expect("commit waiter condvar");
@@ -465,6 +469,20 @@ mod tests {
 
         w.record_replica_ack("b", 15);
         assert_eq!(w.commit_watermark(2), 20);
+    }
+
+    #[test]
+    fn b208_cancelled_watermark_wait_ends_without_a_timeout() {
+        let waiter = Arc::new(CommitWaiter::new());
+        waiter.record_replica_ack("a", 5);
+        waiter.cancel_all();
+        assert!(waiter.wait_for_commit_watermark(5, 1, None));
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(waiter.wait_for_commit_watermark(6, 1, None)));
+        let reached = outcome
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a cancelled wait must end");
+        assert!(!reached);
     }
 
     #[test]
