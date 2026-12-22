@@ -903,24 +903,27 @@ fn bulk_update_wal_child() {
             ))
             .expect("seed");
     }
-    let generation_before = crate::storage::EmbeddedRdbArtifact::try_open(&path)
-        .expect("read initial durable boundary")
-        .selected_superblock
-        .generation;
+    let log_frames = || {
+        let open = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("read the log");
+        crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open)
+            .expect("read the log")
+            .len()
+    };
+    let checkpoints = || {
+        let store = runtime.inner.db.snapshot().store();
+        store.embedded_wal_overflow_checkpoint_count()
+    };
+    let (frames_before, checkpoints_before) = (log_frames(), checkpoints());
     runtime
         .execute_query("UPDATE batch_growth SET payload = 'committed'")
         .expect("durable bulk update");
-    let generation_after = crate::storage::EmbeddedRdbArtifact::try_open(&path)
-        .expect("read committed durable boundary")
-        .selected_superblock
-        .generation;
-    // Each embedded WAL append advances the durable superblock generation.
-    // Two chunks require two appends; either chunk may additionally grow the
-    // WAL region with a checkpoint. Per-row appends advanced it 2057 times.
-    let publications = generation_after - generation_before;
+    // A checkpoint empties the log, and then the frames no longer add up.
+    assert_eq!(checkpoints(), checkpoints_before);
+    // The rows are logged in chunks. Per-row appends would add 2050 frames.
+    let appended = log_frames() - frames_before;
     assert!(
-        (2..=4).contains(&publications),
-        "expected two chunk appends plus at most two growth checkpoints, got {publications}"
+        (1..=2).contains(&appended),
+        "expected at most two chunk appends, got {appended}"
     );
     // Lose the process without a checkpoint or runtime/storage destructors.
     std::process::exit(0);

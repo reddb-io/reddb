@@ -223,10 +223,11 @@ mod aux_metadata_dump_tests {
             Some(path.as_path())
         );
 
-        let generation = crate::storage::EmbeddedRdbArtifact::open(&path)
-            .expect("boundary before future write")
-            .selected_superblock
-            .generation;
+        let log = || {
+            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("open artifact");
+            crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("read WAL")
+        };
+        assert_eq!(log().len(), 1);
         loaded
             .insert_auto(
                 "rows",
@@ -238,12 +239,32 @@ mod aux_metadata_dump_tests {
                 ),
             )
             .expect("future writes still append WAL");
+
+        let payloads = log();
+        assert_eq!(payloads.len(), 2, "the write is one more WAL frame");
+        let recovered = UnifiedStore::load_from_bytes(&snapshot).expect("snapshot");
+        for payload in &payloads {
+            recovered
+                .apply_encoded_store_wal_action(payload)
+                .expect("replay");
+        }
+        let mut rows: Vec<_> = recovered
+            .get_collection("rows")
+            .expect("rows")
+            .query_all(|_| true)
+            .into_iter()
+            .map(|entity| {
+                let columns = entity.data.as_row().expect("table row").columns.clone();
+                (entity.id, columns)
+            })
+            .collect();
+        rows.sort_by_key(|(id, _)| id.raw());
         assert_eq!(
-            crate::storage::EmbeddedRdbArtifact::open(&path)
-                .expect("boundary after future write")
-                .selected_superblock
-                .generation,
-            generation + 1
+            rows,
+            [
+                (EntityId::new(1), vec![Value::text("durable WAL")]),
+                (EntityId::new(2), vec![Value::text("future write")]),
+            ]
         );
     }
 
