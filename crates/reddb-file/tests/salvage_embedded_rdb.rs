@@ -64,6 +64,48 @@ fn salvage_healthy_store_copies_verified_payloads_into_fresh_store_without_sourc
 }
 
 #[test]
+fn salvage_keeps_the_commits_before_damaged_wal() {
+    let dir = temp_dir("wal-damage");
+    let commits = [vec![0x11; 300], vec![0x22; 300], vec![0x33; 300]];
+    // Damage in the last commit, then in one that a complete commit follows.
+    for (damaged, kept, reason) in [
+        (2, 2, "the last commit (sequence 3) is damaged"),
+        (1, 1, "every commit from there on was left out"),
+    ] {
+        let source = dir.path().join(format!("source-{damaged}.rdb"));
+        let destination = dir.path().join(format!("recovered-{damaged}.rdb"));
+        EmbeddedRdbArtifact::create_with_snapshot(&source, &native_snapshot()).expect("source");
+        for commit in &commits {
+            EmbeddedRdbArtifact::append_wal_payloads(&source, std::slice::from_ref(commit))
+                .expect("commit");
+        }
+        let mut bytes = fs::read(&source).expect("source bytes");
+        let at = bytes
+            .windows(300)
+            .position(|window| window == commits[damaged])
+            .expect("commit in the WAL");
+        bytes[at + 150] ^= 0xFF;
+        fs::write(&source, &bytes).expect("damage");
+
+        let report = salvage_embedded_store(&source, &destination).expect("salvage");
+        assert_eq!(report.skipped_regions.len(), 1);
+        assert_eq!(report.skipped_regions[0].zone_kind, "wal");
+        let summary = report.human_summary();
+        assert!(summary.contains(reason), "{summary}");
+        assert_eq!(fs::read(&source).expect("source bytes"), bytes);
+        EmbeddedRdbArtifact::append_wal_payloads(&destination, &[b"after".to_vec()])
+            .expect("the recovered file accepts commits");
+        let recovered = EmbeddedRdbArtifact::open(&destination).expect("open recovered");
+        let mut expected = commits[..kept].to_vec();
+        expected.push(b"after".to_vec());
+        assert_eq!(
+            EmbeddedRdbArtifact::read_wal_payloads(&recovered).expect("WAL"),
+            expected
+        );
+    }
+}
+
+#[test]
 fn salvage_carves_snapshot_when_superblocks_and_manifest_are_destroyed() {
     let dir = temp_dir("carving");
     let source = dir.path().join("source.rdb");
