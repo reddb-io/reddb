@@ -487,18 +487,25 @@ impl RedDBRuntime {
         }
         self.checkpoint_before_statement()?;
         let store = self.db().store();
-        // Hold the locks of `execute_insert_inner` until this insert commits, in
-        // the same order. Otherwise the next writer of a unique key finds it in
-        // an open transaction and fails instead of applying its ON CONFLICT.
-        let _publication = match document {
-            Some(query) => (self.vcs_is_versioned(&query.table)?
-                || self.needs_constraint_publication(&query.table))
-            .then(|| store.vault_publication_lock.lock()),
-            None => None,
-        };
+        // `execute_insert_inner` takes these locks too, but it returns before the
+        // insert commits. The next writer of a unique key would find it in an
+        // open transaction and fail instead of applying its ON CONFLICT.
         let constraint_lock = document.and_then(|query| {
             collection_contract_enforcer::row_constraint_lock(self, &query.table)
         });
+        let publication_first = match document {
+            Some(query) if constraint_lock.is_some() => {
+                self.vcs_is_versioned(&query.table)?
+                    || self.needs_constraint_publication(&query.table)
+            }
+            _ => false,
+        };
+        // A checkpoint holds its gate while it waits for the publication lock,
+        // so the gate comes first.
+        let _admission = constraint_lock
+            .is_some()
+            .then(|| self.index_store_ref().admit_mutation());
+        let _publication = publication_first.then(|| store.vault_publication_lock.lock());
         let _constraint = constraint_lock.as_ref().map(|lock| lock.lock());
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
