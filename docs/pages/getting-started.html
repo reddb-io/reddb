@@ -20,13 +20,13 @@
 <p>For a smaller experiment, <a href="{{page:route-selection}}">compare BFS and Dijkstra on four airports</a>. Each run creates a fresh graph in memory, so you can change a fare and try again.</p>
 <h2 id="install">Install the CLI</h2>
 <p>Download the <code>red</code> executable for your operating system and CPU architecture from the <a href="https://github.com/reddb-io/reddb/releases/latest">latest RedDB release</a>. Rename the binary to <code>red</code> (<code>red.exe</code> on Windows) and place it in a directory on your <code>PATH</code>. On Linux, make it executable with <code>chmod +x red</code> before moving it. Verify the installation in a terminal.</p>
-<pre><code>red --help</code></pre>
+<pre><code class="language-bash">red --help</code></pre>
 <h2 id="start">Start a local server</h2>
 <p>In a writable directory, start RedDB on the loopback address. RedDB creates <code>first-query.rdb</code> in that directory. Leave the server running while you connect.</p>
-<pre><code>red server --path ./first-query.rdb --bind 127.0.0.1:5050</code></pre>
+<pre><code class="language-bash">red server --path ./first-query.rdb --bind 127.0.0.1:5050</code></pre>
 <h2 id="query">Query with the CLI</h2>
 <p>Open a second terminal and send the same SQL to the server. The response contains one record with <code>airport_code</code> set to <code>LIS</code>.</p>
-<pre><code>red connect --query "SELECT 'LIS' AS airport_code" 127.0.0.1:5050</code></pre>
+<pre><code class="language-bash">red connect --query "SELECT 'LIS' AS airport_code" 127.0.0.1:5050</code></pre>
 <p>To stop the server, press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the first terminal.</p>
 <p>To connect with <code>psql</code> or Go’s <code>pgx</code> driver, follow <a href="{{page:postgresql}}">PostgreSQL connections</a> to start a PostgreSQL listener and use its connection URI.</p>
 <h2 id="license">License and permitted use</h2>

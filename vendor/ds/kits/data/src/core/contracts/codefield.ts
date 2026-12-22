@@ -8,9 +8,15 @@ export interface CodeFieldContract {
          * empty when omitted.
          */
     value?: string;
-    /** Caller-supplied syntax and completion behavior. */
+    /**
+         * Highlights the text as this language: `sql` (with RedDB's own commands), `json`,
+         * `typescript`, `bash` or any other name CodeBlock takes. With `resolved`, `{{variables}}`
+         * are marked over it. Completion of `{{names}}` works either way.
+         */
+    language?: string;
+    /** Caller-supplied syntax and completion behavior; it wins over `language`. */
     grammar?: CodeFieldGrammar;
-    /** Names resolved by the reference grammar when no custom grammar is supplied. */
+    /** Names the built-in `{{variable}}` grammar marks as resolved; any other name is marked unresolved. */
     resolved?: VariableResolution;
     /**
          * Completion candidates for the listbox under the field, as plain strings or objects with

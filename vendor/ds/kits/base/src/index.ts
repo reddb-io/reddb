@@ -123,6 +123,7 @@ export { default as Highlight } from "./Highlight.svelte";
 export type { BlockquoteContract, CalloutContract, HighlightContract, HighlightVariant } from "./core/contracts/editorial";
 export { blockquote, callout, highlight } from "./editorial.variants";
 export { default as Prose } from "./Prose.svelte";
+export { default as ProseHtml } from "./ProseHtml.svelte";
 export { default as QuoteSlide } from "./QuoteSlide.svelte";
 export { default as RadialProgress } from "./RadialProgress.svelte";
 export { default as RadioGroup } from "./RadioGroup.svelte";
@@ -298,6 +299,7 @@ export const BASE_COMPONENTS = [
   "Popover",
   "Progress",
   "Prose",
+  "ProseHtml",
   "QuoteSlide",
   "RadialContent",
   "RadialProgress",
@@ -467,6 +469,7 @@ export const BASE_COMPONENT_PURPOSES = {
   Popover: "Actions",
   Progress: "Feedback",
   Prose: "Data display",
+  ProseHtml: "Data display",
   QuoteSlide: "Layout",
   RadialProgress: "Feedback",
   RadialContent: "Data display",
@@ -584,6 +587,7 @@ export const BASE_COMPOSITES = [
   "PhoneInput",
   "PhoneMockup",
   "Popover",
+  "ProseHtml",
   "QuoteSlide",
   "RadialContent",
   "RadioGroup",
@@ -879,6 +883,10 @@ export {
 } from "./quiet-control.variants";
 
 export { jsonCodeGrammar } from "./core/json-code";
+export { sqlCodeGrammar } from "./core/sql-code";
+export { CODE_LANGUAGES, codeGrammar, codeLanguage, resolveCodeGrammar, type CodeLanguage } from "./core/code-languages";
+export { highlightCodeHtml } from "./core/highlight-html";
+export { checkCodeColors } from "./core/development";
 
 export { checkbox, type CheckboxVariants } from "./checkbox.variants";
 export {

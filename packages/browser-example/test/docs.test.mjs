@@ -1635,6 +1635,25 @@ test('the expanded directory extends an existing flight database while preservin
   } finally { await page.close() }
 })
 
+test('the prerendered SQL block preserves executable text and escapes literal HTML', async () => {
+  const { renderDocsHero } = await import('../scripts/render-docs-hero.mjs')
+  const { editorial } = await renderDocsHero({ getStarted: '/guide/getting-started/', signup: '/signup/' })
+  const sql = "select r.from, 'O''Hare <T1> & Gate', 1.5e-2 -- WHERE\n/* LIMIT 5 */"
+  const page = await browser.newPage({ javaScriptEnabled: false })
+  try {
+    await page.setContent(editorial({ kind: 'code', language: 'sql', html: sql }))
+    const code = page.locator('pre code')
+    assert.equal(await code.textContent(), sql)
+    assert.equal(await code.locator('t1').count(), 0)
+    const tokens = await code.locator('[data-code-token]:not([data-code-token=text])').evaluateAll(spans =>
+      spans.map(el => [el.dataset.codeToken, el.textContent]))
+    assert.deepEqual(tokens, [
+      ['keyword', 'select'], ['string', "'O''Hare <T1> & Gate'"], ['number', '1.5e-2'],
+      ['comment', '-- WHERE'], ['comment', '/* LIMIT 5 */'],
+    ])
+  } finally { await page.close() }
+})
+
 test('SQL is highlighted in the static guides, reference and runnable examples', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
@@ -1642,7 +1661,7 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
     for (const path of [...collectionArticles, 'guide/queues/']) {
       await page.goto(url + path)
       for (const block of await sql.all()) assert.ok(await block.locator('[data-code-token=keyword]').count() > 0, path)
-      assert.equal(await page.locator('article [data-code-block]:not([data-language=sql]) [data-code-token]').count(), 0, path)
+      assert.equal(await page.locator('article [data-code-block]:not([data-language]) [data-code-token]').count(), 0, path)
     }
     await page.goto(url + collectionRoot + 'graphs/')
     const graph = sql.filter({ hasText: 'CREATE GRAPH' })
@@ -1652,6 +1671,10 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
       colors.push(await span.evaluate(el => getComputedStyle(el).color))
     }
     assert.equal(new Set(colors).size, 4)
+    await page.goto(url + 'guide/embedded/')
+    const rust = page.locator('article [data-language=rust] code')
+    assert.ok((await rust.locator('[data-code-token=keyword]').allTextContents()).includes('let'))
+    assert.ok((await rust.locator('[data-code-token=string]').allTextContents()).includes('"memory://"'))
     await page.goto(url + 'reference/')
     assert.ok(await sql.filter({ hasText: 'total >= 20000' }).count())
     await page.goto(url + 'guide/postgresql/')

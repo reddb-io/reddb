@@ -10,7 +10,6 @@
   import { ApplicationShell, SidebarPanel, Toolbar } from '@reddb-io/design-system/app'
   import CodeField from '@reddb-io/design-system/data/CodeField'
   import DataTable from '@reddb-io/design-system/data/DataTable'
-  import { sqlGrammar } from './sql-grammar'
   import { BrowserError, openDatabase, openEmbedded, restoreDatabase, type Database } from '@reddb-io/browser'
   import RedDBWorker from '@reddb-io/browser/worker?worker'
 
@@ -344,7 +343,7 @@
                 <Button id="execute" variant="primary" size="sm" type="submit" disabled={busy || !database || sql.length > 10000 || parameters.length > 10000}>Executar consulta</Button>
               </Stack>
             </Stack>
-            <CodeField id="sql" label="Consulta RQL" bind:value={sql} grammar={sqlGrammar} gutter rows={6} class="browser-code-field [&>label]:sr-only" />
+            <CodeField id="sql" label="Consulta RQL" bind:value={sql} language="sql" gutter rows={6} class="browser-code-field [&>label]:sr-only" />
             <Field id="parameters" label="Parâmetros (JSON)" help="Array de valores para $1, $2 ou ?1, ?2. Use [] sem parâmetros. Aceita texto, números seguros, booleanos e null." class="browser-parameters">
               {#snippet children(control)}
                 <Textarea {...control} bind:value={parameters} rows={2} spellcheck={false} class="font-mono" />

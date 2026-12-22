@@ -370,8 +370,11 @@ import RecordDiff, { diffFields } from "@reddb-io/design-system/data/RecordDiff"
 a line-numbered textarea of `rows` rows — whose value is mirrored by a token
 highlight layer. `value` is bindable and `onvaluechange` reports every edit.
 
-Syntax is caller-owned through `grammar`, a `CodeFieldGrammar` with
-`tokenize` and optional `completionAt` / `complete`. Without one, the field uses
+`language` highlights the text as it is typed, with the names CodeBlock takes
+(`sql`, `json`, `ts`, `shell`…). Pass `resolved` as well to mark `{{name}}`
+variables over the syntax. For anything else, `grammar` is a `CodeFieldGrammar`
+with `tokenize` and optional `completionAt` / `complete`, and it wins over
+`language`. With neither, the field uses
 the exported reference `variableTokenGrammar(resolved)`, which highlights
 `{{name}}` tokens as resolved or unresolved against `resolved` (a list, a
 `Set`, or a predicate).

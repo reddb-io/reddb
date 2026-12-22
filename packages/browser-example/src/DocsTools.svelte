@@ -18,7 +18,6 @@
   import { bindRouteLab, openRouteLab } from './route-lab'
 
   import CodeField from '@reddb-io/design-system/data/CodeField'
-  import { sqlGrammar } from './sql-grammar'
 
   type DeveloperRequest = ComponentProps<typeof DeveloperRequestInspector>['requests'][number]
   type RequestPhase = NonNullable<DeveloperRequest['phases']>[number]
@@ -472,7 +471,7 @@
           }} onkeydown={e => {
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.currentTarget.requestSubmit() }
           }}>
-            <CodeField label="SQL editor" bind:value={sql} grammar={sqlGrammar} gutter rows={2}
+            <CodeField label="SQL editor" bind:value={sql} language="sql" gutter rows={2}
               onvaluechange={() => { if (isFlightMode(mode) || ['graph', 'documents', 'kv'].includes(mode)) mode = '' }}/>
             <div class="tools-row">{#if mode === 'route-lab'}<span>Private graph · direct fare {directCents} cents</span>
               {:else if mode}<span>{mode}</span><Button type="button" size="sm" variant="secondary" onclick={() => mode = ''}>Switch to SQL</Button>{/if}

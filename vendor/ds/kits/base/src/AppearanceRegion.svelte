@@ -7,6 +7,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
+  import { checkStyles } from "./core/development";
   import type { RegionDensity, RegionTheme } from "./core/quiet-defaults";
   import { setQuietDefaults } from "./quiet-defaults";
 
@@ -24,6 +25,11 @@
   let { theme, density, ref = $bindable(), children, ...rest }: Props = $props();
 
   setQuietDefaults(() => ({ theme, density }));
+
+  $effect(() => {
+    theme;
+    checkStyles("AppearanceRegion", ref);
+  });
 </script>
 
 <div {...rest} bind:this={ref} data-theme={theme} data-density={density}>
