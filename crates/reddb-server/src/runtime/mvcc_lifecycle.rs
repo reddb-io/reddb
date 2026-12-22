@@ -32,6 +32,98 @@ thread_local! {
     static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// One synchronous SQL autocommit statement owns the projection. The
+// deferred entity WAL already contains each dense vector. A second,
+// per-vector WAL append would replay a prefix after a crash.
+struct TurboBatch {
+    owner: (usize, u64),
+    state: Arc<super::vector_turbo_kind::TurboCollectionState>,
+    rows: Vec<(EntityId, Vec<f32>)>,
+}
+
+thread_local! {
+    static TURBO_BATCH: std::cell::RefCell<Option<TurboBatch>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) struct TurboBatchGuard;
+
+impl Drop for TurboBatchGuard {
+    fn drop(&mut self) {
+        TURBO_BATCH.with(|slot| slot.take());
+    }
+}
+
+impl RedDBRuntime {
+    pub(super) fn begin_turbo_batch(
+        &self,
+        collection: &str,
+    ) -> RedDBResult<Option<TurboBatchGuard>> {
+        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
+        let db = self.db();
+        let Some(state) = db.turbo_state(collection) else {
+            return Ok(None);
+        };
+        // Lazy population scans the entity manager. Complete it before any
+        // provisional rows exist, even if a reader races the first insert.
+        state.ensure_populated(&db.store(), collection)?;
+        TURBO_BATCH.with(|slot| {
+            if slot.borrow().is_some() || UnifiedStore::deferred_store_wal_capture_active() {
+                return Err(RedDBError::InvalidOperation(
+                    "a Turbo batch cannot start inside another WAL capture".into(),
+                ));
+            }
+            slot.replace(Some(TurboBatch {
+                owner: (Arc::as_ptr(&self.inner) as usize, current_connection_id()),
+                state,
+                rows: Vec::new(),
+            }));
+            Ok(Some(TurboBatchGuard))
+        })
+    }
+
+    pub(crate) fn defer_turbo_insert(
+        &self,
+        state: &Arc<super::vector_turbo_kind::TurboCollectionState>,
+        id: EntityId,
+        dense: Vec<f32>,
+    ) -> Option<Vec<f32>> {
+        TURBO_BATCH.with(|slot| {
+            if let Some(batch) = slot.borrow_mut().as_mut() {
+                if batch.owner == (Arc::as_ptr(&self.inner) as usize, current_connection_id())
+                    && Arc::ptr_eq(&batch.state, state)
+                {
+                    batch.rows.push((id, dense));
+                    return None;
+                }
+            }
+            Some(dense)
+        })
+    }
+
+    // Run under the publication fence after WAL success and before the XID
+    // becomes visible. Failure before this point drops the private rows.
+    fn publish_turbo_batch(&self, connection: u64) {
+        let batch = TURBO_BATCH.with(|slot| {
+            slot.borrow_mut()
+                .take_if(|b| b.owner == (Arc::as_ptr(&self.inner) as usize, connection))
+        });
+        let Some(batch) = batch else { return };
+        let mut index = batch.state.index.write();
+        let mut extent = batch.state.extent.lock();
+        for (id, dense) in batch.rows {
+            index.insert_slice(id, &dense);
+            if let Some(cache) = extent.as_mut() {
+                if let Err(error) = cache.append(&index.encode_for_extent(&dense)) {
+                    // The entity batch is durable. Discard the derived cache
+                    // on an uncertain write and rebuild from entities on open.
+                    *extent = None;
+                    tracing::warn!(%error, "discarding failed Turbo extent after vector batch");
+                }
+            }
+        }
+    }
+}
+
 struct GraphInsertWriter {
     manager: std::sync::Arc<crate::storage::transaction::snapshot::SnapshotManager>,
     xid: u64,
@@ -448,6 +540,7 @@ impl RedDBRuntime {
                 store
                     .append_deferred_store_wal_actions(actions)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                self.publish_turbo_batch(connection_id);
                 if let Some(writer) = &mut graph_writer {
                     writer.commit();
                 }
@@ -495,12 +588,15 @@ impl RedDBRuntime {
                     }));
         if is_document_insert {
             self.with_insert_writer(Some(query), f)
-        } else if matches!(
-            query.entity_type,
-            InsertEntityType::Node | InsertEntityType::Edge | InsertEntityType::Vector
-        ) && (self.vcs_is_versioned(&query.table)?
-            || self.has_graph_contract(&query.table))
+        } else if Self::is_vector_batch(query)
+            || (matches!(
+                query.entity_type,
+                InsertEntityType::Node | InsertEntityType::Edge | InsertEntityType::Vector
+            ) && (self.vcs_is_versioned(&query.table)?
+                || self.has_graph_contract(&query.table)))
         {
+            // All rows need the same active xmin from their first save. WAL
+            // capture alone would leave a failed statement's prefix visible.
             self.with_versioned_graph_insert(f)
         } else {
             // Batch multi-row autocommit INSERTs for TimeSeries models into a
@@ -833,7 +929,9 @@ impl RedDBRuntime {
                 actions.extend(group);
             }
         }
-        self.commit_transactional_replication(conn_id, actions)
+        self.commit_transactional_replication(conn_id, actions)?;
+        self.publish_turbo_batch(conn_id);
+        Ok(())
     }
 
     pub(crate) fn discard_pending_store_wal_actions(&self, conn_id: u64) {
