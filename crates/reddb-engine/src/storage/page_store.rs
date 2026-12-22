@@ -66,7 +66,7 @@ pub trait PageStore {
             pages.push(page);
         }
         fill(&ids, &mut pages);
-        for (id, page) in ids.iter().copied().zip(pages.into_iter()) {
+        for (id, page) in ids.iter().copied().zip(pages) {
             self.write_page(id, page)?;
         }
         Ok(ids)
@@ -98,7 +98,7 @@ pub trait PageStore {
         }
         fill(&ids, &mut pages);
         let mut out = Vec::with_capacity(count);
-        for (id, mut page) in ids.into_iter().zip(pages.into_iter()) {
+        for (id, mut page) in ids.into_iter().zip(pages) {
             page.update_checksum();
             let digest = page.image_digest();
             self.write_page(id, page)?;

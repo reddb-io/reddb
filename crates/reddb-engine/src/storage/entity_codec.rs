@@ -772,7 +772,7 @@ impl SnapshotRowDecodeContext {
 
 #[cfg(feature = "full")]
 #[inline]
-fn reference_name_at<'a>(ref_names: &'a [u8], offset: u32) -> RdbFileResult<&'a str> {
+fn reference_name_at(ref_names: &[u8], offset: u32) -> RdbFileResult<&str> {
     let mut at = offset as usize;
     let bytes = NativeReader::new(ref_names, &mut at).bytes()?;
     std::str::from_utf8(bytes).map_err(invalid)
@@ -1103,7 +1103,7 @@ fn read_entity_from_reader_inner(
         })),
         6 => {
             #[cfg(feature = "full")]
-            if let Some(ctx) = snapshot_ctx.as_deref_mut() {
+            if let Some(ctx) = snapshot_ctx {
                 EntityData::Row(read_named_row_data_with_context(reader, ctx)?)
             } else {
                 EntityData::Row(RowData {
@@ -1124,7 +1124,7 @@ fn read_entity_from_reader_inner(
         }
         7 => {
             #[cfg(feature = "full")]
-            if let Some(ctx) = snapshot_ctx.as_deref_mut() {
+            if let Some(ctx) = snapshot_ctx {
                 EntityData::Row(read_interned_row_data_with_context(reader, ctx)?)
             } else {
                 EntityData::Row(RowData {
