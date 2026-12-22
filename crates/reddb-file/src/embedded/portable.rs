@@ -12,6 +12,8 @@ pub struct EmbeddedRdbFile<F: VfsFile> {
     file: F,
     path: PathBuf,
     failed: bool,
+    /// Generation and WAL length that this handle knows to be durable.
+    confirmed: (u64, u64),
 }
 
 impl<F: VfsFile> EmbeddedRdbFile<F> {
@@ -29,15 +31,19 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
             ));
         }
         let path = name.into();
-        create_file(&mut file, &path, snapshot, created_at_unix_ms)?;
+        let open = create_file(&mut file, &path, snapshot, created_at_unix_ms)?;
         Ok(Self {
             file,
             path,
             failed: false,
+            confirmed: confirmed(&open),
         })
     }
 
     /// Recover an existing file through its newest valid published root.
+    ///
+    /// An interrupted last commit is left out and reported by
+    /// [`EmbeddedRdbOpen::ignored_wal_tail`] until the next commit.
     pub fn open(mut file: F, name: impl Into<PathBuf>) -> RdbFileResult<Self> {
         let path = name.into();
         let open = EmbeddedRdbArtifact::open_inner_with_file(&mut file, &path, true)?;
@@ -47,12 +53,25 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
             file,
             path,
             failed: false,
+            confirmed: confirmed(&open),
         })
     }
 
     pub fn state(&mut self) -> RdbFileResult<EmbeddedRdbOpen> {
         self.check_healthy()?;
-        let result = EmbeddedRdbArtifact::open_inner_with_file(&mut self.file, &self.path, true);
+        let result = EmbeddedRdbArtifact::open_inner_with_file(&mut self.file, &self.path, true)
+            .and_then(|open| {
+                let (generation, live_bytes) = self.confirmed;
+                if open.selected_superblock.generation == generation
+                    && open.manifest.wal_live_bytes < live_bytes
+                {
+                    return Err(RdbFileError::ZoneUnrecoverable {
+                        zone: "wal",
+                        path: self.path.clone(),
+                    });
+                }
+                Ok(open)
+            });
         self.finish(result)
     }
 
@@ -91,7 +110,7 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
             )
             .map(|published| published.open)
         })();
-        self.finish(result)
+        self.finish_publication(result)
     }
 
     /// Checkpoint a complete native store snapshot, optionally growing the WAL.
@@ -104,7 +123,7 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         self.check_healthy()?;
         validate_snapshot(snapshot)?;
         let result = checkpoint_file(&mut self.file, &self.path, snapshot, min_wal_bytes);
-        self.finish(result)
+        self.finish_publication(result)
     }
 
     pub fn into_inner(self) -> F {
@@ -120,12 +139,29 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         Ok(())
     }
 
+    fn finish_publication(
+        &mut self,
+        result: RdbFileResult<EmbeddedRdbOpen>,
+    ) -> RdbFileResult<EmbeddedRdbOpen> {
+        if let Ok(open) = &result {
+            self.confirmed = confirmed(open);
+        }
+        self.finish(result)
+    }
+
     fn finish<T>(&mut self, result: RdbFileResult<T>) -> RdbFileResult<T> {
         if result.is_err() {
             self.failed = true;
         }
         result
     }
+}
+
+fn confirmed(open: &EmbeddedRdbOpen) -> (u64, u64) {
+    (
+        open.selected_superblock.generation,
+        open.manifest.wal_live_bytes,
+    )
 }
 
 fn validate_snapshot(snapshot: &[u8]) -> RdbFileResult<()> {
