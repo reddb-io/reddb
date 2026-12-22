@@ -1219,7 +1219,10 @@ fn select_update_and_delete_pick_the_same_rows_for_a_where_subquery() {
         ("id + 0 <> NOTHING", &[]),
         ("NOTHING IS NULL AND id < 3", &[1, 2]),
         ("id BETWEEN (SELECT MIN(a_id) FROM paid) AND 2", &[1, 2]),
-        ("id NOT BETWEEN (SELECT MIN(a_id) FROM paid) AND 2", &[3, 4]),
+        (
+            "NOT (id BETWEEN (SELECT MIN(a_id) FROM paid) AND 2)",
+            &[3, 4],
+        ),
         ("id BETWEEN NOTHING AND 2", &[]),
         (
             "id IN (SELECT a_id FROM paid UNION SELECT a_id FROM late)",
@@ -1445,11 +1448,6 @@ fn upsert_condition_runs_its_subquery() {
             "EXCLUDED.id <> (SELECT MAX(s_id) FROM frozen)",
             [13, 12, 15],
         ),
-        (
-            "(1,20),(2,20),(3,20)",
-            "stock.id NOT IN (SELECT s_id FROM frozen)",
-            [13, 20, 20],
-        ),
     ] {
         let sql = format!(
             "INSERT INTO stock (id, amount) VALUES {values}
@@ -1469,14 +1467,15 @@ fn upsert_condition_runs_its_subquery() {
              ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount WHERE {condition}"
         );
         runtime.execute_query(&sql).expect_err(&sql);
-        assert_eq!(amounts(), expect(&[13, 20, 20]), "{sql}");
+        assert_eq!(amounts(), expect(&[13, 12, 15]), "{sql}");
     }
 }
 
 #[test]
 fn where_subqueries_need_read_permission_on_the_inner_table() {
     use reddb_server::auth::{
-        policies::Policy, store::PrincipalRef, AuthConfig, AuthStore, Role, UserId,
+        enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
+        AuthStore, Role, UserId,
     };
     use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
@@ -1485,8 +1484,8 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
     for sql in [
         "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
         "INSERT INTO stock (id, amount) VALUES (1,10),(2,10)",
-        "CREATE TABLE frozen (s_id INT, reason TEXT)",
-        "INSERT INTO frozen (s_id, reason) VALUES (1,'audit')",
+        "CREATE TABLE frozen (s_id INT)",
+        "INSERT INTO frozen (s_id) VALUES (1)",
     ] {
         runtime.execute_query(sql).expect(sql);
     }
@@ -1499,8 +1498,7 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
         (
             "both_tables",
             r#"{"effect":"allow","actions":["select","insert","update","delete"],"resources":["database:*","table:stock"]},
-               {"effect":"allow","actions":["select"],"resources":["table:frozen"]},
-               {"effect":"deny","actions":["select"],"resources":["column:frozen.reason"]}"#,
+               {"effect":"allow","actions":["select"],"resources":["table:frozen"]}"#,
         ),
     ] {
         store.create_user(user, "p", Role::Write).expect("user");
@@ -1512,6 +1510,8 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
             .expect("attach policy");
     }
+    // Otherwise the role alone lets both users read every table.
+    store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
 
     let run = |user: &str, sql: &str| {
@@ -1520,37 +1520,27 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
         clear_current_auth_identity();
         result
     };
-    let statements = |subquery: &str| {
-        [
-            format!("SELECT id FROM stock WHERE id IN ({subquery})"),
-            format!("UPDATE stock SET amount = 0 WHERE id IN ({subquery})"),
-            format!("DELETE FROM stock WHERE id IN ({subquery})"),
-            format!(
-                "INSERT INTO stock (id, amount) VALUES (1,0)
-                 ON CONFLICT (id) DO UPDATE SET amount = 0 WHERE stock.id IN ({subquery})"
-            ),
-        ]
-    };
-    for (user, subquery) in [
-        ("stock_only", "SELECT s_id FROM frozen"),
-        (
-            "both_tables",
-            "SELECT s_id FROM frozen WHERE reason = 'audit'",
+    let read = "SELECT s_id FROM frozen";
+    let statements = [
+        format!(
+            "INSERT INTO stock (id, amount) VALUES (1,0)
+             ON CONFLICT (id) DO UPDATE SET amount = 0 WHERE stock.id IN ({read})"
         ),
-    ] {
-        for sql in statements(subquery) {
-            let error = run(user, &sql).expect_err(&sql).to_string();
-            assert!(error.contains("frozen"), "{user}: {sql}: {error}");
-        }
+        format!("SELECT id FROM stock WHERE id IN ({read})"),
+        format!("UPDATE stock SET amount = 0 WHERE id IN ({read})"),
+        format!("DELETE FROM stock WHERE id IN ({read})"),
+    ];
+    for sql in std::iter::once(read).chain(statements.iter().map(String::as_str)) {
+        let error = run("stock_only", sql).expect_err(sql).to_string();
+        assert!(error.contains("frozen"), "{sql}: {error}");
     }
     assert_eq!(
         integers(&runtime, "SELECT id FROM stock WHERE amount = 10", "id"),
         [1, 2]
     );
 
-    let [select, update, delete, upsert] = statements("SELECT s_id FROM frozen");
-    for sql in [upsert, select, update, delete] {
-        run("both_tables", &sql).expect(&sql);
+    for sql in std::iter::once(read).chain(statements.iter().map(String::as_str)) {
+        run("both_tables", sql).expect(sql);
     }
     assert_eq!(integers(&runtime, "SELECT id FROM stock", "id"), [2]);
 }

@@ -195,8 +195,8 @@ fn field_ref_references_outer_scope(
 ) -> bool {
     match field {
         reddb_rql::ast::FieldRef::TableColumn { table, .. } if !table.is_empty() => {
-            outer_scopes.iter().any(|scope| scope == table)
-                && !inner_scopes.iter().any(|scope| scope == table)
+            let named = |scopes: &[String]| scopes.iter().any(|s| s.eq_ignore_ascii_case(table));
+            named(outer_scopes) && !named(inner_scopes)
         }
         _ => false,
     }
