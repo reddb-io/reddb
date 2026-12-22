@@ -13,7 +13,11 @@ impl RedDBServer {
             .unwrap_or(100)
             .min(10_000);
 
-        let events = self.runtime.cdc_poll(since_lsn, limit);
+        let mut events = self.runtime.cdc_poll(since_lsn, limit);
+        // The cursor also moves past the changes this caller may not see.
+        let next_lsn = events.last().map(|e| e.lsn).unwrap_or(since_lsn);
+        self.runtime
+            .retain_listable(&mut events, |event| Some(event.collection.as_str()));
 
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -44,7 +48,6 @@ impl RedDBServer {
                     .collect(),
             ),
         );
-        let next_lsn = events.last().map(|e| e.lsn).unwrap_or(since_lsn);
         object.insert("next_lsn".to_string(), JsonValue::Number(next_lsn as f64));
         json_response(200, JsonValue::Object(object))
     }

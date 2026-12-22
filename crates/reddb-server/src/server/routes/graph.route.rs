@@ -350,13 +350,15 @@ fn graph_analytics_properties(
 }
 
 fn graph_projections_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.runtime.graph_projections() {
-        Ok(projections) => json_response(
-            200,
-            crate::presentation::admin_json::graph_projections_json(&projections),
+    Some(json_response(
+        200,
+        crate::presentation::admin_json::graph_projections_json(
+            &server
+                .runtime
+                .catalog_for_caller()
+                .declared_graph_projections,
         ),
-        Err(err) => json_error(404, err.to_string()),
-    })
+    ))
 }
 
 fn graph_projections_upsert(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -406,13 +408,12 @@ fn graph_projections_stale(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
 }
 
 fn graph_jobs_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(match server.runtime.analytics_jobs() {
-        Ok(jobs) => json_response(
-            200,
-            crate::presentation::admin_json::analytics_jobs_json(&jobs),
+    Some(json_response(
+        200,
+        crate::presentation::admin_json::analytics_jobs_json(
+            &server.runtime.catalog_for_caller().declared_analytics_jobs,
         ),
-        Err(err) => json_error(404, err.to_string()),
-    })
+    ))
 }
 
 fn graph_jobs_upsert(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
