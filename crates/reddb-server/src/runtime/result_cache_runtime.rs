@@ -767,6 +767,7 @@ impl RedDBRuntime {
     pub(super) fn promote_volatile_result_cache_entry(&self) {
         let store = self.inner.db.snapshot().store();
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
+            crate::storage::unified::store::publication_fence::b304("promotion skipped: publication lock");
             return;
         };
         let Some(_promotion) = self.inner.result_blob_promotion.try_lock() else {
@@ -774,6 +775,7 @@ impl RedDBRuntime {
         };
         let ttl = self.result_cache_ttl_secs();
         let Some(epoch) = store.result_cache_epoch() else {
+            crate::storage::unified::store::publication_fence::b304("promotion skipped: no epoch");
             return;
         };
         let candidate = {
@@ -792,6 +794,17 @@ impl RedDBRuntime {
             })
         };
         let Some((key, entry)) = candidate else {
+            let cache = self.inner.result_blob_entries.read();
+            for key in &cache.4 {
+                if let Some(entry) = cache.0.get(key) {
+                    crate::storage::unified::store::publication_fence::b304(&format!(
+                        "no candidate: {key:?} epoch {} store {epoch} age {:?} ready {}",
+                        entry.data_epoch,
+                        entry.cached_at.elapsed(),
+                        entry.l2_ready.get().is_some()
+                    ));
+                }
+            }
             return;
         };
         let remaining =
@@ -814,6 +827,7 @@ impl RedDBRuntime {
             .inner
             .result_blob_cache
             .put(RESULT_CACHE_BLOB_NAMESPACE, &key, put);
+        crate::storage::unified::store::publication_fence::b304(&format!("promoted {key:?}: {:?}", result.as_ref().err()));
         let mut cache = self.inner.result_blob_entries.write();
         if result.is_ok()
             && cache.4.contains(&key)
@@ -865,11 +879,13 @@ impl RedDBRuntime {
         // one that finds a publication or a long index read in progress goes
         // without its cache entry instead of queueing behind it.
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
+            crate::storage::unified::store::publication_fence::b304("put skipped: publication lock");
             return;
         };
         // Non-blocking: foreground reads must never stall behind an in-progress
         // background L2 promotion fsync.
         let Some(_promotion) = self.inner.result_blob_promotion.try_lock() else {
+            crate::storage::unified::store::publication_fence::b304("put skipped: promotion lock");
             return;
         };
         // Dekker SeqCst fence paired with empty-cache fast invalidation:
@@ -887,6 +903,14 @@ impl RedDBRuntime {
             != revision
             || self.inner.db.snapshot().store().result_cache_epoch() != Some(entry.data_epoch)
         {
+            crate::storage::unified::store::publication_fence::b304(&format!(
+                "put skipped: revision {} now {}, epoch {} now {:?} read {:?}",
+                revision,
+                self.inner.result_cache_revision.load(std::sync::atomic::Ordering::SeqCst),
+                entry.data_epoch,
+                store.result_cache_epoch(),
+                store.result_cache_read_epoch()
+            ));
             return;
         }
         if cache.0.is_empty() {
@@ -926,6 +950,7 @@ impl RedDBRuntime {
             volatile_keys.retain(|key| map.contains_key(key));
         }
         drop(cache);
+        crate::storage::unified::store::publication_fence::b304(&format!("put stored {key:?}"));
         self.record_result_cache_evictions(evicted);
     }
 

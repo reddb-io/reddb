@@ -45,6 +45,26 @@ const COLLECTION_STRIPES: usize = 128;
 #[cfg(not(target_pointer_width = "64"))]
 const COLLECTION_STRIPES: usize = 1;
 
+pub(crate) static B304_OWNER: parking_lot::Mutex<Option<(String, Instant)>> =
+    parking_lot::Mutex::new(None);
+pub(crate) fn b304_own() {
+    let name = std::thread::current().name().unwrap_or("?").to_string();
+    *B304_OWNER.lock() = Some((name, Instant::now()));
+}
+pub(crate) fn b304(what: &str) {
+    let owner = B304_OWNER.lock().clone();
+    eprintln!(
+        "B304 {:?} [{}] {what}; last lock owner {:?}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            % 1_000_000,
+        std::thread::current().name().unwrap_or("?"),
+        owner.map(|(name, at)| (name, at.elapsed()))
+    );
+}
+
 static NEXT_FENCE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_THREAD_BARRIER_SLOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -248,6 +268,7 @@ impl PublicationFence {
             guards[idx] = Some(slot.0.write());
         }
         self.push_exclusive();
+        b304_own();
         PublicationFenceGuard {
             fence_id: self.fence_id,
             kind: GuardKind::ExclusiveOuter(guards),
@@ -284,6 +305,7 @@ impl PublicationFence {
             guards[idx] = Some(guard);
         }
         self.push_exclusive();
+        b304_own();
         Some(PublicationFenceGuard {
             fence_id: self.fence_id,
             kind: GuardKind::ExclusiveOuter(guards),
@@ -321,6 +343,7 @@ impl PublicationFence {
             guards[idx] = Some(guard);
         }
         self.push_exclusive();
+        b304_own();
         Some(PublicationFenceGuard {
             fence_id: self.fence_id,
             kind: GuardKind::ExclusiveOuter(guards),
