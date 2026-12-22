@@ -16,12 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: documents
+          - name: probe
             run: |
-              cargo test --locked --no-fail-fast -p reddb-io-server --lib -- --nocapture document_indexes_are_listed native_artifact_budget impl_metadata physical_index catalog:: warmup index_lifecycle 2>&1 | grep -E "^test .*(FAILED|document_indexes|native_artifact)|test result|panicked|assertion|^error" -A5
-          - name: space
-            run: |
-              cargo test --locked --no-fail-fast -p reddb-io-server --test perf_and_space_truth truth_03 -- --nocapture 2>&1 | grep -E "^test |test result|panicked|truth_03|^error" -A3
+              cargo test --locked --no-fail-fast -p reddb-io-server --lib -- --nocapture b260_probe 2>&1 | grep -E "PROBE|test result|panicked|^error" -A3
     name: ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"

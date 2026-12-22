@@ -1663,3 +1663,34 @@ fn mutation_memory_queue_push_rejects_growth_before_message_or_metadata_publicat
         assert_eq!(reservations.reserved_bytes, reservations.completed_bytes);
     }
 }
+
+#[test]
+fn b260_probe_other_models() {
+    for bounded in [false, true] {
+        for early in [false, true] {
+            let directory = tempfile::tempdir().expect("directory");
+            let path = directory.path().join("p.rdb");
+            let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)
+                .with_capability(crate::api::Capability::FullText)
+                .with_capability(crate::api::Capability::Vector)
+                .with_capability(crate::api::Capability::Graph)
+                .with_storage_profile(crate::StorageDeployPreset::Serverless.selection()).expect("p")
+                .with_bounded_disk_residency(bounded)).expect("runtime");
+            let show = |rt: &RedDBRuntime, at: &str| {
+                let m = rt.db().physical_metadata().expect("m");
+                let l: Vec<_> = m.indexes.iter().filter(|i| matches!(i.collection.as_deref(), Some("vecs" | "net" | "docs"))).map(|i| format!("{}={}", i.name, i.build_state)).collect();
+                println!("PROBE bounded={bounded} early_checkpoint={early} {at}: {l:?}");
+            };
+            let rt = open();
+            for sql in ["CREATE VECTOR vecs DIM 2 METRIC cosine", "CREATE GRAPH net", "CREATE DOCUMENT docs"] {
+                if let Err(e) = rt.execute_query(sql) { println!("PROBE {sql}: {e}"); }
+            }
+            if early { rt.checkpoint().expect("c"); show(&rt, "empty"); }
+            for sql in ["INSERT INTO vecs VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')", "INSERT INTO net NODE (label, name) VALUES ('p', 'a')", r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1, "note": "alpha"})"#] {
+                if let Err(e) = rt.execute_query(sql) { println!("PROBE {sql}: {e}"); }
+            }
+            rt.checkpoint().expect("c"); show(&rt, "filled");
+            drop(rt); let rt = open(); rt.checkpoint().expect("c"); show(&rt, "reopened");
+        }
+    }
+}
