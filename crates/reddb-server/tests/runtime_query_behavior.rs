@@ -2856,6 +2856,46 @@ fn concurrent_document_on_conflict_do_nothing_has_one_winner() {
 }
 
 #[test]
+fn concurrent_document_on_conflict_do_update_applies_every_writer() {
+    const WRITERS: usize = 8;
+
+    let runtime =
+        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots"));
+    runtime
+        .execute_query("CREATE DOCUMENT profiles")
+        .expect("create document collection");
+    runtime
+        .execute_query("CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH")
+        .expect("create document identity index");
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|_| {
+            let runtime = Arc::clone(&runtime);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                runtime.execute_query(
+                    "INSERT INTO profiles DOCUMENT                      VALUES ({\"email\":\"ada@example.com\",\"visits\":1})                      ON CONFLICT (email) DO UPDATE SET visits = visits + EXCLUDED.visits",
+                )
+            })
+        })
+        .collect();
+    for writer in writers {
+        let result = writer
+            .join()
+            .expect("writer thread should not panic")
+            .expect("conflicting document writers should not error");
+        assert_eq!(result.affected_rows, 1);
+    }
+
+    let selected = runtime
+        .execute_query("SELECT visits FROM profiles WHERE email = 'ada@example.com'")
+        .expect("select winner");
+    assert_eq!(selected.result.len(), 1);
+    assert_eq!(int_at(&selected, 0, "visits"), WRITERS as i64);
+}
+
+#[test]
 fn insert_on_conflict_retries_when_the_conflicting_key_is_uncommitted() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 

@@ -21,6 +21,7 @@
 use super::execution_context::current_connection_id;
 use super::memory_admission::CheckpointBoundary;
 use super::*;
+use crate::application::collection_contract_enforcer;
 
 thread_local! {
     #[cfg(test)]
@@ -485,10 +486,23 @@ impl RedDBRuntime {
             return result;
         }
         self.checkpoint_before_statement()?;
+        let store = self.db().store();
+        // Hold the locks of `execute_insert_inner` until this insert commits, in
+        // the same order. Otherwise the next writer of a unique key finds it in
+        // an open transaction and fails instead of applying its ON CONFLICT.
+        let _publication = match document {
+            Some(query) => (self.vcs_is_versioned(&query.table)?
+                || self.needs_constraint_publication(&query.table))
+            .then(|| store.vault_publication_lock.lock()),
+            None => None,
+        };
+        let constraint_lock = document.and_then(|query| {
+            collection_contract_enforcer::row_constraint_lock(self, &query.table)
+        });
+        let _constraint = constraint_lock.as_ref().map(|lock| lock.lock());
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let mut writer = GraphInsertWriter::begin(self);
-        let store = self.db().store();
         let document = document.filter(|query| {
             query.values.len().max(query.value_exprs.len()) == 1 && query.on_conflict.is_none()
         });
