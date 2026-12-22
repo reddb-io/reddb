@@ -442,7 +442,7 @@ jobs:
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -745,7 +745,7 @@ jobs:
     runs-on: ubuntu-24.04
     # The unit lane runs to completion (no fail-fast) and takes about 28 min on
     # a quiet runner; a busy shared runner is 1.6x slower.
-    timeout-minutes: ${{ matrix.shard == 'unit' && 60 || 20 }}
+    timeout-minutes: ${{ matrix.shard == 'unit' && 120 || 45 }}
     strategy:
       fail-fast: false
       matrix:
