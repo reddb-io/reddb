@@ -50,6 +50,14 @@ impl RedDBRuntime {
             }
         }
 
+        // Only `UNMASK` is decided per column. Any other privilege would be
+        // granted for the whole table, more than the statement asks for.
+        if stmt.columns.is_some() && actions.iter().any(|action| *action != Action::Unmask) {
+            return Err(RedDBError::Query(
+                "GRANT with a column list is only supported for UNMASK; grant the table and deny columns with a policy on `column:<table>.<column>`".to_string(),
+            ));
+        }
+
         // Audit emit (printed; structured emission is Agent #4's lane).
         let mut applied = 0usize;
         for obj in &stmt.objects {
@@ -1394,6 +1402,39 @@ mod b178_tests {
             &format!("SELECT id FROM {table}"),
         )
         .is_ok()
+    }
+
+    /// A column list used to be stored and then ignored: the grant opened the
+    /// whole table.
+    #[test]
+    fn b180_a_grant_with_a_column_list_never_opens_the_whole_table() {
+        let (rt, store) = setup("");
+        let root = || (user("root"), None);
+        for sql in [
+            "GRANT SELECT (id) ON TABLE b178_other TO acme.ann",
+            "GRANT INSERT (id) ON TABLE b178_other TO acme.ann",
+            "GRANT UPDATE (id) ON TABLE b178_other TO acme.ann",
+            "GRANT SELECT (id), UNMASK (id) ON TABLE b178_other TO acme.ann",
+            "GRANT UNMASK (id), SELECT (id) ON TABLE b178_other TO acme.ann",
+            "GRANT SELECT (id) ON TABLE b178_other TO PUBLIC",
+        ] {
+            let error = run(&rt, root(), Role::Admin, sql).expect_err(sql);
+            assert!(
+                error.contains("column") || error.contains("Parse error"),
+                "{sql}: {error}"
+            );
+            assert!(!reads(&rt, "acme.ann", "b178_other"), "{sql}");
+        }
+        run(
+            &rt,
+            root(),
+            Role::Admin,
+            "GRANT UNMASK (id) ON TABLE b178_other TO plat",
+        )
+        .expect("UNMASK is per column");
+        assert!(store.can_unmask_column(&user("plat"), Role::Write, "b178_other", "id"));
+        assert!(!store.can_unmask_column(&user("plat"), Role::Write, "b178_other", "note"));
+        assert!(!reads(&rt, "plat", "b178_other"));
     }
 
     #[test]

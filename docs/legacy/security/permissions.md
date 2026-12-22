@@ -236,6 +236,16 @@ Grants issued before these limits existed stay in effect. Review the
 `_grant_*` policies attached to tenant users and revoke the ones a platform
 administrator did not intend.
 
+### GRANT with a column list
+
+A column list is only supported for `UNMASK`, as in
+`GRANT UNMASK (email) ON TABLE customers TO support`. With any other privilege
+the statement is refused. To open part of a table, grant the table and deny the
+other columns with a policy on `column:<table>.<column>`.
+
+Versions that accepted the list for other privileges ignored it and granted the
+whole table. Review those grants and revoke the ones that open too much.
+
 ## Resource naming
 
 Resources use the shape:
