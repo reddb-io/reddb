@@ -2061,6 +2061,14 @@ impl RedDBRuntime {
                     crate::auth::Role::Write,
                 );
             }
+            // A server opens a directory of the host, which no tenant owns.
+            QueryExpr::CreateServer(_) | QueryExpr::DropServer(_)
+                if !caller_is_platform_admin() =>
+            {
+                return Err(format!(
+                    "principal=`{username}` role=`{role:?}` cannot create or drop a foreign server: only a platform administrator can"
+                ));
+            }
             QueryExpr::CreateServer(q) => {
                 return self.check_ddl_object_privilege(
                     &auth_store,
@@ -5566,5 +5574,105 @@ mod b189_tests {
             .expect("permitted entry")
             .contains("MARKOPEN"));
         assert!(run(&runtime, "one", "GET CONFIG b189_cfg secret").is_err());
+    }
+}
+
+#[cfg(test)]
+mod b204_tests {
+    use crate::auth::policies::Policy;
+    use crate::auth::store::{AuthStore, PrincipalRef};
+    use crate::auth::{AuthConfig, Role, UserId};
+    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+    use crate::runtime::RedDBRuntime;
+    use std::sync::Arc;
+
+    type Caller = (&'static str, Option<&'static str>, Role);
+    const ROOT: Caller = ("root", None, Role::Admin);
+    const CHIEF: Caller = ("chief", Some("acme"), Role::Admin);
+    const WRITER: Caller = ("writer", None, Role::Write);
+
+    fn run(
+        runtime: &RedDBRuntime,
+        (user, tenant, role): Caller,
+        statement: &str,
+    ) -> Result<String, String> {
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            snapshot: None,
+            auth: Some((user.to_string(), role)),
+            auth_principal: Some(UserId::from_parts(tenant, user)),
+            tenant: tenant.map(str::to_string),
+        };
+        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
+            .map(|result| format!("{:?}", result.result))
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn b204_a_foreign_table_stays_inside_the_directory_of_its_server() {
+        let root = tempfile::tempdir().expect("directory");
+        let base = root.path().join("allowed");
+        std::fs::create_dir(&base).expect("base");
+        std::fs::write(base.join("inside.csv"), "id,note\n1,MARKINSIDE\n").expect("csv");
+        std::fs::write(root.path().join("outside.csv"), "id,note\n2,MARKOUTSIDE\n").expect("csv");
+        let slashes = |path: &std::path::Path| path.display().to_string().replace('\\', "/");
+
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.put_policy(
+            Policy::from_json_str(
+                r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        for (user, tenant, role) in [ROOT, CHIEF, WRITER] {
+            auth.create_user_in_tenant(tenant, user, "pw", role)
+                .expect("user");
+            auth.attach_policy(PrincipalRef::User(UserId::from_parts(tenant, user)), "all")
+                .expect("attach policy");
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(auth);
+
+        let server = |name: &str, options: &str| {
+            format!("CREATE SERVER {name} FOREIGN DATA WRAPPER csv OPTIONS ({options})")
+        };
+        let files = server("b204_files", &format!("base_path '{}'", slashes(&base)));
+        for caller in [CHIEF, WRITER] {
+            let error = run(&runtime, caller, &files).expect_err("server");
+            assert!(error.contains("platform administrator"), "{error}");
+        }
+        run(&runtime, ROOT, &server("b204_open", "header 'true'")).expect_err("no base_path");
+        run(&runtime, ROOT, &files).expect("server");
+        for caller in [CHIEF, WRITER] {
+            run(&runtime, caller, "DROP SERVER b204_files").expect_err("drop server");
+        }
+
+        let table = |name: &str, path: &str| {
+            format!(
+                "CREATE FOREIGN TABLE {name} (id INT, note TEXT) SERVER b204_files OPTIONS (path '{path}', header 'true')"
+            )
+        };
+        run(&runtime, WRITER, &table("b204_inside", "inside.csv")).expect("inside");
+        assert!(run(&runtime, WRITER, "SELECT * FROM b204_inside")
+            .expect("read")
+            .contains("MARKINSIDE"));
+        for caller in [WRITER, ROOT] {
+            for path in [
+                slashes(&root.path().join("outside.csv")),
+                "../outside.csv".to_string(),
+            ] {
+                run(&runtime, caller, &table("b204_outside", &path)).expect_err(&path);
+                let read = run(&runtime, caller, "SELECT * FROM b204_outside");
+                assert!(!format!("{read:?}").contains("MARKOUTSIDE"), "{read:?}");
+            }
+        }
+        run(&runtime, ROOT, "DROP SERVER b204_files").expect("drop server");
     }
 }
