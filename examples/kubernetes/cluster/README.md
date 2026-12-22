@@ -31,10 +31,13 @@ kubectl -n reddb-cluster get pods -o wide
 
 ## Deploy with Helm
 
+Clusters need an explicit `auth.enabled=false`. The warning above applies here too.
+
 ```bash
 helm install reddb ./charts/reddb \
   --namespace reddb-cluster --create-namespace \
   --set mode=cluster \
+  --set auth.enabled=false \
   --set cluster.replicaCount=3 \
   --set cluster.replicationFactor=3 \
   --set storage.memoryBudget=1536MiB \

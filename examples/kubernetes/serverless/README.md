@@ -34,10 +34,14 @@ in `reddb-serverless-config`.
 
 ## Deploy with Helm
 
+This uses the `reddb-auth` Secret created above and an S3 credentials Secret named `reddb-s3`.
+
 ```bash
 helm install reddb ./charts/reddb \
   --namespace reddb-serverless --create-namespace \
   --set mode=serverless \
+  --set auth.existingSecret=reddb-auth \
+  --set auth.vaultPassphrase.existingSecret=reddb-auth \
   --set storage.memoryBudget=256MiB \
   --set primary.resources.requests.memory=256Mi \
   --set primary.resources.limits.memory=512Mi \

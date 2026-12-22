@@ -30,9 +30,9 @@ Using the prebuilt GHCR image:
 ```bash
 docker run --rm \
   -e REDDB_NO_AUTH=true \
-  -p 5050:5050 \
-  -p 55055:55055 \
-  -p 5000:5000 \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
   ghcr.io/reddb-io/reddb:latest
 ```
 
@@ -40,12 +40,13 @@ If you do not have GHCR access, build locally instead:
 
 ```bash
 docker build -t reddb .
-docker run --rm -e REDDB_NO_AUTH=true -p 5050:5050 -p 55055:55055 -p 5000:5000 reddb
+docker run --rm -e REDDB_NO_AUTH=true \
+  -p 127.0.0.1:5050:5050 -p 127.0.0.1:55055:55055 -p 127.0.0.1:5000:5000 reddb
 ```
 
-That's it. RedDB binds RedWire on `0.0.0.0:5050`, gRPC on
-`0.0.0.0:55055`, HTTP/Web/health on `0.0.0.0:5000`, and starts an
-in-container ephemeral database.
+That's it. RedDB serves RedWire on port `5050`, gRPC on `55055` and
+HTTP/Web/health on `5000`, and starts an in-container ephemeral database. The
+`127.0.0.1:` prefix makes the ports reachable only from your machine.
 
 Open the admin health endpoint:
 
@@ -64,17 +65,17 @@ curl -X POST http://127.0.0.1:5000/query \
 
 > [!WARNING]
 > This container runs without authentication. Anyone who can reach the
-> exposed ports can read, write, and delete data. Do **not** expose
-> ports 5050, 55055, or 5000 to anything beyond your laptop.
+> published ports can read, write, and delete data. Keep the `127.0.0.1:`
+> prefix: a plain `-p 5050:5050` publishes the port on every network interface.
 
 To persist data across container restarts, mount a volume:
 
 ```bash
 docker run --rm \
   -e REDDB_NO_AUTH=true \
-  -p 5050:5050 \
-  -p 55055:55055 \
-  -p 5000:5000 \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
   -v reddb-dev-data:/data \
   ghcr.io/reddb-io/reddb:latest
 ```
@@ -423,16 +424,16 @@ with the shared cert.
 For development on your laptop, explicitly set `REDDB_NO_AUTH=true` to bypass
 the image's fail-closed production bootstrap. Use this only when:
 
-- You're running on `127.0.0.1` only.
+- You publish the ports on `127.0.0.1` only, as below.
 - The data has no privacy implications.
 - You're OK with anonymous read/write to your local DB.
 
 ```bash
 docker run --rm \
   -e REDDB_NO_AUTH=true \
-  -p 5050:5050 \
-  -p 55055:55055 \
-  -p 5000:5000 \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
   ghcr.io/reddb-io/reddb:latest
 ```
 
@@ -441,9 +442,9 @@ Or, to keep data across restarts:
 ```bash
 docker run --rm \
   -e REDDB_NO_AUTH=true \
-  -p 5050:5050 \
-  -p 55055:55055 \
-  -p 5000:5000 \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
   -v reddb-dev:/data \
   ghcr.io/reddb-io/reddb:latest
 ```
