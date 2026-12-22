@@ -1370,9 +1370,12 @@ mod crash_tests {
     #[test]
     fn a_statement_leaves_the_durable_tier_to_the_sweeper() {
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
+        use std::time::Instant;
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        // Both foreground admission and promotion try the same locks. Give
+        // this test sole control of the sweeper and its quiet-period deadline.
+        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime.stop_background_tasks_for_test();
         for sql in [
             "CREATE TABLE cached_rows (id INT)",
             "INSERT INTO cached_rows (id) VALUES (1)",
@@ -1381,7 +1384,7 @@ mod crash_tests {
         }
         // Writes have been quiet: a read used to publish its own result to the
         // durable tier here, waiting for the WAL under the publication fence.
-        std::thread::sleep(super::RESULT_CACHE_WRITE_QUIET_PERIOD + Duration::from_millis(50));
+        runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
         let sql = "SELECT id FROM cached_rows ORDER BY id";
         runtime.execute_query(sql).expect("read");
         assert_eq!(
@@ -1406,7 +1409,7 @@ mod crash_tests {
             "a result held in memory answers the next statement"
         );
 
-        std::thread::sleep(super::RESULT_CACHE_WRITE_QUIET_PERIOD + Duration::from_millis(50));
+        runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
         runtime.promote_volatile_result_cache_entry();
         assert!(
             runtime.inner.result_blob_entries.read().4.is_empty(),
