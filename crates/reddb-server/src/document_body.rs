@@ -80,14 +80,11 @@ pub(crate) fn container_field_names(bytes: &[u8]) -> Option<Vec<String>> {
 pub(crate) fn serialize_document_body(body: &JsonValue, binary: bool) -> RedDBResult<Vec<u8>> {
     if binary {
         if let JsonValue::Object(map) = body {
-            let typed: Vec<(String, Value)> = map
+            let typed: Vec<(&str, Value)> = map
                 .iter()
-                .map(|(key, value)| Ok((key.clone(), json_to_storage_value(value)?)))
+                .map(|(key, value)| Ok((key.as_str(), json_to_storage_value(value)?)))
                 .collect::<RedDBResult<_>>()?;
-            let refs: Vec<(&str, &Value)> = typed
-                .iter()
-                .map(|(key, value)| (key.as_str(), value))
-                .collect();
+            let refs: Vec<_> = typed.iter().map(|(key, value)| (*key, value)).collect();
             let mut out = Vec::new();
             document_body_codec::encode(&refs, &mut out).map_err(|err| {
                 RedDBError::Query(format!("failed to encode binary document body: {err}"))
@@ -184,6 +181,22 @@ mod tests {
         assert_eq!(read_body_field(&bytes, "name"), Some(Value::text("Alice")));
         assert_eq!(read_body_field(&bytes, "age"), Some(Value::Integer(30)));
         assert_eq!(read_body_field(&bytes, "missing"), None);
+    }
+
+    #[test]
+    fn b147h_numeric_document_encoding_borrows_field_names() {
+        use crate::storage::no_malloc_hot_paths::measure_allocations;
+
+        let mut fields = Map::new();
+        for i in 0..128 {
+            fields.insert(format!("métrica_{i}"), JsonValue::Integer(i));
+        }
+        let original = JsonValue::Object(fields);
+        let (bytes, count) =
+            measure_allocations(|| serialize_document_body(&original, true).unwrap());
+        assert_eq!(decode_container_to_json(&bytes), Some(original));
+        // Allow vector growth, but no allocation per field name.
+        assert!(count.allocs < 32, "{count:?}");
     }
 
     #[test]
