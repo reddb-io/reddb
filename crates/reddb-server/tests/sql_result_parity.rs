@@ -1235,7 +1235,7 @@ fn select_update_and_delete_pick_the_same_rows_for_a_where_subquery() {
             &[2],
         ),
         (
-            "CASE WHEN id > (SELECT MAX(a_id) FROM paid) THEN TRUE ELSE FALSE END",
+            "CASE WHEN id > (SELECT MAX(a_id) FROM paid) THEN TRUE ELSE FALSE END = TRUE",
             &[4],
         ),
     ];
