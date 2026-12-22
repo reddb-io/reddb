@@ -1641,13 +1641,7 @@ mod b234_vector_cache_snapshot_tests {
         (hits, stats)
     }
 
-    /// Run `write` between the snapshot of a search and the cache it stores,
-    /// then `settle`. Returns what the earlier statement and a new one find.
-    fn write_in_the_gap(
-        paged: bool,
-        write: impl Fn(&RedDBRuntime),
-        settle: impl Fn(&RedDBRuntime),
-    ) -> (Vec<String>, Vec<String>) {
+    fn database(paged: bool) -> (tempfile::TempDir, RedDBRuntime) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut rt = if paged {
             let options = RedDBOptions::persistent(dir.path().join("vectors.rdb"))
@@ -1668,7 +1662,18 @@ mod b234_vector_cache_snapshot_tests {
         rt.stop_background_tasks_for_test();
         let manager = rt.db().store().get_collection("v").expect("collection");
         assert_eq!(manager.has_backing(), paged);
+        drop(manager);
+        (dir, rt)
+    }
 
+    /// Run `write` between the snapshot of a search and the cache it stores,
+    /// then `settle`. Returns what the earlier statement and a new one find.
+    fn write_in_the_gap(
+        paged: bool,
+        write: impl Fn(&RedDBRuntime),
+        settle: impl Fn(&RedDBRuntime),
+    ) -> (Vec<String>, Vec<String>) {
+        let (_dir, rt) = database(paged);
         let _reader = Connection::enter(READER);
         let early = frame(&rt);
         {
@@ -1775,6 +1780,35 @@ mod b234_vector_cache_snapshot_tests {
             let (early, late) = write_in_the_gap(paged, begin, sql("ROLLBACK"));
             assert_eq!(early, SEEDED, "paged={paged}");
             assert_eq!(late, SEEDED, "paged={paged}");
+        }
+    }
+
+    /// Rows that only newer statements see must not use up the rerank window of
+    /// an approximate search, whichever statement built the cache.
+    #[test]
+    fn b234_newer_rows_do_not_crowd_out_an_earlier_approximate_search() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let (_dir, rt) = database(paged);
+            let _reader = Connection::enter(READER);
+            let early = frame(&rt);
+            {
+                let _writer = Connection::enter(WRITER);
+                rt.execute_query("BEGIN").expect("begin");
+                // More than twice the window of 80, all nearer than `c0`.
+                for _ in 0..200 {
+                    rt.execute_query(INSERT_BEST).expect("insert");
+                }
+                rt.execute_query("COMMIT").expect("commit");
+            }
+            // Every row is visible to the statement that builds the cache.
+            let late = frame(&rt);
+            search(&rt, &late, EXACT, true);
+
+            let (hits, stats) = search(&rt, &early, APPROXIMATE, true);
+            assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
+            let exact = search(&rt, &early, EXACT, false).0;
+            assert_eq!(hits, exact, "paged={paged}");
         }
     }
 
