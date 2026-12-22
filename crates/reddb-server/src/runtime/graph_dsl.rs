@@ -44,7 +44,9 @@ pub(super) fn resolve_graph_node_properties(
     let mut named = None;
     let mut label_count = 0usize;
     let store = runtime.db().store();
-    for collection in store.list_collections() {
+    let mut collections = store.list_collections();
+    runtime.retain_graph_readable(&mut collections);
+    for collection in collections {
         let Some(manager) = store.get_collection(&collection) else {
             continue;
         };

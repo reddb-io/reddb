@@ -768,7 +768,8 @@ impl RedDBRuntime {
         let mut node_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
         let mut edge_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
-        let collections = store.list_collections();
+        let mut collections = store.list_collections();
+        self.retain_graph_readable(&mut collections);
 
         let node_labels =
             projection.and_then(|p| normalize_token_filter_list(p.node_labels.clone()));

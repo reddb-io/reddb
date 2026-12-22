@@ -118,6 +118,7 @@ impl GraphUseCases<'_, crate::runtime::RedDBRuntime> {
         bidirectional: bool,
     ) -> RedDBResult<RuntimeGraphPathResult> {
         if bidirectional {
+            self.runtime.authorize_graph_traversal()?;
             self.runtime.graph_bidirectional_shortest_path(
                 &input.source,
                 &input.target,

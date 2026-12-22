@@ -475,6 +475,84 @@ impl RedDBRuntime {
         }
     }
 
+    /// Authorize a graph call that did not come from a statement exactly as
+    /// the equivalent `GRAPH` statement.
+    pub(crate) fn authorize_graph_command(
+        &self,
+        command: reddb_rql::ast::GraphCommand,
+    ) -> RedDBResult<()> {
+        self.check_query_privilege(&reddb_rql::ast::QueryExpr::GraphCommand(command))
+            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))
+    }
+
+    /// [`Self::authorize_graph_command`] for calls that walk the graph. Only
+    /// the kind of command decides, not its arguments.
+    pub(crate) fn authorize_graph_traversal(&self) -> RedDBResult<()> {
+        self.authorize_graph_command(reddb_rql::ast::GraphCommand::Neighborhood {
+            source: String::new(),
+            depth: 0,
+            direction: String::new(),
+            edge_labels: None,
+        })
+    }
+
+    /// Keep only the collections whose nodes and edges the caller may read in
+    /// a graph. A graph spans every collection, so a `graph:*` privilege
+    /// admits the caller to all of them except those a policy denies by name.
+    /// Without that privilege each collection needs its own `select`.
+    pub(in crate::runtime) fn retain_graph_readable(&self, collections: &mut Vec<String>) {
+        use crate::auth::privileges::{Action, AuthzContext, Resource};
+
+        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+            return;
+        };
+        let Some((username, role)) = current_auth_identity() else {
+            return;
+        };
+        let tenant = current_tenant();
+        if !auth_store.iam_authorization_enabled() {
+            let ctx = AuthzContext {
+                principal: &username,
+                effective_role: role,
+                tenant: tenant.as_deref(),
+            };
+            collections.retain(|name| {
+                auth_store
+                    .check_grant(&ctx, Action::Select, &Resource::table_from_name(name))
+                    .is_ok()
+            });
+            return;
+        }
+        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let whole_graph = ["graph:read", "graph:traverse", "graph:algorithm:run"]
+            .into_iter()
+            .any(|action| {
+                self.check_graph_op_privilege(
+                    &auth_store,
+                    &principal,
+                    role,
+                    tenant.as_deref(),
+                    action,
+                )
+                .is_ok()
+            });
+        collections.retain(|name| {
+            let graph = crate::auth::policies::ResourceRef::new("graph", name.as_str());
+            match collection_verdict(
+                &auth_store,
+                &principal,
+                role,
+                "select",
+                name,
+                Some(("select", graph)),
+            ) {
+                CollectionVerdict::Allowed => true,
+                CollectionVerdict::Unstated => whole_graph,
+                CollectionVerdict::Denied => false,
+            }
+        });
+    }
+
     #[inline(never)]
     fn check_collection_iam_privilege(
         &self,
@@ -3108,6 +3186,228 @@ mod b155_tests {
             assert!(seen.contains(CANARY), "writer: {statement}: {seen}");
             let seen = run(&runtime, None, "stranger", statement).unwrap_or_default();
             assert!(!seen.contains(CANARY), "stranger: {statement}: {seen}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod b163_tests {
+    use super::*;
+    use crate::application::{
+        GraphNeighborhoodInput, GraphPropertiesInput, GraphShortestPathInput,
+        GraphTopologicalSortInput, GraphUseCases,
+    };
+    use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
+    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+    use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+    use crate::runtime::{RuntimeGraphDirection, RuntimeGraphPathAlgorithm};
+
+    const HIDDEN: &str = "b163_hidden_node";
+    const OPEN: &str = "b163_open_node";
+
+    fn run<T>(
+        tenant: Option<&str>,
+        user: &str,
+        call: impl FnOnce() -> RedDBResult<T>,
+    ) -> Result<T, String> {
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some((user.to_string(), Role::Write)),
+            auth_principal: Some(UserId::from_parts(tenant, user)),
+            tenant: tenant.map(str::to_string),
+        };
+        with_snapshot_bundle(&bundle, call).map_err(|error| error.to_string())
+    }
+
+    fn insert(runtime: &RedDBRuntime, statement: &str) {
+        runtime
+            .execute_query(statement)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+
+    /// Two linked nodes in `b163_hidden` and one in `b163_open`. Returns the
+    /// logical ids of the hidden pair.
+    fn seed(runtime: &RedDBRuntime) -> (String, String) {
+        insert(runtime, "CREATE GRAPH b163_hidden");
+        insert(runtime, "CREATE GRAPH b163_open");
+        insert(
+            runtime,
+            &format!("INSERT INTO b163_hidden NODE (label, node_type, secret) VALUES ('{HIDDEN}', 'person', '{HIDDEN}')"),
+        );
+        insert(
+            runtime,
+            &format!("INSERT INTO b163_hidden NODE (label, node_type, secret) VALUES ('{HIDDEN}_2', 'person', '{HIDDEN}')"),
+        );
+        insert(
+            runtime,
+            &format!("INSERT INTO b163_open NODE (label, node_type) VALUES ('{OPEN}', 'person')"),
+        );
+        let id = |label: &str| {
+            crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, label)
+                .expect(label)
+                .logical_id()
+                .raw()
+                .to_string()
+        };
+        let pair = (id(HIDDEN), id(&format!("{HIDDEN}_2")));
+        insert(
+            runtime,
+            &format!("INSERT INTO b163_hidden EDGE (label, from, to, weight) VALUES ('knows', {}, {}, 1.0)", pair.0, pair.1),
+        );
+        pair
+    }
+
+    /// Every way to read the graph, each rendered as text.
+    fn reads(
+        runtime: &RedDBRuntime,
+        tenant: Option<&str>,
+        user: &str,
+        (from, to): &(String, String),
+    ) -> Vec<(String, Result<String, String>)> {
+        let mut out = Vec::new();
+        for statement in [
+            "MATCH (n) RETURN n".to_string(),
+            "MATCH (a)-[e]->(b) RETURN a.secret, b.secret".to_string(),
+            format!("GRAPH NEIGHBORHOOD '{from}' DEPTH 2"),
+            format!("GRAPH TRAVERSE '{from}' DEPTH 2"),
+            format!("GRAPH PROPERTIES '{from}'"),
+            format!("GRAPH PROPERTIES '{HIDDEN}'"),
+        ] {
+            let result = run(tenant, user, || runtime.execute_query(&statement))
+                .map(|result| format!("{:?}", result.result));
+            out.push((statement, result));
+        }
+        let graph = GraphUseCases::new(runtime);
+        out.push((
+            "native neighborhood".into(),
+            run(tenant, user, || {
+                graph.neighborhood(GraphNeighborhoodInput {
+                    node: from.clone(),
+                    direction: RuntimeGraphDirection::Both,
+                    max_depth: 2,
+                    edge_labels: None,
+                    projection: None,
+                })
+            })
+            .map(|result| format!("{result:?}")),
+        ));
+        for bidirectional in [false, true] {
+            out.push((
+                format!("native shortest path, bidirectional={bidirectional}"),
+                run(tenant, user, || {
+                    graph.shortest_path_for_transport(
+                        GraphShortestPathInput {
+                            source: from.clone(),
+                            target: to.clone(),
+                            direction: RuntimeGraphDirection::Both,
+                            algorithm: RuntimeGraphPathAlgorithm::Bfs,
+                            edge_labels: None,
+                            projection: None,
+                        },
+                        bidirectional,
+                    )
+                })
+                .map(|result| format!("{result:?}")),
+            ));
+        }
+        out.push((
+            "native topological sort".into(),
+            run(tenant, user, || {
+                graph.topological_sort(GraphTopologicalSortInput { projection: None })
+            })
+            .map(|result| format!("{result:?}")),
+        ));
+        out
+    }
+
+    fn node_count(runtime: &RedDBRuntime, user: &str) -> Result<usize, String> {
+        run(None, user, || {
+            GraphUseCases::new(runtime).properties(GraphPropertiesInput { projection: None })
+        })
+        .map(|result| result.node_count)
+    }
+
+    #[test]
+    fn b163_graph_reads_follow_the_collection_policy() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let pair = seed(&runtime);
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        for (user, statements) in [
+            ("full", ALLOW.to_string()),
+            ("graph_only", r#"{"effect":"allow","actions":["graph:traverse","graph:read"],"resources":["graph:*"]}"#.to_string()),
+            ("deny_collection", format!(r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["collection:b163_hidden"]}}"#)),
+            ("deny_table", format!(r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["table:b163_hidden"]}}"#)),
+            ("deny_graph", format!(r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["graph:b163_hidden"]}}"#)),
+            ("deny_verbs", format!(r#"{ALLOW},{{"effect":"deny","actions":["graph:*"],"resources":["graph:*"]}}"#)),
+        ] {
+            auth.create_user(user, "password", Role::Write).expect("user");
+            let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("put policy");
+            auth.attach_policy(
+                PrincipalRef::User(UserId::platform(user)),
+                &format!("p_{user}"),
+            )
+            .expect("attach policy");
+        }
+        auth.create_user("no_policy", "password", Role::Write)
+            .expect("user");
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(auth);
+
+        for (read, seen) in reads(&runtime, None, "full", &pair) {
+            let seen = seen.unwrap_or_else(|error| panic!("full: {read}: {error}"));
+            let marker = if read.contains("topological") {
+                pair.0.as_str()
+            } else {
+                HIDDEN
+            };
+            assert!(seen.contains(marker), "full: {read}: {seen}");
+        }
+        assert_eq!(node_count(&runtime, "full"), Ok(3));
+
+        // A graph privilege alone still opens the whole graph.
+        let seen = run(None, "graph_only", || {
+            runtime.execute_query("MATCH (n) RETURN n")
+        })
+        .expect("graph privilege");
+        assert!(format!("{:?}", seen.result).contains(HIDDEN));
+
+        // A denial by name hides that collection and nothing else.
+        for user in ["deny_collection", "deny_table", "deny_graph"] {
+            for (read, seen) in reads(&runtime, None, user, &pair) {
+                let seen = seen.unwrap_or_else(|error| {
+                    // The caller's own argument may come back in the message.
+                    error.replace(HIDDEN, "")
+                });
+                assert!(!seen.contains(HIDDEN), "{user}: {read} leaked: {seen}");
+            }
+            let seen = run(None, user, || runtime.execute_query("MATCH (n) RETURN n"))
+                .unwrap_or_else(|error| panic!("{user}: {error}"));
+            assert!(format!("{:?}", seen.result).contains(OPEN), "{user}");
+            assert_eq!(node_count(&runtime, user), Ok(1), "{user}");
+        }
+
+        // Without a graph privilege every read is refused, native or not.
+        for (tenant, user) in [
+            (None, "deny_verbs"),
+            (None, "no_policy"),
+            (Some("acme"), "full"),
+        ] {
+            for (read, seen) in reads(&runtime, tenant, user, &pair) {
+                let error = match seen {
+                    Err(error) => error,
+                    Ok(seen) => panic!("{user}: {read} was allowed: {seen}"),
+                };
+                assert!(error.contains("denied"), "{user}: {read}: {error}");
+            }
         }
     }
 }

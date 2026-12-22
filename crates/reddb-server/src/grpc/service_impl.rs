@@ -2765,7 +2765,7 @@ impl RedDb for GrpcRuntime {
         let result = self
             .graph_use_cases()
             .neighborhood(input)
-            .map_err(to_status)?;
+            .map_err(collection_access_status)?;
         Ok(Response::new(json_payload_reply(
             crate::presentation::graph_json::graph_neighborhood_json(&result),
         )))
@@ -2780,7 +2780,10 @@ impl RedDb for GrpcRuntime {
         let input =
             crate::application::graph_payload::parse_graph_traversal_input(&payload, projection)
                 .map_err(to_status)?;
-        let result = self.graph_use_cases().traverse(input).map_err(to_status)?;
+        let result = self
+            .graph_use_cases()
+            .traverse(input)
+            .map_err(collection_access_status)?;
         Ok(Response::new(json_payload_reply(
             crate::presentation::graph_json::graph_traversal_json(&result),
         )))
@@ -2800,7 +2803,7 @@ impl RedDb for GrpcRuntime {
         let result = self
             .graph_use_cases()
             .shortest_path_for_transport(input, bidirectional)
-            .map_err(to_status)?;
+            .map_err(collection_access_status)?;
         Ok(Response::new(json_payload_reply(
             crate::presentation::graph_json::graph_path_result_json(&result, bidirectional),
         )))
@@ -2829,7 +2832,7 @@ impl RedDb for GrpcRuntime {
                     projection_name.clone(),
                     metadata.clone(),
                 );
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job("graph.components", projection_name, metadata)?;
@@ -2855,7 +2858,7 @@ impl RedDb for GrpcRuntime {
             Err(err) => {
                 let _ =
                     self.fail_graph_analytics_job(&kind, projection_name.clone(), metadata.clone());
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job(&kind, projection_name, metadata)?;
@@ -2881,7 +2884,7 @@ impl RedDb for GrpcRuntime {
             Err(err) => {
                 let _ =
                     self.fail_graph_analytics_job(&kind, projection_name.clone(), metadata.clone());
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job(&kind, projection_name, metadata)?;
@@ -2912,7 +2915,7 @@ impl RedDb for GrpcRuntime {
                     projection_name.clone(),
                     metadata.clone(),
                 );
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job("graph.clustering", projection_name, metadata)?;
@@ -2947,7 +2950,7 @@ impl RedDb for GrpcRuntime {
                     projection_name.clone(),
                     metadata.clone(),
                 );
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job(
@@ -2978,7 +2981,7 @@ impl RedDb for GrpcRuntime {
                     projection_name.clone(),
                     metadata.clone(),
                 );
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job("graph.hits", projection_name, metadata)?;
@@ -3006,7 +3009,7 @@ impl RedDb for GrpcRuntime {
                     projection_name.clone(),
                     metadata.clone(),
                 );
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job("graph.cycles", projection_name, metadata)?;
@@ -3038,7 +3041,7 @@ impl RedDb for GrpcRuntime {
                     projection_name.clone(),
                     metadata.clone(),
                 );
-                return Err(to_status(err));
+                return Err(collection_access_status(err));
             }
         };
         self.complete_graph_analytics_job("graph.topological_sort", projection_name, metadata)?;
@@ -5960,6 +5963,102 @@ mod tests {
             .await,
         ] {
             assert_ne!(code, tonic::Code::PermissionDenied);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn b163_grpc_graph_calls_need_the_graph_privilege() {
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::UserId;
+
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for statement in [
+            "CREATE GRAPH b163_g",
+            "INSERT INTO b163_g NODE (label, node_type) VALUES ('b163_label', 'person')",
+        ] {
+            runtime.execute_query(statement).expect(statement);
+        }
+        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        for (user, statements) in [
+            (
+                "full",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+            ),
+            (
+                "denied",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["*"],"resources":["collection:b163_g"]}"#,
+            ),
+        ] {
+            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
+            auth_store
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            auth_store
+                .create_user(user, "p", Role::Write)
+                .expect("user");
+            auth_store
+                .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+        }
+        auth_store
+            .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth_store));
+        let grpc = GrpcRuntime {
+            runtime,
+            auth_store,
+            prepared_registry: Arc::new(PreparedRegistry::new()),
+            oauth_validator: None,
+        };
+        let json = |body: &str| {
+            Request::new(JsonPayloadRequest {
+                payload_json: body.to_string(),
+            })
+        };
+        let near = || json(r#"{"node":"b163_label","max_depth":1}"#);
+        let walk = || json(r#"{"source":"b163_label","max_depth":1}"#);
+        let path = |algorithm: &str| {
+            json(&format!(
+                r#"{{"source":"b163_label","target":"b163_label","algorithm":"{algorithm}"}}"#
+            ))
+        };
+
+        let full = || UserId::platform("full");
+        let reply = reply_as(full(), Role::Write, grpc.graph_neighborhood(near()))
+            .await
+            .expect("full grant");
+        assert!(reply.payload.contains("b163_label"), "{}", reply.payload);
+
+        // The collection's nodes are gone, so the label resolves to nothing.
+        let denied = UserId::platform("denied");
+        assert!(
+            reply_as(denied, Role::Write, grpc.graph_neighborhood(near()))
+                .await
+                .is_err()
+        );
+
+        for id in [UserId::platform("nopolicy"), UserId::scoped("acme", "full")] {
+            for code in [
+                run_as(id.clone(), Role::Write, grpc.graph_neighborhood(near())).await,
+                run_as(id.clone(), Role::Write, grpc.graph_traverse(walk())).await,
+                run_as(
+                    id.clone(),
+                    Role::Write,
+                    grpc.graph_shortest_path(path("bfs")),
+                )
+                .await,
+                run_as(
+                    id.clone(),
+                    Role::Write,
+                    grpc.graph_shortest_path(path("bidirectional_bfs")),
+                )
+                .await,
+            ] {
+                assert_eq!(code, tonic::Code::PermissionDenied, "{id}");
+            }
         }
     }
 }

@@ -1,4 +1,6 @@
 use super::*;
+use reddb_rql::ast::GraphCommand;
+
 impl RuntimeGraphPort for RedDBRuntime {
     fn resolve_graph_projection(
         &self,
@@ -16,6 +18,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphNeighborhoodResult> {
+        self.authorize_graph_traversal()?;
         RedDBRuntime::graph_neighborhood(self, node, direction, max_depth, edge_labels, projection)
     }
 
@@ -28,6 +31,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphTraversalResult> {
+        self.authorize_graph_traversal()?;
         RedDBRuntime::graph_traverse(
             self,
             source,
@@ -48,6 +52,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphPathResult> {
+        self.authorize_graph_traversal()?;
         RedDBRuntime::graph_shortest_path(
             self,
             source,
@@ -65,6 +70,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         min_size: usize,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphComponentsResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_components(self, mode, min_size, projection)
     }
 
@@ -78,6 +84,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         alpha: Option<f64>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphCentralityResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_centrality(
             self,
             algorithm,
@@ -98,6 +105,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         resolution: Option<f64>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphCommunityResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_communities(
             self,
             algorithm,
@@ -114,6 +122,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         include_triangles: bool,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphClusteringResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_clustering(self, top_k, include_triangles, projection)
     }
 
@@ -126,6 +135,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         max_iterations: Option<usize>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphCentralityResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_personalized_pagerank(
             self,
             seeds,
@@ -144,6 +154,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         max_iterations: Option<usize>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphHitsResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_hits(self, top_k, epsilon, max_iterations, projection)
     }
 
@@ -153,6 +164,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         max_cycles: usize,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphCyclesResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_cycles(self, max_length, max_cycles, projection)
     }
 
@@ -160,6 +172,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         &self,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphTopologicalSortResult> {
+        self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_topological_sort(self, projection)
     }
 
@@ -167,6 +180,7 @@ impl RuntimeGraphPort for RedDBRuntime {
         &self,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphPropertiesResult> {
+        self.authorize_graph_command(GraphCommand::Properties { source: None })?;
         RedDBRuntime::graph_properties(self, projection)
     }
 }

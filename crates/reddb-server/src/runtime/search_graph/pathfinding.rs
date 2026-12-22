@@ -25,11 +25,13 @@ impl RedDBRuntime {
         if projection.is_none() {
             if let (Some(source), Some(target)) = (logical_id(source), logical_id(target)) {
                 let store = self.db().store();
+                let mut collections = store.list_collections();
+                self.retain_graph_readable(&mut collections);
                 let mut index = SearchGraphRead {
                     runtime: self,
                     store: store.as_ref(),
                     snapshot: capture_current_snapshot(),
-                    collections: store.list_collections(),
+                    collections,
                     nodes: HashMap::new(),
                     endpoints: HashMap::new(),
                     adjacency: HashMap::new(),
