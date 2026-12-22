@@ -15,6 +15,7 @@
 use super::*;
 use crate::auth::policies::{Decision, EvalContext, ResourceRef};
 use crate::auth::store::SimCtx;
+use crate::auth::unsaved_accounts::unsaved_change_warning;
 use crate::auth::{AuthError, AuthStore, Role, UserId};
 use std::collections::BTreeSet;
 
@@ -83,6 +84,25 @@ fn authorize_user_lifecycle_mutation(
 }
 
 impl RedDBServer {
+    /// Say so when the change that `response` confirms can't be saved. An
+    /// answer without a JSON body stays as it is; the log has the warning.
+    pub(crate) fn warn_unsaved_accounts(&self, mut response: HttpResponse) -> HttpResponse {
+        if !(200..300).contains(&response.status) {
+            return response;
+        }
+        let Some(warning) = self.auth_store.as_deref().and_then(unsaved_change_warning) else {
+            return response;
+        };
+        if let Ok(JsonValue::Object(mut answer)) = parse_json_body(&response.body) {
+            answer.insert("warning".into(), JsonValue::String(warning.into()));
+            response.body = JsonValue::Object(answer)
+                .to_string_compact()
+                .into_bytes()
+                .into();
+        }
+        response
+    }
+
     /// POST /auth/bootstrap
     ///
     /// Creates the first admin user. One-shot, irreversible.

@@ -34,6 +34,13 @@ Auth and the vault are separate knobs:
 - `--require-auth` rejects anonymous requests and implies auth.
 - `--vault` stores auth and secret state in the encrypted vault.
 
+Without the vault, users, passwords, roles, API keys and access rights exist
+only in memory and are lost when the server stops. If auth is on and the vault
+is off, the server says so in its log at startup, in the `warning` field of the
+HTTP or gRPC answer when you change an account, and in the `notice` field of the
+SQL result. To keep accounts, start the server with `--vault` and
+`REDDB_VAULT_PASSPHRASE` before you create them.
+
 Production-style first boot can use all three explicitly, or use
 `--bootstrap-preset production` / `REDDB_BOOTSTRAP_PRESET=production`
 which enables them unless `--no-auth` is set.

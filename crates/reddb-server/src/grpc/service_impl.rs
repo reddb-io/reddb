@@ -4426,6 +4426,7 @@ impl RedDb for GrpcRuntime {
                 ),
             );
         }
+        crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
     }
@@ -4522,6 +4523,7 @@ impl RedDb for GrpcRuntime {
             "created_at".into(),
             JsonValue::Number(user.created_at as f64),
         );
+        crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
     }
@@ -4558,6 +4560,7 @@ impl RedDb for GrpcRuntime {
         let mut map = Map::new();
         map.insert("deleted".into(), JsonValue::Bool(true));
         map.insert("username".into(), JsonValue::String(username));
+        crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
     }
@@ -4655,6 +4658,7 @@ impl RedDb for GrpcRuntime {
             "created_at".into(),
             JsonValue::Number(api_key.created_at as f64),
         );
+        crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
     }
@@ -4685,6 +4689,7 @@ impl RedDb for GrpcRuntime {
 
         let mut map = Map::new();
         map.insert("revoked".into(), JsonValue::Bool(true));
+        crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
     }
@@ -4738,6 +4743,7 @@ impl RedDb for GrpcRuntime {
         let mut map = Map::new();
         map.insert("changed".into(), JsonValue::Bool(true));
         map.insert("username".into(), JsonValue::String(target_username));
+        crate::auth::unsaved_accounts::add_unsaved_change_warning(&self.auth_store, &mut map);
 
         Ok(Response::new(json_payload_reply(JsonValue::Object(map))))
     }

@@ -1369,3 +1369,69 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
         "reopened store must keep its data; got {rows}"
     );
 }
+
+/// With login on and no vault, accounts exist only in memory. The server says
+/// so at startup and when an account changes, and stops once the vault is on.
+#[test]
+fn server_warns_about_unsaved_accounts_until_the_vault_saves_them() {
+    const WARNING: &str = "the vault is off, so users, passwords";
+    const ANN: &str = r#"{"username":"ann","password":"ann-secret","role":"write"}"#;
+    let dir = support::temp_data_dir("unsaved-accounts");
+    let db_path = dir.join("data.rdb").display().to_string();
+
+    for (boot, vault) in [false, true, true].into_iter().enumerate() {
+        let http_addr = format!("127.0.0.1:{}", free_port());
+        let mut args = vec!["server", "--path", &db_path, "--no-log-file"];
+        args.extend(["--http", "--http-bind", &http_addr]);
+        let mut envs = vec![
+            ("REDDB_REQUIRE_AUTH", "true"),
+            ("REDDB_USERNAME", "admin"),
+            ("REDDB_PASSWORD", CUSTOMER_PASSWORD),
+            ("RUST_LOG", "warn"),
+        ];
+        if vault {
+            args.extend(["--vault", "true"]);
+            envs.push(("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE));
+        }
+        let stderr_path = dir.join(format!("boot-{boot}.stderr"));
+        let mut server = spawn_server_with_envs(&args, &stderr_path, &envs);
+        assert!(
+            wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+            "boot {boot} must serve; stderr:
+{}",
+            server.stderr()
+        );
+        if !vault {
+            assert!(
+                wait_for_stderr_contains(&mut server, WARNING, Duration::from_secs(10)),
+                "boot {boot} must warn at startup; stderr:
+{}",
+                server.stderr()
+            );
+        }
+
+        // Only the vault keeps the account that the previous boot created.
+        let (status, text) = http_post(&http_addr, "/auth/login", None, ANN);
+        assert_eq!(status == 200, boot == 2, "boot {boot}: {status} {text}");
+
+        if boot < 2 {
+            let admin = customer_login(&http_addr);
+            let (status, text) = http_post(&http_addr, "/auth/users", Some(&admin), ANN);
+            assert_eq!(status, 201, "boot {boot}: {text}");
+            let sql = query(&http_addr, &admin, "CREATE USER bob PASSWORD 'bob-secret'");
+            for (answer, field) in [(&text, "warning"), (&sql, "notice")] {
+                let json: serde_json::Value = serde_json::from_str(answer).expect("json answer");
+                let shown = json[field].as_str().is_some_and(|it| it.contains(WARNING));
+                assert_eq!(shown, !vault, "boot {boot}, `{field}`: {answer}");
+            }
+        }
+        if vault {
+            assert!(
+                !server.stderr().contains(WARNING),
+                "boot {boot} saves accounts, so it must not warn; stderr:
+{}",
+                server.stderr()
+            );
+        }
+    }
+}
