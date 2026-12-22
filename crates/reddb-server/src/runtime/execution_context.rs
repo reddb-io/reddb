@@ -1098,6 +1098,21 @@ impl ConfigResolver {
             key,
         )
     }
+
+    /// `KV(collection, key)` on an ordinary collection follows the same
+    /// policy as `KV GET` and `GET CONFIG`.
+    fn can_read_keyed(&self, collection: &str, key: &str) -> bool {
+        let (Some(store), Some(identity)) = (self.store.as_ref(), self.identity.as_ref()) else {
+            return true;
+        };
+        let is_config = self
+            .db
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::CONFIG
+            });
+        super::authz::privilege::keyed_read_permitted(store, identity, collection, key, is_config)
+    }
 }
 
 /// The reserved `red.config.*` system-config namespace. Never expose it via
@@ -1206,15 +1221,19 @@ pub(crate) fn config_read_permitted(key: &str) -> bool {
 }
 
 /// Gate a raw `KV(collection, key)` read: config system collections go through
-/// the `$config` gate; the retired `red_config` spelling is refused; every
-/// other collection is unaffected (#1743).
+/// the `$config` gate; the retired `red_config` spelling is refused (#1743);
+/// every other collection needs the caller's read privilege. Without a
+/// statement resolver only a caller with no identity is trusted.
 pub(crate) fn kv_read_permitted(collection: &str, key: &str) -> bool {
     if crate::runtime::impl_kv::is_retired_config_alias(collection) {
         false
     } else if is_config_collection(collection) {
         config_read_permitted(key)
     } else {
-        true
+        CURRENT_CONFIG_RESOLVER.with(|cell| match cell.borrow().as_ref() {
+            Some(resolver) => resolver.can_read_keyed(collection, key),
+            None => current_auth_identity().is_none() && !anonymous_request_active(),
+        })
     }
 }
 

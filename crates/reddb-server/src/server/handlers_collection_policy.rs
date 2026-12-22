@@ -86,7 +86,11 @@ impl RedDBServer {
             principal_is_platform_scoped: principal.tenant.is_none(),
         };
 
-        if auth_store.check_policy_authz_with_role(&principal, action, &resource, &ctx, role) {
+        if auth_store.check_policy_authz_with_role(&principal, action, &resource, &ctx, role)
+            && !crate::runtime::authz::privilege::denied_under_other_name(
+                auth_store, &principal, role, action, &resource,
+            )
+        {
             None
         } else {
             Some(collection_policy_deny(
@@ -167,4 +171,43 @@ fn collection_policy_deny(
         crate::json_field::SerializedJsonField::tainted(reason),
     );
     json_response(status, JsonValue::Object(obj))
+}
+
+#[cfg(test)]
+mod b155_tests {
+    use super::*;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::{AuthStore, PrincipalRef};
+    use crate::auth::AuthConfig;
+    use std::sync::Arc;
+
+    #[test]
+    fn b155_http_gate_honors_a_denial_under_either_collection_name() {
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        let server = RedDBServer::new(RedDBRuntime::in_memory().expect("runtime"))
+            .with_auth(Arc::clone(&auth));
+        for kind in ["table", "collection"] {
+            let policy = format!(
+                r#"{{"id":"{kind}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}},{{"effect":"deny","actions":["select"],"resources":["{kind}:b155_kv"]}}]}}"#
+            );
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            auth.create_user(kind, "pw", Role::Write).expect("user");
+            auth.attach_policy(PrincipalRef::User(UserId::platform(kind)), kind)
+                .expect("attach policy");
+            let token = auth.authenticate(kind, "pw").expect("login").token;
+            let headers =
+                BTreeMap::from([("authorization".to_string(), format!("Bearer {token}"))]);
+            let check = |action, name| server.check_collection_http_policy(&headers, action, name);
+
+            let refusal = check("select", "b155_kv").expect("denied read");
+            assert_eq!(refusal.status, 403, "{kind}");
+            assert!(check("insert", "b155_kv").is_none(), "{kind}");
+            assert!(check("select", "b155_other").is_none(), "{kind}");
+        }
+    }
 }
