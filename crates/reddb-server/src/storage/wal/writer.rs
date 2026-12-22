@@ -48,8 +48,32 @@ struct VfsBufWriter<F: VfsFile> {
     file: F,
     buffer: Vec<u8>,
     write_error: Option<io::Error>,
+    fault: WriteFault,
+}
+
+/// Tears the first write that crosses a limit. Only tests can arm it.
+#[derive(Default)]
+struct WriteFault {
     #[cfg(test)]
-    test_fail_flush_after: Option<usize>,
+    after: Option<usize>,
+}
+
+impl WriteFault {
+    fn write_all<F: VfsFile>(&mut self, file: &mut F, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(limit) = self.after {
+            if bytes.len() > limit {
+                self.after = None;
+                file.write_all(&bytes[..limit])?;
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected disk full",
+                ));
+            }
+            self.after = Some(limit - bytes.len());
+        }
+        file.write_all(bytes)
+    }
 }
 
 impl<F: VfsFile> VfsBufWriter<F> {
@@ -58,8 +82,7 @@ impl<F: VfsFile> VfsBufWriter<F> {
             file,
             buffer: Vec::with_capacity(capacity),
             write_error: None,
-            #[cfg(test)]
-            test_fail_flush_after: None,
+            fault: WriteFault::default(),
         }
     }
 
@@ -69,7 +92,7 @@ impl<F: VfsFile> VfsBufWriter<F> {
             self.flush()?;
         }
         if bytes.len() >= self.buffer.capacity() {
-            let result = self.file.write_all(bytes);
+            let result = self.fault.write_all(&mut self.file, bytes);
             self.record_write_result(result)
         } else {
             self.buffer.extend_from_slice(bytes);
@@ -80,28 +103,7 @@ impl<F: VfsFile> VfsBufWriter<F> {
     fn flush(&mut self) -> io::Result<()> {
         self.check_write_error()?;
         if !self.buffer.is_empty() {
-            #[cfg(test)]
-            // The fault tears the flush that crosses `limit` bytes written
-            // since it was armed; earlier flushes are written whole.
-            let result = match self.test_fail_flush_after {
-                Some(limit) if self.buffer.len() <= limit => {
-                    self.test_fail_flush_after = Some(limit - self.buffer.len());
-                    self.file.write_all(&self.buffer)
-                }
-                Some(limit) => {
-                    self.test_fail_flush_after = None;
-                    let prefix = limit.min(self.buffer.len().saturating_sub(1));
-                    self.file.write_all(&self.buffer[..prefix]).and_then(|_| {
-                        Err(io::Error::new(
-                            io::ErrorKind::StorageFull,
-                            "injected disk full",
-                        ))
-                    })
-                }
-                None => self.file.write_all(&self.buffer),
-            };
-            #[cfg(not(test))]
-            let result = self.file.write_all(&self.buffer);
+            let result = self.fault.write_all(&mut self.file, &self.buffer);
             self.record_write_result(result)?;
             self.buffer.clear();
         }
@@ -143,7 +145,7 @@ impl<F: VfsFile> VfsBufWriter<F> {
 
     #[cfg(all(test, target_os = "linux"))]
     fn has_test_fault(&self) -> bool {
-        self.test_fail_flush_after.is_some()
+        self.fault.after.is_some()
     }
 }
 
@@ -285,7 +287,7 @@ impl WalWriter<StdVfs> {
 impl<V: Vfs> WalWriter<V> {
     #[cfg(test)]
     pub(crate) fn test_fail_flush_after(&mut self, bytes: usize) {
-        self.file.test_fail_flush_after = Some(bytes);
+        self.file.fault.after = Some(bytes);
     }
 
     /// Open a WAL file through `vfs`. Creates it if it doesn't exist.
@@ -726,7 +728,7 @@ impl<V: Vfs> WalWriter<V> {
             if let Ok(mut buffered) = self.open_buffered() {
                 let result = (|| -> io::Result<()> {
                     buffered.seek(SeekFrom::Start(record_lsn))?;
-                    buffered.write_all(bytes)?;
+                    self.file.fault.write_all(&mut buffered, bytes)?;
                     if target > needed_end {
                         Self::zero_fill_range(&mut buffered, needed_end, target)?;
                     }
