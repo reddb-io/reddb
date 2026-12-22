@@ -2268,8 +2268,8 @@ impl UnifiedStore {
     /// Whether the incremental checkpoint is certain to have what it needs to
     /// apply these changes in place: a published tree to apply them to, a
     /// delta within its bounds, and a retained WAL image for every changed row
-    /// that still exists. It can still decline for other reasons, and then
-    /// publishes the collection again inside the checkpoint.
+    /// that still exists and is not deferred by its creator's transaction.
+    /// Publication can still decline the delta and rebuild the collection.
     ///
     /// Answers with what is missing, or `None` when nothing is.
     pub(super) fn delta_not_ready(
@@ -2294,15 +2294,34 @@ impl UnifiedStore {
         {
             return Some("no published tree to apply a delta to");
         }
-        let retained = self.checkpoint_durable_rows.read();
+        // Most deltas have a proof for every resident row. Only consult MVCC
+        // after a miss, without nesting its lock under a WAL or segment lock.
         let mut key = (collection.to_owned(), EntityId::new(0));
-        let proven = changed.iter().all(|&id| {
-            key.1 = id;
-            manager.get_with(id, |_| ()).is_none()
-                || retained.rows.contains_key(&key)
-                || retained.references.get(collection, id).is_some()
-        });
-        (!proven).then_some("a changed row has no retained WAL record")
+        let mut missing_proof = |excluded: &std::collections::HashSet<u64>| {
+            let retained = self.checkpoint_durable_rows.read();
+            changed.iter().any(|&id| {
+                key.1 = id;
+                !retained.rows.contains_key(&key)
+                    && retained.references.get(collection, id).is_none()
+                    && manager
+                        .get_with(id, |row| row.xmin == 0 || !excluded.contains(&row.xmin))
+                        .unwrap_or(false)
+            })
+        };
+        if !missing_proof(&Default::default()) {
+            return None;
+        }
+
+        // A commit can retain its WAL image between the first miss and the
+        // visibility snapshot. Recheck under the proof lock. Only an excluded
+        // creator defers the entire row; a pending delete still needs proof.
+        // Publication checks visibility and the exact WAL bytes again.
+        let excluded = self
+            .snapshot_manager
+            .get()
+            .map(|snapshots| snapshots.checkpoint_excluded_state().1)
+            .unwrap_or_default();
+        missing_proof(&excluded).then_some("a changed row has no retained WAL record")
     }
 
     /// Cluster mirrors apply outside foreground statement admission. Count distinct
