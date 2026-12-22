@@ -390,6 +390,7 @@ fn collections_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Htt
         .db()
         .collections()
         .into_iter()
+        .filter(|name| server.runtime.caller_may_list_collection(name))
         .map(JsonValue::String)
         .collect();
     let mut object = Map::new();

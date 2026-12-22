@@ -128,6 +128,7 @@ pub(super) fn ws_upgrade_decision(
 /// over it.
 pub(super) async fn redwire_ws_upgrade(
     State(state): State<EdgeState>,
+    peer: Option<axum::Extension<std::net::IpAddr>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -146,7 +147,7 @@ pub(super) async fn redwire_ws_upgrade(
     let server = state.server.as_ref().clone();
     ws.protocols([REDWIRE_WS_SUBPROTOCOL])
         .on_upgrade(move |socket| async move {
-            run_ws_session(socket, server).await;
+            run_ws_session(socket, server, peer.map(|peer| peer.0)).await;
         })
 }
 
@@ -181,7 +182,11 @@ fn classify_inbound(inbound: Option<Result<Message, axum::Error>>) -> WsInbound 
 /// pump loop ([`pump_ws_stream`]) moves bytes between the network side of
 /// the duplex and the WS. When either side closes, both halves drop and
 /// the peer observes EOF.
-pub(crate) async fn run_ws_session(socket: WebSocket, server: super::RedDBServer) {
+pub(crate) async fn run_ws_session(
+    socket: WebSocket,
+    server: super::RedDBServer,
+    peer: Option<std::net::IpAddr>,
+) {
     let runtime = Arc::new(server.runtime().clone());
     // Same auth wiring as the socket listener path: bearer/JWT are
     // negotiated in the RedWire handshake from the runtime's stores.
@@ -189,9 +194,12 @@ pub(crate) async fn run_ws_session(socket: WebSocket, server: super::RedDBServer
     let oauth = runtime.oauth_validator();
 
     let (session_io, net_io) = tokio::io::duplex(WS_BRIDGE_BUF);
-    let session = tokio::spawn(async move {
-        let _ = handle_session_consume_magic(session_io, runtime, auth_store, oauth).await;
-    });
+    let session = tokio::spawn(crate::wire::admission::with_connection_peer(
+        peer,
+        async move {
+            let _ = handle_session_consume_magic(session_io, runtime, auth_store, oauth).await;
+        },
+    ));
 
     // Pump the WS data channel against the network side of the duplex.
     pump_ws_stream(socket, net_io).await;
@@ -214,15 +222,19 @@ pub(crate) async fn run_injected_ws_session(
     socket: WebSocket,
     server: super::RedDBServer,
     token: &str,
+    peer: Option<std::net::IpAddr>,
 ) {
     let runtime = Arc::new(server.runtime().clone());
     let auth_store = runtime.auth_store();
     let oauth = runtime.oauth_validator();
 
     let (session_io, net_io) = tokio::io::duplex(WS_BRIDGE_BUF);
-    let session = tokio::spawn(async move {
-        let _ = handle_session_consume_magic(session_io, runtime, auth_store, oauth).await;
-    });
+    let session = tokio::spawn(crate::wire::admission::with_connection_peer(
+        peer,
+        async move {
+            let _ = handle_session_consume_magic(session_io, runtime, auth_store, oauth).await;
+        },
+    ));
 
     inject_bearer_handshake(socket, net_io, token).await;
 

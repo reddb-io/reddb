@@ -294,7 +294,16 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
 // Handlers. Each route above binds one of these by fn pointer, so a
 // declared route always has a live handler behind it.
 
+/// The native layout describes files and pages of the whole database, so it is
+/// for platform administrators.
+fn physical_layout_deny(server: &RedDBServer) -> Option<HttpResponse> {
+    (!server.runtime.caller_is_platform_admin()).then(|| json_error(403, "platform admin required"))
+}
+
 fn physical_metadata(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().physical_metadata() {
         Ok(metadata) => json_response(200, metadata.to_json_value()),
         Err(err) => json_error(404, err.to_string()),
@@ -302,6 +311,9 @@ fn physical_metadata(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Ht
 }
 
 fn physical_native_header(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().native_header() {
         Ok(header) => json_response(
             200,
@@ -315,6 +327,9 @@ fn physical_native_collection_roots(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().native_collection_roots() {
         Ok(roots) => json_response(
             200,
@@ -325,6 +340,9 @@ fn physical_native_collection_roots(
 }
 
 fn physical_native_manifest(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().native_manifest_summary() {
         Ok(summary) => json_response(
             200,
@@ -335,6 +353,9 @@ fn physical_native_manifest(server: &RedDBServer, _req: &RouteRequest<'_>) -> Op
 }
 
 fn physical_native_registry(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().native_registry_summary() {
         Ok(summary) => json_response(
             200,
@@ -345,6 +366,9 @@ fn physical_native_registry(server: &RedDBServer, _req: &RouteRequest<'_>) -> Op
 }
 
 fn physical_native_recovery(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().native_recovery_summary() {
         Ok(summary) => json_response(
             200,
@@ -355,6 +379,9 @@ fn physical_native_recovery(server: &RedDBServer, _req: &RouteRequest<'_>) -> Op
 }
 
 fn physical_native_catalog(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().native_catalog_summary() {
         Ok(summary) => json_response(
             200,
@@ -368,6 +395,9 @@ fn physical_native_metadata_state(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(
         match server.native_use_cases().native_metadata_state_summary() {
             Ok(summary) => json_response(
@@ -382,6 +412,9 @@ fn physical_native_metadata_state(
 }
 
 fn physical_authority(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(json_response(
         200,
         crate::presentation::ops_json::physical_authority_status_json(
@@ -391,6 +424,9 @@ fn physical_authority(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<H
 }
 
 fn physical_native_state(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().native_physical_state() {
         Ok(state) => json_response(
             200,
@@ -410,6 +446,9 @@ fn physical_native_vector_artifacts(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(
         match server.native_use_cases().native_vector_artifact_pages() {
             Ok(summaries) => json_response(
@@ -427,6 +466,9 @@ fn physical_native_vector_artifacts_inspect(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(match server.native_use_cases().inspect_vector_artifacts() {
         Ok(batch) => json_response(
             200,
@@ -440,6 +482,9 @@ fn physical_native_header_repair_policy(
     server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
+    if let Some(deny) = physical_layout_deny(server) {
+        return Some(deny);
+    }
     Some(
         match server.native_use_cases().native_header_repair_policy() {
             Ok(policy) => json_response(
@@ -452,6 +497,16 @@ fn physical_native_header_repair_policy(
 }
 
 fn physical_manifest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    if let Some(deny) = req.query.get("collection").and_then(|collection| {
+        crate::server::routes::common::collection_access_deny(
+            server,
+            req,
+            reddb_rql::ast::PolicyAction::Select,
+            collection,
+        )
+    }) {
+        return Some(deny);
+    }
     Some(
         match server.native_use_cases().manifest_events_filtered(
             req.query.get("collection").map(String::as_str),
@@ -460,10 +515,15 @@ fn physical_manifest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Htt
                 .get("since_snapshot")
                 .and_then(|value| value.parse::<u64>().ok()),
         ) {
-            Ok(events) => json_response(
-                200,
-                crate::presentation::native_json::manifest_events_json(&events),
-            ),
+            Ok(mut events) => {
+                server
+                    .runtime
+                    .retain_listable(&mut events, |event| Some(event.collection.as_str()));
+                json_response(
+                    200,
+                    crate::presentation::native_json::manifest_events_json(&events),
+                )
+            }
             Err(err) => json_error(404, err.to_string()),
         },
     )
@@ -471,10 +531,13 @@ fn physical_manifest(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Htt
 
 fn physical_roots(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(match server.native_use_cases().collection_roots() {
-        Ok(roots) => json_response(
-            200,
-            crate::presentation::native_json::collection_roots_json(&roots),
-        ),
+        Ok(mut roots) => {
+            roots.retain(|name, _| server.runtime.caller_may_list_collection(name));
+            json_response(
+                200,
+                crate::presentation::native_json::collection_roots_json(&roots),
+            )
+        }
         Err(err) => json_error(404, err.to_string()),
     })
 }
@@ -500,18 +563,20 @@ fn physical_exports(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<Htt
 }
 
 fn physical_indexes(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let mut indexes = server.runtime.indexes();
+    server
+        .runtime
+        .retain_listable(&mut indexes, |index| index.collection.as_deref());
     Some(json_response(
         200,
-        crate::presentation::admin_json::indexes_json(&server.runtime.indexes()),
+        crate::presentation::admin_json::indexes_json(&indexes),
     ))
 }
 
 fn physical_stats(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(json_response(
         200,
-        crate::presentation::query_result_json::runtime_stats_json(
-            &server.runtime.stats(),
-        ),
+        crate::presentation::query_result_json::runtime_stats_json(&server.runtime.stats()),
     ))
 }
 
@@ -680,6 +745,14 @@ fn physical_collections_vector_artifacts_inspect(
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
+    if let Some(deny) = crate::server::routes::common::collection_access_deny(
+        server,
+        req,
+        reddb_rql::ast::PolicyAction::Select,
+        collection,
+    ) {
+        return Some(deny);
+    }
     Some(
         match server
             .native_use_cases()
@@ -703,6 +776,14 @@ fn physical_collections_vector_artifacts_warmup(
     req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
+    if let Some(deny) = crate::server::routes::common::collection_access_deny(
+        server,
+        req,
+        reddb_rql::ast::PolicyAction::Update,
+        collection,
+    ) {
+        return Some(deny);
+    }
     Some(
         match server
             .native_use_cases()
@@ -737,8 +818,7 @@ fn physical_collections_indexes(
     Some(json_response(
         200,
         crate::presentation::admin_json::indexes_json(
-            &server.runtime
-                .indexes_for_collection(collection),
+            &server.runtime.indexes_for_collection(collection),
         ),
     ))
 }

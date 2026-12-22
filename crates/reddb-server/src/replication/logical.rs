@@ -1784,9 +1784,29 @@ impl LogicalChangeApplier {
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
                     replayed_xid = replayed_xid.max(entity.max_transaction_id());
                 }
+                // Absent when the primary has no owner for the view, or is older.
+                let owner = record
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("owner_tenant"))
+                    .map(|tenant| tenant.as_str());
+                if let Some(Some(tenant)) = owner {
+                    crate::runtime::continuous_materialized_view::record_owner_tenant(
+                        &store,
+                        &record.collection,
+                        tenant,
+                    )?;
+                }
                 store
                     .refresh_collection_from_records(&record.collection, records)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                if let Some(tenant) = owner {
+                    crate::runtime::continuous_materialized_view::forget_other_owners(
+                        &store,
+                        &record.collection,
+                        tenant,
+                    )?;
+                }
             }
             ChangeOperation::Insert | ChangeOperation::Update => {
                 let mut entity = if has_indexes {
@@ -2295,6 +2315,47 @@ mod tests {
     use crate::storage::{EntityData, EntityId, EntityKind, RedDB, RowData, UnifiedEntity};
     use reddb_types::Value;
     use std::sync::Arc;
+
+    /// B-196: a replica never sees the definition of a view, only its rows, so
+    /// the refresh says which tenant they belong to.
+    #[test]
+    fn b196_a_refresh_tells_the_replica_whose_rows_it_holds() {
+        use crate::runtime::continuous_materialized_view::view_ownership;
+
+        let db = RedDB::new();
+        let applier = LogicalChangeApplier::new(0);
+        let apply = |lsn: u64, metadata: Option<serde_json::Value>| {
+            let mut refresh = ChangeRecord::for_refresh(lsn, 1, "b196_mv", Vec::new());
+            refresh.metadata = metadata;
+            let refresh = ChangeRecord::decode(&refresh.encode()).expect("round trip");
+            applier
+                .apply(&db, &refresh, ApplyMode::Replica)
+                .expect("apply");
+        };
+        let store = db.store();
+        let owners = || {
+            view_ownership(&store, Some(&["b196_mv"]))
+                .expect("owners")
+                .into_iter()
+                .map(|view| view.tenant)
+                .collect::<Vec<_>>()
+        };
+        let acme = vec![Some("acme".to_string())];
+        let owned_by = |tenant: Option<&str>| Some(serde_json::json!({ "owner_tenant": tenant }));
+        // An older primary says nothing, and changes nothing.
+        apply(1, None);
+        assert!(owners().is_empty());
+        apply(2, owned_by(Some("acme")));
+        assert_eq!(owners(), acme);
+        apply(3, None);
+        assert_eq!(owners(), acme);
+        apply(4, owned_by(Some("acme")));
+        assert_eq!(owners(), acme);
+        apply(5, owned_by(Some("victim")));
+        assert_eq!(owners(), [Some("victim".to_string())]);
+        apply(6, owned_by(None));
+        assert!(owners().is_empty());
+    }
 
     #[test]
     fn transaction_members_become_visible_together() {

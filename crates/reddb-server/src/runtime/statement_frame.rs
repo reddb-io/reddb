@@ -372,6 +372,7 @@ pub(super) struct StatementFrameGuards {
     _sql_time: SqlTimeGuard,
     _tx_local_guard: TxLocalTenantGuard,
     _config_snapshot_guard: ConfigSnapshotGuard,
+    _universal_source_guard: super::execution_context::UniversalSourceGuard,
     _secret_store_guard: SecretStoreGuard,
     _kv_store_guard: KvStoreGuard,
     _masking_guard: super::masking::ActiveMaskingGuard,
@@ -533,7 +534,17 @@ impl StatementExecutionFrame {
         };
         let (cache_key, is_volatile_query) = match identity_source {
             StatementIdentity::Text(_) if uses_result_cache => {
-                (result_cache_key(query), has_volatile_plan)
+                let mut key = result_cache_key(query);
+                // A hit skips the privilege check, and a `source_ip` policy
+                // can answer the same caller differently per address.
+                if runtime
+                    .auth_store()
+                    .is_some_and(|store| store.iam_authorization_enabled())
+                {
+                    let peer = super::execution_context::current_peer_ip();
+                    key.push_str(&format!("\u{001e}{peer:?}"));
+                }
+                (key, has_volatile_plan)
             }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from
@@ -546,6 +557,7 @@ impl StatementExecutionFrame {
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
         let cache_safe = !super::execution_context::UncachedResults::active()
+            && !caller_policies_depend_on_time(runtime)
             && !runtime.has_masked_tables()
             && as_of_floor.is_none()
             && branch.is_none()
@@ -621,6 +633,9 @@ impl StatementExecutionFrame {
                 Arc::clone(&self.db_snapshot),
                 self.auth_store.clone(),
             ),
+            _universal_source_guard: super::execution_context::UniversalSourceGuard::install(
+                runtime,
+            ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
             _kv_store_guard: KvStoreGuard::install(self.auth_store.clone()),
             _masking_guard: super::masking::ActiveMaskingGuard::enter(runtime),
@@ -652,6 +667,7 @@ impl StatementExecutionFrame {
         // (statement shape, result size) that aren't part of the
         // safety contract.
         <Self as ReadFrame>::should_cache_result(self)
+            && !super::execution_context::universal_source_was_read()
             && result.statement_type == "select"
             && result.engine != "vault"
             && result.engine != "runtime-rank"
@@ -1460,6 +1476,26 @@ fn is_graph_tvf_engine(engine: &str) -> bool {
     matches!(engine, "runtime-graph-tvf" | "runtime-graph-tvf-inline")
 }
 
+/// A result cache hit skips the privilege check, so a caller whose policies
+/// carry `expires_at`, `valid_from` or `time_window` cannot use the cache: a
+/// hit would outlive the permission that produced it.
+fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
+    let Some(store) = runtime
+        .auth_store()
+        .filter(|store| store.iam_authorization_enabled())
+    else {
+        return false;
+    };
+    // The principal the privilege check evaluates.
+    current_auth_identity().is_some_and(|(user, _)| {
+        let principal = crate::auth::UserId::from_parts(current_tenant().as_deref(), &user);
+        store
+            .effective_policies(&principal)
+            .iter()
+            .any(|policy| policy.depends_on_time())
+    })
+}
+
 fn result_cache_key(query: &str) -> String {
     let tenant = current_tenant().unwrap_or_default();
     let auth = current_auth_identity()
@@ -2221,6 +2257,105 @@ mod tests {
     }
 
     #[test]
+    fn b172_time_conditions_are_not_outlived_by_a_cached_result() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::{AuthStore, PrincipalRef};
+        use crate::auth::{AuthConfig, Role, UserId};
+
+        reset_thread_locals();
+        let rt = fresh_runtime();
+        for sql in [
+            "CREATE TABLE b172_timed (id INT)",
+            "INSERT INTO b172_timed (id) VALUES (1)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        // Password hashing is slow: create every user before the clock starts.
+        for user in ["plain", "expiring", "future_deny", "windowed", "grouped"] {
+            store.create_user(user, "pw", Role::Write).expect(user);
+        }
+        let expires = crate::utils::now_unix_millis() + 3_000;
+        let allow = |condition: String| {
+            format!(r#"{{"effect":"allow","actions":["*"],"resources":["*"]{condition}}}"#)
+        };
+        let always = allow(String::new());
+        for (user, statements) in [
+            ("plain", always.clone()),
+            (
+                "expiring",
+                allow(format!(r#","condition":{{"expires_at":{expires}}}"#)),
+            ),
+            (
+                "future_deny",
+                format!(
+                    r#"{always},{{"effect":"deny","actions":["*"],"resources":["*"],"condition":{{"valid_from":{expires}}}}}"#
+                ),
+            ),
+            (
+                "windowed",
+                allow(
+                    r#","condition":{"time_window":{"from":"00:00","to":"23:59","tz":"UTC"}}"#
+                        .to_string(),
+                ),
+            ),
+        ] {
+            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
+            store
+                .put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            store
+                .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+        }
+        store
+            .attach_policy(PrincipalRef::User(UserId::platform("grouped")), "plain")
+            .unwrap();
+        rt.set_auth_store(Arc::clone(&store));
+
+        let sql = "SELECT id FROM b172_timed";
+        let read = |user: &str| {
+            set_current_auth_identity(user.to_string(), Role::Write);
+            let result = rt.execute_query(sql);
+            let safe = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
+                .expect("frame")
+                .can_read_result_cache();
+            clear_current_auth_identity();
+            (result.map(|result| result.result.records.len()), safe)
+        };
+        for (user, cached) in [
+            ("plain", true),
+            ("grouped", true),
+            ("expiring", false),
+            ("future_deny", false),
+        ] {
+            let (rows, safe) = read(user);
+            assert_eq!(rows.expect(user), 1, "{user}");
+            assert_eq!(safe, cached, "{user}");
+        }
+        assert!(!read("windowed").1);
+
+        let wait = expires.saturating_sub(crate::utils::now_unix_millis());
+        std::thread::sleep(std::time::Duration::from_millis(wait + 20));
+        assert!(read("expiring").0.is_err(), "the permission has expired");
+        assert!(read("future_deny").0.is_err(), "the denial has started");
+        assert_eq!(read("plain").0.expect("plain"), 1);
+
+        store
+            .attach_policy(
+                PrincipalRef::Group(crate::auth::store::PUBLIC_IAM_GROUP.to_string()),
+                "expiring",
+            )
+            .unwrap();
+        assert!(!read("grouped").1, "a group policy with a time condition");
+        reset_thread_locals();
+    }
+
+    #[test]
     fn blob_cache_backend_keeps_volatile_select_out_of_blob_path() {
         reset_thread_locals();
         let rt = fresh_runtime();
@@ -2760,6 +2895,20 @@ fn scope_visible_collections(
     let mut visible = store.visible_collections_for_scope(tenant, role, principal, &collections);
     if !role.can_admin() {
         visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
+    }
+    // After the cache as well: the owner of a materialized view can change.
+    if store.is_enabled() {
+        match super::authz::privilege::refused_views(db.store().as_ref(), None) {
+            Ok(refused) => {
+                for (name, _) in refused {
+                    visible.remove(&name);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot read who owns the materialized views");
+                visible.clear();
+            }
+        }
     }
     visible
 }

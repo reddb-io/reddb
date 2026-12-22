@@ -64,7 +64,7 @@ Keep the two decisions separate when designing access:
 |---|---|---|
 | Can this principal call this operation on this resource at all? | IAM-style policy | Fast, auditable, simulatable, Git-friendly. |
 | Which rows/documents/nodes/edges/vectors/messages are visible? | RLS / tenancy | Depends on entity content and session context. |
-| Does this need a temporary or network-bound exception? | Policy condition | `expires_at`, `source_ip`, `mfa`, and `time_window` live with the statement. |
+| Does this need a temporary or network-bound exception? | Policy condition | `expires_at`, `source_ip` and `time_window` live with the statement. |
 | Does this path lack a direct IAM hook today? | Service-account split, safe view, or RLS | Keeps production behavior honest while the canonical vocabulary stays stable. |
 
 ## Current enforcement map
@@ -76,6 +76,7 @@ only checks policies on the surfaces that have been wired.
 | Surface | IAM policy checked today | RLS checked today | Fallback gate | Notes |
 |---|---:|---:|---|---|
 | SQL `SELECT table` | Yes, `select` on `table:<name>` plus `column:<table>.<column>` | Yes | Legacy GRANT/RBAC until first policy | Covers explicit projections and `SELECT *` expansion. |
+| SQL `FROM ANY` and `SELECT … WHERE …` without `FROM` | Yes, `select` on the source name and on every collection it reads | Yes | Legacy GRANT/RBAC until first policy | Returns only the rows a direct read of each collection would return. See [Reading across collections](#reading-across-collections). |
 | SQL `INSERT table` | Yes, `insert` on `table:<name>` plus target `column:<table>.<column>` | Tenancy auto-fill and RLS where applicable | Legacy GRANT/RBAC until first policy | Also covers `INSERT ... DOCUMENT/KV/NODE/EDGE/VECTOR` because those parse as inserts into a collection. |
 | SQL `UPDATE table` | Yes, `update` on `table:<name>` plus `SET` target `column:<table>.<column>` | Yes | Legacy GRANT/RBAC until first policy | Any denied target column blocks the update. Use RLS for row ownership checks. |
 | SQL `DELETE table` | Yes, `delete` on `table:<name>` | Yes | Legacy GRANT/RBAC until first policy | Use RLS for row ownership checks. |
@@ -104,6 +105,34 @@ Use the status words consistently:
 | Simulator/audit vocabulary | The resource name is valid and stable, but the live path may not check it yet. |
 | Role-gated today | The path still relies on legacy role/admin gates or operational controls. |
 
+### Reading across collections
+
+`FROM ANY` (also `ALL`, `ENTITY`, `UNIVERSAL`, `MIXED`) and `SELECT … WHERE …`
+without a `FROM` read every collection the caller may read:
+
+- A collection that the caller could not read with `SELECT * FROM <collection>`
+  is left out. The statement does not fail because of it.
+- Row policies and `TENANT BY` apply to each row, and `MASKED` columns stay
+  masked.
+- When a policy denies a named column of a collection, such as
+  `column:orders.ssn`, the whole collection is left out. When the denial uses a
+  wildcard for the collection, such as `column:*.ssn`, only the rows that have
+  that field are left out.
+- An entry of a CONFIG collection is left out when a policy denies
+  `config:read` on it.
+- Vault collections are never included.
+- While authentication is enabled, a materialized view cannot be created from,
+  or refreshed from, this source: its stored rows would be shared by callers
+  with different rights. Name the collections instead.
+
+### Reading a CONFIG collection as a table
+
+`GET CONFIG`, `LIST CONFIG` and `HISTORY CONFIG` apply `config:read` to each
+entry. Any other read of a CONFIG collection, such as
+`SELECT * FROM <collection>`, a subquery, or the row and scan APIs, is refused
+when a policy denies `config:read` on at least one of its entries. Use
+`LIST CONFIG <collection>` to get the permitted ones.
+
 ## Permission layers
 
 Evaluation is easier to reason about if you keep the layers distinct.
@@ -115,7 +144,7 @@ Evaluation is easier to reason about if you keep the layers distinct.
 | Group | Shared policy attachment target | `analysts`, `tenant_admins`, `ingest_workers` |
 | Legacy role | Coarse compatibility fallback | `read`, `write`, `admin` |
 | IAM policy | Explicit allow/deny on action/resource | allow `select` on `table:orders` |
-| Conditions | Context gates attached to a statement | `source_ip`, `mfa`, `expires_at` |
+| Conditions | Context gates attached to a statement | `source_ip`, `expires_at`, `time_window` |
 | RLS | Entity-level predicate | `tenant_id = CURRENT_TENANT()` |
 | Tenancy | Namespace and auto-RLS | `SET TENANT 'acme'`, `TENANT BY (tenant_id)` |
 
@@ -196,6 +225,34 @@ authorization.
 GRANT SELECT ON TABLE product_catalog TO PUBLIC;
 REVOKE SELECT ON TABLE product_catalog FROM PUBLIC;
 ```
+
+### GRANT by a tenant administrator
+
+A platform administrator can grant any privilege to any user. A user with the
+`admin` role that belongs to a tenant has these limits:
+
+- The recipient must be a user of the same tenant, written `<tenant>.<user>`,
+  or `PUBLIC`, which then means the users of that tenant.
+- The administrator can only grant privileges it holds. An allow with
+  `expires_at`, `valid_from`, `time_window`, `source_ip` or `mfa` does not
+  count, because the grant itself has no condition.
+- A deny that could touch the same object blocks the grant. `GRANT ALL` is
+  blocked by any such deny, whatever its action: name the privileges instead.
+- `REVOKE ... FROM PUBLIC` removes only the grants made for that tenant.
+
+Grants issued before these limits existed stay in effect. Review the
+`_grant_*` policies attached to tenant users and revoke the ones a platform
+administrator did not intend.
+
+### GRANT with a column list
+
+A column list is only supported for `UNMASK`, as in
+`GRANT UNMASK (email) ON TABLE customers TO support`. With any other privilege
+the statement is refused. To open part of a table, grant the table and deny the
+other columns with a policy on `column:<table>.<column>`.
+
+Versions that accepted the list for other privileges ignored it and granted the
+whole table. Review those grants and revoke the ones that open too much.
 
 ## Resource naming
 
@@ -903,7 +960,6 @@ documents and attachments. Give data access separately.
       "resources": ["*"],
       "condition": {
         "expires_at": "2026-04-26T18:00:00Z",
-        "mfa": true,
         "source_ip": ["10.0.0.0/8"]
       }
     }
@@ -992,7 +1048,6 @@ POST /admin/policies/simulate
   "resource": { "kind": "table", "name": "orders" },
   "ctx": {
     "source_ip": "10.0.0.5",
-    "mfa": true,
     "current_tenant": "acme"
   }
 }
@@ -1014,7 +1069,7 @@ Before shipping a permission set, answer these:
 2. Should access be direct user attachment or group attachment?
 3. What is the narrowest resource kind that names the data?
 4. Is the operation coarse enough for IAM, or does it need RLS?
-5. Does this policy need `expires_at`, `source_ip`, `mfa`, or `time_window`?
+5. Does this policy need `expires_at`, `source_ip` or `time_window`?
 6. What happens after the first policy is created and the cluster becomes
    deny-by-default?
 7. Have you simulated allow, explicit deny, and default deny cases?
@@ -1030,7 +1085,7 @@ Avoid these unless you have a documented reason:
 | Anti-pattern | Better |
 |---|---|
 | Attach a broad policy directly to many users | Attach to a group |
-| Use `actions:["*"], resources:["*"]` without conditions | Scope resource, add `expires_at`/`mfa`/`source_ip` |
+| Use `actions:["*"], resources:["*"]` without conditions | Scope resource, add `expires_at`/`source_ip` |
 | Put tenant ids only in collection names | Use `SET TENANT` and RLS too |
 | Rely on PUBLIC in production | Use a group with explicit membership |
 | Reuse one service account for read and write paths | Split `svc_ingest`, `svc_reader`, `svc_worker` |

@@ -593,6 +593,9 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        let peer = crate::runtime::execution_context::RequestPeer::from(peer_ip(&request));
+        // Command policies are evaluated here, before the call's bundle exists.
+        let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
         let authorization = binding_for_path(request.uri().path()).and_then(|binding| {
             // Only the replication bindings accept an mTLS peer certificate as
             // the principal; every other RPC authenticates from metadata, so a
@@ -614,6 +617,7 @@ where
                 let anonymous = context.identity.is_none() && self.runtime.auth_store.is_enabled();
                 let bundle = crate::runtime::execution_context::SnapshotBundle {
                     anonymous,
+                    peer,
                     snapshot: None,
                     auth: context
                         .identity
@@ -792,6 +796,22 @@ fn authorize_replication_capability(
             "policy: principal '{principal}' is not allowed to perform '{action}'"
         ))),
     }
+}
+
+/// Address of the socket that carried this call.
+fn peer_ip<B>(request: &http::Request<B>) -> Option<std::net::IpAddr> {
+    use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+
+    let extensions = request.extensions();
+    extensions
+        .get::<TcpConnectInfo>()
+        .or_else(|| {
+            extensions
+                .get::<TlsConnectInfo<TcpConnectInfo>>()
+                .map(TlsConnectInfo::get_ref)
+        })
+        .and_then(TcpConnectInfo::remote_addr)
+        .map(|addr| addr.ip())
 }
 
 fn resolve_peer_auth<B>(request: &http::Request<B>) -> Result<Option<AuthResult>, Status> {

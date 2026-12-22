@@ -19,7 +19,7 @@ CREATE FOREIGN TABLE sales_2026 (
   total    DECIMAL
 )
   SERVER local_csv
-  OPTIONS (filename 'sales_2026.csv', header 'true');
+  OPTIONS (path 'sales_2026.csv', header 'true');
 
 -- read it like any table
 SELECT customer, sum(total)
@@ -44,12 +44,21 @@ CRLF line endings).
 |--------|---------|-------------|
 | `base_path` | — (required) | Directory containing CSV files |
 
+A server opens a directory of the host, so while authentication is enabled only
+a platform administrator can create or drop one. Everyone who may create a
+foreign table can then read every file in that directory and below it. Put only
+files there that all of them may see.
+
+A table never reads a file outside `base_path`: an absolute `path`, a `path`
+with `..`, and a link that leads outside are refused, both when the table is
+created and on every read. A server without `base_path` cannot be created.
+
 ### Table options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `filename` | — (required) | Path relative to `base_path` |
-| `header` | `'false'` | First row is a header; skip on read |
+| `path` | — (required) | File, relative to `base_path` |
+| `header` | `'true'` | First row is a header; skip on read |
 | `delimiter` | `','` | Field separator |
 | `quote` | `'"'` | Quote character |
 
@@ -67,7 +76,7 @@ CREATE FOREIGN TABLE pipe_delim_table (
 )
   SERVER warehouse
   OPTIONS (
-    filename 'inventory.psv',
+    path 'inventory.psv',
     header 'true',
     delimiter '|'
   );

@@ -16,9 +16,16 @@ fn collection_access_status(error: crate::RedDBError) -> Status {
 
 impl GrpcRuntime {
     fn may_select_collection(&self, collection: &str) -> bool {
-        self.runtime
-            .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
-            .is_ok()
+        self.runtime.caller_may_list_collection(collection)
+    }
+
+    /// Same rule as the HTTP `/physical/*` routes.
+    fn require_platform_admin(&self) -> Result<(), Status> {
+        if self.runtime.caller_is_platform_admin() {
+            Ok(())
+        } else {
+            Err(Status::permission_denied("platform admin required"))
+        }
     }
 
     /// Metadata of one named collection needs `select` on it.
@@ -1063,16 +1070,16 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<CollectionsReply>, Status> {
-        Ok(Response::new(CollectionsReply {
-            collections: self.runtime.db().collections(),
-        }))
+        let mut collections = self.runtime.db().collections();
+        self.retain_selectable(&mut collections, |name| Some(name.as_str()));
+        Ok(Response::new(CollectionsReply { collections }))
     }
 
     async fn collection_readiness(
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let catalog = self.runtime.catalog();
+        let catalog = self.runtime.catalog_for_caller();
         Ok(Response::new(json_payload_reply(
             crate::presentation::catalog_json::catalog_collection_readiness_json(
                 &catalog.collections,
@@ -1522,6 +1529,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let metadata = self
             .native_use_cases()
             .physical_metadata()
@@ -1535,6 +1543,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let header = self.native_use_cases().native_header().map_err(to_status)?;
         Ok(Response::new(json_payload_reply(
             crate::presentation::native_json::native_header_json(header),
@@ -1545,6 +1554,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let roots = self
             .native_use_cases()
             .native_collection_roots()
@@ -1558,6 +1568,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let summary = self
             .native_use_cases()
             .native_manifest_summary()
@@ -1571,6 +1582,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let summary = self
             .native_use_cases()
             .native_registry_summary()
@@ -1584,6 +1596,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let summary = self
             .native_use_cases()
             .native_recovery_summary()
@@ -1597,6 +1610,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let summary = self
             .native_use_cases()
             .native_catalog_summary()
@@ -1610,6 +1624,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let summary = self
             .native_use_cases()
             .native_metadata_state_summary()
@@ -1623,6 +1638,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         Ok(Response::new(json_payload_reply(
             crate::presentation::ops_json::physical_authority_status_json(
                 &self.native_use_cases().physical_authority_status(),
@@ -1634,6 +1650,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let state = self
             .native_use_cases()
             .native_physical_state()
@@ -1653,6 +1670,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let summaries = self
             .native_use_cases()
             .native_vector_artifact_pages()
@@ -1666,6 +1684,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let batch = self
             .native_use_cases()
             .inspect_vector_artifacts()
@@ -1699,6 +1718,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        self.require_platform_admin()?;
         let policy = self
             .native_use_cases()
             .native_header_repair_policy()
@@ -1812,10 +1832,11 @@ impl RedDb for GrpcRuntime {
     }
 
     async fn roots(&self, _request: Request<Empty>) -> Result<Response<PayloadReply>, Status> {
-        let roots = self
+        let mut roots = self
             .native_use_cases()
             .collection_roots()
             .map_err(to_status)?;
+        roots.retain(|name, _| self.may_select_collection(name));
         Ok(Response::new(json_payload_reply(
             crate::presentation::native_json::collection_roots_json(&roots),
         )))
@@ -2052,7 +2073,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let projections = self.runtime.graph_projections().map_err(to_status)?;
+        let projections = self.runtime.catalog_for_caller().declared_graph_projections;
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::graph_projections_json(&projections),
         )))
@@ -2071,7 +2092,10 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<PayloadReply>, Status> {
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::graph_projections_json(
-                &self.runtime.operational_graph_projections(),
+                &self
+                    .runtime
+                    .catalog_for_caller()
+                    .operational_graph_projections,
             ),
         )))
     }
@@ -2082,7 +2106,7 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<PayloadReply>, Status> {
         Ok(Response::new(json_payload_reply(
             crate::presentation::catalog_json::catalog_graph_projection_statuses_json(
-                &self.runtime.graph_projection_statuses(),
+                &self.runtime.catalog_for_caller().graph_projection_statuses,
             ),
         )))
     }
@@ -2298,7 +2322,7 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let jobs = self.runtime.analytics_jobs().map_err(to_status)?;
+        let jobs = self.runtime.catalog_for_caller().declared_analytics_jobs;
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::analytics_jobs_json(&jobs),
         )))
@@ -2317,7 +2341,7 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<PayloadReply>, Status> {
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::analytics_jobs_json(
-                &self.runtime.operational_analytics_jobs(),
+                &self.runtime.catalog_for_caller().operational_analytics_jobs,
             ),
         )))
     }
@@ -2328,7 +2352,7 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<PayloadReply>, Status> {
         Ok(Response::new(json_payload_reply(
             crate::presentation::catalog_json::catalog_analytics_job_statuses_json(
-                &self.runtime.analytics_job_statuses(),
+                &self.runtime.catalog_for_caller().analytics_job_statuses,
             ),
         )))
     }
@@ -5639,6 +5663,7 @@ mod tests {
     ) -> Result<T, tonic::Code> {
         let bundle = crate::runtime::execution_context::SnapshotBundle {
             anonymous: false,
+            peer: Default::default(),
             snapshot: None,
             auth: Some((id.username.clone(), role)),
             tenant: id.tenant.clone(),

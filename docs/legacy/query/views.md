@@ -114,9 +114,36 @@ CREATE MATERIALIZED VIEW hourly_activity
   GROUP BY bucket;
 ```
 
+### Whose rights a refresh uses
+
+A materialized view stores its rows once, for everyone who may read the view.
+While authentication is enabled:
+
+- Creating the view requires the right to read what its query reads.
+- The view records the user who created it. Every refresh, scheduled or manual,
+  reads as that user with the rights the user has at that moment. It does not
+  matter who runs `REFRESH`. Row policies, `TENANT BY` and `MASKED` columns
+  apply as they do to that user. With an API key that has a lower role than its
+  user, refreshes keep to the role of the key.
+- When the user loses a right the query needs, is disabled or is deleted, the
+  refresh fails. The stored rows stay as they are. The error is in
+  `last_error` of `red.materialized_views` and in the server log.
+- `CREATE OR REPLACE MATERIALIZED VIEW` makes the caller the new owner. When the
+  owner or the definition changes, the view is empty until its next refresh.
+- A view created by a user of a tenant belongs to that tenant. Only its users,
+  as far as their policies allow, and platform administrators can read,
+  refresh, replace, change or drop it. For everyone else it is not listed. To
+  share a view between tenants, create it as a user without a tenant.
+
+A view created while authentication was disabled, or by a version that did not
+record an owner, is not refreshed until you recreate it with
+`CREATE OR REPLACE MATERIALIZED VIEW`. Until then users of a tenant cannot use
+it, and only a platform administrator can recreate it for them. Users without a
+tenant still get its stored rows, so check that all of them may see these.
+
 ## Views with RLS and tenancy
 
-Views inherit the RLS policies of their source tables at evaluation
+Regular views inherit the RLS policies of their source tables at evaluation
 time. A view over a tenant-scoped table is automatically
 tenant-scoped:
 

@@ -2,7 +2,7 @@ use super::*;
 
 impl HealthProvider for RedDBRuntime {
     fn health(&self) -> HealthReport {
-        self.health_with_runtime_diagnostics(self.inner.db.snapshot().health())
+        self.health_for_caller(self.inner.db.snapshot().health())
     }
 }
 
@@ -11,7 +11,20 @@ impl RedDBRuntime {
         &self,
         catalog: &crate::catalog::CatalogModelSnapshot,
     ) -> HealthReport {
-        self.health_with_runtime_diagnostics(self.inner.db.snapshot().health_from_catalog(catalog))
+        self.health_for_caller(self.inner.db.snapshot().health_from_catalog(catalog))
+    }
+
+    /// Health probes answer anonymous callers too. The state, the issues and
+    /// the totals are for everyone; the diagnostics that name collections,
+    /// indexes, projections and jobs are for a platform administrator.
+    fn health_for_caller(&self, mut report: HealthReport) -> HealthReport {
+        if !self.caller_is_platform_admin() {
+            report.diagnostics.retain(|key, _| {
+                !key.starts_with("catalog.collection.")
+                    && !key.starts_with("catalog.top_attention_")
+            });
+        }
+        self.health_with_runtime_diagnostics(report)
     }
 
     fn health_with_runtime_diagnostics(&self, mut report: HealthReport) -> HealthReport {

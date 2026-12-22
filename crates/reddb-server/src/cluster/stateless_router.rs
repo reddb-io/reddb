@@ -209,6 +209,8 @@ struct Caller {
     username: String,
     tenant: String,
     role: Option<crate::auth::Role>,
+    /// Address of the client socket, never taken from a header.
+    client_ip: Option<std::net::IpAddr>,
 }
 
 impl Caller {
@@ -240,6 +242,7 @@ impl Caller {
             username: username.to_owned(),
             tenant,
             role: Some(role),
+            client_ip: None,
         })
     }
 }
@@ -358,7 +361,11 @@ impl StatelessRouterNode {
         ))
     }
 
-    async fn http_caller(&self, headers: &HeaderMap) -> Result<Caller, StatelessRouterError> {
+    async fn http_caller(
+        &self,
+        headers: &HeaderMap,
+        extensions: &axum::http::Extensions,
+    ) -> Result<Caller, StatelessRouterError> {
         use StatelessRouterError::Unauthorized;
         for name in [
             "x-reddb-read-only",
@@ -394,7 +401,11 @@ impl StatelessRouterNode {
             (None, None) => None,
             _ => return Err(Unauthorized),
         };
-        self.authenticate(token).await
+        let mut caller = self.authenticate(token).await?;
+        caller.client_ip = extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|peer| peer.0.ip());
+        Ok(caller)
     }
 
     fn evict_channel(&self, raw_addr: &str) {
@@ -761,6 +772,12 @@ impl StatelessRouterNode {
                 anonymous_request: caller.role.is_none(),
                 read_preference: target.read_preference.clone(),
                 max_lag_ms: max_lag_ms.unwrap_or(0),
+                // Only an authenticated caller has policies to evaluate.
+                client_ip: caller
+                    .client_ip
+                    .filter(|_| caller.role.is_some())
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default(),
             };
             let reply = match tokio::time::timeout(
                 self.config.rpc_timeout,
@@ -845,9 +862,12 @@ impl StatelessRouterNode {
     /// Serve the stateless HTTP surface on a pre-bound `TcpListener`.
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         let app = self.build_http_router();
-        axum::serve(listener, app)
-            .await
-            .map_err(|err| format!("stateless router HTTP server: {err}"))
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|err| format!("stateless router HTTP server: {err}"))
     }
 
     /// Serve the stateless RedWire v1 surface on a pre-bound `TcpListener`.
@@ -1239,6 +1259,7 @@ struct HttpQueryPayload {
 async fn http_query(
     State(router): State<Arc<StatelessRouterNode>>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     bytes: axum::body::Bytes,
 ) -> Response {
     let body = match serde_json::from_slice::<HttpQueryPayload>(&bytes) {
@@ -1247,7 +1268,7 @@ async fn http_query(
             return router_error_response(StatelessRouterError::InvalidRequest(err.to_string()))
         }
     };
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1295,11 +1316,12 @@ async fn http_kv_get(
     State(router): State<Arc<StatelessRouterNode>>,
     Path((collection, key)): Path<(String, String)>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Response {
     if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
         return router_error_response(err);
     }
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1336,6 +1358,7 @@ async fn http_kv_put(
     State(router): State<Arc<StatelessRouterNode>>,
     Path((collection, key)): Path<(String, String)>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     bytes: axum::body::Bytes,
 ) -> Response {
     let body = match serde_json::from_slice::<HttpKvPutPayload>(&bytes) {
@@ -1347,7 +1370,7 @@ async fn http_kv_put(
     if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
         return router_error_response(err);
     }
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1380,11 +1403,12 @@ async fn http_kv_delete(
     State(router): State<Arc<StatelessRouterNode>>,
     Path((collection, key)): Path<(String, String)>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Response {
     if let Err(err) = validate_kv_ident(&collection).and_then(|_| validate_kv_ident(&key)) {
         return router_error_response(err);
     }
-    let caller = match router.http_caller(&headers).await {
+    let caller = match router.http_caller(&headers, &extensions).await {
         Ok(caller) => caller,
         Err(err) => return router_error_response(err),
     };
@@ -1463,7 +1487,7 @@ fn redwire_param_to_json(param: &RedWireParamValue) -> JsonValue {
 async fn handle_redwire_connection(
     router: Arc<StatelessRouterNode>,
     mut socket: TcpStream,
-    _peer: SocketAddr,
+    peer: SocketAddr,
 ) -> Result<(), String> {
     let mut preamble = [0u8; 2];
     socket
@@ -1536,7 +1560,7 @@ async fn handle_redwire_connection(
         Ok(token) => router.authenticate(token.as_deref()).await,
         Err(_) => Err(StatelessRouterError::Unauthorized),
     };
-    let Ok(caller) = result else {
+    let Ok(mut caller) = result else {
         let failure = reddb_wire::redwire::build_auth_fail_frame(
             auth_frame.correlation_id,
             "authentication failed",
@@ -1544,6 +1568,7 @@ async fn handle_redwire_connection(
         .map_err(|err| err.to_string())?;
         return write_redwire_frame(&mut socket, &failure).await;
     };
+    caller.client_ip = Some(peer.ip());
     let auth_ok_body = reddb_wire::redwire::build_auth_ok_payload(
         &format!("router-{}", router.config.node_id),
         if caller.role.is_some() {
@@ -2256,6 +2281,7 @@ mod tests {
             State(router.clone()),
             Path(("orders".into(), "tenant-1".into())),
             headers.clone(),
+            Default::default(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2269,12 +2295,48 @@ mod tests {
         assert_eq!(last.role, "admin");
         assert!(!last.anonymous_request);
         assert!(last.read_only);
+        assert_eq!(last.client_ip, "", "no socket address is known here");
+
+        // B-172: over a real socket the data node receives the socket address,
+        // not the one a client claims in a header.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let http_task = tokio::spawn(Arc::clone(&router).serve_http(http_listener));
+        let mut http = TcpStream::connect(http_addr).await.expect("connect http");
+        http.write_all(
+            [
+                "GET /kv/orders/tenant-1 HTTP/1.1",
+                "host: router",
+                "connection: close",
+                &format!("authorization: Bearer {token}"),
+                "x-reddb-read-only: true",
+                "x-forwarded-for: 203.0.113.9",
+                "\r\n",
+            ]
+            .join("\r\n")
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut reply = Vec::new();
+        http.read_to_end(&mut reply).await.unwrap();
+        assert!(
+            reply.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        assert_eq!(
+            mirror_forwards.lock().last().unwrap().client_ip,
+            "127.0.0.1"
+        );
+        http_task.abort();
         let forwarded = mirror_forwards.lock().len();
         headers.insert("authorization", "Bearer invalid".parse().unwrap());
         let denied = http_kv_get(
             State(router.clone()),
             Path(("orders".into(), "tenant-1".into())),
             headers,
+            Default::default(),
         )
         .await;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);

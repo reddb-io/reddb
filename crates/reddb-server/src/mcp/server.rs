@@ -573,7 +573,9 @@ impl McpServer {
     }
 
     fn tool_collections(&self) -> Result<String, String> {
-        let collections = self.runtime.db().collections();
+        let mut collections = self.runtime.db().collections();
+        self.runtime
+            .retain_listable(&mut collections, |name| Some(name.as_str()));
         let json = JsonValue::Array(collections.into_iter().map(JsonValue::String).collect());
         json_to_string(&json).map_err(|error| format!("serialization error: {error}"))
     }

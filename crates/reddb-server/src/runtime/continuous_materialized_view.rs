@@ -20,6 +20,27 @@ use reddb_types::Value;
 /// keyed system collections (`red.config`, `red.vault`) at boot.
 pub const CATALOG_COLLECTION: &str = "red.materialized_view.definitions";
 
+/// Whose rights a refresh runs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaterializedViewOwner {
+    /// The authenticated user who created the view, and the role of the
+    /// credential used. An API key can have a lower role than its user.
+    User(crate::auth::UserId, crate::auth::Role),
+    /// The embedding application, which called without an identity.
+    System,
+    /// A request without credentials on a server that accepts them.
+    Anonymous,
+}
+
+impl MaterializedViewOwner {
+    pub fn tenant(&self) -> Option<&str> {
+        match self {
+            Self::User(user, _) => user.tenant.as_deref(),
+            Self::System | Self::Anonymous => None,
+        }
+    }
+}
+
 /// Persisted shape of a single `CREATE MATERIALIZED VIEW`.
 ///
 /// The descriptor stores the original SQL source so the body AST can
@@ -43,6 +64,9 @@ pub struct MaterializedViewDescriptor {
     /// `WITH RETENTION <duration>` clause in milliseconds, or `None`
     /// when no retention policy was declared on the view.
     pub retention_duration_ms: Option<u64>,
+    /// `None` when the view was created without authentication, or by a
+    /// version that did not record it.
+    pub owner: Option<MaterializedViewOwner>,
 }
 
 impl MaterializedViewDescriptor {
@@ -81,6 +105,28 @@ impl MaterializedViewDescriptor {
                 None => Value::Null,
             },
         );
+        let (kind, tenant, user, role) = match &self.owner {
+            None => (Value::Null, Value::Null, Value::Null, Value::Null),
+            Some(MaterializedViewOwner::System) => {
+                (Value::text("system"), Value::Null, Value::Null, Value::Null)
+            }
+            Some(MaterializedViewOwner::Anonymous) => (
+                Value::text("anonymous"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+            Some(MaterializedViewOwner::User(user, role)) => (
+                Value::text("user"),
+                user.tenant.clone().map_or(Value::Null, Value::text),
+                Value::text(user.username.clone()),
+                Value::text(role.as_str()),
+            ),
+        };
+        named.insert("owner_kind".to_string(), kind);
+        named.insert("owner_tenant".to_string(), tenant);
+        named.insert("owner_user".to_string(), user);
+        named.insert("owner_role".to_string(), role);
         UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -140,12 +186,31 @@ fn decode_row_with_schema(
         Some(Value::Integer(ms)) if *ms >= 0 => Some(*ms as u64),
         _ => None,
     };
+    let text = |column: &str| match field(row, schema, column) {
+        Some(Value::Text(text)) => Some(text.to_string()),
+        _ => None,
+    };
+    let owner = match text("owner_kind").as_deref() {
+        Some("system") => Some(MaterializedViewOwner::System),
+        Some("anonymous") => Some(MaterializedViewOwner::Anonymous),
+        // Anything missing or unknown leaves the view without an owner.
+        Some("user") => text("owner_user")
+            .zip(text("owner_role").and_then(|role| crate::auth::Role::from_str(&role)))
+            .map(|(user, role)| {
+                MaterializedViewOwner::User(
+                    crate::auth::UserId::from_parts(text("owner_tenant").as_deref(), &user),
+                    role,
+                )
+            }),
+        _ => None,
+    };
     Some(MaterializedViewDescriptor {
         name,
         source_sql,
         source_collections,
         refresh_every_ms,
         retention_duration_ms,
+        owner,
     })
 }
 
@@ -179,6 +244,16 @@ pub(crate) fn remove_by_name(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
 ) -> RedDBResult<()> {
+    remove_rows(store, name, |_, _| true)
+}
+
+/// Remove the rows for `name` that `remove` picks by their owner tenant and by
+/// whether they have an owner at all.
+fn remove_rows(
+    store: &crate::storage::unified::UnifiedStore,
+    name: &str,
+    remove: impl Fn(Option<&str>, bool) -> bool,
+) -> RedDBResult<()> {
     let Some(manager) = store.get_collection(CATALOG_COLLECTION) else {
         return Ok(());
     };
@@ -190,7 +265,13 @@ pub(crate) fn remove_by_name(
                 return true;
             };
             if let Some(Value::Text(stored)) = field(row, schema.as_deref(), "name") {
-                if stored.as_ref() == name {
+                let text = |column: &str| match field(row, schema.as_deref(), column) {
+                    Some(Value::Text(text)) => Some(text.as_ref()),
+                    _ => None,
+                };
+                let tenant = text("owner_tenant");
+                let owned = tenant.is_some() || text("owner_kind").is_some();
+                if stored.as_ref() == name && remove(tenant, owned) {
                     to_delete.push(entity.id);
                 }
             }
@@ -232,6 +313,108 @@ pub(crate) fn load_all(
     Ok(descriptors)
 }
 
+/// Record on a replica, before the rows of a refresh are applied, that they
+/// belong to `tenant`: the definition itself is not replicated. The previous
+/// owner stays recorded too, so until [`forget_other_owners`] nobody else
+/// reads either set of rows.
+pub(crate) fn record_owner_tenant(
+    store: &crate::storage::unified::UnifiedStore,
+    name: &str,
+    tenant: &str,
+) -> RedDBResult<()> {
+    let _ = store.get_or_create_collection(CATALOG_COLLECTION);
+    if view_ownership(store, Some(&[name]))?
+        .iter()
+        .any(|view| view.tenant.as_deref() == Some(tenant))
+    {
+        return Ok(());
+    }
+    let named = std::collections::HashMap::from([
+        ("name".to_string(), Value::text(name)),
+        ("owner_tenant".to_string(), Value::text(tenant)),
+    ]);
+    store
+        .insert_auto(
+            CATALOG_COLLECTION,
+            UnifiedEntity::new(
+                EntityId::new(0),
+                EntityKind::TableRow {
+                    table: std::sync::Arc::from(CATALOG_COLLECTION),
+                    row_id: 0,
+                },
+                EntityData::Row(RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(named)),
+                    schema: None,
+                }),
+            ),
+        )
+        .map_err(|err| {
+            RedDBError::Internal(format!(
+                "record the owner of materialized view {name}: {err}"
+            ))
+        })?;
+    Ok(())
+}
+
+/// Once the rows of an owner in `tenant` replaced the previous ones.
+pub(crate) fn forget_other_owners(
+    store: &crate::storage::unified::UnifiedStore,
+    name: &str,
+    tenant: Option<&str>,
+) -> RedDBResult<()> {
+    remove_rows(store, name, |recorded, owned| {
+        !owned || recorded.is_some() && recorded != tenant
+    })
+}
+
+/// What the catalog says about the owner of a materialized view.
+pub(crate) struct ViewOwnership {
+    pub name: String,
+    pub tenant: Option<String>,
+    /// False when nothing was recorded about the owner.
+    pub owned: bool,
+}
+
+/// The ownership of the materialized views among `names`, or of all of them.
+/// The access gate asks on every statement, so the definitions are not decoded.
+pub(crate) fn view_ownership(
+    store: &crate::storage::unified::UnifiedStore,
+    names: Option<&[&str]>,
+) -> RedDBResult<Vec<ViewOwnership>> {
+    let Some(manager) = store
+        .get_collection(CATALOG_COLLECTION)
+        .filter(|manager| manager.count() > 0 && names.is_none_or(|names| !names.is_empty()))
+    else {
+        return Ok(Vec::new());
+    };
+    let schema = manager.column_schema();
+    let mut found = Vec::new();
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            let EntityData::Row(row) = &entity.data else {
+                return true;
+            };
+            let text = |column: &str| match field(row, schema.as_deref(), column) {
+                Some(Value::Text(text)) => Some(text.as_ref()),
+                _ => None,
+            };
+            if let Some(name) =
+                text("name").filter(|name| names.is_none_or(|names| names.contains(name)))
+            {
+                let tenant = text("owner_tenant").map(str::to_string);
+                found.push(ViewOwnership {
+                    name: name.to_string(),
+                    owned: tenant.is_some() || text("owner_kind").is_some(),
+                    tenant,
+                });
+            }
+            true
+        })
+        .map_err(|err| RedDBError::Internal(format!("scan materialized-view owners: {err}")))?;
+    Ok(found)
+}
+
 fn field<'a>(row: &'a RowData, schema: Option<&Vec<String>>, name: &str) -> Option<&'a Value> {
     if row.named.is_some() || row.schema.is_some() {
         return row.get_field(name);
@@ -253,6 +436,10 @@ mod tests {
             source_collections: vec!["t".into(), "u".into()],
             refresh_every_ms: Some(60_000),
             retention_duration_ms: Some(7 * 24 * 3_600_000),
+            owner: Some(MaterializedViewOwner::User(
+                crate::auth::UserId::from_parts(Some("acme"), "ann"),
+                crate::auth::Role::Write,
+            )),
         };
         let entity = d.to_row_entity();
         let back = decode_row(&entity).expect("decode");
@@ -267,6 +454,7 @@ mod tests {
             source_collections: vec![],
             refresh_every_ms: None,
             retention_duration_ms: None,
+            owner: None,
         };
         let entity = d.to_row_entity();
         let back = decode_row(&entity).expect("decode");

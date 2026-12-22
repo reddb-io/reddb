@@ -607,6 +607,7 @@ struct ForwardedContextGuard {
     prev_tenant: Option<String>,
     _read_ctx: ClusterReadContextGuard,
     _masking: crate::runtime::masking::ActiveMaskingGuard,
+    _peer: crate::runtime::execution_context::RequestPeerGuard,
 }
 
 impl ForwardedContextGuard {
@@ -615,6 +616,7 @@ impl ForwardedContextGuard {
         verified_identity: Option<(crate::auth::UserId, crate::auth::Role)>,
         anonymous_request: bool,
         tenant: Option<String>,
+        client_ip: Option<std::net::IpAddr>,
         preference: ClusterReadPreference,
         read_only: bool,
     ) -> Self {
@@ -644,6 +646,7 @@ impl ForwardedContextGuard {
             prev_tenant,
             _read_ctx: read_ctx,
             _masking: masking,
+            _peer: crate::runtime::execution_context::RequestPeerGuard::install(client_ip),
         }
     }
 }
@@ -683,6 +686,7 @@ struct ForwardedIdentitySnapshot {
     anonymous_request: bool,
     read_preference: String,
     max_lag_ms: u64,
+    client_ip: String,
 }
 
 impl ForwardedIdentitySnapshot {
@@ -695,6 +699,7 @@ impl ForwardedIdentitySnapshot {
         req.anonymous_request = self.anonymous_request;
         req.read_preference = self.read_preference.clone();
         req.max_lag_ms = self.max_lag_ms;
+        req.client_ip = self.client_ip.clone();
     }
 }
 
@@ -10148,6 +10153,9 @@ impl LiveClusterCoordinator {
                 } else {
                     snap.principal = proj_user;
                 }
+                if let Some(peer) = crate::runtime::execution_context::current_peer_ip() {
+                    snap.client_ip = peer.to_string();
+                }
             }
             if let Some(tenant) = crate::runtime::execution_context::current_tenant() {
                 snap.tenant = tenant;
@@ -14424,7 +14432,8 @@ impl LiveClusterCoordinator {
         let has_identity_fields = !req.principal.is_empty()
             || !req.role.is_empty()
             || !req.tenant.is_empty()
-            || !req.principal_tenant.is_empty();
+            || !req.principal_tenant.is_empty()
+            || !req.client_ip.is_empty();
         if has_identity_fields && !peer_authenticated {
             return ClusterForwardReply {
                 error: "forwarded client identity requires authenticated supervisor channel (shared secret or mTLS)".into(),
@@ -14467,6 +14476,19 @@ impl LiveClusterCoordinator {
                 None
             };
         let forwarded_tenant = (!req.tenant.is_empty()).then(|| req.tenant.clone());
+        // Older ingress nodes send no address, which leaves it unknown.
+        let client_ip = match req.client_ip.as_str() {
+            "" => None,
+            raw => match raw.parse::<std::net::IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    return ClusterForwardReply {
+                        error: "invalid forwarded client address".into(),
+                        ..Default::default()
+                    };
+                }
+            },
+        };
         let effective_read_only = req.read_only
             || read_pref.uses_mirrors()
             || verified_identity
@@ -14729,6 +14751,7 @@ impl LiveClusterCoordinator {
                 verified_identity.clone(),
                 req.anonymous_request,
                 forwarded_tenant.clone(),
+                client_ip,
                 read_pref,
                 effective_read_only,
             )
@@ -39279,6 +39302,100 @@ mod tests {
                     !read_write.ok,
                     "forwarded Role::Read must never execute writes: {read_write:?}"
                 );
+
+                // 3e2 (B-172). `source_ip` policies on the owner use the address the
+                //     ingress node saw, sent only over the authenticated channel.
+                {
+                    use crate::auth::{policies::Policy, store::PrincipalRef, UserId};
+                    use crate::runtime::execution_context::RequestPeerGuard;
+
+                    for rt in &rts_bg {
+                        let store = rt.auth_store().expect("auth store");
+                        store
+                            .create_user_in_tenant(Some("acme"), "alice", "secret", Role::Read)
+                            .expect("user");
+                        store
+                            .put_policy(
+                                Policy::from_json_str(
+                                    r#"{"id":"b172-net","version":1,"statements":[
+                                    {"effect":"allow","actions":["*"],"resources":["*"]},
+                                    {"effect":"deny","actions":["select"],"resources":["*"],
+                                     "condition":{"source_ip":["203.0.113.0/24"]}}]}"#,
+                                )
+                                .expect("policy"),
+                            )
+                            .expect("install policy");
+                        store
+                            .attach_policy(
+                                PrincipalRef::User(UserId::scoped("acme", "alice")),
+                                "b172-net",
+                            )
+                            .expect("attach policy");
+                    }
+                    let sql = format!(
+                        "SELECT id FROM b118b_secret_orders WHERE id = {remote_acme_id}"
+                    );
+                    set_current_auth_principal(UserId::scoped("acme", "alice"), Role::Read);
+                    set_current_tenant("acme".to_string());
+                    set_anonymous_request(false);
+                    for (peer, allowed) in
+                        [("10.0.0.7", true), ("203.0.113.9", false), ("10.0.0.7", true)]
+                    {
+                        let _peer = RequestPeerGuard::install(Some(peer.parse().unwrap()));
+                        let snap = coords_bg[0].capture_forwarded_identity_snapshot();
+                        assert_eq!(snap.client_ip, peer);
+                        let seen = exec(0, &sql).is_ok_and(|r| r.result.records.len() == 1);
+                        assert_eq!(seen, allowed, "{peer}");
+                    }
+                    let owner = coords_bg
+                        .iter()
+                        .find(|coord| {
+                            let key = value_to_shard_key_bytes_bucketed(
+                                &Value::Integer(remote_acme_id),
+                                None,
+                            );
+                            coord
+                                .catalog
+                                .read()
+                                .route_shard_key(&coll, &key)
+                                .is_some_and(|r| r.owner() == &coord.local_identity)
+                        })
+                        .expect("owner");
+                    let forward = |client_ip: &str, authenticated| {
+                        owner.handle_forward_query_with_auth(
+                            ClusterForwardRequest {
+                                sql: sql.clone(),
+                                collection: "b118b_secret_orders".into(),
+                                principal: "alice".into(),
+                                principal_tenant: "acme".into(),
+                                role: "read".into(),
+                                tenant: "acme".into(),
+                                client_ip: client_ip.into(),
+                                hop: 1,
+                                ..Default::default()
+                            },
+                            authenticated,
+                        )
+                    };
+                    // The owner's own request address must not stand in for the client's.
+                    let _peer = RequestPeerGuard::install(Some("10.0.0.7".parse().unwrap()));
+                    let inside = forward("10.0.0.7", true);
+                    assert!(inside.ok, "{inside:?}");
+                    for (client_ip, authenticated, error) in [
+                        ("203.0.113.9", true, "denied"),
+                        ("", true, "denied"),
+                        ("not-an-address", true, "invalid forwarded client address"),
+                        ("10.0.0.7", false, "authenticated supervisor channel"),
+                    ] {
+                        let reply = forward(client_ip, authenticated);
+                        assert!(
+                            !reply.ok && reply.error.contains(error),
+                            "{client_ip:?} {authenticated}: {reply:?}"
+                        );
+                    }
+                    clear_current_auth_identity();
+                    clear_current_tenant();
+                }
 
                 // 3f. Cluster WITHOUT shared_secret MUST STILL fail closed on ingress for
                 //     authenticated protected-collection queries touching remote ranges (`B-103`).

@@ -1091,8 +1091,10 @@ where
     // dropped unrun still settles the ticket, and recorded only when the
     // engine work itself ends — not when the session future goes away.
     let completion = ticket.as_ref().map(|ticket| ticket.completion());
+    let peer = crate::runtime::execution_context::current_peer_ip();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
         let _completion = completion;
         let _ticket_scope = ticket.as_ref().map(|ticket| ticket.install());
         let _cancellation_scope = cancellation.map(|cancellation| cancellation.install());
@@ -1331,8 +1333,10 @@ where
                                 let moved_stmts = std::mem::take(&mut prepared_stmts);
                                 let watchdog_c = Arc::clone(&fast_watchdog);
                                 let op_ctx_c = base_op_ctx.clone();
+                                let peer = crate::runtime::execution_context::current_peer_ip();
                                 match tokio::task::spawn_blocking(move || {
                                     let _permit = permit;
+                                    let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
                                     let _watchdog =
                                         watchdog_c.arm(runtime_c.execution_queue_timeout());
                                     let _cancellation_scope = cancellation.map(|c| c.install());
@@ -1377,8 +1381,10 @@ where
                             let moved_stmts = std::mem::take(&mut prepared_stmts);
                             let watchdog_c = Arc::clone(&fast_watchdog);
                             let op_ctx_c = base_op_ctx.clone();
+                            let peer = crate::runtime::execution_context::current_peer_ip();
                             match tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
+                                let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
                                 let _watchdog = watchdog_c.arm(runtime_c.execution_queue_timeout());
                                 let resp = execute_with_redwire_session_context(
                                     &op_ctx_c,
@@ -5098,6 +5104,100 @@ mod tests {
         drop(client);
         server.await.unwrap();
         Ok(outcome.kind == MessageKind::AuthOk)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b172_redwire_policies_use_the_connection_address() {
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
+            .expect("row");
+        auth.create_user("alice", "secret", crate::auth::Role::Write)
+            .expect("user");
+        auth.put_policy(
+            crate::auth::policies::Policy::from_json_str(
+                r#"{"id":"net","version":1,"statements":[
+                {"effect":"allow","actions":["*"],"resources":["*"]},
+                {"effect":"deny","actions":["select"],"resources":["table:b172"],
+                 "condition":{"source_ip":["127.0.0.2"]}}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("alice")),
+            "net",
+        )
+        .expect("attach policy");
+        runtime.set_auth_store(Arc::clone(&auth));
+        let token = auth.authenticate("alice", "secret").expect("login").token;
+        let runtime = Arc::new(runtime);
+        for (peer, allowed) in [
+            (Some("127.0.0.1"), true),
+            (Some("127.0.0.2"), false),
+            (None, false),
+            (Some("127.0.0.1"), true),
+        ] {
+            let peer = peer.map(|ip| ip.parse().expect("ip"));
+            let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+            let (rt, store) = (Arc::clone(&runtime), Arc::clone(&auth));
+            let server = tokio::spawn(crate::wire::admission::with_connection_peer(
+                peer,
+                async move {
+                    let _ = handle_session(server_io, rt, Some(store), None).await;
+                },
+            ));
+            client.write_all(&[1u8]).await.unwrap();
+            let hello =
+                reddb_wire::redwire::build_client_hello_frame(1, ["bearer"], 0, None).unwrap();
+            client.write_all(&encode_frame(&hello)).await.unwrap();
+            assert_eq!(
+                read_frame_async(&mut client).await.unwrap().kind,
+                MessageKind::HelloAck
+            );
+            let bearer = reddb_wire::redwire::handshake::build_auth_response_bearer_payload(&token);
+            let bearer = reddb_wire::redwire::build_auth_response_frame(2, bearer).unwrap();
+            client.write_all(&encode_frame(&bearer)).await.unwrap();
+            assert_eq!(
+                read_frame_async(&mut client).await.unwrap().kind,
+                MessageKind::AuthOk
+            );
+
+            // `Query` and `QueryBinary` start in the single-task loop, `Get`
+            // moves the session to the split loop, where `Query` runs again.
+            let sql = b"SELECT note FROM b172".to_vec();
+            let get = br#"{"collection":"b172","id":"1"}"#.to_vec();
+            for (cid, kind, payload) in [
+                (3, MessageKind::Query, sql.clone()),
+                (4, MessageKind::QueryBinary, sql.clone()),
+                (5, MessageKind::Get, get),
+                (6, MessageKind::Query, sql),
+            ] {
+                let frame = Frame::new(kind, cid, payload);
+                client.write_all(&encode_frame(&frame)).await.unwrap();
+                let reply = read_frame_async(&mut client).await.unwrap();
+                let body = String::from_utf8_lossy(&reply.payload);
+                if kind == MessageKind::Get {
+                    assert!(allowed || !body.contains("canary"), "{peer:?} {body}");
+                } else {
+                    let accepted = reply.kind != MessageKind::Error;
+                    assert_eq!(accepted, allowed, "{peer:?} {kind:?}: {body}");
+                    if kind == MessageKind::QueryBinary {
+                        assert_eq!(body.contains("canary"), allowed, "{peer:?}: {body}");
+                    }
+                }
+            }
+            drop(client);
+            server.await.unwrap();
+        }
     }
 
     /// Reviewer finding on #3270: RedWire SCRAM had no throttle at all.

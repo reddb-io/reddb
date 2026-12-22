@@ -67,14 +67,14 @@ impl RedDBRuntime {
 
     /// Index maintenance alters the collection. Without a name it covers every
     /// collection, so the caller needs the privilege on all of them.
-    /// `red.config` exists in every database and nobody holds DDL privileges
-    /// on it through a policy, so it does not decide that case.
+    /// The system collections exist in every database and nobody may alter
+    /// them, so they do not decide that case.
     pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
         let collections = match collection {
             Some(collection) => vec![collection.to_string()],
             None => {
                 let mut collections = self.db().collections();
-                collections.retain(|name| !crate::runtime::impl_kv::is_red_config_name(name));
+                collections.retain(|name| !crate::runtime::is_system_schema_name(name));
                 collections
             }
         };

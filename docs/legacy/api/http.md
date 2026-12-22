@@ -146,6 +146,14 @@ The engine's result cache defaults to a 30-second TTL and 1,000 entries, configu
 
 ## Catalog
 
+While authentication is enabled, `/collections`, `/catalog*`, `/indexes`,
+`/manifest`, `/roots`, `/changes`, `/graph/projections` and `/graph/jobs` list
+only the collections the caller may read, and their totals cover that part.
+`GET /physical/*` needs an administrator outside any tenant and answers 403 to
+everyone else. `/health` and `/ready*` keep their status codes for every caller,
+but only such an administrator sees collection, index, projection and job names.
+The gRPC calls and the MCP collection list follow the same rules.
+
 | Method | Path | Description |
 |:-------|:-----|:------------|
 | `GET` | `/catalog` | Full catalog snapshot with readiness |

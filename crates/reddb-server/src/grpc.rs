@@ -915,6 +915,87 @@ mod grpc_query_value_tests {
         assert!(!reply.result_json.contains("Bob"), "{}", reply.result_json);
     }
 
+    /// Linux and Windows answer on all of 127.0.0.0/8, so a client can pick
+    /// its source address.
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b172_grpc_policies_use_the_socket_address() {
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
+            .expect("row");
+        auth.create_user("alice", "secret", crate::auth::Role::Write)
+            .expect("user");
+        auth.put_policy(
+            crate::auth::policies::Policy::from_json_str(
+                r#"{"id":"net","version":1,"statements":[
+                {"effect":"allow","actions":["*"],"resources":["*"]},
+                {"effect":"deny","actions":["select"],"resources":["table:b172","command:*"],
+                 "condition":{"source_ip":["127.0.0.2"]}}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("alice")),
+            "net",
+        )
+        .expect("attach policy");
+        runtime.set_auth_store(Arc::clone(&auth));
+        let token = auth.authenticate("alice", "secret").expect("login").token;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let server = RedDBGrpcServer::with_options(
+            runtime,
+            GrpcServerOptions {
+                bind_addr: addr.to_string(),
+                tls: None,
+            },
+            auth,
+        );
+        let server = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        for (peer, allowed) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", false),
+            ("127.0.0.1", true),
+        ] {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .expect("endpoint")
+                .local_address(Some(peer.parse().expect("ip")))
+                .connect()
+                .await
+                .expect("connect");
+            let mut client = proto::red_db_client::RedDbClient::new(channel);
+            let authorized = |message| {
+                let mut request = Request::new(message);
+                let bearer = format!("Bearer {token}").parse().expect("metadata");
+                request.metadata_mut().insert("authorization", bearer);
+                let forged = "127.0.0.1".parse().expect("metadata");
+                request.metadata_mut().insert("x-forwarded-for", forged);
+                request
+            };
+            let query = client
+                .query(authorized(QueryRequest {
+                    query: "SELECT note FROM b172".to_string(),
+                    ..Default::default()
+                }))
+                .await;
+            let seen = query.is_ok_and(|reply| reply.into_inner().result_json.contains("canary"));
+            assert_eq!(seen, allowed, "{peer}");
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn grpc_typed_create_row_preserves_types_and_uses_contract_defaults() {
         let runtime =
