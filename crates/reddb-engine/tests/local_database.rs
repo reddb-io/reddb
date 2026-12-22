@@ -438,9 +438,25 @@ fn wal_transaction_never_recovers_a_partial_commit() {
     stage(&mut database);
     operations.borrow_mut().clear();
     run(&mut database, "COMMIT");
-    let count = operations.borrow().len();
-    assert!(count > 0);
-    for fail_at in 1..=count {
+    // This transaction fits in one V3 frame and one durability barrier.
+    assert!(matches!(
+        operations.borrow().as_slice(),
+        [pager::Operation::Write(..), pager::Operation::Sync]
+    ));
+    let old = vec![
+        vec![Value::Integer(1), Value::Integer(10)],
+        vec![Value::Integer(2), Value::Integer(10)],
+    ];
+    let new = vec![
+        vec![Value::Integer(1), Value::Integer(42)],
+        vec![Value::Integer(3), Value::Integer(77)],
+    ];
+    let recover = |bytes| {
+        let mut recovered = Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb")
+            .expect("recover complete WAL");
+        rows(&mut recovered, "SELECT id, total FROM people ORDER BY id")
+    };
+    for fail_at in 1..=operations.borrow().len() {
         let mut file = pager::MemoryFile::from_bytes(baseline.clone());
         file.fail_at = Some(fail_at);
         let mut database =
@@ -449,22 +465,23 @@ fn wal_transaction_never_recovers_a_partial_commit() {
         assert!(database.query("COMMIT", 2000).is_err());
         assert!(database.query("SELECT * FROM people", 2000).is_err());
         let file = database.into_inner();
-        for bytes in [file.bytes.into_inner(), file.durable.into_inner()] {
-            let mut recovered = Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb")
-                .expect("recover interrupted WAL");
-            let rows = rows(&mut recovered, "SELECT id, total FROM people ORDER BY id");
-            let old = vec![
-                vec![Value::Integer(1), Value::Integer(10)],
-                vec![Value::Integer(2), Value::Integer(10)],
-            ];
-            let new = vec![
-                vec![Value::Integer(1), Value::Integer(42)],
-                vec![Value::Integer(3), Value::Integer(77)],
-            ];
-            assert!(
-                rows == old || rows == new,
-                "partial transaction after failure {fail_at}: {rows:?}"
-            );
+        assert_eq!(
+            file.operations.borrow().as_slice(),
+            &operations.borrow()[..fail_at]
+        );
+        assert_eq!(recover(file.durable.into_inner()), old);
+        let bytes = file.bytes.into_inner();
+        if fail_at == 1 {
+            // MemoryFile wrote half a frame. The portable reader must reject
+            // its bad checksum rather than silently discard a possible commit.
+            assert_ne!(bytes, baseline);
+            assert!(matches!(
+                Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb"),
+                Err(err) if err.to_string().contains("wal zone of sql.rdb failed validation")
+            ));
+        } else {
+            // The whole frame reached memory before the failed sync.
+            assert_eq!(recover(bytes), new);
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Owned native-artifact publication, also executed in browser WASM.
-use crate::pager::MemoryFile;
+use crate::pager::{MemoryFile, Operation};
 use reddb_engine::storage::{
     entity::{EntityId, UnifiedEntity},
     manager::ManagerConfig,
@@ -210,9 +210,11 @@ fn publication_failure_boundaries() {
     successful
         .publish_actions(&[row(1, 10), row(2, 20)])
         .expect("count publication barriers");
-    let count = operations.borrow().len();
-    assert!(count >= 4, "WAL and root write/sync barriers");
-    for fail_at in 1..=count {
+    assert!(matches!(
+        operations.borrow().as_slice(),
+        [Operation::Write(..), Operation::Sync]
+    ));
+    for fail_at in 1..=operations.borrow().len() {
         let mut file = MemoryFile::from_bytes(baseline.clone());
         file.fail_at = Some(fail_at);
         let mut interrupted = open(file);
@@ -227,14 +229,24 @@ fn publication_failure_boundaries() {
         assert!(interrupted.checkpoint().is_err());
         assert!(interrupted.publish_actions(&[row(1, 30)]).is_err());
         let file = interrupted.into_inner();
-        for image in [file.durable.into_inner(), file.bytes.into_inner()] {
-            let reopened = open(MemoryFile::from_bytes(image));
-            let actual = values(&reopened);
-            assert!(
-                actual == [Value::Integer(1), Value::Integer(2)]
-                    || actual == [Value::Integer(10), Value::Integer(20)],
-                "no partial batch after barrier {fail_at}: {actual:?}"
-            );
+        assert_eq!(
+            file.operations.borrow().as_slice(),
+            &operations.borrow()[..fail_at]
+        );
+        let durable = open(MemoryFile::from_bytes(file.durable.into_inner()));
+        assert_eq!(values(&durable), [Value::Integer(1), Value::Integer(2)]);
+        let image = file.bytes.into_inner();
+        if fail_at == 1 {
+            // A torn V3 transaction has a recognizable header but an invalid checksum.
+            assert_ne!(image, baseline);
+            assert!(matches!(
+                EmbeddedResidentStore::open(MemoryFile::from_bytes(image), "resident.rdb",
+                    ManagerConfig::default(), true, 1000),
+                Err(err) if err.to_string().contains("wal zone of resident.rdb failed validation")
+            ));
+        } else {
+            let written = open(MemoryFile::from_bytes(image));
+            assert_eq!(values(&written), [Value::Integer(10), Value::Integer(20)]);
         }
     }
 }
@@ -318,6 +330,15 @@ fn owned_restart_fixture() {
     assert!(
         crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut file), 1).is_err()
     );
+    assert!(matches!(
+        file.operations.borrow().as_slice(),
+        [Operation::Write(..), Operation::Sync]
+    ));
+    // The failed sync left the durable checkpoint intact. The complete
+    // in-memory frame below models OPFS throwing after the flush succeeded.
+    let mut durable = MemoryFile::from_bytes(file.durable.into_inner());
+    crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut durable), 3)
+        .expect("pre-flush crash retains every original collection");
     let mut recovered = MemoryFile::from_bytes(file.bytes.into_inner());
     crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut recovered), 2)
         .expect("resume shared fixture");
