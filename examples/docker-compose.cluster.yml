@@ -4,6 +4,10 @@
 #
 #   export REDDB_SUPERVISOR_SHARED_SECRET="$(openssl rand -hex 32)"
 #   docker compose -f examples/docker-compose.cluster.yml up --build
+#
+# WARNING: development only. Cluster members cannot use auth yet, so anyone who
+# can reach a port has full access. Keep the published ports on 127.0.0.1 and
+# run this only on a trusted machine.
 
 x-reddb-cluster-env: &reddb-cluster-env
   RUST_LOG: info
@@ -36,9 +40,9 @@ services:
     container_name: reddb-cluster-0
     hostname: cluster-0
     ports:
-      - "5100:5050"
-      - "55150:55055"
-      - "5020:5000"
+      - "127.0.0.1:5100:5050"
+      - "127.0.0.1:55150:55055"
+      - "127.0.0.1:5020:5000"
     volumes:
       - cluster-0-data:/data
       - ./container-config.json:/etc/reddb/config.json:ro
@@ -64,9 +68,9 @@ services:
     container_name: reddb-cluster-1
     hostname: cluster-1
     ports:
-      - "5101:5050"
-      - "55151:55055"
-      - "5021:5000"
+      - "127.0.0.1:5101:5050"
+      - "127.0.0.1:55151:55055"
+      - "127.0.0.1:5021:5000"
     volumes:
       - cluster-1-data:/data
       - ./container-config.json:/etc/reddb/config.json:ro
@@ -95,9 +99,9 @@ services:
     container_name: reddb-cluster-2
     hostname: cluster-2
     ports:
-      - "5102:5050"
-      - "55152:55055"
-      - "5022:5000"
+      - "127.0.0.1:5102:5050"
+      - "127.0.0.1:55152:55055"
+      - "127.0.0.1:5022:5000"
     volumes:
       - cluster-2-data:/data
       - ./container-config.json:/etc/reddb/config.json:ro

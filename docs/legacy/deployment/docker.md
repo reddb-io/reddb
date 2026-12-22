@@ -312,6 +312,10 @@ docker compose -f examples/docker-compose.replica.yml up --build
 docker compose -f examples/docker-compose.cluster.yml up --build
 ```
 
+The cluster file is for development only. Cluster members cannot use auth yet, so
+it accepts anonymous clients with full access and publishes its ports on
+`127.0.0.1` only.
+
 ### With Auth Vault
 
 ```yaml
