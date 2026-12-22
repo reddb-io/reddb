@@ -251,7 +251,12 @@ impl GraphStore {
         let page = pages.get(location.page_id as usize)?;
 
         let (_, value) = page.read_cell(location.slot as usize).ok()?;
-        StoredNode::decode(&value, location.page_id, location.slot)
+        StoredNode::decode_with_registry(
+            &value,
+            location.page_id,
+            location.slot,
+            Some(&self.registry),
+        )
     }
 
     /// Get all outgoing edges from a node `(edge_label, target, weight)`.
@@ -425,8 +430,7 @@ impl GraphStore {
     /// Deserialize from bytes. Dual-path: a v1 file (no embedded registry,
     /// 1-byte enum discriminants) is read with [`StoredNode::decode_v1`]
     /// against a freshly-seeded legacy registry. A v2 file restores the
-    /// registry from its embedded blob and decodes records via
-    /// [`StoredNode::decode`].
+    /// embedded registry before rebuilding the node indexes.
     pub fn deserialize(data: &[u8]) -> Result<Self, GraphStoreError> {
         let frame = reddb_file::decode_graph_store_frame(data, PAGE_SIZE)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))?;
@@ -535,7 +539,7 @@ impl GraphStore {
     fn rebuild_indexes(&self, version: u32) -> Result<(), GraphStoreError> {
         let decode_node = |bytes: &[u8], page_idx: u32, slot: u16| match version {
             1 => StoredNode::decode_v1(bytes, page_idx, slot),
-            _ => StoredNode::decode(bytes, page_idx, slot),
+            _ => StoredNode::decode_with_registry(bytes, page_idx, slot, Some(&self.registry)),
         };
         let decode_edge = |bytes: &[u8], page_idx: u32, slot: u16| match version {
             1 => StoredEdge::decode_v1(bytes, page_idx, slot),
