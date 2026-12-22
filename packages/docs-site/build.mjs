@@ -315,6 +315,7 @@ await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browse
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
+const syntax = []
 const assets = ['docs.css', 'appearance.css', 'workspace.js', 'search.js', 'webmcp.js',
   'search-headings.json', ...Object.keys(designSystemAssets).map(file => 'vendor/design-system/' + file)]
 for (const [source, prefix] of [
@@ -326,10 +327,15 @@ for (const [source, prefix] of [
     if (!entry.isFile() || entry.name.startsWith('flight-sample.rdb-')) continue
     const parts = relative(source, resolve(entry.parentPath, entry.name)).split(sep)
     // The Pages artifact excludes hidden files and directories.
-    if (parts.every(part => !part.startsWith('.'))) assets.push(prefix + parts.join('/'))
+    if (parts.some(part => part.startsWith('.'))) continue
+    const file = prefix + parts.join('/')
+    if (file.startsWith('browser/assets/syntax/')) syntax.push(file)
+    else assets.push(file)
   }
 }
-const sharedRevision = createHash('sha256').update(template)
+const syntaxWorker = await readFile(resolve(repo, 'packages/browser-example/src/syntax-worker.js'), 'utf8')
+syntax.sort()
+const sharedRevision = createHash('sha256').update(template).update(syntaxWorker).update(JSON.stringify(syntax))
 for (const file of assets.sort()) sharedRevision.update(file).update(await readFile(resolve(output, file)))
 const restWorker = await readFile(resolve(repo, 'packages/browser-example/src/rest-worker.js'), 'utf8')
 for (const scope of [lab, 'algorithms/', 'lab/rest/']) {
@@ -340,7 +346,8 @@ for (const scope of [lab, 'algorithms/', 'lab/rest/']) {
   const revision = sharedRevision.copy().update(localApi)
   const pageFiles = [scope + 'index.html', entry]
   for (const file of pageFiles) revision.update(file).update(await readFile(resolve(output, file)))
-  await writeFile(resolve(output, scope, worker), localApi + '\n' + template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+  const onDemand = syntaxWorker.replace('__SYNTAX_FILES__', JSON.stringify(syntax.map(file => root + file)))
+  await writeFile(resolve(output, scope, worker), localApi + '\n' + onDemand + '\n' + template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
     .replace('__FARE_ASSETS__', JSON.stringify([...pageFiles, ...assets].map(file => root + file)))
     .replace('__SERVE_FARES__', JSON.stringify(scope === lab)))
 }

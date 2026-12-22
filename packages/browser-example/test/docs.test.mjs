@@ -1320,12 +1320,15 @@ test('reading the docs and previewing setup do not install the labs or download 
 })
 
 test('offline installers leave the airport sample for explicit database setup', async () => {
-  for (const path of ['browser/service-worker.js', 'algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js']) {
+  for (const path of ['browser/service-worker.js', 'algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js', 'lab/rest/fare-api-worker.js']) {
     const response = await fetch(new URL(path, url))
     assert.ok(response.ok, path)
     const script = await response.text()
     assert.ok(!script.includes('flight-sample.rdb'), path)
     if (path === 'browser/service-worker.js') assert.ok(!script.includes('flight-directory-'), path)
+    const install = script.split('\n').find(line => line.startsWith('const assets = '))
+    assert.ok(install && !install.includes('/assets/syntax/'), path)
+    assert.match(script, /const syntaxFiles = .*\/assets\/syntax\/javascript-/, path)
   }
 })
 
@@ -1939,6 +1942,10 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     page.on('request', request => {
       if (/flight-sample\.rdb|flight-directory-/.test(request.url())) downloads.push(request.url())
     })
+    const syntax = []
+    page.on('request', request => {
+      if (request.url().includes('/assets/syntax/')) syntax.push(request.url().split('/').pop())
+    })
     await page.goto(url + 'lab/rest/')
     const publish = page.getByRole('button', { name: 'Publish locally' })
     const response = page.locator('[data-rest-response]')
@@ -1950,7 +1957,10 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     await request.click()
     assert.equal(await request.getAttribute('aria-expanded'), 'false')
     await request.click()
-    await page.locator('[data-callout] pre code').filter({ hasText: 'fetch(' }).waitFor()
+    const snippet = page.locator('[data-callout] pre code').filter({ hasText: 'fetch(' })
+    await snippet.locator('[data-code-token=string]').first().waitFor()
+    assert.equal(syntax.filter(file => file.startsWith('javascript-')).length, 1)
+    assert.ok(syntax.every(file => /^(javascript|code-engine-grammar)-/.test(file)), syntax.join(', '))
     assert.deepEqual(downloads, [])
     const call = (method, path, body) => page.evaluate(async ({ method, path, body }) => {
       const reply = await fetch('/rest/v1/' + path, { method, body, headers: { 'Content-Type': 'application/json' } })
@@ -1972,6 +1982,7 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     assert.equal((await call('GET', 'notes')).status, 404)
     await publish.click()
     await response.filter({ hasText: 'Hello' }).waitFor()
+    await snippet.locator('[data-code-token=string]').first().waitFor()
     assert.equal((await call('PATCH', 'notes/1', '{"id":2}')).status, 422)
     assert.ok([200, 204].includes((await call('PATCH', 'notes/1', '{"body":"offline"}')).status))
     assert.deepEqual(JSON.parse((await call('GET', 'notes?body=eq.offline')).text), [{ id: 1, body: 'offline' }])

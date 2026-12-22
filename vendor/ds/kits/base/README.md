@@ -317,20 +317,22 @@ already has its colours, and code above 50,000 characters stays plain.
   `<CodeBlock language="Policy" grammar={codeGrammar("sql")} … />`.
 - `grammar={false}` keeps the code plain.
 
-SQL and JSON are built into CodeBlock and cost about 2 KB (gzip). The other
-languages are one chunk of about 23 KB that the browser downloads only when it
-has to colour one itself:
+CodeBlock and CodeField include SQL and JSON. `rql`, `redql` and `sql`
+select the same grammar. A browser using source or compiled delivery downloads
+the shared highlighter and the requested language only when it needs them.
+Blocks and fields on the page share the download, even across aliases such as
+`js` and `javascript`.
 
-- A block the server rendered keeps its colours, and the page downloads nothing
-  for it until its code changes.
-- A block that first appears in the browser shows plain text, then its colours
-  when the chunk arrives.
-- A block with a `query` or `highlight` asks for the chunk ahead, so its colours
-  stay when the matches change.
+- A block coloured on the server keeps its colours without a request until its
+  source changes. A searchable block loads its grammar to update matches.
+- An editable field requests its language on mount. The native input remains
+  usable while colours arrive. A supplied grammar takes precedence.
+- For offline use, include the shared highlighter and the grammars needed by
+  interactive examples in the page's cache.
 
-CodeField and ProseHtml carry every language from the start, about 25 KB. So does
-the `bundle` distribution, which is a single file. A page that only renders these
-components on the server ships none of it.
+ProseHtml, direct calls to `codeGrammar` or `resolveCodeGrammar`, and the
+single-file `bundle` format still include every language. Server-only rendering
+sends no highlighting scripts to the browser.
 
 In development the Kit warns once in the console when a `language` is unknown,
 when the DS stylesheet or the Theme a region names is not loaded, and when
