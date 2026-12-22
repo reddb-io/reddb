@@ -3066,20 +3066,31 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(name) else {
             return Ok(0);
         };
-        let entities = manager.query_all(|_| true);
-        if entities.is_empty() {
-            return Ok(0);
-        }
-
-        for entity in &entities {
+        let mut ids = Vec::new();
+        let mut remove_from_indexes = |entity: &crate::storage::UnifiedEntity| {
             let fields = entity_index_fields(&entity.data);
             self.inner
                 .index_store
                 .index_entity_delete(name, entity.id, &fields)
                 .map_err(RedDBError::Internal)?;
+            ids.push(entity.id);
+            Ok::<_, RedDBError>(())
+        };
+        // A checkpoint moves rows to disk, where `query_all` doesn't look.
+        // Read those one at a time: the collection may not fit in memory.
+        if let Some(rows) = manager.try_paged_physical_cursor()? {
+            for row in rows {
+                remove_from_indexes(&row?.0)?;
+            }
+        } else {
+            for entity in manager.query_all(|_| true) {
+                remove_from_indexes(&entity)?;
+            }
+        }
+        if ids.is_empty() {
+            return Ok(0);
         }
 
-        let ids = entities.iter().map(|entity| entity.id).collect::<Vec<_>>();
         let deleted_ids = store
             .delete_batch(name, &ids)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -4195,6 +4206,215 @@ mod tests {
             .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'again')")
             .expect_err("a duplicate of a row on disk");
         assert!(error.to_string().contains("idx_clean_id"), "{error}");
+    }
+
+    struct TruncateCase {
+        name: &'static str,
+        fill: &'static [&'static str],
+        /// Inserted after the checkpoint, so it is the only row in memory.
+        in_memory: &'static str,
+        truncate: &'static str,
+        /// Inserted after `TRUNCATE`, with a key that was used before.
+        again: &'static str,
+        /// Each finds at least one row before `TRUNCATE`, none after it and
+        /// one after `again`.
+        reads: &'static [(&'static str, &'static str)],
+    }
+
+    const TRUNCATE_CASES: &[TruncateCase] = &[
+        TruncateCase {
+            name: "notes",
+            fill: &[
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, score INTEGER)",
+                "CREATE INDEX notes_body ON notes (body) USING HASH",
+                "CREATE INDEX notes_score ON notes (score) USING BTREE",
+                "INSERT INTO notes (id, body, score) VALUES (1, 'alpha', 10), (2, 'beta', 20)",
+                "UPDATE notes SET score = 25 WHERE id = 2",
+            ],
+            in_memory: "INSERT INTO notes (id, body, score) VALUES (3, 'gamma', 30)",
+            truncate: "TRUNCATE TABLE notes",
+            again: "INSERT INTO notes (id, body, score) VALUES (1, 'alpha', 11)",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM notes", "total"),
+                ("SELECT id FROM notes WHERE id = 1", "id"),
+                ("SELECT id FROM notes WHERE body = 'alpha'", "id"),
+                ("SELECT id FROM notes WHERE score > 5", "id"),
+            ],
+        },
+        TruncateCase {
+            name: "logs",
+            fill: &[
+                "CREATE DOCUMENT logs",
+                "CREATE INDEX logs_level ON logs (level) USING HASH",
+                r#"INSERT INTO logs DOCUMENT VALUES ({"level":"info","n":1})"#,
+                r#"INSERT INTO logs DOCUMENT VALUES ({"level":"warn","n":2})"#,
+            ],
+            in_memory: r#"INSERT INTO logs DOCUMENT VALUES ({"level":"info","n":3})"#,
+            truncate: "TRUNCATE DOCUMENT logs",
+            again: r#"INSERT INTO logs DOCUMENT VALUES ({"level":"info","n":4})"#,
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM logs", "total"),
+                ("SELECT n FROM logs WHERE level = 'info'", "n"),
+            ],
+        },
+        TruncateCase {
+            name: "settings",
+            fill: &[
+                "CREATE KV settings",
+                "KV PUT settings.color = 'red'",
+                "KV PUT settings.size = 'big'",
+            ],
+            in_memory: "KV PUT settings.shape = 'round'",
+            truncate: "TRUNCATE KV settings",
+            again: "KV PUT settings.color = 'blue'",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM settings", "total"),
+                ("KV GET settings.color", "value"),
+            ],
+        },
+        TruncateCase {
+            name: "people",
+            fill: &[
+                "CREATE GRAPH people",
+                "INSERT INTO people NODE (label, name) VALUES ('person', 'ana')",
+                "INSERT INTO people NODE (label, name) VALUES ('person', 'bia')",
+            ],
+            in_memory: "INSERT INTO people NODE (label, name) VALUES ('person', 'caio')",
+            truncate: "TRUNCATE GRAPH people",
+            again: "INSERT INTO people NODE (label, name) VALUES ('person', 'ana')",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM people", "total"),
+                ("SELECT name FROM people WHERE name = 'ana'", "name"),
+            ],
+        },
+        TruncateCase {
+            name: "faces",
+            fill: &[
+                "CREATE VECTOR faces DIM 3 METRIC cosine",
+                "INSERT INTO faces VECTOR (embedding, content) VALUES ([1.0, 0.0, 0.0], 'one')",
+                "INSERT INTO faces VECTOR (embedding, content) VALUES ([0.0, 1.0, 0.0], 'two')",
+            ],
+            in_memory:
+                "INSERT INTO faces VECTOR (embedding, content) VALUES ([0.0, 0.0, 1.0], 'three')",
+            truncate: "TRUNCATE VECTOR faces",
+            again: "INSERT INTO faces VECTOR (embedding, content) VALUES ([1.0, 0.0, 0.0], 'four')",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM faces", "total"),
+                (
+                    "VECTOR SEARCH faces SIMILAR TO [1.0, 0.0, 0.0] LIMIT 5",
+                    "content",
+                ),
+                (
+                    "VECTOR SEARCH faces SIMILAR TO [1.0, 0.0, 0.0] MODE EXACT LIMIT 5",
+                    "content",
+                ),
+            ],
+        },
+        TruncateCase {
+            name: "cpu",
+            fill: &[
+                "CREATE TIMESERIES cpu RETENTION 9000 d",
+                "INSERT INTO cpu (timestamp, metric, value) \
+                 VALUES (1790000000000000000, 'load', 1), (1790000001000000000, 'load', 2)",
+            ],
+            in_memory: "INSERT INTO cpu (timestamp, metric, value) \
+                        VALUES (1790000002000000000, 'load', 3)",
+            truncate: "TRUNCATE TIMESERIES cpu",
+            again: "INSERT INTO cpu (timestamp, metric, value) \
+                    VALUES (1790000000000000000, 'load', 4)",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM cpu", "total"),
+                ("SELECT value FROM cpu WHERE metric = 'load'", "value"),
+            ],
+        },
+    ];
+
+    /// Rows with a value in `column`, or the number that a `COUNT` gave.
+    fn rows_found(runtime: &RedDBRuntime, sql: &str, column: &str) -> i64 {
+        let found = runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let mut values = found
+            .result
+            .records
+            .iter()
+            .filter_map(|record| record.get(column))
+            .filter(|value| !matches!(value, Value::Null));
+        if column == "total" {
+            return values.next().and_then(Value::as_integer).expect("a count");
+        }
+        i64::try_from(values.count()).expect("few rows")
+    }
+
+    /// `TRUNCATE` looked for rows in memory only. It kept the ones that a
+    /// checkpoint had moved to disk and still reported success.
+    #[test]
+    fn b320_truncate_removes_rows_on_disk_and_in_memory() {
+        for case in TRUNCATE_CASES {
+            for restart_first in [false, true] {
+                let directory = tempfile::tempdir().expect("fixture");
+                let open = || {
+                    RedDBRuntime::with_options(
+                        RedDBOptions::persistent(directory.path().join("truncate.rdb"))
+                            .with_memory_budget(64 * 1024 * 1024)
+                            .with_bounded_disk_residency(true),
+                    )
+                    .expect("runtime")
+                };
+                let run = |runtime: &RedDBRuntime, sql: &str| {
+                    runtime
+                        .execute_query(sql)
+                        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                };
+                let all_find = |runtime: &RedDBRuntime, expected: i64, when: &str| {
+                    for (sql, column) in case.reads {
+                        assert_eq!(
+                            rows_found(runtime, sql, column),
+                            expected,
+                            "{when}, restart first: {restart_first}: {sql}"
+                        );
+                    }
+                };
+
+                let mut runtime = open();
+                for sql in case.fill {
+                    run(&runtime, sql);
+                }
+                runtime.checkpoint().expect("checkpoint");
+                if restart_first {
+                    drop(runtime);
+                    runtime = open();
+                }
+                let rows = runtime
+                    .db()
+                    .store()
+                    .get_collection(case.name)
+                    .expect("collection");
+                assert!(rows.has_backing(), "{} must be on disk", case.name);
+                assert!(
+                    rows.query_all(|_| true).is_empty(),
+                    "{} must have no row in memory",
+                    case.name
+                );
+                drop(rows);
+                run(&runtime, case.in_memory);
+                for (sql, column) in case.reads {
+                    assert!(rows_found(&runtime, sql, column) > 0, "before: {sql}");
+                }
+
+                run(&runtime, case.truncate);
+                all_find(&runtime, 0, "after TRUNCATE");
+                drop(runtime);
+                let runtime = open();
+                all_find(&runtime, 0, "after TRUNCATE and a restart");
+
+                run(&runtime, case.again);
+                all_find(&runtime, 1, "after a new row");
+                runtime.checkpoint().expect("checkpoint the new row");
+                drop(runtime);
+                all_find(&open(), 1, "after a new row, a checkpoint and a restart");
+            }
+        }
     }
 
     fn make_allow_policy(id: &str, action: &str, collection: &str) -> Policy {
