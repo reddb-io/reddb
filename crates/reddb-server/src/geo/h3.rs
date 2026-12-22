@@ -110,15 +110,15 @@ pub fn grid_disk(cell: u64, k: u32) -> Vec<u64> {
 /// [`radius_cover_ring`] to size the covering kRing for a radius search
 /// (`k ≈ radius_km / edge_km`).
 ///
-/// Why an average is safe here: one grid step moves between hexagon centres
-/// by the short diagonal, `√3 · edge ≈ 1.73 · edge`, so a cell at grid
-/// distance `k` sits at least `k · √3 · edge` away and its nearest point at
-/// least `edge · (√3·k − 1)`. Dividing the radius by a plain `edge` therefore
-/// over-estimates `k` by roughly 1.73×, and that margin is what absorbs the
-/// gap between this average and the smallest real cell at the resolution —
-/// H3 cell size varies within a resolution, so the average alone would not
-/// justify the bound. The margin is what keeps the cover a safe superset
-/// (PRD #1574 slice 3).
+/// Why an average is safe there: centres `n` grid steps apart are at least
+/// `1.5 · n` edges apart, and each cell reaches one edge from its centre, so
+/// cells outside ring `k` start at least `1.5 · (k + 1) − 2` edges away. The
+/// ring is one more than the radius in edges, which leaves room for local
+/// edges down to two thirds of the average; the shortest ones, next to the
+/// pentagons, are about 0.7 (PRD #1574 slice 3).
+///
+/// A plain `k · edge` is *not* a safe distance: outside ring 1 the nearest
+/// point is one local edge away, which is often shorter than the average.
 pub fn edge_length_km(res: u8) -> f64 {
     clamp_resolution(res).edge_length_km()
 }
@@ -275,6 +275,46 @@ mod tests {
                     f64::from(k) * edge >= radius_km,
                     "ring {k} at res {res} must reach {radius_km} km (edge {edge})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn radius_cover_ring_holds_every_point_of_the_disk() {
+        // Cell size varies within a resolution and is smallest next to the
+        // pentagons, so check real points instead of the average edge. The
+        // centres sit on cell corners, where the cover has the least room.
+        let mut centers = vec![(PARIS_LAT, PARIS_LON), (-34.60943, -58.38186)];
+        for pentagon in CellIndex::base_cells()
+            .filter(|base| base.is_pentagon())
+            .filter_map(|base| base.center_child(Resolution::Nine))
+        {
+            for cell in pentagon.grid_disk::<Vec<CellIndex>>(3) {
+                centers.extend(cell.boundary().iter().map(|v| (v.lat(), v.lng())));
+            }
+        }
+        assert!(
+            centers.len() > 1_000,
+            "expected corners around 12 pentagons"
+        );
+
+        let res = 9;
+        for (lat, lon) in centers {
+            let center = lat_lng_to_cell(lat, lon, res);
+            for edges in [0.95, 1.95, 3.95] {
+                let radius_km = edges * edge_length_km(res);
+                let ring = radius_cover_ring(radius_km, res).expect("small radius");
+                let cover = grid_disk(center, ring);
+                for bearing in 0..24 {
+                    let angle = f64::from(bearing) * std::f64::consts::TAU / 24.0;
+                    let degrees = radius_km * 0.999 / 111.2;
+                    let point_lat = lat + degrees * angle.cos();
+                    let point_lon = lon + degrees * angle.sin() / lat.to_radians().cos();
+                    assert!(
+                        cover.contains(&lat_lng_to_cell(point_lat, point_lon, res)),
+                        "ring {ring} around ({lat}, {lon}) misses ({point_lat}, {point_lon})"
+                    );
+                }
             }
         }
     }

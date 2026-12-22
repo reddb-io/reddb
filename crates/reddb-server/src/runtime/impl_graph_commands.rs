@@ -922,9 +922,7 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                partial_top_k(&mut hits, *limit, |a, b| {
-                    a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                partial_top_k(&mut hits, *limit, compare_spatial_hits);
 
                 let mut result =
                     UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
@@ -995,7 +993,7 @@ impl RedDBRuntime {
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
                 let mut geo_values_seen = 0usize;
-                for entity in &entities {
+                for entity in entities_by_id(&entities) {
                     if count >= *limit {
                         break;
                     }
@@ -1061,7 +1059,7 @@ impl RedDBRuntime {
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
-                for entity in &entities {
+                for entity in entities_by_id(&entities) {
                     if count >= *limit {
                         break;
                     }
@@ -1125,9 +1123,7 @@ impl RedDBRuntime {
                         hits.push((entity.id.raw(), dist));
                     }
                 }
-                partial_top_k(&mut hits, *k, |a, b| {
-                    a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                partial_top_k(&mut hits, *k, compare_spatial_hits);
 
                 let mut result =
                     UnifiedResult::with_columns(vec!["entity_id".into(), "distance_km".into()]);
@@ -1158,6 +1154,29 @@ impl RedDBRuntime {
             }
         }
     }
+}
+
+/// Ascending distance, with an incomputable (NaN) distance after every real one.
+fn compare_distance_km(left: f64, right: f64) -> Ordering {
+    left.is_nan()
+        .cmp(&right.is_nan())
+        .then_with(|| left.total_cmp(&right))
+}
+
+/// Order of `(entity_id, distance_km)` hits: distance, then entity id. The id
+/// decides ties because the full scan and the H3 route read rows in different
+/// orders, and a tie at the `K` or `LIMIT` edge decides which row is returned.
+fn compare_spatial_hits(left: &(u64, f64), right: &(u64, f64)) -> Ordering {
+    compare_distance_km(left.1, right.1).then_with(|| left.0.cmp(&right.0))
+}
+
+/// Entities in ascending id order, for spatial commands without a distance.
+/// Scan order is not usable: a writable segment iterates a hash map, so a
+/// `LIMIT` over it would keep a different set of rows on each route.
+fn entities_by_id(entities: &[UnifiedEntity]) -> Vec<&UnifiedEntity> {
+    let mut ordered: Vec<&UnifiedEntity> = entities.iter().collect();
+    ordered.sort_by_cached_key(|entity| entity.id.raw());
+    ordered
 }
 
 /// Keep the top `k` items under `cmp` without a full sort when it pays off.
@@ -1901,11 +1920,12 @@ impl RedDBRuntime {
         self.h3_cell_candidate_ids(collection, column, &cells)
     }
 
-    /// Ring-expansion candidate ids for a NEAREST-K query. Expands the cover
-    /// outward until the K-th nearest candidate is provably closer than any
-    /// point in an unscanned cell, returning that superset. `None` (→ full
-    /// scan) when the column has no H3 index, the centre is un-encodable, or
-    /// the proof is not reached within the ring cap (e.g. fewer than K rows).
+    /// Candidate ids for a NEAREST-K query: a superset of every row at most as
+    /// far as the K-th nearest one, ties at that distance included. Expands
+    /// rings until K rows are found, then covers their K-th distance exactly as
+    /// a RADIUS query would. `None` (→ full scan) when the column has no H3
+    /// index, the centre is un-encodable, or the cover exceeds the ring cap
+    /// (e.g. fewer than K rows).
     fn h3_nearest_candidate_ids(
         &self,
         collection: &str,
@@ -1922,15 +1942,16 @@ impl RedDBRuntime {
         if center == 0 {
             return None;
         }
-        let edge_km = crate::geo::h3::edge_length_km(resolution).max(f64::MIN_POSITIVE);
         // Bound the expansion so an index holding fewer than K points cannot
         // loop forever; past the cap the exact full scan takes over.
         const MAX_RING: u32 = 64;
         let store = self.inner.db.snapshot().store();
-        for r in 0..=MAX_RING {
-            let cells = crate::geo::h3::grid_disk(center, r);
+        let mut ring = 0;
+        while ring <= MAX_RING {
+            let cells = crate::geo::h3::grid_disk(center, ring);
             let ids = self.h3_cell_candidate_ids(collection, column, &cells)?;
             if ids.len() < k {
+                ring += 1;
                 continue;
             }
             let candidates = Some(ids);
@@ -1943,21 +1964,18 @@ impl RedDBRuntime {
                     })
                     .collect();
             if dists.len() < k {
+                ring += 1;
                 continue;
             }
-            dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let d_k = dists[k - 1];
-            // A point in any unscanned cell (grid distance > r) lies at least
-            // `edge_km * (√3·r − 1)` from the centre, since one grid step spans
-            // the hexagon short diagonal `√3 · edge`. `r * edge_km` is well
-            // below that, so it is a conservative lower bound — and the ~1.73×
-            // slack is also what covers `edge_km` being the resolution's
-            // *average* edge rather than its smallest. Once the bound meets or
-            // exceeds the current K-th distance, the cover is a proven superset
-            // of the true nearest-K.
-            if f64::from(r) * edge_km >= d_k {
+            let (_, d_k, _) =
+                dists.select_nth_unstable_by(k - 1, |a, b| compare_distance_km(*a, *b));
+            // The K-th distance can only shrink as the ring grows, so the ring
+            // that covers it now also covers the final answer.
+            let cover = crate::geo::h3::radius_cover_ring(*d_k, resolution)?;
+            if ring >= cover {
                 return candidates;
             }
+            ring = cover;
         }
         None
     }
@@ -2105,6 +2123,23 @@ mod spatial_cold_reopen_tests {
                 .is_none());
         }
         set_current_connection_id(previous);
+    }
+
+    #[test]
+    fn spatial_hits_order_by_distance_then_id_with_nan_last() {
+        // An antipodal pair can round to a NaN distance, of either sign.
+        let mut hits = vec![
+            (1, -f64::NAN),
+            (9, 2.0),
+            (2, f64::NAN),
+            (8, 0.5),
+            (3, 2.0),
+            (4, 0.0),
+        ];
+        partial_top_k(&mut hits, 6, compare_spatial_hits);
+        let ids: Vec<u64> = hits.iter().map(|hit| hit.0).collect();
+        assert_eq!(ids[..4], [4, 8, 3, 9]);
+        assert!(hits[4].1.is_nan() && hits[5].1.is_nan());
     }
 
     #[test]

@@ -29,7 +29,7 @@ SEARCH SPATIAL RADIUS <lat> <lon> <radius_km>
 SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT 50
 ```
 
-`LIMIT` defaults to 100. Returns results sorted by distance ascending:
+`LIMIT` defaults to 100. Returns results sorted by distance ascending, then by `entity_id`:
 
 | Column | Description |
 |:-------|:------------|
@@ -51,7 +51,7 @@ SEARCH SPATIAL BBOX <min_lat> <min_lon> <max_lat> <max_lon>
 SEARCH SPATIAL BBOX 40.0 -10.0 55.0 20.0 COLLECTION sites COLUMN location LIMIT 100
 ```
 
-`LIMIT` defaults to 100. Returns a single `entity_id` column — a box has no centre to measure a distance from.
+`LIMIT` defaults to 100. Returns a single `entity_id` column in ascending order — a box has no centre to measure a distance from.
 
 ## Nearest Neighbor Search
 
@@ -68,7 +68,7 @@ SEARCH SPATIAL NEAREST <lat> <lon> K <k>
 SEARCH SPATIAL NEAREST 50.8503 4.3517 K 5 COLLECTION sites COLUMN location
 ```
 
-`K` is required and caps the result; `NEAREST` takes no `LIMIT`. Returns `entity_id` and `distance_km`, sorted by distance ascending.
+`K` is required and caps the result; `NEAREST` takes no `LIMIT`. Returns `entity_id` and `distance_km`, sorted by distance ascending, then by `entity_id`.
 
 ## Polygon Search (Geofencing)
 
@@ -86,7 +86,7 @@ SEARCH SPATIAL WITHIN POLYGON ((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (
   COLLECTION couriers COLUMN current
 ```
 
-`LIMIT` defaults to 100. Returns a single `entity_id` column.
+`LIMIT` defaults to 100. Returns a single `entity_id` column in ascending order.
 
 ### Polygon rules
 
