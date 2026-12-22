@@ -475,7 +475,7 @@ impl MetadataQuery {
             };
             let mut record = UnifiedRecord::new();
             for (name, value) in fields.iter().zip(values) {
-                record.set(*name, value);
+                record.set(name, value);
             }
             output.push(record);
         }

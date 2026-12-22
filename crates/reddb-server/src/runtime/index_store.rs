@@ -1444,12 +1444,9 @@ impl SortedCompositeIndex {
                 };
 
                 let mut next_a = skip_lo;
-                loop {
-                    let Some((&(cur_a, _), _)) =
-                        map.range((next_a, 0u64)..=(skip_hi, u64::MAX)).next()
-                    else {
-                        break;
-                    };
+                while let Some((&(cur_a, _), _)) =
+                    map.range((next_a, 0u64)..=(skip_hi, u64::MAX)).next()
+                {
                     stats.prefix_jumps += 1;
                     stats.keys_visited += 1;
                     if stats.prefix_jumps > jump_cap {
@@ -1537,13 +1534,10 @@ impl SortedCompositeIndex {
                     }
                 }
 
-                loop {
-                    let Some((first_key, _)) = map
-                        .range((prefix_lower.clone(), prefix_upper.clone()))
-                        .next()
-                    else {
-                        break;
-                    };
+                while let Some((first_key, _)) = map
+                    .range((prefix_lower.clone(), prefix_upper.clone()))
+                    .next()
+                {
                     let slice = first_key.as_slice();
                     if slice.len() <= seek_col {
                         return None;

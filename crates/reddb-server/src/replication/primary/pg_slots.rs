@@ -99,7 +99,7 @@ impl PrimaryReplication {
                     .as_ref()
                     .ok_or_else(|| io::Error::other("persistent logical WAL required"))?
                     .oldest_lsn()?;
-                if !first.is_some_and(|first| first <= confirmed.saturating_add(1)) {
+                if first.is_none_or(|first| first > confirmed.saturating_add(1)) {
                     return Err(io::Error::other("snapshot precedes retained WAL"));
                 }
             }
@@ -116,10 +116,7 @@ impl PrimaryReplication {
 
     pub(crate) fn drop_pg_slot(&self, name: &str, database: &str) -> io::Result<()> {
         self.edit_pg_slots(|slots, active| {
-            if !slots
-                .get(name)
-                .is_some_and(|slot| slot.database == database)
-            {
+            if slots.get(name).is_none_or(|slot| slot.database != database) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "replication slot does not exist in this database",

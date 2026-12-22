@@ -861,12 +861,7 @@ impl QueueHotIndex {
             return Some(None);
         };
         // Authoritative O(1) presence validation against store.
-        if store
-            .get(super::queue_storage_index::META_COLLECTION, entry.entity_id)
-            .is_none()
-        {
-            return None;
-        }
+        store.get(super::queue_storage_index::META_COLLECTION, entry.entity_id)?;
         let work_meta_deletes = pending.collect_work_ack_meta_deletes(message_id);
         let fanout_attempts_deletes = pending
             .attempts_by_key
@@ -896,12 +891,7 @@ impl QueueHotIndex {
             let Some(entry) = pending.by_delivery.get(delivery_id) else {
                 continue;
             };
-            if store
-                .get(super::queue_storage_index::META_COLLECTION, entry.entity_id)
-                .is_none()
-            {
-                return None;
-            }
+            store.get(super::queue_storage_index::META_COLLECTION, entry.entity_id)?;
             let work_meta_deletes = pending.collect_work_ack_meta_deletes(entry.message_id);
             let fanout_attempts_deletes = pending
                 .attempts_by_key

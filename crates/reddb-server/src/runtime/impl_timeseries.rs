@@ -543,7 +543,7 @@ impl RedDBRuntime {
                 continue;
             }
             if let Some((proof, seal)) =
-                verified_projection(self, &registry, &spec, &chunks, &manager, &contract)
+                verified_projection(self, registry, &spec, &chunks, &manager, &contract)
             {
                 if let Some(seal) = seal {
                     registry.remember_projection_seal(name, seal);

@@ -154,6 +154,10 @@ impl SharedError {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The in-flight slot already lives in an Arc. Keep the completed result inline."
+)]
 enum InFlightOutcome {
     Running,
     Completed(UnifiedResult),
@@ -663,9 +667,7 @@ where
                         match &*state {
                             InFlightOutcome::Running => {
                                 if cancel.is_active() {
-                                    if let Err(err) = cancel.check() {
-                                        return Err(err);
-                                    }
+                                    cancel.check()?;
                                     let _ =
                                         slot.ready.wait_for(&mut state, Duration::from_millis(5));
                                 } else {

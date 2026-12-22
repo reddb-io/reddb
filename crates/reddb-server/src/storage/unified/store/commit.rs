@@ -1183,10 +1183,9 @@ impl StoreCommitCoordinator {
         window_ms: Option<u64>,
     ) -> io::Result<()> {
         let prev = self.effective_mode();
-        if matches!(prev, DurabilityMode::Async) && !matches!(mode, DurabilityMode::Async) {
-            self.sync_pending()?;
-        } else if matches!(prev, DurabilityMode::WalDurableGrouped)
-            && matches!(mode, DurabilityMode::Strict)
+        if (matches!(prev, DurabilityMode::Async) && !matches!(mode, DurabilityMode::Async))
+            || (matches!(prev, DurabilityMode::WalDurableGrouped)
+                && matches!(mode, DurabilityMode::Strict))
         {
             self.sync_pending()?;
         }
@@ -3399,10 +3398,10 @@ impl StoreCommitCoordinator {
             coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
         let replay_watermark = coordinator
             .filter(|_| store.is_paged() && !store.is_read_only())
-            .and_then(|_| store.config.resident_memory_bytes_max)
+            .and(store.config.resident_memory_bytes_max)
             .map(|budget| (budget / 2).max(1));
         let check_bytes = replay_watermark
-            .map(|wm| (wm / 16).clamp(32 * 1024, 1 * 1024 * 1024))
+            .map(|wm| (wm / 16).clamp(32 * 1024, 1024 * 1024))
             .unwrap_or(u64::MAX);
         let mut flush_state = ReplayFlushState {
             coordinator,

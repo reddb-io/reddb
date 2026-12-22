@@ -41,10 +41,7 @@ impl RedDBRuntime {
         let mut total_reclaimed = 0usize;
         let mut productive_ticks = 0usize;
         let mut empty_scans = 0usize;
-        loop {
-            let Some(reclaimed) = self.reclaim_history_tick_count(&mut state) else {
-                break;
-            };
+        while let Some(reclaimed) = self.reclaim_history_tick_count(&mut state) {
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
             if reclaimed > 0 {
                 productive_ticks += 1;
@@ -113,18 +110,11 @@ impl RedDBRuntime {
             });
             state.current = store.mvcc_reclaim_cursor(collections[index].clone());
         }
-        let Some(cursor) = state.current.as_mut() else {
-            return None;
-        };
+        let cursor = state.current.as_mut()?;
         // Native GC retains one leaf and decodes one current row at a time.
         // Charge encoded/decoded workspace before taking the publication fence.
         let _workspace = if store.config().resident_memory_bytes_max.is_some() {
-            let Some(reservation) =
-                self.try_reserve_query_buffer(store.mvcc_reclaim_read_limit().saturating_mul(2))
-            else {
-                return None;
-            };
-            Some(reservation)
+            Some(self.try_reserve_query_buffer(store.mvcc_reclaim_read_limit().saturating_mul(2))?)
         } else {
             None
         };

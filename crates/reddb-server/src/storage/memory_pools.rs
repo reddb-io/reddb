@@ -1382,8 +1382,9 @@ impl MemoryAccounting {
             .0
             .fetch_sub(delta, Ordering::Relaxed);
         if prev < delta {
-            let total = i128::from(self.used_bytes[MemoryPool::QueryBuffers.index()].load(Ordering::Relaxed))
-                + self.query_buffer_striped_sum();
+            let total = i128::from(
+                self.used_bytes[MemoryPool::QueryBuffers.index()].load(Ordering::Relaxed),
+            ) + self.query_buffer_striped_sum();
             assert!(total >= 0, "query buffer released once");
         }
     }
@@ -1439,9 +1440,7 @@ impl MemoryAccounting {
                     let headroom_floor = budget / 4;
                     let mut committed = self.admission_committed_bytes.load(Ordering::Acquire);
                     loop {
-                        let Some(projected) = committed.checked_add(refill) else {
-                            return None;
-                        };
+                        let projected = committed.checked_add(refill)?;
                         if projected > budget || budget.saturating_sub(projected) < headroom_floor {
                             return None;
                         }
@@ -2298,10 +2297,7 @@ mod tests {
 
         // 2. Large `1 GiB` server budget uses bounded TLS leases across 8 concurrent threads
         //    plus cross-thread charge/release transfer, and reclaims 100% on thread exit.
-        let large = Arc::new(MemoryAccounting::new(
-            budget(GIB),
-            DeployProfile::Cluster,
-        ));
+        let large = Arc::new(MemoryAccounting::new(budget(GIB), DeployProfile::Cluster));
         let bar = Arc::new(std::sync::Barrier::new(8));
         let mut workers = Vec::with_capacity(8);
         for _ in 0..8 {
@@ -2348,7 +2344,10 @@ mod tests {
         // 3. Free headroom `< 25%` or working_set_quarters < 4 immediately drains & bypasses TLS lease.
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
-        assert_eq!(large.tls_query_buffer_leased_bytes(), TLS_QUERY_BUFFER_LEASE_BYTES);
+        assert_eq!(
+            large.tls_query_buffer_leased_bytes(),
+            TLS_QUERY_BUFFER_LEASE_BYTES
+        );
 
         large.reconcile_non_query_admission(800 * MIB); // < 25% free on 1 GiB
         assert!(large.try_charge_query_buffer(64 * 1024));
@@ -2358,13 +2357,19 @@ mod tests {
             0,
             "low headroom (<25% free) must drain and bypass TLS query-buffer lease"
         );
-        assert_eq!(large.admission_committed_bytes.load(Ordering::Acquire), 800 * MIB);
+        assert_eq!(
+            large.admission_committed_bytes.load(Ordering::Acquire),
+            800 * MIB
+        );
 
         // Restore headroom, warm lease again, then trigger pressure via quarters < 4.
         large.reconcile_non_query_admission(0);
         assert!(large.try_charge_query_buffer(64 * 1024));
         large.release_query_buffer(64 * 1024);
-        assert_eq!(large.tls_query_buffer_leased_bytes(), TLS_QUERY_BUFFER_LEASE_BYTES);
+        assert_eq!(
+            large.tls_query_buffer_leased_bytes(),
+            TLS_QUERY_BUFFER_LEASE_BYTES
+        );
 
         large.set_working_set_quarters(3);
         assert!(large.try_charge_query_buffer(64 * 1024));

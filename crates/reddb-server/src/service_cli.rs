@@ -493,8 +493,8 @@ impl ServerCommandConfig {
                 // Explicit disk residency already creates a native pager. Keep its
                 // single-file selection instead of routing it through the legacy
                 // snapshot factory's operational-directory bootstrap workaround.
-                if !options.bounded_disk_residency
-                    && !(options.automatic_disk_residency && options.supports_disk_residency())
+                if !(options.bounded_disk_residency
+                    || (options.automatic_disk_residency && options.supports_disk_residency()))
                 {
                     options.storage_profile.packaging =
                         crate::storage::StoragePackaging::OperationalDirectory;

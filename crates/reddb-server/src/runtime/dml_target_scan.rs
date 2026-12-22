@@ -984,7 +984,7 @@ fn document_hash_key_is_exact(filter: &Filter) -> bool {
     }
 }
 
-fn extract_document_numeric_eq<'a>(filter: &'a Filter) -> Option<(&'a str, &'a Value)> {
+fn extract_document_numeric_eq(filter: &Filter) -> Option<(&str, &Value)> {
     match filter {
         Filter::Compare {
             field: FieldRef::TableColumn { column, .. },

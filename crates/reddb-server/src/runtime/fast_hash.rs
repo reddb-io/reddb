@@ -25,9 +25,7 @@ impl SeededFastBuildHasher {
 
     #[inline]
     pub(crate) fn hash_val<T: Hash + ?Sized>(&self, value: &T) -> u64 {
-        let mut h = self.build_hasher();
-        value.hash(&mut h);
-        h.finish()
+        self.hash_one(value)
     }
 
     #[inline]

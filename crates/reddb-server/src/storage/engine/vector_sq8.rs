@@ -430,16 +430,10 @@ impl Sq8Index {
                     &self.codes[off3..off3 + dim],
                 ],
             );
-            for lane in 0..4 {
+            for (lane, raw_dot) in raw_dots.into_iter().enumerate() {
                 let meta = self.meta[base + lane];
                 out.push(finalize_sq8_candidate(
-                    meta,
-                    raw_dots[lane],
-                    q_sum,
-                    q_l1,
-                    q_norm,
-                    q_norm_sq,
-                    metric,
+                    meta, raw_dot, q_sum, q_l1, q_norm, q_norm_sq, metric,
                 ));
             }
         }

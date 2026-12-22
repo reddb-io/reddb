@@ -388,7 +388,7 @@ impl RedDBRuntime {
             CommitPolicy::Quorum
                 if self
                     .quorum_coordinator()
-                    .map_or(true, |q| q.config().is_async()) =>
+                    .is_none_or(|q| q.config().is_async()) =>
             {
                 Err(RedDBError::InvalidConfig(
                     "quorum commit policy requires a synchronous quorum configuration".into(),
