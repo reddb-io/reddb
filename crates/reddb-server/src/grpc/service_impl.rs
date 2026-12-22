@@ -14,6 +14,33 @@ fn collection_access_status(error: crate::RedDBError) -> Status {
     }
 }
 
+impl GrpcRuntime {
+    fn may_select_collection(&self, collection: &str) -> bool {
+        self.runtime
+            .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+            .is_ok()
+    }
+
+    /// Metadata of one named collection needs `select` on it.
+    fn require_select_on_named(&self, collection: &str) -> Result<(), Status> {
+        match none_if_empty(collection) {
+            Some(collection) => self
+                .runtime
+                .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+                .map_err(collection_access_status),
+            None => Ok(()),
+        }
+    }
+
+    /// Drop the entries of collections the caller may not select from. Entries
+    /// without a collection describe the database and stay.
+    fn retain_selectable<T>(&self, items: &mut Vec<T>, collection: impl Fn(&T) -> Option<&str>) {
+        items.retain(|item| {
+            collection(item).is_none_or(|collection| self.may_select_collection(collection))
+        });
+    }
+}
+
 /// Translate a shared `BatchOutcome` (HTTP-shaped JSON envelope) into
 /// the typed gRPC reply or a `Status` with the row-pinpoint metadata
 /// the brief asks for (`x-row-index`, `x-batch-error-code`). Used by
@@ -1653,6 +1680,7 @@ impl RedDb for GrpcRuntime {
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
+        self.require_select_on_named(&request.collection)?;
         let artifact = self
             .native_use_cases()
             .inspect_vector_artifact(InspectNativeArtifactInput {
@@ -1699,6 +1727,7 @@ impl RedDb for GrpcRuntime {
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
+        self.require_select_on_named(&request.collection)?;
         let artifact = self
             .native_use_cases()
             .warmup_vector_artifact(InspectNativeArtifactInput {
@@ -1767,7 +1796,8 @@ impl RedDb for GrpcRuntime {
         request: Request<ManifestRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
-        let events = self
+        self.require_select_on_named(&request.collection)?;
+        let mut events = self
             .native_use_cases()
             .manifest_events_filtered(
                 none_if_empty(&request.collection),
@@ -1775,6 +1805,7 @@ impl RedDb for GrpcRuntime {
                 request.since_snapshot,
             )
             .map_err(to_status)?;
+        self.retain_selectable(&mut events, |event| Some(event.collection.as_str()));
         Ok(Response::new(json_payload_reply(
             crate::presentation::native_json::manifest_events_json(&events),
         )))
@@ -1816,10 +1847,12 @@ impl RedDb for GrpcRuntime {
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
-        let indexes = match none_if_empty(&request.collection) {
+        self.require_select_on_named(&request.collection)?;
+        let mut indexes = match none_if_empty(&request.collection) {
             Some(collection) => self.runtime.indexes_for_collection(collection),
             None => self.runtime.indexes(),
         };
+        self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -1830,10 +1863,12 @@ impl RedDb for GrpcRuntime {
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
-        let indexes = match none_if_empty(&request.collection) {
+        self.require_select_on_named(&request.collection)?;
+        let mut indexes = match none_if_empty(&request.collection) {
             Some(collection) => self.runtime.declared_indexes_for_collection(collection),
             None => self.runtime.declared_indexes(),
         };
+        self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -1844,10 +1879,12 @@ impl RedDb for GrpcRuntime {
         request: Request<CollectionRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
         let request = request.into_inner();
-        let indexes = match none_if_empty(&request.collection) {
+        self.require_select_on_named(&request.collection)?;
+        let mut indexes = match none_if_empty(&request.collection) {
             Some(collection) => self.runtime.indexes_for_collection(collection),
             None => self.runtime.indexes(),
         };
+        self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -1857,10 +1894,10 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        let mut statuses = self.runtime.index_statuses();
+        self.retain_selectable(&mut statuses, |status| status.collection.as_deref());
         Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_index_statuses_json(
-                &self.runtime.index_statuses(),
-            ),
+            crate::presentation::catalog_json::catalog_index_statuses_json(&statuses),
         )))
     }
 
@@ -1868,10 +1905,10 @@ impl RedDb for GrpcRuntime {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PayloadReply>, Status> {
+        let mut statuses = self.runtime.index_attention();
+        self.retain_selectable(&mut statuses, |status| status.collection.as_deref());
         Ok(Response::new(json_payload_reply(
-            crate::presentation::catalog_json::catalog_index_attention_json(
-                &self.runtime.index_attention(),
-            ),
+            crate::presentation::catalog_json::catalog_index_attention_json(&statuses),
         )))
     }
 
@@ -5591,6 +5628,43 @@ mod tests {
         assert!(auth_store.get_user(None, "minted").is_none());
     }
 
+    // Poll under the caller's identity, as the dispatch layer does.
+    async fn reply_as<T>(
+        id: crate::auth::UserId,
+        role: Role,
+        call: impl std::future::Future<Output = Result<Response<T>, Status>>,
+    ) -> Result<T, tonic::Code> {
+        let bundle = crate::runtime::execution_context::SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some((id.username.clone(), role)),
+            tenant: id.tenant.clone(),
+            auth_principal: Some(id),
+        };
+        let mut call = Box::pin(call);
+        std::future::poll_fn(move |cx| {
+            crate::runtime::execution_context::with_snapshot_bundle(&bundle, || {
+                call.as_mut().poll(cx)
+            })
+        })
+        .await
+        .map(Response::into_inner)
+        .map_err(|status| {
+            eprintln!("{status}");
+            status.code()
+        })
+    }
+
+    async fn run_as<T>(
+        id: crate::auth::UserId,
+        role: Role,
+        call: impl std::future::Future<Output = Result<Response<T>, Status>>,
+    ) -> tonic::Code {
+        reply_as(id, role, call)
+            .await
+            .map_or_else(|code| code, |_| tonic::Code::Ok)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn b146_grpc_collection_lifecycle_enforces_the_callers_privileges() {
         use crate::auth::store::PrincipalRef;
@@ -5646,34 +5720,6 @@ mod tests {
             oauth_validator: None,
         };
 
-        // Poll under the caller's identity, as the dispatch layer does.
-        async fn run_as<T>(
-            id: UserId,
-            role: Role,
-            call: impl std::future::Future<Output = Result<Response<T>, Status>>,
-        ) -> tonic::Code {
-            let bundle = crate::runtime::execution_context::SnapshotBundle {
-                anonymous: false,
-                snapshot: None,
-                auth: Some((id.username.clone(), role)),
-                tenant: id.tenant.clone(),
-                auth_principal: Some(id),
-            };
-            let mut call = Box::pin(call);
-            std::future::poll_fn(move |cx| {
-                crate::runtime::execution_context::with_snapshot_bundle(&bundle, || {
-                    call.as_mut().poll(cx)
-                })
-            })
-            .await
-            .map_or_else(
-                |status| {
-                    eprintln!("{status}");
-                    status.code()
-                },
-                |_| tonic::Code::Ok,
-            )
-        }
         let json = |body: &str| {
             Request::new(JsonPayloadRequest {
                 payload_json: body.to_string(),
@@ -5733,5 +5779,187 @@ mod tests {
             assert_eq!(code, tonic::Code::Ok);
         }
         assert!(runtime.db().store().get_collection("b146_g").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn b161_grpc_collection_metadata_follows_the_collection_policy() {
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::UserId;
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("b161.rdb")))
+                .expect("runtime");
+        for statement in [
+            "CREATE TABLE b161_hidden (id INT)",
+            "CREATE TABLE b161_open (id INT)",
+            "CREATE INDEX b161_hidden_idx ON b161_hidden (id) USING BTREE",
+            "CREATE INDEX b161_open_idx ON b161_open (id) USING BTREE",
+        ] {
+            runtime.execute_query(statement).expect(statement);
+        }
+        runtime.checkpoint().expect("checkpoint");
+        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        for (id, statement) in [
+            (
+                "b161_allow",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+            ),
+            (
+                "b161_deny",
+                r#"{"effect":"deny","actions":["*"],"resources":["collection:b161_hidden"]}"#,
+            ),
+        ] {
+            let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statement}]}}"#);
+            auth_store
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+        }
+        for (user, policies) in [
+            ("denied", &["b161_allow", "b161_deny"][..]),
+            ("full", &["b161_allow"][..]),
+        ] {
+            auth_store.create_user(user, "p", Role::Read).expect("user");
+            for policy in policies {
+                auth_store
+                    .attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
+                    .expect("attach policy");
+            }
+        }
+        auth_store
+            .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth_store));
+        let grpc = GrpcRuntime {
+            runtime,
+            auth_store,
+            prepared_registry: Arc::new(PreparedRegistry::new()),
+            oauth_validator: None,
+        };
+        let named = |collection: &str| {
+            Request::new(CollectionRequest {
+                collection: collection.to_string(),
+                ..Default::default()
+            })
+        };
+        let manifest = |collection: &str| {
+            Request::new(ManifestRequest {
+                collection: collection.to_string(),
+                ..Default::default()
+            })
+        };
+        // (method, reply) for every metadata method, asked about `collection`;
+        // an empty name asks about the whole database.
+        macro_rules! ask {
+            ($id:expr, $collection:expr) => {{
+                let id = || $id;
+                let name = $collection;
+                [
+                    (
+                        "indexes",
+                        reply_as(id(), Role::Read, grpc.indexes(named(name))).await,
+                    ),
+                    (
+                        "declared_indexes",
+                        reply_as(id(), Role::Read, grpc.declared_indexes(named(name))).await,
+                    ),
+                    (
+                        "operational_indexes",
+                        reply_as(id(), Role::Read, grpc.operational_indexes(named(name))).await,
+                    ),
+                    (
+                        "manifest",
+                        reply_as(id(), Role::Read, grpc.manifest(manifest(name))).await,
+                    ),
+                ]
+            }};
+        }
+
+        for id in [
+            UserId::platform("denied"),
+            UserId::platform("nopolicy"),
+            UserId::scoped("acme", "full"),
+        ] {
+            for (method, reply) in ask!(id.clone(), "b161_hidden") {
+                assert_eq!(
+                    reply.err(),
+                    Some(tonic::Code::PermissionDenied),
+                    "{id} {method}"
+                );
+            }
+            for code in [
+                run_as(
+                    id.clone(),
+                    Role::Read,
+                    grpc.inspect_native_vector_artifact(named("b161_hidden")),
+                )
+                .await,
+                run_as(
+                    id.clone(),
+                    Role::Write,
+                    grpc.warmup_native_vector_artifact(named("b161_hidden")),
+                )
+                .await,
+            ] {
+                assert_eq!(code, tonic::Code::PermissionDenied, "{id}");
+            }
+            for (method, reply) in ask!(id.clone(), "") {
+                let payload = reply.expect(method).payload;
+                assert!(!payload.contains("b161_hidden"), "{id} {method}: {payload}");
+            }
+            for reply in [
+                reply_as(
+                    id.clone(),
+                    Role::Read,
+                    grpc.index_statuses(Request::new(Empty {})),
+                )
+                .await,
+                reply_as(
+                    id.clone(),
+                    Role::Read,
+                    grpc.index_attention(Request::new(Empty {})),
+                )
+                .await,
+            ] {
+                let payload = reply.expect("index status").payload;
+                assert!(!payload.contains("b161_hidden"), "{id}: {payload}");
+            }
+        }
+
+        // The refusals above only mean something if the data is there.
+        let full = || UserId::platform("full");
+        for name in ["b161_hidden", ""] {
+            for (method, reply) in ask!(full(), name) {
+                let payload = reply.expect(method).payload;
+                assert!(payload.contains("b161_hidden"), "{method}: {payload}");
+            }
+        }
+        let statuses = |id| reply_as(id, Role::Read, grpc.index_statuses(Request::new(Empty {})));
+        let payload = statuses(full()).await.expect("index statuses").payload;
+        assert!(payload.contains("b161_hidden"), "{payload}");
+        let payload = statuses(UserId::platform("denied"))
+            .await
+            .expect("index statuses")
+            .payload;
+        assert!(payload.contains("b161_open"), "{payload}");
+        for code in [
+            run_as(
+                full(),
+                Role::Read,
+                grpc.inspect_native_vector_artifact(named("b161_hidden")),
+            )
+            .await,
+            run_as(
+                full(),
+                Role::Write,
+                grpc.warmup_native_vector_artifact(named("b161_hidden")),
+            )
+            .await,
+        ] {
+            assert_ne!(code, tonic::Code::PermissionDenied);
+        }
     }
 }
