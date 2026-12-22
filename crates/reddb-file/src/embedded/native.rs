@@ -54,6 +54,8 @@ impl crate::vfs::VfsFile for WriteThroughNativeFile<'_> {
 #[derive(Default)]
 struct EmbeddedPathState {
     tail: Option<CachedWalTail>,
+    /// Root and WAL length of the last commit this process confirmed.
+    confirmed: Option<(EmbeddedRdbSuperblock, u64)>,
     #[cfg(windows)]
     writer: std::sync::Weak<windows::Writer>,
     #[cfg(unix)]
@@ -330,6 +332,12 @@ impl EmbeddedRdbWriterLock {
                         .unix_writer = Arc::downgrade(&writer);
                     guard.unix_writer = Some(writer);
                 }
+                // A new owner recovers the file again, and that decides which
+                // commits it holds.
+                embedded_path_lock(data_path)
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .confirmed = None;
                 guard._data_file = Some(data_file);
                 return Ok(guard);
             }
@@ -519,6 +527,8 @@ impl EmbeddedRdbArtifact {
             path: path.to_path_buf(),
             selected_superblock,
             manifest,
+            ignored_wal_tail: None,
+            wal_damaged_at: None,
         };
         sync_open_with_v3_wal(&mut NativeFile(&mut file), &mut open)?;
         Ok(open)
@@ -662,6 +672,7 @@ impl EmbeddedRdbArtifact {
                 previous_frame_crc: state.previous_frame_crc,
                 valid_bytes: state.valid_bytes,
                 payloads: Vec::new(),
+                incomplete_tail: false,
                 corrupt_tail_detected: false,
             };
             let open_clone = state.open.clone();
@@ -699,6 +710,7 @@ impl EmbeddedRdbArtifact {
                 }
             };
             native_lock::unlock(&state.file)?;
+            path_guard.confirmed = Some(confirmed(&published.open));
             let out_open = published.open.clone();
             if let Some(writer) = writer {
                 writer.remember(windows::CachedProtectedState {
@@ -736,6 +748,7 @@ impl EmbeddedRdbArtifact {
                         previous_frame_crc: state.previous_frame_crc,
                         valid_bytes: state.valid_bytes,
                         payloads: Vec::new(),
+                        incomplete_tail: false,
                         corrupt_tail_detected: false,
                     };
                     let open_clone = state.open.clone();
@@ -795,6 +808,7 @@ impl EmbeddedRdbArtifact {
                     };
                     let next_stamp = file_mutation_stamp(&state.file)?;
                     native_lock::unlock(&state.file)?;
+                    path_guard.confirmed = Some(confirmed(&published.open));
                     let out_open = published.open.clone();
                     if let Some(stamp) = next_stamp.filter(|_| {
                         published.open.selected_superblock.generation == published.generation
@@ -844,6 +858,18 @@ impl EmbeddedRdbArtifact {
         native_lock::lock_exclusive(&file)?;
 
         let open = Self::open_inner_with_file(&mut NativeFile(&mut file), path, false)?;
+        // This process confirmed a longer log on the same root. The damaged
+        // frame is one of those commits, not one that was interrupted.
+        if open.ignored_wal_tail.is_some()
+            && path_guard.confirmed.is_some_and(|(root, live_bytes)| {
+                root == open.selected_superblock && live_bytes > open.manifest.wal_live_bytes
+            })
+        {
+            return Err(RdbFileError::ZoneUnrecoverable {
+                zone: "wal",
+                path: path.to_path_buf(),
+            });
+        }
         let stamp = file_mutation_stamp(&file)?;
         let cached_tail = cached_tail.filter(|tail| {
             stamp.as_ref() == Some(&tail.stamp)
@@ -872,6 +898,7 @@ impl EmbeddedRdbArtifact {
                 previous_frame_crc: tail.previous_frame_crc,
                 valid_bytes: tail.valid_bytes,
                 payloads: Vec::new(),
+                incomplete_tail: false,
                 corrupt_tail_detected: false,
             },
             None => match wal_region_start_checked(&open)? {
@@ -940,6 +967,7 @@ impl EmbeddedRdbArtifact {
         )?;
         let next_stamp = file_mutation_stamp(&file)?;
         native_lock::unlock(&file)?;
+        path_guard.confirmed = Some(confirmed(&published.open));
         if let Some(stamp) = next_stamp
             .filter(|_| published.open.selected_superblock.generation == published.generation)
         {
@@ -984,6 +1012,10 @@ impl EmbeddedRdbArtifact {
     ) -> RdbFileResult<()> {
         super::write_superblock_copy(&mut NativeFile(file), superblock)
     }
+}
+
+fn confirmed(open: &EmbeddedRdbOpen) -> (EmbeddedRdbSuperblock, u64) {
+    (open.selected_superblock, open.manifest.wal_live_bytes)
 }
 
 fn embedded_path_lock(path: &Path) -> Arc<Mutex<EmbeddedPathState>> {
