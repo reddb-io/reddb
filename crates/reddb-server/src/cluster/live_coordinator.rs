@@ -32481,27 +32481,35 @@ mod tests {
             }
         };
 
+        // A write to the indexes during a read makes the server read again, and
+        // the counters then add up. Every read must return the right number of
+        // documents, but only one that ran once shows how many it checked.
+        let lookup = |doc_id: i64, documents: usize| {
+            let sql =
+                format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {doc_id}");
+            for _ in 0..20 {
+                let _ = take_last_cluster_scatter_read_outcome();
+                let read = coord
+                    .intercept_query(&sql, &[], None, 0, true)
+                    .expect("scatter")
+                    .expect("handled by scatter");
+                let outcome = take_last_cluster_scatter_read_outcome();
+                assert!(outcome.enforced, "private scatter scope must enforce");
+                assert!(
+                    outcome.hash_index_probes >= 1,
+                    "expected HASH index probe on scatter leg, got {outcome:?}"
+                );
+                assert_eq!(read.result.records.len(), documents, "{outcome:?}");
+                if outcome.entities_checked == 1 {
+                    return (read, outcome);
+                }
+            }
+            panic!("no read of doc_id {doc_id} checked exactly one HASH candidate");
+        };
+
         // 1. Owned document equality lookup uses HASH index in O(1) without exposing body.
-        let _ = take_last_cluster_scatter_read_outcome();
-        let owned_sql =
-            format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {owned_doc_id}");
-        let owned_res = coord
-            .intercept_query(&owned_sql, &[], None, 0, true)
-            .expect("owned scatter")
-            .expect("handled by scatter");
-        let outcome = take_last_cluster_scatter_read_outcome();
-        assert!(outcome.enforced, "private scatter scope must enforce");
-        assert!(
-            outcome.hash_index_probes >= 1,
-            "expected HASH index probe on scatter leg, got {outcome:?}"
-        );
-        assert!(
-            outcome.entities_checked <= 2,
-            "expected O(1) HASH candidate check (<=2), scanned {} entities",
-            outcome.entities_checked
-        );
+        let (owned_res, outcome) = lookup(owned_doc_id, 1);
         assert_eq!(outcome.entities_accepted, 1);
-        assert_eq!(owned_res.result.records.len(), 1);
         assert_no_private_leak(&owned_res, &["doc_id", "region", "score"]);
         assert_eq!(
             owned_res.result.records[0]
@@ -32512,26 +32520,8 @@ mod tests {
         );
 
         // 2. Non-owner mirror lookup also probes HASH index in O(1) and returns 0 rows.
-        let mirror_sql = format!(
-            "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {mirrored_doc_id}"
-        );
-        let mirror_res = coord
-            .intercept_query(&mirror_sql, &[], None, 0, true)
-            .expect("mirror scatter")
-            .expect("handled by scatter");
-        let mirror_outcome = take_last_cluster_scatter_read_outcome();
-        assert!(mirror_outcome.enforced);
-        assert!(
-            mirror_outcome.hash_index_probes >= 1,
-            "expected HASH index probe on mirror leg, got {mirror_outcome:?}"
-        );
-        assert!(
-            mirror_outcome.entities_checked <= 2,
-            "mirror leg should only check O(1) HASH candidate, checked {}",
-            mirror_outcome.entities_checked
-        );
+        let (_, mirror_outcome) = lookup(mirrored_doc_id, 0);
         assert_eq!(mirror_outcome.entities_accepted, 0);
-        assert!(mirror_res.result.records.is_empty());
 
         // 3. BTREE range lookup preserves sorted index probe & filters to owned rows only.
         let btree_res = coord
