@@ -4283,16 +4283,15 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let presented = request
-            .metadata()
-            .get("x-reddb-bootstrap-token")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        if !crate::server::handlers_auth::bootstrap_token_matches(presented.as_deref()) {
-            return Err(Status::permission_denied(
-                "bootstrap requires the token configured in REDDB_BOOTSTRAP_TOKEN",
-            ));
-        }
+        let peer = request.remote_addr().map(|addr| addr.ip());
+        crate::server::handlers_auth::admit_network_bootstrap(peer, |name| {
+            // Present but not ASCII still counts as present.
+            request
+                .metadata()
+                .get(name)
+                .map(|value| value.to_str().unwrap_or_default())
+        })
+        .map_err(Status::permission_denied)?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let username = json_string_field(&payload, "username")
             .ok_or_else(|| Status::invalid_argument("missing field: username"))?;
@@ -4838,6 +4837,61 @@ mod tests {
             routing_endpoints: Default::default(),
             max_chunk_bytes,
             installed_snapshot_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn b140_tokenless_grpc_bootstrap_needs_a_direct_loopback_peer() {
+        if std::env::var_os("REDDB_BOOTSTRAP_TOKEN").is_some()
+            || std::env::var_os("REDDB_BOOTSTRAP_TOKEN_FILE").is_some()
+        {
+            return;
+        }
+        for (peer, forwarded, admitted) in [
+            (Some("203.0.113.9:4000"), false, false),
+            (Some("[::ffff:10.1.2.3]:4000"), false, false),
+            (None, false, false),
+            (Some("127.0.0.1:4000"), true, false),
+            (Some("127.0.0.1:4000"), false, true),
+            (Some("[::1]:4000"), false, true),
+        ] {
+            let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+            let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+                enabled: true,
+                require_auth: true,
+                ..crate::auth::AuthConfig::default()
+            }));
+            let service = RedDBGrpcServer::with_options(
+                runtime,
+                GrpcServerOptions::default(),
+                Arc::clone(&auth_store),
+            )
+            .grpc_runtime();
+            let mut request = Request::new(JsonPayloadRequest {
+                payload_json: r#"{"username":"admin","password":"test-password"}"#.to_string(),
+            });
+            if let Some(peer) = peer {
+                request
+                    .extensions_mut()
+                    .insert(tonic::transport::server::TcpConnectInfo {
+                        local_addr: None,
+                        remote_addr: Some(peer.parse().expect("peer address")),
+                    });
+            }
+            if forwarded {
+                request
+                    .metadata_mut()
+                    .insert("x-forwarded-for", "203.0.113.9".parse().expect("metadata"));
+            }
+            let result = RedDb::auth_bootstrap(&service, request).await;
+            match result {
+                Ok(_) => assert!(admitted, "{peer:?} forwarded={forwarded}"),
+                Err(status) => {
+                    assert!(!admitted, "{peer:?} forwarded={forwarded}: {status}");
+                    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+                }
+            }
+            assert_eq!(auth_store.needs_bootstrap(), !admitted, "{peer:?}");
         }
     }
 

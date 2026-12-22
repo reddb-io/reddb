@@ -210,11 +210,11 @@ Response:
 Same rules apply: capture the certificate once, never again.
 
 > [!WARNING]
-> The HTTP bootstrap endpoint is reachable from the network. In
-> production, ensure the bootstrap call happens on the loopback
-> interface (port-forward to the pod, SSH tunnel) or behind your auth
-> proxy. Never expose `/auth/bootstrap` to the public internet during
-> the bootstrap window.
+> Without `REDDB_BOOTSTRAP_TOKEN`, HTTP and gRPC bootstrap are accepted only
+> from a direct loopback connection (`kubectl port-forward`, SSH tunnel, or a
+> shell on the host). Every other caller, including one behind a reverse
+> proxy, gets `403` until a token is configured. Never expose
+> `/auth/bootstrap` to the public internet during the bootstrap window.
 
 After bootstrap, both endpoints refuse to run again until the vault is
 re-initialized from scratch.

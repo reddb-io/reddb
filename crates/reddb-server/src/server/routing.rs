@@ -4039,6 +4039,10 @@ mod tests {
                 request
                     .headers
                     .insert("content-type".to_string(), "application/json".to_string());
+                request.headers.insert(
+                    super::super::handlers_auth::LOGIN_PEER_HEADER.to_string(),
+                    "127.0.0.1".to_string(),
+                );
                 if let Some(token) = token {
                     request
                         .headers
