@@ -2,8 +2,9 @@
   declare const __FLIGHT_SAMPLE_SIZE__: { downloadMB: number; storageMB: number }
 </script>
 <script lang="ts">
+  import { tick } from 'svelte'
   import { label, select } from '@reddb-io/design-system/base/recipes'
-  import { Button, Checkbox, Drawer, EmptyState, Heading, Input, Progress } from '@reddb-io/design-system/base'
+  import { Button, Checkbox, Drawer, EmptyState, Heading, Input, Progress, Skeleton } from '@reddb-io/design-system/base'
   import { Database } from '@lucide/svelte'
   import TableExplorer from '@reddb-io/design-system/data/TableExplorer'
   import type { Result, Rows, NativeType } from './docs-graph'
@@ -191,7 +192,7 @@
       {:else if view === 'graph' && edges}
         {#if edges.rows.length > 1000 && !pathOnly}<p>Showing the first 1,000 edges.</p>{/if}
         {#await import('@reddb-io/design-system/data/GraphExplorer')}
-          <p>Loading graph…</p>
+          <Skeleton shape="graph" rows="fill" label="Loading graph" />
         {:then module}
           <module.default label="Graph result" data={graph} context={title}/>
         {:catch failure}<p role="alert">{String(failure)}</p>{/await}
@@ -200,7 +201,15 @@
       {/if}
       </section>
       {/if}
-    {:else if !error && !busy}
+    {:else if busy && !error}
+      <!-- The drawer opens in an effect. Let it become measurable before Skeleton fills it. -->
+      {#await tick() then}
+        <div class="tool-message">
+          <Skeleton rows="fill" shape={mode === 'graph' || mode === 'route-lab' || flight ? 'graph'
+            : mode === 'documents' ? 'document' : mode === 'kv' ? 'list' : 'table'} />
+        </div>
+      {/await}
+    {:else if !error}
       <p class="tool-message">{collections?.length === 0 ? 'This database has no collections.' : 'Choose a collection or run an example to explore its data.'}</p>
     {/if}
     {/if}
