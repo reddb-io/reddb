@@ -395,6 +395,10 @@ test('official DS marks/fonts remain byte-identical and light/dark layouts pass 
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
     const page = await context.newPage()
     await ready(page)
+    const editor = page.getByRole('textbox', { name: 'Consulta RQL', exact: true })
+    assert.equal(await editor.getAttribute('id'), 'sql')
+    const label = await page.locator('label[for="sql"]').boundingBox()
+    assert.ok(label && label.width <= 1 && label.height <= 1, 'The native label stays available without repeating the heading')
     const backgrounds = []
     for (const scheme of ['light', 'dark']) {
       await page.evaluate(value => { document.documentElement.dataset.colorScheme = value }, scheme)

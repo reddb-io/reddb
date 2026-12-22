@@ -20,5 +20,6 @@
 @source '../../../vendor/ds/kits/base/src/{popover,button,toggle-group,icon,stack}*.ts';
 @source '../../../vendor/ds/kits/base/src/{Prose,Highlight,Blockquote,Callout}.svelte';
 @source '../../../vendor/ds/kits/base/src/{prose,editorial}.variants.ts';
-@source '../../../vendor/ds/kits/app/src/composites/sidebar-navigation.variants.ts';
+@source '../../../vendor/ds/kits/app/src/composites/sidebar-{navigation,panel,rail}.variants.ts';
+@source '../../../vendor/ds/kits/app/src/composites/sidebar-rail.spec-recipe.ts';
 @source '../../../vendor/ds/kits/base/src/{breadcrumbs,link,skip-link,input,select,label}.{variants,spec-recipe}.ts';

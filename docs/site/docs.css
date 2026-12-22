@@ -6,8 +6,6 @@
 :root {
   --accent: var(--reddb-color-red-700);
   --mono: var(--reddb-font-family-mono);
-  /* The static menu reserves the initial width of the resizable SidebarPanel. */
-  --sidebar: 272px;
   --top: 3.25rem;
   --bar: 2rem;
   --reader-bottom: calc(var(--console-height, var(--bar)) + var(--dock, 0px));
@@ -44,15 +42,12 @@ select { font-family: inherit; }
 .top-actions { justify-self: end; gap: 1rem; white-space: nowrap; font-size: .88rem; }
 .repo-link { display: inline-grid; place-items: center; min-width: 2.75rem; min-height: 2.75rem; }
 .rail { position: sticky; z-index: 4; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); }
-/* Reserve the labelled SidebarRail footprint until the interactive rail mounts. */
-nav.rail { --rail: calc(2 * (var(--reddb-composition-rail-unit) + var(--reddb-spatial-inset-md)) + 1px); width: var(--rail); display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: 1rem .28rem; background: var(--subtle); border-right: 1px solid var(--line); }
-[data-density="compact"] nav.rail { --rail: 80px; }
 @media (width > 48rem) {
-  [data-density="tiny"] nav.rail { --rail: calc(var(--reddb-spatial-control-height-lg) + 2 * var(--reddb-spatial-gap-sm) + 1px); }
-  [data-density="tiny"] nav.rail span { position: absolute; clip-path: inset(50%); }
   .menu-closed .sidebar:not(.native-panel) { display: none; }
 }
-.rail a { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: .3rem; min-height: 3.8rem; border-radius: .45rem; color: var(--muted); font-size: .7rem; text-decoration: none; font-weight: 600; }
+.rail a { display: flex; align-self: stretch; align-items: center; justify-content: center; flex-direction: column; gap: .3rem; min-height: 3.8rem; border-radius: .45rem; color: var(--muted); font-size: .7rem; text-decoration: none; font-weight: 600; }
+.rail-short, [data-density="compact"] nav.rail .rail-full { display: none; }
+[data-density="compact"] nav.rail .rail-short { display: inline; }
 /* Let the native rail size the column and stretch its shadow wrapper to the available height. */
 div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content; }
 .rail a:hover, .nav-group a:hover { background: var(--reddb-color-state-hover); }
@@ -60,7 +55,7 @@ div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content
 .workspace { min-height: calc(100dvh - var(--top)); display: grid; grid-template-columns: max-content max-content minmax(0,1fr); align-items: start; }
 .reader .workspace { padding-bottom: var(--reader-bottom); }
 .sidebar { position: sticky; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); overflow-y: auto; overscroll-behavior: contain; }
-.sidebar:not(.native-panel) { grid-column: 2; width: var(--sidebar); border-right: 1px solid var(--line); padding: 1.25rem 1rem; background: var(--subtle); }
+.nav-contents { width: 100%; border-right: 1px solid var(--line); padding: 1.25rem 1rem; }
 .native-panel { width: max-content; overflow: visible; z-index: 4; }
 .nav-group + .nav-group { margin-top: var(--reddb-spatial-inset-sm); }
 .nav-group h3 { margin-top: 0; }
@@ -128,7 +123,9 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
   :root { --bar: 0px; --dock: calc(3.55rem + env(safe-area-inset-bottom)); }
   .topbar { grid-template-columns: 1fr auto auto; padding: 0 .6rem; }
   .top-actions { gap: .7rem; }
-  nav.rail { position: fixed; top: auto; bottom: 0; left: 0; width: 100%; height: var(--dock); flex-direction: row; padding: .2rem .35rem calc(.2rem + env(safe-area-inset-bottom)); background: var(--page); border: 0; border-top: 1px solid var(--line); }
+  /* On small screens the static links form a bottom dock, without the desktop rail box. */
+  nav.rail > div { display: contents; }
+  nav.rail { display: flex; position: fixed; top: auto; bottom: 0; left: 0; width: 100%; height: var(--dock); flex-direction: row; padding: .2rem .35rem calc(.2rem + env(safe-area-inset-bottom)); background: var(--page); border: 0; border-top: 1px solid var(--line); }
   div.rail { display: none; }
   .rail a { flex: 1; min-height: 0; gap: .05rem; font-size: .66rem; }
   .workspace { display: block; }
@@ -158,5 +155,4 @@ body { --docsearch-primary-color: var(--accent); }
 @media (min-width: 32.01rem) { .console-toggle svg { display: none; } }
 @media (scripting: none) {
   button, .sidebar, .example-actions { display: none !important; }
-  .workspace { --sidebar: 0rem; }
 }

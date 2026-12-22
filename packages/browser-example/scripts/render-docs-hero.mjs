@@ -14,7 +14,7 @@ export async function renderDocsHero(props) {
   try {
     const { default: Landing } = await server.ssrLoadModule('/src/DocsLanding.svelte')
     const { default: Editorial } = await server.ssrLoadModule('/src/DocsEditorial.svelte')
-    const { sidebarNavigation } = await server.ssrLoadModule('@reddb-io/design-system/app/recipes')
+    const { sidebarNavigation, sidebarPanelFrame, sidebarRailFrame } = await server.ssrLoadModule('@reddb-io/design-system/app/recipes')
     const { Breadcrumbs, SkipLink } = await server.ssrLoadModule('@reddb-io/design-system/base')
     const { button, input, label, select } = await server.ssrLoadModule('@reddb-io/design-system/base/recipes')
     const { render } = await server.ssrLoadModule('svelte/server')
@@ -31,6 +31,8 @@ export async function renderDocsHero(props) {
       select: select({ size: 'sm' }), label: label(),
     }
     return { landing, css, appearance, editorial, breadcrumbs, skipLink, controls,
+      railFrame: sidebarRailFrame({ showLabels: true }),
+      panelFrame: sidebarPanelFrame({ theme: 'application' }),
       sidebarHeading: sidebarNavigation().heading() }
   } finally {
     await server.close()

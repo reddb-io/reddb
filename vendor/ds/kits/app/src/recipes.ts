@@ -29,6 +29,7 @@ export * from "./composites/sidebar-layout.variants";
 export * from "./composites/sidebar-navigation.variants";
 export * from "./composites/sidebar-panel.variants";
 export * from "./composites/sidebar-rail.variants";
+export * from "./core/sidebar-frame";
 export * from "./composites/speed-dial.variants";
 export * from "./composites/store-navigation.variants";
 export * from "./composites/task-list.variants";

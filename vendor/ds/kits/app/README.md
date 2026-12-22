@@ -746,6 +746,27 @@ shows explicit partial apply results, supports recovery and masks sample values
 after five seconds. Its console can collapse, filter, clear and copy safe events.
 Both native flavors share the example's transition functions and visual recipe.
 
+## Sidebar space before mount
+
+A page that writes its navigation as static HTML and mounts the sidebar later
+needs the same widths, or its content jumps. `sidebarRailFrame` and
+`sidebarPanelFrame` return the attributes of the components' own outer boxes, so
+the DS stylesheet sizes both alike at every Density. They take the props that
+change the width and run anywhere, with no framework:
+
+```ts
+import { sidebarPanelFrame, sidebarRailFrame } from "@reddb-io/design-system/app/recipes";
+
+const attributes = (frame: Record<string, string>) =>
+  Object.entries(frame).map(([name, value]) => `${name}="${value}"`).join(" ");
+
+`<nav ${attributes(sidebarRailFrame({ showLabels: true }))}>…</nav>
+ <div ${attributes(sidebarPanelFrame({ theme: "application" }))}>…</div>`;
+```
+
+Rendering the components on the server needs neither: their HTML already has the
+final width.
+
 ## SidebarRail local sizing
 
 Omitted values inherit global Density and Theme. Explicit CSS-pixel values set
