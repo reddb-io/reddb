@@ -2371,6 +2371,7 @@ impl RedDBRuntime {
                     Vec::new()
                 };
                 if q.materialized {
+                    self.prepare_materialized_view_backing(&q.name, query, owner.as_ref())?;
                     // Issue #593 slice 9a — persist the descriptor to
                     // the system catalog so the definition survives a
                     // restart. Upsert semantics (delete-then-insert by
@@ -2448,6 +2449,11 @@ impl RedDBRuntime {
                 if q.materialized || existed {
                     // Try the materialised cache too — silent if absent.
                     self.inner.materialized_views.write().remove(&q.name);
+                    // The stored rows go before the record of their owner,
+                    // so nobody can read them without it.
+                    if removed_materialized || q.materialized {
+                        self.drop_materialized_view_backing(&q.name)?;
+                    }
                     // Issue #593 slice 9a — remove any persisted
                     // catalog row. Idempotent: a no-op when the view
                     // was never materialized (no row was ever written).
@@ -2456,12 +2462,6 @@ impl RedDBRuntime {
                         store.as_ref(),
                         &q.name,
                     )?;
-                }
-                // Issue #594 slice 9b — drop the backing collection
-                // that was provisioned at CREATE time. Only mat views
-                // ever had one; regular views never did.
-                if removed_materialized || q.materialized {
-                    self.drop_materialized_view_backing(&q.name)?;
                 }
                 // Drop any plan / result cache entries that baked the
                 // view body into their QueryExpr.
@@ -2506,6 +2506,9 @@ impl RedDBRuntime {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
+                let owner_tenant = owner
+                    .as_ref()
+                    .map(|owner| owner.tenant().map(str::to_string));
                 match self.run_materialized_view_body(&q.name, &view.query, owner) {
                     Ok(inner_result) => {
                         // Issue #595 slice 9c — atomically replace the
@@ -2518,11 +2521,24 @@ impl RedDBRuntime {
                             view_records_to_entities(&q.name, &inner_result.result.records);
                         let row_count = entities.len() as u64;
                         let store = self.inner.db.snapshot().store();
-                        let serialized_records = match store.refresh_collection(&q.name, entities) {
+                        // The rows belong to the definition that produced
+                        // them, not to one that replaced it meanwhile.
+                        let views = self.inner.views.read();
+                        let refreshed = if views
+                            .get(&q.name)
+                            .is_some_and(|current| Arc::ptr_eq(current, &view))
+                        {
+                            store
+                                .refresh_collection(&q.name, entities)
+                                .map_err(|error| error.to_string())
+                        } else {
+                            Err("the view was replaced or dropped during the refresh".to_string())
+                        };
+                        drop(views);
+                        let serialized_records = match refreshed {
                             Ok(records) => records,
-                            Err(err) => {
+                            Err(msg) => {
                                 let duration_ms = started.elapsed().as_millis() as u64;
-                                let msg = err.to_string();
                                 self.inner
                                     .materialized_views
                                     .write()
@@ -2556,13 +2572,17 @@ impl RedDBRuntime {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_millis() as u64;
-                            let record = ChangeRecord::for_refresh(
+                            let mut record = ChangeRecord::for_refresh(
                                 lsn,
                                 timestamp,
                                 q.name.clone(),
                                 serialized_records,
                             )
                             .with_term(self.current_replication_term());
+                            // The definition is not replicated, and the
+                            // replica has to know whose rows these are.
+                            record.metadata = owner_tenant
+                                .map(|tenant| ::serde_json::json!({ "owner_tenant": tenant }));
                             self.stage_or_publish_logical_record(record)?;
                         }
 

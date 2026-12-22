@@ -1466,6 +1466,9 @@ impl<'a> KvAtomicOps<'a> {
                  (kv.default_collection = false)"
             )));
         }
+        // A refused write leaves no collection behind.
+        self.runtime
+            .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         store
             .create_collection(collection)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;

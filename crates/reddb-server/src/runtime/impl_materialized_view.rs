@@ -790,7 +790,9 @@ impl RedDBRuntime {
         swept_total
     }
 
-    fn authentication_enabled(&self) -> Option<Arc<crate::auth::store::AuthStore>> {
+    pub(in crate::runtime) fn authentication_enabled(
+        &self,
+    ) -> Option<Arc<crate::auth::store::AuthStore>> {
         self.inner
             .auth_store
             .read()
@@ -824,6 +826,44 @@ impl RedDBRuntime {
             )));
         }
         Ok(Some(MaterializedViewOwner::User(owner, role)))
+    }
+
+    /// Called under the view lock, before a definition is stored. The rows a
+    /// view holds are those one definition gave one owner, so they go when
+    /// either changes. A view keeps other tenants out of its collection, so a
+    /// tenant cannot create one over a collection that is not a view.
+    pub(super) fn prepare_materialized_view_backing(
+        &self,
+        name: &str,
+        source_sql: &str,
+        owner: Option<&MaterializedViewOwner>,
+    ) -> RedDBResult<()> {
+        use crate::runtime::continuous_materialized_view::{load_all, view_ownership};
+
+        let store = self.inner.db.snapshot().store();
+        if store.get_collection(name).is_none() {
+            return Ok(());
+        }
+        if view_ownership(store.as_ref(), Some(&[name]))?.is_empty() {
+            return if owner.and_then(MaterializedViewOwner::tenant).is_some() {
+                Err(RedDBError::Query(format!(
+                    "collection {name} already exists and is not a materialized view"
+                )))
+            } else {
+                Ok(())
+            };
+        }
+        let unchanged = load_all(store.as_ref())?.into_iter().any(|previous| {
+            previous.name == name
+                && previous.source_sql == source_sql
+                && previous.owner.as_ref() == owner
+        });
+        if !unchanged {
+            store
+                .refresh_collection(name, Vec::new())
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        Ok(())
     }
 
     /// The definition a refresh runs and its owner, read together: a body

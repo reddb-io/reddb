@@ -128,12 +128,18 @@ While authentication is enabled:
 - When the user loses a right the query needs, is disabled or is deleted, the
   refresh fails. The stored rows stay as they are. The error is in
   `last_error` of `red.materialized_views` and in the server log.
-- `CREATE OR REPLACE MATERIALIZED VIEW` makes the caller the new owner.
+- `CREATE OR REPLACE MATERIALIZED VIEW` makes the caller the new owner. When the
+  owner or the definition changes, the view is empty until its next refresh.
+- A view created by a user of a tenant belongs to that tenant. Only its users,
+  as far as their policies allow, and platform administrators can read,
+  refresh, replace, change or drop it. For everyone else it is not listed. To
+  share a view between tenants, create it as a user without a tenant.
 
 A view created while authentication was disabled, or by a version that did not
 record an owner, is not refreshed until you recreate it with
-`CREATE OR REPLACE MATERIALIZED VIEW`. Its stored rows are still served. Check
-that every user who may read the view may see them.
+`CREATE OR REPLACE MATERIALIZED VIEW`. Until then users of a tenant cannot use
+it, and only a platform administrator can recreate it for them. Users without a
+tenant still get its stored rows, so check that all of them may see these.
 
 ## Views with RLS and tenancy
 

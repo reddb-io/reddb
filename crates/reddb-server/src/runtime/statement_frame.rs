@@ -2766,5 +2766,19 @@ fn scope_visible_collections(
     if !role.can_admin() {
         visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
     }
+    // After the cache as well: the owner of a materialized view can change.
+    if store.is_enabled() {
+        match super::authz::privilege::refused_views(db.store().as_ref(), None) {
+            Ok(refused) => {
+                for (name, _) in refused {
+                    visible.remove(&name);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot read who owns the materialized views");
+                visible.clear();
+            }
+        }
+    }
     visible
 }
