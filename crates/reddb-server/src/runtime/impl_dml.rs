@@ -2205,9 +2205,9 @@ impl RedDBRuntime {
                             )?;
                             let (columns, values) = pairwise_columns_values(&document_values);
                             let body = find_document_body_json(&columns, &values)?;
-                            let conflict_fields =
-                                document_on_conflict_fields(&document_values, &body)?;
                             if let Some(clause) = &query.on_conflict {
+                                let conflict_fields =
+                                    document_on_conflict_fields(&document_values, &body)?;
                                 if let Some(conflict_id) = self
                                     .on_conflict_unique_index_conflict_id(
                                         &query.table,
@@ -2251,7 +2251,7 @@ impl RedDBRuntime {
                                 node_links: Vec::new(),
                                 vector_links: Vec::new(),
                             };
-                            let output = self.create_document(input)?;
+                            let output = self.create_document_inner(input, true)?;
                             if query.returning.is_some() {
                                 let fields = output
                                     .entity
@@ -6619,6 +6619,191 @@ mod tests {
                 "{label}: vector row must survive aborted DELETE"
             );
         }
+    }
+
+    #[test]
+    fn b147e_document_batches_preserve_nested_fields() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE DOCUMENT docs").unwrap();
+        for batch in 0..10 {
+            let values = (0..100)
+                .map(|row| {
+                    let id = 100 * batch + row;
+                    format!(r#"({{"doc_id":{id},"title":"item-{id}","active":true,"details":{{"label":"group-{batch}","tags":["one","two"]}},"score":1.25,"optional":null}})"#)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let inserted = rt
+                .execute_query(&format!("INSERT INTO docs DOCUMENT VALUES {values}"))
+                .unwrap();
+            assert_eq!(inserted.affected_rows, 100);
+        }
+        let rows = rt
+            .execute_query("SELECT title FROM docs WHERE details.label = 'group-9' ORDER BY doc_id")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), 100);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.get("title"),
+                Some(&Value::text(format!("item-{}", 900 + i)))
+            );
+        }
+    }
+
+    #[test]
+    fn b147e_document_returning_and_rollback_survive_reopen() {
+        for binary in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("docs.rdb");
+            let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            let mut ids = Vec::new();
+            {
+                let rt = open();
+                rt.execute_query("CREATE DOCUMENT docs").unwrap();
+                rt.execute_query(&format!(
+                    "SET CONFIG storage.binary_document_body = {binary}"
+                ))
+                .unwrap();
+                assert_eq!(rt.binary_document_body_enabled(), binary);
+                let err = rt
+                    .execute_query(
+                        r#"INSERT INTO docs DOCUMENT VALUES ({"title":"prefix"}),({"rid":3})"#,
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains("reserved system field"), "{err}");
+                let result = rt.execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"title":"first","info":{"tag":"a"}}),({"title":"second","info":{"tag":"b"}}) RETURNING *"#).unwrap();
+                assert_eq!(result.affected_rows, 2);
+                assert_eq!(result.result.records.len(), 2);
+                for row in &result.result.records {
+                    ids.push(match row.get("rid") {
+                        Some(Value::UnsignedInteger(id)) => *id,
+                        Some(Value::Integer(id)) => *id as u64,
+                        other => panic!("expected a returned document id, got {other:?}"),
+                    });
+                }
+                rt.checkpoint().unwrap();
+            }
+            let rt = open();
+            assert_eq!(
+                rt.execute_query("SELECT rid FROM docs")
+                    .unwrap()
+                    .result
+                    .records
+                    .len(),
+                2
+            );
+            for (id, expected) in ids.into_iter().zip([
+                r#"{"title":"first","info":{"tag":"a"}}"#,
+                r#"{"title":"second","info":{"tag":"b"}}"#,
+            ]) {
+                let entity = rt
+                    .db()
+                    .store()
+                    .get("docs", crate::storage::EntityId::new(id))
+                    .unwrap();
+                let crate::storage::EntityData::Row(row) = entity.data else {
+                    panic!("expected a row")
+                };
+                let Some(Value::Json(bytes)) = row.get_field("body") else {
+                    panic!("expected a document body")
+                };
+                assert_eq!(crate::document_body::is_binary_container(bytes), binary);
+                let body = if binary {
+                    crate::document_body::decode_container_to_json(bytes).unwrap()
+                } else {
+                    crate::json::from_slice(bytes).unwrap()
+                };
+                assert_eq!(
+                    body,
+                    crate::json::from_str::<crate::json::Value>(expected).unwrap()
+                );
+            }
+            if !binary {
+                continue;
+            }
+            let hits = rt
+                .execute_query("SELECT title FROM docs WHERE info.tag = 'b'")
+                .unwrap()
+                .result
+                .records;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].get("title"), Some(&Value::text("second")));
+        }
+    }
+
+    #[test]
+    fn b147e_document_tenant_injection_precedes_body_encoding() {
+        use crate::application::entity::CreateDocumentInput;
+        use crate::runtime::execution_context::{clear_current_tenant, set_current_tenant};
+
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE DOCUMENT docs").unwrap();
+        rt.register_tenant_table("docs", "body.tenant_id");
+        let insert = |json: &str| {
+            rt.create_document_inner(
+                CreateDocumentInput {
+                    collection: "docs".into(),
+                    body: crate::json::from_str(json).unwrap(),
+                    metadata: vec![],
+                    node_links: vec![],
+                    vector_links: vec![],
+                },
+                true,
+            )
+        };
+        for binary in [false, true] {
+            rt.execute_query(&format!(
+                "SET CONFIG storage.binary_document_body = {binary}"
+            ))
+            .unwrap();
+            set_current_tenant("alpha".into());
+            let inserted = insert(r#"{"title":"item"}"#);
+            let mismatch = insert(r#"{"tenant_id":"beta"}"#);
+            clear_current_tenant();
+            assert!(
+                matches!(mismatch, Err(err) if err.to_string().contains("must match active tenant"))
+            );
+            let entity = inserted.unwrap().entity.unwrap();
+            let crate::storage::EntityData::Row(row) = entity.data else {
+                panic!("expected a row")
+            };
+            let Some(Value::Json(bytes)) = row.get_field("body") else {
+                panic!("expected a body")
+            };
+            assert_eq!(crate::document_body::is_binary_container(bytes), binary);
+            let body: crate::json::Value = crate::document_body::decode_container_to_json(bytes)
+                .unwrap_or_else(|| crate::json::from_slice(bytes).unwrap());
+            assert_eq!(
+                body.get("tenant_id").and_then(crate::json::Value::as_str),
+                Some("alpha")
+            );
+        }
+    }
+
+    #[test]
+    fn b147e_document_conflicts_keep_excluded_fields_and_returning() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE DOCUMENT profiles").unwrap();
+        rt.execute_query("CREATE UNIQUE INDEX profile_email ON profiles (email) USING HASH")
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO profiles DOCUMENT VALUES ({"email":"a","name":"Ada"}),({"email":"b","name":"Ben"})"#).unwrap();
+        let ignored = rt.execute_query(r#"INSERT INTO profiles DOCUMENT VALUES ({"email":"a","name":"ignored"}),({"email":"b","name":"ignored"}) ON CONFLICT (email) DO NOTHING"#).unwrap();
+        assert_eq!(ignored.affected_rows, 0);
+        let updated = rt.execute_query(r#"INSERT INTO profiles DOCUMENT VALUES ({"email":"a","name":"Ann"}) ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name RETURNING email, name"#).unwrap();
+        assert_eq!(updated.affected_rows, 1);
+        assert_eq!(
+            updated.result.records[0].get("name"),
+            Some(&Value::text("Ann"))
+        );
+        let original = rt
+            .execute_query("SELECT name FROM profiles WHERE email = 'b'")
+            .unwrap();
+        assert_eq!(
+            original.result.records[0].get("name"),
+            Some(&Value::text("Ben"))
+        );
     }
 
     // Thread-local hooks let a test stop the writer between saves without sleeps.
