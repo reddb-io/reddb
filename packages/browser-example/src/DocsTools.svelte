@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, Input } from '@reddb-io/design-system/base'
+  import { Button, Input, Skeleton } from '@reddb-io/design-system/base'
   import { label, select } from '@reddb-io/design-system/base/recipes'
   import { onMount, tick, type ComponentProps } from 'svelte'
   import { List, Terminal } from '@lucide/svelte'
@@ -469,7 +469,11 @@
           </div>
         {/if}
         {#if composing && !CodeField}
-          <p role="status">{editorUnavailable ? 'Could not load the SQL editor. Reopen it to retry.' : 'Loading SQL editor…'}</p>
+          {#if editorUnavailable}
+            <p role="alert">Could not load the SQL editor. Reopen it to retry.</p>
+          {:else}
+            <div class="tools-form"><Skeleton shape="rectangle" label="Loading SQL editor" /></div>
+          {/if}
         {:else if composing && CodeField}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions: the form delegates Ctrl+Enter from the native SQL textbox. -->
           <form class="tools-form" bind:this={editor} onsubmit={e => {
