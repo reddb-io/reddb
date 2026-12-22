@@ -1364,6 +1364,8 @@ impl RedDB {
         Ok(())
     }
 
+    /// WAL records that no checkpoint has covered yet. The commits of one append
+    /// share a record, so this can be lower than the number of commits.
     pub fn embedded_pending_wal_records(&self) -> Option<u64> {
         if self.paged_mode || !embedded_single_file_selected(&self.options) {
             return None;

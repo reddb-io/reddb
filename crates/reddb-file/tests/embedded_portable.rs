@@ -513,6 +513,53 @@ fn damage_in_a_commit_this_handle_confirmed_is_refused() {
 }
 
 #[test]
+fn an_append_never_overwrites_a_commit_this_process_confirmed() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("confirmed.rdb");
+    EmbeddedRdbArtifact::create(&path).expect("create");
+    let commits = [value(500), value(700), value(900)];
+    let mut starts = Vec::new();
+    for commit in &commits {
+        let state = EmbeddedRdbArtifact::append_wal_payloads(&path, std::slice::from_ref(commit))
+            .expect("confirmed commit");
+        let end = usize::try_from(state.manifest.wal_recovery_boundary).expect("offset");
+        starts.push(end - commit.len() - FRAME_HEADER);
+    }
+    let intact = std::fs::read(&path).expect("bytes");
+    for frame in starts {
+        // Without its first bytes a frame looks like the unused end of the log.
+        for at in [frame, frame + 12, frame + 20, frame + FRAME_HEADER + 10] {
+            let mut bytes = intact.clone();
+            bytes[at] ^= 0xFF;
+            std::fs::write(&path, &bytes).expect("damage");
+            let error = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"next".to_vec()])
+                .expect_err("the append would replace a confirmed commit");
+            assert!(error.to_string().contains("wal zone"), "{error}");
+            assert_eq!(std::fs::read(&path).expect("bytes"), bytes);
+        }
+    }
+    std::fs::write(&path, &intact).expect("repair");
+    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"next".to_vec()]).expect("intact log");
+}
+
+#[test]
+fn a_damaged_page_full_of_small_commits_is_refused() {
+    let commits = vec![vec![7u8]; 300];
+    let intact = file_with(&commits);
+    let second = wal_offset(&intact) + FRAME_HEADER + 1;
+    // The damage starts after the sequence number, in the length, or in the
+    // payload, and reaches over many complete headers.
+    for at in [28, 40, FRAME_HEADER] {
+        let mut bytes = intact.clone();
+        bytes[second + at..second + at + PAGE].fill(0);
+        let error = open_bytes(bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{at}: opened over damaged commits"));
+        assert!(error.to_string().contains("wal zone"), "{error}");
+    }
+}
+
+#[test]
 fn a_stored_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
     // The value holds a complete frame with the same generation and a higher
     // sequence number, such as a copy of another database would.
@@ -532,6 +579,75 @@ fn a_stored_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
         vec![b"confirmed".to_vec()]
     );
     assert!(file.state().expect("state").ignored_wal_tail.is_some());
+}
+
+#[test]
+fn an_older_value_that_looks_like_a_later_commit_does_not_lock_the_file() {
+    // The value is stored before a checkpoint, so its bytes are still in the
+    // log region when a later commit is interrupted. It holds complete frames
+    // of the generation that follows, with sequence numbers that no commit in
+    // this region can have.
+    let image = Rc::new(RefCell::new(Image::default()));
+    let mut file = EmbeddedRdbFile::create(MemoryFile::new(&image), "memory.rdb", b"RDSTbase", 1)
+        .expect("create");
+    let checkpointed = |file: &mut EmbeddedRdbFile<MemoryFile>| {
+        file.write_snapshot(b"RDSTcheckpoint", 64 * 1024)
+            .expect("checkpoint")
+            .selected_superblock
+            .generation
+    };
+    let generation = checkpointed(&mut file);
+    let mut stored = value(PAGE);
+    for later in 1..20 {
+        for sequence in [2_000, u64::MAX] {
+            stored.extend_from_slice(&frame(generation + later, sequence, b"planted"));
+        }
+    }
+    file.append_wal_payloads(&[stored]).expect("stored value");
+    let current = checkpointed(&mut file);
+    assert!((generation + 1..generation + 20).contains(&current));
+    file.append_wal_payloads(&[b"confirmed".to_vec()])
+        .expect("confirmed commit");
+    let interrupted = file
+        .append_wal_payloads(&[value(2 * PAGE)])
+        .expect("last commit");
+    drop(file);
+    let end = usize::try_from(interrupted.manifest.wal_recovery_boundary).expect("offset");
+    let start = end - 2 * PAGE - FRAME_HEADER;
+    let bytes = image.borrow().durable.clone();
+    let planted = frame(current, 2_000, b"planted");
+    assert!(
+        bytes.windows(planted.len()).any(|window| window == planted),
+        "the planted frame must still be in the log region"
+    );
+
+    // Either the payload or the end of the header never reached the disk.
+    for missing in [start + PAGE..end, start + 28..end] {
+        let mut bytes = bytes.clone();
+        bytes[missing].fill(0);
+        let mut file = open_bytes(bytes).expect("open");
+        assert_eq!(
+            file.read_wal_payloads().expect("WAL"),
+            vec![b"confirmed".to_vec()]
+        );
+        assert!(file.state().expect("state").ignored_wal_tail.is_some());
+    }
+}
+
+/// A complete frame that follows a commit with checksum 0.
+fn frame(generation: u64, sequence: u64, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = b"RDBEWAL1".to_vec();
+    bytes.extend_from_slice(&3u16.to_le_bytes());
+    bytes.extend_from_slice(&(FRAME_HEADER as u16).to_le_bytes());
+    bytes.extend_from_slice(&generation.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    let header_crc = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&header_crc.to_le_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
 }
 
 fn action(name_len: usize, seed: u8) -> Vec<u8> {

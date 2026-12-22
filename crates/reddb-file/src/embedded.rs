@@ -829,15 +829,20 @@ fn complete_frame_follows<F: VfsFile>(
     let bytes = reader.buf.as_slice();
     // An intact header gives the exact extent of the damaged payload. Skip it:
     // a stored value may itself contain bytes that look like a frame.
-    let mut start = v3_frame_end_from_intact_header(bytes, damaged_at).unwrap_or(damaged_at + 1);
+    let next_frame = v3_frame_end_from_intact_header(bytes, damaged_at)
+        .unwrap_or(damaged_at + WAL_FRAME_HEADER_BYTES);
+    let mut start = next_frame;
     while let Some(found) = bytes.get(start..).and_then(|rest| {
         rest.windows(WAL_FRAME_MAGIC.len())
             .position(|window| window == WAL_FRAME_MAGIC)
     }) {
         let candidate = start + found;
-        if standalone_v3_frame_sequence(bytes, candidate, base_generation)
-            .is_some_and(|sequence| sequence > damaged_sequence)
-        {
+        // The rest of the region holds older values, which may look like a frame
+        // too. Only this many commits fit between the damaged one and this one.
+        let commits_between = ((candidate - next_frame) / WAL_FRAME_HEADER_BYTES) as u64;
+        if standalone_v3_frame_sequence(bytes, candidate, base_generation).is_some_and(|sequence| {
+            sequence > damaged_sequence && sequence - damaged_sequence - 1 <= commits_between
+        }) {
             return Ok(true);
         }
         start = candidate + 1;

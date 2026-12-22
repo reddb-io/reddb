@@ -858,13 +858,11 @@ impl EmbeddedRdbArtifact {
         native_lock::lock_exclusive(&file)?;
 
         let open = Self::open_inner_with_file(&mut NativeFile(&mut file), path, false)?;
-        // This process confirmed a longer log on the same root. The damaged
-        // frame is one of those commits, not one that was interrupted.
-        if open.ignored_wal_tail.is_some()
-            && path_guard.confirmed.is_some_and(|(root, live_bytes)| {
-                root == open.selected_superblock && live_bytes > open.manifest.wal_live_bytes
-            })
-        {
+        // This process confirmed a longer log on the same root, so the log ends
+        // in one of those commits and not in one that was interrupted.
+        if path_guard.confirmed.is_some_and(|(root, live_bytes)| {
+            root == open.selected_superblock && live_bytes > open.manifest.wal_live_bytes
+        }) {
             return Err(RdbFileError::ZoneUnrecoverable {
                 zone: "wal",
                 path: path.to_path_buf(),
