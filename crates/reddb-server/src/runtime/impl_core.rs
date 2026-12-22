@@ -1094,7 +1094,19 @@ impl RedDBRuntime {
             }
         };
 
-        let query_result = match expr {
+        let changes_accounts = matches!(
+            expr,
+            QueryExpr::Grant(_)
+                | QueryExpr::Revoke(_)
+                | QueryExpr::AlterUser(_)
+                | QueryExpr::CreateUser(_)
+                | QueryExpr::CreateIamPolicy { .. }
+                | QueryExpr::DropIamPolicy { .. }
+                | QueryExpr::AttachPolicy { .. }
+                | QueryExpr::DetachPolicy { .. }
+                | QueryExpr::MigratePolicyMode { dry_run: false, .. }
+        );
+        let mut query_result = match expr {
             QueryExpr::Function(ref command) => self.execute_function(query, command),
             QueryExpr::Graph(_) | QueryExpr::Path(_) => {
                 self.execute_materialized_graph(query, mode, statement, &expr)
@@ -3019,6 +3031,12 @@ impl RedDBRuntime {
                 "unsupported command in runtime dispatcher".to_string(),
             )),
         };
+        if changes_accounts {
+            if let (Ok(result), Some(store)) = (&mut query_result, self.auth_store()) {
+                result.notice = crate::auth::unsaved_accounts::unsaved_change_warning(&store)
+                    .map(str::to_string);
+            }
+        }
 
         if _query_budget.is_some() {
             super::query_budget::charge(0)?;

@@ -35,6 +35,7 @@ pub mod scope_cache;
 pub mod scram;
 pub mod self_lock_guard;
 pub mod store;
+pub(crate) mod unsaved_accounts;
 pub mod vault;
 
 pub use scope_cache::{AuthCache, AuthCacheStats, ScopeKey, DEFAULT_TTL as DEFAULT_SCOPE_TTL};

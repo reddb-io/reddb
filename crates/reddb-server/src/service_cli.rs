@@ -2107,6 +2107,13 @@ fn build_runtime_with_bootstrap(
             maybe_apply_policy_break_glass(&auth_store);
         }
     }
+    // With login off the server may never have accounts, so only a change warns.
+    if auth_store.is_enabled() {
+        if let Some(warning) = crate::auth::unsaved_accounts::unsaved_accounts_warning(&auth_store)
+        {
+            tracing::warn!("login is on, but {warning}");
+        }
+    }
 
     // Background session purge (every 5 minutes)
     {

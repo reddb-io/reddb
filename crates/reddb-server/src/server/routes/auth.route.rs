@@ -347,7 +347,7 @@ fn auth_bootstrap(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRe
     if let Some(deny) = require_json_body(req) {
         return Some(deny);
     }
-    Some(server.handle_auth_bootstrap(req.headers, req.body.to_vec()))
+    Some(server.warn_unsaved_accounts(server.handle_auth_bootstrap(req.headers, req.body.to_vec())))
 }
 
 fn auth_login(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -383,12 +383,21 @@ fn auth_users_list(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpR
 }
 
 fn auth_users_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_create_user(req.headers, req.body.to_vec(), None))
+    Some(server.warn_unsaved_accounts(server.handle_auth_create_user(
+        req.headers,
+        req.body.to_vec(),
+        None,
+    )))
 }
 
 fn auth_users_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let username = req.matched.params.get("username")?;
-    Some(server.handle_auth_delete_user(req.headers, req.query, None, username))
+    Some(server.warn_unsaved_accounts(server.handle_auth_delete_user(
+        req.headers,
+        req.query,
+        None,
+        username,
+    )))
 }
 
 fn auth_tenants_list(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -404,13 +413,22 @@ fn auth_tenant_users_list(server: &RedDBServer, req: &RouteRequest<'_>) -> Optio
 
 fn auth_tenant_users_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let tenant = req.matched.params.get("tenant")?;
-    Some(server.handle_auth_create_user(req.headers, req.body.to_vec(), Some(tenant)))
+    Some(server.warn_unsaved_accounts(server.handle_auth_create_user(
+        req.headers,
+        req.body.to_vec(),
+        Some(tenant),
+    )))
 }
 
 fn auth_tenant_users_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let tenant = req.matched.params.get("tenant")?;
     let username = req.matched.params.get("username")?;
-    Some(server.handle_auth_delete_user(req.headers, req.query, Some(tenant), username))
+    Some(server.warn_unsaved_accounts(server.handle_auth_delete_user(
+        req.headers,
+        req.query,
+        Some(tenant),
+        username,
+    )))
 }
 
 fn auth_policies_list(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -422,16 +440,24 @@ fn auth_can(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse
 }
 
 fn auth_api_keys_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_create_api_key(req.headers, req.body.to_vec()))
+    Some(
+        server.warn_unsaved_accounts(
+            server.handle_auth_create_api_key(req.headers, req.body.to_vec()),
+        ),
+    )
 }
 
 fn auth_api_keys_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let key = req.matched.params.get("key")?;
-    Some(server.handle_auth_revoke_api_key(req.headers, key))
+    Some(server.warn_unsaved_accounts(server.handle_auth_revoke_api_key(req.headers, key)))
 }
 
 fn auth_change_password(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_auth_change_password(req.headers, req.body.to_vec()))
+    Some(
+        server.warn_unsaved_accounts(
+            server.handle_auth_change_password(req.headers, req.body.to_vec()),
+        ),
+    )
 }
 
 fn auth_logout(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -457,5 +483,5 @@ fn auth_whoami(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespo
 }
 
 fn auth_admin_users_create(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_admin_create_user(req.body.to_vec()))
+    Some(server.warn_unsaved_accounts(server.handle_admin_create_user(req.body.to_vec())))
 }
