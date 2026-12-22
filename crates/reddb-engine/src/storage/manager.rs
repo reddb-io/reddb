@@ -4306,6 +4306,31 @@ impl SegmentManager {
     pub fn scan_batches(
         &self,
         snapshot: Option<&SnapshotContext>,
+        before_work: impl FnMut() -> bool,
+        consume: impl FnMut(&[UnifiedEntity]) -> bool,
+    ) -> bool {
+        self.scan_batches_where(
+            |entity| Self::scan_entity_visible(snapshot, entity),
+            before_work,
+            consume,
+        )
+    }
+
+    /// [`scan_batches`](Self::scan_batches) over every stored version, visible
+    /// or not. For state shared between snapshots; the caller must check the
+    /// visibility of each entity before it reaches a result.
+    #[doc(hidden)]
+    pub fn scan_physical_batches(
+        &self,
+        before_work: impl FnMut() -> bool,
+        consume: impl FnMut(&[UnifiedEntity]) -> bool,
+    ) -> bool {
+        self.scan_batches_where(|_| true, before_work, consume)
+    }
+
+    fn scan_batches_where(
+        &self,
+        keep: impl Fn(&UnifiedEntity) -> bool,
         mut before_work: impl FnMut() -> bool,
         mut consume: impl FnMut(&[UnifiedEntity]) -> bool,
     ) -> bool {
@@ -4343,7 +4368,7 @@ impl SegmentManager {
                     return false;
                 }
                 self.for_each_id(&ids, |_, entity| {
-                    if Self::scan_entity_visible(snapshot, entity) {
+                    if keep(entity) {
                         batch.push(entity.clone());
                     }
                 });

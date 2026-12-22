@@ -398,7 +398,10 @@ pub(crate) fn runtime_vector_matches(
                     let fetch_k = if rls_enabled || filter.is_some() {
                         candidates.len()
                     } else {
+                        // Hidden rows are rejected below; do not let them take
+                        // the place of rows this search can return.
                         k.saturating_mul(crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH)
+                            .saturating_add(sq8_index.hidden())
                             .min(candidates.len())
                     };
                     if fetch_k > 0 && fetch_k < candidates.len() {
@@ -585,25 +588,29 @@ pub(crate) fn runtime_vector_matches(
         })
     });
 
+    // Read hidden versions only when they have a cache to go to.
+    let physical = sq8_builder.is_some();
     let mut consider = |entity: &UnifiedEntity,
                         preloaded_metadata: Option<Option<&Metadata>>|
      -> RedDBResult<()> {
         stats.candidates_examined += 1;
-        if (snapshot.is_none() && entity.xmax != 0)
-            || !crate::runtime::impl_core::entity_visible_with_context(snapshot.as_ref(), entity)
-        {
-            stats.visibility_rejected += 1;
-            return Ok(());
-        }
-        // Piggyback SQ8 quantization on all visible matching-dim vectors before
-        // query-specific RLS/metadata filtering so the cached SQ8 index stays
-        // collection-wide and complete for future queries.
+        let visible = (snapshot.is_some() || entity.xmax == 0)
+            && crate::runtime::impl_core::entity_visible_with_context(snapshot.as_ref(), entity);
+        // Piggyback SQ8 quantization on every stored matching-dim vector before
+        // visibility and query-specific RLS/metadata filtering. The cache key
+        // counts stored rows and does not change on commit, so a row left out
+        // because only this snapshot cannot see it would stay lost to later
+        // searches. They check visibility again when they rerank.
         if let EntityData::Vector(data) = &entity.data {
             if data.dense.len() == vector.len() {
                 if let Some(builder) = sq8_builder.as_mut() {
-                    builder.push(entity.id, &data.dense);
+                    builder.push(entity.id, &data.dense, visible);
                 }
             }
+        }
+        if !visible {
+            stats.visibility_rejected += 1;
+            return Ok(());
         }
         if rls_enabled
             && !runtime.search_entity_rls_allowed_with_metadata(
@@ -655,7 +662,11 @@ pub(crate) fn runtime_vector_matches(
     let cold_cursor = {
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
-        manager.try_paged_entity_cursor(snapshot.clone())?
+        if physical {
+            manager.try_paged_physical_cursor()?
+        } else {
+            manager.try_paged_entity_cursor(snapshot.clone())?
+        }
     };
     if let Some(cursor) = cold_cursor {
         for record in cursor {
@@ -665,25 +676,27 @@ pub(crate) fn runtime_vector_matches(
         }
     } else {
         let mut scan_error: Option<RedDBError> = None;
-        manager.scan_batches(
-            snapshot.as_ref(),
-            || crate::runtime::function_budget::charge(1).is_ok(),
-            |batch| {
-                if crate::runtime::function_budget::charge(0).is_err() {
+        let before_work = || crate::runtime::function_budget::charge(1).is_ok();
+        let consume = |batch: &[UnifiedEntity]| {
+            if crate::runtime::function_budget::charge(0).is_err() {
+                return false;
+            }
+            for entity in batch {
+                if crate::runtime::function_budget::charge(1).is_err() {
                     return false;
                 }
-                for entity in batch {
-                    if crate::runtime::function_budget::charge(1).is_err() {
-                        return false;
-                    }
-                    if let Err(err) = consider(entity, None) {
-                        scan_error = Some(err);
-                        return false;
-                    }
+                if let Err(err) = consider(entity, None) {
+                    scan_error = Some(err);
+                    return false;
                 }
-                true
-            },
-        );
+            }
+            true
+        };
+        if physical {
+            manager.scan_physical_batches(before_work, consume);
+        } else {
+            manager.scan_batches(snapshot.as_ref(), before_work, consume);
+        }
         if let Some(err) = scan_error {
             return Err(err);
         }
