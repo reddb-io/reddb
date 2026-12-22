@@ -336,6 +336,12 @@ impl Iterator for PagedEntityCursor {
     }
 }
 
+struct FirstBaseInserts<'a> {
+    revisions: &'a [(u64, u64)],
+    ids: &'a [EntityId],
+    omitted: &'a dyn Fn(&UnifiedEntity) -> bool,
+}
+
 impl SegmentManager {
     /// Visit the physical base and resident replacements without an ID-order
     /// workspace. This is for order-independent metadata reductions, not SQL
@@ -810,7 +816,9 @@ impl SegmentManager {
             format_version,
             read_bytes_max,
             total_entities,
-        );
+            None,
+        )
+        .expect("unconditional backing installation");
     }
 
     /// The host must fence writers and publish the new durable tree first.
@@ -831,9 +839,55 @@ impl SegmentManager {
             format_version,
             read_bytes_max,
             total_entities,
-        );
+            None,
+        )
+        .expect("unconditional backing installation");
     }
 
+    /// Publish a first, disjoint base while retaining the inserts excluded by
+    /// the host's checkpoint snapshot. The caller holds the publication fence
+    /// and supplies strictly increasing physical IDs from that exact cut.
+    /// The predicate runs under segment locks and must not reenter the manager.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_first_backing_with_inserts<
+        P: crate::storage::page_store::PageStore + Send + Sync + 'static,
+    >(
+        &self,
+        source: crate::storage::collection_read::PagedCollection<P>,
+        root_page: u32,
+        format_version: u32,
+        read_bytes_max: usize,
+        projected: u64,
+        revisions: &[(u64, u64)],
+        inserts: &[EntityId],
+        omitted: impl Fn(&UnifiedEntity) -> bool,
+    ) -> Option<Vec<(u64, u64)>> {
+        let mut backing = self.backing.try_write()?;
+        if backing.is_some()
+            || inserts.is_empty()
+            || inserts.len() > 1024
+            || inserts.windows(2).any(|pair| pair[0] >= pair[1])
+            || projected.checked_add(inserts.len() as u64)? != self.count() as u64
+        {
+            return None;
+        }
+        self.install_backing_in(
+            &mut backing,
+            Arc::new(source),
+            root_page,
+            format_version,
+            read_bytes_max,
+            projected,
+            Some(FirstBaseInserts {
+                revisions,
+                ids: inserts,
+                omitted: &omitted,
+            }),
+        )?;
+        Some(self.checkpoint_revisions())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn install_backing_in(
         &self,
         backing: &mut Option<BackingRead>,
@@ -842,10 +896,52 @@ impl SegmentManager {
         format_version: u32,
         read_bytes_max: usize,
         total_entities: u64,
-    ) {
+        retain: Option<FirstBaseInserts<'_>>,
+    ) -> Option<()> {
         let mut consolidation = self.consolidation.write();
         let mut growing = self.growing.write();
         let mut sealed = self.sealed.write();
+        // Capture each entity and its metadata under the same segment guard.
+        // Validate the complete cut before retiring any of the old segments.
+        let overlay = if let Some(cut) = retain {
+            let segments = growing
+                .iter()
+                .chain(sealed.iter())
+                .map(|segment| segment.try_read())
+                .collect::<Option<Vec<_>>>()?;
+            if !segments
+                .iter()
+                .map(|s| (s.id(), s.checkpoint_revision()))
+                .eq(cut.revisions.iter().copied())
+            {
+                return None;
+            }
+            let mut segment = GrowingSegment::new(
+                self.next_segment_id.fetch_add(1, Ordering::SeqCst),
+                &self.collection,
+            );
+            if !self.config.track_checkpoint_mutations {
+                segment.set_track_checkpoint_mutations(false);
+            }
+            for &id in cut.ids {
+                let owner = segments.iter().find(|s| s.contains(id))?;
+                let entity = owner.get(id)?;
+                if !(cut.omitted)(entity) {
+                    return None;
+                }
+                let metadata = owner.get_metadata(id);
+                if metadata
+                    .as_ref()
+                    .is_some_and(|m| metadata_expiry_deadline_ms(entity, m).is_some())
+                {
+                    return None;
+                }
+                segment.adopt_dirty_entity(entity.clone(), metadata);
+            }
+            Some(segment)
+        } else {
+            None
+        };
         let mut retired = self.retired.write();
         if let Some(source) = growing.take() {
             self.restore_sequence_id_next(source.read().sequence_id_next());
@@ -858,8 +954,15 @@ impl SegmentManager {
         }
         *consolidation = None;
         self.entity_segment.write().clear();
-        self.total_entities_atomic
-            .store(total_entities, Ordering::Relaxed);
+        if let Some(segment) = overlay {
+            // The physical count already includes these resident inserts. Only
+            // the projected count belongs to the immutable backing below.
+            segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
+            *growing = Some(Arc::new(ShardedRwLock::new(segment)));
+        } else {
+            self.total_entities_atomic
+                .store(total_entities, Ordering::Relaxed);
+        }
         let max_entity_id = source.max_entity_id().map(|id| id.raw());
         *backing = Some(BackingRead {
             source,
@@ -873,6 +976,7 @@ impl SegmentManager {
         });
         self.backing_revision.fetch_add(1, Ordering::Relaxed);
         self.unconfirmed_removals.lock().clear();
+        Some(())
     }
 
     /// Fence acquisition of new base readers while a host checks all native

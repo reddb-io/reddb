@@ -4419,9 +4419,10 @@ impl UnifiedStore {
         if let Some(limit) = self.config.resident_memory_bytes_max {
             let mut versions = self.checkpoint_versions.write();
             for (name, manager) in collections.iter() {
-                if versions.get(name).is_some_and(|version| {
-                    !version.has_unprojected_rows && version.publication_deferral.is_none()
-                }) {
+                if let Some(version) = versions
+                    .get(name)
+                    .filter(|v| v.publication_deferral.is_none())
+                {
                     if let Some(tree) = btree_indices.get(name) {
                         let _timing = CheckpointPhase::start("install_backing", name);
                         let source = {
@@ -4440,7 +4441,42 @@ impl UnifiedStore {
                         let cut = unchanged_bases.get(name.as_str());
                         let root = tree.root_page_id();
                         let read_max = usize::try_from(limit).unwrap_or(usize::MAX);
-                        let installed = if let Some(reservation) = reservations.remove(name) {
+                        let installed = if version.has_unprojected_rows {
+                            // Full scans and paced catch-up both record an exact projected
+                            // count and revisit every deferred ID at the publication cut.
+                            // Reused trees, sparse deltas and overflow cannot prove that.
+                            let (Some(&projected), Some(inserts)) = (
+                                known_entity_counts.get(name),
+                                version.deferred_rows.as_deref(),
+                            ) else {
+                                continue;
+                            };
+                            // Keep the deferred set for the next visibility change. A
+                            // normalized version still has a key in the tree, so only
+                            // unmodified, hidden inserts may enter this overlay.
+                            manager.publish_first_backing_with_inserts(
+                                source,
+                                root,
+                                self.format_version(),
+                                read_max,
+                                projected,
+                                &version.segments,
+                                inserts,
+                                |entity| {
+                                    entity.xmin != 0
+                                        && version.excluded_xids.contains(&entity.xmin)
+                                        && !version.pending_vault.contains(&entity.id)
+                                        && entity.xmax == 0
+                                        && entity.logical_id() == entity.id
+                                        && entity.branch_version().is_none()
+                                        && entity.cross_refs().is_empty()
+                                        && matches!(
+                                            entity.kind,
+                                            EntityKind::Vector { .. } | EntityKind::TableRow { .. }
+                                        )
+                                },
+                            )
+                        } else if let Some(reservation) = reservations.remove(name) {
                             manager.publish_checkpoint_backing_reserved(
                                 reservation,
                                 cut,
@@ -7057,6 +7093,323 @@ mod checkpoint_work_tests {
 
     fn row(id: u64, value: i64) -> UnifiedEntity {
         UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::Integer(value)])
+    }
+
+    fn b145_batch(rt: &crate::RedDBRuntime, start: usize) {
+        let values = (start..start + 16)
+            .map(|i| format!(r#"([1,0], 'item-{i:02}', '{{"category":"batch"}}')"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        rt.execute_query(&format!(
+            "INSERT INTO emb VECTOR (embedding, content, metadata) VALUES {values}"
+        ))
+        .unwrap();
+    }
+
+    fn b145_visible(rt: &crate::RedDBRuntime, expected: usize) {
+        let rows = rt
+            .execute_query("SELECT content FROM emb ORDER BY content")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), expected);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.get("content"),
+                Some(&Value::text(format!("item-{i:02}")))
+            );
+        }
+        let hits = rt
+            .execute_query(
+                "VECTOR SEARCH emb SIMILAR TO [1,0] WHERE category = 'batch' MODE EXACT LIMIT 64",
+            )
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(hits.len(), expected, "metadata-filtered vector search");
+    }
+
+    #[test]
+    fn b145_first_base_preserves_transactions_across_process_exit() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        const CHILD: &str = "REDDB_TEST_B145_PATH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let rt = open_bounded(Path::new(&path));
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .unwrap();
+            rt.execute_query("CREATE VECTOR emb DIM 2 METRIC cosine")
+                .unwrap();
+            b145_batch(&rt, 0);
+            set_current_connection_id(301);
+            rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .unwrap();
+            b145_visible(&rt, 16);
+            let mode = std::env::var("REDDB_TEST_B145_MODE").unwrap();
+            if mode == "control" {
+                set_current_connection_id(304);
+                rt.checkpoint().unwrap();
+                b145_visible(&rt, 16);
+                std::process::exit(72);
+            }
+            for (connection, start) in [(302, 16), (303, 32)] {
+                set_current_connection_id(connection);
+                rt.execute_query("BEGIN").unwrap();
+                b145_batch(&rt, start);
+            }
+            set_current_connection_id(304);
+            rt.checkpoint().unwrap();
+            let store = rt.db().store();
+            let manager = store.get_collection("emb").unwrap();
+            let pending = store.checkpoint_versions.read()["emb"]
+                .deferred_rows
+                .clone()
+                .unwrap();
+            assert_eq!(pending.len(), 32);
+            assert_eq!(manager.count(), 48);
+            manager
+                .try_with_pinned_backing(|view| {
+                    assert_eq!(view.total_entities(), 16);
+                    assert_eq!(view.resident_identities(), *pending);
+                    Ok(())
+                })
+                .unwrap()
+                .expect("install the first base during both transactions");
+            b145_visible(&rt, 16);
+            if mode == "open" {
+                std::process::exit(73);
+            }
+            set_current_connection_id(302);
+            rt.execute_query("COMMIT").unwrap();
+            set_current_connection_id(303);
+            rt.execute_query("ROLLBACK").unwrap();
+            set_current_connection_id(301);
+            b145_visible(&rt, 16);
+            rt.execute_query("COMMIT").unwrap();
+            set_current_connection_id(304);
+            b145_visible(&rt, 32);
+            // No shutdown checkpoint. Only the committed batch may replay.
+            std::process::exit(74);
+        }
+        let mut control_pages = None;
+        for (mode, code, expected) in [("control", 72, 16), ("open", 73, 16), ("commit", 74, 32)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vectors.rdb");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, &path)
+                .env("REDDB_TEST_B145_MODE", mode);
+            let child = command.output().unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(code),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            {
+                let rt = open_bounded(&path);
+                b145_visible(&rt, expected);
+                rt.checkpoint().unwrap();
+                assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+            }
+            let report = crate::storage::compact::scrub_paged(&path).unwrap();
+            assert!(
+                report.trees.findings.is_empty(),
+                "{mode}: {:?}",
+                report.trees.findings
+            );
+            assert!(report.assets_verified);
+            // Interrupted vector stores can already have unclassified pages.
+            // Compare against an identical crash without pending writers.
+            let baseline = *control_pages.get_or_insert(report.unclassified_pages);
+            assert!(
+                report.unclassified_pages <= baseline,
+                "{mode}: {report:?}, control={baseline}"
+            );
+            b145_visible(&open_bounded(&path), expected);
+        }
+    }
+
+    #[test]
+    fn b145_rollback_alone_does_not_block_the_first_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = open_bounded(&dir.path().join("rollback.rdb"));
+        rt.execute_query("CREATE VECTOR emb DIM 2 METRIC cosine")
+            .unwrap();
+        b145_batch(&rt, 0);
+        rt.execute_query("BEGIN").unwrap();
+        b145_batch(&rt, 16);
+        rt.execute_query("ROLLBACK").unwrap();
+        rt.checkpoint().unwrap();
+        let manager = rt.db().store().get_collection("emb").unwrap();
+        manager
+            .try_with_pinned_backing(|view| {
+                assert_eq!(view.total_entities(), 16);
+                assert_eq!(view.resident_identities().len(), 16);
+                Ok(())
+            })
+            .unwrap()
+            .expect("aborted inserts stay resident and invisible");
+        b145_visible(&rt, 16);
+    }
+
+    #[test]
+    fn b145_indexed_table_document_and_kv_keep_their_views() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        let original = crate::runtime::execution_context::current_connection_id();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.rdb");
+        let rt = open_bounded(&path);
+        let run = |id, sql: &str| {
+            set_current_connection_id(id);
+            rt.execute_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        };
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE t (id INTEGER, grp INTEGER, note TEXT)",
+            "CREATE INDEX t_grp ON t (grp) USING BTREE",
+            "CREATE DOCUMENT docs",
+            "CREATE KV scratch",
+        ] {
+            run(400, sql);
+        }
+        for (id, label) in [(400, "base"), (401, "commit"), (402, "rollback")] {
+            if id != 400 {
+                run(id, "BEGIN");
+            }
+            run(
+                id,
+                &format!("INSERT INTO t (id, grp, note) VALUES ({id}, 7, '{label}')"),
+            );
+            run(
+                id,
+                &format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"note":"{label}"}})"#),
+            );
+            run(id, &format!("KV PUT scratch.k{id} = '{label}'"));
+        }
+        let check = |runtime: &crate::RedDBRuntime, connection, expected: &[&str]| {
+            set_current_connection_id(connection);
+            for (sql, column) in [
+                ("SELECT note FROM t", "note"),
+                ("SELECT note FROM t WHERE grp = 7", "note"),
+                ("SELECT note FROM docs", "note"),
+                ("SELECT key, value FROM scratch ORDER BY key", "value"),
+            ] {
+                let mut actual = runtime
+                    .execute_query(sql)
+                    .unwrap()
+                    .result
+                    .records
+                    .iter()
+                    .map(|row| match row.get(column) {
+                        Some(Value::Text(text)) => text.to_string(),
+                        value => panic!("{column}: {value:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                actual.sort();
+                assert_eq!(actual, expected, "{connection}: {sql}");
+            }
+        };
+        set_current_connection_id(400);
+        rt.checkpoint().unwrap();
+        for name in ["t", "docs"] {
+            assert!(
+                rt.db().store().get_collection(name).unwrap().has_backing(),
+                "{name}"
+            );
+        }
+        check(&rt, 400, &["base"]);
+        check(&rt, 401, &["base", "commit"]);
+        check(&rt, 402, &["base", "rollback"]);
+        run(401, "COMMIT");
+        run(402, "ROLLBACK");
+        check(&rt, 400, &["base", "commit"]);
+        rt.checkpoint().unwrap();
+        drop(rt);
+        check(&open_bounded(&path), 400, &["base", "commit"]);
+        set_current_connection_id(original);
+    }
+
+    #[test]
+    fn b145_first_base_refuses_an_incomplete_or_changed_cut() {
+        for case in [
+            "overflow",
+            "revision",
+            "normalized",
+            "bounded",
+            "branch",
+            "vault",
+            "ttl",
+            "graph",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rt = open_bounded(&dir.path().join("fallback.rdb"));
+            let store = rt.db().store();
+            store.create_collection("rows").unwrap();
+            let manager = store.get_collection("rows").unwrap();
+            let snapshots = rt.snapshot_manager();
+            let xid = snapshots.begin();
+            let mut committed = row(1, 1);
+            if case == "normalized" {
+                committed.xmax = xid;
+            }
+            manager.insert(committed).unwrap();
+            let n = match case {
+                "overflow" => 1025,
+                "bounded" => 1024,
+                _ => 1,
+            };
+            for id in 2..=n + 1 {
+                let mut pending = if case == "graph" {
+                    UnifiedEntity::graph_node(EntityId::new(id), "node", "person", HashMap::new())
+                } else {
+                    row(id, id as i64)
+                };
+                pending.xmin = xid;
+                if case == "branch" {
+                    pending.set_branch_origin(1);
+                }
+                manager.insert(pending).unwrap();
+            }
+            if case == "overflow" {
+                snapshots.rollback(xid);
+            }
+            if case == "vault" {
+                store
+                    .pending_vault_versions
+                    .write()
+                    .insert(EntityId::new(2));
+            }
+            if case == "ttl" {
+                let mut meta = Metadata::new();
+                meta.set("_ttl_ms", MetadataValue::Int(3_600_000));
+                manager.set_metadata(EntityId::new(2), meta).unwrap();
+            }
+            if case == "revision" {
+                let changed = Arc::clone(&manager);
+                set_checkpoint_hook(move || {
+                    let mut replacement = row(2, 42);
+                    replacement.xmin = xid;
+                    changed.update(replacement).unwrap();
+                });
+            }
+            rt.checkpoint().unwrap();
+            assert_eq!(manager.has_backing(), case == "bounded", "{case}");
+            assert_eq!(manager.count(), (n + 1) as usize, "{case}");
+            assert_eq!(manager.get(EntityId::new(2)).unwrap().xmin, xid);
+            if case == "normalized" {
+                assert_eq!(manager.get(EntityId::new(1)).unwrap().xmax, xid);
+            }
+            if case != "overflow" {
+                snapshots.rollback(xid);
+            }
+        }
     }
 
     #[test]
