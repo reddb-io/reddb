@@ -181,7 +181,7 @@ operator-bootstrap:
 
 runtime-qualification:
 	mkdir -p target
-	cargo +1.95.0 test --locked --release -p reddb-io-server --lib --no-run --message-format=json > target/runtime-qualification.jsonl
+	cargo +$$(sed -nE 's/^channel = "([^"]+)".*/\1/p' rust-toolchain.toml) test --locked --release -p reddb-io-server --lib --no-run --message-format=json > target/runtime-qualification.jsonl
 	out=$$(mktemp -d target/qualification.XXXXXX) && \
 	python3 scripts/prepare-runtime-qualification-artifact.py --cargo-messages target/runtime-qualification.jsonl \
 		--destination "$$out/runtime"

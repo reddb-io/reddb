@@ -13,10 +13,10 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG TARGET=x86_64-unknown-linux-musl
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
 
-# rust-musl-cross ships with the Rust toolchain + a fully-static musl
-# cross-compiler, so the resulting binary lands cleanly on
-# distroless/static (no glibc, no libgcc_s, no musl loader). We still
-# need protoc for reddb-grpc-proto's build.rs.
+# rust-musl-cross ships a fully-static musl cross-compiler, so the resulting
+# binary lands cleanly on distroless/static (no glibc, no libgcc_s, no musl
+# loader). Its own Rust is a different version, so install the pinned one
+# below. We still need protoc for reddb-grpc-proto's build.rs.
 # rust-musl-cross ships Debian 10/Ubuntu base with an older protoc that
 # rejects proto3 optional. Pull a recent protoc release that matches the
 # one used in CI (.github/workflows/release.yml).
@@ -31,6 +31,10 @@ RUN apt-get update \
 WORKDIR /app
 ARG TARGETARCH
 ENV CARGO_HOME=/usr/local/cargo
+
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install "$(sed -nE 's/^channel = "([^"]+)".*/\1/p' rust-toolchain.toml)" \
+        --profile minimal --component rustfmt,clippy --target ${TARGET}
 
 # Workspace manifests + the workspace crates. Proto schemas live in
 # crates/reddb-grpc-proto/proto/ — pulled in by `crates/`.

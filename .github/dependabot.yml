@@ -75,10 +75,9 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-    # `dtolnay/rust-toolchain` is pinned by Rust release (e.g. `@1.91.0`),
-    # not by action version. Dependabot mistakes the tag for an action
-    # version and tries to bump to nonexistent toolchains (e.g. 1.100.0).
-    # Manage this pin manually in the workflow files.
+    # `dtolnay/rust-toolchain` only installs nightly for the fuzz job. Its refs
+    # are toolchain names, which Dependabot mistakes for action versions. Every
+    # other job reads rust-toolchain.toml through ./.github/actions/setup-rust.
     # `changesets/action` v2 is a breaking rewrite: different inputs, and it
     # requires Changesets CLI v3 / pnpm >= 10 while we run CLI v2. Its bump
     # (d292f7166) broke the Version Packages workflow on main. Stay on v1.x

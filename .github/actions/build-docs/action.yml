@@ -47,7 +47,7 @@ runs:
       run: pnpm --filter @reddb-io/browser-example build
     - name: Install the docs search compiler when reusing a browser archive
       if: inputs.version != ''
-      uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      uses: ./.github/actions/setup-rust
       with:
         targets: wasm32-unknown-unknown
     - name: Assemble the static documentation site

@@ -1,0 +1,33 @@
+name: Set up Rust
+description: Install the toolchain pinned in rust-toolchain.toml. Check out the repository first.
+inputs:
+  targets:
+    description: Extra compilation targets, comma-separated
+    required: false
+    default: ''
+  components:
+    description: Extra components besides rustfmt and clippy, comma-separated
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        pinned=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' rust-toolchain.toml)
+        [[ "$pinned" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::rust-toolchain.toml needs an exact version, got '$pinned'"; exit 1; }
+        rustup toolchain install "$pinned" --profile minimal --no-self-update \
+          --component "rustfmt,clippy${COMPONENTS:+,$COMPONENTS}"
+        for target in ${TARGETS//,/ }; do
+          rustup target add --toolchain "$pinned" "$target"
+        done
+        rustup default "$pinned"
+        # A RUSTUP_TOOLCHAIN override would silently win over the pin.
+        actual=$(rustc --version)
+        echo "$actual"
+        [[ "$actual" == "rustc $pinned "* ]] || { echo "::error::expected Rust $pinned, got $actual"; exit 1; }

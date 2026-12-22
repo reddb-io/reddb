@@ -233,6 +233,24 @@ test("release workflow uses runnable toolchain and pack commands", () => {
   assert.match(releaseWorkflow, /pnpm pack --pack-destination "\$RUNNER_TEMP"/);
 });
 
+test("Docker and CI build with the Rust version pinned in rust-toolchain.toml", () => {
+  const pin = read("rust-toolchain.toml").match(/^channel = "(\d+\.\d+\.\d+)"$/m)[1];
+
+  assert.equal(read("Dockerfile").match(/^FROM rust:([\d.]+)-/m)[1], pin);
+  assert.equal(read("bench/lab/run.py").match(/^RUST = "rust:([\d.]+)-/m)[1], pin);
+  assert.match(read("Dockerfile.client"), /COPY rust-toolchain\.toml/);
+  for (const dir of [".github/workflows", ".github/actions"]) {
+    for (const file of fs.readdirSync(path.join(repoRoot, dir), { recursive: true })) {
+      if (!/\.ya?ml$/.test(file)) continue;
+      for (const line of read(path.join(dir, file)).split("\n")) {
+        // Only the fuzz job, on nightly, installs Rust another way.
+        if (/rust-toolchain@/.test(line)) assert.match(line, /# nightly$/, `${file}: ${line}`);
+        assert.doesNotMatch(line, /(?:toolchain install|rustup run|cargo \+|rustc \+|rust[-:]) ?1\.\d/, file);
+      }
+    }
+  }
+});
+
 test("main Docker image builds from files present in the repository", () => {
   const dockerfile = read("Dockerfile");
   const compose = read("testdata/compose/replica.yml");

@@ -3,7 +3,7 @@ description: Compile both browser engines and bundle the JavaScript SDK on Linux
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+    - uses: ./.github/actions/setup-rust
       with:
         targets: wasm32-unknown-unknown,wasm32-wasip1
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
