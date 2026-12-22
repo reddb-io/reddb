@@ -180,6 +180,8 @@ impl RedDBRuntime {
         Ok(indexes)
     }
 
+    /// The `rid` of the item that already has the unique key. It stays the
+    /// same when an update stores a new version with its own ID.
     fn unique_index_conflict_id(
         &self,
         collection: &str,
@@ -218,7 +220,7 @@ impl RedDBRuntime {
                         "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
                     )));
                 }
-                return Ok(Some(entity.id));
+                return Ok(Some(entity.logical_id()));
             }
             Ok(None)
         };

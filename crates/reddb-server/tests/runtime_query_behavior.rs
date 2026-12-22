@@ -2318,6 +2318,118 @@ fn insert_document_on_conflict_do_update_returning_exposes_the_updated_document(
 }
 
 #[test]
+fn document_upserts_are_stored_after_earlier_updates() {
+    fn affected(runtime: &RedDBRuntime, sql: &str) -> u64 {
+        let result = runtime.execute_query(sql);
+        result
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .affected_rows
+    }
+    fn visits(runtime: &RedDBRuntime) -> i64 {
+        let selected = runtime
+            .execute_query("SELECT visits FROM profiles")
+            .expect("select document");
+        assert_eq!(selected.result.len(), 1, "one document for one key");
+        int_at(&selected, 0, "visits")
+    }
+    let visit = "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada\",\"visits\":1}) \
+                  ON CONFLICT (email) DO UPDATE SET visits = visits + EXCLUDED.visits";
+    let ignored = "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada\",\"visits\":100}) \
+                    ON CONFLICT (email) DO NOTHING";
+
+    let directory = tempfile::tempdir().expect("directory");
+    let persistent = RedDBOptions::persistent(directory.path().join("upserts.rdb"));
+    for options in [RedDBOptions::in_memory(), persistent.clone()] {
+        let runtime = RedDBRuntime::with_options(options).expect("runtime boots");
+        for sql in [
+            "CREATE DOCUMENT profiles",
+            "CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        for expected in 1..=4 {
+            assert_eq!(affected(&runtime, visit), 1);
+            assert_eq!(visits(&runtime), expected);
+        }
+        let update = "UPDATE profiles SET visits = 10 WHERE email = 'ada'";
+        assert_eq!(affected(&runtime, update), 1);
+        assert_eq!(affected(&runtime, ignored), 0);
+        let returned = runtime
+            .execute_query(&format!("{visit} RETURNING visits"))
+            .expect("upsert after a plain update");
+        assert_eq!(returned.affected_rows, 1);
+        assert_eq!(int_at(&returned, 0, "visits"), 11);
+        assert_eq!(visits(&runtime), 11);
+    }
+
+    let runtime = RedDBRuntime::with_options(persistent).expect("runtime reopens");
+    assert_eq!(affected(&runtime, ignored), 0);
+    for expected in 12..=13 {
+        assert_eq!(affected(&runtime, visit), 1);
+        assert_eq!(visits(&runtime), expected);
+    }
+
+    // An update can free the key for another document.
+    let rename = "UPDATE profiles SET email = 'grace' WHERE email = 'ada'";
+    assert_eq!(affected(&runtime, rename), 1);
+    assert_eq!(affected(&runtime, visit), 1);
+    let selected = runtime
+        .execute_query("SELECT email, visits FROM profiles ORDER BY email")
+        .expect("select documents");
+    assert_eq!(selected.result.len(), 2);
+    assert_eq!(text_at(&selected, 0, "email"), "ada");
+    assert_eq!(int_at(&selected, 0, "visits"), 1);
+    assert_eq!(int_at(&selected, 1, "visits"), 13);
+}
+
+#[test]
+fn concurrent_document_upserts_are_all_stored() {
+    const WRITERS: usize = 8;
+
+    let runtime =
+        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots"));
+    for sql in [
+        "CREATE DOCUMENT profiles",
+        "CREATE UNIQUE INDEX profiles_email ON profiles (email) USING HASH",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|_| {
+            let runtime = Arc::clone(&runtime);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..1_000 {
+                    match runtime.execute_query(
+                        "INSERT INTO profiles DOCUMENT VALUES ({\"email\":\"ada\",\"visits\":1}) \
+                          ON CONFLICT (email) DO UPDATE SET visits = visits + EXCLUDED.visits",
+                    ) {
+                        Ok(result) => return assert_eq!(result.affected_rows, 1),
+                        // The server asks to retry the statement.
+                        Err(error) if error.to_string().contains("serialization conflict") => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+                panic!("the upsert never succeeded");
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().expect("writer");
+    }
+
+    let selected = runtime
+        .execute_query("SELECT visits FROM profiles")
+        .expect("select document");
+    assert_eq!(selected.result.len(), 1);
+    assert_eq!(int_at(&selected, 0, "visits"), WRITERS as i64);
+}
+
+#[test]
 fn insert_node_on_conflict_do_nothing_uses_a_unique_index() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime boots");
     runtime
