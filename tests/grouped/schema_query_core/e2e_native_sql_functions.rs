@@ -376,6 +376,18 @@ fn volatile_session_and_password_functions_use_runtime_context() {
     );
 }
 
+#[test]
+fn uuid_functions_return_a_new_uuid_each_time() {
+    let rt = runtime();
+    for name in UUID_FUNCTIONS {
+        let sql = format!("SELECT {name}() AS value");
+        let (first, second) = (scalar(&rt, &sql), scalar(&rt, &sql));
+        assert!(matches!(first, Value::Uuid(_)), "{name}: {first:?}");
+        assert!(matches!(second, Value::Uuid(_)), "{name}: {second:?}");
+        assert_ne!(first, second, "{name}");
+    }
+}
+
 const AGGREGATE_FUNCTIONS: &[&str] = &[
     "AVG",
     "COUNT",
@@ -413,6 +425,8 @@ const CONTEXT_FUNCTIONS: &[&str] = &[
     "VERIFY_PASSWORD",
 ];
 
+const UUID_FUNCTIONS: &[&str] = &["GEN_RANDOM_UUID", "UUIDV7", "UUID_V7"];
+
 #[test]
 fn every_catalog_function_has_a_public_sql_contract() {
     let catalog = FUNCTION_CATALOG
@@ -430,6 +444,7 @@ fn every_catalog_function_has_a_public_sql_contract() {
     covered.extend(AGGREGATE_FUNCTIONS);
     covered.extend(GEOGRAPHIC_FUNCTIONS);
     covered.extend(CONTEXT_FUNCTIONS);
+    covered.extend(UUID_FUNCTIONS);
 
     assert_eq!(
         covered, catalog,
