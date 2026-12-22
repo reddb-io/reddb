@@ -983,7 +983,7 @@ impl ServerlessWalArchive {
             .name("red-generation".into())
             // A checkpoint does not fit the default stack, and an overflow
             // aborts the server.
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(std::env::var("OLD_GEN").ok().and_then(|v| v.parse().ok()).unwrap_or(8 * 1024 * 1024))
             .spawn(move || archive.run_generations(runtime))
             .ok();
         *self

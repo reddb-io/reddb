@@ -103,7 +103,7 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
             "--nocapture",
         ])
         .env(CHILD, name)
-        .env("RUST_MIN_STACK", DEFAULT_STACK_BYTES.to_string())
+        .env("RUST_MIN_STACK", std::env::var("MIN_STACK").unwrap_or(DEFAULT_STACK_BYTES.to_string()))
         .env("RED_LEASE_REQUIRED", "true")
         .env("RED_LEASE_TTL_SECS", "30")
         .env("RED_LEASE_PREFIX", format!("{}/leases/", name.display()))
@@ -112,6 +112,9 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
         .env("RED_SERVERLESS_GENERATION_WAL_BYTES", "65536")
         .output()
         .expect("run the child");
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if line.contains("overflow") { println!("{line}"); }
+    }
     assert!(
         output.status.success(),
         "{}\n{}\n{}",
