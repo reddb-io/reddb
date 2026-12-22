@@ -78,7 +78,7 @@
     if (busy) return
     busy = true; cloudError = ''
     try {
-      await engine.connect(label => cloudNote = label, true)
+      await engine.connect(label => cloudNote = label ?? '', true)
       if (!engine.databaseName().startsWith('reddb-docs-samples-')) {
         cloudError = 'Choose the documentation sample before signing in. Restored files stay offline.'
         return
@@ -122,7 +122,7 @@
   let result = $state.raw<Result>(), edges = $state.raw<Rows>(), collections = $state.raw<ExplorerCollection[]>()
   let setup = $state<{ note: string; resume: () => Promise<void> }>()
   let progress = $state<{ label: string; fraction?: number }>()
-  const report: engine.Progress = (label, fraction) => { progress = { label, fraction } }
+  const report: engine.Progress = (label, fraction) => { progress = label === undefined ? undefined : { label, fraction } }
   let cityCountries = $state.raw(new Map<string, string>())
   let airports = $state.raw(new Map<string, string>())
   // Article code is already highlighted at build time. Load editing grammars on demand.

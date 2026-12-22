@@ -1338,8 +1338,25 @@ test('collection picker opens graph, document, key–value, table, map and time 
     assert.equal(await group('my_pairs'), 'Model · table')
     await picker.selectOption('my_kv')
     await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
+    // Hold a query against the open database after setup progress has ended.
+    const resume = await page.evaluateHandle(() => {
+      const post = Worker.prototype.postMessage
+      let send
+      Worker.prototype.postMessage = function (message, ...args) {
+        if (message.params?.method !== 'query') return post.call(this, message, ...args)
+        Worker.prototype.postMessage = post
+        send = () => post.call(this, message, ...args)
+      }
+      return () => send()
+    })
     await picker.selectOption('stations')
+    const pending = page.locator('dialog [data-skeleton][data-shape=table]')
+    await pending.waitFor()
+    assert.equal(await page.getByText('Running your query…', { exact: true }).count(), 1)
+    assert.equal(await pending.getAttribute('aria-hidden'), 'true')
+    await resume.evaluate(send => send())
     await page.locator('[data-table-explorer]').waitFor()
+    assert.equal(await pending.count(), 0)
     assert.ok((await cells(page)).includes('Harbor'))
   } finally { await page.close() }
 })
