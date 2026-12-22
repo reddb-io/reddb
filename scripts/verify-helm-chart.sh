@@ -52,17 +52,20 @@ assert_template_fails() {
 
 require helm
 
-helm lint "${CHART}"
+VAULT=(--set auth.vaultPassphrase.existingSecret=reddb-vault)
+
+helm lint "${CHART}" "${VAULT[@]}"
 helm lint "${CHART}" -f "${CHART}/ci/standalone-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/primary-replica-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/serverless-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.autoscaling.enabled=true
 
-helm template smoke "${CHART}" --namespace reddb-test >"${TMP}/standalone.yaml"
+helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" >"${TMP}/standalone.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/primary-replica-values.yaml" >"${TMP}/primary-replica.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
+  "${VAULT[@]}" \
   --set mode=primary-replica \
   --set replica.replicaCount=0 >"${TMP}/primary-replica-zero.yaml"
 helm template smoke "${CHART}" --namespace reddb-test \
@@ -174,6 +177,7 @@ assert_template_fails 'router HTTP and RedWire ports must be distinct' \
   -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.service.httpPort=5050
 # Fail-closed gates: router rejected on standalone and without REDDB_SUPERVISOR_SHARED_SECRET
 assert_template_fails 'router.enabled=true is only supported in mode=cluster' \
+  "${VAULT[@]}" \
   --set mode=standalone \
   --set router.enabled=true
 assert_template_fails 'router.enabled=true is only supported in mode=cluster' \
@@ -208,6 +212,67 @@ helm template smoke "${CHART}" --namespace reddb-test \
   >"${TMP}/cluster-vault.yaml"
 assert_grep 'name: REDDB_CERTIFICATE' "${TMP}/cluster-vault.yaml"
 assert_not_grep 'name: REDDB_PASSWORD' "${TMP}/cluster-vault.yaml"
+
+# --- Release image auth defaults (`B-135`) -------------------------------------
+# Release images bake REDDB_BOOTSTRAP_PRESET=production and required auth.
+# Anonymous pods must override them; anything that hints at operator-managed auth
+# must keep them.
+ANONYMOUS=(--set auth.enabled=false)
+assert_env_count() {
+  local file="$1" var="$2" expected="$3" want="$4" count
+  count="$(grep -A1 -E "name: ${var}\$" "${file}" | grep -cF "value: ${expected}" || true)"
+  if [ "${count}" != "${want}" ]; then
+    echo "${file}: expected ${var}=${expected} ${want} time(s), found ${count}" >&2
+    exit 1
+  fi
+}
+for mode in standalone serverless primary-replica cluster cluster-router; do
+  values="${mode%-router}"
+  router=(--set "router.enabled=$([ "${mode}" = cluster-router ] && echo true || echo false)")
+  out="${TMP}/anonymous-${mode}.yaml"
+  helm template smoke "${CHART}" --namespace reddb-test \
+    -f "${CHART}/ci/${values}-values.yaml" "${ANONYMOUS[@]}" "${router[@]}" >"${out}"
+  workloads="$(grep -cE '^kind: (StatefulSet|Deployment)' "${out}")"
+  assert_env_count "${out}" REDDB_BOOTSTRAP_PRESET '""' "${workloads}"
+  assert_env_count "${out}" REDDB_AUTH '"false"' "${workloads}"
+  assert_env_count "${out}" REDDB_REQUIRE_AUTH '"false"' "${workloads}"
+  assert_env_count "${out}" REDDB_NO_AUTH '"true"' "${workloads}"
+  assert_not_grep 'name: REDDB_(VAULT_PASSPHRASE|REPLICATION_)' "${out}"
+done
+assert_keeps_image_auth() {
+  helm template smoke "${CHART}" --namespace reddb-test "$@" >"${TMP}/image-auth.yaml"
+  assert_not_grep 'name: REDDB_(NO_AUTH|AUTH|REQUIRE_AUTH)$' "${TMP}/image-auth.yaml"
+}
+assert_keeps_image_auth "${ANONYMOUS[@]}" --set config.vault=true
+assert_keeps_image_auth "${ANONYMOUS[@]}" --set 'config.extraEnv[0].name=REDDB_PASSWORD_FILE' --set 'config.extraEnv[0].value=/run/secrets/password'
+assert_keeps_image_auth "${ANONYMOUS[@]}" --set 'config.extraEnvFrom[0].secretRef.name=reddb-credentials'
+assert_keeps_image_auth "${ANONYMOUS[@]}" --set 'config.extraArgs[0]=--require-auth'
+assert_keeps_image_auth -f "${CHART}/ci/cluster-values.yaml" --set auth.vault.enabled=true --set auth.vault.certificate.existingSecret=reddb-cluster-cert
+
+# Auth is on by default and needs a vault key. Clusters must opt out explicitly.
+assert_template_fails 'auth.vaultPassphrase.existingSecret'
+assert_template_fails 'mode=cluster needs auth.enabled=false' --set mode=cluster
+assert_keeps_image_auth --set 'config.extraEnv[0].name=REDDB_VAULT_PASSPHRASE' --set 'config.extraEnv[0].value=x'
+assert_keeps_image_auth "${VAULT[@]}"
+assert_grep 'name: REDDB_PASSWORD$' "${TMP}/image-auth.yaml"
+assert_env_count "${TMP}/image-auth.yaml" REDDB_VAULT '"true"' 1
+assert_not_grep 'name: REDDB_BOOTSTRAP_PRESET$' "${TMP}/image-auth.yaml"
+
+# Replicas clear the preset, keep required auth, and get their own credentials.
+assert_keeps_image_auth -f "${CHART}/ci/primary-replica-values.yaml" --set replication.commitPolicy=quorum
+assert_env_count "${TMP}/image-auth.yaml" REDDB_BOOTSTRAP_PRESET '""' 1
+assert_env_count "${TMP}/image-auth.yaml" REDDB_VAULT '"true"' 2
+assert_env_count "${TMP}/image-auth.yaml" REDDB_REPLICATION_USERNAME '"$(POD_NAME)"' 1
+assert_env_count "${TMP}/image-auth.yaml" REDDB_REPLICATION_API_KEY_FILE '"/run/secrets/reddb-replication/$(POD_NAME)"' 1
+assert_env_count "${TMP}/image-auth.yaml" RED_REPLICATION_QUORUM_MIN_REPLICAS '"2"' 2
+assert_grep 'secretName: smoke-reddb-replication$' "${TMP}/image-auth.yaml"
+# REDDB_NODE_ROLE alone leaves releases up to 1.62.22 in the standalone role.
+for role in primary replica; do
+  if [ "$(grep -A1 -E '^ +- --role$' "${TMP}/image-auth.yaml" | grep -cE "^ +- ${role}\$")" != 1 ]; then
+    echo "expected --role ${role} exactly once" >&2
+    exit 1
+  fi
+done
 
 # --- Structural YAML validation (Services, NetworkPolicy, Examples) -----------
 PYTHON_BIN=""

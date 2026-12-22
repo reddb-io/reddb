@@ -9,13 +9,21 @@ selects any of four deployment topologies through Kubernetes values.
 
 ## Quick Start
 
+Auth is on by default, so create the vault passphrase first. **Back it up:** every
+restart needs the same value, and without it the vault cannot be opened.
+
 ```bash
+kubectl create secret generic reddb-vault \
+  --from-literal=vault-passphrase="$(openssl rand -base64 32)"
+
 # 1. Standalone single-writer (dev/edge)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+  --set auth.vaultPassphrase.existingSecret=reddb-vault
 
 # 2. Serverless writer with bounded memory, remote backend, and lease
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
   --set mode=serverless \
+  --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set storage.memoryBudget=256MiB \
   --set remote.enabled=true \
   --set remote.backend=s3 \
@@ -23,20 +31,71 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
   --set remote.s3.existingSecret=reddb-s3 \
   --set serverless.lease.required=true
 
-# 3. Primary + configurable N read replicas (1P+NR)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
+# 3. Primary + configurable N read replicas (1P+NR).
+#    Then follow "Replica credentials": replica pods wait for them.
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
   --set mode=primary-replica \
+  --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set replica.replicaCount=3 \
   --set replication.commitPolicy=quorum
 
-# 4. 3N+ RF=3 HA cluster (required anti-affinity, PDB, NetworkPolicy, supervisor secret)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
+# 4. 3N+ RF=3 HA cluster (required anti-affinity, PDB, NetworkPolicy, supervisor secret).
+#    Clusters do not support auth yet: anyone who can reach the client Service has full access.
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
   --set mode=cluster \
+  --set auth.enabled=false \
   --set cluster.replicaCount=3 \
   --set cluster.replicationFactor=3
 ```
 
-*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0` with `./charts/reddb` when installing from a local checkout.)*
+The chart generates the admin password. With the release name `reddb`, read it with:
+
+```bash
+kubectl get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d
+```
+
+*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3` with `./charts/reddb` when installing from a local checkout.)*
+
+## Replica credentials
+
+With auth on, each replica connects to the primary as its own user, named after its
+pod. Replica pods wait for a Secret that holds their API keys. After the primary is
+ready, run `kubectl port-forward statefulset/reddb-primary 5000:5000` in a second
+terminal, then (requires `curl` and `jq`; names assume the release name `reddb`):
+
+```bash
+URL=http://127.0.0.1:5000
+PASSWORD="$(kubectl get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d)"
+TOKEN="$(jq -n --arg p "$PASSWORD" '{username: "admin", password: $p}' |
+  curl -fsS "$URL/auth/login" -H 'Content-Type: application/json' -d @- | jq -r .token)"
+post() { curl -fsS "$URL$1" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @-; }
+
+POLICY='{"id":"replication","version":1,"statements":[{"effect":"allow","actions":["cluster:replication:stream","cluster:replication:ack"],"resources":["cluster:replication"]}]}'
+jq -n --arg q "CREATE POLICY 'replication' AS '$POLICY'" '{query: $q}' | post /query
+
+KEYS=()
+for POD in reddb-replica-0 reddb-replica-1 reddb-replica-2; do
+  jq -n --arg u "$POD" --arg p "$(openssl rand -hex 24)" '{username: $u, password: $p, role: "read"}' | post /auth/users
+  KEY="$(jq -n --arg u "$POD" '{username: $u, name: "replication", role: "read"}' | post /auth/api-keys | jq -r .key)"
+  jq -n --arg q "ATTACH POLICY 'replication' TO USER \"$POD\"" '{query: $q}' | post /query
+  KEYS+=("--from-literal=$POD=$KEY")
+done
+
+kubectl create secret generic reddb-replication "${KEYS[@]}"
+```
+
+Before you scale out, create a user and key for each new pod the same way and add the
+key to the Secret. Use `replication.credentials.existingSecret` for another Secret name.
+
+## Upgrading from 0.4.2
+
+- **`auth.enabled` now defaults to `true`.** An upgrade that relied on the old default
+  fails to render until you set `auth.vaultPassphrase.existingSecret`, or
+  `auth.enabled=false` to keep anonymous access. Clusters need `auth.enabled=false`.
+- **`primary-replica` now replicates.** Before, each replica ran as a separate
+  standalone database. A replica that keeps its old volume misses rows the primary
+  wrote earlier. Check that the replicas hold nothing you need, then delete their
+  PersistentVolumeClaims (`data-reddb-replica-N`) and pods so they start empty.
 
 ## Topologies
 
@@ -59,6 +118,7 @@ Keep NetworkPolicy enabled and use a network plugin that enforces it.
 
 ```sh
 helm upgrade --install my-db ./charts/reddb \
+  --set auth.enabled=false \
   --set mode=cluster --set cluster.replicaCount=3 \
   --set router.enabled=true --set router.replicaCount=2
 ```
@@ -100,7 +160,11 @@ The chart enforces strict separation between client-facing and internal control/
   - Automatically provisioned via Kubernetes Secret (`<release>-supervisor`, preserved across upgrades) or an operator-managed `supervisor.sharedSecret.existingSecret` in `cluster` and `primary-replica` modes.
   - Fails closed at template time if disabled when required (`cluster` mode or authenticated `primary-replica` mode).
 - **Auth bootstrap & vault:**
-  - When `auth.enabled=true` on `standalone`, `serverless`, or `primary-replica`, only the writer pod receives `REDDB_PRESET=production`, `REDDB_USERNAME`, and `REDDB_PASSWORD`. Replica pods never receive bootstrap credentials.
+  - `auth.enabled=true` is the default. On `standalone`, `serverless`, or `primary-replica`, only the writer pod receives `REDDB_PRESET=production`, `REDDB_USERNAME`, and `REDDB_PASSWORD`. Replica pods never receive bootstrap credentials.
+  - It needs a vault key: `auth.vaultPassphrase.existingSecret`, or `REDDB_VAULT_PASSPHRASE` or `REDDB_BOOTSTRAP_CERT_OUT` in `config.extraEnv`. Without one, the chart refuses to render. The chart never generates a passphrase, because losing it would lock you out.
+  - Replicas get the vault passphrase and their own replication API key, and keep auth required.
+  - `auth.enabled=false` sets `REDDB_NO_AUTH=true`, which overrides the image's required auth. **Anyone who can reach the client Service then has full access.**
+  - The chart does not disable auth when `config.extraEnv` or `config.extraArgs` contain auth settings, when `config.extraEnvFrom` is used, or when `auth.vault.enabled` or `config.vault` is on. To run anonymously with `extraEnvFrom`, for example for S3 credentials, add `REDDB_NO_AUTH=true` to `config.extraEnv`.
   - Vault certificates can be supplied via `auth.vault.certificate.existingSecret` (env or `fileMount`).
 
 ### Cluster bootstrap contract
@@ -108,6 +172,7 @@ The chart enforces strict separation between client-facing and internal control/
 Cluster members are symmetric and non-owner: no member can independently prove it is the reserved global system range owner (ADR 0058). Therefore:
 
 - Default `cluster` values render no bootstrap credentials (`REDDB_PRESET`, `REDDB_USERNAME`, `REDDB_PASSWORD`, `REDDB_BOOTSTRAP_MANIFEST` are never rendered into cluster pods).
+- Cluster members and routers run anonymously with `REDDB_NO_AUTH=true`. The runtime rejects any other first boot of a cluster member.
 - `auth.enabled=true` in `mode=cluster` fails closed at render time until the reserved global system range owner path lands.
 - `auth.vault.certificate.existingSecret` can still be mounted on cluster pods to unseal an already-bootstrapped encrypted store.
 
@@ -126,6 +191,8 @@ Copy-paste-ready manifests (without Helm) for all four modes live under [`exampl
 
 ```bash
 ./scripts/verify-helm-chart.sh
+# Boot real processes with the release image ENV plus the rendered pod env:
+python3 scripts/test-helm-release-boot.py --binary target/debug/red --rounds 5
 ```
 
 ## Uninstall

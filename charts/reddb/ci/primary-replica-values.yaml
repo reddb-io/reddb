@@ -6,3 +6,6 @@ pdb:
   minAvailable: 1
 networkPolicy:
   enabled: true
+auth:
+  vaultPassphrase:
+    existingSecret: reddb-vault

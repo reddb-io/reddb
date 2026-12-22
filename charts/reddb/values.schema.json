@@ -43,6 +43,13 @@
         "username": { "type": "string" },
         "password": { "type": "string" },
         "existingSecret": { "type": "string" },
+        "vaultPassphrase": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "existingSecretKey": { "type": "string" }
+          }
+        },
         "vault": {
           "type": "object",
           "properties": {
@@ -201,7 +208,13 @@
       "properties": {
         "commitPolicy": { "type": "string" },
         "commitAckN": { "type": ["integer", "string"] },
-        "commitDeadlineMs": { "type": ["integer", "string"] }
+        "commitDeadlineMs": { "type": ["integer", "string"] },
+        "credentials": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" }
+          }
+        }
       }
     },
     "config": {

@@ -23,3 +23,6 @@ config:
       red:
         logging:
           level: info
+auth:
+  vaultPassphrase:
+    existingSecret: reddb-vault

@@ -3,3 +3,6 @@ primary:
   persistence:
     enabled: true
     size: 5Gi
+auth:
+  vaultPassphrase:
+    existingSecret: reddb-vault
