@@ -389,10 +389,7 @@ impl UnifiedStore {
         let mut total_reclaimed = 0_usize;
         let mut slice_index = 0_usize;
 
-        while scan_left > 0
-            && reclaim_left > 0
-            && decoded_bytes < read_limit
-            && !cursor.finished()
+        while scan_left > 0 && reclaim_left > 0 && decoded_bytes < read_limit && !cursor.finished()
         {
             if slice_index > 0 {
                 if tick_started.elapsed() >= RECLAIM_TOTAL_SLICE_WALL_MAX {
@@ -1267,8 +1264,7 @@ mod tests {
                         1_024,
                     )
                     .expect("idle mem tick");
-                let tick_slices =
-                    slice_test_hooks::SLICE_COUNT.with(|c| c.get()) - slices_before;
+                let tick_slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get()) - slices_before;
                 max_tick_reclaimed = max_tick_reclaimed.max(tick_reclaimed);
                 max_tick_slices = max_tick_slices.max(tick_slices);
                 mem_total += tick_reclaimed;
@@ -1345,7 +1341,10 @@ mod tests {
             let total_slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
             slice_test_hooks::reset();
             assert!(cursor.finished(), "idle cursor must finish completely");
-            assert!(total_slices >= 5, "300 dead versions must span >= 5 64-row slices, got {total_slices}");
+            assert!(
+                total_slices >= 5,
+                "300 dead versions must span >= 5 64-row slices, got {total_slices}"
+            );
             assert_eq!(total, 300, "zero leaked dead versions expected");
             assert_eq!(
                 store
@@ -1365,10 +1364,7 @@ mod tests {
         let check = reopened
             .execute_query("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1")
             .expect("verify reopened updated rows");
-        assert_eq!(
-            check.result.records[0].get("c"),
-            Some(&Value::Integer(300))
-        );
+        assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(300)));
         let check_all = reopened
             .execute_query("SELECT COUNT(*) AS c FROM b102_idle")
             .expect("verify reopened total rows");
