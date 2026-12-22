@@ -268,6 +268,8 @@ fn operational_store_from_embedded_artifact(
     }
     let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(path)?;
     let (artifact, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(path)?;
+    // The conversion replaces this file, so it must hold every commit.
+    EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
     let source = match snapshot {
         Some(snapshot) => UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?,
         None => UnifiedStore::with_config(config.clone()),
@@ -825,6 +827,7 @@ impl RedDB {
                 let validation_started = std::time::Instant::now();
                 match crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path_buf) {
                     Ok((artifact, snapshot)) => {
+                        crate::storage::EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
                         tracing::debug!(
                             target: "reddb::storage::startup",
                             path = %path_buf.display(),

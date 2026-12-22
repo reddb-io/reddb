@@ -608,6 +608,21 @@ impl EmbeddedRdbArtifact {
         ))
     }
 
+    /// Report how recovery found the WAL of a file about to be served.
+    pub(crate) fn check_recovered_wal(open: &EmbeddedRdbOpen) -> RedDBResult<()> {
+        map_result(open.check_wal())?;
+        if let Some(tail) = open.ignored_wal_tail {
+            tracing::warn!(
+                target: "reddb::storage::recovery",
+                path = %open.path.display(),
+                sequence = tail.sequence,
+                file_offset = tail.file_offset,
+                "{tail}"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_open_strict_manifest(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::try_open_strict_manifest(
             path,

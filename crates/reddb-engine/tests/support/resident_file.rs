@@ -237,13 +237,18 @@ fn publication_failure_boundaries() {
         assert_eq!(values(&durable), [Value::Integer(1), Value::Integer(2)]);
         let image = file.bytes.into_inner();
         if fail_at == 1 {
-            // A torn V3 transaction has a recognizable header but an invalid checksum.
+            // Half of the frame reached the file. Recovery drops that commit,
+            // reports it, and the next commit takes its place.
             assert_ne!(image, baseline);
-            assert!(matches!(
-                EmbeddedResidentStore::open(MemoryFile::from_bytes(image), "resident.rdb",
-                    ManagerConfig::default(), true, 1000),
-                Err(err) if err.to_string().contains("wal zone of resident.rdb failed validation")
-            ));
+            let mut torn = open(MemoryFile::from_bytes(image));
+            assert_eq!(values(&torn), [Value::Integer(1), Value::Integer(2)]);
+            assert!(torn.state().expect("state").ignored_wal_tail.is_some());
+            torn.publish_actions(&[row(1, 7)]).expect("next commit");
+            assert!(torn.state().expect("state").ignored_wal_tail.is_none());
+            assert_eq!(
+                values(&open(torn.into_inner())),
+                [Value::Integer(7), Value::Integer(2)]
+            );
         } else {
             let written = open(MemoryFile::from_bytes(image));
             assert_eq!(values(&written), [Value::Integer(10), Value::Integer(20)]);
