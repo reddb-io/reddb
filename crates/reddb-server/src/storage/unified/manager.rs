@@ -46,11 +46,7 @@ mod tests {
         let table = include_str!("../../runtime/query_exec/table.rs");
         let aggregate = include_str!("../../runtime/query_exec/aggregate.rs");
 
-        assert_eq!(
-            table.matches(".for_each_entity(|entity|").count(),
-            1,
-            "only the visibility-independent schema inspection may use the raw table iterator"
-        );
+        assert!(!table.contains(".for_each_entity("));
         assert!(!table.contains(".query_all_zoned_with_stats("));
         assert!(!table.contains(".for_each_entity_zoned_with_stats("));
         assert!(!table.contains("TableRowMvccReadResolver::captured"));
@@ -189,9 +185,8 @@ mod tests {
             (
                 "runtime/query_exec/table.rs",
                 include_str!("../../runtime/query_exec/table.rs"),
-                1,
-                "documented exception: schema inspection (does the collection ever \
-                 observe these fields?) is visibility-independent",
+                0,
+                "fully migrated: #3745 removed the scan for observed fields",
             ),
             (
                 "runtime/query_exec/aggregate.rs",
