@@ -1410,6 +1410,71 @@ fn native_artifact_budget_deferral_is_visible_recoverable_and_reversible() {
 }
 
 #[test]
+fn document_fulltext_index_is_listed_and_managed_by_name() {
+    let directory = tempfile::tempdir().expect("directory");
+    for bounded in [false, true] {
+        let path = directory.path().join(format!("documents-{bounded}.rdb"));
+        let open = || {
+            let options =
+                RedDBOptions::persistent(&path).with_capability(crate::api::Capability::FullText);
+            let options = if bounded {
+                options.with_bounded_disk_residency(true)
+            } else {
+                options
+                    .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
+                    .expect("paged profile")
+            };
+            RedDBRuntime::with_options(options).expect("runtime")
+        };
+        let listed = |runtime: &RedDBRuntime| {
+            let metadata = runtime.db().physical_metadata().expect("metadata");
+            let mut listed: Vec<_> = metadata
+                .indexes
+                .into_iter()
+                .filter(|index| {
+                    matches!(index.collection.as_deref(), Some("docs" | "plain"))
+                        && index.kind != crate::index::IndexKind::BTree
+                })
+                .map(|index| (index.name, index.enabled, index.build_state))
+                .collect();
+            listed.sort();
+            listed
+        };
+        let name = "docs::text-fulltext";
+        let published = [(name.to_string(), true, "artifact-published".to_string())];
+        {
+            let runtime = open();
+            for sql in [
+                "CREATE DOCUMENT docs",
+                "CREATE TABLE plain (id INT, note TEXT)",
+                r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1, "note": "alpha beta"})"#,
+                "INSERT INTO plain (id, note) VALUES (1, 'alpha beta')",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+            runtime.checkpoint().expect("publish");
+            assert_eq!(listed(&runtime), published);
+        }
+        let runtime = open();
+        assert_eq!(listed(&runtime), published);
+        let disabled = runtime.set_index_enabled(name, false).expect("disable");
+        assert!(!disabled.enabled);
+        runtime.checkpoint().expect("publish the disabled index");
+        drop(runtime);
+        let runtime = open();
+        let disabled = listed(&runtime);
+        assert_eq!(disabled.len(), 1, "{disabled:?}");
+        assert!(
+            !disabled[0].1,
+            "still disabled after a reopen: {disabled:?}"
+        );
+        runtime.execute_query("DROP DOCUMENT docs").expect("drop");
+        runtime.checkpoint().expect("publish the drop");
+        assert_eq!(listed(&runtime), []);
+    }
+}
+
+#[test]
 fn native_kv_reads_recovered_shapes_without_copying_unrelated_payloads() {
     use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_types::Value;
