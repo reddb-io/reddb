@@ -85,3 +85,22 @@ test('other file:// paths are unchanged on every platform', () => {
     }
   }
 })
+
+test('URIs parse without a process global, as in browsers', () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'process')
+  const parsed = {}
+  delete globalThis.process
+  try {
+    for (const uri of ['memory://', 'tmp://', 'file:///notes.rdb', 'file:///C:/notes.rdb']) {
+      parsed[uri] = parseUri(uri).path
+    }
+  } finally {
+    Object.defineProperty(globalThis, 'process', descriptor)
+  }
+  assert.deepEqual(parsed, {
+    'memory://': undefined,
+    'tmp://': 'tmp://',
+    'file:///notes.rdb': '/notes.rdb',
+    'file:///C:/notes.rdb': '/C:/notes.rdb',
+  })
+})

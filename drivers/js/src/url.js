@@ -135,8 +135,9 @@ export function parseRedUrl(uri) {
  * Backwards-compat parser for the legacy URL shapes the driver
  * accepted before `red://` existed. Returns the same `ParsedUri`
  * shape so downstream code is uniform.
+ * The browser SDK bundles this module, and browsers have no `process`.
  */
-export function parseLegacyUrl(uri, platform = process.platform) {
+export function parseLegacyUrl(uri, platform = globalThis.process?.platform) {
   if (uri === 'memory://' || uri === 'memory:') {
     return { kind: 'embedded', originalUri: uri }
   }
