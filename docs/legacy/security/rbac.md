@@ -168,7 +168,7 @@ Use the policy surfaces for authorization questions:
 
 ```sql
 SHOW POLICIES FOR USER alice;
-SHOW EFFECTIVE PERMISSIONS FOR alice ON TABLE orders;
+SHOW EFFECTIVE PERMISSIONS FOR alice ON table:orders;
 SIMULATE alice ACTION select ON table:orders;
 SIMULATE alice ACTION select ON column:users.email;
 ```

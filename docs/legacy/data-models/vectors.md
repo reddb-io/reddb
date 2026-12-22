@@ -38,10 +38,6 @@ SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 SEARCH HYBRID TEXT 'neural networks' VECTOR [0.15, 0.89, 0.40] IN docs K $1
 ```
 
-```sql
-SEARCH IVF [0.12, 0.91, 0.44] IN embeddings K 10 PROBES 3
-```
-
 Submit placeholder examples through `db.query(sql, params)` so supported
 values stay out of the SQL string. `SEARCH SIMILAR` accepts bound vectors,
 text, limits, and thresholds; other vector command forms only accept the
@@ -142,8 +138,8 @@ MIN_SCORE $3
 Text-to-embedding form:
 
 ```sql
-SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2
-VECTOR SEARCH docs SIMILAR TO 'machine learning fundamentals' LIMIT 5
+SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2;
+VECTOR SEARCH docs SIMILAR TO 'machine learning fundamentals' LIMIT 5;
 ```
 
 > [!TIP]
@@ -165,13 +161,11 @@ curl -X POST http://127.0.0.1:5000/collections/docs/ivf/search \
   }'
 ```
 
-SQL form:
+Use `n_probes` on the HTTP endpoint to control how many partitions to
+search. For a SQL similarity query, bind the query vector to `$1`.
 
 ```sql
-SEARCH IVF [0.15, 0.89, 0.40, 0.30, 0.70, 0.85, 0.25, 0.50]
-IN docs
-K 10
-PROBES 3
+SEARCH SIMILAR $1 COLLECTION docs LIMIT 10
 ```
 
 ## Text Search
@@ -196,7 +190,7 @@ SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 ```
 
 ```sql
-SEARCH TEXT 'machne lerning' IN docs FUZZY LIMIT $1
+SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY
 ```
 
 ## Hybrid Search
