@@ -376,6 +376,10 @@ pub(crate) fn runtime_vector_matches(
             .get_if_fresh(&query.collection, generation)
         {
             if let Some(mut candidates) = sq8_index.score_all(vector, metric) {
+                let score_of = |distance: f32| match metric {
+                    DistanceMetric::Cosine => 1.0 - distance,
+                    DistanceMetric::InnerProduct | DistanceMetric::L2 => -distance,
+                };
                 let threshold_max_dist = query.threshold.map(|t| match metric {
                     DistanceMetric::L2 => t,
                     DistanceMetric::Cosine => (1.0 - t) + 1e-6,
@@ -405,29 +409,109 @@ pub(crate) fn runtime_vector_matches(
                         pruned += (candidates.len() - fetch_k) as u64;
                         candidates.truncate(fetch_k);
                     }
-                    candidates
-                        .sort_unstable_by(crate::storage::engine::vector_sq8::cmp_sq8_candidate);
                 } else {
                     stats.access_path = "vector_exact_scan".to_string();
                     stats.mode_executed = "exact".to_string();
-                    candidates
-                        .sort_unstable_by(crate::storage::engine::vector_sq8::cmp_sq8_candidate);
                 }
 
-                let needs_metadata = rls_enabled || filter.is_some();
-                for cand in candidates {
-                    crate::runtime::function_budget::charge(1)?;
-                    if threshold_max_dist.is_some_and(|max_d| cand.lower_bound > max_d)
-                        || (!is_approx
-                            && top
-                                .worst_distance()
-                                .is_some_and(|worst_d| cand.lower_bound > worst_d))
-                    {
-                        pruned += 1;
-                        continue;
+                // Visit the nearest candidates first, in batches, instead of
+                // sorting all of them. Results do not depend on the visit order:
+                // `VectorTopK` ranks by exact score, then entity ID.
+                let mut batch_len = k.saturating_mul(4).max(64);
+                let mut sort_batch = true;
+                while !candidates.is_empty() {
+                    if !is_approx {
+                        if let Some(worst) = top.worst_distance() {
+                            // The worst retained score never drops, so candidates
+                            // that cannot reach it now can never enter. Compare
+                            // scores: a rounded tie is still decided by entity ID.
+                            let worst_score = score_of(worst);
+                            let before = candidates.len();
+                            candidates.retain(|cand| {
+                                score_of(cand.lower_bound).partial_cmp(&worst_score)
+                                    != Some(std::cmp::Ordering::Less)
+                            });
+                            let dropped = (before - candidates.len()) as u64;
+                            crate::runtime::function_budget::charge(dropped)?;
+                            pruned += dropped;
+                        }
                     }
-                    stats.candidates_examined += 1;
-                    let (entity, metadata) = if needs_metadata {
+                    let batch = batch_len.min(candidates.len());
+                    if batch < candidates.len() {
+                        candidates.select_nth_unstable_by(
+                            batch - 1,
+                            crate::storage::engine::vector_sq8::cmp_sq8_candidate,
+                        );
+                    }
+                    if sort_batch {
+                        candidates[..batch].sort_unstable_by(
+                            crate::storage::engine::vector_sq8::cmp_sq8_candidate,
+                        );
+                    }
+                    if is_approx {
+                        // Every remaining candidate is visited, so ordering the
+                        // rest would not save any work.
+                        batch_len = usize::MAX;
+                        sort_batch = false;
+                    } else {
+                        batch_len = batch_len.saturating_mul(2);
+                    }
+                    for cand in candidates.drain(..batch) {
+                        crate::runtime::function_budget::charge(1)?;
+                        if threshold_max_dist.is_some_and(|max_d| cand.lower_bound > max_d)
+                            || (!is_approx
+                                && top
+                                    .worst_distance()
+                                    .is_some_and(|worst_d| cand.lower_bound > worst_d))
+                        {
+                            pruned += 1;
+                            continue;
+                        }
+                        stats.candidates_examined += 1;
+                        let visible = |entity: &UnifiedEntity| {
+                            (snapshot.is_some() || entity.xmax == 0)
+                                && crate::runtime::impl_core::entity_visible_with_context(
+                                    snapshot.as_ref(),
+                                    entity,
+                                )
+                        };
+                        let mut rank = |entity: &UnifiedEntity| {
+                            let EntityData::Vector(data) = &entity.data else {
+                                return;
+                            };
+                            if data.dense.len() != vector.len() {
+                                return;
+                            }
+                            stats.exact_distance_evaluations += 1;
+                            reranked += 1;
+                            let distance = prepared_query.distance(&data.dense);
+                            let score = score_of(distance);
+                            if query.threshold.is_some_and(|threshold| match metric {
+                                DistanceMetric::L2 => distance > threshold,
+                                DistanceMetric::Cosine | DistanceMetric::InnerProduct => {
+                                    score < threshold
+                                }
+                            }) {
+                                return;
+                            }
+                            top.consider(entity, score, distance);
+                        };
+                        if !rls_enabled {
+                            match visit_vector_candidate(
+                                &manager,
+                                cand.entity_id,
+                                filter.as_ref(),
+                                visible,
+                                &mut rank,
+                            )? {
+                                VectorCandidate::Visited => {}
+                                VectorCandidate::NotVisible => stats.visibility_rejected += 1,
+                                VectorCandidate::Filtered => stats.metadata_rejected += 1,
+                            }
+                            continue;
+                        }
+                        // Row policies can run arbitrary reads, so evaluate them on
+                        // an owned copy outside the segment lock.
                         let Some((entity, metadata)) = db.store().try_get_with_metadata(
                             &query.collection,
                             cand.entity_id,
@@ -437,63 +521,27 @@ pub(crate) fn runtime_vector_matches(
                             stats.visibility_rejected += 1;
                             continue;
                         };
-                        (entity, metadata)
-                    } else {
-                        let Some(entity) =
-                            db.store()
-                                .try_get(&query.collection, cand.entity_id, usize::MAX)?
-                        else {
+                        if !visible(&entity) {
                             stats.visibility_rejected += 1;
                             continue;
-                        };
-                        (entity, None)
-                    };
-                    if (snapshot.is_none() && entity.xmax != 0)
-                        || !crate::runtime::impl_core::entity_visible_with_context(
-                            snapshot.as_ref(),
-                            &entity,
-                        )
-                    {
-                        stats.visibility_rejected += 1;
-                        continue;
-                    }
-                    if rls_enabled
-                        && !runtime.search_entity_rls_allowed_with_metadata(
+                        }
+                        if !runtime.search_entity_rls_allowed_with_metadata(
                             &query.collection,
                             &entity,
                             Some(metadata.as_ref()),
                             &mut rls_cache,
-                        )
-                    {
-                        stats.rls_rejected += 1;
-                        continue;
+                        ) {
+                            stats.rls_rejected += 1;
+                            continue;
+                        }
+                        if filter.as_ref().is_some_and(|filter| {
+                            !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter)
+                        }) {
+                            stats.metadata_rejected += 1;
+                            continue;
+                        }
+                        rank(&entity);
                     }
-                    if filter.as_ref().is_some_and(|filter| {
-                        !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter)
-                    }) {
-                        stats.metadata_rejected += 1;
-                        continue;
-                    }
-                    let EntityData::Vector(data) = &entity.data else {
-                        continue;
-                    };
-                    if data.dense.len() != vector.len() {
-                        continue;
-                    }
-                    stats.exact_distance_evaluations += 1;
-                    reranked += 1;
-                    let distance = prepared_query.distance(&data.dense);
-                    let score = match metric {
-                        DistanceMetric::Cosine => 1.0 - distance,
-                        DistanceMetric::InnerProduct | DistanceMetric::L2 => -distance,
-                    };
-                    if query.threshold.is_some_and(|threshold| match metric {
-                        DistanceMetric::L2 => distance > threshold,
-                        DistanceMetric::Cosine | DistanceMetric::InnerProduct => score < threshold,
-                    }) {
-                        continue;
-                    }
-                    top.consider(&entity, score, distance);
                 }
                 crate::storage::engine::vector_sq8::record_sq8_search_stats(pruned, reranked);
                 stats.peak_topk_entries = top.len() as u64;
@@ -652,6 +700,69 @@ pub(crate) fn runtime_vector_matches(
     Ok(top.finish())
 }
 
+enum VectorCandidate {
+    Visited,
+    NotVisible,
+    Filtered,
+}
+
+/// Run `visit` on a candidate that is visible and matches `filter`.
+///
+/// Resident entities are borrowed under the segment lock rather than cloned, so
+/// a rejected candidate never copies its vector. `visible` and `visit` must not
+/// read the store.
+fn visit_vector_candidate(
+    manager: &crate::storage::unified::SegmentManager,
+    id: EntityId,
+    filter: Option<&VectorMetadataFilter>,
+    visible: impl Fn(&UnifiedEntity) -> bool,
+    mut visit: impl FnMut(&UnifiedEntity),
+) -> RedDBResult<VectorCandidate> {
+    if let Some(filter) = filter {
+        match manager.get_with(id, &visible) {
+            Some(false) => return Ok(VectorCandidate::NotVisible),
+            Some(true) => {
+                let metadata = match manager.get_metadata(id) {
+                    Some(metadata) => Some(metadata),
+                    None => manager.try_get_metadata(id, usize::MAX)?,
+                };
+                if !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter) {
+                    return Ok(VectorCandidate::Filtered);
+                }
+            }
+            None => {}
+        }
+    }
+    let resident = manager.get_with(id, |entity| {
+        let visible = visible(entity);
+        if visible {
+            visit(entity);
+        }
+        visible
+    });
+    if let Some(visible) = resident {
+        return Ok(if visible {
+            VectorCandidate::Visited
+        } else {
+            VectorCandidate::NotVisible
+        });
+    }
+    // Cold records decode the entity and its metadata together.
+    let Some((entity, metadata, _)) = manager.try_get_cold_with_metadata(id, usize::MAX)? else {
+        return Ok(VectorCandidate::NotVisible);
+    };
+    if !visible(&entity) {
+        return Ok(VectorCandidate::NotVisible);
+    }
+    if filter
+        .is_some_and(|filter| !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter))
+    {
+        return Ok(VectorCandidate::Filtered);
+    }
+    visit(&entity);
+    Ok(VectorCandidate::Visited)
+}
+
 pub(crate) fn runtime_vector_record_matches_filter(
     db: &RedDB,
     collection: &str,
@@ -733,8 +844,24 @@ fn runtime_metadata_matches_vector_filter(
         VectorMetadataFilter::Not(inner) => {
             !runtime_metadata_matches_vector_filter(metadata, inner)
         }
-        _ => {
-            let entry = runtime_metadata_entry(metadata);
+        VectorMetadataFilter::Eq(key, _)
+        | VectorMetadataFilter::Ne(key, _)
+        | VectorMetadataFilter::Gt(key, _)
+        | VectorMetadataFilter::Gte(key, _)
+        | VectorMetadataFilter::Lt(key, _)
+        | VectorMetadataFilter::Lte(key, _)
+        | VectorMetadataFilter::In(key, _)
+        | VectorMetadataFilter::NotIn(key, _)
+        | VectorMetadataFilter::Contains(key, _)
+        | VectorMetadataFilter::StartsWith(key, _)
+        | VectorMetadataFilter::EndsWith(key, _)
+        | VectorMetadataFilter::Exists(key)
+        | VectorMetadataFilter::NotExists(key) => {
+            // Each of these reads one key, so convert only that one.
+            let mut entry = MetadataEntry::new();
+            if let Some(value) = metadata.get(key).and_then(runtime_vector_metadata_value) {
+                entry.insert(key.as_str(), value);
+            }
             filter.matches(&entry)
         }
     }
@@ -1127,5 +1254,287 @@ mod b50_cold_vector_metadata_tests {
                 assert_eq!(data.content.as_deref(), Some("alice-visible"));
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod b144_vector_topk_tests {
+    use super::*;
+    use crate::storage::engine::vector_sq8::{vector_sq8_override_lock, ScopedVectorSq8Override};
+
+    const ROWS: usize = 1500;
+    const DIM: usize = 8;
+
+    /// Every fifth vector repeats, so equal scores must fall back to entity ID.
+    fn vector(row: usize) -> String {
+        let seed = if row % 5 == 0 { 0 } else { row };
+        let values: Vec<String> = (0..DIM)
+            .map(|dim| {
+                let mixed = (seed * 31 + dim * 17 + 7).wrapping_mul(2_654_435_761) >> 7;
+                format!("{:.4}", (mixed % 2000) as f32 / 1000.0 - 1.0)
+            })
+            .collect();
+        format!("[{}]", values.join(", "))
+    }
+
+    fn runtime(metric: &str) -> RedDBRuntime {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.execute_query(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"))
+            .expect("create");
+        insert_rows(&rt);
+        rt
+    }
+
+    fn insert_rows(rt: &RedDBRuntime) {
+        for row in 0..ROWS {
+            let metadata = if row % 11 == 0 {
+                String::new()
+            } else {
+                format!(
+                    " WITH METADATA (bucket={}, tag='t{}', unused='x')",
+                    row % 100,
+                    row % 7
+                )
+            };
+            rt.execute_query(&format!(
+                "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'c{row}'){metadata}",
+                vector(row)
+            ))
+            .expect("insert");
+        }
+    }
+
+    type Hit = (u64, u64, u64, Option<Value>);
+
+    fn search(rt: &RedDBRuntime, sql: &str) -> (Vec<Hit>, VectorQueryStats) {
+        // Otherwise a repeated search only returns the stored answer.
+        rt.invalidate_result_cache();
+        let result = rt.execute_query(sql).expect(sql).result;
+        let bits = |record: &UnifiedRecord, key: &str| match record.get(key) {
+            Some(Value::Float(value)) => value.to_bits(),
+            other => panic!("{key}: {other:?}"),
+        };
+        let hits = result
+            .records
+            .iter()
+            .map(|record| {
+                let Some(Value::UnsignedInteger(id)) = record.get("entity_id") else {
+                    panic!("missing entity_id");
+                };
+                (
+                    *id,
+                    bits(record, "score"),
+                    bits(record, "distance"),
+                    record.get("content").cloned(),
+                )
+            })
+            .collect();
+        let stats = result.stats.vector.expect("vector stats");
+        assert!(!stats.cache_hit, "the result cache answered: {sql}");
+        (hits, stats)
+    }
+
+    #[test]
+    fn b144_cached_search_is_bit_identical_to_the_full_scan() {
+        let _lock = vector_sq8_override_lock();
+        for metric in ["cosine", "l2", "inner_product"] {
+            let rt = runtime(metric);
+            rt.execute_query("DELETE FROM v WHERE content = 'c3'")
+                .expect("delete");
+            let mut cached = 0;
+            for filter in [
+                "",
+                "WHERE bucket = 7",
+                "WHERE bucket < 50 AND tag != 't3'",
+                "WHERE bucket = 1 OR tag = 't2'",
+                "WHERE bucket = 4242",
+            ] {
+                for limit in [1, 10, 64, 300, ROWS * 2] {
+                    for query in [vector(0), vector(42)] {
+                        let sql = format!(
+                            "VECTOR SEARCH v SIMILAR TO {query} {filter} MODE EXACT LIMIT {limit}"
+                        );
+                        let full = {
+                            let _off = ScopedVectorSq8Override::force(false);
+                            search(&rt, &sql).0
+                        };
+                        let _on = ScopedVectorSq8Override::force(true);
+                        // The first search builds the cache when it is missing.
+                        search(&rt, &sql);
+                        for _ in 0..5 {
+                            let (hits, stats) = search(&rt, &sql);
+                            assert_eq!(hits, full, "{metric}: {sql}");
+                            if filter.is_empty() && limit == 10 {
+                                cached += usize::from(stats.candidates_examined < ROWS as u64);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(cached, 10, "{metric}: pruned searches must use the cache");
+        }
+    }
+
+    /// The rounding error of these vectors exceeds their real differences, so
+    /// pruning on the approximate distance would lose true matches.
+    #[test]
+    fn b144_exact_search_survives_quantization_error() {
+        let _lock = vector_sq8_override_lock();
+        let clustered = |row: usize| {
+            let values: Vec<String> = (0..DIM)
+                .map(|dim| match dim {
+                    // A wide value range makes the quantization steps coarse.
+                    0 => "1.0".to_string(),
+                    1 => "-1.0".to_string(),
+                    _ => {
+                        let mixed = (row * 31 + dim * 17 + 7).wrapping_mul(2_654_435_761) >> 7;
+                        format!("{:.5}", 0.3 + (mixed % 2000) as f32 / 100_000.0)
+                    }
+                })
+                .collect();
+            format!("[{}]", values.join(", "))
+        };
+        for metric in ["cosine", "l2", "inner_product"] {
+            let rt = RedDBRuntime::in_memory().expect("runtime");
+            rt.execute_query(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"))
+                .expect("create");
+            for row in 0..ROWS {
+                rt.execute_query(&format!(
+                    "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'c{row}')",
+                    clustered(row)
+                ))
+                .expect("insert");
+            }
+            for limit in [1, 10, 64] {
+                for row in [1, 42, 777] {
+                    let sql = format!(
+                        "VECTOR SEARCH v SIMILAR TO {} MODE EXACT LIMIT {limit}",
+                        clustered(row)
+                    );
+                    let full = {
+                        let _off = ScopedVectorSq8Override::force(false);
+                        search(&rt, &sql).0
+                    };
+                    let _on = ScopedVectorSq8Override::force(true);
+                    // The first search builds the cache when it is missing.
+                    search(&rt, &sql);
+                    assert_eq!(search(&rt, &sql).0, full, "{metric}: {sql}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b144_approximate_cached_search_reranks_like_the_exact_scan() {
+        use crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH;
+
+        let _lock = vector_sq8_override_lock();
+        // Without `CREATE VECTOR` there is no turbo index, so approximate
+        // searches use the SQ8 cache.
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        insert_rows(&rt);
+        for filter in ["", "WHERE bucket = 7", "WHERE bucket < 50 AND tag != 't3'"] {
+            for limit in [1, 10, 64, 300] {
+                for query in [vector(0), vector(42)] {
+                    let sql = |mode: &str| {
+                        format!(
+                            "VECTOR SEARCH v SIMILAR TO {query} {filter} MODE {mode} LIMIT {limit}"
+                        )
+                    };
+                    let full = {
+                        let _off = ScopedVectorSq8Override::force(false);
+                        search(&rt, &sql("EXACT")).0
+                    };
+                    let _on = ScopedVectorSq8Override::force(true);
+                    // The first search builds the cache when it is missing.
+                    search(&rt, &sql("EXACT"));
+                    for _ in 0..5 {
+                        let (hits, stats) = search(&rt, &sql("APPROXIMATE"));
+                        assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
+                        let visited = if filter.is_empty() {
+                            (limit * SQ8_APPROX_OVERFETCH).min(ROWS)
+                        } else {
+                            ROWS
+                        };
+                        assert_eq!(stats.candidates_examined, visited as u64);
+                        assert_eq!(hits, full, "{filter} {limit}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b144_filter_reads_match_the_full_metadata_entry() {
+        use UnifiedMetadataValue as M;
+        use VectorMetadataFilter as F;
+        use VectorMetadataValue as V;
+
+        let values = [
+            None,
+            Some(M::Null),
+            Some(M::Bool(true)),
+            Some(M::Int(5)),
+            Some(M::Float(5.0)),
+            Some(M::Timestamp(5)),
+            Some(M::String("five".into())),
+            Some(M::Array(vec![M::Int(5), M::String("x".into())])),
+            Some(M::Bytes(vec![5])),
+        ];
+        let key = || "k".to_string();
+        let operands = [
+            V::Null,
+            V::Integer(5),
+            V::Float(6.0),
+            V::String("five".into()),
+        ];
+        let mut filters = vec![
+            F::Contains(key(), "iv".into()),
+            F::StartsWith(key(), "fi".into()),
+            F::EndsWith(key(), "x".into()),
+            F::Exists(key()),
+            F::NotExists(key()),
+        ];
+        for operand in operands {
+            filters.extend([
+                F::Eq(key(), operand.clone()),
+                F::Ne(key(), operand.clone()),
+                F::Gt(key(), operand.clone()),
+                F::Gte(key(), operand.clone()),
+                F::Lt(key(), operand.clone()),
+                F::Lte(key(), operand.clone()),
+                F::In(key(), vec![operand.clone(), V::Bool(true)]),
+                F::NotIn(key(), vec![operand]),
+            ]);
+        }
+        for value in values {
+            let mut metadata = Metadata::default();
+            metadata.set("other", M::String("five".into()));
+            if let Some(value) = value.clone() {
+                metadata.set("k", value);
+            }
+            let entry = runtime_metadata_entry(&metadata);
+            for filter in &filters {
+                let expected = filter.matches(&entry);
+                for (filter, expected) in [
+                    (filter.clone(), expected),
+                    (F::Not(Box::new(filter.clone())), !expected),
+                    (
+                        F::And(vec![filter.clone(), F::Exists("other".into())]),
+                        expected,
+                    ),
+                    (
+                        F::Or(vec![filter.clone(), F::Exists("none".into())]),
+                        expected,
+                    ),
+                ] {
+                    assert_eq!(
+                        runtime_metadata_matches_vector_filter(&metadata, &filter),
+                        expected,
+                        "{filter:?} on {value:?}"
+                    );
+                }
+            }
+        }
     }
 }
