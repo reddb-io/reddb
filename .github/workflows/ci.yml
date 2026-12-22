@@ -745,7 +745,9 @@ jobs:
     runs-on: ubuntu-24.04
     # The unit lane runs to completion (no fail-fast) and takes about 28 min on
     # a quiet runner; a busy shared runner is 1.6x slower.
-    timeout-minutes: ${{ matrix.shard == 'unit' && 60 || 20 }}
+    # Compiling takes 8-10 min of an integration shard. At 20 min, three shards
+    # were cancelled and hundreds of tests had no result.
+    timeout-minutes: ${{ matrix.shard == 'unit' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
