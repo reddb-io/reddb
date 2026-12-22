@@ -1543,10 +1543,6 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
                 Some(&Value::text("committed"))
             );
         }
-        let result = runtime
-            .execute_query("SELECT id FROM disk_full_rows")
-            .expect("scan rows");
-        assert_eq!(result.result.records.len(), if retried { 2 } else { 1 });
         for predicate in ["id = 2", "org_id >= 'org-b'"] {
             let result = runtime
                 .execute_query(&format!(
@@ -1561,6 +1557,16 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
                 );
             }
         }
+        // The second batch member is never retried. Check its unique key
+        // independently, including after the successful retry and reopen.
+        let rejected = runtime
+            .execute_query("SELECT payload FROM disk_full_rows WHERE id = 3")
+            .expect("probe rejected batch member");
+        assert!(rejected.result.records.is_empty());
+        let result = runtime
+            .execute_query("SELECT id FROM disk_full_rows")
+            .expect("scan rows");
+        assert_eq!(result.result.records.len(), if retried { 2 } else { 1 });
     };
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let mode = if std::env::var(CHILD_MODE).expect("mode") == "strict" {
