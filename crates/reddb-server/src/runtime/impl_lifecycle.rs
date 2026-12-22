@@ -1772,7 +1772,9 @@ impl RedDBRuntime {
                 .as_ref()
                 .expect("foreground runtime")
                 .spawn(
-                    std::thread::Builder::new().name("reddb-retention-sweeper".into()),
+                    std::thread::Builder::new()
+                        .name("reddb-retention-sweeper".into())
+                        .stack_size(8 * 1024 * 1024),
                     move |stopped| loop {
                         std::thread::park_timeout(std::time::Duration::from_millis(500));
                         if stopped.load(AtomicOrdering::Acquire) {

@@ -85,6 +85,8 @@ impl BackupScheduler {
 
         std::thread::Builder::new()
             .name("reddb-backup-scheduler".into())
+            // A backup starts with a checkpoint.
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 while running.load(Ordering::SeqCst) {
                     let secs = *interval.read().unwrap_or_else(|e| e.into_inner());

@@ -15,8 +15,8 @@ use reddb_server::storage::profile::StorageDeployPreset;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 const CHILD: &str = "REDDB_GENERATION_STACK_TEST_CHILD";
-/// Default stack of the child's threads: less than one publication needs, more
-/// than any other thread without an explicit size needs.
+/// Default stack of the child's threads: less than a publication or a retention
+/// sweep needs, more than the threads that keep the default need.
 const DEFAULT_STACK_BYTES: usize = 512 * 1024;
 
 fn boot(dir: &Path, remote_key: &str) -> (RedDBRuntime, Option<LeaseBootPlan>) {

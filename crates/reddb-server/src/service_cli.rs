@@ -900,6 +900,8 @@ fn spawn_backup_tasks_if_configured(
         let interval = Duration::from_secs(checkpoint_secs);
         thread::Builder::new()
             .name("red-checkpointer".into())
+            // A checkpoint needs more than the default stack.
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 if runtime.auto_tuning_plan().bg_maintenance_low_priority {
                     let _ = crate::utils::apply_background_thread_priority();
@@ -920,6 +922,8 @@ fn spawn_backup_tasks_if_configured(
         let lag_enabled = pause_on_lag_secs > 0;
         thread::Builder::new()
             .name("red-wal-archiver".into())
+            // A backup starts with a checkpoint.
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 if runtime.auto_tuning_plan().bg_maintenance_low_priority {
                     let _ = crate::utils::apply_background_thread_priority();
