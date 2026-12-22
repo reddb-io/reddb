@@ -94,7 +94,8 @@ fn resolve_excluded_assignment(
     expr: &Expr,
     excluded_fields: &[(String, Value)],
 ) -> RedDBResult<Expr> {
-    match expr {
+    let mut resolved = expr.clone();
+    super::having_exists::rewrite_expr(&mut resolved, &mut |part| match part {
         Expr::Column {
             field: FieldRef::TableColumn { table, column },
             span,
@@ -108,16 +109,14 @@ fn resolve_excluded_assignment(
                         "ON CONFLICT EXCLUDED references unknown insert column '{column}'"
                     ))
                 })?;
-            Ok(Expr::Literal { value, span: *span })
+            let span = *span;
+            *part = Expr::Literal { value, span };
+            Ok(true)
         }
-        Expr::BinaryOp { op, lhs, rhs, span } => Ok(Expr::BinaryOp {
-            op: *op,
-            lhs: Box::new(resolve_excluded_assignment(lhs, excluded_fields)?),
-            rhs: Box::new(resolve_excluded_assignment(rhs, excluded_fields)?),
-            span: *span,
-        }),
-        _ => Ok(expr.clone()),
-    }
+        Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => Ok(true),
+        _ => Ok(false),
+    })?;
+    Ok(resolved)
 }
 
 fn conflict_columns_match(index_columns: &[String], target_columns: &[String]) -> bool {
@@ -878,6 +877,7 @@ impl RedDBRuntime {
                 "ON CONFLICT DO UPDATE WHERE requires a table".into(),
             ));
         }
+        let conflict_predicate = self.resolve_conflict_subqueries(query)?;
         self.check_insert_column_policy(query)?;
         let resolved_auto_embed = if let Some(ref embed_config) = query.auto_embed {
             // Empty provider → resolve via the embeddings task pointer
@@ -1253,7 +1253,10 @@ impl RedDBRuntime {
                                         op: CompareOp::Eq,
                                         value: Value::UnsignedInteger(logical_id.raw()),
                                     };
-                                    let filter = match predicate {
+                                    let filter = match conflict_predicate
+                                        .as_ref()
+                                        .or(predicate.as_ref())
+                                    {
                                         Some(predicate) => Filter::And(
                                             Box::new(identity),
                                             Box::new(reddb_rql::sql_lowering::expr_to_filter(
@@ -2946,6 +2949,62 @@ impl RedDBRuntime {
         Ok(id)
     }
 
+    /// Run the subqueries of `ON CONFLICT DO UPDATE ... WHERE` once, before
+    /// any row is written. `None` when the clause has none.
+    fn resolve_conflict_subqueries(&self, query: &InsertQuery) -> RedDBResult<Option<Expr>> {
+        let Some(OnConflictAction::DoUpdate {
+            predicate: Some(predicate),
+            ..
+        }) = query.on_conflict.as_ref().map(|clause| &clause.action)
+        else {
+            return Ok(None);
+        };
+        let mut subqueries = Vec::new();
+        reddb_engine::query::parameters::visit_expr(predicate, &mut |part| {
+            if let Expr::Subquery { query, .. } = part {
+                subqueries.push(&query.query);
+            }
+        });
+        if subqueries.is_empty() {
+            return Ok(None);
+        }
+        // Each one reads its tables with the permissions of a SELECT.
+        for subquery in subqueries {
+            self.check_query_privilege(&self.rewrite_view_refs((**subquery).clone()))
+                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+        }
+        self.resolve_where_subqueries(
+            predicate.clone(),
+            &[query.table.clone(), "excluded".to_string()],
+            &self.ai_scope(),
+        )
+        .map(Some)
+    }
+
+    /// Run the subqueries of an UPDATE's WHERE once, so that every path that
+    /// tests a row compares constants. `None` when the clause has none.
+    fn resolve_update_subqueries(&self, query: &UpdateQuery) -> RedDBResult<Option<UpdateQuery>> {
+        if !query
+            .where_expr
+            .as_ref()
+            .is_some_and(super::where_subquery::contains_subquery)
+        {
+            return Ok(None);
+        }
+        let Some(filter) = effective_update_filter(query) else {
+            return Ok(None);
+        };
+        let predicate = self.resolve_where_subqueries(
+            reddb_rql::sql_lowering::filter_to_expr(&filter),
+            std::slice::from_ref(&query.table),
+            &self.ai_scope(),
+        )?;
+        let mut resolved = query.clone();
+        resolved.filter = Some(reddb_rql::sql_lowering::expr_to_filter(&predicate));
+        resolved.where_expr = Some(predicate);
+        Ok(Some(resolved))
+    }
+
     /// Execute UPDATE table SET col=val, ... WHERE filter
     ///
     /// Scans the target collection, evaluates the WHERE filter against each
@@ -2959,6 +3018,14 @@ impl RedDBRuntime {
             return self.execute_joined_update(raw_query, query, source);
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let resolved_subqueries;
+        let query = match self.resolve_update_subqueries(query)? {
+            Some(resolved) => {
+                resolved_subqueries = resolved;
+                &resolved_subqueries
+            }
+            None => query,
+        };
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&query.table)?
             || self.needs_constraint_publication(&query.table))

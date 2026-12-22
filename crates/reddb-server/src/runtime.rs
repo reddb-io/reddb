@@ -2323,6 +2323,7 @@ mod vcs_command;
 mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
+mod where_subquery;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;

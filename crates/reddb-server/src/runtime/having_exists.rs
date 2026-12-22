@@ -442,21 +442,13 @@ impl<'a> RowExists<'a> {
         scope: &dyn ReadFrame,
     ) -> RedDBResult<Option<Self>> {
         use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
-        let mut found = false;
-        if let Some(expr) = original {
-            visit_expr(expr, &mut |part| {
-                if matches!(part, Expr::Subquery { .. }) {
-                    found = true;
-                }
-            });
-        }
-        if !found {
+        if !original.is_some_and(super::where_subquery::contains_subquery) {
             return Ok(None);
         }
         // Resolve ordinary IN/scalar SELECTs once in the statement snapshot.
         // EXISTS retains its inner scope for correlation against each target.
         let mut predicate =
-            runtime.resolve_expr_subqueries(filter_to_expr(filter), &[table.to_owned()], scope)?;
+            runtime.resolve_where_subqueries(filter_to_expr(filter), &[table.to_owned()], scope)?;
         let mut has_exists = false;
         visit_expr(&predicate, &mut |expr| {
             if matches!(expr, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR) {

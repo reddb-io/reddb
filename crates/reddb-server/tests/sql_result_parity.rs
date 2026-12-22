@@ -1163,3 +1163,394 @@ fn correlated_delete_checks_inner_read_and_outer_delete_policies() {
         .collect();
     assert_eq!(ids, [2, 3, 4].map(|id| Some(Value::Integer(id))));
 }
+
+/// `acct` has ids 1 to 4 and one NULL; `row_no` names each row.
+fn runtime_for_where_subqueries() -> RedDBRuntime {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE acct (row_no INT, id INT, plan TEXT, hits INT)",
+        "INSERT INTO acct (row_no, id, plan, hits) VALUES
+            (1,1,'x',0),(2,2,'x',0),(3,3,'y',0),(4,4,'y',0),(5,NULL,'x',0)",
+        "CREATE TABLE paid (a_id INT)",
+        "INSERT INTO paid (a_id) VALUES (1),(3)",
+        "CREATE TABLE paid_null (a_id INT)",
+        "INSERT INTO paid_null (a_id) VALUES (1),(NULL)",
+        "CREATE TABLE late (a_id INT)",
+        "INSERT INTO late (a_id) VALUES (4)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    runtime
+}
+
+fn integers(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<i64> {
+    let mut values: Vec<_> = runtime
+        .execute_query(sql)
+        .expect(sql)
+        .result
+        .records
+        .iter()
+        .map(|row| match row.get(column) {
+            Some(Value::Integer(value) | Value::BigInt(value)) => *value,
+            other => panic!("{sql}: expected an integer {column}, found {other:?}"),
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
+#[test]
+fn select_update_and_delete_pick_the_same_rows_for_a_where_subquery() {
+    // NOTHING stands for a subquery without rows.
+    const CASES: &[(&str, &[i64])] = &[
+        ("id IN (SELECT a_id FROM paid)", &[1, 3]),
+        ("id NOT IN (SELECT a_id FROM paid)", &[2, 4]),
+        ("NOT (id IN (SELECT a_id FROM paid))", &[2, 4]),
+        ("id IN NOTHING", &[]),
+        ("id IN (SELECT a_id FROM paid_null)", &[1]),
+        ("id NOT IN (SELECT a_id FROM paid_null)", &[]),
+        ("NOT (id IN (SELECT a_id FROM paid_null))", &[]),
+        ("id = (SELECT MAX(a_id) FROM paid)", &[3]),
+        ("id <> (SELECT MAX(a_id) FROM paid)", &[1, 2, 4]),
+        ("id > (SELECT MIN(a_id) FROM paid)", &[2, 3, 4]),
+        ("id = NOTHING", &[]),
+        ("id <> NOTHING", &[]),
+        ("NOT (id = NOTHING)", &[]),
+        ("id + 0 <> NOTHING", &[]),
+        ("NOTHING IS NULL AND id < 3", &[1, 2]),
+        ("id BETWEEN (SELECT MIN(a_id) FROM paid) AND 2", &[1, 2]),
+        ("id NOT BETWEEN (SELECT MIN(a_id) FROM paid) AND 2", &[3, 4]),
+        ("id BETWEEN NOTHING AND 2", &[]),
+        (
+            "id IN (SELECT a_id FROM paid UNION SELECT a_id FROM late)",
+            &[1, 3, 4],
+        ),
+        ("id = 2 OR id IN (SELECT a_id FROM paid)", &[1, 2, 3]),
+        ("plan = 'x' AND id NOT IN (SELECT a_id FROM paid)", &[2]),
+        (
+            "id NOT IN (SELECT a_id FROM paid) AND id NOT IN (SELECT a_id FROM late)",
+            &[2],
+        ),
+        (
+            "CASE WHEN id > (SELECT MAX(a_id) FROM paid) THEN TRUE ELSE FALSE END",
+            &[4],
+        ),
+    ];
+    for (predicate, expected) in CASES {
+        let predicate = predicate.replace("NOTHING", "(SELECT a_id FROM paid WHERE a_id > 50)");
+        let expected = *expected;
+        let runtime = runtime_for_where_subqueries();
+        let selected = integers(
+            &runtime,
+            &format!("SELECT row_no FROM acct WHERE {predicate}"),
+            "row_no",
+        );
+        assert_eq!(selected, expected, "SELECT WHERE {predicate}");
+
+        let sql = format!("UPDATE acct SET hits = 1 WHERE {predicate}");
+        let updated = runtime.execute_query(&sql).expect(&sql);
+        assert_eq!(updated.affected_rows, expected.len() as u64, "{sql}");
+        let changed = integers(&runtime, "SELECT row_no FROM acct WHERE hits = 1", "row_no");
+        assert_eq!(changed, expected, "{sql}");
+
+        let sql = format!("DELETE FROM acct WHERE {predicate}");
+        let deleted = runtime.execute_query(&sql).expect(&sql);
+        assert_eq!(deleted.affected_rows, expected.len() as u64, "{sql}");
+        let left = integers(&runtime, "SELECT row_no FROM acct", "row_no");
+        let kept: Vec<_> = (1..=5).filter(|row| !expected.contains(row)).collect();
+        assert_eq!(left, kept, "{sql}");
+    }
+}
+
+#[test]
+fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
+    let runtime = runtime_for_where_subqueries();
+    let changed = |runtime: &RedDBRuntime, hits: i64| {
+        integers(
+            runtime,
+            &format!("SELECT row_no FROM acct WHERE hits = {hits}"),
+            "row_no",
+        )
+    };
+
+    let returned = runtime
+        .execute_query(
+            "UPDATE acct SET hits = 1 WHERE id IN (SELECT a_id FROM paid) RETURNING row_no",
+        )
+        .expect("update returning");
+    assert_eq!(returned.result.records.len(), 2);
+    assert_eq!(changed(&runtime, 1), [1, 3]);
+
+    runtime
+        .execute_query(
+            "UPDATE acct SET hits = 2 WHERE id NOT IN (SELECT a_id FROM paid) ORDER BY row_no LIMIT 1",
+        )
+        .expect("ordered update");
+    assert_eq!(changed(&runtime, 2), [2]);
+
+    runtime
+        .execute_query_with_params(
+            "UPDATE acct SET hits = $1 WHERE id IN (SELECT a_id FROM paid WHERE a_id > $2)",
+            &[Value::Integer(3), Value::Integer(2)],
+        )
+        .expect("update with parameters");
+    assert_eq!(changed(&runtime, 3), [3]);
+
+    // The subquery reads the table before this statement changes it.
+    runtime
+        .execute_query("UPDATE acct SET id = id + 1 WHERE id = (SELECT MAX(id) FROM acct)")
+        .expect("update that reads its own table");
+    assert_eq!(
+        integers(&runtime, "SELECT id FROM acct WHERE id IS NOT NULL", "id"),
+        [1, 2, 3, 5]
+    );
+
+    for sql in [
+        "BEGIN",
+        "UPDATE acct SET hits = 4 WHERE id NOT IN (SELECT a_id FROM paid)",
+        "COMMIT",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    assert_eq!(changed(&runtime, 4), [2, 4]);
+
+    for sql in [
+        "CREATE DOCUMENT notes",
+        r#"INSERT INTO notes DOCUMENT VALUES ({"n": 1, "state": "old"})"#,
+        r#"INSERT INTO notes DOCUMENT VALUES ({"n": 2, "state": "old"})"#,
+        "UPDATE notes SET state = 'new' WHERE n NOT IN (SELECT a_id FROM paid)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    assert_eq!(
+        integers(&runtime, "SELECT n FROM notes WHERE state = 'new'", "n"),
+        [2]
+    );
+}
+
+#[test]
+fn not_in_an_empty_subquery_fails_before_any_row_changes() {
+    let runtime = runtime_for_where_subqueries();
+    for statement in [
+        "SELECT row_no FROM acct",
+        "UPDATE acct SET hits = 1",
+        "DELETE FROM acct",
+    ] {
+        let sql = format!("{statement} WHERE id NOT IN (SELECT a_id FROM paid WHERE a_id > 50)");
+        let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+        assert!(error.contains("IN list is empty"), "{sql}: {error}");
+        assert_eq!(
+            integers(&runtime, "SELECT row_no FROM acct WHERE hits = 0", "row_no"),
+            [1, 2, 3, 4, 5],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn where_subqueries_refuse_columns_of_the_outer_row() {
+    let runtime = runtime_for_where_subqueries();
+    for statement in [
+        "SELECT row_no FROM acct",
+        "UPDATE acct SET hits = 1",
+        "DELETE FROM acct",
+    ] {
+        for subquery in [
+            "SELECT a_id FROM paid WHERE paid.a_id = acct.id",
+            "SELECT a_id FROM paid WHERE plan = 'x'",
+            "SELECT a_id FROM paid WHERE plan IS NULL",
+            "SELECT id FROM paid",
+            "SELECT a_id AS plan FROM paid WHERE plan = 'x'",
+            "SELECT a_id FROM late UNION SELECT a_id FROM paid WHERE plan IS NULL",
+        ] {
+            let sql = format!("{statement} WHERE id IN ({subquery})");
+            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(
+                error.contains("correlated subqueries are not supported"),
+                "{sql}: {error}"
+            );
+        }
+    }
+    assert_eq!(
+        integers(&runtime, "SELECT row_no FROM acct WHERE hits = 0", "row_no"),
+        [1, 2, 3, 4, 5]
+    );
+
+    // A qualified name, an output column and a row field are not the outer row's.
+    const ALLOWED: &[(&str, &[i64])] = &[
+        ("SELECT a_id FROM paid WHERE paid.plan IS NULL", &[1, 3]),
+        (
+            "SELECT a_id AS hits FROM paid ORDER BY hits DESC LIMIT 1",
+            &[3],
+        ),
+        ("SELECT a_id FROM paid WHERE created_at > 0", &[1, 3]),
+        ("SELECT id FROM acct WHERE plan = 'y'", &[3, 4]),
+    ];
+    for (subquery, expected) in ALLOWED {
+        let sql = format!("SELECT row_no FROM acct WHERE id IN ({subquery})");
+        assert_eq!(integers(&runtime, &sql, "row_no"), *expected, "{sql}");
+    }
+}
+
+#[test]
+fn upsert_condition_runs_its_subquery() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
+        "INSERT INTO stock (id, amount) VALUES (1,10),(2,10),(3,10)",
+        "CREATE TABLE frozen (s_id INT)",
+        "INSERT INTO frozen (s_id) VALUES (1)",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let amounts = || {
+        runtime
+            .execute_query("SELECT amount FROM stock ORDER BY id")
+            .expect("read stock")
+            .result
+            .records
+            .iter()
+            .map(|row| row.get("amount").cloned())
+            .collect::<Vec<_>>()
+    };
+    let expect = |values: &[i64]| -> Vec<_> {
+        values
+            .iter()
+            .map(|value| Some(Value::Integer(*value)))
+            .collect()
+    };
+    for (values, condition, expected) in [
+        (
+            "(1,11)",
+            "stock.id NOT IN (SELECT s_id FROM frozen)",
+            [10, 10, 10],
+        ),
+        (
+            "(2,12)",
+            "stock.id NOT IN (SELECT s_id FROM frozen)",
+            [10, 12, 10],
+        ),
+        (
+            "(1,13)",
+            "stock.id IN (SELECT s_id FROM frozen)",
+            [13, 12, 10],
+        ),
+        (
+            "(1,14)",
+            "EXCLUDED.id NOT IN (SELECT s_id FROM frozen)",
+            [13, 12, 10],
+        ),
+        (
+            "(3,15)",
+            "EXCLUDED.id <> (SELECT MAX(s_id) FROM frozen)",
+            [13, 12, 15],
+        ),
+        (
+            "(1,20),(2,20),(3,20)",
+            "stock.id NOT IN (SELECT s_id FROM frozen)",
+            [13, 20, 20],
+        ),
+    ] {
+        let sql = format!(
+            "INSERT INTO stock (id, amount) VALUES {values}
+             ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount WHERE {condition}"
+        );
+        runtime.execute_query(&sql).expect(&sql);
+        assert_eq!(amounts(), expect(&expected), "{sql}");
+    }
+
+    for condition in [
+        "stock.id IN (SELECT s_id FROM frozen WHERE frozen.s_id = stock.id)",
+        "stock.id IN (SELECT s_id FROM frozen WHERE frozen.s_id = EXCLUDED.id)",
+        "stock.id NOT IN (SELECT s_id FROM frozen WHERE s_id > 50)",
+    ] {
+        let sql = format!(
+            "INSERT INTO stock (id, amount) VALUES (1,99)
+             ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount WHERE {condition}"
+        );
+        runtime.execute_query(&sql).expect_err(&sql);
+        assert_eq!(amounts(), expect(&[13, 20, 20]), "{sql}");
+    }
+}
+
+#[test]
+fn where_subqueries_need_read_permission_on_the_inner_table() {
+    use reddb_server::auth::{
+        policies::Policy, store::PrincipalRef, AuthConfig, AuthStore, Role, UserId,
+    };
+    use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
+    use std::sync::Arc;
+
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
+        "INSERT INTO stock (id, amount) VALUES (1,10),(2,10)",
+        "CREATE TABLE frozen (s_id INT, reason TEXT)",
+        "INSERT INTO frozen (s_id, reason) VALUES (1,'audit')",
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    let store = Arc::new(AuthStore::new(AuthConfig::default()));
+    for (user, statements) in [
+        (
+            "stock_only",
+            r#"{"effect":"allow","actions":["select","insert","update","delete"],"resources":["database:*","table:stock"]}"#,
+        ),
+        (
+            "both_tables",
+            r#"{"effect":"allow","actions":["select","insert","update","delete"],"resources":["database:*","table:stock"]},
+               {"effect":"allow","actions":["select"],"resources":["table:frozen"]},
+               {"effect":"deny","actions":["select"],"resources":["column:frozen.reason"]}"#,
+        ),
+    ] {
+        store.create_user(user, "p", Role::Write).expect("user");
+        let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
+        store
+            .put_policy(Policy::from_json_str(&policy).expect("policy"))
+            .expect("store policy");
+        store
+            .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+            .expect("attach policy");
+    }
+    runtime.set_auth_store(store);
+
+    let run = |user: &str, sql: &str| {
+        set_current_auth_identity(user.to_string(), Role::Write);
+        let result = runtime.execute_query(sql);
+        clear_current_auth_identity();
+        result
+    };
+    let statements = |subquery: &str| {
+        [
+            format!("SELECT id FROM stock WHERE id IN ({subquery})"),
+            format!("UPDATE stock SET amount = 0 WHERE id IN ({subquery})"),
+            format!("DELETE FROM stock WHERE id IN ({subquery})"),
+            format!(
+                "INSERT INTO stock (id, amount) VALUES (1,0)
+                 ON CONFLICT (id) DO UPDATE SET amount = 0 WHERE stock.id IN ({subquery})"
+            ),
+        ]
+    };
+    for (user, subquery) in [
+        ("stock_only", "SELECT s_id FROM frozen"),
+        (
+            "both_tables",
+            "SELECT s_id FROM frozen WHERE reason = 'audit'",
+        ),
+    ] {
+        for sql in statements(subquery) {
+            let error = run(user, &sql).expect_err(&sql).to_string();
+            assert!(error.contains("frozen"), "{user}: {sql}: {error}");
+        }
+    }
+    assert_eq!(
+        integers(&runtime, "SELECT id FROM stock WHERE amount = 10", "id"),
+        [1, 2]
+    );
+
+    let [select, update, delete, upsert] = statements("SELECT s_id FROM frozen");
+    for sql in [upsert, select, update, delete] {
+        run("both_tables", &sql).expect(&sql);
+    }
+    assert_eq!(integers(&runtime, "SELECT id FROM stock", "id"), [2]);
+}
