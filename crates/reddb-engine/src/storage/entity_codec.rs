@@ -941,7 +941,7 @@ fn read_named_row_data_with_context(
             schema: Some(std::sync::Arc::clone(declared)),
         });
     }
-    let props = read_properties(reader)?;
+    let props = read_property_entries(reader, count)?;
     Ok(ctx.compact_fallback_named_row(props))
 }
 
@@ -1250,6 +1250,13 @@ fn read_properties(
     reader: &mut NativeReader<'_, '_>,
 ) -> RdbFileResult<HashMap<String, reddb_types::Value>> {
     let count = reader.count(2)?;
+    read_property_entries(reader, count)
+}
+
+fn read_property_entries(
+    reader: &mut NativeReader<'_, '_>,
+    count: usize,
+) -> RdbFileResult<HashMap<String, reddb_types::Value>> {
     reader.reserve_map::<String, reddb_types::Value>(count)?;
     let mut properties = HashMap::with_capacity(count);
     for _ in 0..count {
@@ -1996,4 +2003,60 @@ pub(super) fn project_document_row_borrowed<'a>(
             body,
         },
     ))
+}
+
+#[cfg(all(test, feature = "full"))]
+mod named_row_recovery_tests {
+    use super::*;
+    use reddb_types::Value;
+
+    #[test]
+    fn b190_contextual_named_rows_consume_exactly_one_property_map() {
+        for names in [["title", "id"], ["a", "a"], ["", "café"]] {
+            let mut bytes = vec![2];
+            for (name, value) in names.into_iter().zip([Value::Integer(7), Value::text("v")]) {
+                write_varu32(&mut bytes, u32::try_from(name.len()).expect("short key"));
+                bytes.extend_from_slice(name.as_bytes());
+                write_native_value(&mut bytes, &value);
+            }
+            bytes.push(0xff);
+            let mut end = 0;
+            let expected = read_properties(&mut NativeReader::new(&bytes, &mut end))
+                .expect("ordinary named row");
+            assert_eq!(end, bytes.len() - 1);
+            for schema in [
+                None,
+                Some(vec!["id".to_owned()]),
+                Some(vec!["id".to_owned(), "title".to_owned()]),
+            ] {
+                let mut ctx = SnapshotRowDecodeContext::default();
+                ctx.reset_collection("visits", schema.map(std::sync::Arc::new));
+                let mut pos = 0;
+                let row = read_named_row_data_with_context(
+                    &mut NativeReader::new(&bytes, &mut pos),
+                    &mut ctx,
+                )
+                .expect("contextual named row");
+                assert_eq!(pos, end);
+                assert_eq!(row.iter_fields().count(), expected.len());
+                for (name, value) in &expected {
+                    assert_eq!(row.get_field(name), Some(value));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b190_contextual_named_rows_reject_truncated_and_invalid_properties() {
+        // One empty key followed by an incomplete integer, invalid UTF-8,
+        // and a second declared property missing from the input.
+        for bytes in [&[1, 0, 2][..], &[1, 1, 0xff, 0], &[2, 1, b'x', 0, 0]] {
+            assert!(read_properties(&mut NativeReader::new(bytes, &mut 0)).is_err());
+            assert!(read_named_row_data_with_context(
+                &mut NativeReader::new(bytes, &mut 0),
+                &mut SnapshotRowDecodeContext::default(),
+            )
+            .is_err());
+        }
+    }
 }
