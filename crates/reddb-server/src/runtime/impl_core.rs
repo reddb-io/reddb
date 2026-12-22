@@ -200,6 +200,22 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
     if !has_dollar && !has_paren && !has_underscore {
         return false;
     }
+    // KV results can change with the statement snapshot or a TTL deadline,
+    // without any write to the tables in the query's cache dependencies.
+    // Leave ambiguous comment-separated calls to the parser, uncached.
+    if has_paren
+        && sql.match_indices(['k', 'K']).any(|(i, _)| {
+            if !matches!(bytes.get(i + 1), Some(b'v' | b'V'))
+                || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                return false;
+            }
+            let tail = sql[i + 2..].trim_start();
+            tail.starts_with('(') || tail.starts_with("/*") || tail.starts_with("--")
+        })
+    {
+        return true;
+    }
     let contains_ascii_ci = |needle: &[u8]| -> bool {
         if needle.len() > bytes.len() {
             return false;
@@ -229,6 +245,27 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
             has_underscore && contains_ascii_ci(needle)
         }
     })
+}
+
+#[cfg(test)]
+#[test]
+fn b167a_kv_calls_bypass_caches_across_case_whitespace_and_comments() {
+    for sql in [
+        "SELECT KV('items','fresh')",
+        "SELECT kV \t\n ('items', 'fresh')",
+        "SELECT length(Kv/* note */('items','fresh'))",
+        "SELECT kv -- note\n ('items','fresh')",
+        "SELECT kv\u{2003}('items','fresh')",
+    ] {
+        assert!(query_has_volatile_builtin(sql), "{sql}");
+    }
+    for sql in [
+        "SELECT 1",
+        "SELECT my_kv(1)",
+        "SELECT kv_id, count(*) FROM t",
+    ] {
+        assert!(!query_has_volatile_builtin(sql), "{sql}");
+    }
 }
 
 pub(super) fn query_is_ask_statement(sql: &str) -> bool {

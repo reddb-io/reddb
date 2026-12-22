@@ -193,18 +193,46 @@ fn project_from_manager<T>(
             let (snapshot, retention) = runtime.native_read_snapshot()?;
             (snapshot, Some(retention))
         };
-        manager
-            .try_project_key_entity_with_metadata(
-                key,
-                Some(&snapshot),
-                true,
-                usize::MAX,
-                |entity, metadata| {
-                    (!entity_metadata_expired(entity, metadata, now_ms)).then(|| projection(entity))
-                },
-            )
-            .map(Option::flatten)
-            .map_err(RedDBError::from)
+        project_visible(manager, key, &snapshot, now_ms, &mut projection)
+    })
+}
+
+fn project_visible<T>(
+    manager: &crate::storage::SegmentManager,
+    key: &str,
+    snapshot: &super::impl_core::SnapshotContext,
+    now_ms: u64,
+    mut projection: impl FnMut(&UnifiedEntity) -> T,
+) -> RedDBResult<Option<T>> {
+    manager
+        .try_project_key_entity_with_metadata(
+            key,
+            Some(snapshot),
+            true,
+            usize::MAX,
+            |entity, metadata| {
+                (!entity_metadata_expired(entity, metadata, now_ms)).then(|| projection(entity))
+            },
+        )
+        .map(Option::flatten)
+        .map_err(RedDBError::from)
+}
+
+/// SQL expressions must use the statement's existing view, including its own
+/// writes. A physical probe without a snapshot cannot rule out aborted rows.
+pub(super) fn statement_value(
+    store: &crate::storage::UnifiedStore,
+    collection: &str,
+    manager: &crate::storage::SegmentManager,
+    key: &str,
+) -> RedDBResult<Option<Value>> {
+    let Some(snapshot) = super::impl_core::capture_current_snapshot() else {
+        return Ok(None);
+    };
+    store.read_keyed(collection, key, manager.has_backing(), || {
+        project_visible(manager, key, &snapshot, current_unix_ms(), |entity| {
+            super::impl_kv::kv_value_from_entity(entity).unwrap_or(Value::Null)
+        })
     })
 }
 
