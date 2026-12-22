@@ -42,7 +42,8 @@ jobs:
       - run: |
           mkdir -p "$RUNNER_TEMP/reddb-test-suite-tmp"
           echo "TMPDIR=$RUNNER_TEMP/reddb-test-suite-tmp" >> "$GITHUB_ENV"
-      - run: cargo test --locked --no-fail-fast -p reddb-io-server --lib -- --test-threads 2 storage::wal::writer:: aux_metadata_dump_tests runtime::mutation_memory_tests a_checkpoint_whose_wal_write_is_torn impl_metadata catalog:: warmup index_lifecycle
+      - run: |
+          cargo test --locked --no-fail-fast -p reddb-io-server --lib -- --test-threads 2 storage::wal::writer:: aux_metadata_dump_tests runtime::mutation_memory_tests a_checkpoint_whose_wal_write_is_torn impl_metadata catalog:: warmup index_lifecycle
       - if: always()
         run: cargo test --locked --no-fail-fast -p reddb-io-server --test perf_and_space_truth
       - if: always()
