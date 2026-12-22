@@ -20,7 +20,9 @@ use crate::storage::queue::lifecycle::{
     BumpedAttempt, DeliveryId, MessageId, PendingDeliveryView, QueueSide, QueueStore,
     QueueStoreError, QueueTxn, QueueTxnContext, Result, DEFAULT_READ_MAX_ATTEMPTS,
 };
-use crate::storage::unified::entity::{QueueMessageData, RowData};
+#[cfg(test)]
+use crate::storage::unified::entity::QueueMessageData;
+use crate::storage::unified::entity::RowData;
 use crate::storage::{EntityData, EntityId, EntityKind, UnifiedEntity, UnifiedStore};
 use reddb_types::Value;
 
@@ -74,6 +76,10 @@ struct QueueMetaCdcChanges {
 /// leaking into `QueueLifecycle`.
 pub(crate) struct PrimaryQueueStore {
     runtime: RedDBRuntime,
+}
+
+fn queue_error(error: impl std::fmt::Display) -> QueueStoreError {
+    QueueStoreError::UnknownQueue(error.to_string())
 }
 
 impl PrimaryQueueStore {
@@ -1233,52 +1239,150 @@ impl PrimaryQueueStore {
         Ok(Some(lease))
     }
 
-    /// Durably retire an exhausted volatile Fanout message for `group` ONLY
-    /// (never deletes the underlying message entity shared by other Fanout groups).
-    pub(crate) fn retire_volatile_fanout_exhausted(
+    fn ensure_dlq(&self, target: &str) -> Result<()> {
+        let store = self.store();
+        if store.get_collection(target).is_none() {
+            store.create_collection(target).map_err(queue_error)?;
+            super::queue_storage_index::prepare_queue(&self.runtime, target)
+                .map_err(queue_error)?;
+        }
+        Ok(())
+    }
+
+    /// Plan the source retirement and the destination insert under the same
+    /// fence. An exhausted volatile lease stays live until publication succeeds.
+    pub(super) fn retire_exhausted(
         &self,
         queue: &str,
         group: &str,
         message_id: MessageId,
+        delivery_id: &str,
+        volatile: bool,
+        fanout: bool,
+        target: Option<&str>,
     ) -> Result<()> {
+        use crate::storage::unified::store::RowPublication;
         let store = self.store();
-        let adapter = Self::new(self.runtime.clone());
-        let queue_owned = queue.to_string();
-        let group_owned = group.to_string();
-        let published = store.prepare_and_publish_rows(move |store, previous| {
-            let mut rows = crate::storage::unified::store::RowPublication::default();
-            let plan = adapter.plan_and_emit_fanout_ack_rows(
-                store,
-                &queue_owned,
-                &group_owned,
-                &[message_id],
-                Vec::new(),
-                previous,
-                &mut rows,
-            );
-            if Self::deletes_overlap_previous(&rows.deletes, previous) {
-                return Ok((
-                    crate::storage::unified::store::RowPublication::default(),
-                    Err(QueueStoreError::UnknownDelivery(
-                        "delivery already retired in this publication".into(),
-                    )),
-                ));
-            }
-            adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
-            let meta_cdc = adapter.capture_meta_cdc(&rows);
-            Ok((rows, Ok(meta_cdc)))
-        });
-        match published {
-            Ok(Ok(meta_cdc)) => {
-                self.emit_meta_cdc(&meta_cdc)?;
-                Ok(())
-            }
-            Ok(Err(error)) => Err(error),
-            Err(error) => {
-                self.runtime.queue_hot_index().invalidate_queue(queue);
-                Err(QueueStoreError::UnknownQueue(error.to_string()))
+        let hot = self.runtime.queue_hot_index();
+        let fence = store.vault_publication_lock.lock();
+        if volatile {
+            let lease = if fanout {
+                hot.volatile()
+                    .fanout_resolve_delivery(queue, delivery_id, now_unix_ns())
+            } else {
+                hot.volatile()
+                    .resolve_delivery(queue, delivery_id, now_unix_ns())
+            };
+            if !lease.is_some_and(|l| l.message_id == message_id && l.group == group) {
+                return Err(QueueStoreError::UnknownDelivery(delivery_id.into()));
             }
         }
+        let mut pushed = None;
+        let mut reservations = None;
+        let mut destination = None;
+        if let Some(target) = target {
+            self.ensure_dlq(target)?;
+            let payload = self
+                .read_message(queue, message_id)
+                .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.into()))?;
+            let key = self.read_ordering_key(queue, message_id);
+            let config = super::impl_queue::load_queue_config(&store, target);
+            if config.priority && key.is_some() {
+                return Err(queue_error(
+                    "ordering keys are not supported on priority queues",
+                ));
+            }
+            let super::impl_queue::PreparedQueuePush {
+                mut entity,
+                position,
+                guard,
+                admission,
+            } = self
+                .runtime
+                .prepare_queue_push(
+                    &store,
+                    target,
+                    &config,
+                    reddb_rql::ast::QueueSide::Right,
+                    payload,
+                    None,
+                )
+                .map_err(queue_error)?;
+            entity.id = store.next_entity_id();
+            let metadata = (config.ttl_ms.is_some() || key.is_some()).then(|| {
+                super::impl_queue::queue_message_metadata(config.ttl_ms, None, key.as_deref())
+            });
+            pushed = Some((target, position, entity.id.raw(), key.is_some()));
+            reservations = Some((guard, admission));
+            destination = Some((target.to_owned(), entity, metadata));
+        }
+
+        let mut plan = None;
+        let mut rows = if volatile {
+            let mut rows = RowPublication::default();
+            if fanout {
+                plan = Some(self.plan_and_emit_fanout_ack_rows(
+                    &store,
+                    queue,
+                    group,
+                    &[message_id],
+                    Vec::new(),
+                    &[],
+                    &mut rows,
+                ));
+            } else {
+                rows.deletes
+                    .push((queue.to_owned(), EntityId::new(message_id)));
+            }
+            rows
+        } else {
+            self.prepare_ack_rows(&[delivery_id.to_owned()], fanout, &[])?
+                .0
+        };
+        if let Some(insert) = destination {
+            rows.inserts.push(insert);
+        }
+        if let Err(error) = self.runtime.publish_queue_retirement(rows) {
+            if !volatile {
+                hot.invalidate_queue(queue);
+            }
+            return Err(queue_error(error));
+        }
+        if let Some(plan) = plan {
+            self.apply_fanout_hot_plan(queue, group, plan);
+            hot.volatile()
+                .fanout_commit_ack_by_keys(queue, group, &[message_id]);
+        } else if volatile {
+            hot.volatile().commit_ack_by_keys(queue, &[message_id]);
+            hot.remove_ready_id(queue, message_id);
+        }
+        if !fanout {
+            super::impl_queue::forget_queue_message_lock(
+                &self.runtime,
+                queue,
+                EntityId::new(message_id),
+            );
+        }
+        if let Some((target, position, id, keyed)) = pushed {
+            hot.record_pushed(target, &[(position, id)], false, keyed);
+            self.runtime.invalidate_queue_result_cache(target);
+        }
+        drop(reservations);
+        drop(fence);
+        if let Some(target) = target {
+            self.runtime
+                .record_queue_wake(&super::impl_queue::queue_wait_scope(), target);
+        }
+        if self.runtime.primary_replication().is_some() {
+            self.runtime
+                .recover_transactional_replication()
+                .map_err(|error| {
+                    queue_error(format!(
+                        "queue retirement committed, replication publication pending: {error}"
+                    ))
+                })?;
+        }
+        Ok(())
     }
 
     /// Reposition a Fanout consumer group's O(1) offset watermark atomically,
@@ -1814,18 +1918,21 @@ impl PrimaryQueueStore {
                 }
             }
             if claim.attempts > max_attempts {
-                // Exhausted attempts: release remaining and let durable DLQ
-                // path handle terminal retirement cleanly.
-                for remaining in &batch.claims[idx..] {
-                    volatile.release_unconsumed_claim(queue, remaining, true);
+                if let Err(error) = self.retire_exhausted(
+                    queue,
+                    group,
+                    claim.message_id,
+                    &claim.delivery_id,
+                    true,
+                    false,
+                    config.dlq.as_deref(),
+                ) {
+                    for remaining in batch.claims.iter().chain(&delayed_requeue) {
+                        volatile.release_unconsumed_claim(queue, remaining, true);
+                    }
+                    return Err(error);
                 }
-                for d in &delayed_requeue {
-                    volatile.release_unconsumed_claim(queue, d, true);
-                }
-                if delivered.is_empty() {
-                    return Ok(None);
-                }
-                break;
+                continue;
             }
             delivered.push(super::queue_lifecycle::DeliveredMessage {
                 delivery_id: claim.delivery_id.clone(),
@@ -1937,8 +2044,8 @@ impl PrimaryQueueStore {
                     .fanout_release_unconsumed(queue, group, claim);
                 continue;
             }
-            let payload = match entity.data {
-                EntityData::QueueMessage(data) if !data.acked => data.payload,
+            let (payload, max_attempts) = match entity.data {
+                EntityData::QueueMessage(data) if !data.acked => (data.payload, data.max_attempts),
                 _ => {
                     hot.volatile()
                         .fanout_release_unconsumed(queue, group, claim);
@@ -1973,6 +2080,24 @@ impl PrimaryQueueStore {
                         break;
                     }
                 }
+            }
+            if claim.attempts > max_attempts {
+                if let Err(error) = self.retire_exhausted(
+                    queue,
+                    group,
+                    claim.message_id,
+                    &claim.delivery_id,
+                    true,
+                    true,
+                    config.dlq.as_deref(),
+                ) {
+                    for remaining in &claims {
+                        hot.volatile()
+                            .fanout_release_unconsumed(queue, group, remaining);
+                    }
+                    return Err(error);
+                }
+                continue;
             }
             delivered.push(super::queue_lifecycle::DeliveredMessage {
                 delivery_id: claim.delivery_id.clone(),
@@ -2635,6 +2760,7 @@ impl PrimaryQueueStore {
         out
     }
 
+    #[cfg(test)]
     fn next_position(&self, queue: &str) -> Result<u64> {
         let store = self.store();
         match super::queue_storage_index::position_boundary(store.as_ref(), queue, true) {
@@ -3286,6 +3412,42 @@ impl QueueStore for PrimaryQueueStore {
         }
     }
 
+    fn promote_dlq(
+        &self,
+        txn: &QueueTxn,
+        delivery_id: &str,
+        fanout: bool,
+        target: &str,
+    ) -> Result<()> {
+        let pending = self.read_pending_attempt(delivery_id)?;
+        if self.runtime.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active()
+        {
+            // Join an existing transaction instead of starting a second WAL publication.
+            if fanout && self.runtime.current_xid().is_some() {
+                return Err(queue_error("FANOUT queue retirement is autocommit-only"));
+            }
+            let payload = self
+                .read_pending_payload(delivery_id)
+                .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.into()))?;
+            let key = self.read_ordering_key(&pending.queue, pending.message_id);
+            self.enqueue_dlq(txn, target, payload, key.as_deref())?;
+            return if fanout {
+                self.retire_for_group(txn, delivery_id)
+            } else {
+                self.ack_pending(txn, delivery_id)
+            };
+        }
+        self.retire_exhausted(
+            &pending.queue,
+            &pending.group,
+            pending.message_id,
+            delivery_id,
+            false,
+            fanout,
+            Some(target),
+        )
+    }
+
     fn enqueue_dlq(
         &self,
         _txn: &QueueTxn,
@@ -3293,48 +3455,22 @@ impl QueueStore for PrimaryQueueStore {
         original: Value,
         ordering_key: Option<&str>,
     ) -> Result<()> {
-        let store = self.store();
-        if store.get_collection(dlq_target).is_none() {
-            store
-                .create_collection(dlq_target)
-                .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))?;
-            super::queue_storage_index::prepare_queue(&self.runtime, dlq_target)
-                .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))?;
-        }
-        let position = self.next_position(dlq_target)?;
-        let mut entity = UnifiedEntity::new(
-            EntityId::new(0),
-            EntityKind::QueueMessage {
-                queue: dlq_target.to_string(),
-                position,
-            },
-            EntityData::QueueMessage(Box::new(QueueMessageData {
-                payload: original,
-                priority: None,
-                enqueued_at_ns: now_unix_ns(),
-                attempts: 0,
-                max_attempts: 0,
-                acked: false,
-            })),
-        );
-        super::vcs_queue::stamp_entity(store.as_ref(), dlq_target, &mut entity)
-            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
-        let id = store
-            .insert_auto(dlq_target, entity)
-            .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))?;
-        if ordering_key.is_some() {
-            store
-                .set_metadata(
-                    dlq_target,
-                    id,
-                    super::impl_queue::queue_message_metadata(None, None, ordering_key),
-                )
-                .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))?;
-        }
+        self.ensure_dlq(dlq_target)?;
         self.runtime
-            .queue_hot_index()
-            .invalidate_messages(dlq_target);
-        Ok(())
+            .execute_queue_command(
+                "QUEUE PUSH",
+                &reddb_rql::ast::QueueCommand::Push {
+                    queue: dlq_target.to_owned(),
+                    value: original,
+                    side: reddb_rql::ast::QueueSide::Right,
+                    priority: None,
+                    key: ordering_key.map(str::to_owned),
+                    available: None,
+                    dedup_key: None,
+                },
+            )
+            .map(|_| ())
+            .map_err(queue_error)
     }
 
     fn read_lock_deadline(&self, delivery_id: &str) -> Option<Instant> {
@@ -3474,7 +3610,7 @@ impl QueueStore for PrimaryQueueStore {
             .collect()
     }
 
-    fn reclaim_expired(&self, _txn: &QueueTxn, queue: &str, now: Instant) -> Result<()> {
+    fn reclaim_expired(&self, txn: &QueueTxn, queue: &str, now: Instant) -> Result<()> {
         // Persisted deadlines are wall-clock unix-ns (see
         // `instant_to_unix_ns` at `mark_pending` time). Convert the
         // monotonic `now` argument the same way so the comparison
@@ -3494,17 +3630,32 @@ impl QueueStore for PrimaryQueueStore {
             if row_text(&row, "kind").as_deref() == Some(KIND_PENDING_LC)
                 && row_u64(&row, "lock_deadline_ns").is_some_and(|deadline| deadline <= now_ns)
             {
-                // Preserve embedded attempt counter on the pending row into
-                // `queue_attempts_lc` before deleting so redelivery increments
-                // from the true prior attempt count.
-                if let (Some(group), Some(message_id), Some(attempts)) = (
-                    row_text(&row, "group"),
-                    row_u64(&row, "message_id"),
-                    row_u64(&row, "attempts").filter(|&a| a > 0),
-                ) {
-                    let attempts_u32 = attempts as u32;
-                    if self.read_attempts_row_only(queue, message_id, &group) < attempts_u32 {
-                        let _ = self.write_attempts(queue, message_id, &group, attempts_u32);
+                // Retire an exhausted lease while its handle is still durable. A
+                // failed DLQ write must leave the same pending row available for retry.
+                if let (Some(group), Some(message_id)) =
+                    (row_text(&row, "group"), row_u64(&row, "message_id"))
+                {
+                    let config = self.lifecycle_config(queue);
+                    let fanout = config.mode == crate::storage::queue::QueueMode::Fanout;
+                    let prior = self.read_attempts_row_only(queue, message_id, &group);
+                    // WORK embeds deliveries. FANOUT counts failures per group,
+                    // so an expired lease consumes one additional attempt.
+                    let attempts = if fanout {
+                        prior.saturating_add(1)
+                    } else {
+                        (row_u64(&row, "attempts").unwrap_or(1) as u32).max(prior)
+                    };
+                    if let Some(target) = config.dlq_target.as_deref() {
+                        if attempts >= self.read_max_attempts(queue, message_id) {
+                            let delivery = row_text(&row, "delivery_id").ok_or_else(|| {
+                                QueueStoreError::UnknownDelivery(message_id.to_string())
+                            })?;
+                            self.promote_dlq(txn, &delivery, fanout, target)?;
+                            continue;
+                        }
+                    }
+                    if prior < attempts {
+                        self.write_attempts(queue, message_id, &group, attempts)?;
                     }
                 }
                 if super::vcs_queue::delete_metadata(self.store().as_ref(), id).is_ok() {
@@ -5255,6 +5406,195 @@ mod tests {
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
         );
+    }
+
+    #[test]
+    fn b170c_dlq_reads_use_target_policy_after_nack_or_expiry() {
+        for volatile in [false, true] {
+            for (expire, reopen) in [(false, false), (false, true), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let options = RedDBOptions::persistent(dir.path().join("promote.rdb"));
+                let rt = RedDBRuntime::with_options(options.clone()).unwrap();
+                let durability = if volatile { "VOLATILE" } else { "DURABLE" };
+                rt.execute_query("CREATE QUEUE dead MAX_ATTEMPTS 7")
+                    .unwrap();
+                rt.execute_query("QUEUE GROUP CREATE dead readers").unwrap();
+                rt.execute_query(&format!(
+                    "CREATE QUEUE jobs LEASE_DURABILITY {durability} MAX_ATTEMPTS 1 LOCK_DEADLINE_MS 600000 WITH DLQ dead"
+                )).unwrap();
+                rt.execute_query("QUEUE GROUP CREATE jobs workers").unwrap();
+                push(&rt, "jobs", "poison");
+                let read = "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1";
+                let result = rt.execute_query(read).unwrap();
+                let Some(Value::Text(id)) = result.result.records[0].get("delivery_id") else {
+                    panic!("missing handle")
+                };
+                let ps = PrimaryQueueStore::new(rt.clone());
+                if expire {
+                    if volatile {
+                        rt.queue_hot_index()
+                            .volatile()
+                            .extend_delivery("jobs", id, 1, now_unix_ns())
+                            .unwrap();
+                    } else {
+                        ps.refresh_pending_deadline(&ps.new_txn(), id, Instant::now())
+                            .unwrap();
+                    }
+                    assert!(rt.execute_query(read).unwrap().result.records.is_empty());
+                } else {
+                    let nack = format!("QUEUE NACK jobs WITH delivery_id = '{id}'");
+                    rt.db()
+                        .store()
+                        .test_fail_deferred_wal_append
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    assert!(rt.execute_query(&nack).is_err());
+                    assert_eq!(list_message_ids(&ps, "jobs").len(), 1);
+                    assert!(list_message_ids(&ps, "dead").is_empty());
+                    rt.execute_query(&nack).unwrap();
+                }
+                assert!(list_message_ids(&ps, "jobs").is_empty());
+                let ids = list_message_ids(&ps, "dead");
+                assert_eq!(ids.len(), 1, "{durability}, expire={expire}");
+                assert_eq!(ps.read_max_attempts("dead", ids[0]), 7);
+                drop(ps);
+                // A separate group READ after reopen must be able to reserve the
+                // promoted payload. Exercise live and reopened first reads.
+                let rt = if reopen {
+                    rt.checkpoint().unwrap();
+                    drop(rt);
+                    RedDBRuntime::with_options(options).unwrap()
+                } else {
+                    rt
+                };
+                let promoted = rt
+                    .execute_query("QUEUE READ dead GROUP readers CONSUMER d COUNT 1")
+                    .unwrap();
+                assert_eq!(
+                    promoted.result.records.len(),
+                    1,
+                    "{durability}, expire={expire}"
+                );
+                assert_eq!(
+                    promoted.result.records[0].get("payload"),
+                    Some(&Value::text("poison"))
+                );
+                assert_eq!(
+                    promoted.result.records[0].get("delivery_count"),
+                    Some(&Value::UnsignedInteger(1))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b170c_fanout_expiry_promotes_only_the_exhausted_group() {
+        for durability in ["DURABLE", "VOLATILE"] {
+            let rt = boot();
+            rt.execute_query("CREATE QUEUE dead MAX_ATTEMPTS 7")
+                .unwrap();
+            rt.execute_query(&format!(
+                "CREATE QUEUE jobs FANOUT LEASE_DURABILITY {durability} MAX_ATTEMPTS 2 LOCK_DEADLINE_MS 600000 WITH DLQ dead"
+            )).unwrap();
+            for group in ["workers", "observers"] {
+                rt.execute_query(&format!("QUEUE GROUP CREATE jobs {group}"))
+                    .unwrap();
+            }
+            push(&rt, "jobs", "poison");
+            let ps = PrimaryQueueStore::new(rt.clone());
+            let read = "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1";
+            for _ in 0..2 {
+                let result = rt.execute_query(read).unwrap();
+                let Some(Value::Text(id)) = result.result.records[0].get("delivery_id") else {
+                    panic!("missing handle")
+                };
+                if durability == "VOLATILE" {
+                    rt.queue_hot_index()
+                        .volatile()
+                        .fanout_extend_delivery("jobs", id, 1, now_unix_ns())
+                        .unwrap();
+                } else {
+                    ps.refresh_pending_deadline(&ps.new_txn(), id, Instant::now())
+                        .unwrap();
+                }
+            }
+            assert!(rt.execute_query(read).unwrap().result.records.is_empty());
+            assert_eq!(list_message_ids(&ps, "dead").len(), 1);
+            let other = rt
+                .execute_query("QUEUE READ jobs GROUP observers CONSUMER d COUNT 1")
+                .unwrap();
+            assert_eq!(
+                other.result.records[0].get("payload"),
+                Some(&Value::text("poison"))
+            );
+            assert!(rt.execute_query(read).unwrap().result.records.is_empty());
+            assert_eq!(list_message_ids(&ps, "dead").len(), 1);
+        }
+    }
+
+    #[test]
+    fn b170a_volatile_restart_rejects_stale_work_and_fanout_handles() {
+        for mode in ["", "FANOUT"] {
+            let dir = tempfile::tempdir().unwrap();
+            let options = RedDBOptions::persistent(dir.path().join("volatile.rdb"));
+            let read = |rt: &RedDBRuntime| {
+                let result = rt
+                    .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2")
+                    .unwrap();
+                assert_eq!(result.result.records.len(), 2);
+                result
+                    .result
+                    .records
+                    .iter()
+                    .map(|row| {
+                        let Some(Value::Text(id)) = row.get("delivery_id") else {
+                            panic!("delivery handle missing")
+                        };
+                        id.to_string()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let stale = {
+                let rt = RedDBRuntime::with_options(options.clone()).unwrap();
+                rt.execute_query(&format!(
+                    "CREATE QUEUE jobs {mode} LEASE_DURABILITY VOLATILE LOCK_DEADLINE_MS 600000"
+                ))
+                .unwrap();
+                rt.execute_query("QUEUE GROUP CREATE jobs workers").unwrap();
+                rt.execute_query("QUEUE PUSH jobs BATCH ('one', 'two')")
+                    .unwrap();
+                let ids = read(&rt);
+                rt.flush().unwrap();
+                ids
+            };
+            let rt = RedDBRuntime::with_options(options).unwrap();
+            let live = read(&rt);
+            for id in &stale {
+                assert!(!live.contains(id));
+                for verb in ["ACK", "NACK", "EXTEND"] {
+                    let sql = format!("QUEUE {verb} jobs WITH delivery_id = '{id}'");
+                    assert!(rt.execute_query(&sql).is_err(), "{mode}: {sql}");
+                }
+            }
+            let batch = |second: &str| {
+                format!(
+                    "QUEUE ACK jobs BATCH GROUP workers ('{}', '{second}')",
+                    live[0]
+                )
+            };
+            assert!(rt.execute_query(&batch(&stale[1])).is_err());
+            for id in &live {
+                rt.execute_query(&format!("QUEUE EXTEND jobs WITH delivery_id = '{id}'"))
+                    .unwrap();
+            }
+            rt.execute_query(&batch(&live[1])).unwrap();
+            assert!(rt.execute_query(&batch(&live[1])).is_err());
+            assert!(rt
+                .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 2")
+                .unwrap()
+                .result
+                .records
+                .is_empty());
+        }
     }
 
     #[test]

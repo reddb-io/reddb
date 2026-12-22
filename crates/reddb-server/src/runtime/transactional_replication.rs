@@ -364,6 +364,97 @@ impl RedDBRuntime {
         })
     }
 
+    /// Keep both sides of a dead-letter move and all group metadata in one
+    /// replica transaction. Never return a post-commit projection error to the
+    /// storage rollback guard.
+    pub(super) fn publish_queue_retirement(
+        &self,
+        rows: crate::storage::unified::store::RowPublication,
+    ) -> RedDBResult<()> {
+        use crate::application::entity::metadata_to_json;
+        use crate::replication::cdc::server_json_to_wire_json;
+        let store = self.db().store();
+        let replicated = self.primary_replication().is_some();
+        let term = self.current_replication_term();
+        let timestamp = crate::utils::now_unix_millis();
+        let mut records = Vec::new();
+        let mut changes = Vec::new();
+        let mut add = |op,
+                       collection: &str,
+                       id: EntityId,
+                       entity: Option<&UnifiedEntity>,
+                       metadata: Option<&crate::storage::Metadata>| {
+            let kind = if collection == super::queue_storage_index::META_COLLECTION {
+                "queue_meta"
+            } else {
+                "queue_message"
+            };
+            changes.push((op, collection.to_owned(), id, kind));
+            if replicated {
+                let mut record = ChangeRecord {
+                    term,
+                    timestamp,
+                    operation: op,
+                    lsn: 0,
+                    collection: collection.to_owned(),
+                    entity_id: id.raw(),
+                    entity_kind: kind.into(),
+                    entity_bytes: entity
+                        .map(|e| UnifiedStore::serialize_entity(e, store.format_version())),
+                    metadata: metadata.map(metadata_to_json).map(server_json_to_wire_json),
+                    publication: None,
+                    old_key: None,
+                    refresh_records: None,
+                    range_id: None,
+                    ownership_epoch: None,
+                };
+                self.capture_publication(&mut record);
+                records.push(record);
+            }
+        };
+        for (collection, id) in &rows.deletes {
+            add(ChangeOperation::Delete, collection, *id, None, None);
+        }
+        for (collection, entity, _) in &rows.replacements {
+            add(ChangeOperation::Delete, collection, entity.id, None, None);
+        }
+        for (collection, entity, meta) in rows.replacements.iter().chain(&rows.inserts) {
+            add(
+                ChangeOperation::Insert,
+                collection,
+                entity.id,
+                Some(entity),
+                meta.as_ref(),
+            );
+        }
+        if replicated {
+            if records.len() > MAX_PENDING_RECORDS
+                || records.iter().map(|r| r.encode().len()).sum::<usize>() > MAX_PENDING_BYTES
+            {
+                return Err(PendingLogicalChanges::limit_error());
+            }
+            let envelope = ChangeRecord::for_transaction(0, timestamp, records).with_term(term);
+            if envelope.encode().len().saturating_mul(2).saturating_add(96)
+                > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
+            {
+                return Err(RedDBError::InvalidOperation(
+                    "queue promotion exceeds replication transport limit".into(),
+                ));
+            }
+            store.publish_rows_with_outbox(rows, |actions| {
+                self.persist_logical_outbox(vec![envelope], 0, actions)
+                    .map_err(|e| crate::storage::StoreError::Internal(e.to_string()))
+            })?;
+        } else {
+            store.publish_rows(rows)?;
+        }
+        for (op, collection, id, kind) in changes {
+            self.inner.cdc.emit(op, &collection, id.raw(), kind);
+            self.invalidate_result_cache_for_table(&collection);
+        }
+        Ok(())
+    }
+
     pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
         let defer = COMMIT_RECEIPTS.with(|frames| {
             frames.borrow().last().is_some_and(|(owner, _, defer)| {
@@ -3205,6 +3296,106 @@ mod receipt_tests {
             decoded.push(record);
         }
         (applied_lsn, decoded)
+    }
+
+    #[test]
+    fn b170b_queue_promotion_is_one_replica_transaction_live_and_reopened() {
+        use crate::storage::queue::lifecycle::QueueStore;
+        use reddb_types::Value;
+        for (durability, expire) in [
+            ("DURABLE", false),
+            ("VOLATILE", false),
+            ("DURABLE", true),
+            ("VOLATILE", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pp = dir.path().join("primary.rdb");
+            let rp = dir.path().join("replica.rdb");
+            let verify = |rt: &RedDBRuntime| {
+                assert!(rt
+                    .execute_query("QUEUE PEEK jobs COUNT 2")
+                    .unwrap()
+                    .result
+                    .records
+                    .is_empty());
+                let dead = rt.execute_query("QUEUE PEEK dead COUNT 2").unwrap();
+                assert_eq!(dead.result.records.len(), 1, "{durability}");
+                assert_eq!(
+                    dead.result.records[0].get("payload"),
+                    Some(&Value::text("poison"))
+                );
+            };
+            {
+                let primary = b91_open_primary(&pp);
+                let replica = b91_open_replica(&rp);
+                primary
+                    .execute_query("CREATE QUEUE dead MAX_ATTEMPTS 7")
+                    .unwrap();
+                primary.execute_query(&format!(
+                    "CREATE QUEUE jobs LEASE_DURABILITY {durability} MAX_ATTEMPTS 1 LOCK_DEADLINE_MS 600000 WITH DLQ dead"
+                )).unwrap();
+                primary
+                    .execute_query("QUEUE GROUP CREATE jobs workers")
+                    .unwrap();
+                primary.execute_query("QUEUE PUSH jobs 'poison'").unwrap();
+                let read = primary
+                    .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
+                    .unwrap();
+                let Some(Value::Text(id)) = read.result.records[0].get("delivery_id") else {
+                    panic!("missing delivery")
+                };
+                if expire {
+                    if durability == "VOLATILE" {
+                        primary
+                            .queue_hot_index()
+                            .volatile()
+                            .extend_delivery("jobs", id, 1, u64::MIN)
+                            .unwrap();
+                    } else {
+                        let (_, ps, txn) =
+                            super::super::impl_queue::runtime_lifecycle(&primary, "jobs");
+                        ps.refresh_pending_deadline(&txn, id, std::time::Instant::now())
+                            .unwrap();
+                    }
+                }
+                let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
+                if expire {
+                    assert!(primary
+                        .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
+                        .unwrap()
+                        .result
+                        .records
+                        .is_empty());
+                } else {
+                    primary
+                        .execute_query(&format!("QUEUE NACK jobs WITH delivery_id = '{id}'"))
+                        .unwrap();
+                }
+                let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+                assert_eq!(end, cursor + 1, "{durability}");
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].operation, ChangeOperation::Transaction);
+                let mutations = records[0]
+                    .refresh_records
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|bytes| ChangeRecord::decode(bytes).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(mutations
+                    .iter()
+                    .any(|r| r.collection == "jobs" && r.operation == ChangeOperation::Delete));
+                assert!(mutations
+                    .iter()
+                    .any(|r| r.collection == "dead" && r.operation == ChangeOperation::Insert));
+                verify(&primary);
+                verify(&replica);
+                primary.checkpoint().unwrap();
+                replica.checkpoint().unwrap();
+            }
+            verify(&b91_open_primary(&pp));
+            verify(&b91_open_replica(&rp));
+        }
     }
 
     fn document_values(last: &str) -> String {
