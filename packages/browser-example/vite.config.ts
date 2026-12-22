@@ -18,10 +18,11 @@ export default defineConfig({
         'fare-db-worker': createRequire(import.meta.url).resolve('@reddb-io/browser/worker'),
         playground: fileURLToPath(new URL('./index.html', import.meta.url)),
         'docs-ui': fileURLToPath(new URL('./src/docs-ui.ts', import.meta.url)),
+        'docs-reader': fileURLToPath(new URL('./src/docs-reader.ts', import.meta.url)),
         'docs-engine': fileURLToPath(new URL('./src/docs-engine.ts', import.meta.url)),
       },
       preserveEntrySignatures: 'strict',
-      output: { entryFileNames: chunk => ['docs-engine', 'docs-ui', 'fare-db-worker'].includes(chunk.name) ? '[name].js' : 'assets/[name]-[hash].js' },
+      output: { entryFileNames: chunk => ['docs-engine', 'docs-ui', 'docs-reader', 'fare-db-worker'].includes(chunk.name) ? '[name].js' : 'assets/[name]-[hash].js' },
     },
   },
 })

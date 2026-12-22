@@ -1,6 +1,6 @@
 <!-- A caller-owned code-aware field whose native control is mirrored by a token highlight layer. -->
 <script module lang="ts">
-  export { variableTokenGrammar } from "./code-field";
+  export { languageFieldGrammar, variableTokenGrammar } from "./code-field";
   export type {
     CodeFieldCompletion,
     CodeFieldCompletionResult,
@@ -15,8 +15,9 @@
 <script lang="ts">
  import type {CodeFieldContract} from "./core/contracts/codefield";
   import { tick } from "svelte";
-  import { CODE_TOKEN_CLASSES } from "@reddb-io/design-system/base";
+  import { CODE_TOKEN_CLASSES, checkCodeColors, resolveCodeGrammar } from "@reddb-io/design-system/base";
   import {
+    languageFieldGrammar,
     variableTokenGrammar,
     type CodeFieldCompletion,
     type CodeFieldGrammar,
@@ -38,8 +39,9 @@
     label,
     value = $bindable(""),
     onvaluechange,
+    language,
     grammar,
-    resolved = [],
+    resolved,
     suggestions = [],
     gutter = false,
     rows = 5,
@@ -57,7 +59,10 @@
   const inputId = $derived(id ?? `${uid}-input`);
   const helpId = `${uid}-help`;
   const listboxId = `${uid}-suggestions`;
-  const activeGrammar = $derived(grammar ?? variableTokenGrammar(resolved));
+  const languageGrammar = $derived(grammar ? undefined : resolveCodeGrammar("CodeField", language, undefined));
+  const activeGrammar = $derived(
+    grammar ?? (languageGrammar ? languageFieldGrammar(languageGrammar, resolved) : variableTokenGrammar(resolved)),
+  );
   const tokens = $derived(activeGrammar.tokenize(value));
   const lineNumbers = $derived(Array.from({ length: value.split("\n").length }, (_, index) => index + 1));
   const normalizedSuggestions = $derived(
@@ -80,6 +85,10 @@
     );
   });
   const open = $derived(!disabled && completion !== null && filteredSuggestions.length > 0);
+
+  $effect(() => {
+    if (languageGrammar) checkCodeColors("CodeField", highlightElement);
+  });
 
   function optionId(index: number): string {
     return `${uid}-suggestion-${index}`;

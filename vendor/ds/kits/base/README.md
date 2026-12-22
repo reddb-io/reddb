@@ -303,6 +303,39 @@ Button and copies that exact source rather than reading normalized markup.
 Language labels and source remain caller content; page layout stays outside
 the component.
 
+`language` labels the block and highlights it. Known languages are `sql`
+(including RedDB's document, graph, vector and queue commands), `json`,
+`typescript`, `javascript`, `bash`, `rust`, `python`, `go`, `xml`, `css`, `yaml`
+and `toml`, each under its usual names too: `ts`, `tsx`, `TypeScript`, `shell`,
+`html`, `svelte`, `yml`. Highlighting happens during render, so prerendered HTML
+already has its colours, and code above 50,000 characters stays plain.
+
+- For a language the DS does not know, pass a `grammar`: `tokenize(code)` returns
+  tokens whose `kind` is `keyword`, `type`, `function`, `string`, `number` or
+  `comment`.
+- For a label that is not the language, pass both:
+  `<CodeBlock language="Policy" grammar={codeGrammar("sql")} … />`.
+- `grammar={false}` keeps the code plain.
+
+SQL and JSON are built into CodeBlock and cost about 2 KB (gzip). The other
+languages are one chunk of about 23 KB that the browser downloads only when it
+has to colour one itself:
+
+- A block the server rendered keeps its colours, and the page downloads nothing
+  for it until its code changes.
+- A block that first appears in the browser shows plain text, then its colours
+  when the chunk arrives.
+- A block with a `query` or `highlight` asks for the chunk ahead, so its colours
+  stay when the matches change.
+
+CodeField and ProseHtml carry every language from the start, about 25 KB. So does
+the `bundle` distribution, which is a single file. A page that only renders these
+components on the server ships none of it.
+
+In development the Kit warns once in the console when a `language` is unknown,
+when the DS stylesheet or the Theme a region names is not loaded, and when
+Tailwind has not generated the token colours.
+
 ```svelte
 <script lang="ts">
   import { CodeBlock, Kbd, Link } from "@reddb-io/design-system/base";
@@ -2092,6 +2125,12 @@ and a `surface`:
 - `Prose` styles rendered CommonMark and GFM on the Theme's type roles:
   underlined ink links, visible list markers, and a reading `measure` named by
   the DS. It renders no markdown itself.
+- `ProseHtml` is Prose for a Markdown renderer's output, passed as an `html`
+  string. It highlights the fenced code (`<pre><code class="language-sql">`) and
+  does not sanitise the string. It carries the highlighter, so keep `Prose` for
+  a document written as elements. For a build step or your own renderer,
+  `highlightCodeHtml(html)` does the same to any HTML string. These blocks have
+  no copy button; use CodeBlock where one is needed.
 - `MathExpression` frames inline or `display` mathematics for an engine the
   consumer chooses. It is responsive, and `label` names it for assistive
   technology.

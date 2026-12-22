@@ -3,7 +3,6 @@ import { flightQuery } from './docs-flights'
 import { mount, unmount } from 'svelte'
 import { fromStore, writable } from 'svelte/store'
 import { CodeBlock } from '@reddb-io/design-system/base'
-import { sqlGrammar } from './sql-grammar'
 
 // A new worker and an unnamed database keep each run independent of OPFS and previous runs.
 export async function openRouteLab(direct: number) {
@@ -34,7 +33,7 @@ export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: n
   const code = fromStore(statement)
   target.replaceChildren()
   const block = mount(CodeBlock, {
-    target, props: { get code() { return code.current }, grammar: sqlGrammar, toolbar: false, 'data-language': 'sql' },
+    target, props: { get code() { return code.current }, language: 'sql', toolbar: false, 'data-language': 'sql' },
   })
   function preview() {
     const data = new FormData(form)

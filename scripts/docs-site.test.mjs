@@ -4,19 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { designSystemAssets } from '../packages/docs-site/design-system-assets.mjs';
-import { sqlGrammar } from '../packages/browser-example/src/sql-grammar.ts';
 
 const site = new URL('../docs/site/', import.meta.url);
-
-test('the SQL grammar preserves executable text including literal HTML', () => {
-  const sql = "select r.from, 'O''Hare <T1> & Gate', 1.5e-2 -- WHERE\n/* LIMIT 5 */";
-  const tokens = sqlGrammar.tokenize(sql);
-  assert.equal(tokens.map(token => token.value).join(''), sql);
-  assert.deepEqual(tokens.filter(token => token.kind !== 'text').map(({ kind, value }) => [kind, value]), [
-    ['keyword', 'select'], ['string', "'O''Hare <T1> & Gate'"], ['number', '1.5e-2'],
-    ['comment', '-- WHERE'], ['comment', '/* LIMIT 5 */'],
-  ]);
-});
 
 test('the static documentation uses the pinned design system release', async () => {
   const vendor = new URL('../vendor/ds/', import.meta.url);

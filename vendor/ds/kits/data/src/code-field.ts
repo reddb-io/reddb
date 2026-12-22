@@ -125,3 +125,46 @@ export function variableTokenGrammar(resolved: VariableResolution = []): CodeFie
     },
   };
 }
+
+/**
+ * A language's highlighting for an editable field, from a CodeBlock tokenizer.
+ *
+ * With `resolved`, each `{{variable}}` is cut out of the token it sits in and
+ * marked over the syntax, so a JSON body keeps its strings and shows which
+ * names resolve. Without it, braces are ordinary code.
+ */
+export function languageFieldGrammar(
+  tokenizer: { tokenize(code: string): readonly { kind: string; value: string }[] },
+  resolved?: VariableResolution,
+): CodeFieldGrammar {
+  const variables = variableTokenGrammar(resolved);
+
+  return {
+    ...variables,
+    tokenize(value) {
+      const marks = resolved === undefined ? [] : variables.tokenize(value).filter((token) => token.kind === "variable");
+      const tokens: CodeFieldToken[] = [];
+      const push = (kind: string, start: number, end: number) => {
+        if (end > start) tokens.push({ kind, value: value.slice(start, end), start, end });
+      };
+      const spans = tokenizer.tokenize(value);
+      // The highlight sits under the native text, so a grammar that loses any of it is not drawn.
+      const exact = spans.map((span) => span.value).join("") === value;
+      let end = 0;
+      let next = 0;
+      for (const span of exact ? spans : [{ kind: "text", value }]) {
+        let start = end;
+        end += span.value.length;
+        for (let mark = marks[next]; mark && mark.start < end; mark = marks[next]) {
+          push(span.kind, start, mark.start);
+          if (mark.start >= start) tokens.push(mark);
+          start = Math.max(start, Math.min(mark.end, end));
+          if (mark.end > end) break;
+          next++;
+        }
+        push(span.kind, start, end);
+      }
+      return tokens;
+    },
+  };
+}

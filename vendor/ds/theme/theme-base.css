@@ -117,6 +117,7 @@
   --reddb-theme-measure: var(--reddb-container-prose);
   --reddb-theme-muted-dark: color-mix(in srgb, var(--reddb-color-neutral-50) 8%, transparent);
   --reddb-theme-muted-light: color-mix(in srgb, var(--reddb-color-ink) 8%, transparent);
+  --reddb-theme-name: base;
   --reddb-theme-navigation-surface-dark: color-mix(in srgb, var(--reddb-color-neutral-50) 6%, var(--reddb-color-neutral-950));
   --reddb-theme-navigation-surface-light: color-mix(in srgb, var(--reddb-color-ink) 3%, var(--reddb-color-neutral-0));
   --reddb-theme-on-accent-dark: var(--reddb-color-brand-on-primary);
