@@ -51,6 +51,9 @@ const REDWIRE_DISPATCH_KINDS: [MessageKind; 24] = [
     MessageKind::StreamCancel,
 ];
 
+/// How many of [`REDWIRE_DISPATCH_KINDS`], from the start, are queries.
+const REDWIRE_QUERY_KINDS: usize = 4;
+
 /// The stdio method name prefix whose arms are declared locally only to reject
 /// the call: embedded stdio has no auth backend, so `auth.*` is excluded from
 /// the local-versus-remote comparison.
@@ -83,28 +86,35 @@ pub(crate) fn redwire_command_ids() -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// RedWire `MessageKind`s with a real dispatch arm in `handle_session`.
-fn redwire_frame_kinds() -> Vec<&'static str> {
-    // Queries run on a blocking worker before the main session dispatcher.
-    // Inspect both matches, excluding the command map and nested matches.
-    let queries = section(
-        REDWIRE_SESSION_SOURCE,
-        "match frame.kind {",
-        "\n                            _ => {",
-    );
-    let session = section(
+/// Query kinds with a real dispatch arm in `handle_session`, once for each path
+/// that runs them before the main dispatcher: inline on a multi-threaded
+/// runtime, and on a blocking worker otherwise. A client can reach either, so
+/// a kind missing from one path must not be hidden by the other.
+fn redwire_query_kinds() -> [Vec<&'static str>; 2] {
+    let session = after(REDWIRE_SESSION_SOURCE, "pub async fn handle_session<S>(");
+    let inline = after(session, "let exec = || {");
+    let blocking = after(inline, "redwire_test_blocking_gate(correlation_id);");
+    let indent = "                            ";
+    [inline, blocking].map(|path| {
+        // Excludes the matches nested in an arm, which are indented further.
+        let arms = section(path, "match frame.kind {", &format!("\n{indent}_ => "));
+        frame_kind_arms(arms, indent)
+    })
+}
+
+/// The other RedWire `MessageKind`s, from the main `handle_session` dispatcher.
+fn redwire_session_kinds() -> Vec<&'static str> {
+    let arms = section(
         REDWIRE_SESSION_SOURCE,
         "\n        match frame.kind {",
         "\n            other => {",
     );
-    queries
-        .lines()
-        .filter_map(|line| line.strip_prefix("                            "))
-        .chain(
-            session
-                .lines()
-                .filter_map(|line| line.strip_prefix("            ")),
-        )
+    frame_kind_arms(arms, "            ")
+}
+
+fn frame_kind_arms<'a>(arms: &'a str, indent: &str) -> Vec<&'a str> {
+    arms.lines()
+        .filter_map(|line| line.strip_prefix(indent))
         .map(|rest| rest.strip_prefix("| ").unwrap_or(rest))
         .filter_map(|rest| rest.strip_prefix("MessageKind::"))
         .filter_map(|rest| rest.split_whitespace().next())
@@ -240,12 +250,15 @@ mod tests {
 
     #[test]
     fn redwire_catalog_bindings_have_real_dispatch() {
-        let dispatched = redwire_frame_kinds();
         let expected: Vec<String> = REDWIRE_DISPATCH_KINDS
             .iter()
             .map(|kind| format!("{kind:?}"))
             .collect();
-        assert_eq!(dispatched, expected);
+        let (queries, session) = expected.split_at(REDWIRE_QUERY_KINDS);
+        let [inline, blocking] = redwire_query_kinds();
+        assert_eq!(inline, queries, "inline query path");
+        assert_eq!(blocking, queries, "blocking query path");
+        assert_eq!(redwire_session_kinds(), session, "session dispatcher");
 
         let reachable_ids: BTreeSet<&str> = REDWIRE_DISPATCH_KINDS
             .into_iter()
