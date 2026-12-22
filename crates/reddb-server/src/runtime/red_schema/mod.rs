@@ -677,7 +677,29 @@ const SUBSCRIPTION_COLUMNS: [&str; 11] = [
 
 const SKETCH_COLUMNS: [&str; 5] = ["name", "kind", "estimate", "memory_bytes", "parameters"];
 
+// Only reject an unambiguous non-match. In particular, leave leading
+// comments and punctuation intact for the catalog recognizers.
+pub(super) fn may_start_with_keyword(sql: &str, keyword: &[u8]) -> bool {
+    let start = sql.trim_start().as_bytes();
+    !start.first().is_some_and(u8::is_ascii_alphabetic)
+        || start
+            .get(..keyword.len())
+            .is_none_or(|prefix| prefix.eq_ignore_ascii_case(keyword))
+}
+
 pub(super) fn rewrite_virtual_names(query: &str) -> Option<String> {
+    // Every virtual name contains this ASCII marker. Look only at dots and
+    // leave quoting, identifier boundaries and rewrite order to the rewriter.
+    if !query
+        .match_indices('.')
+        .any(|(dot, _)| dot >= 3 && query.as_bytes()[dot - 3..dot].eq_ignore_ascii_case(b"red"))
+    {
+        return None;
+    }
+    rewrite_virtual_names_full(query)
+}
+
+fn rewrite_virtual_names_full(query: &str) -> Option<String> {
     let mut rewritten = query.to_string();
     let mut changed = false;
 
@@ -1432,6 +1454,78 @@ mod tests {
                 "created_at",
             ]
         );
+    }
+
+    #[test]
+    fn b147f_virtual_names_match_full_rewriter_at_every_offset() {
+        for marker in [
+            "red.", "Red.", "rEd.", "reD.", "REd.", "ReD.", "rED.", "RED.",
+        ] {
+            for offset in 0..=64 {
+                let sql = format!("{}{marker}collections", " ".repeat(offset));
+                let full = rewrite_virtual_names_full(&sql);
+                assert!(full.is_some());
+                assert_eq!(rewrite_virtual_names(&sql), full, "{sql:?}");
+            }
+            for template in [
+                "@",
+                "@config",
+                "SELECT '@tables', '@config' FROM @tables",
+                r#"SELECT "@columns" FROM "@collections""#,
+                "SELECT 'it''s @tables' FROM @timeseries_writes",
+                "WITH c AS (SELECT * FROM @collections) SELECT * FROM c",
+                "SELECT name FROM @indices WHERE name IN (SELECT name FROM @tables)",
+                "SELECT \u{3bb}.\u{3b1}, t.x FROM t JOIN @registry_history ON t.x = 1",
+                "SELECT *@tables_suffix, shared.tables, @tables.n FROM @config",
+                "/* @tables */ SELECT 1 -- @columns",
+            ] {
+                let sql = template.replace('@', marker);
+                assert_eq!(
+                    rewrite_virtual_names(&sql),
+                    rewrite_virtual_names_full(&sql),
+                    "{sql:?}"
+                );
+            }
+        }
+        for sql in [
+            "",
+            ".",
+            "\u{e9}.",
+            "\u{1f980}.x",
+            "re.",
+            "red",
+            "SELECT t.id FROM t",
+            "INSERT INTO t VALUES (1.25) ON CONFLICT DO NOTHING",
+        ] {
+            assert_eq!(
+                rewrite_virtual_names(sql),
+                rewrite_virtual_names_full(sql),
+                "{sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b147f_prefix_filter_defers_ambiguous_input() {
+        for keyword in [b"CREATE".as_slice(), b"SHOW".as_slice()] {
+            for sql in [
+                "/* note */ CREATE RANKING r",
+                "-- note\nSHOW RANKINGS",
+                " /*",
+                "\u{e9}",
+                "(SELECT 1)",
+                "",
+            ] {
+                assert!(may_start_with_keyword(sql, keyword), "{sql:?}");
+            }
+            for sql in [
+                "SELECT * FROM t",
+                "\nINSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+                "UPDATE t SET a=1",
+            ] {
+                assert!(!may_start_with_keyword(sql, keyword), "{sql:?}");
+            }
+        }
     }
 
     #[test]

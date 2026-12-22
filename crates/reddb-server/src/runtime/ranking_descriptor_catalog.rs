@@ -166,6 +166,13 @@ fn eq(token: &str, keyword: &str) -> bool {
 /// `Some(Err(..))` so the caller surfaces a targeted error instead of the
 /// generic parser's "unknown statement".
 pub fn parse_create_ranking(sql: &str) -> Option<RedDBResult<CreateRankingRequest>> {
+    if !super::red_schema::may_start_with_keyword(sql, b"CREATE") {
+        return None;
+    }
+    parse_create_ranking_unfiltered(sql)
+}
+
+fn parse_create_ranking_unfiltered(sql: &str) -> Option<RedDBResult<CreateRankingRequest>> {
     let tokens = tokenize(sql);
     if tokens.len() < 2 || !eq(&tokens[0], "CREATE") || !eq(&tokens[1], "RANKING") {
         return None;
@@ -236,6 +243,10 @@ fn parse_create_ranking_inner(tokens: &[String]) -> RedDBResult<CreateRankingReq
 
 /// Recognise `SHOW RANKINGS`.
 pub fn parse_show_rankings(sql: &str) -> bool {
+    super::red_schema::may_start_with_keyword(sql, b"SHOW") && parse_show_rankings_full(sql)
+}
+
+fn parse_show_rankings_full(sql: &str) -> bool {
     let tokens = tokenize(sql);
     tokens.len() == 2 && eq(&tokens[0], "SHOW") && eq(&tokens[1], "RANKINGS")
 }
@@ -488,6 +499,47 @@ fn entry_to_json(entry: &RankingDescriptor) -> crate::serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b147f_ranking_recognizers_preserve_results_and_errors() {
+        for prefix in [
+            "",
+            " \n\t",
+            "\u{2003}",
+            "/* note */ ",
+            "-- note\n",
+            "/*x*/--y\n",
+        ] {
+            for statement in [
+                "CrEaTe RaNkInG r ON players (score DESC) TOP 10;",
+                "CREATE RANKING r ON players(score)",
+                "CREATE RANKING r ON players (score ASC) TOP bad",
+                "CREATE RANKING",
+                "CREATE RANKING r players (score)",
+                "sHoW rAnKiNgS;;",
+                "SHOW RANKINGS extra",
+                "SHOW TABLES",
+                "SELECT * FROM players",
+                "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+            ] {
+                let sql = format!("{prefix}{statement}");
+                assert_eq!(
+                    parse_create_ranking(&sql)
+                        .transpose()
+                        .map_err(|e| e.to_string()),
+                    parse_create_ranking_unfiltered(&sql)
+                        .transpose()
+                        .map_err(|e| e.to_string()),
+                    "{sql:?}"
+                );
+                assert_eq!(
+                    parse_show_rankings(&sql),
+                    parse_show_rankings_full(&sql),
+                    "{sql:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_create_ranking_full() {
