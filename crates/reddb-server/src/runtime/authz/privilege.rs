@@ -8,6 +8,135 @@ use super::super::execution_context::{
 use super::super::*;
 use super::policy_columns::*;
 
+/// What the caller's IAM policies say about one collection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionVerdict {
+    Allowed,
+    /// No statement covers the access.
+    Unstated,
+    /// A statement denies it; no other grant can override that.
+    Denied,
+}
+
+/// The config entry a keyed read targets, for the `config:read` grant.
+fn config_entry_resource(collection: &str, key: &str) -> crate::auth::policies::ResourceRef {
+    crate::auth::policies::ResourceRef::new("config", format!("{collection}.{key}"))
+}
+
+/// Evaluate `action` on a collection under both names a policy may use for
+/// it, `collection:<name>` and `table:<name>`, plus an optional
+/// model-specific grant. A denial under any of them wins.
+fn collection_verdict(
+    auth_store: &crate::auth::store::AuthStore,
+    principal: &crate::auth::UserId,
+    role: crate::auth::Role,
+    action: &str,
+    collection: &str,
+    also: Option<(&str, crate::auth::policies::ResourceRef)>,
+) -> CollectionVerdict {
+    use crate::auth::policies::{evaluate, Decision, Policy, ResourceRef};
+
+    let tenant = principal.tenant.as_deref();
+    let in_tenant = |resource: ResourceRef| match tenant {
+        Some(tenant) => resource.with_tenant(tenant),
+        None => resource,
+    };
+    let context = runtime_iam_context(role, tenant);
+    let policies = auth_store.effective_policies(principal);
+    let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+    let table = legacy_resource_to_iam(
+        &crate::auth::privileges::Resource::table_from_name(collection),
+        tenant,
+    );
+    let mut decisions = vec![
+        evaluate(&policies, action, &table, &context),
+        evaluate(
+            &policies,
+            action,
+            &in_tenant(ResourceRef::new("collection", collection)),
+            &context,
+        ),
+    ];
+    if let Some((action, resource)) = also {
+        decisions.push(evaluate(&policies, action, &in_tenant(resource), &context));
+    }
+    if decisions
+        .iter()
+        .any(|decision| matches!(decision, Decision::Deny { .. }))
+    {
+        CollectionVerdict::Denied
+    } else if decisions
+        .iter()
+        .any(|decision| matches!(decision, Decision::Allow { .. } | Decision::AdminBypass))
+        || auth_store.check_policy_authz_with_role(principal, action, &table, &context, role)
+    {
+        CollectionVerdict::Allowed
+    } else {
+        CollectionVerdict::Unstated
+    }
+}
+
+/// Whether a policy denies `action` under the other name of the same
+/// collection. SQL asks for `table:<name>` grants and the HTTP API for
+/// `collection:<name>`; a denial written for either applies to both.
+pub(crate) fn denied_under_other_name(
+    auth_store: &crate::auth::store::AuthStore,
+    principal: &crate::auth::UserId,
+    role: crate::auth::Role,
+    action: &str,
+    resource: &crate::auth::policies::ResourceRef,
+) -> bool {
+    use crate::auth::policies::{evaluate, Decision, Policy};
+
+    let other_kind = match resource.kind.as_str() {
+        "table" => "collection",
+        "collection" => "table",
+        _ => return false,
+    };
+    let mut other = resource.clone();
+    other.kind = other_kind.to_string();
+    let policies = auth_store.effective_policies(principal);
+    let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+    let context = runtime_iam_context(role, principal.tenant.as_deref());
+    matches!(
+        evaluate(&policies, action, &other, &context),
+        Decision::Deny { .. }
+    )
+}
+
+/// Whether a principal may read entry `key` of `collection` through the
+/// `KV(collection, key)` function: the same rule as `KV GET` and, for a
+/// CONFIG collection, `GET CONFIG`.
+pub(in crate::runtime) fn keyed_read_permitted(
+    auth_store: &crate::auth::store::AuthStore,
+    identity: &(String, crate::auth::Role, Option<String>),
+    collection: &str,
+    key: &str,
+    is_config: bool,
+) -> bool {
+    use crate::auth::privileges::{Action, AuthzContext, Resource};
+
+    if crate::runtime::execution_context::VisitorInsert::active() {
+        return false;
+    }
+    let (username, role, tenant) = identity;
+    if auth_store.iam_authorization_enabled() {
+        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), username);
+        let also = is_config.then(|| ("config:read", config_entry_resource(collection, key)));
+        collection_verdict(auth_store, &principal, *role, "select", collection, also)
+            == CollectionVerdict::Allowed
+    } else {
+        let ctx = AuthzContext {
+            principal: username,
+            effective_role: *role,
+            tenant: tenant.as_deref(),
+        };
+        auth_store
+            .check_grant(&ctx, Action::Select, &Resource::table_from_name(collection))
+            .is_ok()
+    }
+}
+
 /// Collect every table a statement reads *below* its top level: FROM
 /// subqueries and derived tables, join children, `IN (SELECT …)` and scalar
 /// subqueries in projections and predicates, the structured half of a
@@ -309,6 +438,43 @@ impl RedDBRuntime {
         self.check_collection_iam_privilege(action_name, collection, &username, role)
     }
 
+    /// Gate one keyed or probabilistic command on its collection. With
+    /// `require_grant` the caller needs a grant; without it only a denial
+    /// refuses, because the command's own path asks for the grant.
+    fn check_keyed_privilege(
+        &self,
+        auth_store: &crate::auth::store::AuthStore,
+        ctx: &crate::auth::privileges::AuthzContext<'_>,
+        action: crate::auth::privileges::Action,
+        collection: &str,
+        also: Option<(&str, crate::auth::policies::ResourceRef)>,
+        require_grant: bool,
+    ) -> Result<(), String> {
+        let resource = crate::auth::privileges::Resource::table_from_name(collection);
+        if !auth_store.iam_authorization_enabled() {
+            return auth_store
+                .check_grant(ctx, action, &resource)
+                .map_err(|error| error.to_string());
+        }
+        let principal = crate::auth::UserId::from_parts(ctx.tenant, ctx.principal);
+        let action = legacy_action_to_iam(action);
+        match collection_verdict(
+            auth_store,
+            &principal,
+            ctx.effective_role,
+            action,
+            collection,
+            also,
+        ) {
+            CollectionVerdict::Allowed => Ok(()),
+            CollectionVerdict::Unstated if !require_grant => Ok(()),
+            _ => Err(format!(
+                "principal=`{}` action=`{action}` resource=`collection:{collection}` denied by IAM policy",
+                ctx.principal
+            )),
+        }
+    }
+
     #[inline(never)]
     fn check_collection_iam_privilege(
         &self,
@@ -346,17 +512,16 @@ impl RedDBRuntime {
             .is_some_and(|contract| {
                 contract.declared_model == crate::catalog::CollectionModel::TABLE
             });
-        if is_table {
-            let mut table = crate::auth::policies::ResourceRef::new("table", collection);
-            if let Some(tenant) = tenant.as_deref() {
-                table = table.with_tenant(tenant);
-            }
-            decisions.push(crate::auth::policies::evaluate(
-                &policy_refs,
-                action_name,
-                &table,
-                &context,
-            ));
+        let mut table = crate::auth::policies::ResourceRef::new("table", collection);
+        if let Some(tenant) = tenant.as_deref() {
+            table = table.with_tenant(tenant);
+        }
+        let table_decision =
+            crate::auth::policies::evaluate(&policy_refs, action_name, &table, &context);
+        // A `table:` grant covers table collections only, but a `table:`
+        // denial names the collection whatever its model.
+        if is_table || matches!(table_decision, crate::auth::policies::Decision::Deny { .. }) {
+            decisions.push(table_decision);
         }
         if decisions
             .iter()
@@ -1465,50 +1630,164 @@ impl RedDBRuntime {
                     });
             }
             QueryExpr::ProbabilisticCommand(cmd) => {
-                let read_only = matches!(
-                    cmd,
-                    ProbabilisticCommand::HllCount { .. }
-                        | ProbabilisticCommand::HllInfo { .. }
-                        | ProbabilisticCommand::SketchCount { .. }
-                        | ProbabilisticCommand::SketchInfo { .. }
-                        | ProbabilisticCommand::FilterCheck { .. }
-                        | ProbabilisticCommand::FilterCount { .. }
-                        | ProbabilisticCommand::FilterInfo { .. }
-                );
-                return if read_only {
-                    Ok(())
-                } else {
+                use ProbabilisticCommand as P;
+                let (action, name, sources): (Action, &String, &[String]) = match cmd {
+                    P::CreateHll { name, .. }
+                    | P::CreateSketch { name, .. }
+                    | P::CreateFilter { name, .. } => {
+                        return self.check_ddl_collection_privilege(
+                            &auth_store,
+                            &principal_id,
+                            role,
+                            tenant.as_deref(),
+                            &username,
+                            "create",
+                            name,
+                        )
+                    }
+                    P::DropHll { name, .. }
+                    | P::DropSketch { name, .. }
+                    | P::DropFilter { name, .. } => {
+                        return self.check_ddl_collection_privilege(
+                            &auth_store,
+                            &principal_id,
+                            role,
+                            tenant.as_deref(),
+                            &username,
+                            "drop",
+                            name,
+                        )
+                    }
+                    P::HllCount { names } => {
+                        for name in names {
+                            self.check_keyed_privilege(
+                                &auth_store,
+                                &ctx,
+                                Action::Select,
+                                name,
+                                None,
+                                true,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    P::HllInfo { name }
+                    | P::SketchCount { name, .. }
+                    | P::SketchInfo { name }
+                    | P::FilterCheck { name, .. }
+                    | P::FilterCount { name }
+                    | P::FilterInfo { name } => (Action::Select, name, &[]),
+                    P::HllAdd { name, .. }
+                    | P::SketchAdd { name, .. }
+                    | P::FilterAdd { name, .. } => (Action::Insert, name, &[]),
+                    P::HllMerge { dest, sources } | P::SketchMerge { dest, sources } => {
+                        (Action::Insert, dest, sources.as_slice())
+                    }
+                    P::FilterDelete { name, .. } => (Action::Delete, name, &[]),
+                };
+                if action != Action::Select {
                     require_role_tier(
                         &username,
                         role,
                         crate::auth::Role::Write,
                         "probabilistic structure command",
-                    )
-                };
+                    )?;
+                }
+                for source in sources {
+                    self.check_keyed_privilege(
+                        &auth_store,
+                        &ctx,
+                        Action::Select,
+                        source,
+                        None,
+                        true,
+                    )?;
+                }
+                return self.check_keyed_privilege(&auth_store, &ctx, action, name, None, true);
             }
             QueryExpr::KvCommand(cmd) => {
-                let mutation = matches!(
+                use crate::catalog::CollectionModel;
+                if matches!(
                     cmd,
                     KvCommand::Put { .. }
                         | KvCommand::InvalidateTags { .. }
                         | KvCommand::Rotate { .. }
-                );
-                return if mutation {
-                    require_role_tier(&username, role, crate::auth::Role::Write, "KV command")
-                } else {
-                    Ok(())
+                ) {
+                    require_role_tier(&username, role, crate::auth::Role::Write, "KV command")?;
+                }
+                let (action, collection) = match cmd {
+                    // VAULT entries have their own `vault:*` checks in the
+                    // executor.
+                    KvCommand::Reveal { .. }
+                    | KvCommand::Rotate { .. }
+                    | KvCommand::History { .. }
+                    | KvCommand::Purge { .. } => return Ok(()),
+                    KvCommand::Put { model, .. }
+                    | KvCommand::Get { model, .. }
+                    | KvCommand::List { model, .. }
+                    | KvCommand::Watch { model, .. }
+                    | KvCommand::Delete { model, .. }
+                    | KvCommand::Incr { model, .. }
+                    | KvCommand::Cas { model, .. }
+                        if *model == CollectionModel::VAULT =>
+                    {
+                        return Ok(())
+                    }
+                    KvCommand::Get { collection, .. }
+                    | KvCommand::List { collection, .. }
+                    | KvCommand::Watch { collection, .. } => (Action::Select, collection),
+                    KvCommand::Put { collection, .. } => (Action::Insert, collection),
+                    KvCommand::Incr { collection, .. } | KvCommand::Cas { collection, .. } => {
+                        (Action::Update, collection)
+                    }
+                    KvCommand::Delete { collection, .. }
+                    | KvCommand::InvalidateTags { collection, .. } => (Action::Delete, collection),
                 };
+                // The mutation path asks for the grant itself; a denial is
+                // final here.
+                return self.check_keyed_privilege(
+                    &auth_store,
+                    &ctx,
+                    action,
+                    collection,
+                    None,
+                    action == Action::Select,
+                );
             }
             QueryExpr::ConfigCommand(cmd) => {
-                let mutation = matches!(
+                if matches!(
                     cmd,
                     ConfigCommand::Put { .. } | ConfigCommand::Rotate { .. }
-                );
-                return if mutation {
-                    require_role_tier(&username, role, crate::auth::Role::Write, "config command")
-                } else {
-                    Ok(())
+                ) {
+                    require_role_tier(&username, role, crate::auth::Role::Write, "config command")?;
+                }
+                let (action, collection, key) = match cmd {
+                    ConfigCommand::Get { collection, key }
+                    | ConfigCommand::Resolve { collection, key }
+                    | ConfigCommand::History { collection, key }
+                    | ConfigCommand::Watch {
+                        collection, key, ..
+                    } => (Action::Select, collection, Some(key)),
+                    // Entries without a `config:read` grant are filtered out
+                    // one by one in the executor.
+                    ConfigCommand::List { collection, .. } => (Action::Select, collection, None),
+                    ConfigCommand::Put { collection, .. } => (Action::Insert, collection, None),
+                    ConfigCommand::Rotate { collection, .. } => (Action::Update, collection, None),
+                    ConfigCommand::Delete { collection, .. } => (Action::Delete, collection, None),
+                    ConfigCommand::InvalidVolatileOperation { .. } => return Ok(()),
                 };
+                // red.config is gated per key by the executor.
+                if crate::runtime::impl_kv::is_red_config_name(collection) {
+                    return Ok(());
+                }
+                return self.check_keyed_privilege(
+                    &auth_store,
+                    &ctx,
+                    action,
+                    collection,
+                    key.map(|key| ("config:read", config_entry_resource(collection, key))),
+                    key.is_some(),
+                );
             }
             // Read-only status and session statements.
             QueryExpr::EventsBackfillStatus { .. }
@@ -1547,7 +1826,13 @@ impl RedDBRuntime {
                 let iam_action = legacy_action_to_iam(Action::Select);
                 let iam_resource = legacy_resource_to_iam(&nested_resource, tenant.as_deref());
                 let iam_ctx = runtime_iam_context(role, tenant.as_deref());
-                if !auth_store.check_policy_authz_with_role(
+                if denied_under_other_name(
+                    &auth_store,
+                    &principal_id,
+                    role,
+                    iam_action,
+                    &iam_resource,
+                ) || !auth_store.check_policy_authz_with_role(
                     &principal_id,
                     iam_action,
                     &iam_resource,
@@ -1577,13 +1862,15 @@ impl RedDBRuntime {
             let iam_action = legacy_action_to_iam(action);
             let iam_resource = legacy_resource_to_iam(&resource, tenant.as_deref());
             let iam_ctx = runtime_iam_context(role, tenant.as_deref());
-            if !auth_store.check_policy_authz_with_role(
-                &principal_id,
-                iam_action,
-                &iam_resource,
-                &iam_ctx,
-                role,
-            ) {
+            if denied_under_other_name(&auth_store, &principal_id, role, iam_action, &iam_resource)
+                || !auth_store.check_policy_authz_with_role(
+                    &principal_id,
+                    iam_action,
+                    &iam_resource,
+                    &iam_ctx,
+                    role,
+                )
+            {
                 return Err(format!(
                     "principal=`{}` action=`{}` resource=`{}:{}` denied by IAM policy",
                     username, iam_action, iam_resource.kind, iam_resource.name
@@ -2563,5 +2850,264 @@ mod collection_boundary_tests {
                 .total,
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod b155_tests {
+    use super::*;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
+    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+    use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+
+    const CANARY: &str = "B155_PRIVATE_CANARY";
+
+    /// Reads that return the canary to a caller with the grant.
+    const VALUE_READS: &[&str] = &[
+        "KV GET b155_kv.token",
+        "LIST KV b155_kv",
+        "SELECT KV('b155_kv', 'token')",
+        "SELECT KV('b155_cfg', 'token')",
+        "SELECT * FROM (SELECT KV('b155_kv', 'token') AS v) s",
+        "GET CONFIG b155_cfg token",
+        "HISTORY CONFIG b155_cfg token",
+        "LIST CONFIG b155_cfg",
+        "SELECT * FROM b155_kv",
+        "SELECT * FROM b155_cfg",
+    ];
+
+    /// Statements an unprivileged caller must be refused outright.
+    const GATED: &[&str] = &[
+        "KV GET b155_kv.token",
+        "LIST KV b155_kv",
+        "KV WATCH b155_kv.token",
+        "KV PUT b155_kv.other = 'x'",
+        "KV INCR b155_kv.counter BY 1",
+        "KV CAS b155_kv.token EXPECT NULL SET 1",
+        "KV DELETE b155_kv.token",
+        "GET CONFIG b155_cfg token",
+        "HISTORY CONFIG b155_cfg token",
+        "WATCH CONFIG b155_cfg token",
+        "PUT CONFIG b155_cfg other = 'x'",
+        "ROTATE CONFIG b155_cfg token = 'x'",
+        "DELETE CONFIG b155_cfg token",
+        "SELECT * FROM b155_kv",
+        "SELECT * FROM (SELECT * FROM b155_kv) s",
+        "HLL COUNT b155_hll",
+        "HLL COUNT b155_open b155_hll",
+        "HLL INFO b155_hll",
+        "HLL ADD b155_hll 'x'",
+        "HLL MERGE b155_open b155_hll",
+        "SKETCH COUNT b155_sketch 'a'",
+        "SKETCH INFO b155_sketch",
+        "SKETCH ADD b155_sketch 'a' 1",
+        "FILTER CHECK b155_filter 'a'",
+        "FILTER COUNT b155_filter",
+        "FILTER INFO b155_filter",
+        "FILTER ADD b155_filter 'x'",
+        "FILTER DELETE b155_filter 'a'",
+        "DROP HLL b155_hll",
+        "DROP SKETCH b155_sketch",
+        "DROP FILTER b155_filter",
+    ];
+
+    fn seed() -> RedDBRuntime {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for statement in [
+            "CREATE KV b155_kv",
+            &format!("KV PUT b155_kv.token = '{CANARY}'"),
+            "CREATE CONFIG b155_cfg",
+            &format!("PUT CONFIG b155_cfg token = '{CANARY}'"),
+            "CREATE HLL b155_hll",
+            "HLL ADD b155_hll 'a' 'b'",
+            "CREATE HLL b155_open",
+            "CREATE SKETCH b155_sketch",
+            "SKETCH ADD b155_sketch 'a' 5",
+            "CREATE FILTER b155_filter",
+            "FILTER ADD b155_filter 'a'",
+        ] {
+            runtime
+                .execute_query(statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        runtime
+    }
+
+    /// Run one statement the way a transport does for an authenticated user.
+    fn run(
+        runtime: &RedDBRuntime,
+        tenant: Option<&str>,
+        user: &str,
+        statement: &str,
+    ) -> Result<String, String> {
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some((user.to_string(), Role::Write)),
+            auth_principal: Some(UserId::from_parts(tenant, user)),
+            tenant: tenant.map(str::to_string),
+        };
+        with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
+            .map(|result| format!("{:?}", result.result))
+            .map_err(|error| error.to_string())
+    }
+
+    fn assert_refused(runtime: &RedDBRuntime, tenant: Option<&str>, user: &str) {
+        // The authorized caller goes first, so a cached result would show.
+        for statement in VALUE_READS {
+            let seen = run(runtime, None, "writer", statement)
+                .unwrap_or_else(|error| panic!("writer: {statement}: {error}"));
+            assert!(seen.contains(CANARY), "writer: {statement}: {seen}");
+            if let Ok(seen) = run(runtime, tenant, user, statement) {
+                assert!(!seen.contains(CANARY), "{user}: {statement} leaked: {seen}");
+            }
+        }
+        for statement in GATED {
+            let error = match run(runtime, tenant, user, statement) {
+                Err(error) => error,
+                Ok(seen) => panic!("{user}: {statement} was allowed: {seen}"),
+            };
+            assert!(
+                error.contains("denied") || error.contains("lacks"),
+                "{user}: {statement} failed for another reason: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn b155_keyed_and_probabilistic_commands_follow_the_collection_policy() {
+        let runtime = seed();
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for (user, statements) in [
+            (
+                "writer",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+            ),
+            (
+                "deny_collection",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["*"],"resources":["collection:b155_kv","collection:b155_cfg","collection:b155_hll","collection:b155_sketch","collection:b155_filter"]}"#,
+            ),
+            (
+                "table_reader",
+                r#"{"effect":"allow","actions":["select"],"resources":["table:b155_*"]}"#,
+            ),
+            (
+                "collection_reader",
+                r#"{"effect":"allow","actions":["select"],"resources":["collection:b155_*"]}"#,
+            ),
+            (
+                "config_reader",
+                r#"{"effect":"allow","actions":["config:read"],"resources":["config:b155_cfg.*"]}"#,
+            ),
+            (
+                "deny_table",
+                r#"{"effect":"allow","actions":["*"],"resources":["*"]},{"effect":"deny","actions":["select","insert","update","delete"],"resources":["table:b155_kv","table:b155_cfg","table:b155_hll","table:b155_sketch","table:b155_filter"]}"#,
+            ),
+        ] {
+            auth.create_user(user, "pw", Role::Write).expect("user");
+            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+        }
+        auth.create_user("no_policy", "pw", Role::Write)
+            .expect("user");
+        auth.create_user_in_tenant(Some("acme"), "outsider", "pw", Role::Write)
+            .expect("tenant user");
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+
+        assert_refused(&runtime, None, "deny_collection");
+        assert_refused(&runtime, None, "no_policy");
+        assert_refused(&runtime, Some("acme"), "outsider");
+
+        // A denial on the `table:` name covers the data commands too; DDL is
+        // asked for under `collection:`.
+        for statement in GATED.iter().filter(|s| !s.starts_with("DROP ")) {
+            let seen = run(&runtime, None, "deny_table", statement);
+            assert!(seen.is_err(), "deny_table: {statement}: {seen:?}");
+        }
+        for statement in VALUE_READS {
+            let seen = run(&runtime, None, "deny_table", statement).unwrap_or_default();
+            assert!(!seen.contains(CANARY), "deny_table: {statement}: {seen}");
+        }
+
+        // Each documented read grant is enough on its own.
+        for (user, reads) in [
+            ("table_reader", &VALUE_READS[..7]),
+            ("collection_reader", &VALUE_READS[..7]),
+            (
+                "config_reader",
+                &[
+                    "GET CONFIG b155_cfg token",
+                    "LIST CONFIG b155_cfg",
+                    "SELECT KV('b155_cfg', 'token')",
+                ][..],
+            ),
+        ] {
+            for statement in reads {
+                let seen = run(&runtime, None, user, statement)
+                    .unwrap_or_else(|error| panic!("{user}: {statement}: {error}"));
+                assert!(seen.contains(CANARY), "{user}: {statement}: {seen}");
+            }
+            let error = run(&runtime, None, user, "KV PUT b155_kv.other = 'x'").unwrap_err();
+            assert!(error.contains("denied"), "{user}: {error}");
+        }
+        let seen = run(&runtime, None, "config_reader", "KV GET b155_kv.token");
+        assert!(seen.is_err(), "config_reader: {seen:?}");
+
+        // Nothing above changed the data, and a full grant runs it all.
+        for statement in ["HLL COUNT b155_hll", "KV PUT b155_kv.counter = 1"]
+            .iter()
+            .chain(GATED.iter().filter(|s| !s.starts_with("KV CAS")))
+        {
+            run(&runtime, None, "writer", statement)
+                .unwrap_or_else(|error| panic!("writer: {statement}: {error}"));
+        }
+    }
+
+    #[test]
+    fn b155_keyed_reads_follow_table_grants_without_policies() {
+        use crate::auth::privileges::{Action, GrantPrincipal, Resource};
+
+        let runtime = seed();
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for user in ["writer", "stranger"] {
+            auth.create_user(user, "pw", Role::Write).expect("user");
+        }
+        runtime.set_auth_store(Arc::clone(&auth));
+
+        // With no grant configured anywhere the role decides.
+        let seen = run(&runtime, None, "stranger", "KV GET b155_kv.token").expect("role read");
+        assert!(seen.contains(CANARY), "{seen}");
+
+        auth.grant(
+            &UserId::platform("root"),
+            Role::Admin,
+            GrantPrincipal::User(UserId::platform("writer")),
+            Resource::table_from_name("b155_kv"),
+            vec![Action::Select],
+            false,
+            None,
+        )
+        .expect("grant");
+        // The GRANT statement does this after it updates the store.
+        runtime.invalidate_result_cache();
+        for statement in ["KV GET b155_kv.token", "SELECT KV('b155_kv', 'token')"] {
+            let seen = run(&runtime, None, "writer", statement).expect(statement);
+            assert!(seen.contains(CANARY), "writer: {statement}: {seen}");
+            let seen = run(&runtime, None, "stranger", statement).unwrap_or_default();
+            assert!(!seen.contains(CANARY), "stranger: {statement}: {seen}");
+        }
     }
 }
