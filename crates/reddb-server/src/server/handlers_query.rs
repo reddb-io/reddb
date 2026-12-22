@@ -4145,6 +4145,40 @@ mod tests {
     }
 
     #[test]
+    fn http_query_ask_how_to_returns_statements_and_runs_none() {
+        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let stub = SequenceOpenAiStub::start(vec![
+            r#"{"intent":"how_to","answer":"Create a queue.","suggestion":[{"rql":"CREATE QUEUE jobs;","rationale":"the queue"},{"rql":"not a statement","rationale":"dropped"}],"rationale":"guide"}"#,
+            r#"{"intent":"how_to","answer":"","suggestion":[],"rationale":"guide"}"#,
+        ]);
+        let _api_base =
+            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
+        let server = make_server();
+        configure_ask_stub_runtime(&server);
+        server
+            .runtime
+            .execute_query("SET CONFIG ai.ask.planner = true")
+            .expect("exercise the planner");
+
+        let r = server.handle_query(br#"{"query": "ASK 'how do I make a queue?'"}"#.to_vec());
+        let text = body_str(&r);
+        assert_eq!(r.status, 200, "{text}");
+        assert!(
+            text.contains(r#""answer":"Create a queue.\n\nCREATE QUEUE jobs;""#),
+            "{text}"
+        );
+        assert!(text.contains(r#""rql":"CREATE QUEUE jobs""#), "{text}");
+        assert!(!text.contains("not a statement"), "{text}");
+        assert!(server.runtime.db().store().get_collection("jobs").is_none());
+
+        let r = server.handle_query(br#"{"query": "ASK 'how do I make a table?'"}"#.to_vec());
+        let text = body_str(&r);
+        assert_eq!(r.status, 200, "{text}");
+        assert!(text.contains("could not confirm a statement"), "{text}");
+    }
+
+    #[test]
     fn http_query_ask_stream_returns_ordered_sse_frames() {
         let _guard = ASK_ENV_LOCK.lock().expect("env lock");
         let stub = StreamingOpenAiStub::start(vec!["streamed ", "answer"]);
