@@ -3091,7 +3091,7 @@ fn run_cli() {
                     auto_embed: None,
                     suppress_events: false,
                 };
-                match rt.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(insert)) {
+                match rt.import_dump_row(insert) {
                     Ok(_) => restored += 1,
                     Err(e) => {
                         errors += 1;

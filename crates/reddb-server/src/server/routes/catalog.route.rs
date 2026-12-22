@@ -667,6 +667,8 @@ mod b164_tests {
             let (status, text) = send(&server, Some(&ann), "POST", "/query", &body);
             assert_eq!(status, 200, "{statement}: {text}");
         }
+        // A slow statement above caches its caller's collections for a minute.
+        auth.invalidate_visible_collections_cache();
 
         for (method, path, body) in [
             ("POST", "/search", r#"{"query":"zebra"}"#),

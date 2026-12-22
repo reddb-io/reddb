@@ -509,6 +509,13 @@ impl UniversalCollectionReader {
     }
 }
 
+thread_local! {
+    /// The collection whose dumped row [`RedDBRuntime::import_dump_row`] is
+    /// writing on this thread.
+    static DUMP_IMPORT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The internal catalogs (`red`, `red.*`, `__red_schema_*`) decide what the
 /// server runs and for whom. A request never writes them, whatever its
 /// policies and role: the server's own paths write to the store. Reading what
@@ -1219,6 +1226,31 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Write one row of an offline dump, system collections included. This is
+    /// for `red restore`, which owns the database file. No request path may
+    /// call it, and it refuses to act for a caller of the server.
+    pub fn import_dump_row(
+        &self,
+        row: reddb_rql::ast::InsertQuery,
+    ) -> RedDBResult<crate::runtime::RuntimeQueryResult> {
+        struct Reset(Option<String>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DUMP_IMPORT.with(|slot| *slot.borrow_mut() = self.0.take());
+            }
+        }
+
+        if current_auth_identity().is_some()
+            || crate::runtime::execution_context::anonymous_request_active()
+        {
+            return Err(RedDBError::Query(
+                "permission denied: only an offline restore can import dumped rows".into(),
+            ));
+        }
+        let _reset = Reset(DUMP_IMPORT.with(|slot| slot.replace(Some(row.table.clone()))));
+        self.execute_query_expr(reddb_rql::ast::QueryExpr::Insert(row))
+    }
+
     /// Project a `QueryExpr` to the (action, resource) pair the
     /// privilege engine cares about. Returns `Ok(())` for statements
     /// that don't touch user data (transaction control, SHOW, SET, etc.).
@@ -1253,6 +1285,37 @@ impl RedDBRuntime {
         // admin-only namespaces and redaction), so only table reads of
         // red.config are refused here.
         let config_surface = matches!(expr, QueryExpr::ConfigCommand(_));
+        // The same for `VAULT` commands: each one checks the `vault:*`
+        // capability of the keys it names.
+        let vault_surface = matches!(
+            expr,
+            QueryExpr::KvCommand(
+                KvCommand::Reveal { .. }
+                    | KvCommand::History { .. }
+                    | KvCommand::Rotate { .. }
+                    | KvCommand::Purge { .. }
+                    | KvCommand::Put {
+                        model: crate::catalog::CollectionModel::VAULT,
+                        ..
+                    }
+                    | KvCommand::Delete {
+                        model: crate::catalog::CollectionModel::VAULT,
+                        ..
+                    }
+                    | KvCommand::Get {
+                        model: crate::catalog::CollectionModel::VAULT,
+                        ..
+                    }
+                    | KvCommand::List {
+                        model: crate::catalog::CollectionModel::VAULT,
+                        ..
+                    }
+                    | KvCommand::Watch {
+                        model: crate::catalog::CollectionModel::VAULT,
+                        ..
+                    }
+            )
+        );
         if auth_store.is_some()
             && !config_surface
             && !crate::runtime::execution_context::current_caller_is_privileged()
@@ -1270,10 +1333,11 @@ impl RedDBRuntime {
         }
         // By the parsed name, so quoting it makes no difference. No caller at
         // all writes a system collection with a statement; only the engine
-        // expires its rows with one.
+        // expires its rows and `red restore` imports them with one.
         if statement_write_targets(expr).into_iter().any(|name| {
             crate::runtime::impl_ddl::is_system_schema_name(name)
                 && !crate::runtime::retention_sweeper::is_retention_delete(name)
+                && !DUMP_IMPORT.with(|slot| slot.borrow().as_deref() == Some(name))
         }) {
             return Err(crate::runtime::red_schema::READ_ONLY_ERROR.into());
         }
@@ -1285,6 +1349,7 @@ impl RedDBRuntime {
                 // even where a stored collection has the same name.
                 if !crate::runtime::impl_kv::is_red_config_name(table)
                     && !crate::runtime::red_schema::is_virtual_table(table)
+                    && !(vault_surface && table == "red.vault")
                 {
                     check_system_catalog_access(table, false)?;
                 }
@@ -4947,6 +5012,141 @@ mod b192_tests {
     }
 
     #[test]
+    fn b192_only_an_offline_restore_imports_system_rows() {
+        let runtime = seed();
+        let row = |table: &str, name: &str| {
+            let expr = reddb_rql::parser::parse(&format!(
+                "INSERT INTO b192_t (name, note) VALUES ('{name}', 'dumped')"
+            ))
+            .expect("insert")
+            .query;
+            let reddb_rql::ast::QueryExpr::Insert(mut insert) = expr else {
+                panic!("not an insert");
+            };
+            insert.table = table.to_string();
+            insert
+        };
+        let before = stored(&runtime);
+        for (user, role) in [("writer", Role::Write), ("boss", Role::Admin)] {
+            let error = with_snapshot_bundle(&bundle(user, role), || {
+                runtime.import_dump_row(row(CATALOG, "forged"))
+            })
+            .expect_err(user);
+            assert!(error.to_string().contains("offline restore"), "{error}");
+        }
+        // Not even the embedder writes one with a statement of its own.
+        let direct = reddb_rql::ast::QueryExpr::Insert(row(CATALOG, "forged"));
+        runtime.execute_query_expr(direct).expect_err("statement");
+        assert_eq!(stored(&runtime), before);
+
+        runtime
+            .import_dump_row(row(CATALOG, "restored"))
+            .expect("offline restore");
+        assert!(stored(&runtime).contains("restored"));
+        // The permission ends with the row.
+        let direct = reddb_rql::ast::QueryExpr::Insert(row(CATALOG, "forged"));
+        runtime.execute_query_expr(direct).expect_err("statement");
+        assert!(!stored(&runtime).contains("forged"));
+    }
+
+    #[test]
+    fn b192_vault_commands_keep_their_own_gate() {
+        use crate::catalog::CollectionModel;
+        use reddb_rql::ast::{KvCommand, QueryExpr, TableQuery};
+
+        let runtime = seed();
+        let get = |model, collection: &str| {
+            QueryExpr::KvCommand(KvCommand::Get {
+                model,
+                collection: collection.into(),
+                key: "k".into(),
+            })
+        };
+        let put = |model, collection: &str| {
+            QueryExpr::KvCommand(KvCommand::Put {
+                model,
+                collection: collection.into(),
+                key: "k".into(),
+                value: reddb_types::Value::Integer(1),
+                ttl_ms: None,
+                tags: Vec::new(),
+                if_not_exists: false,
+            })
+        };
+        let delete = |model| {
+            QueryExpr::KvCommand(KvCommand::Delete {
+                model,
+                collection: "red.vault".into(),
+                key: "k".into(),
+            })
+        };
+        let rotate = |collection: &str| {
+            QueryExpr::KvCommand(KvCommand::Rotate {
+                collection: collection.into(),
+                key: "k".into(),
+                value: reddb_types::Value::Integer(1),
+                tags: Vec::new(),
+            })
+        };
+        let purge = |collection: &str| {
+            QueryExpr::KvCommand(KvCommand::Purge {
+                collection: collection.into(),
+                key: "k".into(),
+            })
+        };
+        let list = |model| {
+            QueryExpr::KvCommand(KvCommand::List {
+                model,
+                collection: "red.vault".into(),
+                prefix: None,
+                limit: None,
+                offset: 0,
+                as_json: false,
+            })
+        };
+        let history = |collection: &str| {
+            QueryExpr::KvCommand(KvCommand::History {
+                collection: collection.into(),
+                key: "k".into(),
+            })
+        };
+        let check = |expr: &QueryExpr| {
+            with_snapshot_bundle(&bundle("writer", Role::Write), || {
+                runtime.check_query_privilege(expr)
+            })
+        };
+        for expr in [
+            get(CollectionModel::VAULT, "red.vault"),
+            list(CollectionModel::VAULT),
+            history("red.vault"),
+            put(CollectionModel::VAULT, "red.vault"),
+            delete(CollectionModel::VAULT),
+            rotate("red.vault"),
+            purge("red.vault"),
+        ] {
+            check(&expr).unwrap_or_else(|error| panic!("{expr:?}: {error}"));
+        }
+        for expr in [
+            get(CollectionModel::KV, "red.vault"),
+            get(CollectionModel::VAULT, CATALOG),
+            list(CollectionModel::KV),
+            history(CATALOG),
+            put(CollectionModel::KV, "red.vault"),
+            put(CollectionModel::VAULT, CATALOG),
+            delete(CollectionModel::KV),
+            rotate(CATALOG),
+            purge(CATALOG),
+            QueryExpr::Table(TableQuery::new("red.vault")),
+        ] {
+            let error = check(&expr).expect_err(&format!("{expr:?}"));
+            assert!(
+                error.contains("platform administrator") || error.contains("read-only"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn b192_no_request_writes_a_system_collection() {
         let runtime = seed();
         let before = stored(&runtime);
@@ -5189,6 +5389,9 @@ mod b196_tests {
         ] {
             ok(&runtime, user, statement);
         }
+        // A slow statement above caches its caller's collections for a minute.
+        let auth = runtime.inner.auth_store.read().clone().expect("auth");
+        auth.invalidate_visible_collections_cache();
         runtime
     }
 
