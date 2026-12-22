@@ -68,6 +68,16 @@ a restart. Only then does Actions sign the digest and point the version and
 `latest` tags to it. A failed check leaves those tags where they were. The
 candidate tag stays in GHCR for investigation and is not a supported release.
 
+A `build_only=true` release run does the same boot test and scans before the
+release is tagged, on images built and kept on the runner. To scan local images
+yourself, name the platform each file must contain:
+
+```sh
+docker buildx build --platform linux/amd64 --provenance=false \
+  -f docker/Dockerfile.musl --output type=docker,dest=server.tar .
+python3 scripts/check_images.py linux/amd64=server.tar
+```
+
 The release also measures the actual x86_64 static server artifact in `artifact-sizes.md`.
 The summary lists the sum of compressed layer sizes for a cold pull and the
 local Docker Engine size for each Linux manifest. Neither measures incremental
