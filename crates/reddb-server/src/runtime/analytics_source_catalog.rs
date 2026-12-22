@@ -52,7 +52,9 @@ pub fn parse_create_statement(sql: &str) -> RedDBResult<Option<CreateAnalyticsSo
 }
 
 fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsSourceProfile>> {
-    let trimmed = sql.trim().trim_end_matches(';');
+    let sql = reddb_rql::Lexer::try_after_trivia(sql)
+        .map_err(|err| RedDBError::Query(err.to_string()))?;
+    let trimmed = sql.trim_end().trim_end_matches(';');
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.len() < 3
         || !tokens[0].eq_ignore_ascii_case("CREATE")
@@ -402,6 +404,50 @@ mod tests {
     const CREATE: &str = "CrEaTe ANALYTICS SOURCE clicks ON visits TIME FIELD ts EVENT FIELD visit_kind ACTOR FIELD actor_id";
 
     #[test]
+    fn b184_leading_comments_reach_catalog_ddl_and_regular_tables() {
+        let mut failures = Vec::new();
+        for prefix in [
+            "",
+            "/* note */ ",
+            "-- note\n",
+            "-- note\r\n",
+            " \t/* outer /* inner */ tail */-- more\r\n/**/",
+        ] {
+            let rt = crate::RedDBRuntime::in_memory().unwrap();
+            for ddl in [
+                "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
+                CREATE,
+                "CREATE RANKING recent ON visits (ts DESC) TOP 10",
+            ] {
+                let sql = format!("{prefix}{ddl}");
+                if let Err(err) = rt.execute_query(&sql) {
+                    failures.push(format!("{sql:?}: {err}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn b184_unclosed_comments_cannot_register_a_catalog_entry() {
+        let rt = crate::RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(
+            "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
+        )
+        .unwrap();
+        for prefix in ["/*", "/* outer /* inner */ "] {
+            let err = rt.execute_query(&format!("{prefix}{CREATE}")).unwrap_err();
+            assert!(
+                err.to_string().contains("Unterminated block comment"),
+                "{err}"
+            );
+        }
+        assert!(parse_create_statement("-- note").unwrap().is_none());
+        assert!(list(&rt.db().store()).is_empty());
+        rt.execute_query(CREATE).unwrap();
+    }
+
+    #[test]
     fn b147f_analytics_recognizer_preserves_results_and_errors() {
         assert!(parse_create_statement(CREATE).unwrap().is_some());
         assert!(parse_create_statement("CREATE ANALYTICS OTHER").is_err());
@@ -426,7 +472,7 @@ mod tests {
                 let sql = format!("{prefix}{statement}");
                 assert_eq!(
                     parse_create_statement(&sql).map_err(|e| e.to_string()),
-                    parse_create_statement_full(&sql).map_err(|e| e.to_string()),
+                    parse_create_statement_full(statement).map_err(|e| e.to_string()),
                     "{sql:?}"
                 );
             }
