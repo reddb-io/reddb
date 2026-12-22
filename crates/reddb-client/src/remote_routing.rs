@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use reddb_wire::auth::bearer_authorization_value;
 use reddb_wire::routing::routing_endpoint;
 use reddb_wire::sql_routing::{sql_route, SqlRoute};
 use reddb_wire::{ConnectionAuth, ConnectionTarget};
@@ -853,7 +854,7 @@ impl RemoteRouter {
             let agent = ureq::Agent::new_with_config(config);
             let mut req = agent.get(&url);
             if let Some(tok) = &token {
-                req = req.header("Authorization", &format!("Bearer {tok}"));
+                req = req.header("Authorization", &bearer_authorization_value(tok));
             }
             let mut resp = req.call().ok()?;
             if resp.status().as_u16() != 200 {
