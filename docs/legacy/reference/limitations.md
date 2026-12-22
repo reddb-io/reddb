@@ -23,9 +23,9 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Subqueries in `FROM`/`WHERE` | Limited | Only `SELECT ... FROM (SELECT ...) AS alias` for the simple nested-select case lands today. |
 | Partition pruning in the planner | Library ready, DDL wiring pending | Pruner (`src/storage/query/planner/partition_pruning.rs`) ships RANGE / LIST / HASH rules with AND tightening + OR widening + conservative fallback. Planner call-site lands in the sprint that follows B5 projections. |
 | Append-only tables | Shipped | `CREATE TABLE ... APPEND ONLY` (or `WITH (append_only = true)`) rejects UPDATE / DELETE at parse time. |
-| Hypertables (time-range partitioning) | Shipped (minimal DDL) | `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d' [TTL '7d']` registers a `HypertableSpec`; column-list form (`CREATE HYPERTABLE name (col TYPE, ...) CHUNK_INTERVAL ...`) is **planned**. See [hypertables.md](../data-models/hypertables.md). |
+| Hypertables (time-range partitioning) | Time column and chunk interval | Use `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d'`. [Supply fields on insert](../data-models/hypertables.md#sample-fields). |
 | Partition TTL | Shipped via `TTL` keyword | `CREATE HYPERTABLE ... TTL '90d'` attaches a default TTL to each new chunk. Per-chunk overrides + `chunks_expiring_within` preview live on the `HypertableRegistry` programmatic API. See [Partition TTL](../data-models/partition-ttl.md). |
-| Continuous aggregates | Engine shipped, SQL DDL pending | `ContinuousAggregateEngine` + incremental refresh pins the arithmetic; `CREATE CONTINUOUS AGGREGATE` DDL wiring lands next sprint. |
+| Continuous aggregates | Scalar functions | [Register and refresh one measure per name](../data-models/continuous-aggregates.md). Use a materialized view for grouped SQL results. |
 | ClickHouse-style projections | Matcher shipped, maintenance pending | `pick_projection` matcher ships; CDC-driven maintenance + `ALTER TABLE ADD PROJECTION` DDL land in follow-on. |
 | Columnar batch execution + SIMD | Library shipped, planner wiring pending | `ColumnBatch` + operators + AVX2 reducers + rayon parallel reducer pool are unit-tested; planner chooser lands next sprint. |
 

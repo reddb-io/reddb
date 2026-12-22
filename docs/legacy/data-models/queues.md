@@ -261,8 +261,8 @@ QUEUE GROUP CREATE orders fulfillment
 ### Read as a consumer
 
 ```sql
-QUEUE READ orders GROUP billing     CONSUMER invoice-svc COUNT 10
-QUEUE READ orders GROUP fulfillment CONSUMER warehouse-1 COUNT 10
+QUEUE READ orders GROUP billing     CONSUMER invoice_svc COUNT 10
+QUEUE READ orders GROUP fulfillment CONSUMER warehouse_1 COUNT 10
 ```
 
 Messages remain pending until acknowledged. Unacknowledged messages become available again after an idle timeout or a worker crash.
@@ -322,7 +322,7 @@ re-shape operational risk.
 
 ```sql
 QUEUE PENDING orders GROUP billing
-QUEUE CLAIM   orders GROUP billing CONSUMER invoice-svc-2 MIN_IDLE 60000
+QUEUE CLAIM   orders GROUP billing CONSUMER invoice_svc_2 MIN_IDLE 60000
 ```
 
 ## Blocking reads — `QUEUE READ … WAIT`

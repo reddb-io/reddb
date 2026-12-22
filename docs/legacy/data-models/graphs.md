@@ -272,10 +272,10 @@ curl -X POST http://127.0.0.1:5000/graph/analytics/cycles \
   -d '{"max_length": 10, "max_cycles": 50}'
 ```
 
-SQL form:
+In SQL, `MAX_LENGTH` bounds the length of each cycle. Use the HTTP request above to also limit how many cycles are returned.
 
 ```sql
-GRAPH CYCLES MAX_LENGTH 10 MAX_CYCLES 50
+GRAPH CYCLES MAX_LENGTH 10
 ```
 
 ### Additional Analytics
@@ -331,7 +331,7 @@ More examples:
 ```sql
 MATCH (a:person)-[r:COLLABORATES]->(b:person)
 WHERE a.department = 'engineering'
-RETURN a.name, b.name, r.weight
+RETURN a.name, b.name, r."weight"
 ```
 
 ```sql
