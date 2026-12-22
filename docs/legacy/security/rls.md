@@ -6,7 +6,7 @@ evaluated per-row against session state.
 
 ## Quick reference
 
-```sql
+```text
 CREATE POLICY policy_name
   ON [<kind> OF] table_or_collection_name
   [FOR SELECT|INSERT|UPDATE|DELETE|ALL]
@@ -48,14 +48,15 @@ ignored.
 
 ### Per-user ownership
 
-Users see only their own rows:
+Quote the table name `"documents"` here. An unquoted `DOCUMENTS` after
+`ON` starts a kind-scoped policy such as `ON DOCUMENTS OF notes`.
 
 ```sql
 CREATE POLICY own_rows
-  ON documents
+  ON "documents"
   USING (owner_id = CURRENT_USER());
 
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 ```
 
 ### Role-scoped policies
@@ -65,19 +66,19 @@ Different policies for different roles:
 ```sql
 -- analysts see everything non-draft
 CREATE POLICY analyst_read
-  ON documents
+  ON "documents"
   FOR SELECT
   TO analyst
   USING (status != 'draft');
 
 -- editors see their drafts + published
 CREATE POLICY editor_read
-  ON documents
+  ON "documents"
   FOR SELECT
   TO editor
   USING (status = 'published' OR owner_id = CURRENT_USER());
 
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 ```
 
 A logged-in `analyst` gets only the analyst policy. A logged-in
@@ -176,7 +177,7 @@ or explicitly enabling row-level security also requires a matching policy
 for the action and role. The tenant predicate is mandatory for every action.
 
 ```sql
-CREATE TABLE articles (...) TENANT BY (org);
+CREATE TABLE articles (id INT, org TEXT, visibility TEXT) TENANT BY (org);
 -- implicit policy __tenant_iso: USING (org = CURRENT_TENANT())
 
 CREATE POLICY public_reads

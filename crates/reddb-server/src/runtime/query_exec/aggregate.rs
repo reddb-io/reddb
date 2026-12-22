@@ -477,7 +477,7 @@ pub(super) fn aggregate_materialized_records(
                     db,
                     record,
                     predicate,
-                    table.unwrap_or_default(),
+                    query.table.as_str(),
                     alias.unwrap_or_default(),
                     &regex_cache,
                 )? {
@@ -1374,7 +1374,7 @@ fn aggregate_rows(
                 if time_filter.is_none() {
                     if let Some(doc_filter) = effective_filter.as_ref() {
                         crate::runtime::function_budget::try_scan_result(
-                            |mut visit| {
+                            |visit| {
                                 if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
                                     db,
                                     &manager,
@@ -1386,7 +1386,7 @@ fn aggregate_rows(
                                     true,
                                     !initial_sensitive_query && !table_masked && super::document_scan::borrowed_doc_scan_enabled(),
                                     observed.as_mut(),
-                                    &mut visit,
+                                    visit,
                                 )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
                                 {
                                     bitmap_handled = true;
@@ -3658,7 +3658,7 @@ impl RadixScatterAccumulator {
         if self.unsupported_value {
             return;
         }
-        for (dst, mut src) in self.partitions.iter_mut().zip(other.partitions.into_iter()) {
+        for (dst, mut src) in self.partitions.iter_mut().zip(other.partitions) {
             dst.append(&mut src);
         }
     }
@@ -4059,7 +4059,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         numeric_slots,
                         slot_is_float,
                         max_groups,
-                        hasher.clone(),
+                        hasher,
                     );
                     let mut elastic_bail = false;
                     let mut elastic_scanned = 0u32;
@@ -4349,7 +4349,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     // allocations, OS thread spawning, and per-row Cow/Arc<str> clones, and
     // supports unordered, `ORDER BY group`, and projected `ORDER BY`.
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
-        if let (Some(ref row_schema_arc), Some(g_idx_u16)) =
+        if let (Some(row_schema_arc), Some(g_idx_u16)) =
             (schema_cols.as_ref(), group_accessor.schema_idx)
         {
             let g_idx = g_idx_u16 as usize;
@@ -4565,7 +4565,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         }
 
         let partitions = scattered.partitions;
-        let workers = morsel_plan.workers.min(RADIX_AGG_PARTITIONS).max(1);
+        let workers = morsel_plan.workers.clamp(1, RADIX_AGG_PARTITIONS);
         let next_part = std::sync::atomic::AtomicUsize::new(0);
         let outputs_ref = &outputs;
         let output_slots_ref = &output_slots;
@@ -4782,7 +4782,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         // Stage 2 (finish): work-stealing morsel aggregation across all
         // `effective_vcpus` (`1..=32`) using one L1/L2-hot FastHashMap per thread.
         let partitions = scattered.partitions;
-        let workers = morsel_plan.workers.min(RADIX_AGG_PARTITIONS).max(1);
+        let workers = morsel_plan.workers.clamp(1, RADIX_AGG_PARTITIONS);
         let next_part = std::sync::atomic::AtomicUsize::new(0);
         let mut results = Vec::new();
         std::thread::scope(|scope| {

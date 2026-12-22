@@ -3252,7 +3252,7 @@ impl UnifiedStore {
             apply_preencoded(
                 &preencoded_batch,
                 &preencoded_proofs,
-                remaining_prewritten_pages.as_deref_mut(),
+                remaining_prewritten_pages,
             )?;
         }
         if !batch.is_empty() {

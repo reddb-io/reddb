@@ -152,6 +152,7 @@ mod tests {
             + src.matches(".try_for_each_key_entity(").count()
             + src.matches(".try_paged_physical_cursor(").count()
             + src.matches(".try_paged_key_physical_cursor(").count()
+            + src.matches(".scan_physical_batches(").count()
     }
 
     #[test]
@@ -161,6 +162,7 @@ mod tests {
             "manager.try_for_each_key_entity(key, visit)",
             "manager.try_paged_physical_cursor()",
             "manager.try_paged_key_physical_cursor(key)",
+            "manager.scan_physical_batches(before_work, consume)",
         ] {
             assert_eq!(raw_iteration_sites(source), 1, "{source}");
         }
@@ -206,8 +208,11 @@ mod tests {
             (
                 "runtime/query_exec/vector.rs",
                 include_str!("../../runtime/query_exec/vector.rs"),
-                0,
-                "fully migrated by batch 2",
+                2,
+                "documented exception: the SQ8 cache outlives the snapshot that \
+                 builds it, so its cold and resident builds index every stored \
+                 vector. `consider` checks visibility before a row is ranked and \
+                 cached searches check it again when they rerank",
             ),
             (
                 "runtime/ask_pipeline.rs",

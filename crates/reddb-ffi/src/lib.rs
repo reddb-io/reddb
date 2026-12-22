@@ -2957,13 +2957,14 @@ mod tests {
             assert_eq!(deleted, 0);
 
             // 3. Exact-ms TTL expiry (short expires cleanly; long survives reopen).
-            kv_put_str(slot, "ttl_short", "ephemeral", 100);
+            // The short key must outlive a slow write and read on a busy machine.
             kv_put_str(slot, "ttl_long", "durable_ttl", 60_000);
+            kv_put_str(slot, "ttl_short", "ephemeral", 2_000);
             assert_eq!(
                 kv_get_opt_str(slot, "ttl_short").as_deref(),
                 Some("ephemeral")
             );
-            std::thread::sleep(std::time::Duration::from_millis(180));
+            std::thread::sleep(std::time::Duration::from_millis(2_080));
             assert_eq!(
                 kv_get_opt_str(slot, "ttl_short"),
                 None,

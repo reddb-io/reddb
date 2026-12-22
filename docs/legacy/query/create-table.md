@@ -104,7 +104,7 @@ CREATE TABLE network_scan (
   response_time Duration,
   scan_date Date NOT NULL,
   score Float,
-  metadata Json
+  "metadata" Json
 )
 ```
 

@@ -59,10 +59,10 @@ Status:
 | `table:orders` | Runtime-enforced for SQL `SELECT`. |
 | `column:users.email` | Simulator/audit vocabulary until the specific query path has column enforcement. Use a safe view or omit fields at the query boundary today. |
 
-Policy:
+Create the policy and attach it to the group.
 
-```json
-{
+```sql
+CREATE POLICY 'analyst-orders' AS '{
   "version": 1,
   "id": "analyst-orders",
   "statements": [
@@ -79,13 +79,7 @@ Policy:
       "resources": ["column:users.email", "column:users.phone", "column:users.ssn"]
     }
   ]
-}
-```
-
-Attach:
-
-```sql
-CREATE POLICY 'analyst-orders' AS $$ { ... } $$;
+}';
 ATTACH POLICY 'analyst-orders' TO GROUP analysts;
 ALTER USER alice ADD GROUP analysts;
 ```
@@ -253,7 +247,7 @@ POST /admin/policies/simulate
 Expected: `decision=allow`, `matched_sid=tenant-data`.
 
 ```sql
-SIMULATE acme_owner ACTION policy:put ON policy:analyst;
+SIMULATE acme_owner ACTION 'policy:put' ON 'policy:analyst';
 -- decision=deny, matched_sid=no-platform-admin
 ```
 
@@ -371,10 +365,10 @@ hooks land, prefer separate collections such as `config_app1`.
 Prove it:
 
 ```sql
-SIMULATE svc_app1 ACTION update ON kv-prefix:config/feature_flags/app1/new_checkout;
+SIMULATE svc_app1 ACTION update ON 'kv-prefix:config/feature_flags/app1/new_checkout';
 -- decision=allow, matched_sid=write-app1-flags
 
-SIMULATE svc_app1 ACTION update ON kv:config/database/password;
+SIMULATE svc_app1 ACTION update ON 'kv:config/database/password';
 -- decision=deny, matched_sid=no-all-config
 ```
 
@@ -440,7 +434,7 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 Prove coarse auth:
 
 ```sql
-SIMULATE alice ACTION select ON document:docs/123;
+SIMULATE alice ACTION select ON 'document:docs/123';
 -- decision=allow, matched_sid=read-docs-collection
 ```
 
@@ -504,10 +498,10 @@ ALTER TABLE social ENABLE ROW LEVEL SECURITY;
 Prove it:
 
 ```sql
-SIMULATE alice ACTION select ON path:social/*;
+SIMULATE alice ACTION select ON 'path:social/*';
 -- decision=allow, matched_sid=read-visible-social-graph
 
-SIMULATE alice ACTION execute ON graph-analytics:social/pagerank;
+SIMULATE alice ACTION execute ON 'graph-analytics:social/pagerank';
 -- decision=deny, matched_sid=no-graph-analytics
 ```
 
@@ -640,7 +634,7 @@ POST /admin/policies/simulate
 Expected: `decision=allow`, `matched_sid=read-doc-vectors`.
 
 ```sql
-SIMULATE svc_rag ACTION alter ON vector-index:docs/hnsw;
+SIMULATE svc_rag ACTION alter ON 'vector-index:docs/hnsw';
 -- decision=deny, matched_sid=no-sensitive-vector-index-admin
 ```
 
@@ -767,7 +761,7 @@ ALTER TABLE cpu_metrics ENABLE ROW LEVEL SECURITY;
 Prove it:
 
 ```sql
-SIMULATE svc_metrics ACTION insert ON point:cpu_metrics/2026-04-26T10:00:00Z;
+SIMULATE svc_metrics ACTION insert ON 'point:cpu_metrics/2026-04-26T10:00:00Z';
 -- decision=allow, matched_sid=insert-points
 
 SIMULATE svc_metrics ACTION alter ON retention:cpu_metrics;
@@ -844,13 +838,13 @@ ALTER USER svc_email_worker ADD GROUP queue_workers;
 Prove it:
 
 ```sql
-SIMULATE svc_jobs_api ACTION insert ON message:jobs/abc;
+SIMULATE svc_jobs_api ACTION insert ON 'message:jobs/abc';
 -- decision=allow, matched_sid=enqueue-jobs
 
-SIMULATE svc_jobs_api ACTION update ON message:jobs/abc;
+SIMULATE svc_jobs_api ACTION update ON 'message:jobs/abc';
 -- decision=deny, matched_sid=producer-no-read-or-ack
 
-SIMULATE svc_email_worker ACTION update ON consumer-group:jobs/email_workers;
+SIMULATE svc_email_worker ACTION update ON 'consumer-group:jobs/email_workers';
 -- decision=allow, matched_sid=consume-jobs
 ```
 
@@ -892,7 +886,7 @@ Policy:
 Prove it:
 
 ```sql
-SIMULATE authz_admin ACTION policy:put ON policy:tenant-reader;
+SIMULATE authz_admin ACTION 'policy:put' ON 'policy:tenant-reader';
 -- decision=allow, matched_sid=manage-policies
 
 SIMULATE authz_admin ACTION select ON table:orders;

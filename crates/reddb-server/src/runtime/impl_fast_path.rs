@@ -412,7 +412,7 @@ fn split_trailing_int_eq_literal(query: &str) -> Option<(String, Value)> {
         return None;
     }
     // Reject `!=`, `<=`, `>=`, `<>`
-    let before_eq = before_num[..before_num.len() - 1].as_bytes();
+    let before_eq = &before_num.as_bytes()[..before_num.len() - 1];
     if matches!(before_eq.last(), Some(b'!' | b'<' | b'>' | b'=')) {
         return None;
     }
@@ -936,38 +936,29 @@ fn scan_fast_literal_batch_insert<S: FastBatchInsertSink>(
                         sink.push_i64(n);
                     }
                 }
-                b'N' | b'n' => {
+                b'N' | b'n'
                     if pos + 4 <= len
                         && bytes[pos..pos + 4].eq_ignore_ascii_case(b"NULL")
-                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4]))
-                    {
-                        pos += 4;
-                        sink.push_null();
-                    } else {
-                        return None;
-                    }
+                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4])) =>
+                {
+                    pos += 4;
+                    sink.push_null();
                 }
-                b'T' | b't' => {
+                b'T' | b't'
                     if pos + 4 <= len
                         && bytes[pos..pos + 4].eq_ignore_ascii_case(b"TRUE")
-                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4]))
-                    {
-                        pos += 4;
-                        sink.push_bool(true);
-                    } else {
-                        return None;
-                    }
+                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4])) =>
+                {
+                    pos += 4;
+                    sink.push_bool(true);
                 }
-                b'F' | b'f' => {
+                b'F' | b'f'
                     if pos + 5 <= len
                         && bytes[pos..pos + 5].eq_ignore_ascii_case(b"FALSE")
-                        && (pos + 5 == len || is_fast_value_delim(bytes[pos + 5]))
-                    {
-                        pos += 5;
-                        sink.push_bool(false);
-                    } else {
-                        return None;
-                    }
+                        && (pos + 5 == len || is_fast_value_delim(bytes[pos + 5])) =>
+                {
+                    pos += 5;
+                    sink.push_bool(false);
                 }
                 _ => return None,
             }
@@ -2094,10 +2085,8 @@ impl RedDBRuntime {
                 }
             }
         }
-        match self.resolve_fast_point_lookup_plan_uncached(template, epoch, rt_id) {
-            Ok(plan) => plan,
-            Err(()) => None,
-        }
+        self.resolve_fast_point_lookup_plan_uncached(template, epoch, rt_id)
+            .unwrap_or_default()
     }
 
     /// Resolve a compiled point-lookup plan, preserving the distinction between:
@@ -2162,6 +2151,8 @@ impl RedDBRuntime {
     /// - `Ok(None)`: ineligible at the current `ddl_epoch` (use full SQL executor).
     /// - `Err(())`: transient runtime state (e.g., empty collection before first
     ///   insert); caller should keep the cache unresolved and retry on next step.
+    // `Err(())` only means "not ready yet, ask again"; there is no cause to report.
+    #[allow(clippy::result_unit_err)]
     pub fn resolve_prepared_fast_select_token(
         &self,
         sql: &str,
@@ -3782,7 +3773,7 @@ impl RedDBRuntime {
                     } else {
                         (need.saturating_sub(winners.len()).saturating_add(8)).clamp(16, 64)
                     };
-                    let Some((copied, exhausted)) = idx_store.sorted.composite_prefix_range_window(
+                    let (copied, exhausted) = idx_store.sorted.composite_prefix_range_window(
                         &plan.table,
                         columns,
                         &prefix,
@@ -3791,9 +3782,7 @@ impl RedDBRuntime {
                         *descending,
                         skip,
                         &mut batch[..window_len],
-                    ) else {
-                        return None;
-                    };
+                    )?;
                     if copied == 0 {
                         break;
                     }
@@ -5266,9 +5255,7 @@ impl RedDBRuntime {
             for cell in &plan.cells {
                 match cell {
                     FastInsertCell::Param(idx) => {
-                        let Some(val) = params.get(*idx) else {
-                            return None;
-                        };
+                        let val = params.get(*idx)?;
                         row.push(val.clone());
                     }
                     FastInsertCell::Literal(val) => row.push(val.clone()),
@@ -5289,9 +5276,7 @@ impl RedDBRuntime {
                 for cell in chunk {
                     match cell {
                         FastInsertCell::Param(idx) => {
-                            let Some(val) = params.get(*idx) else {
-                                return None;
-                            };
+                            let val = params.get(*idx)?;
                             row.push(val.clone());
                         }
                         FastInsertCell::Literal(val) => row.push(val.clone()),

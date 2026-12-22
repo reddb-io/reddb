@@ -96,7 +96,7 @@ SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 ### With Fuzzy Matching
 
 ```sql
-SEARCH TEXT 'machne lerning' IN docs FUZZY LIMIT $1
+SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY
 ```
 
 ## SEARCH HYBRID
@@ -137,7 +137,7 @@ SEARCH INDEX passport VALUE 'AB1234567' COLLECTION people LIMIT $1
 Exact match by default. Use `FUZZY` for approximate lookups:
 
 ```sql
-SEARCH INDEX passport VALUE 'AB1234567' FUZZY LIMIT $1
+SEARCH INDEX passport VALUE 'AB1234567' LIMIT $1 FUZZY
 ```
 
 ## SEARCH CONTEXT

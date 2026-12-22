@@ -1,3 +1,4 @@
+use reddb_server::storage::engine::pager_warmup::warmup_manifest_path;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use std::path::Path;
 
@@ -45,7 +46,9 @@ fn no_metadata_sidecars(root: &Path) {
                 || name.ends_with("-wal")
                 || name.ends_with("-uwal")
                 || name.ends_with(".audit.log")
-                || name.ends_with(".writer.lock"),
+                || name.ends_with(".writer.lock")
+                // Page numbers to read early on the next open, not metadata.
+                || name.ends_with(".rdb.warmup"),
             "unexpected metadata artifact: {}",
             path.display()
         );
@@ -120,8 +123,12 @@ fn fork_drop_detach_and_promotion_preserve_the_right_database() {
         .fork_store_path("discard")
         .expect("path")
         .expect("fork");
+    // Closing a fork leaves the list of its hot pages next to it.
+    drop(RedDBRuntime::with_options(options(&discarded, preset)).expect("open the fork"));
+    assert!(warmup_manifest_path(&discarded).exists());
     parent.execute_query("DROP FORK discard").expect("SQL drop");
     assert!(!discarded.exists());
+    assert!(!warmup_manifest_path(&discarded).exists());
     parent
         .execute_query("DROP FORK IF EXISTS discard")
         .expect("idempotent drop");

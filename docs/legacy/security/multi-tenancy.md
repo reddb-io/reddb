@@ -200,10 +200,10 @@ custom predicates, shared-with-role rows), write the policy yourself:
 
 ```sql
 CREATE POLICY tenant_iso_plus_shared
-  ON documents
+  ON "documents"
   USING (org = CURRENT_TENANT() OR visibility = 'public');
 
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 ```
 
 See [Row Level Security](rls.md) for the full policy grammar.
