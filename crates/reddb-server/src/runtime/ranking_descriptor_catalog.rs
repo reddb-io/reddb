@@ -173,6 +173,10 @@ pub fn parse_create_ranking(sql: &str) -> Option<RedDBResult<CreateRankingReques
 }
 
 fn parse_create_ranking_unfiltered(sql: &str) -> Option<RedDBResult<CreateRankingRequest>> {
+    let sql = match reddb_rql::Lexer::try_after_trivia(sql) {
+        Ok(sql) => sql,
+        Err(err) => return Some(Err(RedDBError::Query(err.to_string()))),
+    };
     let tokens = tokenize(sql);
     if tokens.len() < 2 || !eq(&tokens[0], "CREATE") || !eq(&tokens[1], "RANKING") {
         return None;
@@ -527,7 +531,7 @@ mod tests {
                     parse_create_ranking(&sql)
                         .transpose()
                         .map_err(|e| e.to_string()),
-                    parse_create_ranking_unfiltered(&sql)
+                    parse_create_ranking_unfiltered(statement)
                         .transpose()
                         .map_err(|e| e.to_string()),
                     "{sql:?}"
