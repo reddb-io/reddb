@@ -380,7 +380,7 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[], None)
+        self.publish_row_group_with_transients(rows, &[], None, None)
     }
 
     pub(super) fn publish_control_rows(
@@ -388,7 +388,7 @@ impl UnifiedStore {
         rows: RowPublication,
         replay_wal: DeferredStoreWalActions,
     ) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal))
+        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None)
     }
 
     /// The caller holds the RMW lock and allocated every RID in this chain.
@@ -432,8 +432,20 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids, None)?;
+        self.publish_row_group_with_transients(rows, &ids, None, None)?;
         Ok(true)
+    }
+
+    /// Stage rows under the usual publication fence and rollback guard. The
+    /// caller commits the captured WAL together with its replication outbox.
+    /// Returning an error must mean that neither side became durable.
+    pub(crate) fn publish_rows_with_outbox(
+        &self,
+        rows: RowPublication,
+        commit: impl FnOnce(DeferredStoreWalActions) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        assert!(!Self::deferred_store_wal_capture_active());
+        self.publish_row_group_with_transients(vec![rows], &[], None, Some(Box::new(commit)))
     }
 
     fn publish_row_group_with_transients(
@@ -441,6 +453,9 @@ impl UnifiedStore {
         rows: Vec<RowPublication>,
         transients: &[EntityId],
         control_wal: Option<DeferredStoreWalActions>,
+        outbox_commit: Option<
+            Box<dyn FnOnce(DeferredStoreWalActions) -> Result<(), StoreError> + '_>,
+        >,
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
@@ -603,6 +618,9 @@ impl UnifiedStore {
                 return Err(StoreError::Io(std::io::Error::other(
                     "injected row publication failure",
                 )));
+            }
+            if let Some(commit) = outbox_commit {
+                return commit(actions);
             }
             if let Some(commit) = self
                 .commit

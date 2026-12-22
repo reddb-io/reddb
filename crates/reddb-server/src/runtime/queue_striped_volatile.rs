@@ -25,6 +25,16 @@ const GIB: u64 = 1 << 30;
 const VOLATILE_PREFIX: &str = "vl_";
 const VOLATILE_FANOUT_PREFIX: &str = "vf_";
 
+// A pool can be recreated even within one process. Scope its cheap local
+// sequence to this incarnation without persisting volatile lease state.
+fn new_generation() -> u128 {
+    u128::from_be_bytes(*crate::crypto::uuid::Uuid::new_v4().as_bytes())
+}
+
+fn valid_lease_suffix(suffix: &str) -> bool {
+    suffix.len() == 48 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Snapshot of a live volatile lease returned by lookup/ack/extend helpers.
 #[derive(Debug, Clone)]
 pub(crate) struct VolatileLeaseSnapshot {
@@ -164,6 +174,7 @@ struct QueueStripePool {
     has_delayed: AtomicBool,
     has_ordering_keys: AtomicBool,
     truncated: AtomicBool,
+    generation: u128,
     delivery_seq: AtomicU64,
     seed_lock: Mutex<()>,
 }
@@ -184,6 +195,7 @@ impl QueueStripePool {
             has_delayed: AtomicBool::new(false),
             has_ordering_keys: AtomicBool::new(false),
             truncated: AtomicBool::new(false),
+            generation: new_generation(),
             delivery_seq: AtomicU64::new(1),
             seed_lock: Mutex::new(()),
         }
@@ -196,7 +208,10 @@ impl QueueStripePool {
 
     fn mint_delivery_id(&self, stripe_idx: usize, message_id: MessageId) -> DeliveryId {
         let seq = self.delivery_seq.fetch_add(1, Ordering::Relaxed);
-        format!("{VOLATILE_PREFIX}{stripe_idx:x}_{message_id:x}_{seq:x}")
+        format!(
+            "{VOLATILE_PREFIX}{stripe_idx:x}_{message_id:x}_{:032x}{seq:016x}",
+            self.generation
+        )
     }
 
     fn clear(&self) {
@@ -259,6 +274,7 @@ impl FanoutGroupVolatileState {
 pub(crate) struct QueueVolatileRegistry {
     queues: RwLock<HashMap<String, Arc<QueueStripePool>>>,
     fanout_groups: RwLock<HashMap<(String, String), Arc<Mutex<FanoutGroupVolatileState>>>>,
+    fanout_generation: u128,
     fanout_delivery_seq: AtomicU64,
     stripe_count: usize,
     max_ready_per_queue: usize,
@@ -282,6 +298,7 @@ impl QueueVolatileRegistry {
         Self {
             queues: RwLock::new(HashMap::new()),
             fanout_groups: RwLock::new(HashMap::new()),
+            fanout_generation: new_generation(),
             fanout_delivery_seq: AtomicU64::new(1),
             stripe_count,
             max_ready_per_queue,
@@ -294,16 +311,11 @@ impl QueueVolatileRegistry {
             return false;
         };
         let mut parts = rest.split('_');
-        let ok = parts
+        parts
             .next()
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-            .is_some()
-            && parts
-                .next()
-                .and_then(|s| u64::from_str_radix(s, 16).ok())
-                .is_some()
-            && parts.next().is_none();
-        ok
+            .is_some_and(|s| u64::from_str_radix(s, 16).is_ok())
+            && parts.next().is_some_and(valid_lease_suffix)
+            && parts.next().is_none()
     }
 
     fn fanout_group_slot(&self, queue: &str, group: &str) -> Arc<Mutex<FanoutGroupVolatileState>> {
@@ -323,7 +335,10 @@ impl QueueVolatileRegistry {
 
     fn mint_fanout_delivery_id(&self, message_id: MessageId) -> DeliveryId {
         let seq = self.fanout_delivery_seq.fetch_add(1, Ordering::Relaxed);
-        format!("{VOLATILE_FANOUT_PREFIX}{message_id:x}_{seq:x}")
+        format!(
+            "{VOLATILE_FANOUT_PREFIX}{message_id:x}_{:032x}{seq:016x}",
+            self.fanout_generation
+        )
     }
 
     pub(crate) fn stripe_count(&self) -> usize {
@@ -337,8 +352,7 @@ impl QueueVolatileRegistry {
         let mut parts = rest.split('_');
         let stripe = usize::from_str_radix(parts.next()?, 16).ok()?;
         let msg_id = u64::from_str_radix(parts.next()?, 16).ok()?;
-        let _seq = u64::from_str_radix(parts.next()?, 16).ok()?;
-        if parts.next().is_some() {
+        if !valid_lease_suffix(parts.next()?) || parts.next().is_some() {
             return None;
         }
         Some((stripe, msg_id))
@@ -874,21 +888,19 @@ impl QueueVolatileRegistry {
             stripe.sync_head(&st);
             return None;
         }
-        let lease = st.leases.remove(&msg_id).expect("checked");
-        st.deadlines.remove(&(lease.lock_deadline_ns, msg_id));
+        // Terminal NACK only plans retirement. The durable publisher removes
+        // the lease after the source and destination commit together.
+        let lease = st.leases.get(&msg_id).expect("checked");
         let next_attempts = lease.attempts.saturating_add(1);
         if next_attempts >= max_attempts {
-            if let Some(pos) = st.id_to_pos.remove(&msg_id) {
-                st.ready.remove(&(pos, msg_id));
-            }
-            st.attempts.retain(|(_, m), _| *m != msg_id);
-            stripe.sync_head(&st);
             return Some(VolatileNackResult::Exhausted {
                 message_id: msg_id,
-                group: lease.group,
+                group: lease.group.clone(),
                 attempts: next_attempts,
             });
         }
+        let lease = st.leases.remove(&msg_id).expect("checked");
+        st.deadlines.remove(&(lease.lock_deadline_ns, msg_id));
         st.attempts
             .insert((lease.group.clone(), msg_id), next_attempts);
         if mark_delayed {
@@ -985,8 +997,12 @@ impl QueueVolatileRegistry {
                 consumer: consumer.to_string(),
                 delivered_at_ns: now_ns,
                 lock_deadline_ns,
-                // Fanout deliveries report attempt=1 matching durable Fanout semantics.
-                attempts: 1,
+                attempts: st
+                    .attempts
+                    .get(&message_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1),
             };
             st.deadlines.insert((lock_deadline_ns, message_id), ());
             st.by_delivery.insert(delivery_id, message_id);
@@ -1193,13 +1209,10 @@ impl QueueVolatileRegistry {
             let prior = st.attempts.get(&mid).copied().unwrap_or(0);
             let next_attempts = prior.saturating_add(1);
             if next_attempts >= max_attempts {
-                let lease = st.leases.remove(&mid).expect("checked");
-                st.deadlines.remove(&(lease.lock_deadline_ns, mid));
-                st.by_delivery.remove(&lease.delivery_id);
-                st.attempts.remove(&mid);
+                let lease = st.leases.get(&mid).expect("checked");
                 return Some(VolatileNackResult::Exhausted {
                     message_id: mid,
-                    group: lease.group,
+                    group: lease.group.clone(),
                     attempts: next_attempts,
                 });
             }
@@ -1395,6 +1408,9 @@ mod tests {
                 ..
             }
         ));
+
+        assert!(reg.resolve_delivery("q", &d11_v2, 603).is_some());
+        reg.commit_ack_by_keys("q", &[11]);
 
         // Validate & commit ACK for message 10.
         reg.validate_ack_by_keys("q", "workers", &[10], 605)

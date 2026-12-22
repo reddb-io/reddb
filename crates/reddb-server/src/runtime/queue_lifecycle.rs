@@ -392,25 +392,23 @@ impl<S: QueueStore> QueueLifecycle<S> {
         delivery_id: &str,
         retry_deadline: Option<Instant>,
     ) -> Result<RetirementOutcome> {
-        let bumped = self.store.bump_attempt(txn, delivery_id)?;
+        // A terminal delivery has no next attempt to persist. In particular
+        // a rejected DLQ publication must leave the original lease retryable.
+        let pending = self.store.read_pending_attempt(delivery_id)?;
         let max_attempts = self
             .store
-            .read_max_attempts(&bumped.queue, bumped.message_id);
-        let attempts = bumped.attempts;
+            .read_max_attempts(&pending.queue, pending.message_id);
+        let attempts = pending.attempts.saturating_add(1);
         let outcome: RetirementOutcome;
         if attempts >= max_attempts {
             match &self.config.dlq_target {
                 Some(target) => {
-                    let payload = self
-                        .store
-                        .read_pending_payload(delivery_id)
-                        .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
-                    let ordering_key = self
-                        .store
-                        .read_ordering_key(&bumped.queue, bumped.message_id);
-                    self.retire(txn, delivery_id)?;
-                    self.store
-                        .enqueue_dlq(txn, target, payload, ordering_key.as_deref())?;
+                    self.store.promote_dlq(
+                        txn,
+                        delivery_id,
+                        self.config.mode == QueueMode::Fanout,
+                        target,
+                    )?;
                     outcome = RetirementOutcome::MovedToDlq(target.clone());
                     self.record(outcome.clone());
                 }
@@ -421,6 +419,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
                 }
             }
         } else {
+            let bumped = self.store.bump_attempt(txn, delivery_id)?;
             if let Some(deadline) = retry_deadline {
                 self.store.mark_pending(
                     txn,
@@ -604,17 +603,12 @@ impl<S: QueueStore> QueueLifecycle<S> {
     fn retire_exhausted(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         match &self.config.dlq_target {
             Some(target) => {
-                let pending = self.store.read_pending_attempt(delivery_id)?;
-                let payload = self
-                    .store
-                    .read_pending_payload(delivery_id)
-                    .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
-                let ordering_key = self
-                    .store
-                    .read_ordering_key(&pending.queue, pending.message_id);
-                self.retire(txn, delivery_id)?;
-                self.store
-                    .enqueue_dlq(txn, target, payload, ordering_key.as_deref())?;
+                self.store.promote_dlq(
+                    txn,
+                    delivery_id,
+                    self.config.mode == QueueMode::Fanout,
+                    target,
+                )?;
                 self.record(RetirementOutcome::MovedToDlq(target.clone()));
             }
             None => {

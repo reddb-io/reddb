@@ -299,6 +299,15 @@ pub(crate) trait QueueStore {
     /// per-message override is set so the trait surface is total.
     fn read_max_attempts(&self, queue: &str, message_id: MessageId) -> u32;
 
+    /// Retire the source and publish the destination as one transition.
+    fn promote_dlq(
+        &self,
+        txn: &QueueTxn,
+        delivery_id: &str,
+        fanout: bool,
+        dlq_target: &str,
+    ) -> Result<()>;
+
     /// Move `original` onto the DLQ at `dlq_target`.
     fn enqueue_dlq(
         &self,
@@ -789,6 +798,26 @@ impl QueueStore for InMemoryQueueStore {
             .get(&(queue.to_string(), message_id))
             .copied()
             .unwrap_or(DEFAULT_READ_MAX_ATTEMPTS)
+    }
+
+    fn promote_dlq(
+        &self,
+        txn: &QueueTxn,
+        delivery_id: &str,
+        fanout: bool,
+        target: &str,
+    ) -> Result<()> {
+        let pending = self.read_pending_attempt(delivery_id)?;
+        let payload = self
+            .read_pending_payload(delivery_id)
+            .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
+        let key = self.read_ordering_key(&pending.queue, pending.message_id);
+        if fanout {
+            self.retire_for_group(txn, delivery_id)?;
+        } else {
+            self.ack_pending(txn, delivery_id)?;
+        }
+        self.enqueue_dlq(txn, target, payload, key.as_deref())
     }
 
     fn enqueue_dlq(

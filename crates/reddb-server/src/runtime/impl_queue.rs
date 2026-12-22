@@ -395,6 +395,13 @@ pub(super) struct QueueRuntimeConfig {
     pub(super) lease_durability: reddb_rql::ast::QueueLeaseDurability,
 }
 
+pub(super) struct PreparedQueuePush<'a> {
+    pub(super) entity: UnifiedEntity,
+    pub(super) position: u64,
+    pub(super) guard: Option<super::queue_hot_index::PushPositionGuard>,
+    pub(super) admission: super::memory_admission::MemoryReservation<'a>,
+}
+
 #[derive(Debug, Clone)]
 struct QueueGroupEntry {
     entity_id: EntityId,
@@ -1460,7 +1467,7 @@ impl RedDBRuntime {
             && super::vcs_queue::runtime(store).is_none()
     }
 
-    fn invalidate_queue_result_cache(&self, queue: &str) {
+    pub(super) fn invalidate_queue_result_cache(&self, queue: &str) {
         self.invalidate_result_cache_for_table(queue);
         self.invalidate_result_cache_for_table(QUEUE_META_COLLECTION);
     }
@@ -1555,6 +1562,69 @@ impl RedDBRuntime {
                 Ok(fanout_group)
             }
         }
+    }
+
+    /// Share target policy, position reservation and admission between PUSH
+    /// and dead-letter promotion. Hold both reservations through publication.
+    pub(super) fn prepare_queue_push(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        config: &QueueRuntimeConfig,
+        side: QueueSide,
+        value: Value,
+        priority: Option<i32>,
+    ) -> RedDBResult<PreparedQueuePush<'_>> {
+        if let Some(max_size) = config.max_size {
+            let full = match super::queue_storage_index::capacity_reached(self, queue, max_size)? {
+                Some(full) => full,
+                None => queue_capacity_reached_by_scan(self, store, queue, max_size)?,
+            };
+            if full {
+                return Err(RedDBError::Query(format!(
+                    "queue '{}' is full (max_size={max_size})",
+                    queue
+                )));
+            }
+        }
+
+        let (positions, push_guard) = self.reserve_queue_positions(store, queue, side, 1)?;
+        let position = positions[0];
+        let mut entity = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::QueueMessage {
+                queue: queue.to_string(),
+                position,
+            },
+            EntityData::QueueMessage(Box::new(QueueMessageData {
+                payload: value,
+                priority,
+                enqueued_at_ns: now_ns(),
+                attempts: 0,
+                max_attempts: config.max_attempts,
+                acked: false,
+            })),
+        );
+        // Phase 1.1 MVCC universal: stamp xmin so other
+        // connections don't see this message until COMMIT.
+        if let Some(xid) = self.current_xid() {
+            entity.set_xmin(xid);
+        }
+        super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
+        // As for event inserts, reserve resident/WAL payload overlap
+        // before publishing either the message or its metadata.
+        let bytes = crate::storage::unified::memory_size::entity_bytes(&entity) as u64;
+        let admission = self.admit_non_evictable_growth(
+            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            "queue push",
+            bytes.saturating_mul(3),
+        )?;
+        Ok(PreparedQueuePush {
+            entity,
+            position,
+            guard: push_guard,
+            admission,
+        })
     }
 
     fn reserve_queue_positions(
@@ -1713,54 +1783,18 @@ impl RedDBRuntime {
                         });
                     }
                 }
-                if let Some(max_size) = config.max_size {
-                    let full = match super::queue_storage_index::capacity_reached(
-                        self, queue, max_size,
-                    )? {
-                        Some(full) => full,
-                        None => {
-                            queue_capacity_reached_by_scan(self, store.as_ref(), queue, max_size)?
-                        }
-                    };
-                    if full {
-                        return Err(RedDBError::Query(format!(
-                            "queue '{}' is full (max_size={max_size})",
-                            queue
-                        )));
-                    }
-                }
-
-                let (positions, push_guard) =
-                    self.reserve_queue_positions(store.as_ref(), queue, *side, 1)?;
-                let position = positions[0];
-                let mut entity = UnifiedEntity::new(
-                    EntityId::new(0),
-                    EntityKind::QueueMessage {
-                        queue: queue.clone(),
-                        position,
-                    },
-                    EntityData::QueueMessage(Box::new(QueueMessageData {
-                        payload: value.clone(),
-                        priority: if config.priority { *priority } else { None },
-                        enqueued_at_ns: now_ns(),
-                        attempts: 0,
-                        max_attempts: config.max_attempts,
-                        acked: false,
-                    })),
-                );
-                // Phase 1.1 MVCC universal: stamp xmin so other
-                // connections don't see this message until COMMIT.
-                if let Some(xid) = self.current_xid() {
-                    entity.set_xmin(xid);
-                }
-                super::vcs_queue::stamp_entity(store.as_ref(), queue, &mut entity)?;
-                // As for event inserts, reserve resident/WAL payload overlap
-                // before publishing either the message or its metadata.
-                let bytes = crate::storage::unified::memory_size::entity_bytes(&entity) as u64;
-                let _admission = self.admit_non_evictable_growth(
-                    crate::storage::memory_pools::MemoryPool::SegmentArena,
-                    "queue push",
-                    bytes.saturating_mul(3),
+                let PreparedQueuePush {
+                    mut entity,
+                    position,
+                    guard: push_guard,
+                    admission: _admission,
+                } = self.prepare_queue_push(
+                    store.as_ref(),
+                    queue,
+                    &config,
+                    *side,
+                    value.clone(),
+                    *priority,
                 )?;
                 let id = if self.current_xid().is_none()
                     && !UnifiedStore::deferred_store_wal_capture_active()
@@ -2688,16 +2722,40 @@ impl RedDBRuntime {
                     ));
                 }
                 self.cached_require_queue_group(store.as_ref(), queue, group)?;
+                let volatile = config.lease_durability
+                    == reddb_rql::ast::QueueLeaseDurability::Volatile
+                    && self.queue_hot_eligible(store.as_ref(), queue);
                 let mut parsed_ids = Vec::with_capacity(message_ids.len());
                 for message_id in message_ids {
-                    let (_, message) =
-                        resolve_ack_nack_handle(store.as_ref(), queue, group, message_id, None)?;
-                    parsed_ids.push(message.raw());
+                    // Resolve every opaque handle before acknowledging any member.
+                    // Keep legacy numeric message IDs as a separate input form.
+                    if volatile && message_id.starts_with('v') {
+                        let leases = self.queue_hot_index().volatile();
+                        let lease = if fanout {
+                            leases.fanout_resolve_delivery(queue, message_id, now_ns())
+                        } else {
+                            leases.resolve_delivery(queue, message_id, now_ns())
+                        };
+                        let lease =
+                            lease.filter(|lease| lease.group == *group).ok_or_else(|| {
+                                RedDBError::NotFound(
+                                    "no matching live delivery for batch ACK".to_string(),
+                                )
+                            })?;
+                        parsed_ids.push(lease.message_id);
+                    } else {
+                        let (_, message) = resolve_ack_nack_handle(
+                            store.as_ref(),
+                            queue,
+                            group,
+                            message_id,
+                            None,
+                        )?;
+                        parsed_ids.push(message.raw());
+                    }
                 }
                 let ps = PrimaryQueueStore::new(self.clone());
-                if config.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
-                    && self.queue_hot_eligible(store.as_ref(), queue)
-                {
+                if volatile {
                     if fanout {
                         ps.ack_volatile_fanout_batch(queue, group, &parsed_ids)
                             .map_err(map_qse)?;
@@ -2879,47 +2937,10 @@ impl RedDBRuntime {
                                                 group,
                                                 attempts,
                                             } => {
-                                                let payload = ps.read_message(queue, message_id);
-                                                let ordering_key =
-                                                    ps.read_ordering_key(queue, message_id);
-                                                let txn = ps.new_txn();
-                                                store
-                                                    .publish_rows(
-                                                        crate::storage::unified::store::RowPublication {
-                                                            versioned_update: None,
-                                                            replacements: Vec::new(),
-                                                            inserts: Vec::new(),
-                                                            deletes: vec![(
-                                                                queue.clone(),
-                                                                EntityId::new(message_id),
-                                                            )],
-                                                        },
-                                                    )
-                                                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
-                                                let _ = self.cdc_emit(
-                                                    crate::replication::cdc::ChangeOperation::Delete,
-                                                    queue,
-                                                    message_id,
-                                                    "queue_message",
-                                                );
-                                                forget_queue_message_lock(
-                                                    self,
-                                                    queue,
-                                                    EntityId::new(message_id),
-                                                );
-                                                let outcome = match (&config.dlq, payload) {
-                                                    (Some(dlq), Some(val)) => {
-                                                        ps.enqueue_dlq(
-                                                            &txn,
-                                                            dlq,
-                                                            val,
-                                                            ordering_key.as_deref(),
-                                                        )
-                                                        .map_err(map_qse)?;
-                                                        RetirementOutcome::MovedToDlq(dlq.clone())
-                                                    }
-                                                    _ => RetirementOutcome::Dropped,
-                                                };
+                                                ps.retire_exhausted(queue, &group, message_id, did, true,
+                                                    false, config.dlq.as_deref()).map_err(map_qse)?;
+                                                let outcome = config.dlq.clone().map_or(
+                                                    RetirementOutcome::Dropped, RetirementOutcome::MovedToDlq);
                                                 (outcome, attempts, group, message_id)
                                             }
                                         };
@@ -3013,27 +3034,10 @@ impl RedDBRuntime {
                                                 group,
                                                 attempts,
                                             } => {
-                                                let payload = ps.read_message(queue, message_id);
-                                                let ordering_key =
-                                                    ps.read_ordering_key(queue, message_id);
-                                                let txn = ps.new_txn();
-                                                ps.retire_volatile_fanout_exhausted(
-                                                    queue, &group, message_id,
-                                                )
-                                                .map_err(map_qse)?;
-                                                let outcome = match (&config.dlq, payload) {
-                                                    (Some(dlq), Some(val)) => {
-                                                        ps.enqueue_dlq(
-                                                            &txn,
-                                                            dlq,
-                                                            val,
-                                                            ordering_key.as_deref(),
-                                                        )
-                                                        .map_err(map_qse)?;
-                                                        RetirementOutcome::MovedToDlq(dlq.clone())
-                                                    }
-                                                    _ => RetirementOutcome::Dropped,
-                                                };
+                                                ps.retire_exhausted(queue, &group, message_id, did, true,
+                                                    true, config.dlq.as_deref()).map_err(map_qse)?;
+                                                let outcome = config.dlq.clone().map_or(
+                                                    RetirementOutcome::Dropped, RetirementOutcome::MovedToDlq);
                                                 (outcome, attempts, group, message_id)
                                             }
                                         };
