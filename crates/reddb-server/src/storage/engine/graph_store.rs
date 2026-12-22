@@ -107,10 +107,8 @@ pub const EDGE_HEADER_SIZE: usize = reddb_file::GRAPH_EDGE_HEADER_SIZE;
 pub struct StoredNode {
     pub id: String,
     pub label: String,
-    /// Canonical category label string (e.g. `"host"`, `"order"`). Resolved
-    /// from [`label_id`] at decode time via the legacy seed mapping.
-    /// Caller-visible string; the registry-stored [`label_id`] is the
-    /// source-of-truth identifier.
+    /// Category resolved from the graph's node registry. A standalone
+    /// record has only the legacy names and numeric placeholders available.
     pub node_type: String,
     /// Authoritative label identifier resolved through [`LabelRegistry`].
     pub label_id: LabelId,
@@ -133,22 +131,28 @@ impl StoredNode {
         reddb_file::encode_graph_node_record_v2(&self.as_file_record())
     }
 
-    /// Decode node from bytes (v2 format). For v1 records use [`decode_v1`].
+    /// Decode a standalone v2 record without its graph's label registry.
     pub fn decode(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
+        Self::decode_with_registry(data, page_id, slot, None)
+    }
+
+    fn decode_with_registry(
+        data: &[u8],
+        page_id: u32,
+        slot: u16,
+        registry: Option<&LabelRegistry>,
+    ) -> Option<Self> {
         let record = reddb_file::decode_graph_node_record_v2(data)?;
         let label_id = LabelId::new(record.label_id);
-        // Derive legacy node_type from label_id for back-compat with callers
-        // that still read the field. PR3 removes this field entirely.
-        let node_type = label_id_to_node_label(label_id);
+        let node_type = registry
+            .and_then(|labels| labels.label_of(Namespace::Node, label_id))
+            .unwrap_or_else(|| label_id_to_node_label(label_id));
         Some(Self::from_file_record(
             record, page_id, slot, node_type, label_id,
         ))
     }
 
-    /// Decode a v1 (legacy) node record. The caller must supply a
-    /// [`LabelRegistry`] seeded via [`LabelRegistry::with_legacy_seed`] so
-    /// the legacy `node_type` discriminant maps to the correct reserved
-    /// [`LabelId`].
+    /// Decode a v1 record using the fixed legacy category discriminants.
     pub fn decode_v1(data: &[u8], page_id: u32, slot: u16) -> Option<Self> {
         let record = reddb_file::decode_graph_node_record_v1(data)?;
         // V1 records carry the legacy enum discriminant; reject any byte
@@ -636,9 +640,12 @@ impl<'a> Iterator for NodeIterator<'a> {
 
             if let Ok((_, value)) = page.read_cell(self.cell_idx) {
                 self.cell_idx += 1;
-                if let Some(node) =
-                    StoredNode::decode(&value, self.page_idx as u32, (self.cell_idx - 1) as u16)
-                {
+                if let Some(node) = StoredNode::decode_with_registry(
+                    &value,
+                    self.page_idx as u32,
+                    (self.cell_idx - 1) as u16,
+                    Some(&self.store.registry),
+                ) {
                     return Some(node);
                 }
             } else {
@@ -902,6 +909,155 @@ mod tests {
         let fetched = store.get_node("h1").unwrap();
         assert_eq!(fetched.label_id, id);
         assert_eq!(fetched.node_type, "host");
+    }
+
+    #[test]
+    fn b177_match_filters_custom_node_types_live_and_after_cold_reopen() {
+        use crate::{RedDBOptions, RedDBRuntime};
+        use reddb_types::Value;
+
+        let dir = tempfile::tempdir().expect("fixture");
+        let path = dir.path().join("custom.rdb");
+        let open = || {
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .expect("open graph");
+            runtime
+                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            runtime
+        };
+        let check = |rt: &RedDBRuntime| {
+            let result = rt
+                .execute_query(
+                    "MATCH (n)-[:calls]->(m) WHERE n.type = 'person' \
+                     RETURN n.label AS who, n.type AS kind, m.node_type AS peer",
+                )
+                .expect("match by category")
+                .result;
+            assert_eq!(result.len(), 1, "expected only the person as source");
+            let row = &result.records[0];
+            assert_eq!(row.get("who"), Some(&Value::text("alice")));
+            assert_eq!(row.get("kind"), Some(&Value::text("person")));
+            assert_eq!(row.get("peer"), Some(&Value::text("team")));
+        };
+        let rt = open();
+        for sql in [
+            "CREATE GRAPH links",
+            "INSERT INTO links NODE (label,node_type) VALUES ('alice','person')",
+            "INSERT INTO links NODE (label,node_type) VALUES ('support','team')",
+            "INSERT INTO links EDGE (label,from,to) VALUES ('calls','alice','support')",
+            "INSERT INTO links EDGE (label,from,to) VALUES ('calls','support','alice')",
+        ] {
+            rt.execute_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        check(&rt);
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        check(&open());
+    }
+
+    #[test]
+    fn b177_custom_categories_follow_each_graph_registry_on_all_reads() {
+        // Separate graphs can assign the same ID to different names. An
+        // unseeded v2 registry may even use IDs from the legacy range.
+        for (store, category, expected_id) in [
+            (GraphStore::new(), "person", FIRST_USER_LABEL_ID),
+            (GraphStore::new(), "Customer_Équipe", FIRST_USER_LABEL_ID),
+            (
+                GraphStore::with_registry(Arc::new(LabelRegistry::empty())),
+                "building",
+                1,
+            ),
+        ] {
+            let id = store.intern_node_label(category).expect("intern category");
+            assert_eq!(id.as_u32(), expected_id);
+            store
+                .add_node_with_label("a", "Alice", category)
+                .expect("node");
+            let check = |graph: &GraphStore| {
+                let by_id = graph.get_node("a").expect("point read");
+                assert_eq!(by_id.label_id, id);
+                assert_eq!(by_id.label, "Alice");
+                assert_eq!(by_id.node_type, category);
+                assert_eq!(graph.iter_nodes().next().expect("scan").node_type, category);
+                assert_eq!(graph.nodes_with_category(category)[0].node_type, category);
+                assert_eq!(graph.nodes_by_label("Alice")[0].node_type, category);
+                assert_eq!(graph.stats().nodes_by_label.get(category), Some(&1));
+            };
+            check(&store);
+            check(&GraphStore::deserialize(&store.serialize()).expect("restore registry"));
+        }
+    }
+
+    #[test]
+    fn b177_unresolved_and_edge_ids_keep_placeholders_on_reopen() {
+        let store = GraphStore::new();
+        store
+            .add_node_with_label("a", "Alice", "person")
+            .expect("node");
+        let mut frame =
+            reddb_file::decode_graph_store_frame(&store.serialize(), PAGE_SIZE).expect("v2 frame");
+        // Simulate a record whose ID is absent from the catalog or belongs
+        // to an edge. Neither may be interpreted as a known node category.
+        let registry = LabelRegistry::with_legacy_seed();
+        for edge in [false, true] {
+            if edge {
+                let id = registry.intern(Namespace::Edge, "calls").expect("edge");
+                assert_eq!(id.as_u32(), FIRST_USER_LABEL_ID);
+            }
+            frame.registry_bytes = Some(registry.encode().expect("registry"));
+            let bytes = reddb_file::encode_graph_store_frame(&frame).expect("frame");
+            let restored = GraphStore::deserialize(&bytes).expect("reopen");
+            let expected = format!("label_{FIRST_USER_LABEL_ID}");
+            let node = restored.get_node("a").expect("point read");
+            assert_eq!(node.node_type, expected);
+            assert_eq!(
+                restored.iter_nodes().next().expect("scan").node_type,
+                expected
+            );
+            assert_eq!(
+                StoredNode::decode(&node.encode(), 0, 0)
+                    .expect("raw record")
+                    .node_type,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn b177_reserved_node_categories_keep_legacy_names() {
+        let store = GraphStore::new();
+        let names = [
+            "host",
+            "service",
+            "credential",
+            "vulnerability",
+            "endpoint",
+            "technology",
+            "user",
+            "domain",
+            "certificate",
+        ];
+        for name in names {
+            store
+                .add_node_with_label(name, "display", name)
+                .expect("reserved node");
+        }
+        let restored = GraphStore::deserialize(&store.serialize()).expect("reopen");
+        for (disc, name) in (0u8..).zip(names) {
+            let node = restored.get_node(name).expect("reserved category");
+            assert_eq!(node.label_id, LabelRegistry::legacy_node_label_id(disc));
+            assert_eq!(node.node_type, name);
+            assert_eq!(
+                StoredNode::decode(&node.encode(), 0, 0)
+                    .expect("raw record")
+                    .node_type,
+                name
+            );
+        }
     }
 
     #[test]
