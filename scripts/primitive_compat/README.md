@@ -66,9 +66,10 @@ For storage compatibility, `primitive_wire_compat` opens copies of a 1.46.0 data
 Run the same checks as CI with Python 3.10+ and the pinned Rust toolchain.
 
 ```sh
-rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
+pinned=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' rust-toolchain.toml)
+rustup toolchain install "$pinned" --profile minimal --component llvm-tools-preview
 python -B scripts/primitive_compat/test_coverage.py
-rustup run 1.95.0 python scripts/primitive_compat/check_coverage.py
+rustup run "$pinned" python scripts/primitive_compat/check_coverage.py
 ```
 
 Each file must reach **98% lines, 98% LLVM regions and 100% functions**. This includes the four replacement modules and both JSON modules. A missing file or empty counter fails. Regions record executable spans and do not prove every branch combination. Add new replacement sources to SOURCES and the workflow path filter.

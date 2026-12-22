@@ -12,7 +12,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+    - uses: ./.github/actions/setup-rust
     - uses: ./.github/actions/install-protoc
       with:
         version: '28.3'
