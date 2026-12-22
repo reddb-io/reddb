@@ -4195,6 +4195,12 @@ mod tests {
 
     #[test]
     fn metrics_route_dispatches_from_catalog() {
+        // Exercise the route without the operator token set by other tests.
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let server = RedDBServer::new(runtime);
 
@@ -4861,6 +4867,12 @@ mod tests {
 
     #[test]
     fn iam_policy_delete_honors_policy_deny() {
+        // Exercise the route without the operator token set by other tests.
+        let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _token = SecurityEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = SecurityEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
         let (server, auth) = auth_server(true);
         let customer_token = issue_token(&auth, None, "customer-admin", crate::auth::Role::Admin);
         attach_policy_json(
