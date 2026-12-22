@@ -4756,11 +4756,10 @@ mod b187_tests {
                 let Ok(seen) = run(&runtime, None, "root", "SELECT * FROM b187_race") else {
                     continue;
                 };
-                assert!(
-                    !(seen.contains("BYacme") && seen.contains("MARKVICTIM"))
-                        && !(seen.contains("BYvictim") && seen.contains("MARKACME")),
-                    "{seen}"
-                );
+                for (owner, hidden) in [("BYacme", "MARKVICTIM"), ("BYvictim", "MARKACME")] {
+                    let mixed = seen.contains(owner) && seen.contains(hidden);
+                    assert!(!mixed, "{seen}");
+                }
             }
             assert!(refreshed > 0, "no refresh ran");
         });

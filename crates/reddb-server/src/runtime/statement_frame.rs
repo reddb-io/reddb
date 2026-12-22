@@ -2339,8 +2339,8 @@ mod tests {
         }
         assert!(!read("windowed").1);
 
-        let wait = u64::try_from(expires.saturating_sub(crate::utils::now_unix_millis()));
-        std::thread::sleep(std::time::Duration::from_millis(wait.unwrap() + 20));
+        let wait = expires.saturating_sub(crate::utils::now_unix_millis());
+        std::thread::sleep(std::time::Duration::from_millis(wait + 20));
         assert!(read("expiring").0.is_err(), "the permission has expired");
         assert!(read("future_deny").0.is_err(), "the denial has started");
         assert_eq!(read("plain").0.expect("plain"), 1);

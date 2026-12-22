@@ -1833,6 +1833,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b172_http_policies_use_the_socket_address() {
+        use crate::server::header_escape_guard::HeaderEscapeGuard;
         let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
             enabled: true,
             require_auth: true,
@@ -1875,14 +1876,16 @@ mod tests {
                 (None, "127.0.0.1", false),
                 (Some("127.0.0.1"), "127.0.0.2", true),
             ] {
+                let bearer = HeaderEscapeGuard::header_value(&format!("Bearer {token}"));
+                let forwarded = HeaderEscapeGuard::header_value(&format!("for={forged}"));
                 let mut request = axum::http::Request::builder()
                     .method("POST")
                     .uri("/query")
                     .header(http::header::CONTENT_TYPE, "application/json")
                     .header(http::header::ACCEPT, accept)
-                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(http::header::AUTHORIZATION, bearer.expect("bearer"))
                     .header("x-forwarded-for", forged)
-                    .header("forwarded", format!("for={forged}"))
+                    .header("forwarded", forwarded.expect("forwarded"))
                     .body(Body::from(r#"{"query":"SELECT note FROM b172"}"#))
                     .expect("request");
                 if let Some(peer) = peer {
