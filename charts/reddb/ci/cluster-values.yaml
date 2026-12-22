@@ -5,3 +5,7 @@ cluster:
 
 storage:
   preset: cluster
+
+# Cluster members do not support auth yet (ADR 0058).
+auth:
+  enabled: false

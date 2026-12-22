@@ -72,6 +72,11 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           args:
             {{- include "reddb.serverArgs" . | nindent 12 }}
+            {{- if eq .Values.mode "primary-replica" }}
+            # Releases up to 1.62.22 ignore REDDB_NODE_ROLE without this flag.
+            - --role
+            - primary
+            {{- end }}
           env:
             {{- include "reddb.commonEnv" . | nindent 12 }}
             {{- include "reddb.bootstrapEnv" . | nindent 12 }}

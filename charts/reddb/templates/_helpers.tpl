@@ -209,6 +209,45 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/*
+"true" when something may supply the vault key. extraEnvFrom counts because its
+contents are unknown at render time; the pod still fails closed without a key.
+*/}}
+{{- define "reddb.vaultKeyConfigured" -}}
+{{- $found := or (dig "vaultPassphrase" "existingSecret" "" .Values.auth) (include "reddb.vaultCertConfigured" .) .Values.config.extraEnvFrom -}}
+{{- range .Values.config.extraEnv -}}
+{{- if regexMatch "^REDDB_(VAULT_PASSPHRASE|BOOTSTRAP_CERT_OUT|CERTIFICATE)" .name -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- range .Values.config.extraArgs -}}
+{{- if hasPrefix "--bootstrap-cert-out" (toString .) -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "reddb.vaultPassphraseEnv" -}}
+{{- if and .Values.auth.enabled (dig "vaultPassphrase" "existingSecret" "" .Values.auth) }}
+- name: REDDB_VAULT_PASSPHRASE
+  valueFrom:
+    secretKeyRef:
+      name: {{ dig "vaultPassphrase" "existingSecret" "" .Values.auth }}
+      key: {{ dig "vaultPassphrase" "existingSecretKey" "vault-passphrase" .Values.auth }}
+{{- end }}
+{{- end -}}
+
+{{- define "reddb.replicationSecretName" -}}
+{{- if dig "credentials" "existingSecret" "" .Values.replication -}}
+{{- .Values.replication.credentials.existingSecret -}}
+{{- else -}}
+{{- printf "%s-replication" (include "reddb.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "reddb.configFileEnabled" -}}
 {{- if .Values.config.file.enabled -}}
 true
@@ -234,7 +273,7 @@ Validate the deployment mode and fail-closed security contracts.
 {{- fail "config.file.enabled=true requires config.file.existingConfigMap or non-empty config.file.inline" -}}
 {{- end -}}
 {{- if and (eq .Values.mode "cluster") .Values.auth.enabled -}}
-{{- fail "auth.enabled chart-managed bootstrap is not supported in mode=cluster: a symmetric member cannot prove it is the reserved global system range owner (ADR 0058), so the runtime fails closed on a cluster-shaped credentialled boot. This gate keeps the chart fail-closed in lockstep with the runtime until the reserved-range owner path lands (PRD #1227). Run a no-auth/dev cluster, or bootstrap auth on a non-cluster topology. See charts/reddb/README.md (Cluster) and docs/deployment/first-boot.md (Cluster Bootstrap Authority)." -}}
+{{- fail "mode=cluster needs auth.enabled=false. auth.enabled chart-managed bootstrap is not supported in mode=cluster: a symmetric member cannot prove it is the reserved global system range owner (ADR 0058), so the runtime fails closed on a cluster-shaped credentialled boot. This gate keeps the chart fail-closed in lockstep with the runtime until the reserved-range owner path lands (PRD #1227). Run a no-auth/dev cluster, or bootstrap auth on a non-cluster topology. See charts/reddb/README.md (Cluster) and docs/deployment/first-boot.md (Cluster Bootstrap Authority)." -}}
 {{- end -}}
 {{- $hasSupervisorSecret := or .Values.supervisor.sharedSecret.existingSecret .Values.supervisor.sharedSecret.value .Values.supervisor.sharedSecret.autoGenerate -}}
 {{- if and (eq .Values.mode "cluster") .Values.supervisor.sharedSecret.required (not $hasSupervisorSecret) -}}
@@ -242,6 +281,9 @@ Validate the deployment mode and fail-closed security contracts.
 {{- end -}}
 {{- if and (eq .Values.mode "primary-replica") .Values.auth.enabled (not $hasSupervisorSecret) -}}
 {{- fail "mode=primary-replica with auth.enabled=true requires REDDB_SUPERVISOR_SHARED_SECRET: set supervisor.sharedSecret.existingSecret, supervisor.sharedSecret.value, or supervisor.sharedSecret.autoGenerate=true" -}}
+{{- end -}}
+{{- if and .Values.auth.enabled (not (include "reddb.vaultKeyConfigured" .)) -}}
+{{- fail "auth.enabled=true (the default) needs a key for the vault that stores the credentials: set auth.vaultPassphrase.existingSecret, or pass REDDB_VAULT_PASSPHRASE or REDDB_BOOTSTRAP_CERT_OUT through config.extraEnv. Set auth.enabled=false only if anonymous full access is acceptable. See charts/reddb/README.md (Quick Start)." -}}
 {{- end -}}
 {{- if .Values.router.enabled -}}
 {{- if ne .Values.mode "cluster" -}}
@@ -464,6 +506,14 @@ operational-directory
 - name: RED_PRIMARY_COMMIT_POLICY
   value: {{ . | quote }}
 {{- end }}
+{{- if eq (toString .Values.replication.commitPolicy) "quorum" }}
+# The quorum policy rejects writes without these. The minimum is a majority of
+# all nodes, counting the primary.
+- name: RED_REPLICATION_QUORUM_MODE
+  value: "sync"
+- name: RED_REPLICATION_QUORUM_MIN_REPLICAS
+  value: {{ max 1 (div (add1 (int .Values.replica.replicaCount)) 2) | quote }}
+{{- end }}
 {{- with .Values.replication.commitAckN }}
 - name: RED_PRIMARY_COMMIT_ACK_N
   value: {{ . | quote }}
@@ -604,7 +654,7 @@ Common environment variables for all RedDB pods.
 - name: REDDB_DATA_PATH
   value: /data/data.rdb
 - name: REDDB_VAULT
-  value: {{ .Values.config.vault | quote }}
+  value: {{ or .Values.config.vault .Values.auth.enabled | quote }}
 - name: POD_NAME
   valueFrom:
     fieldRef:
@@ -634,6 +684,7 @@ Common environment variables for all RedDB pods.
 {{- end }}
 {{- end }}
 {{- include "reddb.anonymousEnv" . }}
+{{- include "reddb.vaultPassphraseEnv" . }}
 {{- with .Values.config.extraEnv }}
 {{ toYaml . }}
 {{- end }}

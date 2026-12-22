@@ -89,6 +89,9 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           args:
             {{- include "reddb.serverArgs" . | nindent 12 }}
+            # Releases up to 1.62.22 ignore REDDB_NODE_ROLE without this flag.
+            - --role
+            - replica
           env:
             {{- include "reddb.commonEnv" . | nindent 12 }}
             {{- if .Values.auth.enabled }}
@@ -96,6 +99,11 @@ spec:
             # which needs credentials, and keep its required auth.
             - name: REDDB_BOOTSTRAP_PRESET
               value: ""
+            # Each replica authenticates to the primary as a user named after its pod.
+            - name: REDDB_REPLICATION_USERNAME
+              value: "$(POD_NAME)"
+            - name: REDDB_REPLICATION_API_KEY_FILE
+              value: "/run/secrets/reddb-replication/$(POD_NAME)"
             {{- end }}
             {{- include "reddb.supervisorSecretEnv" . | nindent 12 }}
             - name: REDDB_WIRE_BIND_ADDR
@@ -172,6 +180,11 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.auth.enabled }}
+            - name: replication-credentials
+              mountPath: /run/secrets/reddb-replication
+              readOnly: true
+            {{- end }}
             {{- if .Values.grpc.tls.enabled }}
             - name: grpc-tls
               mountPath: {{ .Values.grpc.tls.mountPath }}
@@ -199,6 +212,12 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if .Values.auth.enabled }}
+        - name: replication-credentials
+          secret:
+            secretName: {{ include "reddb.replicationSecretName" . }}
+            defaultMode: 0o440
+        {{- end }}
         {{- if not .Values.replica.persistence.enabled }}
         - name: data
           emptyDir: {}

@@ -34,6 +34,9 @@ CONTAINER_PORTS = (5000, 5050, 55055)
 CLUSTER = ["-f", str(CHART / "ci" / "cluster-values.yaml")]
 CREDENTIALS = {"REDDB_USERNAME": "admin", "REDDB_PASSWORD": "boot-test-password",
                "REDDB_VAULT_PASSPHRASE": "boot-test-passphrase"}
+# Secrets that operators create. The chart only refers to them.
+OPERATOR_SECRETS = {"reddb-vault": {"vault-passphrase": CREDENTIALS["REDDB_VAULT_PASSPHRASE"]}}
+API_KEY_DIR = "/run/secrets/reddb-replication/"
 
 
 def image_env():
@@ -63,7 +66,7 @@ def extra_env(values):
 
 def container_env(docs, container, pod):
     """Image ENV, then container env in order. Later duplicates win, as in a pod."""
-    secrets = {}
+    secrets = dict(OPERATOR_SECRETS)
     for doc in docs:
         if doc["kind"] == "Secret":
             data = {k: base64.b64decode(v).decode() for k, v in (doc.get("data") or {}).items()}
@@ -88,7 +91,9 @@ class Release:
 
     def __init__(self, stack, root, *args):
         self.stack, self.root, self.docs = stack, root, render(*args)
-        self.pods, self.ports = {}, {}
+        self.pods, self.ports, self.processes = {}, {}, {}
+        self.keys = root / "replication-keys"
+        self.keys.mkdir()
         for doc in self.docs:
             if doc["kind"] in ("StatefulSet", "Deployment"):
                 container = doc["spec"]["template"]["spec"]["containers"][0]
@@ -107,6 +112,8 @@ class Release:
                        lambda m: f"127.0.0.1:{self.ports[m[1]][int(m[2])]}", value)
         value = re.sub(r"0\.0\.0\.0:(\d+)",
                        lambda m: f"127.0.0.1:{self.ports[pod][int(m[1])]}", value)
+        if value.startswith(API_KEY_DIR):
+            return (self.keys / value.removeprefix(API_KEY_DIR)).as_posix()
         return re.sub(r"^/data\b", lambda _: (self.root / pod).as_posix(), value)
 
     def start(self, pod):
@@ -120,17 +127,26 @@ class Release:
             [BINARY, *(self.localize(str(a), pod) for a in container["args"])],
             cwd=self.root / pod, env=env, stdout=log, stderr=subprocess.STDOUT)
         self.stack.callback(lambda: (process.kill(), process.wait(timeout=15)))
+        self.processes[pod] = process
         return process
+
+    def restart(self, pod):
+        self.processes[pod].kill()
+        self.processes[pod].wait(timeout=15)
+        self.wait_ready(pod, self.start(pod))
 
     def log(self, pod):
         return (self.root / f"{pod}.log").read_text(encoding="utf-8", errors="replace")
 
-    def request(self, pod, path, sql=None):
+    def request(self, pod, path, payload=None, token=None):
+        """GET, or POST `payload`: a SQL string or a JSON body."""
         connection = http.client.HTTPConnection("127.0.0.1", self.ports[pod][5000], timeout=15)
         try:
-            body = json.dumps({"query": sql}) if sql else None
-            connection.request("POST" if sql else "GET", path, body,
-                               {"Content-Type": "application/json"})
+            body = {"query": payload} if isinstance(payload, str) else payload
+            headers = {"Content-Type": "application/json"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            connection.request("POST" if body else "GET", path, body and json.dumps(body), headers)
             response = connection.getresponse()
             return response.status, response.read().decode("utf-8", "replace")
         finally:
@@ -150,8 +166,15 @@ class Release:
             time.sleep(0.1)
         raise AssertionError(f"{pod} not ready ({last}):\n{self.log(pod)[-2000:]}")
 
-    def query(self, pod, sql):
-        status, body = self.request(pod, "/query", sql)
+    def login(self, pod):
+        secret = next(d["stringData"] for d in self.docs
+                      if d["kind"] == "Secret" and "password" in d["stringData"])
+        status, body = self.request(pod, "/auth/login", {k: secret[k] for k in ("username", "password")})
+        assert status == 200, f"{pod}: login: {status} {body[:300]}"
+        return json.loads(body)["token"]
+
+    def query(self, pod, sql, token=None):
+        status, body = self.request(pod, "/query", sql, token)
         assert status == 200, f"{pod}: {sql}: {status} {body[:500]}"
         document = json.loads(body)
         assert document.get("ok", True) and not document.get("error"), f"{pod}: {sql}: {body[:500]}"
@@ -184,16 +207,86 @@ def check_cluster(root):
             assert process.poll() is None, f"{pod} exited after serving"
 
 
-def check_primary_replica(root, name, anonymous, *args):
+def replicate(r, primary, replicas, tokens):
+    """A row written on the primary must reach every replica, which stays read-only."""
+    r.query(primary, "CREATE TABLE boot (id INTEGER PRIMARY KEY, v TEXT)", tokens[primary])
+    r.query(primary, "INSERT INTO boot (id, v) VALUES (1, 'a')", tokens[primary])
+    roles = [json.loads(r.request(pod, "/replication/status", token=tokens[pod])[1]).get("role")
+             for pod in (primary, *replicas)]
+    assert roles == ["primary"] + ["replica"] * len(replicas), roles
+    for pod in replicas:
+        deadline, last = time.monotonic() + 60, None
+        while last != (200, 1):
+            assert time.monotonic() < deadline, f"{pod}: row not replicated ({last}):\n{r.log(pod)[-2000:]}"
+            status, body = r.request(pod, "/query", "SELECT id, v FROM boot", tokens[pod])
+            last = status, body.count('"v":"a"')
+            time.sleep(0.2)
+        status, body = r.request(pod, "/query", "INSERT INTO boot (id, v) VALUES (2, 'b')", tokens[pod])
+        assert status >= 400, f"{pod} accepted a write: {body[:300]}"
+
+
+def create_replica_credentials(r, primary, replicas, token):
+    """The "Replica credentials" steps of charts/reddb/README.md."""
+    def post(path, body):
+        status, text = r.request(primary, path, body, token)
+        assert status in (200, 201), f"{path}: {status} {text[:300]}"
+        return json.loads(text)
+
+    policy = json.dumps({"id": "replication", "version": 1, "statements": [
+        {"effect": "allow", "actions": ["cluster:replication:stream", "cluster:replication:ack"],
+         "resources": ["cluster:replication"]}]})
+    r.query(primary, f"CREATE POLICY 'replication' AS '{policy}'", token)
+    keys = {}
+    for pod in replicas:
+        post("/auth/users", {"username": pod, "password": f"{pod}-password", "role": "read"})
+        keys[pod] = post("/auth/api-keys", {"username": pod, "name": "replication", "role": "read"})["key"]
+        r.query(primary, f"ATTACH POLICY 'replication' TO USER \"{pod}\"", token)
+    return keys
+
+
+def check_primary_replica(root, name, authenticated, *args):
     stack, r = release(root, name, "-f", str(CHART / "ci" / "primary-replica-values.yaml"),
-                       "--set", "replica.replicaCount=1", *args)
+                       "--set", "replica.replicaCount=2", *args)
     with stack:
-        pods = ("smoke-reddb-primary-0", "smoke-reddb-replica-0")
-        for pod in pods:
-            r.wait_ready(pod, r.start(pod))
-        for pod in pods:
+        primary, *replicas = sorted(r.pods)
+        assert len(replicas) == 2, sorted(r.pods)
+        r.wait_ready(primary, r.start(primary))
+        token = None
+        if authenticated:
+            token = r.login(primary)
+            for pod, key in create_replica_credentials(r, primary, replicas, token).items():
+                (r.keys / pod).write_text(key, encoding="utf-8")
+        processes = {pod: r.start(pod) for pod in replicas}
+        for pod, process in processes.items():
+            r.wait_ready(pod, process)
+        # Sessions are local to a server; the users come from the primary.
+        replicate(r, primary, replicas,
+                  {pod: r.login(pod) if authenticated else None for pod in (primary, *replicas)})
+        for pod in (replicas[0], primary):
+            r.restart(pod)
+        r.query(primary, "SELECT id FROM boot", r.login(primary) if authenticated else None)
+        for pod in (primary, *replicas):
             status, body = r.request(pod, "/query", "SELECT 1 AS x")
-            assert status == (200 if anonymous else 401), f"{name}: {pod}: {status} {body[:300]}"
+            assert status == (401 if authenticated else 200), f"{name}: {pod}: {status} {body[:300]}"
+
+
+def check_replica_without_key(root):
+    """An authenticated replica must not serve an empty database when its key is wrong."""
+    stack, r = release(root, "replica-without-key", "-f", str(CHART / "ci" / "primary-replica-values.yaml"),
+                       "--set", "replica.replicaCount=1")
+    with stack:
+        primary, replica = sorted(r.pods)
+        r.wait_ready(primary, r.start(primary))
+        (r.keys / replica).write_text("not-a-key", encoding="utf-8")
+        process = r.start(replica)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and process.poll() is None:
+            try:
+                status = r.request(replica, "/health/ready")[0]
+            except OSError:
+                status = None
+            assert status != 200, f"{replica} became ready without a valid key"
+            time.sleep(0.2)
 
 
 def check_refused(root, name, pod, expected, *args):
@@ -215,23 +308,33 @@ def check_standalone(root, name, anonymous, *args):
         r.wait_ready(pod, r.start(pod))
         status, body = r.request(pod, "/query", "CREATE TABLE boot (id INTEGER)")
         assert status == (200 if anonymous else 401), f"{name}: {status} {body[:300]}"
+        if name == "standalone":
+            r.query(pod, "CREATE TABLE kept (id INTEGER)", r.login(pod))
+            r.restart(pod)
+            r.query(pod, "SELECT id FROM kept", r.login(pod))
 
 
 def main():
-    passphrase = extra_env({"REDDB_VAULT_PASSPHRASE": CREDENTIALS["REDDB_VAULT_PASSPHRASE"]})
+    anonymous = ["--set", "auth.enabled=false"]
+    vault = ["--set", "auth.vaultPassphrase.existingSecret=reddb-vault"]
     for number in range(1, ROUNDS + 1):
         with tempfile.TemporaryDirectory(prefix="reddb-helm-", ignore_cleanup_errors=True) as temp:
             root = Path(temp)
             check_cluster(root)
-            check_standalone(root, "standalone", True)
-            # Credentials next to the auth.enabled=false default must keep the image's required auth.
-            check_standalone(root, "extra-env-credentials", False, *extra_env(CREDENTIALS))
-            check_standalone(root, "auth-enabled", False, "--set", "auth.enabled=true", *passphrase)
-            check_refused(root, "auth-without-vault-key", "smoke-reddb-primary-0",
-                          "requires --bootstrap-cert-out", "--set", "auth.enabled=true")
-            check_primary_replica(root, "primary-replica", True)
-            check_primary_replica(root, "primary-replica-auth", False,
-                                  "--set", "auth.enabled=true", *passphrase)
+            check_standalone(root, "standalone", False, *vault)
+            check_standalone(root, "standalone-anonymous", True, *anonymous)
+            check_standalone(root, "passphrase-in-extra-env", False, *extra_env(
+                {"REDDB_VAULT_PASSPHRASE": CREDENTIALS["REDDB_VAULT_PASSPHRASE"]}))
+            # Credentials next to auth.enabled=false must keep the image's required auth.
+            check_standalone(root, "extra-env-credentials", False, *anonymous, *extra_env(CREDENTIALS))
+            check_refused(root, "vault-key-missing", "smoke-reddb-primary-0",
+                          "requires --bootstrap-cert-out",
+                          "--set", "config.extraEnvFrom[0].secretRef.name=unrelated")
+            # With quorum, the credentials are created before any replica can acknowledge.
+            check_primary_replica(root, "primary-replica", True,
+                                  "--set", "replication.commitPolicy=quorum")
+            check_primary_replica(root, "primary-replica-anonymous", False, *anonymous)
+            check_replica_without_key(root)
             check_refused(root, "cluster-certificate", "smoke-reddb-cluster-0", "cluster-shaped boot",
                           *CLUSTER, "--set", "auth.vault.enabled=true",
                           "--set", f"auth.vault.certificate.value={'ab' * 32}")

@@ -46,9 +46,13 @@ annotations:
     - name: reddb
       image: ghcr.io/reddb-io/reddb:1.62.20
   artifacthub.io/changes: |
+    - kind: security
+      description: auth.enabled now defaults to true. Set auth.vaultPassphrase.existingSecret, or auth.enabled=false for anonymous access. Clusters need auth.enabled=false.
+    - kind: fixed
+      description: Primary-replica mode now replicates. Pods get an explicit --role, and authenticated replicas get the vault passphrase and a replication API key. Delete old replica volumes when you upgrade.
     - kind: fixed
       description: Start cluster and router pods on official release images, which bake REDDB_BOOTSTRAP_PRESET=production and required auth. The runtime rejected both.
     - kind: fixed
-      description: Start read replicas with auth.enabled=true. They inherited the image's production preset without its credentials.
+      description: replication.commitPolicy=quorum now sets the synchronous quorum it needs. Before, the primary rejected writes.
     - kind: changed
       description: auth.enabled=false now sets REDDB_NO_AUTH=true for anonymous access. The image's required auth is kept when auth or vault settings are supplied another way, or when config.extraEnvFrom is used.

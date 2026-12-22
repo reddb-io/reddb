@@ -103,10 +103,17 @@ serverless:
 # -----------------------------------------------------------------------------
 replication:
   # Leave empty for the binary default (`local`). Common values: local, remote_wal,
-  # ack_n, ack_n=1, quorum.
+  # ack_n, ack_n=1, quorum. quorum waits for a majority of all nodes, counting
+  # the primary.
   commitPolicy: ""
   commitAckN: ""
   commitDeadlineMs: ""
+  # With auth.enabled=true, each replica authenticates to the primary as its own
+  # user. This Secret holds one API key per replica pod, stored under the pod
+  # name. Defaults to "<fullname>-replication". Replica pods wait until it exists.
+  # See "Replica credentials" in README.md.
+  credentials:
+    existingSecret: ""
 
 # -----------------------------------------------------------------------------
 # Internal cluster / replication supervisor shared secret (B-97)
@@ -140,12 +147,12 @@ supervisor:
 # (ADR 0058), so the gate stays closed in lockstep with the runtime until the
 # owner path lands (PRD #1227). See README.md "Cluster bootstrap contract".
 auth:
+  # true needs a key for the vault that stores the credentials; see
+  # vaultPassphrase. mode=cluster does not support auth yet and needs false.
   # false starts pods with REDDB_NO_AUTH=true: anonymous full access. The chart
   # keeps the image's required auth instead when config.extraEnv or
   # config.extraArgs set auth, config.extraEnvFrom is used, or a vault is enabled.
-  # true needs REDDB_VAULT_PASSPHRASE (or REDDB_BOOTSTRAP_CERT_OUT) in
-  # config.extraEnv; the first boot fails closed without it.
-  enabled: false
+  enabled: true
   username: admin
   # Plain password — only used when existingSecret is empty. Leave empty to
   # have the chart generate a 32-character password on first install and reuse
@@ -154,6 +161,13 @@ auth:
   password: ""
   # Reference an existing Secret. Must contain keys: username, password
   existingSecret: ""
+
+  # Secret with the passphrase that seals the vault. Back it up: every restart
+  # needs the same value, and without it the vault cannot be opened. The chart
+  # never generates one, because losing it would lock you out.
+  vaultPassphrase:
+    existingSecret: ""
+    existingSecretKey: vault-passphrase
 
   # ---------------------------------------------------------------------------
   # Encrypted vault certificate (REDDB_CERTIFICATE / REDDB_CERTIFICATE_FILE).
