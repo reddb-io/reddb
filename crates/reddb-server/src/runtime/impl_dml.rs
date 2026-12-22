@@ -546,7 +546,7 @@ impl RedDBRuntime {
                     Some(OnConflictAction::DoUpdate { .. })
                 )
             {
-                return self.execute_insert_select_upsert(raw_query, &from_select);
+                return self.execute_insert_batch_transaction(raw_query, &from_select, true);
             }
             &from_select
         } else {
@@ -577,6 +577,18 @@ impl RedDBRuntime {
         } else {
             query
         };
+        let vector_autocommit = Self::is_vector_batch(query) && self.current_xid().is_none();
+        let _turbo_batch = if vector_autocommit {
+            self.begin_turbo_batch(&query.table)?
+        } else {
+            None
+        };
+        // Primary replication stages its logical outbox against the connection
+        // transaction. An autocommit insert XID alone would publish each change
+        // before the local data batch commits.
+        if vector_autocommit && self.primary_replication().is_some() {
+            return self.execute_insert_batch_transaction(raw_query, query, false);
+        }
         let identity = self.allocate_sql_identity_ranges(query)?;
         self.with_graph_insert_for_dml(query, || {
             self.execute_insert_inner(raw_query, query, false, &identity)
@@ -670,10 +682,21 @@ impl RedDBRuntime {
         Ok(ranges)
     }
 
-    fn execute_insert_select_upsert(
+    pub(super) fn is_vector_batch(query: &InsertQuery) -> bool {
+        // Match effective_insert_rows, including INSERT SELECT after lowering.
+        let rows = if query.value_exprs.is_empty() {
+            query.values.len()
+        } else {
+            query.value_exprs.len()
+        };
+        matches!(query.entity_type, InsertEntityType::Vector) && rows > 1
+    }
+
+    fn execute_insert_batch_transaction(
         &self,
         raw_query: &str,
         query: &InsertQuery,
+        batch_upsert: bool,
     ) -> RedDBResult<RuntimeQueryResult> {
         let connection = current_connection_id();
         let autocommit = self.current_xid().is_none();
@@ -694,7 +717,7 @@ impl RedDBRuntime {
             .allocate_sql_identity_ranges(query)
             .and_then(|identity| {
                 self.with_graph_insert_for_dml(query, || {
-                    self.execute_insert_inner(raw_query, query, true, &identity)
+                    self.execute_insert_inner(raw_query, query, batch_upsert, &identity)
                 })
             });
         match mutation {
@@ -2091,6 +2114,20 @@ impl RedDBRuntime {
                     };
                     prepared_vectors.push((input, snap));
                 }
+                if Self::is_vector_batch(query) {
+                    self.check_collection_privilege(
+                        reddb_rql::ast::PolicyAction::Insert,
+                        &query.table,
+                    )?;
+                    let db = self.db();
+                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
+                        self, &db, &query.table,
+                    );
+                    contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
+                    for (input, _) in &prepared_vectors {
+                        contract.ensure_vector_dimension(input.dense.len())?;
+                    }
+                }
                 for (input, snap) in prepared_vectors {
                     let output = self.create_vector(input)?;
                     if query.returning.is_some() {
@@ -2098,6 +2135,8 @@ impl RedDBRuntime {
                     }
                     entity_outputs.push(output);
                     inserted_count += 1;
+                    #[cfg(test)]
+                    tests::after_vector_insert(inserted_count);
                 }
             } else {
                 for row_values in &effective_rows {
@@ -6560,6 +6599,311 @@ mod tests {
                 "{label}: vector row must survive aborted DELETE"
             );
         }
+    }
+
+    // Thread-local hooks let a test stop the writer between saves without sleeps.
+    thread_local! {
+        static VECTOR_PAUSE: std::cell::RefCell<Option<(u64, Box<dyn FnOnce()>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_vector_insert(rows: u64) {
+        VECTOR_PAUSE.with(|slot| {
+            if slot.borrow().as_ref().is_some_and(|(at, _)| *at == rows) {
+                let (_, action) = slot.take().unwrap();
+                action();
+            }
+        });
+    }
+
+    fn pause_vector_batch(at: u64, action: impl FnOnce() + 'static) {
+        VECTOR_PAUSE.with(|slot| *slot.borrow_mut() = Some((at, Box::new(action))));
+    }
+
+    fn vector_batch_sql(bad_last: bool) -> String {
+        let rows = (0..16)
+            .map(|i| {
+                let dense = if bad_last && i == 15 { "[1]" } else { "[1,0]" };
+                format!(r#"({dense}, 'item-{i:02}', '{{"category":"batch"}}')"#)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("INSERT INTO emb VECTOR (embedding, content, metadata) VALUES {rows} RETURNING *")
+    }
+
+    const B143_CREATE: &str = "CREATE VECTOR emb DIM 2 METRIC cosine";
+    const B143_READ: &str = "SELECT rid, content FROM emb ORDER BY content";
+    const B143_SEARCH: &str =
+        "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0] WHERE category = 'batch' MODE EXACT LIMIT 16";
+
+    fn assert_vector_batch(rt: &RedDBRuntime, expected: usize) {
+        let rows = rt.execute_query(B143_READ).unwrap().result.records;
+        assert_eq!(rows.len(), expected);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.get("content"),
+                Some(&Value::text(format!("item-{i:02}")))
+            );
+        }
+        let hits = rt.execute_query(B143_SEARCH).unwrap().result.records;
+        assert_eq!(hits.len(), expected, "metadata-filtered exact search");
+        if rt.db().turbo_state("emb").is_some() {
+            let approximate = B143_SEARCH.replace("MODE EXACT", "MODE APPROXIMATE");
+            let hits = rt.execute_query(&approximate).unwrap().result.records;
+            assert_eq!(hits.len(), expected, "metadata-filtered approximate search");
+        }
+    }
+
+    fn assert_turbo_count(rt: &RedDBRuntime, expected: usize) {
+        let db = rt.db();
+        let state = db.turbo_state("emb").unwrap();
+        state.ensure_populated(&db.store(), "emb").unwrap();
+        assert_eq!(state.index.read().len(), expected);
+    }
+
+    #[test]
+    fn b143_standard_vector_batch_rolls_back_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("standard.rdb");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        {
+            let rt = open();
+            rt.execute_query(B143_CREATE).unwrap();
+            let db = rt.db();
+            let mut contract = db.collection_contract("emb").unwrap();
+            contract.vector_index_strategy = crate::catalog::VectorIndexStrategy::Standard;
+            db.save_collection_contract(contract).unwrap();
+            db.persist_metadata().unwrap();
+            assert!(db.turbo_state("emb").is_none());
+            assert!(rt.execute_query(&vector_batch_sql(true)).is_err());
+            assert_vector_batch(&rt, 0);
+            db.store()
+                .test_fail_deferred_wal_append
+                .store(true, std::sync::atomic::Ordering::Release);
+            assert!(rt.execute_query(&vector_batch_sql(false)).is_err());
+            assert_vector_batch(&rt, 0);
+            rt.execute_query(&vector_batch_sql(false)).unwrap();
+            assert_vector_batch(&rt, 16);
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        assert!(rt.db().turbo_state("emb").is_none());
+        assert_vector_batch(&rt, 16);
+    }
+
+    #[test]
+    fn b143_bad_last_dimension_and_failed_append_leave_no_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollback.rdb");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        {
+            let rt = open();
+            rt.execute_query(B143_CREATE).unwrap();
+            pause_vector_batch(1, || panic!("dimension validation must precede every save"));
+            let err = rt.execute_query(&vector_batch_sql(true)).unwrap_err();
+            assert!(
+                err.to_string().contains("vector dimension mismatch"),
+                "{err}"
+            );
+            VECTOR_PAUSE.with(|slot| assert!(slot.take().is_some()));
+            assert_vector_batch(&rt, 0);
+            rt.db()
+                .store()
+                .test_fail_deferred_wal_append
+                .store(true, std::sync::atomic::Ordering::Release);
+            let err = rt.execute_query(&vector_batch_sql(false)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("injected deferred WAL append failure"),
+                "{err}"
+            );
+            assert_eq!(rt.snapshot_manager().oldest_active_xid(), None);
+            assert_vector_batch(&rt, 0);
+            assert_turbo_count(&rt, 0);
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        assert_vector_batch(&rt, 0);
+        assert_turbo_count(&rt, 0);
+    }
+
+    #[test]
+    fn b143_vector_batch_shares_xid_and_isolates_repeatable_read() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("visibility.rdb");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        {
+            let rt = open();
+            rt.execute_query(B143_CREATE).unwrap();
+            let (paused, ready) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let writer = rt.clone();
+            let handle = std::thread::spawn(move || {
+                set_current_connection_id(143_001);
+                pause_vector_batch(8, move || {
+                    paused.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(30)).unwrap();
+                });
+                writer.execute_query(&vector_batch_sql(false)).unwrap()
+            });
+            ready.recv_timeout(Duration::from_secs(30)).unwrap();
+            rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                .unwrap();
+            assert_vector_batch(&rt, 0);
+            assert_turbo_count(&rt, 0);
+            resume.send(()).unwrap();
+            let result = handle.join().unwrap();
+            assert_eq!(result.affected_rows, 16);
+            assert_eq!(result.result.records.len(), 16);
+            let mut xids = std::collections::HashSet::new();
+            for (i, record) in result.result.records.iter().enumerate() {
+                assert_eq!(
+                    record.get("content"),
+                    Some(&Value::text(format!("item-{i:02}")))
+                );
+                let rid = match record.get("rid") {
+                    Some(Value::UnsignedInteger(id)) => *id,
+                    Some(Value::Integer(id)) => *id as u64,
+                    other => panic!("missing vector rid {other:?}"),
+                };
+                let row = rt
+                    .db()
+                    .store()
+                    .get("emb", crate::storage::EntityId::new(rid))
+                    .unwrap();
+                assert_ne!(row.xmin, 0);
+                xids.insert(row.xmin);
+            }
+            assert_eq!(xids.len(), 1);
+            assert_vector_batch(&rt, 0);
+            rt.execute_query("COMMIT").unwrap();
+            assert_vector_batch(&rt, 16);
+            rt.checkpoint().unwrap();
+        }
+        assert_vector_batch(&open(), 16);
+    }
+
+    #[test]
+    fn b143_vector_process_exit_recovers_only_committed_batches() {
+        const CHILD: &str = "REDDB_TEST_B143_VECTOR_EXIT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let at = std::fs::read_to_string(root.join("exit-after"))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(root.join("crash.rdb")))
+                .unwrap();
+            rt.execute_query(B143_CREATE).unwrap();
+            rt.checkpoint().unwrap();
+            if at != 0 {
+                pause_vector_batch(at, || std::process::exit(73));
+            }
+            rt.execute_query(&vector_batch_sql(false)).unwrap();
+            // Skip destructors and any final checkpoint even on the ACK path.
+            std::process::exit(74);
+        }
+        for at in [1, 8, 15, 16, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("exit-after"), at.to_string()).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "runtime::impl_dml::tests::b143_vector_process_exit_recovers_only_committed_batches", "--test-threads=1"])
+                .env(CHILD, dir.path()).output().unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(if at == 0 { 74 } else { 73 }),
+                "after row {at}: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let rt =
+                RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("crash.rdb")))
+                    .unwrap();
+            let expected = if at == 0 { 16 } else { 0 };
+            assert_vector_batch(&rt, expected);
+            assert_turbo_count(&rt, expected);
+        }
+    }
+
+    #[test]
+    fn b143_primary_vector_batch_publishes_one_logical_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("primary.rdb");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .unwrap();
+        rt.execute_query(B143_CREATE).unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let start = primary.current_logical_lsn();
+        let err = rt.execute_query(&vector_batch_sql(true)).unwrap_err();
+        assert!(
+            err.to_string().contains("vector dimension mismatch"),
+            "{err}"
+        );
+        assert_eq!(primary.current_logical_lsn(), start);
+        assert!(rt.current_xid().is_none());
+        assert_vector_batch(&rt, 0);
+        rt.db()
+            .store()
+            .test_fail_deferred_wal_append
+            .store(true, std::sync::atomic::Ordering::Release);
+        let error = rt.execute_query(&vector_batch_sql(false)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected deferred WAL append failure"),
+            "{error}"
+        );
+        assert_eq!(primary.current_logical_lsn(), start);
+        assert!(rt.current_xid().is_none());
+        assert_turbo_count(&rt, 0);
+        assert_vector_batch(&rt, 0);
+        let observer = primary.clone();
+        pause_vector_batch(8, move || assert_eq!(observer.current_logical_lsn(), start));
+        let result = rt.execute_query(&vector_batch_sql(false)).unwrap();
+        assert_eq!(result.affected_rows, 16);
+        assert_eq!(result.result.records.len(), 16);
+        assert!(rt.current_xid().is_none());
+        use crate::replication::cdc::{ChangeOperation, ChangeRecord};
+        assert_eq!(primary.current_logical_lsn(), start + 1);
+        primary.sync_durable_projections().unwrap();
+        let records = primary
+            .logical_wal_spool
+            .as_ref()
+            .unwrap()
+            .read_since(start, 20)
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        let transaction = ChangeRecord::decode(&records[0].1).unwrap();
+        assert_eq!(transaction.operation, ChangeOperation::Transaction);
+        let members = transaction.refresh_records.as_ref().unwrap();
+        assert_eq!(members.len(), 16);
+        let mut ids = std::collections::HashSet::new();
+        for raw in members {
+            let record = ChangeRecord::decode(raw).unwrap();
+            assert_eq!(record.operation, ChangeOperation::Insert);
+            assert_eq!(record.collection, "emb");
+            assert!(ids.insert(record.entity_id));
+        }
+        assert_turbo_count(&rt, 16);
+        assert_vector_batch(&rt, 16);
+    }
+
+    #[test]
+    fn b143_explicit_transaction_retains_vector_batch_ownership() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query(B143_CREATE).unwrap();
+        rt.execute_query("BEGIN").unwrap();
+        let xid = rt.current_xid().unwrap();
+        rt.execute_query(&vector_batch_sql(false)).unwrap();
+        assert_eq!(rt.current_xid(), Some(xid));
+        assert_vector_batch(&rt, 16);
+        rt.execute_query("ROLLBACK").unwrap();
+        assert_vector_batch(&rt, 0);
     }
 
     #[test]

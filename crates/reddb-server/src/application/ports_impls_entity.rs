@@ -2573,8 +2573,10 @@ impl RuntimeEntityPort for RedDBRuntime {
             // attach kill-points to: WAL append → in-memory index update
             // → TurboExtent append. The legacy `vector` path is the
             // `None` branch and is untouched.
-            if let (Some(state), Some(dense)) = (db.turbo_state(&input.collection), dense_for_turbo)
-            {
+            let turbo = db.turbo_state(&input.collection);
+            let dense_for_turbo = dense_for_turbo
+                .and_then(|dense| self.defer_turbo_insert(turbo.as_ref()?, id, dense));
+            if let (Some(state), Some(dense)) = (turbo, dense_for_turbo) {
                 // Lazy populate so an INSERT after restart sees the
                 // pre-restart vectors in the index before appending its
                 // own.
