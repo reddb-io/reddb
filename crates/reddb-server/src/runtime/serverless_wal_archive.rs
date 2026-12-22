@@ -981,6 +981,9 @@ impl ServerlessWalArchive {
         let archive = Arc::clone(self);
         let handle = std::thread::Builder::new()
             .name("red-generation".into())
+            // A checkpoint does not fit the default stack, and an overflow
+            // aborts the server.
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || archive.run_generations(runtime))
             .ok();
         *self
