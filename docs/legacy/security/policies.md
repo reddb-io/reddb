@@ -177,7 +177,7 @@ Field rules:
 | `admin:audit-read` | Admin | Read the audit log. |
 | `admin:reload` | Admin | Force or request a `SIGHUP`-equivalent reload of runtime secrets where supported. |
 | `admin:lease-promote` | Admin | Promote a follower lease in a replicated cluster. |
-| `config:read` | Config | Read a key from `red.config`. |
+| `config:read` | Config | Read a key from `red.config` or another CONFIG collection. A deny on one entry also refuses reading that collection as a table. |
 | `config:write` | Config | Create or update a key in `red.config`. |
 | `config:delete` | Config | Delete a key from `red.config`. |
 | `config:*` | Wildcard | Every config verb. |

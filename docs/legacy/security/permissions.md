@@ -125,6 +125,14 @@ without a `FROM` read every collection the caller may read:
   or refreshed from, this source: its stored rows would be shared by callers
   with different rights. Name the collections instead.
 
+### Reading a CONFIG collection as a table
+
+`GET CONFIG`, `LIST CONFIG` and `HISTORY CONFIG` apply `config:read` to each
+entry. Any other read of a CONFIG collection, such as
+`SELECT * FROM <collection>`, a subquery, or the row and scan APIs, is refused
+when a policy denies `config:read` on at least one of its entries. Use
+`LIST CONFIG <collection>` to get the permitted ones.
+
 ## Permission layers
 
 Evaluation is easier to reason about if you keep the layers distinct.

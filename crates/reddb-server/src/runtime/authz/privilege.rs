@@ -785,7 +785,96 @@ impl RedDBRuntime {
             )));
         }
 
-        self.check_collection_iam_privilege(action_name, collection, &username, role)
+        self.check_collection_iam_privilege(action_name, collection, &username, role)?;
+        if action == reddb_rql::ast::PolicyAction::Select {
+            self.check_config_entries(&[collection])
+                .map_err(RedDBError::Query)?;
+        }
+        Ok(())
+    }
+
+    /// `GET`, `LIST` and `HISTORY CONFIG` apply `config:read` entry by entry.
+    /// Any other read takes a CONFIG collection as a whole, so a single denied
+    /// entry refuses it.
+    fn check_config_entries(&self, collections: &[&str]) -> Result<(), String> {
+        use crate::auth::policies::{evaluate, ActionPattern, Decision, Effect, Policy};
+
+        let auth_store = self.inner.auth_store.read().clone();
+        let (Some(auth_store), Some((username, role))) = (auth_store, current_auth_identity())
+        else {
+            return Ok(());
+        };
+        if !auth_store.iam_authorization_enabled() {
+            return Ok(());
+        }
+        let tenant = current_tenant();
+        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let policies = auth_store.effective_policies(&principal);
+        let policies: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
+        let denies_reads = policies
+            .iter()
+            .flat_map(|policy| &policy.statements)
+            .filter(|statement| statement.effect == Effect::Deny)
+            .flat_map(|statement| &statement.actions)
+            .any(|action| match action {
+                ActionPattern::Wildcard => true,
+                ActionPattern::Exact(action) => action == "config:read",
+                ActionPattern::Prefix(prefix) => prefix == "config",
+            });
+        if !denies_reads {
+            return Ok(());
+        }
+        let context = runtime_iam_context(role, tenant.as_deref());
+        let db = self.inner.db.snapshot();
+        for collection in collections {
+            if crate::runtime::impl_kv::is_red_config_name(collection)
+                || db
+                    .collection_contract_arc(collection)
+                    .is_none_or(|contract| {
+                        contract.declared_model != crate::catalog::CollectionModel::CONFIG
+                    })
+            {
+                continue;
+            }
+            let Some(manager) = db.store().get_collection(collection) else {
+                continue;
+            };
+            let mut keys = std::collections::HashSet::new();
+            let mut denied = false;
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    let key = match &entity.data {
+                        crate::storage::EntityData::Row(row) => match row.get_field("key") {
+                            Some(reddb_types::Value::Text(key)) => Some(key.to_string()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    // An entry that cannot be named cannot be cleared either.
+                    denied = key.is_none_or(|key| {
+                        if keys.contains(&key) {
+                            return false;
+                        }
+                        let mut entry = config_entry_resource(collection, &key);
+                        if let Some(tenant) = &tenant {
+                            entry = entry.with_tenant(tenant.clone());
+                        }
+                        keys.insert(key);
+                        matches!(
+                            evaluate(&policies, "config:read", &entry, &context),
+                            Decision::Deny { .. }
+                        )
+                    });
+                    !denied
+                })
+                .map_err(|error| error.to_string())?;
+            if denied {
+                return Err(format!(
+                    "principal=`{username}` action=`config:read` resource=`config:{collection}.*` denied by IAM policy for at least one entry; LIST CONFIG {collection} returns the permitted ones"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check_view_tenant(&self, names: &[&str]) -> Result<(), String> {
@@ -1207,6 +1296,29 @@ impl RedDBRuntime {
                 .chain(statement_write_targets(expr))
                 .collect();
             self.check_view_tenant(&names)?;
+            // Statements that read the collection they name.
+            let own_reads = match expr {
+                QueryExpr::Table(_)
+                | QueryExpr::Join(_)
+                | QueryExpr::Path(_)
+                | QueryExpr::Vector(_)
+                | QueryExpr::Hybrid(_)
+                | QueryExpr::SearchCommand(_)
+                | QueryExpr::Ask(_)
+                | QueryExpr::CreateView(_)
+                | QueryExpr::Update(_)
+                | QueryExpr::Delete(_) => true,
+                QueryExpr::Insert(insert) => insert.returning.is_some(),
+                _ => false,
+            };
+            let reads: Vec<&str> = own_reads
+                .then_some(&table_refs)
+                .into_iter()
+                .flatten()
+                .chain(&read)
+                .map(String::as_str)
+                .collect();
+            self.check_config_entries(&reads)?;
         }
         if crate::runtime::execution_context::VisitorInsert::active()
             && (identity.is_none()
@@ -5336,5 +5448,123 @@ mod b196_tests {
         for user in [ANN, VIC, PLAIN] {
             assert!(ok(&runtime, user, "SELECT * FROM b196_shared").contains("MARKSHARED"));
         }
+    }
+}
+
+#[cfg(test)]
+mod b189_tests {
+    use crate::auth::policies::Policy;
+    use crate::auth::store::{AuthStore, PrincipalRef};
+    use crate::auth::{AuthConfig, Role, UserId};
+    use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+    use crate::runtime::RedDBRuntime;
+    use reddb_rql::ast::PolicyAction;
+    use std::sync::Arc;
+
+    const CANARY: &str = "MARKCONFIG";
+
+    fn bundle(user: &str) -> SnapshotBundle {
+        SnapshotBundle {
+            anonymous: false,
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            snapshot: None,
+            auth: Some((user.to_string(), Role::Write)),
+            auth_principal: Some(UserId::platform(user)),
+            tenant: None,
+        }
+    }
+
+    fn run(runtime: &RedDBRuntime, user: &str, statement: &str) -> Result<String, String> {
+        with_snapshot_bundle(&bundle(user), || runtime.execute_query(statement))
+            .map(|result| format!("{:?}", result.result))
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn b189_a_denied_entry_is_not_readable_as_a_table() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for statement in [
+            "CREATE CONFIG b189_cfg".to_string(),
+            format!("PUT CONFIG b189_cfg secret = '{CANARY}'"),
+            "PUT CONFIG b189_cfg open = 'MARKOPEN'".to_string(),
+            "CREATE CONFIG b189_free".to_string(),
+            "PUT CONFIG b189_free open = 'MARKFREE'".to_string(),
+            "CREATE TABLE b189_t (id INTEGER, note TEXT)".to_string(),
+            "INSERT INTO b189_t (id, note) VALUES (1, 'x')".to_string(),
+        ] {
+            runtime
+                .execute_query(&statement)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        let deny = |action: &str, resource: &str| {
+            format!(r#",{{"effect":"deny","actions":["{action}"],"resources":["{resource}"]}}"#)
+        };
+        for (user, extra) in [
+            ("full", String::new()),
+            ("one", deny("config:read", "config:b189_cfg.secret")),
+            ("all", deny("config:read", "config:b189_cfg.*")),
+            ("verbs", deny("config:*", "config:b189_cfg.*")),
+        ] {
+            auth.create_user(user, "pw", Role::Write).expect("user");
+            let policy = format!(
+                r#"{{"id":"p_{user}","version":1,"statements":[{{"effect":"allow","actions":["*"],"resources":["*"]}}{extra}]}}"#
+            );
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            auth.attach_policy(
+                PrincipalRef::User(UserId::platform(user)),
+                &format!("p_{user}"),
+            )
+            .expect("attach policy");
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(auth);
+
+        // First, so that a cached result is there to serve.
+        assert!(run(&runtime, "full", "SELECT * FROM b189_cfg")
+            .expect("no denial")
+            .contains(CANARY));
+        for user in ["one", "all", "verbs"] {
+            for statement in [
+                "SELECT * FROM b189_cfg",
+                "SELECT value FROM b189_cfg WHERE key = 'secret'",
+                "SELECT COUNT(*) FROM b189_cfg WHERE value LIKE 'MARKC%'",
+                "SELECT * FROM (SELECT * FROM b189_cfg) s",
+                "SELECT (SELECT value FROM b189_cfg WHERE key = 'secret') AS v",
+                "SELECT id FROM b189_t WHERE note NOT IN (SELECT value FROM b189_cfg)",
+                "SELECT t.id FROM b189_t t JOIN b189_cfg c ON 1 = 1",
+                "INSERT INTO b189_t (note) SELECT value FROM b189_cfg",
+                "CREATE MATERIALIZED VIEW b189_mv AS SELECT * FROM b189_cfg",
+            ] {
+                let error = run(&runtime, user, statement).expect_err(statement);
+                assert!(
+                    error.contains("config:read"),
+                    "{user}: {statement}: {error}"
+                );
+            }
+            let seen = run(&runtime, user, "SELECT * FROM any").expect("any");
+            assert!(!seen.contains(CANARY), "{user}: {seen}");
+            with_snapshot_bundle(&bundle(user), || {
+                runtime.check_collection_privilege(PolicyAction::Select, "b189_cfg")
+            })
+            .expect_err("collection gate");
+            let seen = run(&runtime, user, "LIST CONFIG b189_cfg").expect("list");
+            assert!(!seen.contains(CANARY), "{user}: {seen}");
+            // Other collections are not affected.
+            assert!(run(&runtime, user, "SELECT * FROM b189_free")
+                .expect("other config")
+                .contains("MARKFREE"));
+            run(&runtime, user, "SELECT * FROM b189_t").expect("table");
+        }
+        // The keyed commands stay per entry.
+        assert!(run(&runtime, "one", "GET CONFIG b189_cfg open")
+            .expect("permitted entry")
+            .contains("MARKOPEN"));
+        assert!(run(&runtime, "one", "GET CONFIG b189_cfg secret").is_err());
     }
 }
