@@ -1753,10 +1753,10 @@ impl ExecutionAdmission {
         policy.validate_for_active_max(self.active_max())?;
         let mut state = self.inner.state.lock();
         state.reserve_policy = policy;
-        self.inner
-            .effective_bulk_limit
-            .0
-            .store(policy.effective_bulk_limit(self.active_max()), Ordering::Release);
+        self.inner.effective_bulk_limit.0.store(
+            policy.effective_bulk_limit(self.active_max()),
+            Ordering::Release,
+        );
         self.progress(state);
         Ok(())
     }
@@ -1770,10 +1770,10 @@ impl ExecutionAdmission {
         };
         next.validate_for_active_max(self.active_max())?;
         state.reserve_policy = next;
-        self.inner
-            .effective_bulk_limit
-            .0
-            .store(next.effective_bulk_limit(self.active_max()), Ordering::Release);
+        self.inner.effective_bulk_limit.0.store(
+            next.effective_bulk_limit(self.active_max()),
+            Ordering::Release,
+        );
         self.progress(state);
         Ok(())
     }
@@ -1787,10 +1787,10 @@ impl ExecutionAdmission {
         };
         next.validate_for_active_max(self.active_max())?;
         state.reserve_policy = next;
-        self.inner
-            .effective_bulk_limit
-            .0
-            .store(next.effective_bulk_limit(self.active_max()), Ordering::Release);
+        self.inner.effective_bulk_limit.0.store(
+            next.effective_bulk_limit(self.active_max()),
+            Ordering::Release,
+        );
         self.progress(state);
         Ok(())
     }
@@ -1855,7 +1855,13 @@ impl ExecutionAdmission {
     // The only exception to FIFO is the OLTP slot reserve (legacy last-slot
     // reserve when default-OFF, or the configured opt-in analytics cap / OLTP
     // reserve). Within either class, never skip an older job.
-    fn next(&self, state: &State, active: usize, bulk_active: usize, bulk_limit: usize) -> Option<usize> {
+    fn next(
+        &self,
+        state: &State,
+        active: usize,
+        bulk_active: usize,
+        bulk_limit: usize,
+    ) -> Option<usize> {
         if active >= self.active_max() || state.waiting.is_empty() {
             return None;
         }
@@ -2033,8 +2039,7 @@ impl ExecutionAdmission {
         // has configured zero overflow slots. They are not active calls.
         if active + state.waiting.len() >= self.active_max().saturating_add(self.queued_max())
             || (!latency
-                && bulk_active + state.bulk_waiting
-                    >= bulk_limit.saturating_add(self.queued_max()))
+                && bulk_active + state.bulk_waiting >= bulk_limit.saturating_add(self.queued_max()))
         {
             self.inner
                 .fast_state
@@ -2095,7 +2100,8 @@ impl ExecutionAdmission {
                 unreachable!()
             };
             let wait = waiter.started.elapsed();
-            let permit = self.take_from_waiter(&mut state, waiter.latency, false, waiter.started, wait);
+            let permit =
+                self.take_from_waiter(&mut state, waiter.latency, false, waiter.started, wait);
             drop(state);
             let _ = tx.send(permit);
             state = self.inner.state.lock();
@@ -2120,7 +2126,8 @@ impl ExecutionAdmission {
                 unreachable!()
             };
             let wait = waiter.started.elapsed();
-            let permit = self.take_from_waiter(&mut state, waiter.latency, true, waiter.started, wait);
+            let permit =
+                self.take_from_waiter(&mut state, waiter.latency, true, waiter.started, wait);
             self.progress(state);
             // Isolate unwinding jobs as spawn_blocking does. The permit's
             // destructor makes this worker available for the next iteration.

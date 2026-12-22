@@ -4722,7 +4722,9 @@ mod tests {
                 ))
                 .expect("insert v1");
         }
-        runtime.flush().expect("checkpoint 1 publishes secondary tree");
+        runtime
+            .flush()
+            .expect("checkpoint 1 publishes secondary tree");
 
         // 1. 8 concurrent threads run published point reads through the reader-sharded weak cache.
         let bar = Arc::new(std::sync::Barrier::new(8));
@@ -4816,7 +4818,9 @@ mod tests {
         runtime
             .execute_query("CREATE INDEX idx_items_code ON items (label) USING HASH")
             .expect("recreate index on label");
-        runtime.flush().expect("checkpoint 3 builds recreated index");
+        runtime
+            .flush()
+            .expect("checkpoint 3 builds recreated index");
         let recreated = runtime
             .execute_query("SELECT id FROM items WHERE label = 'v2_250'")
             .expect("read via recreated index");
