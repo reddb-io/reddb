@@ -13,7 +13,7 @@
 </script>
 
 <script lang="ts">
-  import { codeFieldHtml } from "./code-field-html";
+  import { codeFieldHtml, fieldSyntax } from "./code-field-html";
   import type { CodeFieldContract } from "./core/contracts/codefield";
   import { tick } from "svelte";
   import { CODE_TOKEN_CLASSES, checkCodeColors, codeHighlight, loadCodeEngine } from "@reddb-io/design-system/base";
@@ -38,6 +38,7 @@
 
   let {
     label,
+    labelHidden = false,
     value = $bindable(""),
     onvaluechange,
     language,
@@ -65,7 +66,7 @@
     version;
     return codeHighlight("CodeField", language, grammar ? false : undefined, value);
   });
-  const languageGrammar = $derived(active.grammar);
+  const languageGrammar = $derived(fieldSyntax(language, active.grammar));
   $effect(() => {
     if (!active.pending) return;
     let mounted = true;
@@ -99,7 +100,7 @@
   const open = $derived(!disabled && completion !== null && filteredSuggestions.length > 0);
 
   $effect(() => {
-    if (languageGrammar) checkCodeColors("CodeField", highlightElement);
+    if (active.grammar) checkCodeColors("CodeField", highlightElement);
   });
 
   function optionId(index: number): string {
@@ -215,7 +216,7 @@
 </script>
 
 <div data-code-field data-mode={gutter ? "gutter" : "single-line"} class={`grid gap-[var(--reddb-spatial-gap-sm)] ${className}`.trim()}>
-  <label for={inputId} class="text-label text-foreground">
+  <label for={inputId} class={labelHidden ? "sr-only" : "text-label text-foreground"}>
     {label}{#if required}<span aria-hidden="true"> *</span>{/if}
   </label>
 

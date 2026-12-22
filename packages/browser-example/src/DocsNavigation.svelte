@@ -1,11 +1,14 @@
 <script lang="ts">
-  import type { Readable } from 'svelte/store'
   import { MediaQuery } from 'svelte/reactivity'
   import { Stack } from '@reddb-io/design-system/base'
   import { NavItem, SidebarNavigation, SidebarPanel, SidebarRail, type ApplicationNavigationItem } from '@reddb-io/design-system/app'
+  import { readerDensity } from './docs-ui'
 
-  type Navigation = { items: ApplicationNavigationItem[]; currentId: string; label: string }
-  let { sections, menu, compactRail }: { sections: Navigation; menu?: Navigation; compactRail?: Readable<boolean> } = $props()
+  type Navigation = { items: (ApplicationNavigationItem & { compactLabel?: string })[]; currentId: string; label: string }
+  let { sections, menu }: { sections: Navigation; menu?: Navigation } = $props()
+  const railItems = $derived($readerDensity === 'compact'
+    ? sections.items.map(item => ({ ...item, label: item.compactLabel ?? item.label }))
+    : sections.items)
   const mobile = new MediaQuery('(max-width: 48rem)')
   function close() { document.dispatchEvent(new Event('reddb:toggle-contents')) }
   $effect(() => {
@@ -14,8 +17,7 @@
 </script>
 
 {#if !menu}
-  <!-- Leave room for Introduction and Deployment at Compact density. -->
-  <SidebarRail {...sections} showLabels railWidth={$compactRail ? 80 : undefined}/>
+  <SidebarRail {...sections} items={railItems} showLabels/>
 {:else}
   <SidebarPanel title={menu.label} titleHidden resizable={!mobile.current} ondismiss={mobile.current ? close : undefined} class="h-full">
     <Stack gap="layout-md">

@@ -343,7 +343,9 @@
                 <Button id="execute" variant="primary" size="sm" type="submit" disabled={busy || !database || sql.length > 10000 || parameters.length > 10000}>Executar consulta</Button>
               </Stack>
             </Stack>
-            <CodeField id="sql" label="Consulta RQL" bind:value={sql} language="sql" gutter rows={6} class="browser-code-field [&>label]:sr-only" />
+            <div class="browser-code-field">
+              <CodeField id="sql" label="Consulta RQL" labelHidden bind:value={sql} language="sql" gutter rows={6} />
+            </div>
             <Field id="parameters" label="Parâmetros (JSON)" help="Array de valores para $1, $2 ou ?1, ?2. Use [] sem parâmetros. Aceita texto, números seguros, booleanos e null." class="browser-parameters">
               {#snippet children(control)}
                 <Textarea {...control} bind:value={parameters} rows={2} spellcheck={false} class="font-mono" />

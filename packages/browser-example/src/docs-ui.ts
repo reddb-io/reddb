@@ -7,7 +7,7 @@ import inverseLogo from '../../../vendor/ds/kits/base/src/marks/reddb-horizontal
 import QuickPreferences from './QuickPreferences.svelte'
 import styles from './docs-tools.css?inline'
 
-export const compactRail = writable(document.body.dataset.density === 'compact')
+export const readerDensity = writable(document.body.dataset.density)
 const surfaces = new Map<HTMLElement, string>()
 
 const sheet = new CSSStyleSheet()
@@ -60,7 +60,7 @@ if (preferences) {
       catch { /* Preferences still work on this page if storage is disabled. */ }
     },
     onchange(scheme, density) {
-      compactRail.set(density === 'compact')
+      readerDensity.set(density)
       logo.src = scheme === 'dark' ? inverseLogo : lightLogo
       for (const [surface, defaultDensity] of surfaces) {
         surface.dataset.colorScheme = scheme

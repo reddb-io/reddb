@@ -371,7 +371,9 @@ a line-numbered textarea of `rows` rows — whose value is mirrored by a token
 highlight layer. `value` is bindable and `onvaluechange` reports every edit.
 
 `language` highlights the text as it is typed, with the names CodeBlock takes
-(`sql`, `json`, `ts`, `shell`…). Pass `resolved` as well to mark `{{name}}`
+(`sql`, `json`, `ts`, `shell`…). SQL and JSON are built in; the browser downloads
+each other language when a field first needs it, and the text stays editable and
+plain until then. Pass `resolved` as well to mark `{{name}}`
 variables over the syntax. For anything else, `grammar` is a `CodeFieldGrammar`
 with `tokenize` and optional `completionAt` / `complete`, and it wins over
 `language`. With neither, the field uses
@@ -383,6 +385,8 @@ When `suggestions` are supplied, the control is a combobox: the grammar's
 completion point filters them by prefix, arrow keys move through the listbox,
 Enter or Tab inserts the active suggestion, and Escape closes it. `help`,
 `required`, `disabled`, `name`, and `placeholder` apply to the native control.
+`labelHidden` keeps the label for assistive technology only, for a field whose
+name already shows beside it.
 
 ```ts
 import CodeField, { variableTokenGrammar } from "@reddb-io/design-system/data/CodeField";

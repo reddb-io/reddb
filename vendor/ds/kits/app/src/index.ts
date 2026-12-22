@@ -70,6 +70,7 @@ export { default as SidebarNavigation } from "./composites/SidebarNavigation.sve
 export { default as SidebarPanel } from "./composites/SidebarPanel.svelte";
 export { sidebarPanel, SIDEBAR_PANEL_SIZES, type SidebarPanelSize } from "./composites/sidebar-panel.variants";
 export { sidebarToggleIcon } from "./core/sidebar-panel";
+export { sidebarPanelFrame, sidebarRailFrame, type SidebarFrame, type SidebarPanelFrameOptions, type SidebarRailFrameOptions } from "./core/sidebar-frame";
 export { default as SidebarRail } from "./composites/SidebarRail.svelte";
 export { default as StoreNavigation } from "./composites/StoreNavigation.svelte";
 export { default as PageFrame } from "./composites/PageFrame.svelte";

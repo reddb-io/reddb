@@ -119,6 +119,9 @@ const searchConfig = docsearch.every(Boolean)
 
 const hero = await renderDocsHero({ getStarted: './' + pagePath('getting-started') + '/', signup })
 const { editorial, sidebarHeading, controls } = hero
+const attributes = frame => Object.entries(frame).map(([name, value]) => `${name}="${escape(value)}"`).join(' ')
+const railFrame = attributes(hero.railFrame)
+const panelFrame = attributes(hero.panelFrame)
 const navGroup = (title, links) => '<div class="nav-group"><h3 class="' + sidebarHeading + '">' + escape(title) + '</h3>' + links + '</div>'
 const alertTones = { NOTE: 'neutral', TIP: 'success', IMPORTANT: 'info', WARNING: 'warning', CAUTION: 'danger' }
 
@@ -227,7 +230,14 @@ for (const page of pages) {
     article = article.replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
   article = article.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html }))
-  const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
+  const rail = sections.map(s => {
+    const label = escape(s.label)
+    const caption = s.compactLabel
+      ? `<span class="rail-full">${label}</span><span class="rail-short">${escape(s.compactLabel)}</span>`
+      : label
+    const current = s.id === page.section ? ' class="selected" aria-current="location"' : ''
+    return `<a href="${href(pagePath(s.entry))}" aria-label="${label}"${current}>${icon(s.icon)}<span data-sidebar-rail-label>${caption}</span></a>`
+  }).join('')
   const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
@@ -249,7 +259,7 @@ for (const page of pages) {
   // Render after pairing so the source pre stays with its introduction. Keep search on plain code.
   if (page.path) content = content.replace(/<pre><code(?: class="language-([\w-]+)")?>([\s\S]*?)<\/code><\/pre>/g,
     (_, language, source) => editorial({ kind: 'code', language, html: decodeHTML(source) }))
-  const readerParts = { root, breadcrumbs, article: content, footerNotices, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
+  const readerParts = { root, breadcrumbs, article: content, footerNotices, railFrame, rail, panelFrame, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { canonical: escape(canonical(page)), signup, skipLink: hero.skipLink, primary: controls.primary, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',

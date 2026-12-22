@@ -1807,7 +1807,7 @@ test('Getting started leads from the hero to the browser example and local setup
     await page.locator('[data-table-explorer] tbody tr').first().waitFor()
     assert.deepEqual(await cells(page), ['LIS'])
     await closeExplorer(page)
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     await rail.getByRole('link', { name: 'Drivers' }).click()
     const drivers = sidebar.getByRole('list', { name: 'Drivers', exact: true })
     await drivers.getByRole('link', { name: 'PostgreSQL connections' }).click()
@@ -2011,7 +2011,7 @@ test('public controls use Expressive, tools use Tactile and both honor reduced m
     await search.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
     assert.ok((await search.boundingBox()).y < y)
     await page.goto(url + 'guide/collection-models/')
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     const tools = page.locator('#docs-tools [data-motion=tactile]')
     assert.deepEqual(await motion(rail), expressive)
     assert.deepEqual(await motion(search), expressive)
@@ -2045,7 +2045,7 @@ test('documentation preferences survive links and reloads and keep the landing t
     await start.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
     assert.equal(await labelColor(), idle)
     await start.click()
-    await page.locator('[data-sidebar-rail]').waitFor()
+    await page.locator('div.rail [data-sidebar-rail]').waitFor()
     assert.deepEqual(await appearance(), ['dark', 'compact'])
     assert.equal(await page.locator('.rail').evaluate(el => el.shadowRoot.firstElementChild.dataset.density), 'compact')
     await page.locator('.brand').click()
@@ -2160,8 +2160,8 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
     const trail = page.getByRole('navigation', { name: 'Breadcrumbs' })
     assert.equal(await trail.locator('[aria-current="page"]').innerText(), 'Introduction')
     assert.equal(await trail.getByRole('button').count(), 0)
-    const panel = page.locator('[data-sidebar-dock]')
-    const rail = page.locator('[data-sidebar-rail]')
+    const panel = page.locator('#sidebar.native-panel [data-sidebar-dock]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     assert.equal(await page.locator('article').getAttribute('data-theme'), 'article')
     assert.equal(await page.locator('.reader-prose').first().getAttribute('data-prose-measure'), 'prose')
     await page.evaluate(() => document.fonts.ready)
@@ -2182,7 +2182,10 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
       assert.equal(await page.locator('body').getAttribute('data-density'), name.toLowerCase())
       if (name === 'Compact' || name === 'Comfortable') {
         const labels = rail.locator('[data-sidebar-rail-label]:visible')
-        assert.equal(await labels.count(), 8, name)
+        const names = name === 'Compact'
+          ? ['Intro', 'Models', 'Types', 'Queries', 'Engine', 'Drivers', 'Deploy', 'Lab']
+          : ['Introduction', 'Collections', 'Types', 'Queries', 'Engine', 'Drivers', 'Deployment', 'Lab']
+        assert.deepEqual(await labels.allTextContents(), names)
         const broken = await labels.evaluateAll(nodes => nodes.filter(el =>
           el.scrollWidth > el.clientWidth || el.clientHeight > parseFloat(getComputedStyle(el).lineHeight) + 1
         ).map(el => el.textContent))
@@ -2205,13 +2208,13 @@ test('the native rail fills its reader column down to the console and scrolls on
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
   try {
     await page.goto(url + 'guide/collection-models/')
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     await rail.waitFor()
     const header = await page.locator('.topbar').boundingBox()
     for (const height of [900, 360]) {
       await page.setViewportSize({ width: 1280, height })
       // The kit switches to icons in a ResizeObserver after the viewport changes.
-      await page.locator('[data-sidebar-rail-labels]').waitFor({ state: height === 360 ? 'detached' : 'attached' })
+      await page.locator('div.rail [data-sidebar-rail-labels]').waitFor({ state: height === 360 ? 'detached' : 'attached' })
       const host = await page.locator('.rail').boundingBox()
       const nav = await rail.boundingBox()
       assert.deepEqual(nav, host, 'The visible rail and the space reserved for it must match')
@@ -2305,7 +2308,7 @@ test('the reader keeps graph SQL beside its contract and returns it to reading o
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
     await page.goto(url + 'guide/collection-models/graphs/')
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     const sections = ['Introduction', 'Collections', 'Types', 'Queries', 'Engine', 'Drivers', 'Deployment', 'Lab']
     assert.deepEqual(await rail.locator('[data-sidebar-rail-label]').allTextContents(), sections)
     assert.equal(await rail.locator('[data-sidebar-rail-item] svg').count(), sections.length)
@@ -2406,15 +2409,40 @@ test('the static menu reserves the native rail and panel width before the reader
       await page.addInitScript(value => localStorage.setItem('reddb-docs-density', value), density)
       await page.route('**/browser/docs-reader.js', async route => { await promise; await route.continue() })
       await page.goto(url + 'engine/', { waitUntil: 'commit' })
-      await page.locator('nav.rail').waitFor()
-      const main = page.locator('main')
-      const before = await main.boundingBox()
+      await page.locator('nav.rail [data-sidebar-rail-labels]').waitFor()
+      await page.locator('#sidebar [data-sidebar-dock]').waitFor()
+      const widths = () => page.evaluate(() => ({
+        rail: document.querySelector('.rail').getBoundingClientRect().width,
+        panel: document.querySelector('#sidebar').getBoundingClientRect().width,
+        articleStart: document.querySelector('main').getBoundingClientRect().x,
+      }))
+      const before = await widths()
+      const captions = await page.locator('nav.rail [data-sidebar-rail-label]:visible').allInnerTexts()
       resume()
-      await page.locator('[data-sidebar-dock]').waitFor()
+      await page.locator('div.rail [data-sidebar-rail]').waitFor()
+      await page.locator('#sidebar [data-sidebar-toggle]').waitFor()
       await page.waitForLoadState('load')
-      const after = await main.boundingBox()
-      assert.ok(Math.abs(before.x - after.x) <= 1, density + ': ' + before.x + ' → ' + after.x)
+      const after = await widths()
+      assert.deepEqual(await page.locator('div.rail [data-sidebar-rail-label]:visible').allInnerTexts(), captions, density)
+      for (const key of Object.keys(before)) {
+        assert.ok(before[key] > 0 && Math.abs(before[key] - after[key]) <= 1,
+          density + ' ' + key + ': ' + before[key] + ' → ' + after[key])
+      }
     } finally { resume(); await page.close() }
+  }
+})
+
+test('the static bottom dock spans the viewport at every density', async () => {
+  for (const density of ['tiny', 'compact', 'comfortable', 'spacious']) {
+    const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
+    try {
+      await page.addInitScript(value => localStorage.setItem('reddb-docs-density', value), density)
+      await page.route('**/browser/docs-reader.js', route => route.abort())
+      await page.goto(url + 'engine/')
+      const dock = await page.locator('nav.rail').boundingBox()
+      assert.equal(dock.width, page.viewportSize().width, density)
+      assert.equal(Math.round(dock.y + dock.height), page.viewportSize().height, density)
+    } finally { await page.close() }
   }
 })
 
