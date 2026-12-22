@@ -324,6 +324,9 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     let plans = ["free", "pro", "team", "enterprise"];
     let statuses = ["paid", "pending", "refunded"];
 
+    // Log space that an embedded database may keep after a burst of writes.
+    const EMBEDDED_LOG_CAP: u64 = 8 * 1024 * 1024;
+
     let seed_and_verify = |label: &str, paged: bool| -> (u64, f64, usize, usize) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("orders.rdb");
@@ -372,7 +375,21 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             rt.checkpoint().expect("checkpoint");
         }
 
-        let file_bytes = fs::metadata(&path).expect("rdb metadata").len();
+        let mut file_bytes = fs::metadata(&path).expect("rdb metadata").len();
+        let mut log_bytes = 0;
+        if !paged {
+            // The log keeps the space it reserved until `VACUUM FULL`. It does
+            // not grow with the number of rows, so it is checked on its own.
+            log_bytes = reddb_file::EmbeddedRdbArtifact::open(&path)
+                .expect("embedded artifact")
+                .manifest
+                .wal_region_bytes;
+            assert!(
+                log_bytes <= EMBEDDED_LOG_CAP,
+                "embedded log reserved more than its cap (got {log_bytes} B)"
+            );
+            file_bytes -= log_bytes;
+        }
         let bytes_per_row = file_bytes as f64 / N as f64;
 
         let (dict_pages, snap_bytes, page_summary) = if paged {
@@ -434,8 +451,9 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
         };
 
         println!(
-            "[truth_03:{label}] file={}KiB bytes_per_row={:.1}B shared_vocab_hits={} ({page_summary})",
-            file_bytes / 1024,
+            "[truth_03:{label}] file={}KiB log={}KiB bytes_per_row={:.1}B shared_vocab_hits={} ({page_summary})",
+            (file_bytes + log_bytes) / 1024,
+            log_bytes / 1024,
             bytes_per_row,
             dict_pages
         );
@@ -494,6 +512,19 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
             );
         }
 
+        if !paged {
+            rt.execute_query("VACUUM FULL").expect("vacuum full");
+            drop(rt);
+            let vacuumed = fs::metadata(&path).expect("rdb metadata").len() as f64 / N as f64;
+            assert!(
+                vacuumed <= 155.0,
+                "VACUUM FULL must give the log space back (got {vacuumed:.1} B/row)"
+            );
+            let rt = RedDBRuntime::with_options(make_opts()).expect("reopen after vacuum");
+            let rows = rt.execute_query("SELECT id FROM orders").expect("read all");
+            assert_eq!(rows.result.records.len(), N);
+        }
+
         (file_bytes, bytes_per_row, dict_pages, snap_bytes)
     };
 
@@ -515,8 +546,8 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     );
     // Embedded `.rdb`: proves RER3 + BigInt varint + ZSTD compact snapshot
     // compresses the persisted snapshot below 35 B/row (vs 216 B/row legacy
-    // V14 and 151.2 B/row uncompressed RER3) and keeps total file <= 130 B/row
-    // (including dual-snapshot fallback + embedded WAL headroom).
+    // V14 and 151.2 B/row uncompressed RER3) and keeps the file <= 155 B/row
+    // without its log space (including dual-snapshot fallback).
     assert!(
         emb_rer3_hits >= N - 16,
         "embedded snapshot must deduplicate repeated table/column schemas via RER3 (got {emb_rer3_hits})"
@@ -527,7 +558,7 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
     );
     assert!(
         emb_bpr <= 155.0,
-        "embedded .rdb total file regressed above 155 B/row (got {emb_bpr:.1} B/row)"
+        "embedded .rdb without its log regressed above 155 B/row (got {emb_bpr:.1} B/row)"
     );
 }
 
