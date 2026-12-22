@@ -1160,6 +1160,145 @@ async fn b86b_1p1r_fanout_durable_and_volatile_group_create_ack_holes_seek_and_r
     }
 }
 
+/// Bytes that do not compress, so a value keeps its size in the record.
+fn incompressible(bytes: usize, mut seed: u64) -> reddb_types::Value {
+    reddb_types::Value::Blob(
+        (0..bytes)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_row_reaches_the_replica_and_one_that_cannot_be_sent_is_refused() {
+    use reddb_server::auth::{AuthConfig, AuthStore};
+    use reddb_server::{GrpcServerOptions, RedDBGrpcServer};
+    use reddb_types::Value;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    for name in ["primary", "replica"] {
+        std::fs::create_dir(directory.path().join(name)).expect("data directory");
+    }
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("primary/primary.rdb"))
+            .with_replication(ReplicationConfig::primary()),
+    )
+    .expect("open primary");
+    primary
+        .execute_query("CREATE TABLE files (id INT PRIMARY KEY, body BLOB)")
+        .expect("create table");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind primary");
+    let address = listener.local_addr().expect("primary address").to_string();
+    let server = RedDBGrpcServer::with_options(
+        primary.clone(),
+        GrpcServerOptions {
+            bind_addr: address.clone(),
+            tls: None,
+        },
+        std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: false,
+            ..AuthConfig::default()
+        })),
+    );
+    let service = tokio::spawn(async move {
+        let _ = server.serve_on(listener).await;
+    });
+    let mut config = ReplicationConfig::replica(format!("http://{address}"));
+    config.poll_interval_ms = 20;
+    let replica = tokio::task::spawn_blocking({
+        let path = directory.path().join("replica/replica.rdb");
+        move || {
+            RedDBRuntime::with_options(RedDBOptions::persistent(path).with_replication(config))
+                .expect("open replica")
+        }
+    })
+    .await
+    .expect("join replica start");
+
+    let write = |sql: &'static str, body: Value| {
+        let primary = primary.clone();
+        tokio::task::spawn_blocking(move || primary.execute_query_with_params(sql, &[body]))
+    };
+    // Larger than one replication batch (1 MiB), smaller than a gRPC message.
+    let large = incompressible(3 * 1024 * 1024, 1);
+    write("INSERT INTO files (id, body) VALUES (1, $1)", large.clone())
+        .await
+        .expect("join insert")
+        .expect("insert a large row");
+    write(
+        "INSERT INTO files (id, body) VALUES (2, $1)",
+        incompressible(8, 2),
+    )
+    .await
+    .expect("join insert")
+    .expect("insert a small row after it");
+
+    // Larger than a gRPC message: refused, and nothing changes.
+    for sql in [
+        "INSERT INTO files (id, body) VALUES (3, $1)",
+        "UPDATE files SET body = $1 WHERE id = 2",
+        "UPDATE files SET body = $1 WHERE id >= 1",
+    ] {
+        let error = write(sql, incompressible(32 * 1024 * 1024, 3))
+            .await
+            .expect("join refused write")
+            .expect_err(sql);
+        assert!(
+            error.to_string().contains("REDDB_GRPC_MAX_MESSAGE_BYTES"),
+            "{sql}: {error}"
+        );
+    }
+    write(
+        "INSERT INTO files (id, body) VALUES (4, $1)",
+        incompressible(8, 4),
+    )
+    .await
+    .expect("join insert")
+    .expect("insert after the refused writes");
+
+    let expected = vec![
+        (1, large),
+        (2, incompressible(8, 2)),
+        (4, incompressible(8, 4)),
+    ];
+    let rows = |runtime: &RedDBRuntime| -> Vec<(i64, Value)> {
+        runtime
+            .execute_query("SELECT id, body FROM files ORDER BY id")
+            .map(|result| result.result.records)
+            .unwrap_or_default()
+            .iter()
+            .map(|record| {
+                let id = match record.get("id") {
+                    Some(Value::Integer(id) | Value::BigInt(id)) => *id,
+                    other => panic!("unexpected id {other:?}"),
+                };
+                (id, record.get("body").cloned().expect("body"))
+            })
+            .collect()
+    };
+    assert!(
+        rows(&primary) == expected,
+        "the primary kept a refused write"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while rows(&replica) != expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replica never got every row: {:?}",
+            replica.db().store().get_config("replication.last_error")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    service.abort();
+}
+
 #[test]
 fn b86c_fanout_ack_and_seek_inside_explicit_txn_fail_closed_without_leaking_meta() {
     use reddb_server::storage::profile::StorageDeployPreset;

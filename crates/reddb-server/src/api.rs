@@ -1223,6 +1223,9 @@ impl From<crate::storage::StoreError> for RedDBError {
     fn from(err: crate::storage::StoreError) -> Self {
         match err {
             crate::storage::StoreError::StorageIntegrity(err) => Self::StorageIntegrity(err),
+            err @ crate::storage::StoreError::TooLargeToReplicate { .. } => {
+                Self::InvalidOperation(err.to_string())
+            }
             other => Self::Catalog(other.to_string()),
         }
     }

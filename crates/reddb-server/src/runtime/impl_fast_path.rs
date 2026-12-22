@@ -5032,6 +5032,10 @@ impl RedDBRuntime {
                 }
             };
 
+        if let Err(error) = store.ensure_entity_replicable(&new_version) {
+            return Some(Err(error.into()));
+        }
+
         let xid = snap_mgr.begin_in(&plan.table);
         let new_id = store.next_entity_id();
         old_version.set_xmax(xid);

@@ -83,11 +83,18 @@ limit does not replace recovery, restart and failover verification.
 ### Binary WAL data plane
 
 Native replicas use the versioned `StreamWalRecords` gRPC stream. WAL payloads
-are protobuf `bytes`, not JSON hex, and every emitted message is bounded by both
-the replica's requested chunk limit (1 MiB by default) and the server's gRPC
-message ceiling. The primary also keeps the existing record-count limit. A
-single logical record that cannot fit is rejected with `RESOURCE_EXHAUSTED`
-instead of being split across messages, preserving its atomic envelope.
+are protobuf `bytes`, not JSON hex. The primary fills each message up to the
+replica's requested chunk limit (1 MiB by default) and keeps the existing
+record-count limit. A single logical record is never split, which preserves its
+atomic envelope: one that is larger than the chunk limit is sent alone, up to
+the server's gRPC message ceiling.
+
+A primary refuses a row, document, key or message that would not fit in one gRPC
+message, before it saves it. By default that is about 30 MiB for each item, with
+or without a connected replica. To store larger items, raise
+`REDDB_GRPC_MAX_MESSAGE_BYTES` on the primary and on every replica. If you lower
+it later and the log still holds a larger record, the primary answers
+`RESOURCE_EXHAUSTED` with the size it needs, and the replica logs that answer.
 
 The producer has a capacity-one channel, so a slow or disconnected replica
 cannot make the server accumulate an entire catch-up response in memory. The

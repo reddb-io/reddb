@@ -121,7 +121,7 @@ impl UnifiedStore {
 
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
-        Self::validate_row_publication(&rows)?;
+        self.validate_row_publication(&rows)?;
         if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
             || self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || self.vault_publication_lock.is_owned_by_current_thread()
@@ -194,9 +194,10 @@ impl UnifiedStore {
         Ok(bytes)
     }
 
-    fn validate_row_publication(rows: &RowPublication) -> Result<(), StoreError> {
+    fn validate_row_publication(&self, rows: &RowPublication) -> Result<(), StoreError> {
         for (collection, entity, _) in rows.inserts.iter().chain(&rows.replacements) {
             super::config_keys::validate_config_entity(collection, entity)?;
+            self.ensure_entity_replicable(entity)?;
         }
         Ok(())
     }
@@ -459,7 +460,7 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
-            Self::validate_row_publication(request)?;
+            self.validate_row_publication(request)?;
         }
         if control_wal
             .as_ref()

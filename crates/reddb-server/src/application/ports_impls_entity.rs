@@ -3724,7 +3724,7 @@ impl RedDBRuntime {
                         entities,
                         pre_serialized,
                     )
-                    .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
+                    .map_err(crate::runtime::mutation::entity_write_error)?;
                 match self.enqueue_autocommit_primary_batch_outbox_with_actions(
                     collection,
                     &ids,
@@ -3749,7 +3749,7 @@ impl RedDBRuntime {
             } else {
                 let (ids, pending_wal) = store
                     .bulk_insert_preframed_enqueued(collection, &manager, entities, preframed_wal)
-                    .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
+                    .map_err(crate::runtime::mutation::entity_write_error)?;
                 (ids, pending_wal, None)
             };
 

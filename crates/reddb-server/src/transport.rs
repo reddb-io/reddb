@@ -32,6 +32,21 @@ pub(crate) fn grpc_max_message_bytes() -> usize {
         .unwrap_or(DEFAULT)
 }
 
+/// Kept free in every WAL stream message for its own fields.
+const WAL_STREAM_ENVELOPE_RESERVE: usize = 64 * 1024;
+
+/// Bytes one WAL stream message can use for replication records.
+pub(crate) fn grpc_wal_stream_budget() -> usize {
+    grpc_max_message_bytes().saturating_sub(WAL_STREAM_ENVELOPE_RESERVE)
+}
+
+/// Largest serialized entity a primary accepts. The rest of the budget is for
+/// what its replication record adds: names, metadata and the previous key.
+pub(crate) fn max_replicated_entity_bytes() -> usize {
+    let budget = grpc_wal_stream_budget();
+    budget - budget / 16
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
     Router,
