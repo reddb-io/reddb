@@ -586,7 +586,9 @@ impl RedDBRuntime {
         // Primary replication stages its logical outbox against the connection
         // transaction. An autocommit insert XID alone would publish each change
         // before the local data batch commits.
-        if vector_autocommit && self.primary_replication().is_some() {
+        if (vector_autocommit || (self.is_document_batch(query) && self.current_xid().is_none()))
+            && self.primary_replication().is_some()
+        {
             return self.execute_insert_batch_transaction(raw_query, query, false);
         }
         let identity = self.allocate_sql_identity_ranges(query)?;
@@ -682,14 +684,32 @@ impl RedDBRuntime {
         Ok(ranges)
     }
 
-    pub(super) fn is_vector_batch(query: &InsertQuery) -> bool {
+    fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
         // Match effective_insert_rows, including INSERT SELECT after lowering.
-        let rows = if query.value_exprs.is_empty() {
-            query.values.len()
+        if query.value_exprs.is_empty() {
+            query.values.len() > 1
         } else {
-            query.value_exprs.len()
-        };
-        matches!(query.entity_type, InsertEntityType::Vector) && rows > 1
+            query.value_exprs.len() > 1
+        }
+    }
+
+    pub(super) fn is_vector_batch(query: &InsertQuery) -> bool {
+        matches!(query.entity_type, InsertEntityType::Vector)
+            && Self::has_multiple_insert_rows(query)
+    }
+
+    fn is_document_batch(&self, query: &InsertQuery) -> bool {
+        // The bare VALUES shorthand is resolved later by infer_unmarked_document_insert.
+        Self::has_multiple_insert_rows(query)
+            && (matches!(query.entity_type, InsertEntityType::Document)
+                || (matches!(query.entity_type, InsertEntityType::Row)
+                    && query.columns.is_empty()
+                    && self
+                        .db()
+                        .collection_contract_arc(&query.table)
+                        .is_some_and(|c| {
+                            c.declared_model == crate::catalog::CollectionModel::Document
+                        })))
     }
 
     fn execute_insert_batch_transaction(
