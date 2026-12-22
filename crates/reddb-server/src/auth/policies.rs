@@ -146,6 +146,16 @@ pub struct Condition {
     pub platform_scoped: Option<bool>,
 }
 
+impl Policy {
+    /// Whether the clock alone can change this policy's answer.
+    pub fn depends_on_time(&self) -> bool {
+        self.statements
+            .iter()
+            .filter_map(|statement| statement.condition.as_ref())
+            .any(|c| c.expires_at.is_some() || c.valid_from.is_some() || c.time_window.is_some())
+    }
+}
+
 /// CIDR block for `source_ip` matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpCidr {

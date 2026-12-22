@@ -3976,6 +3976,7 @@ mod b186_tests {
             auth: Some((user.to_string(), Role::Write)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
         };
         with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
             .map(|result| format!("{:?}", result.result))
@@ -4292,6 +4293,7 @@ mod b186_tests {
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::platform(user)),
                 tenant: None,
+                peer: crate::runtime::execution_context::RequestPeer::Unknown,
             };
             for statement in [
                 "SELECT 1 AS one",
@@ -4341,6 +4343,7 @@ mod b187_tests {
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
         };
         with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
             .map(|result| format!("{:?}", result.result))
@@ -4710,6 +4713,7 @@ mod b192_tests {
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::platform(user)),
             tenant: None,
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
         }
     }
 
@@ -5005,6 +5009,7 @@ mod b196_tests {
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
         }
     }
 

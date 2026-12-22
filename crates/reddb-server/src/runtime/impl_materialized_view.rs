@@ -910,6 +910,7 @@ impl RedDBRuntime {
             auth_principal: None,
             tenant: None,
             anonymous: false,
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
         };
         match owner {
             Some(MaterializedViewOwner::User(owner, role)) => {
