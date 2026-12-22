@@ -45,6 +45,13 @@ fn now_ms() -> u128 {
 }
 
 pub fn parse_create_statement(sql: &str) -> RedDBResult<Option<CreateAnalyticsSourceProfile>> {
+    if !super::red_schema::may_start_with_keyword(sql, b"CREATE") {
+        return Ok(None);
+    }
+    parse_create_statement_full(sql)
+}
+
+fn parse_create_statement_full(sql: &str) -> RedDBResult<Option<CreateAnalyticsSourceProfile>> {
     let trimmed = sql.trim().trim_end_matches(';');
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.len() < 3
@@ -386,4 +393,118 @@ fn entry_to_json(entry: &AnalyticsSourceProfile) -> crate::serde_json::Value {
         crate::serde_json::Value::Number(entry.created_at_ms as f64),
     );
     crate::serde_json::Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CREATE: &str = "CrEaTe ANALYTICS SOURCE clicks ON visits TIME FIELD ts EVENT FIELD visit_kind ACTOR FIELD actor_id";
+
+    #[test]
+    fn b147f_analytics_recognizer_preserves_results_and_errors() {
+        assert!(parse_create_statement(CREATE).unwrap().is_some());
+        assert!(parse_create_statement("CREATE ANALYTICS OTHER").is_err());
+        for prefix in [
+            "",
+            " \n\t",
+            "\u{2003}",
+            "/* note */ ",
+            "-- note\n",
+            "/*x*/--y\n",
+        ] {
+            for statement in [
+                CREATE,
+                "CREATE ANALYTICS SOURCE",
+                "CREATE ANALYTICS OTHER",
+                "CREATE ANALYTICS SOURCE bad ON visits TIME FIELD ts",
+                "CREATE ANALYTICS SOURCE bad ON visits UNKNOWN",
+                "CREATE TABLE t (id INT)",
+                "SELECT * FROM visits",
+                "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+            ] {
+                let sql = format!("{prefix}{statement}");
+                assert_eq!(
+                    parse_create_statement(&sql).map_err(|e| e.to_string()),
+                    parse_create_statement_full(&sql).map_err(|e| e.to_string()),
+                    "{sql:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b147f_catalog_commands_and_ordinary_dml_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.rdb");
+        let open =
+            || crate::RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        let registry;
+        {
+            let rt = open();
+            rt.execute_query(
+                "CREATE TABLE visits (id INT PRIMARY KEY, ts INT, visit_kind TEXT, actor_id TEXT)",
+            )
+            .unwrap();
+            rt.execute_query(
+                "INSERT INTO visits (id, ts, visit_kind, actor_id) VALUES (1, 20, 'open', 'a')",
+            )
+            .unwrap();
+            let duplicate = rt.execute_query(
+                "INSERT INTO visits (id, ts, visit_kind, actor_id) VALUES (1, 30, 'close', 'b') \
+                 ON CONFLICT (id) DO NOTHING",
+            ).unwrap();
+            assert_eq!(duplicate.affected_rows, 0);
+            rt.execute_query(CREATE).unwrap();
+            registry = rt.db().store().get_config(REGISTRY_KEY).unwrap();
+            assert!(matches!(&registry, Value::Text(raw) if raw.contains("\"clicks\"")));
+            rt.execute_query("CREATE RANKING recent ON visits (ts DESC) TOP 10")
+                .unwrap();
+            let live = rt
+                .execute_query("SELECT name FROM ReD.analytics.sources")
+                .unwrap();
+            assert_eq!(live.result.records.len(), 1);
+            assert_eq!(
+                live.result.records[0].get("name"),
+                Some(&Value::text("clicks"))
+            );
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        assert_eq!(rt.db().store().get_config(REGISTRY_KEY), Some(registry));
+        for (sql, column, expected) in [
+            ("SELECT actor_id FROM visits", "actor_id", "a"),
+            (
+                "SELECT name FROM ReD.collections WHERE name = 'visits'",
+                "name",
+                "visits",
+            ),
+            ("sHoW RaNkInGs;", "name", "recent"),
+        ] {
+            let result = rt.execute_query(sql).unwrap();
+            assert_eq!(result.result.records.len(), 1, "{sql}");
+            assert_eq!(
+                result.result.records[0].get(column),
+                Some(&Value::text(expected)),
+                "{sql}"
+            );
+        }
+
+        // Compare the virtual view to the catalog it exposes. Check the
+        // persisted registry independently above, even when the view is empty.
+        let expected: Vec<_> = list(&rt.db().store())
+            .into_iter()
+            .map(|entry| Value::text(entry.name))
+            .collect();
+        let sources = rt
+            .execute_query("SELECT name FROM ReD.analytics.sources")
+            .unwrap();
+        let names: Vec<_> = sources
+            .result
+            .records
+            .iter()
+            .map(|row| row.get("name").unwrap().clone())
+            .collect();
+        assert_eq!(names, expected);
+    }
 }
