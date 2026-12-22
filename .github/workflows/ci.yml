@@ -788,6 +788,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/reddb-test-suite-tmp"
           echo "TMPDIR=$RUNNER_TEMP/reddb-test-suite-tmp" >> "$GITHUB_ENV"
+          rm -rf target/nextest # The cache must not bring back an old result.
       - name: Report storage before tests
         run: |
           df -h . "$RUNNER_TEMP"
@@ -799,9 +800,6 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         run: cargo nextest run --workspace --locked --profile ci -E 'not kind(test)'
-      - name: Qualify bounded MCU flash profiles
-        if: matrix.shard == 'unit'
-        run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
       - name: Run integration-test shard
         if: matrix.shard != 'unit'
         # cargo test runs the grouped integration binaries sequentially, so the
@@ -819,6 +817,19 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         run: scripts/nextest-e2e-shard.sh "${{ matrix.shard }}" 4
+      # Before the next step, whose tests would overwrite the result.
+      - name: Upload the test result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-results-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+      - name: Qualify bounded MCU flash profiles
+        if: matrix.shard == 'unit'
+        run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
       - name: Doctests (nextest does not execute doctests)
         if: matrix.shard == 2
         run: cargo test --workspace --locked --doc
@@ -859,8 +870,18 @@ jobs:
       - platforms
     if: ${{ !inputs.preview_platforms && ((always() && needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: test-results-*
+          path: test-results
+      - name: Tell failed tests from tests that did not run
+        run: python3 .github/scripts/test_suite_report.py test-results unit 1 2 3 4
       - name: Require every Test Suite shard and client-size gate
         run: |
           test "${{ needs.test-shards.result }}" = "success"
