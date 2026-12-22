@@ -189,7 +189,7 @@ pub use dst::{FaultClass, FaultDecision, FaultRecord, SimulationContext};
 pub use embedded::EmbeddedRdbWriterLock;
 pub use embedded::{
     EmbeddedRdbArtifact, EmbeddedRdbFile, EmbeddedRdbManifest, EmbeddedRdbOpen,
-    EmbeddedRdbSuperblock, RdbFileError, RdbFileResult, DEFAULT_FORMAT_VERSION,
+    EmbeddedRdbSuperblock, IgnoredWalTail, RdbFileError, RdbFileResult, DEFAULT_FORMAT_VERSION,
     EMBEDDED_RDB_MANIFEST_0_OFFSET, EMBEDDED_RDB_MANIFEST_1_OFFSET,
     EMBEDDED_RDB_MANIFEST_SLOT_SIZE, EMBEDDED_RDB_MANIFEST_ZONE_END,
     EMBEDDED_RDB_SUPERBLOCK_0_OFFSET, EMBEDDED_RDB_SUPERBLOCK_1_OFFSET,

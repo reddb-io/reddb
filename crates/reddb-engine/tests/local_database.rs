@@ -439,10 +439,10 @@ fn wal_transaction_never_recovers_a_partial_commit() {
     operations.borrow_mut().clear();
     run(&mut database, "COMMIT");
     // This transaction fits in one V3 frame and one durability barrier.
-    assert!(matches!(
-        operations.borrow().as_slice(),
-        [pager::Operation::Write(..), pager::Operation::Sync]
-    ));
+    let frame_len = match operations.borrow().as_slice() {
+        [pager::Operation::Write(_, len), pager::Operation::Sync] => *len,
+        other => panic!("one frame and one barrier expected: {other:?}"),
+    };
     let old = vec![
         vec![Value::Integer(1), Value::Integer(10)],
         vec![Value::Integer(2), Value::Integer(10)],
@@ -451,39 +451,46 @@ fn wal_transaction_never_recovers_a_partial_commit() {
         vec![Value::Integer(1), Value::Integer(42)],
         vec![Value::Integer(3), Value::Integer(77)],
     ];
-    let recover = |bytes| {
-        let mut recovered = Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb")
-            .expect("recover complete WAL");
-        rows(&mut recovered, "SELECT id, total FROM people ORDER BY id")
-    };
-    for fail_at in 1..=operations.borrow().len() {
+    let interrupted = |fail_at, written| {
         let mut file = pager::MemoryFile::from_bytes(baseline.clone());
         file.fail_at = Some(fail_at);
+        file.fail_prefix = Some(written);
         let mut database =
             Database::open(file, "sql.rdb").expect("baseline before interrupted WAL");
         stage(&mut database);
         assert!(database.query("COMMIT", 2000).is_err());
         assert!(database.query("SELECT * FROM people", 2000).is_err());
-        let file = database.into_inner();
-        assert_eq!(
-            file.operations.borrow().as_slice(),
-            &operations.borrow()[..fail_at]
+        database.into_inner()
+    };
+    // Recovery must also leave the log ready for the next commit.
+    let recovers = |bytes, expected: &[Vec<Value>], context: &str| {
+        let select = "SELECT id, total FROM people ORDER BY id";
+        let mut recovered = Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb")
+            .unwrap_or_else(|error| panic!("{context}: {error}"));
+        assert_eq!(rows(&mut recovered, select), expected, "{context}");
+        run(
+            &mut recovered,
+            "INSERT INTO people (id, name, total) VALUES (4, 'Dora', 5)",
         );
-        assert_eq!(recover(file.durable.into_inner()), old);
-        let bytes = file.bytes.into_inner();
-        if fail_at == 1 {
-            // MemoryFile wrote half a frame. The portable reader must reject
-            // its bad checksum rather than silently discard a possible commit.
-            assert_ne!(bytes, baseline);
-            assert!(matches!(
-                Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb"),
-                Err(err) if err.to_string().contains("wal zone of sql.rdb failed validation")
-            ));
-        } else {
-            // The whole frame reached memory before the failed sync.
-            assert_eq!(recover(bytes), new);
-        }
+        let mut reopened = Database::open(recovered.into_inner(), "sql.rdb")
+            .unwrap_or_else(|error| panic!("reopen, {context}: {error}"));
+        let mut expected = expected.to_vec();
+        expected.push(vec![Value::Integer(4), Value::Integer(5)]);
+        assert_eq!(rows(&mut reopened, select), expected, "{context}");
+    };
+    for written in 0..=frame_len {
+        let file = interrupted(1, written);
+        let expected = if written == frame_len { &new } else { &old };
+        recovers(
+            file.bytes.into_inner(),
+            expected,
+            &format!("{written} of {frame_len} bytes written"),
+        );
+        recovers(file.durable.into_inner(), &old, "nothing synced");
     }
+    let file = interrupted(2, 0);
+    recovers(file.bytes.into_inner(), &new, "written, sync failed");
+    recovers(file.durable.into_inner(), &old, "sync failed");
 }
 
 #[test]

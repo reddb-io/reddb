@@ -94,9 +94,11 @@ impl std::fmt::Display for RdbFileError {
                 f,
                 "{zone} zone of {} failed validation, so the store will not be opened \
                  (opening it could only return data the zone can no longer vouch for). \
-                 Run the `SCRUB` statement to classify the fault and `red salvage` to \
-                 extract every entity the damage did not touch; `red salvage` never writes \
-                 into the damaged file (ADR 0074 Â§2/Â§4).",
+                 Run the `SCRUB` statement to classify the fault and \
+                 `red salvage --source \"{}\" --destination recovered.rdb` to extract every \
+                 entity the damage did not touch; it never writes into the damaged file \
+                 (ADR 0074 §2/§4).",
+                path.display(),
                 path.display()
             ),
         }
@@ -190,11 +192,55 @@ pub struct EmbeddedRdbSuperblock {
     pub checksum: u32,
 }
 
+/// A damaged last WAL frame that recovery left out.
+///
+/// This is what a crash or power loss during a commit leaves behind. A last
+/// commit that was confirmed and damaged later looks exactly the same, so the
+/// host must report it instead of dropping it silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IgnoredWalTail {
+    /// File offset where the valid log ends. The next commit starts here.
+    pub file_offset: u64,
+    /// Sequence number of the frame that was left out.
+    pub sequence: u64,
+}
+
+impl std::fmt::Display for IgnoredWalTail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the last commit (sequence {}) is damaged at file offset {} and was dropped: it was \
+             interrupted by a crash, or damaged after it was confirmed. Every earlier commit was \
+             kept",
+            self.sequence, self.file_offset
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddedRdbOpen {
     pub path: PathBuf,
     pub selected_superblock: EmbeddedRdbSuperblock,
     pub manifest: EmbeddedRdbManifest,
+    /// Set until the next commit overwrites the damaged frame.
+    pub ignored_wal_tail: Option<IgnoredWalTail>,
+    /// File offset where the WAL is damaged, when confirmed commits are lost or
+    /// lie beyond it.
+    pub wal_damaged_at: Option<u64>,
+}
+
+impl EmbeddedRdbOpen {
+    /// Fails when recovery cannot return every confirmed commit of the WAL.
+    /// A host must call this before it replays the WAL into a store.
+    pub fn check_wal(&self) -> RdbFileResult<()> {
+        if self.wal_damaged_at.is_some() {
+            return Err(RdbFileError::ZoneUnrecoverable {
+                zone: "wal",
+                path: self.path.clone(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -203,6 +249,9 @@ struct WalScan {
     next_sequence: u64,
     previous_frame_crc: u32,
     valid_bytes: u64,
+    /// The chain ends in a damaged frame and no complete frame follows it.
+    incomplete_tail: bool,
+    /// The chain ends in a damaged frame that a complete frame follows.
     corrupt_tail_detected: bool,
 }
 
@@ -283,19 +332,22 @@ impl EmbeddedRdbArtifact {
                         // on top of this generation, falling back to an older
                         // superblock copy would silently resurrect pre-checkpoint
                         // state and discard acknowledged commits — fail closed.
-                        let probe = EmbeddedRdbOpen {
+                        let mut probe = EmbeddedRdbOpen {
                             path: path.to_path_buf(),
                             selected_superblock,
                             manifest,
+                            ignored_wal_tail: None,
+                            wal_damaged_at: None,
                         };
-                        if let Some(wal_start) = wal_region_start_checked(&probe)? {
-                            let scan = scan_wal_with_file_mode(file, &probe, wal_start, false)?;
-                            if scan.valid_bytes > 0 || scan.corrupt_tail_detected {
-                                return Err(RdbFileError::ZoneUnrecoverable {
-                                    zone: "snapshot",
-                                    path: path.to_path_buf(),
-                                });
-                            }
+                        sync_open_with_v3_wal(file, &mut probe)?;
+                        if probe.manifest.wal_live_bytes > 0
+                            || probe.ignored_wal_tail.is_some()
+                            || probe.wal_damaged_at.is_some()
+                        {
+                            return Err(RdbFileError::ZoneUnrecoverable {
+                                zone: "snapshot",
+                                path: path.to_path_buf(),
+                            });
                         }
                         continue;
                     }
@@ -307,6 +359,8 @@ impl EmbeddedRdbArtifact {
                 path: path.to_path_buf(),
                 selected_superblock,
                 manifest,
+                ignored_wal_tail: None,
+                wal_damaged_at: None,
             };
             sync_open_with_v3_wal(file, &mut open)?;
             return Ok((open, snapshot));
@@ -552,6 +606,16 @@ fn sync_open_with_v3_wal(file: &mut impl VfsFile, open: &mut EmbeddedRdbOpen) ->
         open.manifest.wal_live_bytes = scan.valid_bytes;
         open.manifest.wal_recovery_boundary = boundary;
     }
+    // A chain shorter than the published length lost confirmed frames, so it
+    // is damage and never an interrupted commit.
+    if scan.corrupt_tail_detected || scan.valid_bytes < open.manifest.wal_live_bytes {
+        open.wal_damaged_at = Some(wal_boundary_after_live_bytes(open, scan.valid_bytes)?);
+    } else if scan.incomplete_tail {
+        open.ignored_wal_tail = Some(IgnoredWalTail {
+            file_offset: open.manifest.wal_recovery_boundary,
+            sequence: scan.next_sequence,
+        });
+    }
     Ok(())
 }
 
@@ -696,11 +760,11 @@ fn scan_wal_with_file_mode(
                 .checked_add(WAL_FRAME_HEADER_BYTES)
                 .and_then(|s| s.checked_add(payload_len))
             else {
-                scan.corrupt_tail_detected = true;
+                scan.incomplete_tail = true;
                 break;
             };
             if !reader.ensure_len(frame_end)? {
-                scan.corrupt_tail_detected = true;
+                scan.incomplete_tail = true;
                 break;
             }
             match decode_v3_wal_frame(&reader.buf, cursor, base_generation, &scan) {
@@ -715,7 +779,7 @@ fn scan_wal_with_file_mode(
                     scan.valid_bytes = cursor as u64;
                 }
                 None => {
-                    scan.corrupt_tail_detected = true;
+                    scan.incomplete_tail = true;
                     break;
                 }
             }
@@ -737,7 +801,70 @@ fn scan_wal_with_file_mode(
             break;
         }
     }
+    if scan.incomplete_tail
+        && complete_frame_follows(&mut reader, cursor, base_generation, scan.next_sequence)?
+    {
+        scan.incomplete_tail = false;
+        scan.corrupt_tail_detected = true;
+    }
     Ok(scan)
+}
+
+/// Whether a complete frame of this generation lies beyond the damaged frame at
+/// `damaged_at`. An append starts only after the previous one was synced, so
+/// such a frame proves that the damaged one was durable before.
+fn complete_frame_follows<F: VfsFile>(
+    reader: &mut CircularWalReader<'_, F>,
+    damaged_at: usize,
+    base_generation: u64,
+    damaged_sequence: u64,
+) -> RdbFileResult<bool> {
+    // Runs only on a damaged tail. A clean open still reads one page.
+    while reader.ensure_len(reader.buf.len().saturating_add(WAL_SCAN_GROWTH_CHUNK_BYTES))? {}
+    let bytes = reader.buf.as_slice();
+    // An intact header gives the exact extent of the damaged payload. Skip it:
+    // a stored value may itself contain bytes that look like a frame.
+    let mut start = v3_frame_end_from_intact_header(bytes, damaged_at).unwrap_or(damaged_at + 1);
+    while let Some(found) = bytes.get(start..).and_then(|rest| {
+        rest.windows(WAL_FRAME_MAGIC.len())
+            .position(|window| window == WAL_FRAME_MAGIC)
+    }) {
+        let candidate = start + found;
+        if standalone_v3_frame_sequence(bytes, candidate, base_generation)
+            .is_some_and(|sequence| sequence > damaged_sequence)
+        {
+            return Ok(true);
+        }
+        start = candidate + 1;
+    }
+    Ok(false)
+}
+
+fn v3_frame_end_from_intact_header(bytes: &[u8], start: usize) -> Option<usize> {
+    let header = bytes.get(start..start.checked_add(WAL_FRAME_HEADER_BYTES)?)?;
+    let stored = u32::from_le_bytes(header[40..44].try_into().ok()?);
+    if stored != crc32(&header[..40]) {
+        return None;
+    }
+    let payload_len = u32::from_le_bytes(header[28..32].try_into().ok()?) as usize;
+    start
+        .checked_add(WAL_FRAME_HEADER_BYTES)?
+        .checked_add(payload_len)
+}
+
+/// Sequence of the V3 frame at `start` when both of its checksums hold, taking
+/// its place in the chain from the frame itself.
+fn standalone_v3_frame_sequence(bytes: &[u8], start: usize, base_generation: u64) -> Option<u64> {
+    let header = bytes.get(start..start.checked_add(WAL_FRAME_HEADER_BYTES)?)?;
+    if u16::from_le_bytes(header[8..10].try_into().ok()?) != WAL_FRAME_VERSION {
+        return None;
+    }
+    let own_place = WalScan {
+        next_sequence: u64::from_le_bytes(header[20..28].try_into().ok()?),
+        previous_frame_crc: u32::from_le_bytes(header[36..40].try_into().ok()?),
+        ..WalScan::default()
+    };
+    decode_v3_wal_frame(bytes, start, base_generation, &own_place).map(|_| own_place.next_sequence)
 }
 
 fn write_circular_wal_bytes(
@@ -1430,6 +1557,8 @@ fn mirror_superblock_to_existing_snapshot(
         path: path.to_path_buf(),
         selected_superblock: next_superblock,
         manifest,
+        ignored_wal_tail: None,
+        wal_damaged_at: None,
     })
 }
 
@@ -1628,6 +1757,8 @@ fn checkpoint_file_with_options(
         path: path.to_path_buf(),
         selected_superblock: next_superblock,
         manifest,
+        ignored_wal_tail: None,
+        wal_damaged_at: None,
     })
 }
 
@@ -1652,8 +1783,8 @@ fn append_file(
     snapshot_validated: bool,
     skip_readback: bool,
 ) -> RdbFileResult<PublishedAppend> {
-    // Recovery may salvage a valid prefix, but appending after a corrupt
-    // published frame would acknowledge an unreachable new commit.
+    // Overwriting an interrupted last frame is safe. Overwriting damage in the
+    // middle of the log would destroy the confirmed commits after it.
     if wal_scan.valid_bytes != open.manifest.wal_live_bytes || wal_scan.corrupt_tail_detected {
         return Err(RdbFileError::ZoneUnrecoverable {
             zone: "wal",
@@ -1706,6 +1837,8 @@ fn append_file(
     let mut next_open = open;
     next_open.manifest.wal_recovery_boundary = next_boundary;
     next_open.manifest.wal_live_bytes = next_live_bytes;
+    // These frames overwrote the damaged one, if there was one.
+    next_open.ignored_wal_tail = None;
     Ok(PublishedAppend {
         open: next_open,
         #[cfg(feature = "full")]
