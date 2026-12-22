@@ -124,7 +124,9 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
 `build_only` defaults to the checked-out version and skips every publishing
 job plus public-release asset verification. Binary builds, native smoke tests,
 checksums, driver tests, the Browser package, the site with its playground
-and the non-blocking binary size report still execute. Normal tag/manual releases
+and the non-blocking binary size report still execute. The run also builds the
+server and client images locally and fails if either has a HIGH or CRITICAL
+vulnerability or the server does not boot. Normal tag/manual releases
 retain their publication conditions. Rust compilation uses two concurrent jobs
 on standard runners; the native runner capacity is recorded in job summaries.
 

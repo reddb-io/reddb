@@ -2073,6 +2073,67 @@ jobs:
 
       - *promote-image
 
+  check-unpublished-images:
+    # build_only leaves no candidate in GHCR. Build the images on the runner so a
+    # new CVE or a server that does not boot shows up before the release is tagged.
+    name: Check server and client images without publishing
+    needs: [platforms, build-static]
+    if: ${{ inputs.build_only && !inputs.preview_platforms && needs.platforms.outputs.docker_platforms != '' }}
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PLATFORMS: ${{ needs.platforms.outputs.docker_platforms }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: linux-*-static
+          merge-multiple: true
+          path: release
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        if: env.ENABLE_LINUX_ARM64 == 'true'
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build the images to local files
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/images"
+          for platform in ${PLATFORMS//,/ }; do
+            arch=${platform#linux/}
+            case "$arch" in
+              amd64) cpu=x86_64 ;;
+              arm64) cpu=aarch64 ;;
+              *) echo "No static binary for $platform" >&2; exit 1 ;;
+            esac
+            mkdir -p "docker-bin/$arch"
+            cp "release/red-linux-$cpu-static" "docker-bin/$arch/red-static"
+            cp "release/red_client-linux-$cpu-static" "docker-bin/$arch/red_client"
+            for image in server:Dockerfile.musl client:Dockerfile.client.release; do
+              docker buildx build --platform "$platform" --provenance=false \
+                --file "docker/${image#*:}" --tag "reddb-${image%%:*}:$arch" \
+                --output "type=docker,dest=$RUNNER_TEMP/images/${image%%:*}-$arch.tar" .
+            done
+          done
+      - name: Scan every image with the release rule
+        run: |
+          set -euo pipefail
+          images=()
+          for platform in ${PLATFORMS//,/ }; do
+            for image in server client; do
+              images+=("$platform=$RUNNER_TEMP/images/$image-${platform#linux/}.tar")
+            done
+          done
+          python3 scripts/check_images.py "${images[@]}"
+      - name: Boot the server and check that data survives a restart
+        if: env.ENABLE_LINUX_X64 == 'true'
+        run: |
+          docker load --input "$RUNNER_TEMP/images/server-amd64.tar"
+          python3 scripts/test-container-data-path.py reddb-server:amd64
+
   # ===========================================================================
   # publish-python — Build and upload reddb wheels to PyPI.
   #

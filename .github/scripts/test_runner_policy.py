@@ -171,6 +171,8 @@ for (const [check, publisher] of [['check-server-image', 'publish-docker'], ['ch
     {inputs:{build_only:false, preview_platforms:false}, needs});
   needs[check].result = 'success';
 }
+results.unpublishedImages = [true, false].map(build_only => vm.runInNewContext(
+  jobs['check-unpublished-images'].if.slice(3, -2), {inputs:{build_only, preview_platforms:false}, needs}));
 process.stdout.write(JSON.stringify(results));
 """
         result = subprocess.run(['node', '-e', script], input=json.dumps(RELEASE['jobs']),
@@ -189,6 +191,7 @@ process.stdout.write(JSON.stringify(results));
         for job in ('build-server-image', 'publish-docker', 'build-client-image', 'publish-client-image'):
             self.assertTrue(modes['false'][job], job)
         self.assertEqual(modes['failedScan'], {'publish-docker': False, 'publish-client-image': False})
+        self.assertEqual(modes['unpublishedImages'], [True, False])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
 
@@ -241,6 +244,19 @@ for (const [channel, root] of Object.entries({
                 self.assertTrue({f'build-{image}-image', f'check-{image}-image'} <= set(publish['needs']))
                 self.assertEqual(publish['env']['DIGEST'], '${{ needs.build-%s-image.outputs.digest }}' % image)
                 self.assertEqual(publish['env']['TAGS'], '${{ needs.build-%s-image.outputs.tags }}' % image)
+
+    def test_build_only_checks_the_release_images_without_a_registry(self):
+        jobs = RELEASE['jobs']
+        job = jobs['check-unpublished-images']
+        self.assertEqual(job['needs'], ['platforms', 'build-static'])
+        self.assertEqual(job['permissions'], {'contents': 'read'})
+        self.assertNotRegex(json.dumps(job), r'login-action|build-push-action|ghcr\.io|secrets\.|--push|type=registry')
+        steps = {step.get('name'): step.get('run', '') for step in job['steps']}
+        for image in ('server', 'client'):
+            push = next(s for s in jobs[f'build-{image}-image']['steps'] if s.get('id') == 'build')
+            self.assertIn(f"{image}:{push['with']['file'].removeprefix('docker/')}", steps['Build the images to local files'])
+        self.assertIn('scripts/check_images.py', steps['Scan every image with the release rule'])
+        self.assertFalse([step for step in job['steps'] if step.get('continue-on-error')])
 
     @unittest.skipIf(os.name == 'nt', 'The release step runs in Linux Bash')
     def test_promotion_signs_first_and_rejects_a_moved_digest(self):
