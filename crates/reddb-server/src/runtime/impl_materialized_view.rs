@@ -421,18 +421,16 @@ impl RedDBRuntime {
             // ADR 0087: TimeSeries / Hypertable collections drop expired sealed
             // chunks in O(1) instead of issuing row-by-row WAL deletes. In
             // cluster mode, only the range owner executes chunk drops.
-            if db.hypertables().get(name).is_some() {
-                if self.owns_collection_range_for_sweep(name) {
-                    let cutoff_ns = u64::try_from(cutoff.max(0))
-                        .unwrap_or(0)
-                        .saturating_mul(1_000_000);
-                    let dropped = db.hypertables().drop_chunks_before(name, cutoff_ns).len() as u64;
-                    if dropped > 0 {
-                        self.inner
-                            .retention_sweeper
-                            .write()
-                            .record_segments_retired(name, dropped, now_ms);
-                    }
+            if db.hypertables().get(name).is_some() && self.owns_collection_range_for_sweep(name) {
+                let cutoff_ns = u64::try_from(cutoff.max(0))
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000);
+                let dropped = db.hypertables().drop_chunks_before(name, cutoff_ns).len() as u64;
+                if dropped > 0 {
+                    self.inner
+                        .retention_sweeper
+                        .write()
+                        .record_segments_retired(name, dropped, now_ms);
                 }
             }
 

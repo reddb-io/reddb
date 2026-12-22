@@ -87,7 +87,7 @@ impl UnifiedStore {
             }
             let generation = self.counter_generation(collection, key);
             let before = generation.load(Ordering::Acquire);
-            if before % 2 == 0 {
+            if before.is_multiple_of(2) {
                 let result = read();
                 std::sync::atomic::fence(Ordering::Acquire);
                 if before == generation.load(Ordering::Acquire) {
