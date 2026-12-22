@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="{{description}}">
   <title>{{title}}</title>
+  <link rel="canonical" href="{{canonical}}">
   <link rel="icon" href="{{root}}vendor/design-system/reddb-symbol-color.svg" type="image/svg+xml">
   <link rel="stylesheet" href="{{root}}docs.css">
   <link rel="stylesheet" href="{{root}}appearance.css">
@@ -14,16 +15,20 @@
   <script type="module" src="{{root}}search.js"></script>
   <script type="module" src="{{root}}webmcp.js"></script>
   <script type="module" src="{{root}}browser/docs-ui.js"></script>
+  {{#reader}}<script type="module" src="{{root}}browser/docs-reader.js"></script>{{/reader}}
 </head>
 <body data-theme="application" data-motion="expressive" data-color-scheme="light" class="{{pageClass}}" data-density="{{density}}" data-root="{{root}}">
   <script>
-    // Keep the mobile menu closed until workspace.js restores navigation state.
+    // Reserve the same navigation columns that workspace.js restores after mount.
     if (document.body.classList.contains('reader') && matchMedia('(max-width: 48rem)').matches) {
       document.body.classList.add('menu-closed')
     }
     // Restore explicit choices before the first paint, including on offline pages.
     try {
       const body = document.body.dataset
+      if (document.body.classList.contains('reader') && sessionStorage.getItem('reddb-docs-contents') === 'closed') {
+        document.body.classList.add('menu-closed')
+      }
       const theme = localStorage.getItem('reddb-docs-theme')
       const density = localStorage.getItem('reddb-docs-density')
       if (['system', 'light', 'dark'].includes(theme)) {

@@ -88,7 +88,12 @@ test('every indexed result resolves to a published documentation section', async
   const page = await browser.newPage()
   try {
     await page.goto(url)
-    const { paths, failures } = await page.evaluate(async root => {
+    const { paths, failures, locations } = await page.evaluate(async root => {
+      const origin = 'https://docs.reddb.io/'
+      const robots = await (await fetch(new URL('robots.txt', root))).text()
+      const xml = await (await fetch(new URL('sitemap.xml', root))).text()
+      const sitemap = new DOMParser().parseFromString(xml, 'application/xml')
+      const locations = [...sitemap.querySelectorAll('urlset > url > loc')].map(loc => loc.textContent)
       const api = await import(new URL('pagefind/pagefind.js', root))
       await api.options({ baseUrl: new URL(root).pathname })
       const { results } = await api.search(null)
@@ -104,14 +109,17 @@ test('every indexed result resolves to a published documentation section', async
         if (!paths.has(path)) paths.set(path, [])
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
+      if (!robots.includes('Sitemap: ' + origin + 'sitemap.xml')) failures.push('robots.txt')
       for (const [path, anchors] of paths) {
         if (!/^(types|algorithms|guide|reference|engine|deployment)\//.test(path)) { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
+        const canonical = doc.querySelectorAll('link[rel=canonical]')
+        if (canonical.length !== 1 || canonical[0].href !== origin + path) failures.push('Canonical for ' + path)
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
         if (!response.ok || JSON.stringify(anchors.sort()) !== JSON.stringify(headings.sort())) failures.push(path)
       }
-      return { paths: [...paths.keys()].sort(), failures }
+      return { paths: [...paths.keys()].sort(), failures, locations }
     }, url)
     const expected = [...collectionArticles, 'reference/transactions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
       ...['collection-models', 'queues', 'drivers', 'postgresql', 'embedded', 'nano-esp32', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
@@ -119,6 +127,8 @@ test('every indexed result resolves to a published documentation section', async
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
     assert.deepEqual(paths, expected.sort())
+    const routes = ['', 'lab/', 'lab/rest/', 'lab/route-selection/', ...expected]
+    assert.deepEqual(locations.sort(), routes.map(path => 'https://docs.reddb.io/' + path).sort())
     assert.deepEqual(failures, [])
   } finally { await page.close() }
 })
@@ -1887,6 +1897,10 @@ test('the reCAPTCHA badge moves to an inline disclosure when a widget is present
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
+  assert.equal(await page.locator('link[rel=canonical]').getAttribute('href'), 'https://docs.reddb.io/')
+  assert.equal(await page.locator('script[src$="docs-reader.js"]').count(), 0)
+  assert.equal(await page.locator('.landing-inner > section[data-theme=article] h2[data-heading]').count(), 2)
+  assert.equal(await page.locator('.landing-intro [data-prose] p[data-lead]').count(), 1)
   assert.equal(await page.locator('[data-grid-list] a [data-card]').count(), 8)
   const links = page.locator('main a[href^="./"]:visible')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
@@ -2371,6 +2385,26 @@ test('reader controls, editable results, recovery and independent tabs', async (
   await finished(other)
   assert.ok((await cells(other)).includes('Lisbon'))
   await context.close()
+})
+
+test('the static menu reserves the native rail and panel width before the reader mounts', async () => {
+  for (const density of ['comfortable', 'compact', 'tiny', 'spacious']) {
+    const page = await browser.newPage({ viewport: { width: 1350, height: 940 } })
+    const { promise, resolve: resume } = Promise.withResolvers()
+    try {
+      await page.addInitScript(value => localStorage.setItem('reddb-docs-density', value), density)
+      await page.route('**/browser/docs-reader.js', async route => { await promise; await route.continue() })
+      await page.goto(url + 'engine/', { waitUntil: 'commit' })
+      await page.locator('nav.rail').waitFor()
+      const main = page.locator('main')
+      const before = await main.boundingBox()
+      resume()
+      await page.locator('[data-sidebar-dock]').waitFor()
+      await page.waitForLoadState('load')
+      const after = await main.boundingBox()
+      assert.ok(Math.abs(before.x - after.x) <= 1, density + ': ' + before.x + ' → ' + after.x)
+    } finally { resume(); await page.close() }
+  }
 })
 
 test('mobile menu starts closed even before the navigation module loads', async () => {

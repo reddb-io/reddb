@@ -6,8 +6,8 @@
 :root {
   --accent: var(--reddb-color-red-700);
   --mono: var(--reddb-font-family-mono);
-  --rail: 4.75rem;
-  --sidebar: 14rem;
+  /* The static menu reserves the initial width of the resizable SidebarPanel. */
+  --sidebar: 272px;
   --top: 3.25rem;
   --bar: 2rem;
   --reader-bottom: calc(var(--console-height, var(--bar)) + var(--dock, 0px));
@@ -44,7 +44,14 @@ select { font-family: inherit; }
 .top-actions { justify-self: end; gap: 1rem; white-space: nowrap; font-size: .88rem; }
 .repo-link { display: inline-grid; place-items: center; min-width: 2.75rem; min-height: 2.75rem; }
 .rail { position: sticky; z-index: 4; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); }
-nav.rail { min-width: var(--rail); width: max-content; display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: 1rem .28rem; background: var(--subtle); border-right: 1px solid var(--line); }
+/* Reserve the labelled SidebarRail footprint until the interactive rail mounts. */
+nav.rail { --rail: calc(2 * (var(--reddb-composition-rail-unit) + var(--reddb-spatial-inset-md)) + 1px); width: var(--rail); display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: 1rem .28rem; background: var(--subtle); border-right: 1px solid var(--line); }
+[data-density="compact"] nav.rail { --rail: 80px; }
+@media (width > 48rem) {
+  [data-density="tiny"] nav.rail { --rail: calc(var(--reddb-spatial-control-height-lg) + 2 * var(--reddb-spatial-gap-sm) + 1px); }
+  [data-density="tiny"] nav.rail span { position: absolute; clip-path: inset(50%); }
+  .menu-closed .sidebar:not(.native-panel) { display: none; }
+}
 .rail a { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: .3rem; min-height: 3.8rem; border-radius: .45rem; color: var(--muted); font-size: .7rem; text-decoration: none; font-weight: 600; }
 /* Let the native rail size the column and stretch its shadow wrapper to the available height. */
 div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content; }
@@ -59,7 +66,6 @@ div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content
 .nav-group h3 { margin-top: 0; }
 .nav-group a { display: block; padding: .36rem .6rem; border-radius: .25rem; font-size: .87rem; text-decoration: none; }
 .nav-group a[aria-current] { color: var(--accent); background: var(--reddb-color-state-selected); font-weight: 600; }
-.reader.guide { --sidebar: 16rem; }
 main { grid-column: 3; min-width: 0; }
 .reading { padding: var(--reddb-spatial-inset-lg) clamp(1.25rem, 3.5vw, var(--reddb-spatial-section-inset)) 2rem; }
 .reader-pair + .reader-pair { margin-top: var(--reddb-spatial-layout-gap-md); }

@@ -17,7 +17,6 @@
   import { bindFareTransaction, formatFare } from './fare-transaction'
   import { bindRouteLab, openRouteLab } from './route-lab'
 
-  import CodeField from '@reddb-io/design-system/data/CodeField'
 
   type DeveloperRequest = ComponentProps<typeof DeveloperRequestInspector>['requests'][number]
   type RequestPhase = NonNullable<DeveloperRequest['phases']>[number]
@@ -126,6 +125,9 @@
   const report: engine.Progress = (label, fraction) => { progress = { label, fraction } }
   let cityCountries = $state.raw(new Map<string, string>())
   let airports = $state.raw(new Map<string, string>())
+  // Article code is already highlighted at build time. Load editing grammars on demand.
+  let CodeField = $state.raw<typeof import('@reddb-io/design-system/data/CodeField').default>()
+  let editorUnavailable = $state(false)
   let editor = $state<HTMLFormElement>()
   let panelVersion = $state(0), composing = $state(false), outcome = $state('all')
   const shown = $derived(history.filter(entry => outcome === 'all' || entry.status === outcome))
@@ -331,6 +333,9 @@
     }
     if (!editor?.isConnected) panelVersion++
     composing = true; drawerOpen = false; consoleOpen = true
+    editorUnavailable = false
+    try { CodeField ??= (await import('@reddb-io/design-system/data/CodeField')).default }
+    catch { editorUnavailable = true; return }
     await tick()
     editor?.querySelector('textarea')?.focus()
   }
@@ -438,7 +443,7 @@
         <div class="tools-row console-controls">
           {@render outcomeFilter()}
           <span>{history.length} {history.length === 1 ? 'query' : 'queries'} this session</span>
-          <Button variant="secondary" size="sm" aria-expanded={composing} onclick={() => composing = !composing}>SQL editor</Button>
+          <Button variant="secondary" size="sm" aria-expanded={composing} onclick={() => { if (composing) composing = false; else void editEntry() }}>SQL editor</Button>
         </div>
         {#if cloudEnabled}
           <div class="cloud-ask tools-form">
@@ -463,7 +468,9 @@
             {/if}
           </div>
         {/if}
-        {#if composing}
+        {#if composing && !CodeField}
+          <p role="status">{editorUnavailable ? 'Could not load the SQL editor. Reopen it to retry.' : 'Loading SQL editor…'}</p>
+        {:else if composing && CodeField}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions: the form delegates Ctrl+Enter from the native SQL textbox. -->
           <form class="tools-form" bind:this={editor} onsubmit={e => {
             e.preventDefault()
