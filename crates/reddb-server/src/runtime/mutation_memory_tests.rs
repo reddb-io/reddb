@@ -1686,7 +1686,7 @@ fn b260_probe_other_models() {
                 if let Err(e) = rt.execute_query(sql) { println!("PROBE {sql}: {e}"); }
             }
             if early { rt.checkpoint().expect("c"); show(&rt, "empty"); }
-            for sql in ["INSERT INTO vecs VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')", "INSERT INTO net NODE (label, name) VALUES ('p', 'a')", r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1, "note": "alpha"})"#] {
+            for sql in ["INSERT INTO vecs VECTOR (embedding, content) VALUES ([1.0, 0.0], 'a')", "INSERT INTO net NODE (label, name) VALUES ('p', 'a')", r#"INSERT INTO docs DOCUMENT VALUES ({"id": 1, "note": "alpha"})"#] {
                 if let Err(e) = rt.execute_query(sql) { println!("PROBE {sql}: {e}"); }
             }
             rt.checkpoint().expect("c"); show(&rt, "filled");
