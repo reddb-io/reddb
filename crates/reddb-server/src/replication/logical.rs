@@ -87,7 +87,14 @@ fn decode_catalog_create(
         return Err(invalid());
     }
     let (expect_table, model, options) = match record.operation {
-        ChangeOperation::CreateKv => {
+        ChangeOperation::CreateKv
+        | ChangeOperation::CreateDocument
+        | ChangeOperation::CreateVector => {
+            let model = match record.operation {
+                ChangeOperation::CreateDocument => CollectionModel::Document,
+                ChangeOperation::CreateVector => CollectionModel::Vector,
+                _ => CollectionModel::KV,
+            };
             let owner = record
                 .metadata
                 .as_ref()
@@ -101,7 +108,7 @@ fn decode_catalog_create(
                 .transpose()?;
             (
                 false,
-                CollectionModel::KV,
+                model,
                 CatalogCreateOptions {
                     owner,
                     ..Default::default()
@@ -149,6 +156,16 @@ fn decode_catalog_create(
         contract.declared_model == model
     };
     if !contracts.is_empty() || contract.name != record.collection || !model_ok {
+        return Err(invalid());
+    }
+    // Replay must enforce the same allocation bound as local DDL before
+    // the vector index can be materialized, including during restore.
+    if model == CollectionModel::Vector
+        && (!contract.vector_dimension.is_some_and(|dimension| {
+            (1..=crate::RedDBRuntime::MAX_VECTOR_DIMENSION).contains(&dimension)
+        }) || contract.vector_metric.is_none()
+            || contract.vector_index_strategy != crate::catalog::VectorIndexStrategy::Turbo)
+    {
         return Err(invalid());
     }
     Ok((contract, options))
@@ -251,6 +268,10 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
         }
         db.persist_metadata()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    }
+    if record.operation == ChangeOperation::CreateVector {
+        // As on standalone CREATE, a failed eager reservation is retried lazily.
+        let _ = db.turbo_state(&record.collection);
     }
     if let Some(runtime) = runtime {
         // On a primary, execute_create_table installs PK and tenant indexes
@@ -1516,6 +1537,8 @@ impl LogicalChangeApplier {
                 .unwrap_or(0),
             ChangeOperation::Delete => 0,
             ChangeOperation::CreateKv
+            | ChangeOperation::CreateVector
+            | ChangeOperation::CreateDocument
             | ChangeOperation::CreateTenantTable
             | ChangeOperation::CreateTable
             | ChangeOperation::CreateIndex
@@ -1966,6 +1989,8 @@ impl LogicalChangeApplier {
                 replayed_xid = entity.max_transaction_id();
             }
             ChangeOperation::CreateKv
+            | ChangeOperation::CreateVector
+            | ChangeOperation::CreateDocument
             | ChangeOperation::CreateTenantTable
             | ChangeOperation::CreateTable
             | ChangeOperation::CreateIndex
@@ -2009,6 +2034,8 @@ impl LogicalChangeApplier {
                             .collect(),
                         ChangeOperation::Delete => Vec::new(),
                         ChangeOperation::CreateKv
+                        | ChangeOperation::CreateVector
+                        | ChangeOperation::CreateDocument
                         | ChangeOperation::CreateTenantTable
                         | ChangeOperation::CreateTable
                         | ChangeOperation::CreateIndex

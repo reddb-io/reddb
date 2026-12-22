@@ -2251,16 +2251,17 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn create_replicated_catalog(
+    pub(super) fn create_replicated_catalog(
         &self,
         operation: ChangeOperation,
         contract: crate::physical::CollectionContract,
         metadata: Option<reddb_wire::replication::ChangeRecordJsonValue>,
     ) -> RedDBResult<()> {
-        let entity_kind = if operation == ChangeOperation::CreateKv {
-            "kv"
-        } else {
-            "table_row"
+        let entity_kind = match operation {
+            ChangeOperation::CreateKv => "kv",
+            ChangeOperation::CreateVector => "vector",
+            ChangeOperation::CreateDocument => "document",
+            _ => "table_row",
         };
         let record = ChangeRecord {
             term: self.current_replication_term(),

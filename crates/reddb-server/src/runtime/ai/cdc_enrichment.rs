@@ -343,6 +343,8 @@ fn change_touches_embed_fields(
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
         | ChangeOperation::CreateKv
+        | ChangeOperation::CreateVector
+        | ChangeOperation::CreateDocument
         | ChangeOperation::CreateTenantTable
         | ChangeOperation::CreateTable
         | ChangeOperation::CreateIndex => false,
@@ -370,6 +372,8 @@ fn change_touches_vision_field(
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
         | ChangeOperation::CreateKv
+        | ChangeOperation::CreateVector
+        | ChangeOperation::CreateDocument
         | ChangeOperation::CreateTenantTable
         | ChangeOperation::CreateTable
         | ChangeOperation::CreateIndex => false,
@@ -400,6 +404,8 @@ fn change_touches_moderate_fields(
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
         | ChangeOperation::CreateKv
+        | ChangeOperation::CreateVector
+        | ChangeOperation::CreateDocument
         | ChangeOperation::CreateTenantTable
         | ChangeOperation::CreateTable
         | ChangeOperation::CreateIndex => false,

@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::catalog::CollectionModel;
+use crate::replication::cdc::ChangeOperation;
 use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditFieldEscaper, Outcome};
 use crate::runtime::ddl::polymorphic_resolver;
 use reddb_engine::catalog::ddl::declared_column_contract_from_ddl;
@@ -22,10 +23,10 @@ fn vault_master_key_ref(collection: &str) -> String {
     format!("red.vault.{collection}.master_key")
 }
 
-/// Largest declared vector dimension.
-const MAX_VECTOR_DIMENSION: usize = 65_536;
-
 impl RedDBRuntime {
+    /// Shared by local DDL and catalog replay before reserving index memory.
+    pub(crate) const MAX_VECTOR_DIMENSION: usize = 65_536;
+
     fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
@@ -404,9 +405,11 @@ impl RedDBRuntime {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
         let store = self.inner.db.snapshot().store();
-        let replicate_kv =
-            query.collection_model == CollectionModel::KV && self.primary_replication().is_some();
-        let _publication = replicate_kv.then(|| store.vault_publication_lock.lock());
+        let replicate = matches!(
+            query.collection_model,
+            CollectionModel::KV | CollectionModel::Document
+        ) && self.primary_replication().is_some();
+        let _publication = replicate.then(|| store.vault_publication_lock.lock());
         let label = polymorphic_resolver::model_name(query.collection_model);
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
@@ -426,7 +429,7 @@ impl RedDBRuntime {
             self.reject_vault_transaction()?;
             self.provision_vault_key_material(&query.name, query.vault_own_master_key)?;
         }
-        if !replicate_kv {
+        if !replicate {
             store
                 .create_collection(&query.name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -514,8 +517,17 @@ impl RedDBRuntime {
             )
         };
         contract.description = query.description.clone();
-        if replicate_kv {
-            self.create_replicated_kv(contract, crate::runtime::impl_core::current_tenant())?;
+        if replicate {
+            let tenant = crate::runtime::impl_core::current_tenant();
+            if query.collection_model == CollectionModel::KV {
+                self.create_replicated_kv(contract, tenant)?;
+            } else {
+                self.create_replicated_catalog(
+                    ChangeOperation::CreateDocument,
+                    contract,
+                    tenant.map(Into::into),
+                )?;
+            }
         } else {
             self.inner
                 .db
@@ -636,36 +648,12 @@ impl RedDBRuntime {
                         .unwrap_or(crate::storage::engine::distance::DistanceMetric::Cosine),
                     if_not_exists: query.if_not_exists,
                 };
-                let result = self.execute_create_vector(raw_query, &create)?;
-                if let Some(mut contract) =
-                    self.inner.db.snapshot().collection_contract(&query.name)
-                {
-                    let mut changed = false;
-                    if contract.vector_index_strategy != crate::catalog::VectorIndexStrategy::Turbo
-                    {
-                        contract.vector_index_strategy = crate::catalog::VectorIndexStrategy::Turbo;
-                        changed = true;
-                    }
-                    if let Some(description) = &query.description {
-                        contract.description = Some(description.clone());
-                        changed = true;
-                    }
-                    if changed {
-                        self.inner
-                            .db
-                            .snapshot()
-                            .save_collection_contract(contract)
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                        self.schema_vocabulary_sync_descriptions(&query.name);
-                    }
-                }
-                self.inner
-                    .db
-                    .snapshot()
-                    .persist_metadata()
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                let _ = self.inner.db.snapshot().turbo_state(&query.name);
-                return Ok(result);
+                // Include the description in the original contract, before WAL publication.
+                return self.create_vector_with_description(
+                    raw_query,
+                    &create,
+                    query.description.as_deref(),
+                );
             }
             // KIND blockchain / ledger — ADR 0087: stored on top of a
             // Table-shaped collection with `TableProfile::Ledger` persisted
@@ -787,19 +775,31 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateVectorQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        self.create_vector_with_description(raw_query, query, None)
+    }
+
+    fn create_vector_with_description(
+        &self,
+        raw_query: &str,
+        query: &CreateVectorQuery,
+        description: Option<&str>,
+    ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
         // The index reserves memory per dimension, and the size comes from the
         // statement, so bound it before creating or persisting anything.
-        if query.dimension > MAX_VECTOR_DIMENSION {
+        if query.dimension > Self::MAX_VECTOR_DIMENSION {
             return Err(RedDBError::Query(format!(
-                "VECTOR DIM must not exceed {MAX_VECTOR_DIMENSION}, got {}",
+                "VECTOR DIM must not exceed {}, got {}",
+                Self::MAX_VECTOR_DIMENSION,
                 query.dimension
             )));
         }
         let store = self.inner.db.snapshot().store();
+        let replicate = self.primary_replication().is_some();
+        let publication = replicate.then(|| store.vault_publication_lock.lock());
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -814,42 +814,54 @@ impl RedDBRuntime {
             )));
         }
 
-        store
-            .create_collection(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner
-            .db
-            .snapshot()
-            .save_collection_contract(vector_collection_contract(query))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{}", query.name),
-                &crate::serde_json::Value::String(tenant_id),
-            );
+        let mut contract = vector_collection_contract(query);
+        contract.description = description.map(str::to_owned);
+        let tenant = crate::runtime::impl_core::current_tenant();
+        if replicate {
+            self.create_replicated_catalog(
+                ChangeOperation::CreateVector,
+                contract,
+                tenant.map(Into::into),
+            )?;
+        } else {
+            store
+                .create_collection(&query.name)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            self.inner
+                .db
+                .snapshot()
+                .save_collection_contract(contract)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if let Some(tenant_id) = tenant {
+                store.set_config_tree(
+                    &format!("collection_tenants.{}", query.name),
+                    &crate::serde_json::Value::String(tenant_id),
+                );
+            }
+            // ADR 0087 — `vector_collection_contract` sets
+            // `VectorIndexStrategy::Turbo` directly on `CollectionContract`
+            // (no hidden `red.config` kind marker). Pre-existing vector
+            // collections without the contract strategy or legacy marker stay on
+            // the brute-force fallback path.
+            self.inner
+                .db
+                .snapshot()
+                .persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            // Eagerly materialise the per-collection turbo state so the
+            // TurboExtent (when the store is paged) is reserved at CREATE
+            // time rather than on the first INSERT. Failures are swallowed
+            // — the lazy path in `turbo_state` retries on next access.
+            let _ = self.inner.db.snapshot().turbo_state(&query.name);
         }
-        // ADR 0087 — `vector_collection_contract` sets
-        // `VectorIndexStrategy::Turbo` directly on `CollectionContract`
-        // (no hidden `red.config` kind marker). Pre-existing vector
-        // collections without the contract strategy or legacy marker stay on
-        // the brute-force fallback path.
-        self.inner
-            .db
-            .snapshot()
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        // Eagerly materialise the per-collection turbo state so the
-        // TurboExtent (when the store is paged) is reserved at CREATE
-        // time rather than on the first INSERT. Failures are swallowed
-        // — the lazy path in `turbo_state` retries on next access.
-        let _ = self.inner.db.snapshot().turbo_state(&query.name);
+        drop(publication);
         self.invalidate_result_cache();
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
                 collection: query.name.clone(),
                 columns: Vec::new(),
                 type_tags: Vec::new(),
-                description: None,
+                description: description.map(str::to_owned),
             },
         );
 
@@ -6142,6 +6154,206 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn b160_empty_pair(sql: &str, duplicate: &str, model: crate::catalog::CollectionModel) {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::{AwaitOutcome, ReplicationConfig};
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use reddb_engine::catalog::codec::collection_contract_to_json;
+        use std::time::Duration;
+
+        // Keep derived WAL, slot and audit files independent on each side.
+        let primary_dir = tempfile::tempdir().unwrap();
+        let replica_dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = format!("http://{address}");
+        let open = |primary: bool| {
+            let (dir, config) = if primary {
+                (&primary_dir, ReplicationConfig::primary())
+            } else {
+                let mut config = ReplicationConfig::replica(endpoint.clone());
+                config.poll_interval_ms = 20;
+                (&replica_dir, config)
+            };
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join("data.rdb"))
+                    .with_storage_profile(
+                        crate::StorageDeployPreset::PrimaryReplicaSmall.selection(),
+                    )
+                    .unwrap()
+                    .with_replication(config)
+                    .with_replica_loop_enabled(false),
+            )
+            .unwrap()
+        };
+        let verify = |runtime: &RedDBRuntime| {
+            let db = runtime.db();
+            assert!(db.store().get_collection("empty_items").is_some());
+            let contract = db.collection_contract("empty_items").unwrap();
+            assert_eq!(contract.declared_model, model);
+            if model == crate::catalog::CollectionModel::Vector {
+                assert_eq!(contract.vector_dimension, Some(7));
+                assert_eq!(
+                    contract.vector_metric,
+                    Some(reddb_types::distance::DistanceMetric::L2)
+                );
+                assert_eq!(
+                    contract.vector_index_strategy,
+                    crate::catalog::VectorIndexStrategy::Turbo
+                );
+                assert!(db.turbo_state("empty_items").is_some());
+            }
+            assert!(runtime
+                .execute_query("SELECT * FROM empty_items")
+                .unwrap()
+                .result
+                .records
+                .is_empty());
+            collection_contract_to_json(&contract)
+        };
+        let expected = {
+            let primary = open(true);
+            let replica = open(false);
+            let server = RedDBGrpcServer::with_options(
+                primary.clone(),
+                GrpcServerOptions {
+                    bind_addr: address.to_string(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    enabled: false,
+                    require_auth: false,
+                    ..Default::default()
+                })),
+            );
+            let executor = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let task = executor.spawn(async move { server.serve_on(listener).await.unwrap() });
+            replica.start_replica_loop(endpoint.clone());
+            assert_eq!(primary.primary_logical_head_lsn(), 0);
+            primary.execute_query(sql).unwrap();
+            assert_eq!(primary.primary_logical_head_lsn(), 1);
+            primary.execute_query(duplicate).unwrap();
+            assert_eq!(primary.primary_logical_head_lsn(), 1);
+            // Wait for one real follower ACK. No inserts or replica-side DDL.
+            let ack = primary.await_replica_acks(1, 1, Duration::from_secs(20));
+            replica.stop_replica_loop();
+            task.abort();
+            drop(executor);
+            assert_eq!(ack, AwaitOutcome::Reached(1));
+            let expected = verify(&primary);
+            assert_eq!(verify(&replica), expected);
+            primary.checkpoint().unwrap();
+            replica.checkpoint().unwrap();
+            expected
+        };
+        // No server or replica loop is running on reopen, so catch-up cannot
+        // mask a missing or partially persisted contract.
+        for primary in [true, false] {
+            assert_eq!(verify(&open(primary)), expected);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn b160_empty_vector_replicates_before_insert_and_reopens() {
+        b160_empty_pair(
+            "CREATE VECTOR empty_items DIM 7 METRIC L2",
+            "CREATE VECTOR IF NOT EXISTS empty_items DIM 3 METRIC cosine",
+            crate::catalog::CollectionModel::Vector,
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn b160_empty_document_replicates_before_insert_and_reopens() {
+        b160_empty_pair(
+            "CREATE DOCUMENT empty_items",
+            "CREATE DOCUMENT IF NOT EXISTS empty_items",
+            crate::catalog::CollectionModel::Document,
+        );
+    }
+
+    #[test]
+    fn b160_table_kv_and_described_vector_keep_distinct_catalog_contracts() {
+        use crate::catalog::CollectionModel;
+        use crate::replication::ReplicationConfig;
+        use crate::runtime::impl_core::{clear_current_tenant, set_current_tenant};
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .unwrap();
+        let replica = RedDBRuntime::in_memory().unwrap();
+        let mut applied = 0;
+        for (name, sql, model) in [
+            ("accounts", "CREATE TABLE accounts (id INT PRIMARY KEY)", CollectionModel::TABLE),
+            ("settings", "CREATE KV settings", CollectionModel::KV),
+            ("docs", "CREATE DOCUMENT docs", CollectionModel::Document),
+            ("emb", "CREATE COLLECTION emb KIND vector.turbo DIM 3 METRIC cosine DESCRIPTION 'Search embeddings'", CollectionModel::Vector),
+        ] {
+            set_current_tenant("b160_owner".into());
+            let result = primary.execute_query(sql);
+            clear_current_tenant();
+            result.unwrap();
+            let expected = applied + 1;
+            assert_eq!(primary.primary_logical_head_lsn(), expected);
+            b93_sync_primary_to_replica(&primary, &replica, &mut applied);
+            assert_eq!(applied, expected);
+            for rt in [&primary, &replica] {
+                let db = rt.db();
+                let contract = db.collection_contract(name).unwrap();
+                assert_eq!(contract.declared_model, model);
+                if model == CollectionModel::Vector {
+                    assert_eq!(contract.description.as_deref(), Some("Search embeddings"));
+                }
+                assert_eq!(db.store().try_get_config(&format!("collection_tenants.{name}")).unwrap(),
+                    Some(Value::text("b160_owner")));
+            }
+        }
+    }
+
+    #[test]
+    fn b160_invalid_vector_and_mismatched_catalog_records_leave_no_collection() {
+        use crate::replication::cdc::{ChangeOperation, ChangeRecord};
+        use crate::replication::logical::apply_catalog_create;
+
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let db = runtime.db();
+        let mut contract = super::vector_collection_contract(&super::CreateVectorQuery {
+            name: "invalid_emb".into(),
+            dimension: 4,
+            metric: reddb_types::distance::DistanceMetric::Cosine,
+            if_not_exists: false,
+        });
+        let mut record = ChangeRecord::for_refresh(1, 1, "invalid_emb", Vec::new());
+        record.refresh_records = None;
+        record.entity_kind = "vector".into();
+        for (operation, dimension) in [
+            (ChangeOperation::CreateTable, Some(4)),
+            (ChangeOperation::CreateDocument, Some(4)),
+            (ChangeOperation::CreateVector, None),
+            (ChangeOperation::CreateVector, Some(0)),
+            (
+                ChangeOperation::CreateVector,
+                Some(RedDBRuntime::MAX_VECTOR_DIMENSION + 1),
+            ),
+        ] {
+            record.operation = operation;
+            contract.vector_dimension = dimension;
+            record.entity_bytes = Some(crate::physical::serialize_collection_contracts(
+                std::slice::from_ref(&contract),
+            ));
+            assert!(apply_catalog_create(&db, &record).is_err());
+            assert!(db.store().get_collection("invalid_emb").is_none());
+            assert!(db.collection_contract("invalid_emb").is_none());
+        }
+    }
+
     fn b93_sync_primary_to_replica(
         primary: &RedDBRuntime,
         replica: &RedDBRuntime,
@@ -6208,9 +6420,6 @@ mod tests {
             primary
                 .execute_query("CREATE DOCUMENT b93_doc")
                 .expect("create doc on primary");
-            replica
-                .execute_query("CREATE DOCUMENT b93_doc")
-                .expect("create doc on replica");
             primary
                 .execute_query(
                     r#"INSERT INTO b93_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 50})"#,
@@ -6336,7 +6545,6 @@ mod tests {
             let replica = open_replica();
 
             primary.execute_query("CREATE DOCUMENT b93_rec").unwrap();
-            replica.execute_query("CREATE DOCUMENT b93_rec").unwrap();
             primary
                 .execute_query(
                     r#"INSERT INTO b93_rec DOCUMENT VALUES ({"doc_id": 10, "amount": 500})"#,
@@ -6472,7 +6680,6 @@ mod tests {
                 .unwrap();
 
             primary.execute_query("CREATE DOCUMENT b93b_doc").unwrap();
-            replica.execute_query("CREATE DOCUMENT b93b_doc").unwrap();
             primary
                 .execute_query(
                     r#"INSERT INTO b93b_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 10, "tag": "a"})"#,

@@ -117,6 +117,8 @@ pub fn change_record_from_entity(
         | ChangeOperation::Refresh
         | ChangeOperation::Transaction
         | ChangeOperation::CreateKv
+        | ChangeOperation::CreateVector
+        | ChangeOperation::CreateDocument
         | ChangeOperation::CreateTenantTable
         | ChangeOperation::CreateTable
         | ChangeOperation::CreateIndex => None,

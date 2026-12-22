@@ -25,6 +25,8 @@ pub enum ChangeOperation {
     CreateTenantTable,
     CreateTable,
     CreateIndex,
+    CreateVector,
+    CreateDocument,
 }
 
 impl ChangeOperation {
@@ -44,6 +46,8 @@ impl ChangeOperation {
             "create_tenant_table" => Some(Self::CreateTenantTable),
             "create_table" => Some(Self::CreateTable),
             "create_index" => Some(Self::CreateIndex),
+            "create_vector" => Some(Self::CreateVector),
+            "create_document" => Some(Self::CreateDocument),
             _ => None,
         }
     }
@@ -59,6 +63,8 @@ impl ChangeOperation {
             Self::CreateTenantTable => "create_tenant_table",
             Self::CreateTable => "create_table",
             Self::CreateIndex => "create_index",
+            Self::CreateVector => "create_vector",
+            Self::CreateDocument => "create_document",
         }
     }
 
@@ -69,7 +75,12 @@ impl ChangeOperation {
     pub fn is_catalog_create(self) -> bool {
         matches!(
             self,
-            Self::CreateKv | Self::CreateTenantTable | Self::CreateTable | Self::CreateIndex
+            Self::CreateKv
+                | Self::CreateTenantTable
+                | Self::CreateTable
+                | Self::CreateIndex
+                | Self::CreateVector
+                | Self::CreateDocument
         )
     }
 
@@ -84,6 +95,8 @@ impl ChangeOperation {
             Self::CreateTenantTable => 7,
             Self::CreateTable => 8,
             Self::CreateIndex => 9,
+            Self::CreateVector => 10,
+            Self::CreateDocument => 11,
         }
     }
 
@@ -98,6 +111,8 @@ impl ChangeOperation {
             7 => Some(Self::CreateTenantTable),
             8 => Some(Self::CreateTable),
             9 => Some(Self::CreateIndex),
+            10 => Some(Self::CreateVector),
+            11 => Some(Self::CreateDocument),
             _ => None,
         }
     }
@@ -890,6 +905,32 @@ fn hex_decode_string(field: &'static str, value: &str) -> Result<Vec<u8>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b160_catalog_tags_are_append_only_and_round_trip_on_both_transports() {
+        use ChangeOperation::*;
+        for (op, byte, name) in [
+            (CreateKv, 6, "create_kv"),
+            (CreateTenantTable, 7, "create_tenant_table"),
+            (CreateTable, 8, "create_table"),
+            (CreateIndex, 9, "create_index"),
+            (CreateVector, 10, "create_vector"),
+            (CreateDocument, 11, "create_document"),
+        ] {
+            assert!(op.is_catalog_create());
+            assert_eq!(op.to_wire_byte(), byte);
+            assert_eq!(op.as_wire_str(), name);
+            let mut record = stamped(1, 1, 1);
+            record.operation = op;
+            for bytes in [record.encode(), record.encode_compact()] {
+                let decoded = ChangeRecord::decode(&bytes).unwrap();
+                assert_eq!(decoded.operation, op);
+                assert_eq!(decoded.entity_bytes, record.entity_bytes);
+            }
+        }
+        assert_eq!(ChangeOperation::from_wire_byte(255), None);
+        assert_eq!(ChangeOperation::from_wire_str("create_unknown"), None);
+    }
 
     #[test]
     fn change_record_round_trips_json_wire_payload() {
