@@ -704,7 +704,6 @@ pub(crate) fn runtime_vector_matches(
         }
     }
     crate::runtime::function_budget::charge(0)?;
-    drop(consider);
     if let (Some(generation), Some(builder)) = (sq8_generation, sq8_builder) {
         if let Some(index) = builder.finish(generation) {
             db.vector_sq8_cache()

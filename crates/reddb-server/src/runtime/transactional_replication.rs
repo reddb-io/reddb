@@ -287,6 +287,9 @@ pub(crate) struct PendingPrimaryOutbox {
     wal_coords: Option<(usize, u64, u64)>,
 }
 
+// Every replicated commit builds one `PendingFsync` and consumes it at once.
+// Boxing it would add an allocation to the commit path.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum StagedPrimaryOutbox {
     PendingFsync {
         wal_pending: crate::storage::unified::store::PendingResultCacheAppend,
@@ -1357,11 +1360,7 @@ impl RedDBRuntime {
 
         let mut durable_records = Vec::with_capacity(count);
         let mut total_encoded_bytes = 0usize;
-        for (idx, (&eid, bytes)) in entity_ids
-            .iter()
-            .zip(entity_bytes_batch.into_iter())
-            .enumerate()
-        {
+        for (idx, (&eid, bytes)) in entity_ids.iter().zip(entity_bytes_batch).enumerate() {
             let record = ChangeRecord {
                 term,
                 lsn: first_lsn + idx as u64,
