@@ -1,9 +1,19 @@
-use reddb_server::replication::{AwaitOutcome, CommitPolicy, ReplicationConfig};
+use reddb_grpc_proto::{self as proto, red_db_client::RedDbClient};
+use reddb_server::replication::{AwaitOutcome, CommitPolicy, QuorumConfig, ReplicationConfig};
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
-use reddb_server::{RedDBError, RedDBOptions, RedDBRuntime};
-use reddb_wire::redwire::{Frame, MessageKind};
-use std::sync::Mutex;
+use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
+use reddb_server::wire::redwire::start_redwire_listener_on;
+use reddb_server::{RedDBError, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_wire::legacy::WireValue;
+use reddb_wire::query_with_params::ParamValue;
+use reddb_wire::redwire::{self, Frame, MessageKind};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 static ENV: Mutex<()> = Mutex::new(());
 
@@ -50,10 +60,19 @@ fn primary_restarted_with(
     policy: Option<&str>,
     setup: impl FnOnce(&RedDBRuntime),
 ) -> RedDBRuntime {
+    restarted_with(ReplicationConfig::primary(), folder, policy, setup)
+}
+
+fn restarted_with(
+    replication: ReplicationConfig,
+    folder: &tempfile::TempDir,
+    policy: Option<&str>,
+    setup: impl FnOnce(&RedDBRuntime),
+) -> RedDBRuntime {
     let open = || {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(folder.path().join("data.rdb"))
-                .with_replication(ReplicationConfig::primary()),
+                .with_replication(replication.clone()),
         )
         .expect("open the primary")
     };
@@ -688,4 +707,353 @@ fn cte_reads_do_not_acquire_a_write_commit_policy() {
         .expect("valid primary setup or SQL statement");
     assert!(result.result.records.is_empty());
     assert_eq!(runtime.primary_logical_head_lsn(), start);
+}
+
+fn primary_with_quorum(quorum: QuorumConfig) -> RedDBRuntime {
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::in_memory()
+            .with_replication(ReplicationConfig::primary().with_quorum(quorum)),
+    )
+    .expect("quorum primary");
+    runtime
+        .execute_query("CREATE TABLE commits (id BIGINT)")
+        .expect("create table");
+    runtime
+}
+
+#[test]
+fn b208_quorum_needs_enough_replicas_at_the_commit() {
+    let _lock = ENV.lock().expect("environment lock");
+    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
+    let runtime =
+        primary_with_quorum(QuorumConfig::sync(2).with_timeout(Duration::from_millis(50)));
+    let replicas = runtime.primary_replication().expect("primary");
+    let insert = || {
+        runtime
+            .execute_query("INSERT INTO commits (id) VALUES (1)")
+            .expect("insert");
+        runtime.primary_logical_head_lsn()
+    };
+    let commit = |lsn| runtime.enforce_commit_policy_for_request(lsn, Some(CommitPolicy::Quorum));
+    let assert_uncertain = |lsn, case: &str| match commit(lsn) {
+        Err(RedDBError::CommitUncertain { lsn: actual, .. }) => assert_eq!(actual, lsn, "{case}"),
+        other => panic!("{case}: {other:?}"),
+    };
+
+    let first = insert();
+    assert_uncertain(first, "no replicas");
+    for id in ["replica-a", "replica-b"] {
+        replicas.ensure_replica_registered(id, 0);
+    }
+    assert_uncertain(first, "connected, nothing confirmed");
+    replicas.ack_replica_lsn("replica-a", first, first);
+    assert_uncertain(first, "one of two");
+    replicas.ack_replica_lsn("replica-b", first, first - 1);
+    assert_uncertain(first, "applied but not durable");
+    replicas.ack_replica_lsn("replica-b", first, first);
+    commit(first).expect("two of two");
+
+    let second = insert();
+    replicas.ack_replica_lsn("replica-a", second, second);
+    assert_uncertain(second, "one replica stopped");
+    commit(first).expect("the earlier commit stays confirmed");
+}
+
+/// Replicas that confirm every commit until dropped.
+struct LiveReplicas {
+    running: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveReplicas {
+    fn start(runtime: &RedDBRuntime, ids: &'static [&'static str]) -> Self {
+        let primary = runtime.primary_replication().expect("primary");
+        for id in ids {
+            primary.ensure_replica_registered(id, 0);
+        }
+        let running = Arc::new(AtomicBool::new(true));
+        let keep_running = Arc::clone(&running);
+        let thread = std::thread::spawn(move || {
+            while keep_running.load(Ordering::Acquire) {
+                let lsn = primary.current_logical_lsn();
+                for id in ids {
+                    primary.ack_replica_lsn(id, lsn, lsn);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self {
+            running,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for LiveReplicas {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.thread
+            .take()
+            .expect("replica thread")
+            .join()
+            .expect("replicas");
+    }
+}
+
+async fn http_insert(address: SocketAddr, id: usize) -> Result<(), String> {
+    let mut stream = TcpStream::connect(address).await.expect("connect HTTP");
+    let body = format!(r#"{{"query":"INSERT INTO commits (id) VALUES ({id})"}}"#);
+    let request = format!(
+        "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.expect("send");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.expect("read");
+    if response.starts_with("HTTP/1.1 200") {
+        return Ok(());
+    }
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+    Err(response)
+}
+
+fn grpc_result<T>(reply: Result<T, tonic::Status>) -> Result<(), String> {
+    reply.map(|_| ()).map_err(|status| {
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+        status.message().to_string()
+    })
+}
+
+async fn redwire_send(stream: &mut TcpStream, kind: MessageKind, payload: Vec<u8>) -> Frame {
+    let frame = redwire::build_request_frame(1, kind, payload).expect("frame");
+    redwire::write_frame_async(stream, &frame)
+        .await
+        .expect("send frame");
+    redwire::read_frame_async(stream).await.expect("read frame")
+}
+
+async fn redwire_connect(address: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.expect("connect RedWire");
+    stream
+        .write_all(&[redwire::REDWIRE_MAGIC, 1])
+        .await
+        .expect("preface");
+    let hello = redwire::handshake::Hello {
+        versions: vec![1],
+        auth_methods: vec!["anonymous".into()],
+        features: redwire::FEATURE_TYPED_MUTATIONS,
+        client_name: None,
+        read_only: false,
+    };
+    let reply = redwire_send(&mut stream, MessageKind::Hello, hello.to_payload()).await;
+    assert_eq!(reply.kind, MessageKind::HelloAck);
+    let reply = redwire_send(&mut stream, MessageKind::AuthResponse, b"{}".to_vec()).await;
+    assert_eq!(reply.kind, MessageKind::AuthOk);
+    stream
+}
+
+fn redwire_result(reply: Frame) -> Result<(), String> {
+    match reply.kind {
+        MessageKind::Error => Err(String::from_utf8_lossy(&reply.payload).into_owned()),
+        MessageKind::Result | MessageKind::BulkOk => Ok(()),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+/// Reads PostgreSQL messages until the server is ready and returns the error.
+async fn postgres_result(stream: &mut TcpStream) -> Result<(), String> {
+    let mut result = Ok(());
+    loop {
+        let kind = stream.read_u8().await.expect("message kind");
+        let length = stream.read_u32().await.expect("message length") as usize;
+        let mut body = vec![0; length - 4];
+        stream.read_exact(&mut body).await.expect("message body");
+        match kind {
+            b'E' => result = Err(String::from_utf8_lossy(&body).into_owned()),
+            b'Z' => return result,
+            _ => {}
+        }
+    }
+}
+
+async fn postgres_insert(address: SocketAddr, id: usize) -> Result<(), String> {
+    let mut stream = TcpStream::connect(address).await.expect("connect PGWire");
+    let mut startup = 196_608u32.to_be_bytes().to_vec();
+    startup.extend_from_slice(b"user\0postgres\0database\0reddb\0\0");
+    stream
+        .write_u32(startup.len() as u32 + 4)
+        .await
+        .expect("startup length");
+    stream.write_all(&startup).await.expect("startup");
+    postgres_result(&mut stream).await.expect("session");
+    // Parse, bind, execute and sync an unnamed statement.
+    let parse = format!("\0INSERT INTO commits (id) VALUES ({id})\0\0\0");
+    let messages: [(u8, &[u8]); 4] = [
+        (b'P', parse.as_bytes()),
+        (b'B', &[0; 8]),
+        (b'E', &[0; 5]),
+        (b'S', &[]),
+    ];
+    for (kind, body) in messages {
+        stream.write_u8(kind).await.expect("message kind");
+        stream
+            .write_u32(body.len() as u32 + 4)
+            .await
+            .expect("message length");
+        stream.write_all(body).await.expect("message body");
+    }
+    postgres_result(&mut stream).await
+}
+
+/// Starts every server and writes one row through each kind of write.
+async fn insert_on_every_protocol(
+    runtime: &RedDBRuntime,
+) -> Vec<(&'static str, Result<(), String>)> {
+    let bind = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        (listener, address)
+    };
+    let shared = Arc::new(runtime.clone());
+
+    let (listener, http) = bind();
+    RedDBServer::new(runtime.clone()).serve_in_background_on(listener);
+    let (listener, grpc) = bind();
+    let server = RedDBGrpcServer::new(runtime.clone());
+    tokio::spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let redwire = listener.local_addr().expect("address");
+    let redwire_runtime = Arc::clone(&shared);
+    tokio::spawn(async move {
+        start_redwire_listener_on(listener, redwire_runtime)
+            .await
+            .expect("RedWire server")
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let postgres = listener.local_addr().expect("address");
+    let config = PgWireConfig {
+        bind_addr: postgres.to_string(),
+        ..PgWireConfig::default()
+    };
+    tokio::spawn(async move {
+        start_pg_wire_listener_on(listener, config, shared)
+            .await
+            .expect("PGWire server")
+    });
+
+    let mut grpc = RedDbClient::connect(format!("http://{grpc}"))
+        .await
+        .expect("connect gRPC");
+    let mut wire = redwire_connect(redwire).await;
+    let typed = redwire::encode_typed_insert(&redwire::TypedInsertRequest {
+        collection: "commits".into(),
+        fields: vec![redwire::TypedInsertField {
+            name: "id".into(),
+            value: ParamValue::Int(5),
+        }],
+    })
+    .expect("typed insert");
+    let bulk = redwire::encode_bulk_binary_payload("commits", &["id"], &[vec![WireValue::I64(6)]])
+        .expect("binary insert");
+    vec![
+        ("HTTP query", http_insert(http, 1).await),
+        (
+            "gRPC query",
+            grpc_result(
+                grpc.query(proto::QueryRequest {
+                    query: "INSERT INTO commits (id) VALUES (2)".into(),
+                    ..Default::default()
+                })
+                .await,
+            ),
+        ),
+        (
+            "gRPC row",
+            grpc_result(
+                grpc.create_row(proto::JsonCreateRequest {
+                    collection: "commits".into(),
+                    payload_json: r#"{"fields":{"id":3}}"#.into(),
+                })
+                .await,
+            ),
+        ),
+        (
+            "RedWire query",
+            redwire_result(
+                redwire_send(
+                    &mut wire,
+                    MessageKind::Query,
+                    b"INSERT INTO commits (id) VALUES (4)".to_vec(),
+                )
+                .await,
+            ),
+        ),
+        (
+            "RedWire typed insert",
+            redwire_result(redwire_send(&mut wire, MessageKind::TypedInsert, typed).await),
+        ),
+        (
+            "RedWire binary insert",
+            redwire_result(redwire_send(&mut wire, MessageKind::BulkInsertBinary, bulk).await),
+        ),
+        ("PGWire statement", postgres_insert(postgres, 7).await),
+    ]
+}
+
+/// Runs one write per protocol and checks every answer. The server started
+/// with `policy`.
+fn check_every_protocol(policy: &str, runtime: &RedDBRuntime, confirmed: bool) {
+    let servers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("server runtime");
+    let results = servers.block_on(insert_on_every_protocol(runtime));
+    servers.shutdown_background();
+    for (protocol, result) in &results {
+        match result {
+            Ok(()) => assert!(confirmed, "{policy}, {protocol}: reported success"),
+            Err(error) => assert!(
+                !confirmed && error.contains("is stored on this server"),
+                "{policy}, {protocol}: {error}"
+            ),
+        }
+    }
+    // An unconfirmed write is still committed on the primary.
+    let rows = runtime
+        .execute_query("SELECT id FROM commits")
+        .expect("read rows");
+    assert_eq!(rows.result.records.len(), results.len(), "{policy}");
+}
+
+#[test]
+fn b208_every_protocol_reports_a_commit_without_replicas_as_uncertain() {
+    let _lock = ENV.lock().expect("environment lock");
+    let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("50"));
+    for policy in ["quorum", "ack_n=1"] {
+        let folder = tempfile::tempdir().expect("folder");
+        let quorum = QuorumConfig::sync(1).with_timeout(Duration::from_millis(50));
+        let replication = ReplicationConfig::primary().with_quorum(quorum);
+        let runtime = restarted_with(replication, &folder, Some(policy), |_| {});
+        check_every_protocol(policy, &runtime, false);
+    }
+}
+
+#[test]
+fn b208_every_protocol_confirms_a_commit_on_a_live_majority() {
+    let _lock = ENV.lock().expect("environment lock");
+    let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("20000"));
+    for policy in ["quorum", "ack_n=2"] {
+        let folder = tempfile::tempdir().expect("folder");
+        let quorum = QuorumConfig::sync(2).with_timeout(Duration::from_secs(20));
+        let replication = ReplicationConfig::primary().with_quorum(quorum);
+        let runtime = restarted_with(replication, &folder, Some(policy), |_| {});
+        runtime
+            .primary_replication()
+            .expect("primary")
+            .ensure_replica_registered("stopped", 0);
+        let _replicas = LiveReplicas::start(&runtime, &["replica-a", "replica-b"]);
+        check_every_protocol(policy, &runtime, true);
+    }
 }
