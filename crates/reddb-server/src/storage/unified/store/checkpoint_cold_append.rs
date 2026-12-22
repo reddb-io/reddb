@@ -1283,6 +1283,9 @@ impl UnifiedStore {
                 wait,
                 |source, removed| {
                     let mut changed_xid_high_water_mark = 0;
+                    // The live manager includes inserts omitted from the durable image.
+                    // The sorted union below visits each changed or deferred ID once.
+                    let mut published_count = manager.count() as u64;
                     let result = (|| {
                         // The store and the sole backing source are the only tree owners.
                         // Owned cursors can outlive their source: check their separate pin.
@@ -1524,7 +1527,16 @@ impl UnifiedStore {
                             }
                             let before_key = old.as_ref().and_then(key_posting);
                             if image == PublishedImage::Deferred {
-                                // The published image of the row stays as it is.
+                                // Subtract only an omitted insert. An existing key, including
+                                // a row with a pending delete, still occupies the tree.
+                                if old.is_none() {
+                                    let Some(count) = published_count.checked_sub(1) else {
+                                        return super::checkpoint_delta::declined(
+                                            "deferred inserts exceed the live collection count",
+                                        );
+                                    };
+                                    published_count = count;
+                                }
                                 after_key = before_key.clone();
                             }
                             if before_key != after_key {
@@ -1685,7 +1697,7 @@ impl UnifiedStore {
                                 summary.roots.insert(collection.to_owned(), root);
                             }
                         }
-                        Some((root, manager.count() as u64))
+                        Some((root, published_count))
                     } else {
                         None
                     };
@@ -1718,5 +1730,187 @@ impl UnifiedStore {
             }
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod catalog_count_tests {
+    use crate::api::DurabilityMode;
+    use crate::runtime::mvcc::set_current_connection_id;
+    use crate::{RedDBOptions, RedDBRuntime};
+    use std::path::Path;
+
+    fn open(path: &Path) -> RedDBRuntime {
+        let mut rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(path)
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_auto_checkpoint(0)
+                .with_durability_mode(DurabilityMode::Strict),
+        )
+        .unwrap();
+        rt.stop_background_tasks_for_test();
+        rt
+    }
+
+    fn run(rt: &RedDBRuntime, connection: u64, sql: &str) {
+        set_current_connection_id(connection);
+        rt.execute_query(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+
+    fn assert_count(rt: &RedDBRuntime, visible: usize) {
+        set_current_connection_id(1);
+        let rows = rt
+            .execute_query("SELECT id FROM c ORDER BY id")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), visible);
+        // Count physical keys independently: a committed MVCC delete can keep a
+        // key until vacuum, while an excluded insert must have no key at all.
+        rt.db()
+            .store()
+            .get_collection("c")
+            .unwrap()
+            .try_with_pinned_backing(|view| {
+                let mut cursor = view.source().cursor()?;
+                let mut physical = 0;
+                while cursor.next_record(1024 * 1024)?.is_some() {
+                    physical += 1;
+                }
+                assert_eq!(
+                    view.total_entities(),
+                    physical,
+                    "wrong count at root {}",
+                    view.root_page()
+                );
+                Ok(())
+            })
+            .unwrap()
+            .expect("expected a disk base");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Open,
+        Rollback,
+        Commit,
+        CommitAfterCut,
+    }
+
+    fn exercise(first_cut_open: bool, finish: Outcome, delete: bool, extra_insert: bool) {
+        let original = crate::runtime::execution_context::current_connection_id();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("count.rdb");
+        let rt = open(&path);
+        run(&rt, 1, "SET CONFIG runtime.result_cache.enabled = false");
+        run(&rt, 1, "CREATE TABLE c (id INTEGER, grp INTEGER)");
+        run(&rt, 1, "CREATE INDEX by_grp ON c (grp) USING BTREE");
+        let insert = |connection, start: usize, count: usize| {
+            let values = (start..start + count)
+                .map(|id| format!("({id},{id})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            run(
+                &rt,
+                connection,
+                &format!("INSERT INTO c (id, grp) VALUES {values}"),
+            );
+        };
+        let base: usize = if first_cut_open { 256 } else { 2048 };
+        for start in (1..=base).step_by(256) {
+            insert(1, start, 256);
+        }
+        if !first_cut_open {
+            rt.checkpoint().unwrap();
+            assert_count(&rt, base);
+        }
+        run(&rt, 2, "BEGIN");
+        insert(2, 900_000, 16);
+        if delete {
+            run(&rt, 2, "DELETE FROM c WHERE id = 1");
+        }
+        if first_cut_open || matches!(finish, Outcome::CommitAfterCut) {
+            set_current_connection_id(1);
+            rt.checkpoint().unwrap();
+            assert_count(&rt, base);
+        }
+        match finish {
+            Outcome::Open => {}
+            Outcome::Commit | Outcome::CommitAfterCut => run(&rt, 2, "COMMIT"),
+            Outcome::Rollback => run(&rt, 2, "ROLLBACK"),
+        }
+        set_current_connection_id(1);
+        if extra_insert {
+            insert(1, base + 1, 8);
+        }
+        rt.checkpoint().unwrap();
+        let committed = matches!(finish, Outcome::Commit | Outcome::CommitAfterCut);
+        let expected = base
+            + 8 * usize::from(extra_insert)
+            + if committed {
+                16 - usize::from(delete)
+            } else {
+                0
+            };
+        assert_count(&rt, expected);
+        if matches!(finish, Outcome::Open) {
+            run(&rt, 2, "ROLLBACK");
+            set_current_connection_id(1);
+        }
+        assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
+        drop(rt);
+        let report = crate::storage::compact::scrub_paged(&path).unwrap();
+        assert!(
+            report.trees.findings.is_empty(),
+            "{:?}",
+            report.trees.findings
+        );
+        assert!(report.assets_verified);
+        assert_eq!(report.unclassified_pages, 0);
+        let reopened = open(&path);
+        assert_count(&reopened, expected);
+        let ids = reopened
+            .execute_query("SELECT id FROM c WHERE grp = 900000")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(ids.len(), usize::from(committed));
+        set_current_connection_id(original);
+    }
+
+    #[test]
+    fn b145b_committed_inserts_are_counted() {
+        exercise(false, Outcome::Commit, false, true);
+    }
+
+    #[test]
+    fn b145b_open_inserts_stay_out_of_the_catalog() {
+        exercise(false, Outcome::Open, false, true);
+    }
+
+    #[test]
+    fn b145b_rolled_back_inserts_stay_out_of_the_catalog() {
+        exercise(false, Outcome::Rollback, false, true);
+    }
+
+    #[test]
+    fn b145b_sparse_delta_after_first_base_with_pending_inserts() {
+        for outcome in [Outcome::Open, Outcome::Rollback, Outcome::CommitAfterCut] {
+            for extra_insert in [false, true] {
+                exercise(true, outcome, false, extra_insert);
+            }
+        }
+    }
+
+    #[test]
+    fn b145b_insert_committed_after_a_cut_enters_the_next_count() {
+        exercise(false, Outcome::CommitAfterCut, false, true);
+    }
+
+    #[test]
+    fn b145b_pending_delete_keeps_its_physical_key() {
+        exercise(false, Outcome::CommitAfterCut, true, true);
     }
 }
