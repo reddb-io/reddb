@@ -91,19 +91,83 @@ pub fn encode_store_wal_tx_batch_slices(actions: &[&[u8]]) -> io::Result<Vec<u8>
     Ok(out)
 }
 
-/// Encode owned pre-encoded `StoreWalActionFrame` buffers into a single
-/// checksummed atomic transaction batch envelope (`RDBETXB1`).
-pub fn encode_store_wal_tx_batch(actions: &[Vec<u8>]) -> io::Result<Vec<u8>> {
-    let slices: Vec<&[u8]> = actions.iter().map(Vec::as_slice).collect();
-    encode_store_wal_tx_batch_slices(&slices)
+/// Length of the one envelope that holds every action of `payloads`.
+///
+/// `None` when they must stay separate: there is only one, one of them is not a
+/// store action, or the envelope would exceed the length field of a WAL frame.
+pub(crate) fn merged_store_wal_payloads_len(payloads: &[Vec<u8>]) -> Option<u32> {
+    if payloads.len() < 2 {
+        return None;
+    }
+    let mut len = STORE_WAL_TX_BATCH_MIN_BYTES as u64;
+    for payload in payloads {
+        len += if is_store_wal_tx_batch_envelope(payload) {
+            payload.len().checked_sub(STORE_WAL_TX_BATCH_MIN_BYTES)? as u64
+        } else if payload.len() >= 2 && payload[0] == STORE_WAL_ACTION_VERSION {
+            4 + payload.len() as u64
+        } else {
+            return None;
+        };
+    }
+    u32::try_from(len).ok()
 }
 
-/// Verify magic, version, trailing CRC32, action count, exact framing, and
-/// return all contained raw `StoreWalActionFrame` byte slices without copying.
+/// Append to `out` one envelope that holds every action of `payloads` in order,
+/// and return the hash of what it appended.
 ///
-/// Rejects any truncated, bit-flipped, nested, empty, or trailing-garbage
-/// payload before the caller applies any sub-action.
-pub fn decode_store_wal_tx_batch_slices(bytes: &[u8]) -> io::Result<Vec<&[u8]>> {
+/// Each envelope is checked and merged in one pass, so sharing a frame hashes
+/// the payloads as often as writing them separately.
+pub(crate) fn append_merged_store_wal_payloads(
+    out: &mut Vec<u8>,
+    payloads: &[Vec<u8>],
+) -> io::Result<crc32fast::Hasher> {
+    let start = out.len();
+    out.extend_from_slice(&STORE_WAL_TX_BATCH_MAGIC);
+    out.extend_from_slice(&STORE_WAL_TX_BATCH_VERSION.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    let mut count = 0u32;
+    let mut merged = crc32fast::Hasher::new();
+    for payload in payloads {
+        let actions_start = out.len();
+        if !is_store_wal_tx_batch_envelope(payload) {
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            merged.update(&out[actions_start..]);
+            count += 1;
+            continue;
+        }
+        let envelope = split_store_wal_tx_batch(payload)?;
+        out.extend_from_slice(envelope.actions);
+        let mut actions = crc32fast::Hasher::new();
+        actions.update(&out[actions_start..]);
+        let mut whole = crc32fast::Hasher::new();
+        whole.update(envelope.header);
+        whole.combine(&actions);
+        check_store_wal_tx_batch_crc(envelope.stored_crc, whole.finalize())?;
+        merged.combine(&actions);
+        count += envelope.count;
+    }
+    let actions_start = start + STORE_WAL_TX_BATCH_HEADER_BYTES;
+    out[actions_start - 4..actions_start].copy_from_slice(&count.to_le_bytes());
+    let mut hash = crc32fast::Hasher::new();
+    hash.update(&out[start..actions_start]);
+    hash.combine(&merged);
+    let checksum = hash.clone().finalize().to_le_bytes();
+    out.extend_from_slice(&checksum);
+    hash.update(&checksum);
+    Ok(hash)
+}
+
+struct StoreWalTxBatchParts<'a> {
+    header: &'a [u8],
+    count: u32,
+    /// `([len: u32 LE][bytes])*`
+    actions: &'a [u8],
+    stored_crc: u32,
+}
+
+/// Split an envelope without checking its checksum.
+fn split_store_wal_tx_batch(bytes: &[u8]) -> io::Result<StoreWalTxBatchParts<'_>> {
     if bytes.len() < STORE_WAL_TX_BATCH_MIN_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -123,14 +187,17 @@ pub fn decode_store_wal_tx_batch_slices(bytes: &[u8]) -> io::Result<Vec<&[u8]>> 
             format!("unsupported store wal tx batch version: {version}"),
         ));
     }
-    let body_end = bytes.len() - STORE_WAL_TX_BATCH_CHECKSUM_BYTES;
-    let stored_crc = u32::from_le_bytes([
-        bytes[body_end],
-        bytes[body_end + 1],
-        bytes[body_end + 2],
-        bytes[body_end + 3],
-    ]);
-    let computed_crc = crc32fast::hash(&bytes[..body_end]);
+    let (header, rest) = bytes.split_at(STORE_WAL_TX_BATCH_HEADER_BYTES);
+    let (actions, crc) = rest.split_at(rest.len() - STORE_WAL_TX_BATCH_CHECKSUM_BYTES);
+    Ok(StoreWalTxBatchParts {
+        header,
+        count: u32::from_le_bytes([header[10], header[11], header[12], header[13]]),
+        actions,
+        stored_crc: u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]),
+    })
+}
+
+fn check_store_wal_tx_batch_crc(stored_crc: u32, computed_crc: u32) -> io::Result<()> {
     if stored_crc != computed_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -139,7 +206,26 @@ pub fn decode_store_wal_tx_batch_slices(bytes: &[u8]) -> io::Result<Vec<&[u8]>> 
             ),
         ));
     }
-    let count = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    Ok(())
+}
+
+/// Encode owned pre-encoded `StoreWalActionFrame` buffers into a single
+/// checksummed atomic transaction batch envelope (`RDBETXB1`).
+pub fn encode_store_wal_tx_batch(actions: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    let slices: Vec<&[u8]> = actions.iter().map(Vec::as_slice).collect();
+    encode_store_wal_tx_batch_slices(&slices)
+}
+
+/// Verify magic, version, trailing CRC32, action count, exact framing, and
+/// return all contained raw `StoreWalActionFrame` byte slices without copying.
+///
+/// Rejects any truncated, bit-flipped, nested, empty, or trailing-garbage
+/// payload before the caller applies any sub-action.
+pub fn decode_store_wal_tx_batch_slices(bytes: &[u8]) -> io::Result<Vec<&[u8]>> {
+    let envelope = split_store_wal_tx_batch(bytes)?;
+    let body_end = bytes.len() - STORE_WAL_TX_BATCH_CHECKSUM_BYTES;
+    check_store_wal_tx_batch_crc(envelope.stored_crc, crc32fast::hash(&bytes[..body_end]))?;
+    let count = envelope.count as usize;
     if count == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

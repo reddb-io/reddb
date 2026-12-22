@@ -333,7 +333,7 @@ Row-table (`TABLE` model) metric set:
 | `projection_lag` | `NULL` | Difference between `current_lsn` and `last_materialized_lsn`. |
 | `checkpoints_completed` | `NULL` | Number of checkpoints completed by this runtime. |
 | `last_checkpoint_duration_ms` | `NULL` | Duration of the last completed checkpoint in milliseconds. |
-| `pending_wal_records` | `NULL` | Pending embedded WAL records in the single-file artifact; `0` for non-embedded runtimes. |
+| `pending_wal_records` | `NULL` | Pending embedded WAL records in the single-file artifact. Commits confirmed by the same disk sync count as one record; `0` for non-embedded runtimes. |
 | `null_count` | column name | Number of rows where the column is `NULL` or absent. |
 | `distinct_count` | column name | Number of distinct non-null values in the column. |
 | `most_common_values` | column name | Array of the column's most common values (hottest first, capped). Only platform administrators get these rows. |
