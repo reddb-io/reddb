@@ -106,6 +106,37 @@ fn salvage_keeps_the_commits_before_damaged_wal() {
 }
 
 #[test]
+fn salvage_recovers_a_log_larger_than_a_new_file_starts_with() {
+    let dir = temp_dir("large-wal");
+    let commits: Vec<Vec<u8>> = (1..=5).map(|byte| vec![byte; 50_000]).collect();
+    for (name, snapshot) in [("empty", Vec::new()), ("snapshot", native_snapshot())] {
+        let source = dir.path().join(format!("source-{name}.rdb"));
+        let destination = dir.path().join(format!("recovered-{name}.rdb"));
+        EmbeddedRdbArtifact::create_with_snapshot(&source, &snapshot).expect("source");
+        EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(&source, &snapshot, 1024 * 1024)
+            .expect("grow the WAL");
+        for commit in &commits {
+            EmbeddedRdbArtifact::append_wal_payloads(&source, std::slice::from_ref(commit))
+                .expect("commit");
+        }
+
+        let report = salvage_embedded_store(&source, &destination).expect("salvage");
+        assert!(report.skipped_regions.is_empty(), "{report:?}");
+        let recovered = EmbeddedRdbArtifact::open(&destination).expect("open recovered");
+        assert_eq!(
+            EmbeddedRdbArtifact::read_snapshot(&recovered)
+                .expect("snapshot")
+                .unwrap_or_default(),
+            snapshot
+        );
+        assert_eq!(
+            EmbeddedRdbArtifact::read_wal_payloads(&recovered).expect("WAL"),
+            commits
+        );
+    }
+}
+
+#[test]
 fn salvage_carves_snapshot_when_superblocks_and_manifest_are_destroyed() {
     let dir = temp_dir("carving");
     let source = dir.path().join("source.rdb");
