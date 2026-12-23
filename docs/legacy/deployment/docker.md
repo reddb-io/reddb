@@ -119,7 +119,8 @@ runtime still applies the file after storage opens so write-if-absent
 - `primary-replica` declares `REDDB_NODE_ROLE=primary|replica`; the rendered
   command selects the process role.
 - `cluster` runs the standalone process role today with cluster storage and
-  cluster discovery env. The range ownership and sharding contract is documented
+  cluster discovery env. **It has no login yet, so run it only in a private
+  network.** The range ownership and sharding contract is documented
   in [Cluster Sharding](../architecture/cluster-sharding.md); the container
   profile should not be treated as full production multi-writer serving yet.
 

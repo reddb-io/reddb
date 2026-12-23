@@ -59,17 +59,29 @@ counted from 0:
 ## Tips
 
 - Send many rows in one request. A request for every row is much slower.
-- To load a file with one JSON object on each line, build the request with `jq`. Use jq 1.7 or
-  newer: older versions round large numbers, such as times in nanoseconds.
-
-  ```bash
-  jq -c -s '{items: map({fields: .})}' today.ndjson |
-    curl -X POST http://127.0.0.1:5000/collections/access_log/bulk/rows \
-      -H 'content-type: application/json' --data-binary @-
-  ```
-
 - For the highest speed from your own program, use the
   [binary bulk insert over gRPC](grpc.md#binary-bulk-insert).
+
+## Large files
+
+**Send at most 10,000 rows in one request, and run `POST /checkpoint` now and then and once at
+the end.** Otherwise the server may stop saving in the background: memory, log and files grow,
+and the start after a crash takes long.
+
+This loads a file with one JSON object on each line. It needs jq 1.7 or newer: older versions
+round large numbers, such as times in nanoseconds.
+
+```bash
+split -l 10000 today.ndjson part-
+for file in part-*; do
+  jq -c -s '{items: map({fields: .})}' "$file" |
+    curl --fail-with-body -X POST http://127.0.0.1:5000/collections/access_log/bulk/rows \
+      -H 'content-type: application/json' --data-binary @-
+done
+curl -X POST http://127.0.0.1:5000/checkpoint
+```
+
+For more than about 100,000 rows, call `/checkpoint` inside the loop too.
 
 ## See also
 

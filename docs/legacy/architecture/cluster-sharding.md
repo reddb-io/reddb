@@ -25,6 +25,19 @@ The implementation lives under `crates/reddb-server/src/cluster/`, especially:
   Cauchy Reed-Solomon `k+m` erasure coding and checksum/watermark-verified
   `ArchivedRangeReplica` disaster recovery.
 
+> [!WARNING]
+> A cluster with several writing servers has no login yet. Run it only in a private network.
+
+If you start a member with `--require-auth`, `--auth` or `--vault`, with `REDDB_REQUIRE_AUTH=true` or with
+a first user, it stops with one of these messages:
+
+```text
+refusing to run auth bootstrap on a cluster-shaped boot (no explicit auth bootstrap input) — no concrete authority owner is available
+REDDB_BOOTSTRAP_PRESET is not supported in cluster-shaped boots yet
+```
+
+A start without any of these options stops with the first message too. Add `--dev` or `--no-auth`.
+
 ## Current Status
 
 | Capability | Status |

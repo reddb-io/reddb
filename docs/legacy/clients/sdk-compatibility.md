@@ -12,7 +12,7 @@ PLAN.md Phase 10.4. RedDB exposes four transports — PostgreSQL wire (v3), gRPC
 | RedWire (TCP) | `:5050` | `--wire-bind` | bearer / SCRAM-SHA-256 |
 | RedWire (TLS) | `:5050` | `--wire-tls-bind` + `--wire-tls-cert` / `--wire-tls-key` | bearer / SCRAM-SHA-256 |
 
-`/admin/*` and `/metrics` always live on the HTTP transport. `RED_ADMIN_BIND` and `RED_METRICS_BIND` add an address for them. They also stay reachable on the public one, so [block them in your proxy](../deployment/serverless.md#server-surfaces).
+`/admin/*` and `/metrics` always live on the HTTP transport. `RED_ADMIN_BIND` and `RED_METRICS_BIND` add an address for them. They also stay reachable on the public one, so [block them in your proxy](../deployment/serverless.md#server-surfaces). Open the metrics address only to your monitoring network.
 
 ## PostgreSQL wire protocol
 

@@ -187,13 +187,15 @@ The compose file mounts `./secrets/reddb_certificate.txt` at
 mode `0400`). The cert never lands on disk inside the container, never
 appears in `docker inspect`, and never gets baked into the image.
 
-Verify the vault is unsealed:
+Check that the vault is open. Log in with the administrator that you created:
 
 ```bash
-curl -s http://127.0.0.1:5000/admin/status \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" | jq '.vault'
-# {"state":"unsealed","backend":"page-2-3","cipher":"aes-256-gcm"}
+curl -s http://127.0.0.1:5000/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username": "admin", "password": "<password>"}'
 ```
+
+If the answer has a `token`, the vault is open.
 
 ---
 
