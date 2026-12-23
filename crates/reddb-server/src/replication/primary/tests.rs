@@ -884,6 +884,85 @@ fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
 }
 
 #[test]
+fn a_part_of_a_record_is_removed_before_the_next_append() {
+    type Append = fn(&LogicalWalSpool) -> io::Result<()>;
+    let appends: [(&str, Append); 3] = [
+        ("one", |spool| {
+            spool.append_batch_buffered(&[(2, b"two".as_slice())])
+        }),
+        ("several", |spool| {
+            spool.append_batch_buffered(&[(2, b"two".as_slice()), (3, b"three".as_slice())])
+        }),
+        ("synced", |spool| spool.append(2, b"two")),
+    ];
+    let record = reddb_file::encode_logical_wal_v3(1, None, 2, 0, b"two").expect("record");
+    for (name, append) in appends {
+        // The part can also be shorter than the first field of a record.
+        for part in [2, 20, record.len() - 1] {
+            let data_path = temp_data_path(&format!("spool_part_{name}_{part}"));
+            let spool_path = LogicalWalSpool::path_for(&data_path);
+            let spool = LogicalWalSpool::open(&data_path).expect("open spool");
+            spool.append(1, b"first").expect("first record");
+            // The part that arrived, and a handle that makes the write fail.
+            OpenOptions::new()
+                .append(true)
+                .open(&spool_path)
+                .and_then(|mut file| file.write_all(&record[..part]))
+                .expect("part of a record");
+            spool.state.lock().expect("state").writer =
+                Some(File::open(&spool_path).expect("read-only handle"));
+            append(&spool).expect_err("the write fails");
+            assert_eq!(spool.current_lsn(), 1);
+
+            append(&spool).expect("the same records again");
+            spool.append(9, b"last").expect("a later record");
+            let written = spool.read_since(0, usize::MAX).expect("read");
+            assert_eq!(
+                written.last().map(|(lsn, _)| *lsn),
+                Some(9),
+                "{name} {part}"
+            );
+            drop(spool);
+            let reopened = LogicalWalSpool::open(&data_path).expect("reopen");
+            assert_eq!(
+                reopened.read_since(0, usize::MAX).expect("read again"),
+                written,
+                "{name} {part}"
+            );
+            let _ = fs::remove_file(spool_path);
+        }
+    }
+}
+
+#[test]
+fn a_failed_append_does_not_forget_the_sync_of_earlier_records() {
+    type Append = fn(&LogicalWalSpool) -> io::Result<()>;
+    let appends: [Append; 3] = [
+        |spool| spool.append_batch_buffered(&[(2, b"two".as_slice())]),
+        |spool| spool.append_batch_buffered(&[(2, b"two".as_slice()), (3, b"three".as_slice())]),
+        |spool| spool.append(2, b"two"),
+    ];
+    for (index, append) in appends.into_iter().enumerate() {
+        let data_path = temp_data_path(&format!("spool_unsynced_{index}"));
+        let spool_path = LogicalWalSpool::path_for(&data_path);
+        let spool = LogicalWalSpool::open(&data_path).expect("open spool");
+        spool
+            .append_batch_buffered(&[(1, b"first".as_slice())])
+            .expect("a record without a sync");
+        spool.state.lock().expect("state").writer =
+            Some(File::open(&spool_path).expect("read-only handle"));
+        append(&spool).expect_err("the write fails");
+        assert!(spool.state.lock().expect("state").dirty, "{index}");
+
+        spool.sync_data().expect("sync with a new handle");
+        assert!(!spool.state.lock().expect("state").dirty, "{index}");
+        assert_eq!(spool.read_since(0, usize::MAX).expect("read").len(), 1);
+        drop(spool);
+        let _ = fs::remove_file(spool_path);
+    }
+}
+
+#[test]
 fn rpc_ack_wakes_commit_waiter_immediately_and_flushes_dirty_slots() {
     let data_path = temp_data_path("rpc_ack_dirty_slots");
     let primary = PrimaryReplication::new(Some(&data_path));

@@ -510,6 +510,9 @@ struct LogicalWalSpoolState {
     /// True when buffered (outbox-backed) bytes have been written to `writer`
     /// without a subsequent `sync_data()` barrier.
     dirty: bool,
+    /// A write failed, so the file can end with a part of a record. Readers
+    /// stop there, and nothing may be written behind it.
+    cut_before_append: bool,
 }
 
 impl LogicalWalSpoolState {
@@ -584,6 +587,7 @@ impl LogicalWalSpool {
                 record_count,
                 writer: None,
                 dirty: false,
+                cut_before_append: false,
             }),
         })
     }
@@ -593,6 +597,14 @@ impl LogicalWalSpool {
         state: &'a mut LogicalWalSpoolState,
     ) -> io::Result<&'a mut File> {
         if state.writer.is_none() {
+            if state.cut_before_append {
+                // Windows refuses to shorten a file through an append handle.
+                let file = OpenOptions::new().write(true).open(path)?;
+                if file.metadata()?.len() > state.write_offset {
+                    file.set_len(state.write_offset)?;
+                }
+                state.cut_before_append = false;
+            }
             let file = OpenOptions::new().create(true).append(true).open(path)?;
             state.writer = Some(file);
         }
@@ -605,10 +617,14 @@ impl LogicalWalSpool {
     /// Flush any buffered (outbox-backed) bytes to disk via `sync_data()`.
     pub fn sync_data(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::sync_written(&self.path, &mut state)
+    }
+
+    /// A failed write drops the handle, but earlier records can still wait for
+    /// their sync. A new handle also syncs what the old one has written.
+    fn sync_written(path: &Path, state: &mut LogicalWalSpoolState) -> io::Result<()> {
         if state.dirty {
-            if let Some(file) = state.writer.as_mut() {
-                file.sync_data()?;
-            }
+            Self::ensure_writer(path, state)?.sync_data()?;
             state.dirty = false;
         }
         Ok(())
@@ -618,13 +634,12 @@ impl LogicalWalSpool {
     /// file renames on Windows).
     pub fn close_writer(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.dirty {
-            if let Some(file) = state.writer.as_mut() {
-                let _ = file.sync_data();
-            }
-            state.dirty = false;
-        }
+        let _ = Self::sync_written(&self.path, &mut state);
+        state.dirty = false;
         state.writer = None;
+        // A later promotion opens and repairs the file itself. This offset is
+        // then out of date and must not shorten the file any more.
+        state.cut_before_append = false;
     }
 
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
@@ -697,7 +712,7 @@ impl LogicalWalSpool {
             };
             if let Err(err) = write_result {
                 state.writer = None;
-                state.dirty = false;
+                state.cut_before_append = true;
                 return Err(err);
             }
             state.dirty = !sync;
@@ -724,7 +739,7 @@ impl LogicalWalSpool {
         };
         if let Err(err) = write_result {
             state.writer = None;
-            state.dirty = false;
+            state.cut_before_append = true;
             return Err(err);
         }
         state.dirty = !sync;
@@ -788,6 +803,7 @@ impl LogicalWalSpool {
         };
         if let Err(err) = write_result {
             state.writer = None;
+            state.cut_before_append = true;
             return Err(err);
         }
 
@@ -878,12 +894,7 @@ impl LogicalWalSpool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Drop any cached append handle before renaming over `self.path`
         // (required on Windows to avoid sharing violations).
-        if state.dirty {
-            if let Some(file) = state.writer.as_mut() {
-                file.sync_data()?;
-            }
-            state.dirty = false;
-        }
+        Self::sync_written(&self.path, &mut state)?;
         state.writer = None;
         let previous_lsn = state.current_lsn;
         let mut retained: Vec<_> = reddb_file::read_and_repair_logical_wal_entries(&self.path)?
