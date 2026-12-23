@@ -2083,6 +2083,114 @@ mod tests {
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 
+    /// Under load, other transactions are open when a checkpoint stops the
+    /// writers than when it prepared its work. The work must be used, without
+    /// the rows of a transaction that is open or was rolled back (B-730).
+    #[test]
+    fn prepared_work_is_used_although_other_transactions_are_open() {
+        run_with_server_stack(|| {
+            use crate::runtime::mvcc::set_current_connection_id;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rt = open_disk_runtime(&dir.path().join("kept.rdb"));
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                rt.execute_query(sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            };
+            run(1, "CREATE TABLE kept (id INTEGER, grp INTEGER, val TEXT)");
+            run(1, "CREATE UNIQUE INDEX kept_val ON kept (val)");
+            run(1, "CREATE INDEX kept_grp ON kept (grp) USING BTREE");
+            insert_rows(&rt, "kept", 0..2_048);
+            rt.checkpoint().expect("publish the table");
+            rt.checkpoint().expect("publish its indexes");
+            insert_rows(&rt, "kept", 2_048..3_072);
+            for (connection, id, val) in [(2, 5_000, "commits"), (3, 5_001, "rolls back")] {
+                run(connection, "BEGIN");
+                run(
+                    connection,
+                    &format!("INSERT INTO kept (id, grp, val) VALUES ({id}, 1, '{val}')"),
+                );
+            }
+            run(4, "BEGIN");
+            run(
+                4,
+                "INSERT INTO kept (id, grp, val) VALUES (5002, 1, 'stays open')",
+            );
+
+            let store = rt.db().store();
+            let prepared = store
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("prepare")
+                .expect("prepared work");
+            assert!(prepared.sparse_delta("kept").is_some(), "no delta");
+
+            run(2, "COMMIT");
+            run(3, "ROLLBACK");
+            run(5, "BEGIN");
+            run(
+                5,
+                "INSERT INTO kept (id, grp, val) VALUES (5003, 1, 'began later')",
+            );
+            let before = store.volume_delta_telemetry();
+            store
+                .persist_checkpoint(
+                    false,
+                    Some(&prepared),
+                    super::super::checkpoint_delta::ReaderDeferral::Never,
+                    None,
+                    &HashMap::new(),
+                )
+                .expect("publication");
+            let after = store.volume_delta_telemetry();
+            assert_eq!(
+                (after.off_lock_consumed, after.off_lock_aborted),
+                (before.off_lock_consumed + 1, before.off_lock_aborted),
+                "the prepared work was thrown away"
+            );
+
+            // What this checkpoint left on disk, not what closing would add.
+            let copy = tempfile::tempdir().expect("copy directory");
+            for file in std::fs::read_dir(dir.path()).expect("list files") {
+                let file = file.expect("file");
+                if file.file_type().expect("file type").is_file() {
+                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("copy");
+                }
+            }
+            let reopened = open_disk_runtime(&copy.path().join("kept.rdb"));
+            let rows = |runtime: &RedDBRuntime, condition: &str| {
+                set_current_connection_id(1);
+                runtime
+                    .execute_query(&format!("SELECT id FROM kept {condition}"))
+                    .expect(condition)
+                    .result
+                    .records
+                    .len()
+            };
+            for runtime in [&rt, &reopened] {
+                assert_eq!(rows(runtime, ""), 3_073);
+                assert_eq!(rows(runtime, "WHERE val = 'commits'"), 1);
+                assert_eq!(rows(runtime, "WHERE id > 5000"), 0);
+                assert_eq!(rows(runtime, "WHERE grp = 1"), 3_072 / 16 + 1);
+            }
+            let findings = reopened.verify_persisted_indexes("kept").expect("compare");
+            assert!(findings.is_empty(), "{findings:?}");
+            for (val, free) in [("commits", false), ("v-2500", false), ("rolls back", true)] {
+                let insert = reopened.execute_query(&format!(
+                    "INSERT INTO kept (id, grp, val) VALUES (6000, 1, '{val}')"
+                ));
+                assert_eq!(insert.is_ok(), free, "{val}");
+            }
+
+            run(4, "ROLLBACK");
+            run(5, "COMMIT");
+            rt.checkpoint().expect("next checkpoint");
+            assert_eq!(rows(&rt, ""), 3_074);
+            assert_eq!(rows(&rt, "WHERE val = 'began later'"), 1);
+            let findings = rt.verify_persisted_indexes("kept").expect("compare");
+            assert!(findings.is_empty(), "{findings:?}");
+        });
+    }
+
     /// The check ahead of a checkpoint may find a row published as it is and
     /// leave its table to a delta (B-538). A row that changes after the check
     /// must still be written.
