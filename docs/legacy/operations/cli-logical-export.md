@@ -58,6 +58,18 @@ line errors, and exits nonzero if any record failed. In `--json` mode a partial
 restore emits the CLI error envelope on stderr. The import can leave partial results.
 Use a fresh destination and check the exit status before using it.
 
+**A database from an old version, such as v1.26.7:** export it with v1.62.24 or
+later. The import can then show about a hundred lines like this and exit with 1:
+
+```text
+line 106: query error: permission denied: query error: collection name `red_config` is reserved (retired); ...
+```
+
+They are the old database's settings, under a name that is no longer used. Your
+rows are imported when no other error is listed. The old settings aren't, so set
+the ones you changed again. To avoid the messages, export only your own
+collections with `--collection NAME`.
+
 Regression command (build `red` first):
 
 ```sh
