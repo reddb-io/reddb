@@ -17,12 +17,22 @@ const NUMERIC: &[&str] = &[
     "ABS(a)",
     "ABS(a + 1)",
     "CAST(a AS TEXT)",
+    "CAST(a AS TEXT) || 'x'",
+    "COALESCE(CAST(a AS TEXT), 'none')",
+    "CONCAT(CAST(a AS TEXT), 'x')",
     "a + NULL",
     "CASE WHEN id > 0 THEN a + 1 ELSE 0 END",
     "COALESCE(a, 0) + 1",
     "a",
 ];
-const TEXT: &[&str] = &["s || 'x'", "'x' || s", "UPPER(s)", "LENGTH(s)", "s || s"];
+const TEXT: &[&str] = &[
+    "s || 'x'",
+    "'x' || s",
+    "UPPER(s)",
+    "LENGTH(s)",
+    "s || s",
+    "CONCAT(s, 'x')",
+];
 
 fn runtime() -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
@@ -96,10 +106,37 @@ fn an_update_stores_what_a_select_shows() {
             assert_eq!(text(&stored), text(&shown), "{case}");
             assert_eq!(text(&returned), text(&shown), "{case}");
             for (id, value) in &stored[1..] {
-                let null = !expr.contains("COALESCE");
+                // `CONCAT` leaves out what is `NULL`.
+                let null = !expr.contains("COALESCE") && !expr.contains("CONCAT(");
                 assert_eq!(value.is_null(), null, "{case}, row {id}: {value:?}");
             }
         }
+    }
+}
+
+#[test]
+fn a_cast_of_null_is_null_and_not_the_text() {
+    let runtime = runtime();
+    fill(&runtime, "table");
+    for (expr, one, missing) in [
+        ("CAST(a AS TEXT)", "7", "NULL"),
+        ("CAST(a AS FLOAT)", "7", "NULL"),
+        ("COALESCE(CAST(a AS TEXT), 'none')", "7", "none"),
+        ("CAST(a AS TEXT) || 'x'", "7x", "NULL"),
+        ("CONCAT(CAST(a AS TEXT), 'x')", "7x", "x"),
+        (
+            "CASE WHEN CAST(a AS TEXT) IS NULL THEN 1 ELSE 0 END",
+            "0",
+            "1",
+        ),
+    ] {
+        let sql = format!("SELECT id, {expr} AS v FROM t");
+        let expected = [
+            format!("1 {one}"),
+            format!("2 {missing}"),
+            format!("3 {missing}"),
+        ];
+        assert_eq!(text(&run(&runtime, &sql)), expected, "{sql}");
     }
 }
 
