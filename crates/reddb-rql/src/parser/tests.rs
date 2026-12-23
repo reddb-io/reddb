@@ -1202,6 +1202,31 @@ fn test_parse_where_not_in() {
 }
 
 #[test]
+fn not_between_is_the_negation_of_between() {
+    for (infix, prefix) in [
+        ("a NOT BETWEEN 1 AND 3", "NOT (a BETWEEN 1 AND 3)"),
+        ("a NOT BETWEEN low AND high", "NOT (a BETWEEN low AND high)"),
+        ("a NOT BETWEEN 1 AND high", "NOT (a BETWEEN 1 AND high)"),
+        ("a + 1 NOT BETWEEN 1 AND 3", "NOT (a + 1 BETWEEN 1 AND 3)"),
+        (
+            "a NOT BETWEEN 1 AND 3 AND b = 2",
+            "NOT (a BETWEEN 1 AND 3) AND b = 2",
+        ),
+    ] {
+        let filter = |condition: &str| {
+            let sql = format!("SELECT * FROM t1 WHERE {condition}");
+            match parse(&sql).unwrap_or_else(|error| panic!("{sql}: {error}")) {
+                QueryExpr::Table(table) => format!("{:?}", table.filter.expect("filter")),
+                other => panic!("{sql}: {other:?}"),
+            }
+        };
+        assert_eq!(filter(infix), filter(prefix), "{infix}");
+    }
+    assert!(parse("SELECT * FROM t1 WHERE a NOT 3").is_err());
+    assert!(parse("SELECT * FROM t1 WHERE a NOT BETWEEN 1").is_err());
+}
+
+#[test]
 fn test_parse_simple_match() {
     let query = parse("MATCH (h:Host) RETURN h").unwrap();
     if let QueryExpr::Graph(gq) = query {

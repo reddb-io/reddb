@@ -5705,3 +5705,55 @@ fn an_update_reports_an_invalid_regular_expression() {
     let result = rt.execute_query("SELECT id FROM people").expect("rows");
     assert_eq!(int_at(&result, 0, "id"), 1);
 }
+
+/// B-713: `NOT BETWEEN` was a syntax error in `WHERE`.
+#[test]
+fn not_between_selects_what_between_leaves_out() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    run("CREATE TABLE stock (id INT, n INT, low INT, high INT)");
+    run("INSERT INTO stock (id, n, low, high) VALUES (1, 5, 1, 9), (2, 15, 1, 9), (3, 25, 20, 30), (4, 35, 1, 9)");
+    let ids = |sql: &str| -> Vec<i64> {
+        run(sql)
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("id") {
+                Some(reddb_types::Value::Integer(id)) => *id,
+                other => panic!("{sql}: {other:?}"),
+            })
+            .collect()
+    };
+    for (condition, expected) in [
+        ("n NOT BETWEEN 10 AND 30", vec![1, 4]),
+        ("n NOT BETWEEN low AND high", vec![2, 4]),
+        ("n + 10 NOT BETWEEN 10 AND 30", vec![3, 4]),
+        ("n NOT BETWEEN 10 AND 30 AND id > 1", vec![4]),
+        ("stock.n NOT BETWEEN 10 AND 30", vec![1, 4]),
+    ] {
+        assert_eq!(
+            ids(&format!(
+                "SELECT id FROM stock WHERE {condition} ORDER BY id"
+            )),
+            expected,
+            "{condition}"
+        );
+    }
+    run("CREATE INDEX stock_n ON stock (n) USING BTREE");
+    assert_eq!(
+        ids("SELECT id FROM stock WHERE n NOT BETWEEN 10 AND 30 ORDER BY id"),
+        [1, 4]
+    );
+    assert_eq!(
+        run("UPDATE stock SET low = 0 WHERE n NOT BETWEEN 10 AND 30").affected_rows,
+        2
+    );
+    assert_eq!(
+        run("DELETE FROM stock WHERE n NOT BETWEEN 10 AND 30").affected_rows,
+        2
+    );
+    assert_eq!(ids("SELECT id FROM stock ORDER BY id"), [2, 3]);
+}
