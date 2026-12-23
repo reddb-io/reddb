@@ -113,7 +113,7 @@ CREATE TABLE events (id INT, meta TEXT)
 CREATE POLICY tenant_vecs ON articles
   USING (metadata.tenant = CURRENT_TENANT());
 
-CREATE POLICY tenant_jobs ON MESSAGES OF jobs
+CREATE POLICY tenant_jobs ON jobs
   USING (payload.tenant = CURRENT_TENANT());
 ```
 

@@ -1073,7 +1073,7 @@ the resource"; RLS answers "which entities inside it".
 | KV | Treat as table/document shape | `key`, `value.tenant`, generated columns |
 | Graph nodes and edges | `ON collection` | `tenant`, `visibility` |
 | Vectors | `ON collection` | `metadata.tenant`, `metadata.source` |
-| Queue messages | `ON MESSAGES OF queue` | `payload.tenant`, `payload.owner_id` |
+| Queue messages | `ON queue` | `payload.tenant`, `payload.owner_id` |
 | Time-series points | `ON series` | `tags.tenant`, `tags.host` |
 
 A predicate with `<>`, `NOT` or `NOT IN` can also show entities whose field is
@@ -1095,7 +1095,7 @@ CREATE POLICY tenant_graph ON social
 CREATE POLICY tenant_vectors ON embeddings
   USING (metadata.tenant = CURRENT_TENANT());
 
-CREATE POLICY tenant_jobs ON MESSAGES OF jobs
+CREATE POLICY tenant_jobs ON jobs
   USING (payload.tenant = CURRENT_TENANT());
 
 CREATE POLICY tenant_points ON metrics

@@ -171,7 +171,7 @@ CREATE POLICY tenant_vecs ON articles
   USING (metadata.tenant = CURRENT_TENANT());
 
 -- queue messages (payload-scoped)
-CREATE POLICY my_jobs ON MESSAGES OF jobs
+CREATE POLICY my_jobs ON jobs
   USING (payload.user_id = CURRENT_USER());
 
 -- timeseries points (tag-scoped)
