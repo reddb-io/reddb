@@ -1064,18 +1064,15 @@ impl RedDBRuntime {
 
         // If the target queue has a max_size and is full, route to DLQ.
         if let Some(max_size) = config.max_size {
-            let current_len = load_queue_message_views(store.as_ref(), queue)
-                .unwrap_or_default()
-                .len();
-            if current_len >= max_size {
-                EVENTS_DRAIN_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
-                return self.route_event_to_outbox_dlq(queue, payload, "queue_full");
-            }
             // Warn at 80% capacity.
-            if current_len * 10 >= max_size * 8 {
+            let near_capacity = max_size.saturating_mul(8).div_ceil(10);
+            if self.event_queue_holds(store.as_ref(), queue, near_capacity)? {
+                if self.event_queue_holds(store.as_ref(), queue, max_size)? {
+                    EVENTS_DRAIN_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    return self.route_event_to_outbox_dlq(queue, payload, "queue_full");
+                }
                 tracing::warn!(
                     queue = %queue,
-                    size = current_len,
                     max = max_size,
                     "event target queue near capacity"
                 );
@@ -1085,6 +1082,20 @@ impl RedDBRuntime {
         let id = self.enqueue_event_payload_raw(store.as_ref(), queue, &config, payload)?;
         EVENTS_ENQUEUED_TOTAL.fetch_add(1, Ordering::Relaxed);
         Ok(id)
+    }
+
+    /// Whether an event queue holds at least `limit` messages. Unlike
+    /// `QUEUE PUSH`, this also counts messages a policy hides from the writer.
+    fn event_queue_holds(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        limit: usize,
+    ) -> RedDBResult<bool> {
+        match super::queue_storage_index::capacity_reached(self, queue, limit)? {
+            Some(reached) => Ok(reached),
+            None => Ok(load_queue_message_views(store, queue)?.len() >= limit),
+        }
     }
 
     /// Route a failed event to `<queue>_outbox_dlq`, auto-creating it if needed.
@@ -5623,6 +5634,68 @@ mod presence_integration_tests {
             .store()
             .get_collection("t_events_outbox_dlq")
             .is_none());
+    }
+
+    fn queue_len(rt: &RedDBRuntime, queue: &str) -> u64 {
+        let answer = rt.execute_query(&format!("QUEUE LEN {queue}")).unwrap();
+        match answer.result.records[0].get("len") {
+            Some(Value::UnsignedInteger(len)) => *len,
+            other => panic!("length of {queue}: {other:?}"),
+        }
+    }
+
+    /// Also when a policy hides every message from the writer.
+    #[test]
+    fn events_stop_exactly_at_max_size_with_one_writer() {
+        for hidden in [false, true] {
+            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            rt.execute_query("CREATE QUEUE t_events MAX_SIZE 5")
+                .unwrap();
+            rt.execute_query("CREATE TABLE t (id INT) WITH EVENTS TO t_events")
+                .unwrap();
+            if hidden {
+                rt.execute_query("ALTER TABLE t_events ENABLE ROW LEVEL SECURITY")
+                    .unwrap();
+            }
+            for id in 0..8 {
+                rt.execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
+                    .unwrap();
+            }
+            if hidden {
+                rt.execute_query("ALTER TABLE t_events DISABLE ROW LEVEL SECURITY")
+                    .unwrap();
+            }
+            assert_eq!(queue_len(&rt, "t_events"), 5, "hidden: {hidden}");
+            assert_eq!(queue_len(&rt, "t_events_outbox_dlq"), 3, "hidden: {hidden}");
+        }
+    }
+
+    /// Counting and inserting are two steps, so each other writer can add one
+    /// event more. None may get lost.
+    #[test]
+    fn events_of_several_writers_stay_near_max_size() {
+        const WRITERS: u64 = 4;
+        const EACH: u64 = 10;
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE QUEUE t_events MAX_SIZE 5")
+            .unwrap();
+        rt.execute_query("CREATE TABLE t (id INT) WITH EVENTS TO t_events")
+            .unwrap();
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let rt = &rt;
+                scope.spawn(move || {
+                    for n in 0..EACH {
+                        let id = writer * EACH + n;
+                        rt.execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let kept = queue_len(&rt, "t_events");
+        assert!((5..5 + WRITERS).contains(&kept), "{kept}");
+        assert_eq!(kept + queue_len(&rt, "t_events_outbox_dlq"), WRITERS * EACH);
     }
 
     /// Issue #742 acceptance: `QUEUE READ` must register and refresh
