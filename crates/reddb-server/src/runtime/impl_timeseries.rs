@@ -4612,6 +4612,9 @@ mod hydration_tests {
             .expect("insert mixed");
 
             rt.checkpoint().expect("checkpoint");
+            if let Ok(ms) = std::env::var("PAUSE_MS") {
+                std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+            }
 
             let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
             let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
