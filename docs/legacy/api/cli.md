@@ -138,7 +138,7 @@ The reason after the path is one of: `the data file does not exist`, `the data p
 Install or inspect a systemd unit.
 
 ```bash
-red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 0.0.0.0:55055] [--http-bind 0.0.0.0:5000] [--path /var/lib/reddb/data.rdb]
+red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--path /var/lib/reddb/data.rdb]
 ```
 
 | Flag | Short | Default | Description |
@@ -160,12 +160,12 @@ Examples:
 sudo red service install \
   --binary /usr/local/bin/red \
   --path /var/lib/reddb/data.rdb \
-  --bind 0.0.0.0:5050
+  --bind 127.0.0.1:5050
 
 red service print-unit \
   --path /var/lib/reddb/data.rdb \
-  --grpc-bind 0.0.0.0:55055 \
-  --http-bind 0.0.0.0:5000
+  --grpc-bind 127.0.0.1:55055 \
+  --http-bind 127.0.0.1:5000
 ```
 
 ## red query
