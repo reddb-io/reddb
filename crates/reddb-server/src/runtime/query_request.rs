@@ -1943,7 +1943,10 @@ mod fast_classify_tests {
             .result
             .records
             .iter()
-            .map(|row| row.get(column).expect("column").display_string())
+            .map(|row| match row.get(column).expect("column") {
+                Value::Text(text) => text.to_string(),
+                value => value.display_string(),
+            })
             .collect();
         values.sort();
         values
@@ -2048,6 +2051,8 @@ mod fast_classify_tests {
         for sql in TENANT_ROWS {
             runtime.execute_query(sql).unwrap();
         }
+        let users = crate::auth::store::AuthStore::new(crate::auth::AuthConfig::default());
+        runtime.set_auth_store(std::sync::Arc::new(users));
         let clerk = SnapshotBundle {
             anonymous: false,
             peer: Default::default(),
