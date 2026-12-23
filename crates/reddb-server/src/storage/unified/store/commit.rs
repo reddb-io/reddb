@@ -9770,6 +9770,94 @@ mod tests {
             );
         }
     }
+    /// With delayed durability a crash may take the last update of a row, never
+    /// the row: the cleanup of its old version must not get ahead of it.
+    #[test]
+    fn a_crash_with_delayed_durability_takes_the_update_and_not_the_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |path: &Path| {
+            let mut options = crate::RedDBOptions::persistent(path)
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_durability_mode(DurabilityMode::Async)
+                .with_group_commit_window_ms(60_000)
+                .with_auto_checkpoint(0);
+            options.wal_lanes = Some(4);
+            let mut rt = crate::RedDBRuntime::with_options(options).expect("open");
+            rt.stop_background_tasks_for_test();
+            rt
+        };
+        let rt = open(&dir.path().join("delayed.rdb"));
+        let ids = |rt: &crate::RedDBRuntime| -> Vec<i64> {
+            let mut ids: Vec<i64> = rt
+                .execute_query("SELECT id FROM delayed")
+                .expect("read")
+                .result
+                .records
+                .iter()
+                .map(|row| match row.get("id") {
+                    Some(Value::Integer(id) | Value::BigInt(id)) => *id,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        rt.execute_query("CREATE TABLE delayed (id BIGINT PRIMARY KEY, n BIGINT)")
+            .expect("table");
+        let rows: Vec<String> = (0..40).map(|id| format!("({id}, 0)")).collect();
+        rt.execute_query(&format!(
+            "INSERT INTO delayed (id, n) VALUES {}",
+            rows.join(",")
+        ))
+        .expect("rows");
+        rt.checkpoint().expect("publish the table");
+        for id in 0..40 {
+            rt.execute_query(&format!("UPDATE delayed SET n = 1 WHERE id = {id}"))
+                .expect("update");
+        }
+        let store = rt.db().store();
+        let mut cursor = store
+            .mvcc_reclaim_cursor("delayed".into())
+            .expect("collection");
+        let reclaimed = store
+            .reclaim_mvcc_tick(
+                &mut cursor,
+                &rt.snapshot_manager(),
+                rt.mvcc_vacuum_cutoff_xid(),
+                4096,
+                256,
+            )
+            .expect("cleanup");
+        assert_eq!(reclaimed, 40, "old versions");
+
+        // Each part of the log reaches the disk by itself: here the first one,
+        // with the cleanup, and the server stops before the others.
+        let commit = store.commit.as_ref().expect("log");
+        let first = commit.primary();
+        let end = first.queue.pending.lock().next_lsn;
+        let generation = commit.wal_generation.load(Ordering::Acquire);
+        commit
+            .flush_lane_queue_inline(first, end, generation)
+            .expect("first part");
+        let copy = tempfile::tempdir().expect("copy directory");
+        for file in std::fs::read_dir(dir.path()).expect("list files") {
+            let file = file.expect("file");
+            if file.file_type().expect("file type").is_file() {
+                std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("copy");
+            }
+        }
+        let reopened = open(&copy.path().join("delayed.rdb"));
+        assert_eq!(ids(&reopened), (0..40).collect::<Vec<i64>>());
+        // Without a lost update, the crash didn't come between two parts.
+        let kept = reopened
+            .execute_query("SELECT id FROM delayed WHERE n = 1")
+            .expect("read")
+            .result
+            .records
+            .len();
+        assert!(kept < 40, "every part of the log was on disk");
+    }
 }
 
 #[cfg(test)]
