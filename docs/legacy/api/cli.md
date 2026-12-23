@@ -103,7 +103,7 @@ red server --path ./data/primary.rdb --role primary --vault --require-auth --grp
 
 # First boot from mounted files, with no secrets on argv
 REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
-red server --path /data/reddb.rdb --vault \
+red server --path /data/reddb.rdb --vault --require-auth \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
