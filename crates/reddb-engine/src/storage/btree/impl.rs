@@ -1197,6 +1197,78 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
+    /// Visit the keys that are not above `upper` from the highest one down,
+    /// until `visit` breaks.
+    ///
+    /// It goes from parent to child only and never follows the links between
+    /// leaves. No page is read inside `visit`. The caller guarantees that the
+    /// tree does not change meanwhile, as a published generation does.
+    #[cfg(feature = "full")]
+    pub(crate) fn visit_keys_descending<E>(
+        &self,
+        upper: Option<&[u8]>,
+        mut visit: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, E>,
+    ) -> BTreeResult<Result<(), E>> {
+        const MAX_TREE_DEPTH: usize = 64;
+        let root_id = self.root_page_id();
+        if root_id == 0 {
+            return Ok(Ok(()));
+        }
+        // Pages still to visit, the next one last.
+        let mut pending = vec![(root_id, 1usize)];
+        while let Some((page_id, depth)) = pending.pop() {
+            if depth > MAX_TREE_DEPTH {
+                return Err(BTreeError::Corrupted(
+                    "B-tree descent exceeds maximum depth".into(),
+                ));
+            }
+            let step = self
+                .pager
+                .with_read_page(page_id, |page| match page.page_type()? {
+                    PageType::BTreeInterior => {
+                        // A child holds the keys from the separator before it up
+                        // to its own: past `upper` no child is of interest.
+                        for index in 0..usize::from(page.cell_count()) {
+                            let (separator, child) = read_interior_cell_borrowed(page, index)?;
+                            pending.push((child, depth + 1));
+                            if upper.is_some_and(|upper| separator > upper) {
+                                return Ok(Ok(std::ops::ControlFlow::Continue(())));
+                            }
+                        }
+                        if page.right_child() != 0 {
+                            pending.push((page.right_child(), depth + 1));
+                        }
+                        Ok(Ok(std::ops::ControlFlow::Continue(())))
+                    }
+                    PageType::BTreeLeaf => {
+                        let end = match upper {
+                            None => usize::from(page.cell_count()),
+                            Some(upper) => match search_leaf(page, upper)? {
+                                SearchResult::Found(position) => position + 1,
+                                SearchResult::NotFound(position) => position,
+                            },
+                        };
+                        for position in (0..end).rev() {
+                            match visit(read_leaf_cell_borrowed(page, position)?.0) {
+                                Ok(std::ops::ControlFlow::Continue(())) => {}
+                                stop => return Ok(stop),
+                            }
+                        }
+                        Ok(Ok(std::ops::ControlFlow::Continue(())))
+                    }
+                    other => Err(BTreeError::Corrupted(format!(
+                        "Unexpected page type in B-tree: {other:?}"
+                    ))),
+                })??;
+            match step {
+                Ok(std::ops::ControlFlow::Continue(())) => {}
+                Ok(std::ops::ControlFlow::Break(())) => return Ok(Ok(())),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// Visit keys `>= seek_key` in ascending order while borrowing leaf pages
     /// directly from [`PageStore::with_read_page`], eliminating 16 KiB leaf
     /// `Page::clone`s and cold BLAKE3 proof re-hashes on warm index lookups

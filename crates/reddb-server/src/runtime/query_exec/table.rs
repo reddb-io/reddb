@@ -46,12 +46,12 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]
-fn cluster_scatter_read_scoped(table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(table: &str) -> bool {
     crate::cluster::live_coordinator::is_cluster_scatter_read_scoped(table)
 }
 #[cfg(target_family = "wasm")]
 #[inline]
-fn cluster_scatter_read_scoped(_table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(_table: &str) -> bool {
     false
 }
 
@@ -1789,7 +1789,11 @@ fn try_indexed_table_query(
     {
         return None;
     }
-    let result = execute_runtime_canonical_table_query_inner(db, query, Some(index_store));
+    let result = match super::ordered_end::try_read(db, query, index_store) {
+        Ok(Some(records)) => Ok(records),
+        Ok(None) => execute_runtime_canonical_table_query_inner(db, query, Some(index_store)),
+        Err(error) => Err(error),
+    };
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
         || snapshot_index_is_stale(&snapshot, &query.table)
