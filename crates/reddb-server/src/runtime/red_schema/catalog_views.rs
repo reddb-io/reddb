@@ -2558,12 +2558,14 @@ mod scoped_collection_introspection_io_tests {
                         format!(r#"({{"note": "{text}"}})"#)
                     })
                     .collect();
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO {name} DOCUMENT VALUES {}",
-                        documents.join(", ")
-                    ))
-                    .expect("documents");
+                for documents in documents.chunks(1_000) {
+                    runtime
+                        .execute_query(&format!(
+                            "INSERT INTO {name} DOCUMENT VALUES {}",
+                            documents.join(", ")
+                        ))
+                        .expect("documents");
+                }
             }
             runtime.checkpoint().expect("checkpoint");
         }
