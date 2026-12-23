@@ -105,19 +105,8 @@ AS
 
 #### `NO ROLLBACK`
 
-Marks this migration as irreversible. `ROLLBACK MIGRATION <name>` on this
-migration returns an error:
-
-```
-ERROR: migration 'drop_legacy_column' is marked NO ROLLBACK and cannot be reverted
-```
-
-Use `NO ROLLBACK` for:
-- `DROP COLUMN` / `DROP TABLE` statements where the data is intentionally
-  discarded.
-- Destructive backfills that overwrite source data.
-- Any migration where a VCS revert would restore rows that are no longer
-  semantically valid.
+Records that this migration must never be rolled back. It has no effect today,
+because [`ROLLBACK MIGRATION`](#rollback-migration) is always refused.
 
 ```sql
 CREATE MIGRATION drop_legacy_token_column NO ROLLBACK
@@ -302,53 +291,37 @@ APPLY MIGRATION backfill_display_name FOR TENANT '*';
 
 ## `ROLLBACK MIGRATION`
 
-Reverts an applied migration by calling `vcs_revert` on the commit recorded
-in `vcs_commit_hash`. This restores the exact data state that existed
-immediately before the migration was applied — no compensating SQL is written
-or required.
+**This command is always refused and changes nothing.** The migration stays
+`applied`. To undo a migration, write a new one that reverses the change:
 
 ```sql
-ROLLBACK MIGRATION add_archived_at;
+CREATE MIGRATION add_archived_at AS
+  ALTER TABLE documents ADD COLUMN archived_at TIMESTAMP;
+APPLY MIGRATION add_archived_at;
+
+-- To undo it
+CREATE MIGRATION remove_archived_at DEPENDS ON add_archived_at AS
+  ALTER TABLE documents DROP COLUMN archived_at;
+APPLY MIGRATION remove_archived_at;
 ```
 
-After a successful rollback:
-- `status` returns to `'pending'`.
-- `applied_at` and `vcs_commit_hash` are cleared.
-- The VCS commit is marked reverted in the commit graph.
+If the migration changed or deleted rows, read the old values from a commit made
+before it with [`AS OF COMMIT`](./vcs-integration.md#time-travel-to-a-pre-migration-state),
+or from a backup.
 
-### Blocked by `NO ROLLBACK`
+### Why it is refused
 
-If the target migration was created with `NO ROLLBACK`, the command returns:
+The commit of a migration also holds every other change to versioned tables
+since the commit before it. Until v1.62.23, `ROLLBACK MIGRATION` reverted the
+whole commit, so it also removed rows that others had written in that time.
 
-```
-ERROR: migration 'remove_pii_from_logs' is marked NO ROLLBACK and cannot be reverted
-```
+If you used it on a database with versioned tables, compare those tables with a
+backup.
 
-### Blocked by dependents
-
-If another migration depends on the target and is currently `applied`, the
-command returns:
-
-```
-ERROR: cannot rollback 'add_score_column' - applied migration 'add_score_index' depends on it
-```
-
-You must roll back dependents first, in reverse dependency order.
-
-### Permissions
-
-`ROLLBACK MIGRATION` requires the `Admin` role on the database.
-
-### Examples
-
-```sql
--- Roll back a single migration
-ROLLBACK MIGRATION add_archived_at;
-
--- Roll back a chain manually (dependents first)
-ROLLBACK MIGRATION add_archived_index;
-ROLLBACK MIGRATION add_archived_at;
-```
+> [!WARNING]
+> `REVERT`, `RESET` and the `red vcs` commands do the same if you use them on the
+> commit of a migration. They also remove the other rows in that commit. Check
+> with `red vcs diff` what a commit holds before you revert it.
 
 ---
 
@@ -401,8 +374,7 @@ migrations using the same output fields.
 | `unknown migration '<name>' referenced in DEPENDS ON` | Named dependency does not exist |
 | `cycle detected: <a> → <b> → ... → <a>` | New edges would create a DAG cycle |
 | `migration '<name>' has unresolved dependency '<dep>'` | Dependency is `pending` or `failed` |
-| `migration '<name>' is marked NO ROLLBACK` | `ROLLBACK MIGRATION` on a `NO ROLLBACK` migration |
-| `cannot rollback '<name>' - applied migration '<dep>' depends on it` | Dependent migration is still applied |
+| `migration '<name>' was not rolled back` | [`ROLLBACK MIGRATION`](#rollback-migration) is always refused |
 | `migration '<name>' not found` | Any command referencing a non-existent migration name |
 | `insufficient privileges — Admin role required` | `APPLY` or `ROLLBACK` without Admin role |
 | `insufficient privileges — Write role required` | `CREATE MIGRATION` without Write role |

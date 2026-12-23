@@ -124,6 +124,11 @@ RedDB v0.1 (Beta) has the following known limitations:
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
   error. Write `ON c` instead, which covers every kind of data in the collection.
+- `ROLLBACK MIGRATION` is always refused. To undo a migration, write a new one
+  that reverses the change. Up to v1.62.23, the command could also remove rows
+  that others had written to versioned tables. If you used it, compare those
+  tables with a backup. Don't revert the commit of a migration by hand: that
+  removes the same rows.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as

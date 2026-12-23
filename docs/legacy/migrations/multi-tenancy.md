@@ -21,8 +21,8 @@ single execution, but it is not a safe per-tenant rollout tracker. After one
 tenant-scoped apply succeeds, later attempts for other tenants will usually see
 the migration as already applied.
 
-There is currently no `red_migration_tenants` collection, no per-tenant
-`vcs_commit_hash`, and no `ROLLBACK MIGRATION ... FOR TENANT` syntax.
+There is currently no `red_migration_tenants` collection and no per-tenant
+`vcs_commit_hash`.
 
 ---
 
@@ -104,13 +104,6 @@ rollout unit.
 
 ## Rollback
 
-Rollback is global:
-
-```sql
-ROLLBACK MIGRATION backfill_scores_acme;
-```
-
-The engine reverts the VCS commit stored in `red_migrations.vcs_commit_hash`
-and then returns the migration row to `pending`. Tenant-specific rollback is
-not implemented; `ROLLBACK MIGRATION <name> FOR TENANT <id>` is not valid
-syntax today.
+To undo a migration, write a new one that reverses the change, and apply it for
+the same tenant. [`ROLLBACK MIGRATION`](./commands.md#rollback-migration) is
+always refused.

@@ -145,37 +145,12 @@ AS
     AND email IS NOT NULL;
 ```
 
-Attempting to roll back this migration returns:
+This only records your intent. It has no effect today, because
+[`ROLLBACK MIGRATION`](./commands.md#rollback-migration) is always refused.
 
-```
-ERROR: migration 'purge_deleted_accounts' is marked NO ROLLBACK and cannot be reverted
-```
+### The old rows stay in the history
 
-### When to use `NO ROLLBACK`
-
-Use `NO ROLLBACK` when:
-
-| Situation | Reason |
-|---|---|
-| `DROP COLUMN` | The column data is permanently discarded at the storage level. |
-| Overwrite backfill | The original values are gone; VCS revert would restore logically invalid data. |
-| PII purge | Legal or compliance requirement — you must not be able to restore the data. |
-| Truncation | Reverting a `TRUNCATE` via VCS would restore data you explicitly chose to delete. |
-
-Do not use `NO ROLLBACK` for:
-
-| Situation | Reason |
-|---|---|
-| Adding a column | Adding a column is always reversible via `DROP COLUMN`. |
-| Normalizing into a new column | If the source column still exists, rollback is safe. |
-| `UPDATE` that sets a nullable column | The original nulls are preserved in VCS; rollback is safe. |
-
-### `NO ROLLBACK` and VCS
-
-When a `NO ROLLBACK` migration is applied, a VCS commit is still created and
-`vcs_commit_hash` is still set. The commit exists in the history. The engine
-simply refuses to call `vcs_revert` on it via `ROLLBACK MIGRATION`.
-
+A VCS commit is created for these migrations too, and `vcs_commit_hash` is set.
 You can still inspect the commit, diff against it, and perform time-travel
 queries against the state immediately before the migration ran:
 
