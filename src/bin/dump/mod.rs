@@ -24,8 +24,8 @@ use reddb_rql::ast::InsertEntityType;
 use reddb_types::encoding::base64::Base64;
 use reddb_types::Value;
 
+use definitions::Definitions;
 pub(super) use definitions::{Contents, KIND as DEFINITIONS_KIND};
-use definitions::{Definitions, KEY as DEFINITIONS_KEY};
 pub(super) use secrets::{Found as FoundSecrets, Secrets};
 
 #[derive(Default)]
@@ -242,7 +242,7 @@ fn export(
     out: &mut dyn Write,
     summary: &mut Summary,
 ) -> Result<(), String> {
-    let mut definitions = Some(definitions.to_json());
+    write_line(out, &definitions.to_line())?;
     if let Some(auth_store) = auth_store {
         let blob = auth_store
             .vault_kv_export_encrypted()
@@ -294,9 +294,6 @@ fn export(
                         if expiry.ttl_ms.is_some() {
                             line.insert(TTL_MS.to_string(), number(expiry.ttl_ms));
                         }
-                        if let Some(definitions) = definitions.take() {
-                            line.insert(DEFINITIONS_KEY.to_string(), definitions);
-                        }
                         write_line(out, &JsonValue::Object(line))
                     }
                 }
@@ -306,14 +303,6 @@ fn export(
         })
         .map_err(|error| format!("read '{collection}': {error}"))?;
         written?;
-    }
-    if let Some(definitions) = definitions {
-        let line = [
-            ("kind", JsonValue::String(DEFINITIONS_KIND.to_string())),
-            (DEFINITIONS_KEY, definitions),
-        ];
-        let line = line.map(|(key, value)| (key.to_string(), value));
-        write_line(out, &JsonValue::Object(line.into_iter().collect()))?;
     }
     Ok(())
 }

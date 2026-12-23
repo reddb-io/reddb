@@ -99,7 +99,8 @@ class DumpRestore(unittest.TestCase):
         dump = self.root / "selected.jsonl"
         self.cli("dump", "--path", source, "--collection", "original", "-o", dump)
         records = [json.loads(line) for line in dump.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual({r.get("collection") for r in records}, {"original", "red.config"})
+        self.assertEqual(records[0]["kind"], "reddb.definitions.v1")
+        self.assertEqual({r["collection"] for r in records[1:]}, {"original", "red.config"})
         target = self.root / "config-target.rdb"
         self.cli("restore", "--path", target, "--collection", "renamed", "-i", dump)
         _, restored = self.dump(target, "config-restored.jsonl")

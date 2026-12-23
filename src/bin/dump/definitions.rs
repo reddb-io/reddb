@@ -10,11 +10,11 @@ use reddb_engine::storage::system_collection_names::canonical_or_self;
 use reddb_rql::ast::{AlterOperation, CreateColumnDef, QueryExpr};
 use reddb_rql::renderer::render_identifier;
 
-/// The key on the first row of a dump. Versions that don't know it still read
-/// that row, so they can restore the rows of a newer dump.
-pub(crate) const KEY: &str = "definitions";
-/// The line that holds the definitions of a dump without rows.
+/// The line with the definitions, the first one of a dump.
 pub(crate) const KIND: &str = "reddb.definitions.v1";
+/// v1.62.24 restores the rows, says `unknown model` and this text, and ends
+/// with exit code 1. Earlier versions only count an error.
+const FOR_OLDER_VERSIONS: &str = "table definitions, which need red v1.62.25 or later";
 
 const OPTION: &str = "--without-definitions";
 
@@ -77,7 +77,7 @@ impl Definitions {
         Ok(definitions)
     }
 
-    pub(crate) fn to_json(&self) -> JsonValue {
+    pub(crate) fn to_line(&self) -> JsonValue {
         let collections: Vec<JsonValue> = self
             .collections
             .iter()
@@ -94,9 +94,14 @@ impl Definitions {
                 })
             })
             .collect();
-        reddb::json!({
+        let definitions = reddb::json!({
             "collections": collections,
             "not_included": self.not_included.clone(),
+        });
+        reddb::json!({
+            "kind": KIND,
+            "model": FOR_OLDER_VERSIONS,
+            "definitions": definitions,
         })
     }
 
@@ -167,7 +172,7 @@ pub(crate) struct Contents {
 
 impl Contents {
     pub(crate) fn see(&mut self, line: &Map<String, JsonValue>) {
-        if let Some(value) = line.get(KEY) {
+        if let Some(value) = line.get("definitions") {
             self.definitions = Some(
                 Definitions::from_json(value)
                     .ok_or_else(|| "the definitions in this dump can't be read".to_string()),

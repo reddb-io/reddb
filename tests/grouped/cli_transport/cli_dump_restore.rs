@@ -62,12 +62,13 @@ fn dump(database: &Path, output: &Path, args: &[&str]) -> Output {
     red("dump", database, &[&["-o", output][..], args].concat())
 }
 
-/// The exported lines, without the settings of the database.
+/// The exported rows, without the settings of the database.
 fn lines(dump: &Path) -> Vec<Value> {
     fs::read_to_string(dump)
         .expect("dump")
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .filter(|line| line["kind"] != "reddb.definitions.v1")
         .filter(|line| line["collection"] != "red.config")
         .collect()
 }
@@ -331,14 +332,7 @@ fn b510_restore_makes_the_tables_that_the_dump_describes() {
         definitions(&again)["collections"],
         definitions(&file)["collections"]
     );
-    let rows_only = |file: &Path| {
-        let mut lines = lines(file);
-        for line in &mut lines {
-            line.as_object_mut().expect("object").remove("definitions");
-        }
-        lines
-    };
-    assert_eq!(rows_only(&again), rows_only(&file));
+    assert_eq!(lines(&again), lines(&file));
 
     run(
         &restored,
@@ -362,6 +356,37 @@ fn b510_restore_makes_the_tables_that_the_dump_describes() {
             "{refused}"
         );
     }
+}
+
+/// The guide removes the settings and the vault with `grep`.
+#[test]
+fn b510_a_dump_without_its_settings_still_has_the_definitions() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "SET CONFIG app.color = 'blue'",
+            "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)",
+            "INSERT INTO users (id, email) VALUES (1, 'a@example.com')",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    assert!(dump(&source, &file, &[]).status.success());
+    let text = fs::read_to_string(&file).expect("dump");
+    let own: Vec<_> = text
+        .lines()
+        .filter(|line| !line.starts_with(r#"{"collection":"red."#))
+        .collect();
+    assert!(own.len() < text.lines().count(), "{text}");
+    fs::write(&file, own.join("\n")).expect("write dump");
+
+    let restored = fixture.path("restored.rdb");
+    let output = restore(&restored, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let table = "SHOW CREATE TABLE users";
+    assert_eq!(rows(&restored, table), rows(&source, table));
+    assert_eq!(rows(&restored, "SELECT id FROM users").len(), 1);
 }
 
 #[test]
