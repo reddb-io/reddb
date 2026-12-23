@@ -494,14 +494,15 @@ mod tests {
     use crate::storage::backend::LocalBackend;
     use std::path::Path;
 
+    /// The clock alone gave two tests that started together the same folder.
     fn store() -> LeaseStore {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         LeaseStore::new(Arc::new(LocalBackend)).with_prefix(format!(
-            "{}/leases-test-{}",
+            "{}/leases-test-{}-{}-{}",
             std::env::temp_dir().to_string_lossy(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crate::utils::now_unix_nanos()
         ))
     }
 
