@@ -7338,6 +7338,53 @@ mod tests {
         assert_turbo_count(&rt, 16);
     }
 
+    /// Versions up to v1.62.24 wrote a vector to the log before its `COMMIT`.
+    /// After a crash its id can belong to a vector of this version.
+    #[test]
+    fn a_log_record_of_an_older_version_does_not_replace_a_vector() {
+        use crate::storage::wal::{WalRecord, WalWriter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("older.rdb");
+        let id = {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            rt.execute_query(B143_CREATE).unwrap();
+            rt.execute_query("INSERT INTO emb VECTOR (embedding, content) VALUES ([1, 0], 'east')")
+                .unwrap();
+            let found = rt.execute_query("SELECT rid FROM emb").unwrap().result;
+            let id = found.records[0].get("rid").unwrap().display_string();
+            // The end of the process, without a checkpoint.
+            std::mem::forget(rt);
+            id.parse().unwrap()
+        };
+        let copy = dir.path().join("after_a_crash");
+        std::fs::create_dir(&copy).unwrap();
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap();
+            if file.file_type().unwrap().is_file() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+        }
+        let path = copy.join("older.rdb");
+        let mut log = WalWriter::open(&reddb_file::unified_wal_path(&path)).unwrap();
+        log.append(&WalRecord::VectorInsert {
+            collection: "emb".into(),
+            entity_id: id,
+            vector: vec![-1.0, 0.0],
+        })
+        .unwrap();
+        log.sync().unwrap();
+        drop(log);
+
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        assert_turbo_count(&rt, 1);
+        let state = rt.db().turbo_state("emb").unwrap();
+        let metric = crate::storage::engine::distance::DistanceMetric::Cosine;
+        let nearest = state.index.read().search(&[1.0, 0.0], 1, metric);
+        assert_eq!(nearest[0].entity_id.raw(), id);
+        assert!(nearest[0].score > 0.5, "{}", nearest[0].score);
+    }
+
     #[test]
     fn b89_vector_insert_rejects_unpersisted_columns_before_first_write() {
         let dir = tempfile::tempdir().unwrap();
