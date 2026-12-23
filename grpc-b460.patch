@@ -1,0 +1,149 @@
+diff --git a/crates/reddb-server/tests/grpc_constants.rs b/crates/reddb-server/tests/grpc_constants.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/reddb-server/tests/grpc_constants.rs
+@@ -0,0 +1,144 @@
++//! Throwaway check for B-460: a constant keeps its type over gRPC.
++use proto::query_value::Kind;
++use proto::red_db_client::RedDbClient;
++use reddb_server::grpc::{proto, GrpcServerOptions, RedDBGrpcServer};
++use reddb_server::{RedDBOptions, RedDBRuntime};
++use std::sync::Arc;
++use tonic::transport::Channel;
++
++type Client = RedDbClient<Channel>;
++
++/// The values of column x as they arrived, with the type visible in the JSON.
++fn values(reply: &proto::QueryReply) -> Vec<String> {
++    let json: String = reply.result_json.split_whitespace().collect();
++    json.split("\"x\":")
++        .skip(1)
++        .map(|rest| rest[..rest.find([',', '}']).expect("end")].to_string())
++        .collect()
++}
++
++async fn query(client: &mut Client, sql: &str, params: Vec<Kind>) -> proto::QueryReply {
++    let request = proto::QueryRequest {
++        query: sql.to_string(),
++        entity_types: Vec::new(),
++        capabilities: Vec::new(),
++        params: params
++            .into_iter()
++            .map(|kind| proto::QueryValue { kind: Some(kind) })
++            .collect(),
++    };
++    let reply = client.query(request).await;
++    reply
++        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
++        .into_inner()
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn constants_keep_their_type_over_grpc() {
++    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
++    let server = RedDBGrpcServer::with_options(
++        runtime.clone(),
++        GrpcServerOptions::default(),
++        Arc::new(reddb_server::auth::store::AuthStore::new(
++            reddb_server::auth::AuthConfig::default(),
++        )),
++    );
++    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
++    let addr = listener.local_addr().expect("address");
++    tokio::spawn(async move { server.serve_on(listener).await.map_err(|e| e.to_string()) });
++    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++    let mut client = RedDbClient::connect(format!("http://{addr}"))
++        .await
++        .expect("client");
++
++    for sql in [
++        "CREATE TABLE t (id INT, n INT, seven TEXT, blank TEXT, two FLOAT)",
++        "INSERT INTO t (id, n, seven, blank, two) VALUES (1, 5, '007', '', 2.0), (2, 7, '007', '', 2.0)",
++        "CREATE TABLE copied (id INT, x TEXT)",
++        "INSERT INTO copied (id, x) SELECT id, '007' FROM t",
++    ] {
++        query(&mut client, sql, vec![]).await;
++    }
++    let mut wrong = Vec::new();
++    let mut check = |what: String, got: Vec<String>, wanted: Vec<String>| {
++        println!(
++            "{} {what}: {got:?} wanted {wanted:?}",
++            if got == wanted { "ok   " } else { "WRONG" }
++        );
++        if got != wanted {
++            wrong.push(what);
++        }
++    };
++    for (template, constant, column) in [
++        ("SELECT # AS x FROM t ORDER BY id", "'007'", "seven"),
++        ("SELECT # AS x FROM t ORDER BY id", "''", "blank"),
++        ("SELECT # AS x FROM t ORDER BY id", "2.0", "two"),
++        ("SELECT n / # AS x FROM t ORDER BY id", "2.0", "two"),
++        (
++            "SELECT COALESCE(NULL, #) AS x FROM t ORDER BY id",
++            "'007'",
++            "seven",
++        ),
++        ("SELECT SUM(n / #) AS x FROM t", "2.0", "two"),
++    ] {
++        let sql = template.replace('#', constant);
++        let wanted = values(&query(&mut client, &template.replace('#', column), vec![]).await);
++        assert!(!wanted.is_empty(), "{template}: no value of x found");
++        check(
++            format!("query {sql}"),
++            values(&query(&mut client, &sql, vec![]).await),
++            wanted.clone(),
++        );
++
++        let batch = client.batch_query(proto::BatchQueryRequest {
++            queries: vec![sql.clone()],
++        });
++        let batch = batch.await.expect("batch").into_inner();
++        check(
++            format!("batch {sql}"),
++            values(&batch.results[0]),
++            wanted.clone(),
++        );
++
++        let with_param = template.replace('#', "$1");
++        let (kind, json) = match constant {
++            "'007'" => (Kind::TextValue("007".into()), "\"007\""),
++            "''" => (Kind::TextValue(String::new()), "\"\""),
++            _ => (Kind::FloatValue(2.0), "2.0"),
++        };
++        for turn in 1..=2 {
++            let reply = query(&mut client, &with_param, vec![kind.clone()]).await;
++            check(
++                format!("parameter {with_param} {json} turn {turn}"),
++                values(&reply),
++                wanted.clone(),
++            );
++        }
++        let prepare = client.prepare_query(proto::PrepareQueryRequest {
++            query: with_param.clone(),
++        });
++        let Ok(prepared) = prepare.await else {
++            println!("NOTE prepare refused: {with_param}");
++            continue;
++        };
++        let run = client.execute_prepared(proto::ExecutePreparedRequest {
++            prepared_id: prepared.into_inner().prepared_id,
++            bind_json: vec![json.to_string()],
++        });
++        match run.await {
++            Ok(reply) => check(
++                format!("prepared {with_param} {json}"),
++                values(&reply.into_inner()),
++                wanted,
++            ),
++            Err(e) => println!("NOTE prepared run refused: {with_param}: {}", e.message()),
++        }
++    }
++    let copied = values(&query(&mut client, "SELECT x FROM copied ORDER BY id", vec![]).await);
++    check(
++        "INSERT ... SELECT '007'".into(),
++        copied,
++        vec!["\"007\"".into(); 2],
++    );
++    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
++}
