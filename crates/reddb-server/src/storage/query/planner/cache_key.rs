@@ -40,7 +40,8 @@
 //! - Integers / floats: emit `?`
 //! - Single-quoted strings: emit `?`; double-quoted identifiers stay verbatim.
 //! - `TRUE` / `FALSE` / `NULL` keywords (case-insensitive,
-//!   word-bounded): emit `?`
+//!   word-bounded): emit `?`, except the `NULL` of `IS NULL`
+//!   and `IS NOT NULL`, which is not a value.
 //! - Everything else: copy verbatim.
 //! - Whitespace runs collapse to a single space so `SELECT  a`
 //!   and `SELECT a` produce the same key.
@@ -62,140 +63,7 @@ use reddb_types::Value;
 /// Worst case O(n) where n = input length, O(1) state. No
 /// allocation beyond the output string.
 pub fn normalize_cache_key(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut last_was_space = true; // suppress leading space
-    let mut preserve_numeric_literal = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-
-        // Whitespace collapse.
-        if b.is_ascii_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Single-quoted string: scan to matching quote, emit `?`.
-        if b == b'\'' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    // SQL escape: two consecutive quotes is a
-                    // literal quote inside the string. Skip both
-                    // and continue scanning.
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push('?');
-            last_was_space = false;
-            continue;
-        }
-
-        // Double-quoted string (identifier in SQL-92; still
-        // handled as opaque here — quoted identifiers are
-        // case-sensitive so we emit them verbatim).
-        if b == b'"' {
-            let start = i;
-            i = quoted_identifier_end(bytes, i);
-            out.push_str(&sql[start..i]);
-            last_was_space = false;
-            continue;
-        }
-
-        // Numeric literal: integer, float, or scientific.
-        // Optional leading sign is NOT consumed here because it
-        // could be a binary operator; we only canonicalise
-        // digit-led runs.
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_digit()
-                    || bytes[i] == b'.'
-                    || bytes[i] == b'e'
-                    || bytes[i] == b'E'
-                    || bytes[i] == b'+'
-                    || bytes[i] == b'-')
-            {
-                // Only consume + / - when immediately following
-                // e / E (scientific notation exponent sign).
-                if bytes[i] == b'+' || bytes[i] == b'-' {
-                    let prev = if i > 0 { bytes[i - 1] } else { 0 };
-                    if prev != b'e' && prev != b'E' {
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            if preserve_numeric_literal {
-                out.push_str(&sql[start..i]);
-                preserve_numeric_literal = false;
-            } else {
-                out.push('?');
-            }
-            last_was_space = false;
-            continue;
-        }
-
-        // Identifier / keyword run.
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &sql[start..i];
-            // Case-insensitive keyword canonicalisation for the
-            // three literal keywords TRUE / FALSE / NULL.
-            if word.eq_ignore_ascii_case("true")
-                || word.eq_ignore_ascii_case("false")
-                || word.eq_ignore_ascii_case("null")
-            {
-                out.push('?');
-                preserve_numeric_literal = false;
-            } else if is_cache_key_keyword(word) {
-                push_uppercase(&mut out, word);
-                preserve_numeric_literal =
-                    word.eq_ignore_ascii_case("limit") || word.eq_ignore_ascii_case("offset");
-            } else {
-                out.push_str(word);
-                preserve_numeric_literal = false;
-            }
-            last_was_space = false;
-            continue;
-        }
-
-        // Everything else (punctuation, operators, parens, or non-ASCII text).
-        // Emit verbatim as valid UTF-8 scalar values (never cast raw UTF-8
-        // continuation bytes via `b as char`).
-        if b.is_ascii() {
-            out.push(b as char);
-            i += 1;
-        } else {
-            let ch = sql[i..].chars().next().expect("valid UTF-8 char boundary");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        preserve_numeric_literal = false;
-        last_was_space = false;
-    }
-
-    // Trim a single trailing space so `SELECT 1 ` and
-    // `SELECT 1` collapse.
-    if out.ends_with(' ') {
-        out.pop();
-    }
-
-    out
+    normalize_with(sql, |_, _| {})
 }
 
 /// Returns true when two raw SQL strings would hit the same
@@ -222,7 +90,7 @@ pub fn normalize_and_extract(sql: &str) -> (String, Vec<Value>) {
 }
 
 /// The same statement with a different value in every place, and those values.
-/// `NULL` stays, because the grammar treats it as a word in `IS NULL`.
+/// `NULL` stays, because the parser builds `NOT IN (1, NULL)` in another way.
 pub(super) fn with_other_values(sql: &str) -> (String, Vec<Value>) {
     let mut text = String::with_capacity(sql.len() * 2);
     let mut values = Vec::new();
@@ -373,6 +241,11 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
             } else if word.eq_ignore_ascii_case("false") {
                 out.push('?');
                 literal(start..i, Value::Boolean(false));
+                preserve_numeric_literal = false;
+            } else if word.eq_ignore_ascii_case("null")
+                && (out.ends_with(" IS ") || out.ends_with(" IS NOT "))
+            {
+                out.push_str("NULL");
                 preserve_numeric_literal = false;
             } else if word.eq_ignore_ascii_case("null") {
                 out.push('?');
@@ -579,8 +452,28 @@ mod tests {
     #[test]
     fn null_and_boolean_are_literals() {
         assert_eq!(
-            normalize_cache_key("WHERE x IS NULL"),
-            normalize_cache_key("WHERE x IS TRUE"),
+            normalize_cache_key("WHERE x = NULL"),
+            normalize_cache_key("WHERE x = TRUE"),
+        );
+    }
+
+    #[test]
+    fn null_after_is_belongs_to_the_condition() {
+        for (sql, key) in [
+            ("WHERE a is  null AND b = 1", "WHERE a IS NULL AND b = ?"),
+            (
+                "WHERE a IS NOT NULL AND b = 1",
+                "WHERE a IS NOT NULL AND b = ?",
+            ),
+        ] {
+            assert_eq!(
+                normalize_and_extract(sql),
+                (key.to_string(), vec![Value::Integer(1)])
+            );
+        }
+        assert_eq!(
+            normalize_and_extract("WHERE a IS DISTINCT FROM NULL"),
+            ("WHERE a IS DISTINCT FROM ?".to_string(), vec![Value::Null])
         );
     }
 

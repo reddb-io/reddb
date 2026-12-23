@@ -33,15 +33,32 @@ pub fn takes_other_values(sql: &str, form: &QueryExpr, parameter_count: usize) -
 }
 
 /// Whether a client that fills in the values of `sql` in the order of its text
-/// would put one in the wrong place. The numbers of values can differ for good
-/// reasons: a JSON document or an array is one value of the form and several in
-/// the text, and the NULL of `IS NULL` is none. The client then goes by the
-/// number that the server reports.
+/// could put one in the wrong place, or lose its sign.
 pub fn mixes_up_values(sql: &str, form: &ParameterizedQuery) -> bool {
+    // The form of `n = -5` is `n = -(value)`. A client that sends -7 would
+    // look for 7.
+    if format!("{:?}", form.shape).contains("op: Neg, operand: Parameter") {
+        return true;
+    }
     let (key, values) = normalize_and_extract(sql);
-    values.len() == form.parameter_count
-        && !key.contains(['{', '['])
-        && !takes_other_values(sql, &form.shape, form.parameter_count)
+    if values.len() == form.parameter_count && !key.contains(['{', '[']) {
+        return !takes_other_values(sql, &form.shape, form.parameter_count);
+    }
+    // Here the two lists cannot be compared: a JSON document is one value of
+    // the form and several in the text, and the 1 of `ORDER BY 1` is only in
+    // the text. The order is the same, except in the cases below.
+    let has_inner_select = key
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .skip(1)
+        .any(|word| word == "SELECT");
+    has_inner_select
+        || match &form.shape {
+            QueryExpr::Join(_) => true,
+            QueryExpr::Table(query) => {
+                !query.distinct_on.is_empty() || !query.grouping_sets.is_empty()
+            }
+            _ => false,
+        }
 }
 
 /// Whether the parser treats both lists of values alike. It rejects some
@@ -134,6 +151,12 @@ mod tests {
             "SELECT id FROM t WHERE n BETWEEN 1 AND 2 OR n IN (3, 4)",
             "SELECT id FROM t WHERE name LIKE 'a%'",
             "SELECT id FROM t WHERE (n + 1) IN (3, 4)",
+            "SELECT id FROM t WHERE n NOT IN (3, 4)",
+            "SELECT id FROM t WHERE n = 5 AND name IS NULL",
+            "SELECT id FROM t WHERE name IS NOT NULL AND n = 5",
+            "SELECT id FROM t WHERE LOWER(name) IS NULL AND n = 5",
+            "SELECT id FROM t WHERE (n = 10) IS NOT NULL",
+            "SELECT id FROM t WHERE COALESCE(name, NULL) IS NULL",
             "SELECT name, COUNT(*) FROM t WHERE n > 5 GROUP BY name HAVING COUNT(*) > 2",
             "SELECT id FROM (SELECT id FROM t WHERE n > 5) q WHERE id < 9",
             "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE b.n = 5",
@@ -157,10 +180,7 @@ mod tests {
             "SELECT id FROM t WHERE who = (SELECT MAX(id) FROM u WHERE n = 1)",
             "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE active = true)",
             "UPDATE t SET n = 1 WHERE who IN (SELECT id FROM u WHERE active = true)",
-            // NULL is a word of the condition here, not a value.
-            "SELECT id FROM t WHERE LOWER(name) IS NULL",
-            "SELECT id FROM t WHERE (n = 10) IS NOT NULL",
-            "SELECT id FROM t WHERE COALESCE(name, NULL) IS NULL",
+            "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE n = 1) AND name IS NULL",
             // Another order than in the text, also with equal values.
             "SELECT id, 7 AS v FROM (SELECT id FROM t WHERE n = 2) q",
             "SELECT id, 2 AS v FROM (SELECT id FROM t WHERE n = 2) q",
@@ -169,6 +189,56 @@ mod tests {
             "SELECT DISTINCT ON (n % 5) id FROM t WHERE n > 5",
         ] {
             assert!(!reusable(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn prepared_statements_ask_only_for_values_with_a_clear_place() {
+        let asks = |sql: &str| {
+            let parsed = parse_multi(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            parameterize_query_expr(&parsed)
+                .filter(|form| !mixes_up_values(sql, form))
+                .map_or(0, |form| form.parameter_count)
+        };
+        for (values, sql) in [
+            (1, "SELECT id FROM t WHERE n = 5"),
+            (1, "SELECT id FROM t WHERE n = 5 ORDER BY 1"),
+            (1, "SELECT id FROM t WHERE n = 5 /* job 6 */"),
+            (2, "SELECT id FROM t WHERE n - 5 > 6"),
+            (2, "SELECT id FROM t WHERE n = 5 AND name IS NULL AND m = 6"),
+            (2, "SELECT id FROM t WHERE tags = [1, 2] AND n = 5"),
+            (2, r#"INSERT INTO t (id, body) VALUES (1, {"a": 2})"#),
+            // A minus belongs to the value that the client sends.
+            (0, "SELECT id FROM t WHERE n = -5"),
+            (0, "INSERT INTO t (id, n) VALUES (1, -5)"),
+            // The subquery keeps its first value, whatever else is in the text.
+            (
+                0,
+                "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE n = 1) AND name IS NULL",
+            ),
+            (
+                0,
+                "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE n = 1) AND name IS NOT NULL",
+            ),
+            (
+                0,
+                "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE n = 1) /* job 5 */",
+            ),
+            (
+                0,
+                r#"DELETE FROM t WHERE who IN (SELECT id FROM u WHERE body = {"a": 1})"#,
+            ),
+            // Another order than in the text.
+            (
+                0,
+                "SELECT DISTINCT ON (n % 5) id FROM t WHERE tags = [1, 2] AND n > 5",
+            ),
+            (
+                0,
+                "SELECT a.id + 5 AS v FROM a JOIN b ON a.id = b.id WHERE b.n = 6 ORDER BY 1",
+            ),
+        ] {
+            assert_eq!(asks(sql), values, "{sql}");
         }
     }
 

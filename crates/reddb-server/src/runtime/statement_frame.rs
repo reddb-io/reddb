@@ -826,7 +826,9 @@ impl StatementExecutionFrame {
             // A JSON object or array is a single AST literal. Its inner
             // numbers and strings are separate lexical binds, even when
             // the counts happen to match. Reuse only the exact SQL here.
-            if shape.contains(['-', '{', '[']) {
+            // A backslash can change a string, or keep it open after a quote.
+            // Only the parser decodes that.
+            if shape.contains(['-', '{', '[']) || query.contains('\\') {
                 (query.to_owned(), Vec::new())
             } else {
                 (shape, binds)

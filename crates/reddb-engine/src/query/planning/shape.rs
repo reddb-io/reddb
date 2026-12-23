@@ -404,6 +404,16 @@ fn is_true(expr: &Expr) -> bool {
     )
 }
 
+fn is_null_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal {
+            value: Value::Null,
+            ..
+        }
+    )
+}
+
 fn is_condition(expr: &Expr) -> bool {
     match expr {
         Expr::InList { .. } | Expr::IsNull { .. } | Expr::Between { .. } => true,
@@ -1741,7 +1751,7 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
             span: *span,
         }),
         Expr::UnaryOp { op, operand, span } => {
-            let bound_operand = bind_expr(operand, binds)?;
+            let mut bound_operand = bind_expr(operand, binds)?;
             if *op == UnaryOp::Neg {
                 if let Expr::Literal { value, .. } = &bound_operand {
                     match value {
@@ -1774,6 +1784,24 @@ fn bind_expr(expr: &Expr, binds: &[Value]) -> Option<Expr> {
                             });
                         }
                         _ => {}
+                    }
+                }
+            }
+            // `x NOT IN (1, NULL)` is never true. The parser keeps the NOT in
+            // the list for that, and does so only when it sees the NULL.
+            if *op == UnaryOp::Not {
+                if let Expr::InList {
+                    values, negated, ..
+                } = &mut bound_operand
+                {
+                    if !*negated && values.iter().any(is_null_literal) {
+                        *negated = true;
+                        return Some(Expr::BinaryOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(bound_operand),
+                            rhs: Box::new(Expr::lit(Value::Boolean(true))),
+                            span: *span,
+                        });
                     }
                 }
             }

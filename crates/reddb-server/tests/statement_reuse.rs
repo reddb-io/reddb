@@ -1,6 +1,10 @@
 //! A repeated statement must use its own values, also when the server reuses
 //! the stored form of an earlier one (B-353, B-357).
 
+use reddb_server::runtime::query_request::{
+    ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
+};
+use reddb_server::storage::query::UnifiedRecord;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -49,22 +53,7 @@ impl Server {
             self.runtime.execute_query_with_params(sql, params)
         };
         let result = result.unwrap_or_else(|error| panic!("{sql}: {error}"));
-        let mut rows: Vec<String> = result
-            .result
-            .records
-            .iter()
-            .map(|record| {
-                let mut fields: Vec<String> = record
-                    .iter_fields()
-                    .filter(|(name, _)| &***name != "rid" && !name.ends_with("_at"))
-                    .map(|(name, value)| format!("{name}={value:?}"))
-                    .collect();
-                fields.sort();
-                fields.join(", ")
-            })
-            .collect();
-        rows.sort();
-        rows
+        rows(&result.result.records)
     }
 
     /// The answer of the same statement with its own comment. The server never
@@ -81,14 +70,35 @@ impl Server {
     }
 
     /// Rows of both tables after `sql`, from the same rows each time.
-    fn rows_after(&mut self, sql: &str) -> Vec<Vec<String>> {
+    fn rows_after(&mut self, sql: &str) -> [Vec<String>; 2] {
         self.restore_sessions();
         self.answer(sql);
-        vec![
+        self.tables()
+    }
+
+    fn tables(&mut self) -> [Vec<String>; 2] {
+        [
             self.own_answer("SELECT s, who, n, tag FROM sessions"),
             self.own_answer("SELECT s, who FROM copied"),
         ]
     }
+}
+
+fn rows(records: &[UnifiedRecord]) -> Vec<String> {
+    let mut rows: Vec<String> = records
+        .iter()
+        .map(|record| {
+            let mut fields: Vec<String> = record
+                .iter_fields()
+                .filter(|(name, _)| &***name != "rid" && !name.ends_with("_at"))
+                .map(|(name, value)| format!("{name}={value:?}"))
+                .collect();
+            fields.sort();
+            fields.join(", ")
+        })
+        .collect();
+    rows.sort();
+    rows
 }
 
 fn fill(statement: &str, values: &[&str]) -> String {
@@ -110,6 +120,10 @@ const READS: &[(&str, &[&str], &[&str])] = &[
     ("SELECT who, SUM(n) FROM sessions GROUP BY who HAVING SUM(n) > @", &["25"], &["35"]),
     ("SELECT u.name, COUNT(*) FROM sessions s JOIN users u ON s.who = u.id WHERE s.s > @ GROUP BY u.name HAVING COUNT(*) > @", &["0", "1"], &["1", "0"]),
     ("SELECT s FROM sessions WHERE LOWER(tag) IS NULL AND n > @", &["0"], &["30"]),
+    ("SELECT s FROM sessions WHERE n > @ AND tag IS NULL", &["0"], &["30"]),
+    ("SELECT s FROM sessions WHERE tag IS NOT NULL AND n > @", &["0"], &["30"]),
+    ("SELECT s FROM sessions WHERE tag IS DISTINCT FROM @ AND n > @", &["NULL", "0"], &["'a'", "0"]),
+    ("SELECT s FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @) AND tag IS NOT NULL", &["false"], &["true"]),
     ("SELECT s FROM sessions WHERE LOWER(tag) IS NULL", &[], &[]),
     ("SELECT s FROM sessions WHERE COALESCE(tag, NULL) IS NULL", &[], &[]),
     ("SELECT s FROM sessions WHERE (n = @) IS NOT NULL", &["10"], &["20"]),
@@ -128,6 +142,11 @@ const READS: &[(&str, &[&str], &[&str])] = &[
     ("SELECT s FROM sessions WHERE n = @", &["10"], &["'20'"]),
     ("SELECT s FROM sessions WHERE tag LIKE @", &["'a%'"], &["'%b'"]),
     ("SELECT s FROM sessions WHERE n > @ ORDER BY s LIMIT @", &["5", "1"], &["5", "3"]),
+    // The parser decodes a backslash in a string.
+    ("SELECT s, @ AS v FROM sessions WHERE s = 1", &["'x'"], &[r"'a\nb'"]),
+    ("SELECT s, @ AS v FROM sessions WHERE s = 1", &["'x'"], &[r"'C:\temp'"]),
+    ("SELECT s, @ AS v FROM sessions WHERE s = 1", &["'x'"], &[r"'a\\b'"]),
+    ("SELECT s, @ AS v FROM sessions WHERE s = 1", &[r"'a\nb'"], &[r"'a\tb'"]),
     ("SELECT * FROM small WHERE z = @", &["1"], &["2"]),
     ("SELECT * FROM nested WHERE active = @", &["true"], &["false"]),
     ("SELECT * FROM joined WHERE n = @", &["10"], &["20"]),
@@ -144,14 +163,36 @@ const WRITES: &[(&str, &[&str], &[&str])] = &[
     ("DELETE FROM sessions WHERE EXISTS (SELECT 1 FROM users WHERE users.id = sessions.who AND users.active = @)", &["false"], &["true"]),
     ("DELETE FROM sessions WHERE (n = @) IS NOT NULL", &["10"], &["20"]),
     ("DELETE FROM sessions WHERE LOWER(tag) IS NULL", &[], &[]),
+    ("DELETE FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @) AND tag IS NOT NULL", &["false"], &["true"]),
     ("DELETE FROM sessions WHERE n = @", &["10"], &["20"]),
     ("UPDATE sessions SET tag = @ WHERE who IN (SELECT id FROM users WHERE active = @)", &["'x'", "false"], &["'y'", "true"]),
     ("UPDATE sessions SET n = n + @ WHERE who = (SELECT MAX(id) FROM users WHERE z = @)", &["1", "1"], &["1", "2"]),
     ("UPDATE sessions SET tag = @, n = @ WHERE s = @", &["'x'", "1", "1"], &["NULL", "2", "2"]),
+    ("UPDATE sessions SET tag = @ WHERE s = @", &["'x'", "1"], &[r"'C:\temp'", "2"]),
     ("UPDATE sessions SET tag = users.name FROM users WHERE sessions.who = users.id AND users.active = @", &["false"], &["true"]),
     ("INSERT INTO copied (s, who) VALUES (@, @)", &["1", "1"], &["2", "NULL"]),
     ("INSERT INTO copied (s, who) SELECT s, who FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @)", &["false"], &["true"]),
     ("MERGE INTO sessions USING users ON sessions.who = users.id AND users.z = @ WHEN MATCHED THEN UPDATE SET tag = @ WHEN NOT MATCHED THEN INSERT (s, who) VALUES (@, users.id)", &["1", "'x'", "8"], &["2", "'y'", "9"]),
+];
+
+/// Statements prepared with the first values and executed with the others, and
+/// how many values the server asks for. With 0, it must refuse any value.
+const PREPARED: &[(&str, &[&str], &[&str], usize)] = &[
+    ("SELECT s FROM sessions WHERE n = @", &["10"], &["20"], 1),
+    ("SELECT s FROM sessions WHERE n - @ > @", &["5", "10"], &["10", "15"], 2),
+    ("SELECT s FROM sessions WHERE n > @ AND tag IS NOT NULL", &["0"], &["30"], 1),
+    ("SELECT s FROM sessions WHERE n > @ ORDER BY 1", &["0"], &["30"], 1),
+    ("SELECT s FROM sessions WHERE n NOT IN (@, @)", &["10", "20"], &["10", "NULL"], 2),
+    ("SELECT s FROM sessions WHERE n > @", &["-1"], &["15"], 0),
+    ("SELECT s, @ AS v FROM (SELECT s FROM sessions WHERE who = @) q", &["7", "2"], &["8", "1"], 0),
+    ("DELETE FROM sessions WHERE n = @", &["10"], &["20"], 1),
+    ("DELETE FROM sessions WHERE n NOT IN (@, @)", &["10", "20"], &["10", "NULL"], 2),
+    ("DELETE FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @)", &["false"], &["true"], 0),
+    ("DELETE FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @) AND tag IS NULL", &["false"], &["true"], 0),
+    ("DELETE FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @) AND tag IS NOT NULL", &["false"], &["true"], 0),
+    ("DELETE FROM sessions WHERE who IN (SELECT id FROM users WHERE active = @) /* job 5 */", &["false"], &["true"], 0),
+    ("UPDATE sessions SET tag = @ WHERE s = @", &["'x'", "1"], &["'y'", "2"], 2),
+    ("INSERT INTO copied (s, who) VALUES (@, @)", &["1", "1"], &["2", "NULL"], 2),
 ];
 
 /// The same statement three times, then with other values, then back again.
@@ -184,6 +225,56 @@ fn a_repeated_write_changes_only_its_own_rows() {
             let own_rows = server.rows_after(&format!("{sql} -- own {run}"));
             assert_eq!(rows, own_rows, "run {run}: {sql}");
         }
+    }
+}
+
+#[test]
+fn a_quote_after_a_backslash_does_not_end_the_text() {
+    let server = Server::new();
+    server.answer("SELECT s FROM sessions WHERE tag = 'x' AND tag <> 'q'");
+    let sql = r"SELECT s FROM sessions WHERE tag = 'x\' AND tag <> 'q'";
+    assert!(server.runtime.execute_query(sql).is_err(), "{sql}");
+}
+
+#[test]
+fn a_prepared_statement_uses_the_given_values_or_refuses_them() {
+    let mut server = Server::new();
+    let registry = PreparedRegistry::new();
+    for (statement, first, other, count) in PREPARED {
+        let sql = fill(statement, first);
+        let prepared = registry
+            .prepare_auto_parameterized(&server.runtime, &sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(prepared.parameter_count, *count, "{sql}");
+
+        server.restore_sessions();
+        let before = server.tables();
+        let values = other.iter().map(|value| given(value)).collect();
+        let result = QueryRequestExecutor::new(&server.runtime, &registry)
+            .execute(QueryRequest::prepared(prepared.id, values));
+        let after = server.tables();
+        if *count == 0 {
+            let error = result.err().unwrap_or_else(|| panic!("{sql}: ran"));
+            assert!(error.to_string().contains("takes no values"), "{error}");
+            assert_eq!(after, before, "{sql}");
+            continue;
+        }
+        let result = result.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        server.restore_sessions();
+        let own = server.own_answer(&fill(statement, other));
+        assert_eq!(rows(&result.result.records), own, "{sql}");
+        assert_eq!(after, server.tables(), "{sql}");
+    }
+}
+
+/// The value that a client sends for this SQL text.
+fn given(value: &str) -> ParamValue {
+    match value {
+        "NULL" => ParamValue::Null,
+        "true" => ParamValue::Bool(true),
+        "false" => ParamValue::Bool(false),
+        text if text.starts_with('\'') => ParamValue::Text(text.trim_matches('\'').to_string()),
+        number => ParamValue::Int64(number.parse().expect("a number")),
     }
 }
 

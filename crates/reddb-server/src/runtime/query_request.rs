@@ -616,6 +616,14 @@ impl<'a> QueryRequestExecutor<'a> {
                     // commands) land here, and the binder rejects those
                     // outright rather than returning them unchanged.
                     ParamBinding::AutoParameterizedLiterals if prepared.parameter_count == 0 => {
+                        // Never run with the values of the text instead of the
+                        // given ones (B-353).
+                        if !params.is_empty() {
+                            return Err(RedDBError::Query(format!(
+                                "this prepared statement takes no values, got {}; use $1 for a value",
+                                params.len()
+                            )));
+                        }
                         prepared.shape.clone()
                     }
                     ParamBinding::AutoParameterizedLiterals => {
