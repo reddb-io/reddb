@@ -251,4 +251,4 @@ It brings a database back to its latest state, not to a chosen time.
 
 It exports rows only, without table definitions, indexes, users, secrets, `TTL` and
 `RETENTION`. See
-[CLI logical JSON export](cli-logical-export.md).
+[CLI logical JSON export](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md).

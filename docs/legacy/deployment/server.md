@@ -52,8 +52,8 @@ degraded and why.
 - [ ] Use `--path` for persistent storage
 - [ ] Require a login: [create the first user](first-boot.md), then start with `--vault --require-auth`
 - [ ] Set appropriate `--bind` address
-- [ ] Configure health checks at `/health`
-- [ ] Set up monitoring at `/stats`
+- [ ] Configure [health checks](#health-monitoring): `/health/live` to decide about a restart, `/health/ready` to decide about traffic
+- [ ] Set up monitoring at `/metrics` (Prometheus) or `/stats` (JSON)
 - [ ] Enable snapshots for backup
 - [ ] Configure systemd or Docker for restart policy
 - [ ] Tune the data filesystem (see [Filesystem Tuning](#filesystem-tuning))
@@ -108,8 +108,8 @@ Install as a system service:
 sudo red service install \
   --binary /usr/local/bin/red \
   --path /var/lib/reddb/data.rdb \
-  --grpc-bind 0.0.0.0:55055 \
-  --http-bind 0.0.0.0:5000
+  --grpc-bind 127.0.0.1:55055 \
+  --http-bind 127.0.0.1:5000
 ```
 
 ## Health Monitoring
@@ -124,6 +124,9 @@ curl http://localhost:5000/health/ready
 # Statistics
 curl http://localhost:5000/stats
 ```
+
+If the server requires a login, `/stats` and `/metrics` need a token. The health
+addresses don't. See [Health & Observability](../reference/health.md).
 
 ## Maintenance Scheduling
 
