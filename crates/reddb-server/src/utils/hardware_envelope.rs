@@ -65,7 +65,7 @@ pub fn autotuned_page_cache_budget_disabled() -> bool {
 ///
 /// - Normal mode: calls `BudgetShares::resolve_adaptive` (identical to `resolve`
 ///   on Serverless and `< 4 GiB`, scaling `PageCache` to `45%` on `4–16 GiB` and
-///   `65%` on `>= 16 GiB`).
+///   `65%` on `>= 16 GiB`; just above a limit, new rows keep what they had there).
 /// - Rollback mode (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`): calls
 ///   `BudgetShares::resolve` (`20%` default / `2.5%` serverless).
 pub fn resolve_boot_memory_shares(
@@ -787,11 +787,9 @@ mod tests {
             plan.replication_wal_buffer_bytes,
             ((16 * GIB) / 10) as usize
         );
-        assert_eq!(plan.page_cache_budget_bytes, ((16 * GIB) / 10_000) * 6_500);
-        assert_eq!(
-            plan.query_l2_cache_budget_bytes,
-            ((16 * GIB) / 10_000) * 1_500
-        );
+        // 65% and 15%, less the room that new rows keep from below 16 GiB.
+        assert_eq!(plan.page_cache_budget_bytes, 9_964_318_800);
+        assert_eq!(plan.query_l2_cache_budget_bytes, 1_717_986_000);
         assert_eq!(plan.cluster_shipper_concurrency, 16);
         assert_eq!(plan.readahead_distance, 24);
         assert_eq!(plan.combine_distance, 32);
@@ -877,7 +875,8 @@ mod tests {
         );
         assert_eq!(
             plan32.query_l2_cache_budget_bytes,
-            ((32 * GIB) / 10_000) * 1_500
+            // 15%, less the room that new rows keep from below 16 GiB.
+            4_466_765_900
         );
         assert_eq!(plan32.replication_wal_buffer_bytes, (2 * GIB) as usize);
         assert_eq!(
