@@ -1442,6 +1442,26 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already happened, change the queue to `DURABLE` again. The messages are delivered once
   their deadline has passed. See
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
+- **`ROLLBACK` doesn't undo every queue command. Messages can be lost** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). With `COMMIT`, everything is right.
+
+  **On a server that isn't a primary,** this affects messages that were stored before the last
+  checkpoint or restart:
+
+  | In a transaction, then `ROLLBACK` | What happens |
+  |---|---|
+  | `QUEUE POP`, `QUEUE ACK`, or a `QUEUE NACK` that uses up the last attempt | These messages are lost |
+  | `QUEUE PURGE` | All messages of the queue are lost |
+  | `QUEUE MOVE` | Refused with `message '…' is no longer available on queue '…'`. Nothing is lost |
+
+  `QUEUE MOVE` is also refused for these messages outside a transaction.
+
+  **After `QUEUE MOVE` and `ROLLBACK`, the messages can be in both queues** and are delivered
+  twice. This happens with newer messages, and on a primary with all of them.
+
+  **Run queue commands outside a transaction.** Instead of `QUEUE MOVE`, read the messages,
+  push them to the other queue, and then acknowledge them. If the work stops between the last
+  two steps, a message can be in both queues.
 - **A crash can bring back queue messages that a transaction had already removed** (not new:
   measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
   `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power
