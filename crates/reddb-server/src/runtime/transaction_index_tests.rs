@@ -2,6 +2,11 @@
 //! with a full read of the same table by the same connection.
 
 use super::index_store::MutationTestPhase;
+use crate::auth::Role;
+use crate::runtime::impl_core::{
+    clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
+    set_current_tenant,
+};
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::{RedDBOptions, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
@@ -11,6 +16,8 @@ use std::sync::Arc;
 struct Server {
     runtime: RedDBRuntime,
     by_index: Arc<AtomicUsize>,
+    /// Connection 1 has the role `read`, all others are administrators.
+    login: std::cell::Cell<bool>,
     _directory: tempfile::TempDir,
 }
 
@@ -33,11 +40,12 @@ impl Server {
         let server = Self {
             runtime,
             by_index,
+            login: Default::default(),
             _directory: directory,
         };
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
-            "CREATE TABLE items (id INTEGER, v INTEGER, owner INTEGER)",
+            "CREATE TABLE items (id INTEGER, v INTEGER, owner INTEGER, org TEXT)",
             "CREATE TABLE others (id INTEGER)",
             "CREATE UNIQUE INDEX items_id ON items (id)",
         ] {
@@ -48,12 +56,12 @@ impl Server {
             &format!("CREATE INDEX items_v ON items (v) USING {method}"),
         );
         let rows: Vec<String> = (0..300)
-            .map(|id| format!("({id}, {}, {})", id % 30, id % 4))
+            .map(|id| format!("({id}, {}, {owner}, 'org{owner}')", id % 30, owner = id % 4))
             .collect();
         server.run(
             1,
             &format!(
-                "INSERT INTO items (id, v, owner) VALUES {}",
+                "INSERT INTO items (id, v, owner, org) VALUES {}",
                 rows.join(", ")
             ),
         );
@@ -69,7 +77,16 @@ impl Server {
         sql: &str,
     ) -> RedDBResult<crate::runtime::RuntimeQueryResult> {
         set_current_connection_id(71_500 + connection);
+        if self.login.get() {
+            let role = if connection == 1 {
+                Role::Read
+            } else {
+                Role::Admin
+            };
+            set_current_auth_identity(format!("user{connection}"), role);
+        }
         let result = self.runtime.execute_query(sql);
+        clear_current_auth_identity();
         clear_current_connection_id();
         result
     }
@@ -288,6 +305,72 @@ fn a_serializable_transaction_reads_the_table() {
     server.run(1, "BEGIN ISOLATION LEVEL SERIALIZABLE");
     assert_eq!(server.with_value(1, 5), (first_rows(5), false));
     server.run(1, "COMMIT");
+}
+
+#[test]
+fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
+    // Rows of `owner` 1, which is `org1`, with v = 5: 5, 65, 125, 185, 245.
+    let first = [5, 65, 125, 185, 245];
+    for (method, on_disk) in SETUPS {
+        for tenancy in [false, true] {
+            let server = Server::start(method, on_disk);
+            let rules = if tenancy {
+                vec!["ALTER TABLE items ENABLE TENANCY ON (org)"]
+            } else {
+                vec![
+                    "CREATE POLICY own ON items FOR SELECT TO read USING (owner = 1)",
+                    "CREATE POLICY every ON items FOR SELECT TO admin USING (id >= 0)",
+                    "CREATE POLICY change ON items FOR UPDATE TO admin USING (id >= 0)",
+                    "ALTER TABLE items ENABLE ROW LEVEL SECURITY",
+                ]
+            };
+            for sql in rules {
+                server.run(1, sql);
+            }
+            server.login.set(!tenancy);
+            if tenancy {
+                set_current_tenant("org1".to_string());
+            }
+            let check = |step: &str, expected: &[i64]| {
+                let setup = format!("{method}, on disk: {on_disk}, tenancy: {tenancy}: {step}");
+                let (found, allowed) = server.with_value(1, 5);
+                assert_eq!(found, expected, "{setup}");
+                allowed
+            };
+
+            server.run(2, "BEGIN");
+            assert_eq!(server.run(2, "UPDATE items SET v = 50 WHERE id = 5"), 1);
+            server.run(1, "BEGIN");
+            check("changed before", &first);
+            server.run(2, "COMMIT");
+            check("changed before and ended", &first);
+            assert_eq!(server.run(2, "UPDATE items SET v = 5 WHERE id = 1"), 1);
+            check("changed after", &first);
+            if !tenancy {
+                // One row becomes hidden, another one visible.
+                server.run(2, "UPDATE items SET owner = 2 WHERE id = 65");
+                server.run(2, "UPDATE items SET owner = 1 WHERE id = 35");
+                check("another owner", &first);
+            }
+            server.run(1, "COMMIT");
+
+            let now: &[i64] = if tenancy {
+                &[1, 65, 125, 185, 245]
+            } else {
+                &[1, 35, 125, 185, 245]
+            };
+            server.run(1, "BEGIN");
+            let allowed = check("a new transaction", now);
+            assert!(
+                allowed || tenancy,
+                "{method}: the policy kept the index away"
+            );
+            assert_eq!(server.run(2, "UPDATE items SET v = 50 WHERE id = 125"), 1);
+            assert!(!check("changed again", now));
+            server.run(1, "COMMIT");
+            clear_current_tenant();
+        }
+    }
 }
 
 /// Four connections, each with rows of its own to change, in random order.
