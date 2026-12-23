@@ -330,10 +330,9 @@ pub(super) fn delta_fits(changed: usize, indexes: usize) -> bool {
         && changed.saturating_mul(indexes) <= POSTING_CHANGES_MAX
 }
 
-/// Rows maintenance may always change in one large collection between two
+/// Rows maintenance may change in one large collection between two
 /// checkpoints. Each of them costs the checkpoint about half a millisecond
-/// with the writers waiting. Where statements change more rows than this, the
-/// share follows them: see `maintenance_allowance`.
+/// with the writers waiting, so this is also what maintenance adds to it.
 pub(crate) const MAINTENANCE_ROWS_PER_CHECKPOINT: usize = 2_048;
 /// A collection up to this size is not paced: copying it whole costs a
 /// checkpoint about what a full delta does.
@@ -1434,14 +1433,9 @@ impl UnifiedStore {
     /// of the next delta and leaves the rest for after the checkpoint.
     ///
     /// It is not held back where that buys nothing: on a small collection, and
-    /// once statements alone have changed more rows than a delta takes.
-    ///
-    /// The share follows the statements. An `UPDATE` changes two rows, the old
-    /// version and the new one, and leaves one to reclaim. With a fixed share
-    /// the reclaim of a large collection fell behind steady updates for good:
-    /// after 830,000 updates of 100,000 rows, 594,000 old versions were left
-    /// (B-516). What maintenance changed counts towards the next checkpoint by
-    /// volume (`collection_outgrowing_its_delta`), so a delta does not grow.
+    /// once statements alone have changed more rows than a delta takes. The
+    /// share is also a ceiling on what retention and reclaim keep up with in a
+    /// large collection, until a delta removes rows in batches.
     pub(crate) fn maintenance_allowance(&self, collection: &str) -> usize {
         if self.pager.is_none() {
             return usize::MAX;
@@ -1470,21 +1464,8 @@ impl UnifiedStore {
         let delta = (crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
             - STATEMENT_ROWS_RESERVED)
             .saturating_sub(pending);
-        // The journal has every row that statements changed, and those that
-        // maintenance removed from memory but not from the base. Half of what
-        // was spent comes off, so the share stays between two thirds of the
-        // statements' rows and twice as many: always more than the versions
-        // they left, never without end. It stops where a checkpoint by volume
-        // is due, well before writers wait for one.
-        let changed =
-            usize::try_from(self.checkpoint_mutations(collection, &manager)).unwrap_or(usize::MAX);
-        let following = changed
-            .saturating_sub(spent / 2)
-            .saturating_sub(spent)
-            .min(DELTA_CHECKPOINT_ROWS.saturating_sub(pending));
         let allowance = MAINTENANCE_ROWS_PER_CHECKPOINT
             .saturating_sub(spent)
-            .max(following)
             .min(delta)
             .max(MAINTENANCE_ROWS_FLOOR.saturating_sub(spent));
         if allowance == 0 {
@@ -1588,16 +1569,8 @@ impl UnifiedStore {
                         handed_off: false,
                     });
             }
-            // Mutations first: cheap, and an upper bound on the rows. The
-            // journal does not have the rows maintenance removed from the base.
-            let maintained = self
-                .maintenance_spent
-                .lock()
-                .get(&name)
-                .map_or(0, |period| period.rows);
-            let mutations = self
-                .checkpoint_mutations(&name, &manager)
-                .saturating_add(maintained as u64);
+            // Mutations first: cheap, and an upper bound on the rows.
+            let mutations = self.checkpoint_mutations(&name, &manager);
             let resident_limit = self.config.resident_memory_bytes_max;
             let server_off_lock_headroom =
                 resident_limit.is_some_and(|limit| limit > 512 * 1024 * 1024);
