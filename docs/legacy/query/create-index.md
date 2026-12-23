@@ -1,6 +1,7 @@
 # CREATE INDEX
 
-Create secondary indexes on collections for faster queries. RedDB supports four index types, each optimized for different workloads.
+Create secondary indexes on collections for faster queries. For measured examples, and for queries
+that no index makes fast yet, see [Make Queries Fast](./make-queries-fast.md).
 
 ## Syntax
 
@@ -13,14 +14,16 @@ DROP INDEX [IF EXISTS] <name> ON <table>
 
 ### BTREE (Default)
 
-Balanced tree index. Best for range queries (`<`, `>`, `BETWEEN`, `ORDER BY`).
+Balanced tree index. Best for range queries (`<`, `>`, `BETWEEN`).
 
 ```sql
 CREATE INDEX idx_created ON events (created_at)
 CREATE INDEX idx_price ON products (price) USING BTREE
 ```
 
-**Best for:** Range scans, sorting, ordered iteration.
+**Best for:** Conditions with a range that fits a small part of the rows.
+**Limit:** `ORDER BY` with `LIMIT` and no such condition reads the whole table, also with this
+index. [Add a lower limit](./make-queries-fast.md#the-newest-rows-of-a-table).
 **Complexity:** O(log n) lookup, insert, delete.
 
 > **v1.60.6 to v1.62.23:** restart the server after you create a `BTREE` or
@@ -29,7 +32,7 @@ CREATE INDEX idx_price ON products (price) USING BTREE
 
 ### HASH
 
-Hash table index. O(1) exact-match lookups, significantly faster than B-tree for equality queries.
+Hash table index for exact matches (`=` and `IN`).
 
 ```sql
 CREATE INDEX idx_email ON users (email) USING HASH
@@ -45,16 +48,14 @@ Put names like `key` in quotes. Without them, the `UNIQUE` index
 
 ### BITMAP
 
-Roaring bitmap index. Extremely efficient for columns with few distinct values (low cardinality).
+Roaring bitmap index for columns with few different values.
 
 ```sql
 CREATE INDEX idx_status ON orders (status) USING BITMAP
-CREATE INDEX idx_role ON users (role) USING BITMAP
 ```
 
-**Best for:** `WHERE status = 'active'`, `GROUP BY status`, `COUNT(*)` on categorical columns.
-**Complexity:** O(1) for count, sub-millisecond AND/OR/NOT across millions of rows.
-**Trade-off:** Memory-efficient only for low-cardinality columns (< 1000 distinct values).
+**Use `HASH` instead for now.** In our tests with 100,000 rows, a `BITMAP` index made neither
+`WHERE status = …` nor `COUNT(*)` nor `GROUP BY` faster. The results were correct.
 
 ### H3
 
@@ -76,13 +77,11 @@ Indexes `GEOPOINT` columns and document fields holding a `{lat, lon}` object or 
 
 | Query Pattern | Index Type |
 |:--------------|:-----------|
-| `WHERE id = 42` | HASH |
+| `WHERE id = 42` | none for a `PRIMARY KEY`, otherwise HASH |
 | `WHERE price > 100` | BTREE |
-| `WHERE status = 'active'` | BITMAP |
+| `WHERE status = 'refunded'`, a small part of the rows | HASH |
 | `SEARCH SPATIAL RADIUS 48.85 2.35 10.0 ...` | H3 |
-| `ORDER BY created_at DESC` | BTREE |
-| `GROUP BY category` | BITMAP |
-| `SELECT COUNT(*) WHERE role = 'admin'` | BITMAP |
+| `GROUP BY category` | none needed |
 
 ## Unique Indexes
 
