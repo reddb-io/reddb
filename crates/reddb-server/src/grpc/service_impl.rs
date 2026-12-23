@@ -6382,8 +6382,10 @@ mod tests {
             rows.iter()
                 .find(|row| row.get("rid").map(|rid| rid.to_string()) == Some(id.to_string()))
                 .map(|row| {
-                    ["name", "city", "age"]
-                        .map(|field| row.get(field).map_or(String::new(), |v| v.to_string()))
+                    ["name", "city", "age"].map(|field| {
+                        row.get(field)
+                            .map_or(String::new(), |v| v.to_string().replace("'", ""))
+                    })
                 })
                 .expect("row")
         };
