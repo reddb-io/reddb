@@ -71,7 +71,9 @@ mod tests;
 pub use error::{ParseError, ParseErrorKind, SafeTokenDisplay};
 pub use limits::ParserLimits;
 
-use crate::ast::{Expr, Filter, InsertQuery, QueryExpr, QueryWithCte, Span};
+use crate::ast::{
+    Expr, Filter, InsertQuery, QueryExpr, QueryWithCte, Span, VectorParameters,
+};
 use crate::lexer::{Lexer, Position, Spanned, Token};
 use crate::limits::{MAX_CHAINED_JOINS, MAX_EXTRA_IN_TOKENS, MAX_VALUES_CELLS};
 use limits::DepthCounter;
@@ -154,6 +156,10 @@ pub struct Parser<'a> {
     /// Counter for `?` positional placeholders, numbered 1-based
     /// in source. Unused when mode is `Dollar` or `None`.
     pub(crate) question_count: usize,
+    /// Parameters of the vector search that is being read.
+    pub(crate) vector_params: VectorParameters,
+    /// Values read so far in the filter of that search.
+    pub(crate) vector_filter_values: usize,
     /// Tokens in the statement prefix and current row or list item.
     pub(crate) tokens_consumed: usize,
     /// Cumulative charges shared by all lists, including those in subqueries.
@@ -214,6 +220,8 @@ impl<'a> Parser<'a> {
             chained_joins: 0,
             placeholder_mode: PlaceholderMode::None,
             question_count: 0,
+            vector_params: VectorParameters::default(),
+            vector_filter_values: 0,
             tokens_consumed: 0,
             values_cells: 0,
             extra_in_tokens: 0,
@@ -656,6 +664,18 @@ impl<'a> Parser<'a> {
                 &other,
                 self.position(),
             )),
+        }
+    }
+
+    /// The parameter at this place, or `None` when a value follows.
+    pub(crate) fn optional_param_slot(
+        &mut self,
+        field: &'static str,
+    ) -> Result<Option<usize>, ParseError> {
+        if matches!(self.peek(), Token::Dollar | Token::Question) {
+            self.parse_param_slot(field).map(Some)
+        } else {
+            Ok(None)
         }
     }
 
