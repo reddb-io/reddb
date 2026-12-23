@@ -4704,7 +4704,7 @@ mod tests {
         assert_eq!(reply.kind, MessageKind::Error);
         let body = String::from_utf8_lossy(&reply.payload);
         assert!(
-            body.contains("commit policy timed out") && body.contains("local commit is durable"),
+            body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
             "request ack_n should wait for replica ack, got {body}"
         );
         let _ = std::fs::remove_file(data_path);

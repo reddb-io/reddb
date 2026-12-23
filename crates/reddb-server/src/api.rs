@@ -1165,7 +1165,7 @@ impl fmt::Display for RedDBError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::ReadOnly(msg) => write!(f, "read-only violation: {msg}"),
             Self::CommitUncertain { lsn, detail } => write!(f,
-                "commit_uncertain: commit policy timed out at lsn {lsn}: {detail}; local commit is durable; replica durability is unconfirmed"),
+                "commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: {detail}; do not simply repeat it"),
             Self::MovedRedirect(moved) => write!(
                 f,
                 "MOVED {}/{} to {} (epoch={}, version={}, reason={})",
@@ -1294,6 +1294,14 @@ mod client_facing_message_tests {
         assert_eq!(client_facing_message(&io), "io error: NotFound");
         let internal = RedDBError::Internal("pager invariant broke at /srv/db.wal".to_string());
         assert!(!client_facing_message(&internal).contains("/srv"));
+        let stored = RedDBError::CommitUncertain {
+            lsn: 7,
+            detail: "observed=0 required=1".to_string(),
+        };
+        assert_eq!(
+            client_facing_message(&stored),
+            "commit_uncertain: the write at lsn 7 is stored on this server, but not confirmed for replicas: observed=0 required=1; do not simply repeat it"
+        );
         let query = RedDBError::Query("unknown column `x`".to_string());
         assert_eq!(client_facing_message(&query), query.to_string());
     }
