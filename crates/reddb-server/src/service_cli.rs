@@ -2299,14 +2299,14 @@ fn apply_preset_from_config(
         return Ok(());
     }
 
-    let preset = bootstrap.resolved_preset();
-
     if let Some(path) = bootstrap.selected_manifest() {
-        if let Some(manifest_bootstrap) =
+        if let Some(mut manifest_bootstrap) =
             crate::cli::bootstrap_manifest::bootstrap_config_from_manifest_file(&path)?
         {
-            apply_preset_from_config(runtime, auth_store, &manifest_bootstrap)?;
-            return Ok(());
+            // The manifest has no place for the certificate file, so the option
+            // counts here too (B-709).
+            manifest_bootstrap.cert_out = bootstrap.cert_out.clone();
+            return apply_named_preset(runtime, auth_store, &manifest_bootstrap);
         }
         let first_admin_id = crate::cli::bootstrap_manifest::apply_manifest_file(
             runtime,
@@ -2318,6 +2318,18 @@ fn apply_preset_from_config(
         tracing::info!("bootstrap manifest applied");
         return Ok(());
     }
+
+    apply_named_preset(runtime, auth_store, bootstrap)
+}
+
+/// Apply the preset of `bootstrap`, without looking for a manifest: the values of
+/// a manifest arrive here too, and `REDDB_BOOTSTRAP_MANIFEST` still names it.
+fn apply_named_preset(
+    runtime: &RedDBRuntime,
+    auth_store: &Arc<AuthStore>,
+    bootstrap: &BootstrapConfig,
+) -> Result<(), String> {
+    let preset = bootstrap.resolved_preset();
 
     // The encrypted auth state is independently durable. If it already says
     // bootstrap completed, never reopen preset bootstrap merely because the
@@ -5057,6 +5069,55 @@ mod tests {
         apply_preset(&runtime, &fresh).expect("re-run must not need manifest file");
         assert!(fresh.needs_bootstrap());
 
+        clear_preset_env();
+    }
+
+    /// B-718: the variable called this function again and again until the stack
+    /// was full, and the option `--bootstrap-cert-out` was ignored.
+    #[test]
+    fn a_manifest_with_a_preset_works_as_option_and_as_variable() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let directory = tempfile::tempdir().expect("directory");
+        let password = directory.path().join("password");
+        std::fs::write(&password, "hunter2\n").expect("password");
+        let manifest = directory.path().join("manifest.json");
+        let content = ::serde_json::json!({"bootstrap": {
+            "preset": "production",
+            "admin": {"username": "ops", "password_file": password},
+        }});
+        std::fs::write(&manifest, content.to_string()).expect("manifest");
+
+        for (name, as_variable) in [("option", false), ("variable", true)] {
+            clear_preset_env();
+            let cert_out = directory.path().join(name);
+            let mut bootstrap = BootstrapConfig {
+                cert_out: Some(cert_out.clone()),
+                ..BootstrapConfig::default()
+            };
+            if as_variable {
+                // SAFETY: env serialised by `no_auth_env_lock`.
+                unsafe {
+                    std::env::set_var("REDDB_BOOTSTRAP_MANIFEST", &manifest);
+                }
+            } else {
+                bootstrap.manifest = Some(manifest.clone());
+            }
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.path().join(format!("{name}.rdb")))
+                    .with_storage_profile(
+                        crate::storage::StorageDeployPreset::Serverless.selection(),
+                    )
+                    .expect("profile"),
+            )
+            .expect("runtime");
+            let pager = runtime.db().store().pager().cloned().expect("pager");
+            let auth_store = Arc::new(
+                AuthStore::with_vault(crate::auth::AuthConfig::default(), pager).expect("vault"),
+            );
+            apply_preset_from_config(&runtime, &auth_store, &bootstrap).expect(name);
+            assert!(auth_store.authenticate("ops", "hunter2").is_ok(), "{name}");
+            assert!(cert_out.exists(), "{name}");
+        }
         clear_preset_env();
     }
 
