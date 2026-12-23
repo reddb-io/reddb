@@ -3,6 +3,7 @@
 
 mod definitions;
 mod secrets;
+mod vectors;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -27,6 +28,7 @@ use reddb_types::Value;
 use definitions::Definitions;
 pub(super) use definitions::{Contents, KIND as DEFINITIONS_KIND};
 pub(super) use secrets::{Found as FoundSecrets, Secrets};
+pub(super) use vectors::OddVectors;
 
 #[derive(Default)]
 pub(super) struct Summary {

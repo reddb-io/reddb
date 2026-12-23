@@ -1,5 +1,6 @@
 //! The rows and definitions that `red dump` exports.
 
+use reddb_engine::catalog::schema::resolved_contract_columns;
 use reddb_engine::storage::manager::metadata_expiry_deadline_ms;
 use reddb_engine::transaction::read::entity_visibility_check;
 
@@ -97,6 +98,17 @@ impl RedDBRuntime {
             .create_collection(table)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         CollectionContractWriteEnforcer::new(self, &db, table).ensure_model(CollectionModel::TABLE)
+    }
+
+    /// The columns of `table` that are declared as `VECTOR(n)`, and their `n`.
+    pub fn vector_lengths(&self, table: &str) -> Vec<(String, usize)> {
+        let contract = self.db().collection_contract(table);
+        contract
+            .iter()
+            .filter_map(|contract| resolved_contract_columns(contract).ok())
+            .flatten()
+            .filter_map(|column| Some((column.name, column.vector_dimension?)))
+            .collect()
     }
 
     /// The identity columns of `table`, and the last number each gave out.
