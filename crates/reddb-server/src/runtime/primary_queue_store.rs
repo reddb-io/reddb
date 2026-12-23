@@ -168,6 +168,13 @@ impl PrimaryQueueStore {
         Ok(())
     }
 
+    /// Rows of an operation on a versioned queue go out with the rest of it, see
+    /// `vcs_queue::record_change`.
+    fn sends_meta_rows(&self) -> bool {
+        self.runtime.primary_replication().is_some()
+            && super::vcs_queue::runtime(self.store().as_ref()).is_none()
+    }
+
     fn emit_meta_delete_ids(&self, deleted: &[EntityId]) -> Result<()> {
         if self.runtime.primary_replication().is_none() || deleted.is_empty() {
             return Ok(());
@@ -1484,7 +1491,7 @@ impl PrimaryQueueStore {
             drop(_publication);
             self.emit_meta_delete_ids(&deleted_eids)?;
             if let Some(eid) = inserted_wm_eid {
-                if self.runtime.primary_replication().is_some() {
+                if self.sends_meta_rows() {
                     self.runtime
                         .cdc_emit_no_cache_invalidate(
                             crate::replication::cdc::ChangeOperation::Insert,
@@ -3407,7 +3414,7 @@ impl QueueStore for PrimaryQueueStore {
             .invalidate_pending(&queue_name);
         drop(_publication);
         self.emit_meta_delete_ids(&[entity_id])?;
-        if self.runtime.primary_replication().is_some() {
+        if self.sends_meta_rows() {
             self.runtime
                 .cdc_emit_no_cache_invalidate(
                     crate::replication::cdc::ChangeOperation::Insert,

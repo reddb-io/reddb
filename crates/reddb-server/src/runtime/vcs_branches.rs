@@ -852,6 +852,13 @@ impl RedDBRuntime {
         Ok(Some(Arc::new(view)))
     }
 
+    pub(crate) fn vcs_on_default_branch(&self) -> RedDBResult<bool> {
+        let store = self.db().store();
+        let connection = super::super::request_connection::lasting_connection_id();
+        Ok(load_workset(&store, connection)?
+            .is_none_or(|(branch, _)| branch == vc::DEFAULT_BRANCH_REF))
+    }
+
     pub(crate) fn vcs_writer_epoch(&self, collection: &str) -> RedDBResult<Option<u64>> {
         let store = self.db().store();
         let _publication = store.vault_publication_lock.lock();

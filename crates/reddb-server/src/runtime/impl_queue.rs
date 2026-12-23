@@ -21,6 +21,7 @@ use super::*;
 
 use super::primary_queue_store::PrimaryQueueStore;
 use super::queue_lifecycle::{QueueLifecycle, RetirementOutcome};
+use super::vcs_queue::Access;
 use crate::storage::queue::lifecycle::{
     QueueSide as LcQueueSide, QueueStore as _, QueueStoreError, QueueTxn,
 };
@@ -564,7 +565,7 @@ impl RedDBRuntime {
         let runtime = self;
         let _row_policies =
             self.prepare_entity_policies(queue, &[reddb_rql::ast::PolicyAction::Select])?;
-        super::vcs_queue::with_operation(runtime, &[queue], true, || {
+        super::vcs_queue::with_operation(runtime, &[queue], Access::Deliver, || {
             // WAIT is an autocommit live subscription: each retry must see
             // commits since the previous probe. Keep identity/tenant fixed
             // and restore the enclosing statement snapshot after the read.
@@ -1053,7 +1054,7 @@ impl RedDBRuntime {
         payload: Value,
     ) -> RedDBResult<EntityId> {
         if super::delete_publication::event_writer(self).is_none() {
-            return super::vcs_queue::with_operation(self, &[queue], true, || {
+            return super::vcs_queue::with_operation(self, &[queue], Access::Write, || {
                 self.enqueue_event_payload_inner(queue, payload)
             });
         }
@@ -1153,14 +1154,14 @@ impl RedDBRuntime {
     /// Sends stored messages to the replicas. All of them are tried, also when an
     /// earlier one could not be sent: each is stored and needs its record.
     pub(super) fn send_stored_messages(&self, queue: &str, ids: &[EntityId]) -> RedDBResult<()> {
+        let operation = crate::replication::cdc::ChangeOperation::Insert;
+        let store = self.inner.db.snapshot().store();
         let mut sent = Ok(());
-        for id in ids {
-            let result = self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Insert,
-                queue,
-                id.raw(),
-                "queue_message",
-            );
+        for &id in ids {
+            if super::vcs_queue::record_change(store.as_ref(), operation, queue, id) {
+                continue;
+            }
+            let result = self.cdc_emit(operation, queue, id.raw(), "queue_message");
             sent = sent.and(result.map(|_| ()));
         }
         sent
@@ -1214,12 +1215,7 @@ impl RedDBRuntime {
                 .set_metadata(queue, id, queue_message_ttl_metadata(ttl_ms))
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            queue,
-            id.raw(),
-            "queue_message",
-        )?;
+        self.send_stored_messages(queue, &[id])?;
         self.queue_hot_index().invalidate_messages(queue);
         self.invalidate_result_cache_for_table(queue);
         Ok(id)
@@ -1782,11 +1778,14 @@ impl RedDBRuntime {
         let _row_policies = self.prepare_queue_policies(cmd)?;
         let filled = self.fill_message_tenant(cmd);
         let cmd = filled.as_ref().unwrap_or(cmd);
-        let write = !matches!(
-            cmd,
-            QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
-        );
-        super::vcs_queue::with_operation(self, &queues, write, || {
+        let access = match cmd {
+            QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. } => {
+                Access::Read
+            }
+            QueueCommand::Pop { .. } | QueueCommand::Claim { .. } => Access::Deliver,
+            _ => Access::Write,
+        };
+        super::vcs_queue::with_operation(self, &queues, access, || {
             self.execute_queue_command_inner(raw_query, cmd)
         })
     }
@@ -1976,12 +1975,7 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                self.cdc_emit(
-                    crate::replication::cdc::ChangeOperation::Insert,
-                    queue,
-                    id.raw(),
-                    "queue_message",
-                )?;
+                self.send_stored_messages(queue, &[id])?;
                 // Slice C of PRD #718 — wake `QUEUE READ … WAIT` waiters.
                 // Under autocommit this fires immediately; inside a txn
                 // the wake is buffered and replayed on COMMIT (rollback
@@ -3371,7 +3365,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &QueueSelectQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        super::vcs_queue::with_operation(self, &[&query.queue], false, || {
+        super::vcs_queue::with_operation(self, &[&query.queue], Access::Read, || {
             self.execute_queue_select_inner(raw_query, query)
         })
     }
@@ -5047,7 +5041,21 @@ pub(super) fn insert_meta_row(
         }),
     );
     super::vcs_queue::stamp_entity(store, QUEUE_META_COLLECTION, &mut entity)?;
-    Ok(store.insert_auto(QUEUE_META_COLLECTION, entity)?)
+    // The commands that change settings and groups send those rows themselves.
+    let operational = entity
+        .data
+        .as_row()
+        .is_some_and(super::vcs_queue::operational);
+    let id = store.insert_auto(QUEUE_META_COLLECTION, entity)?;
+    if operational {
+        super::vcs_queue::record_change(
+            store,
+            crate::replication::cdc::ChangeOperation::Insert,
+            QUEUE_META_COLLECTION,
+            id,
+        );
+    }
+    Ok(id)
 }
 
 pub(super) fn remove_meta_rows(
