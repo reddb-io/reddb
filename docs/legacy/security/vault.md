@@ -305,6 +305,10 @@ SHOW SECRETS stripe;               -- shows the path, and *** as the value
 DELETE SECRET stripe.api_key;
 ```
 
+`DELETE SECRET`, `VAULT DELETE` and `VAULT PURGE` of a name that doesn't exist are no error.
+They store nothing, and the answer says that there is no such entry. `VAULT ROTATE` changes
+an existing entry only; `VAULT PUT` creates one.
+
 Paths that start with `red.secret.` belong to RedDB, for example the keys of AI providers.
 `SHOW SECRETS` doesn't list them.
 
