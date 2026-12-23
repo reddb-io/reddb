@@ -146,7 +146,10 @@ mod write_adapter {
 
         pub(crate) fn default_ttl_plan(&self) -> DefaultTtlPlan {
             DefaultTtlPlan {
-                ttl_ms: self.db.collection_default_ttl_ms(self.collection),
+                ttl_ms: self
+                    .db
+                    .collection_default_ttl_ms(self.collection)
+                    .filter(|_| !self.runtime.importing_own_expiry(self.collection)),
             }
         }
 
@@ -348,9 +351,23 @@ mod write_adapter {
                 if self.runtime.importing_dump(self.collection) {
                     normalizer = normalizer.keep_vector_lengths();
                 }
+                let keep_times =
+                    contract.timestamps_enabled && self.runtime.importing_dump(self.collection);
                 for row in rows.iter_mut() {
-                    let fields = std::mem::take(&mut row.fields);
+                    let mut fields = std::mem::take(&mut row.fields);
+                    let mut times = Vec::new();
+                    if keep_times {
+                        (times, fields) = fields.into_iter().partition(|(name, _)| {
+                            matches!(name.as_str(), "created_at" | "updated_at")
+                        });
+                    }
                     row.fields = normalizer.normalize(fields)?;
+                    for (name, value) in times {
+                        if let Some(slot) = row.fields.iter_mut().find(|(field, _)| *field == name)
+                        {
+                            slot.1 = value;
+                        }
+                    }
                 }
             }
 

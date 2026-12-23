@@ -249,7 +249,7 @@ pub fn all_commands() -> Vec<CommandDef> {
     CommandDef {
       name: "restore",
       summary: "Import a previously dumped JSONL file into the database",
-      usage: "red restore [--path file] -i FILE [--collection NAME]",
+      usage: "red restore [--path file] -i FILE [--collection NAME] [--without-definitions]",
       flags: restore_flags(),
     },
     CommandDef {
@@ -886,6 +886,9 @@ fn restore_flags() -> Vec<FlagSchema> {
         FlagSchema::new("collection")
             .with_short('c')
             .with_description("Override target collection name"),
+        FlagSchema::boolean("without-definitions").with_description(
+            "Restore only rows: create missing tables without types, keys, indexes and protections",
+        ),
     ]
 }
 
