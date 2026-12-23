@@ -21,6 +21,9 @@ mod cli_ui_deeplink;
 #[path = "cli_transport/acp_stdio_contract.rs"]
 mod acp_stdio_contract;
 
+#[path = "cli_transport/cli_dump_restore.rs"]
+mod cli_dump_restore;
+
 #[path = "cli_transport/cli_migrate_from_redis.rs"]
 mod cli_migrate_from_redis;
 

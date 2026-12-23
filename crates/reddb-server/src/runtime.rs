@@ -2130,6 +2130,7 @@ mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
+mod dump;
 pub mod evidence_export;
 pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
