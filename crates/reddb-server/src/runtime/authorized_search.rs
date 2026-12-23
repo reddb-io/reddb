@@ -637,6 +637,26 @@ mod frame_regression_tests {
     }
 
     #[test]
+    fn a_table_created_after_a_search_can_be_searched_at_once() {
+        use crate::runtime::masking::tests::{as_user, setup_auth_runtime};
+
+        let (runtime, _auth) = setup_auth_runtime();
+        for table in ["first", "second"] {
+            as_user("admin", Role::Admin, || {
+                for sql in [
+                    format!("CREATE TABLE {table} (body TEXT)"),
+                    format!("INSERT INTO {table} (body) VALUES ('needle')"),
+                ] {
+                    runtime.execute_query(&sql).expect(&sql);
+                }
+            });
+            let sql = format!("SEARCH TEXT 'needle' COLLECTION {table}");
+            let found = as_user("analyst", Role::Read, || runtime.execute_query(&sql));
+            assert_eq!(found.expect(&sql).result.records.len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
     fn search_text_uses_frame_allowlist_and_identity_before_limit() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         for sql in [

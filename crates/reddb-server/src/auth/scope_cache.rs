@@ -7,6 +7,9 @@
 //!   * CREATE POLICY / DROP POLICY (and policy attach/detach)
 //!   * DROP COLLECTION
 //!
+//! A new collection changes the number of collections, and an entry only
+//! counts for the number it was computed with.
+//!
 //! Why a separate cache from `PermissionCache`: `PermissionCache` answers
 //! "does (resource, action) match for this user?" and is keyed by
 //! `UserId`. The AI pipeline needs the inverse — "what collections is
@@ -54,6 +57,8 @@ impl ScopeKey {
 #[derive(Debug, Clone)]
 struct ScopeEntry {
     collections: HashSet<String>,
+    /// How many collections there were. With another number the set is old.
+    total: usize,
     inserted_at: Instant,
 }
 
@@ -104,9 +109,11 @@ impl AuthCache {
     /// Look up the cached visible-collections set for `(tenant, principal, role)`.
     /// Returns `None` on miss or when the entry has expired (the
     /// expired entry stays in place — the next `insert` overwrites it).
-    pub fn get(&self, key: &ScopeKey) -> Option<HashSet<String>> {
+    /// `total` is the number of collections now: a new one is not in the
+    /// cached set yet.
+    pub fn get(&self, key: &ScopeKey, total: usize) -> Option<HashSet<String>> {
         let guard = self.entries.read().ok()?;
-        let entry = guard.get(key)?;
+        let entry = guard.get(key).filter(|entry| entry.total == total)?;
         if entry.inserted_at.elapsed() >= self.ttl {
             // TTL'd out — count as miss so the runtime rebuilds.
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -132,8 +139,9 @@ impl AuthCache {
 
     /// Bookkeeping helper called by the runtime when it has to rebuild
     /// because `get` returned `None`. Counts the miss and inserts the
-    /// freshly-computed set so the next caller hits the cache.
-    pub fn insert(&self, key: ScopeKey, collections: HashSet<String>) {
+    /// freshly-computed set so the next caller hits the cache. `total` is the
+    /// number of collections that were looked at.
+    pub fn insert(&self, key: ScopeKey, total: usize, collections: HashSet<String>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(
             target: "auth_cache",
@@ -148,6 +156,7 @@ impl AuthCache {
                 key,
                 ScopeEntry {
                     collections,
+                    total,
                     inserted_at: Instant::now(),
                 },
             );
@@ -201,9 +210,9 @@ mod tests {
     fn miss_then_hit() {
         let cache = AuthCache::new(DEFAULT_TTL);
         let k = key("acme", "alice", Role::Read);
-        assert!(cache.get(&k).is_none(), "first lookup is a miss");
-        cache.insert(k.clone(), set(&["orders", "customers"]));
-        let hit = cache.get(&k).expect("post-insert hit");
+        assert!(cache.get(&k, 2).is_none(), "first lookup is a miss");
+        cache.insert(k.clone(), 2, set(&["orders", "customers"]));
+        let hit = cache.get(&k, 2).expect("post-insert hit");
         assert_eq!(hit, set(&["orders", "customers"]));
         let stats = cache.stats();
         // `insert` counts a miss (the rebuild that motivated it), then
@@ -216,10 +225,10 @@ mod tests {
     fn ttl_evicts() {
         let cache = AuthCache::new(Duration::from_millis(20));
         let k = key("acme", "alice", Role::Read);
-        cache.insert(k.clone(), set(&["x"]));
+        cache.insert(k.clone(), 2, set(&["x"]));
         sleep(Duration::from_millis(40));
         assert!(
-            cache.get(&k).is_none(),
+            cache.get(&k, 2).is_none(),
             "TTL'd entry must be treated as a miss"
         );
     }
@@ -227,20 +236,20 @@ mod tests {
     #[test]
     fn invalidate_tenant_drops_only_matching() {
         let cache = AuthCache::new(DEFAULT_TTL);
-        cache.insert(key("acme", "alice", Role::Read), set(&["a"]));
-        cache.insert(key("globex", "alice", Role::Read), set(&["b"]));
+        cache.insert(key("acme", "alice", Role::Read), 2, set(&["a"]));
+        cache.insert(key("globex", "alice", Role::Read), 2, set(&["b"]));
         cache.invalidate_tenant(Some("acme"));
-        assert!(cache.get(&key("acme", "alice", Role::Read)).is_none());
-        assert!(cache.get(&key("globex", "alice", Role::Read)).is_some());
+        assert!(cache.get(&key("acme", "alice", Role::Read), 2).is_none());
+        assert!(cache.get(&key("globex", "alice", Role::Read), 2).is_some());
         assert_eq!(cache.stats().invalidations, 1);
     }
 
     #[test]
     fn same_tenant_and_role_do_not_share_between_principals() {
         let cache = AuthCache::new(DEFAULT_TTL);
-        cache.insert(key("acme", "alice", Role::Read), set(&["orders"]));
+        cache.insert(key("acme", "alice", Role::Read), 2, set(&["orders"]));
         assert!(
-            cache.get(&key("acme", "bob", Role::Read)).is_none(),
+            cache.get(&key("acme", "bob", Role::Read), 2).is_none(),
             "direct grants are principal-specific"
         );
     }
@@ -248,11 +257,20 @@ mod tests {
     #[test]
     fn invalidate_all_drops_every_entry() {
         let cache = AuthCache::new(DEFAULT_TTL);
-        cache.insert(key("acme", "alice", Role::Read), set(&["a"]));
-        cache.insert(key("globex", "alice", Role::Write), set(&["b"]));
+        cache.insert(key("acme", "alice", Role::Read), 2, set(&["a"]));
+        cache.insert(key("globex", "alice", Role::Write), 2, set(&["b"]));
         cache.invalidate_all();
-        assert!(cache.get(&key("acme", "alice", Role::Read)).is_none());
-        assert!(cache.get(&key("globex", "alice", Role::Write)).is_none());
+        assert!(cache.get(&key("acme", "alice", Role::Read), 2).is_none());
+        assert!(cache.get(&key("globex", "alice", Role::Write), 2).is_none());
+    }
+
+    #[test]
+    fn a_new_collection_makes_the_entry_old() {
+        let cache = AuthCache::new(DEFAULT_TTL);
+        let k = key("acme", "alice", Role::Read);
+        cache.insert(k.clone(), 1, set(&["orders"]));
+        assert!(cache.get(&k, 2).is_none());
+        assert_eq!(cache.get(&k, 1), Some(set(&["orders"])));
     }
 
     #[test]
