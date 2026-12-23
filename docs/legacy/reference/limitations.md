@@ -251,10 +251,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - `GROUP BY` and `DISTINCT` keep `7` and `7.0` apart in a `DECIMAL_TEXT` column.
     `DECIMAL`, `NUMERIC` and `MONEY` are right.
   - A window function with `ORDER BY` on a `MONEY` column doesn't sort it.
-- **A `DELETE` can delete every row when it chooses its rows with a `JOIN` that has
-  a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The subquery never
-  runs, and there is no error. This statement deletes every user with an order,
-  also the blocked ones:
+- **Up to v1.62.23, a `DELETE` can delete every row when it chooses its rows with a
+  `JOIN` that has a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The
+  subquery never runs, and there is no error. This statement deletes every user with
+  an order, also the blocked ones:
 
   ```sql
   DELETE FROM users WHERE id IN (
@@ -264,13 +264,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   `INSERT ... SELECT` writes too many rows in the same way. In a `SELECT` with a
   `JOIN`, `NOT IN (SELECT ...)` keeps every row, `IN`, `=` and `<>` with a subquery
-  keep none, and a subquery in the select list gives `false` or `NULL`. Until the
-  fix, put the condition in the `FROM`:
+  keep none, and a subquery in the select list gives `false` or `NULL`. Until you
+  upgrade, put the condition in the `FROM`:
   `FROM (SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM blocked)) u JOIN ...`.
-- **`UPDATE ... SET` with a subquery inside `CASE` stores the wrong value in every
-  row** (measured in v1.62.6 and v1.62.23), without an error.
+- **Up to v1.62.23, `UPDATE ... SET` with a subquery inside `CASE` stores the wrong
+  value in every row** (measured in v1.62.6 and v1.62.23), without an error.
   `SET state = CASE WHEN id IN (SELECT ...) THEN 'x' ELSE 'y' END` stores `'y'`
-  everywhere. Run the subquery first and write its values in the statement:
+  everywhere. From v1.62.24, the server refuses this statement with an error. In
+  every version, run the subquery first and write its values in the statement:
   `CASE WHEN id IN (1, 3) THEN 'x' ELSE 'y' END`.
 - **A `JOIN` with a `WITH` query reads its columns as `NULL`** (measured in v1.62.6 to
   v1.62.23), without an error. **An `INSERT` can write too many rows.** This one
@@ -314,6 +315,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   affected. Until the fix, end these statements with a comment, such as
   `DELETE FROM sessions WHERE user_id IN (SELECT ...) -- job`. A statement with
   such a comment always uses its own values.
+- **A `SELECT` over a view can ignore the rest of the statement** (measured in v1.62.6
+  and v1.62.23, not fixed in v1.62.24). `SELECT COUNT(*) FROM v`, `GROUP BY`,
+  `ORDER BY`, `DISTINCT` and a shorter column list can return the rows of the view
+  instead, without an error. `INSERT ... SELECT` then stores these rows. Until the
+  fix, run the statement on the tables instead of the view.
 - **A filter on a view can be ignored** (measured in v1.62.6 to v1.62.23). A query
   on a view can return rows that its `WHERE` should leave out, without an error:
   always when the value is a parameter (`SELECT * FROM v WHERE z = $1`), and when
