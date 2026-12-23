@@ -2704,6 +2704,7 @@ fn run_cli() {
             });
 
             let mut secrets = dump::Secrets::new(!contents.has_definitions());
+            let mut odd_vectors = dump::OddVectors::default();
             let notes = contents
                 .prepare(
                     &rt,
@@ -3003,6 +3004,7 @@ fn run_cli() {
                     expired += 1;
                     continue;
                 }
+                let odd = odd_vectors.find(&rt, &collection, &cols, &values);
                 let insert = reddb_rql::ast::InsertQuery {
                     table: collection,
                     entity_type,
@@ -3022,6 +3024,7 @@ fn run_cli() {
                     Ok(_) => {
                         restored += 1;
                         secrets.restored(empty);
+                        odd_vectors.restored(odd);
                     }
                     Err(e) => {
                         errors += 1;
@@ -3054,6 +3057,9 @@ fn run_cli() {
 
             if let Some(note) = secrets.note() {
                 eprintln!("note: {note}");
+            }
+            for warning in odd_vectors.warnings() {
+                eprintln!("warning: {warning}");
             }
             let to_set = secrets.to_set();
             if (errors > 0 || to_set.is_some()) && json_mode {

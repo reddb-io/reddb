@@ -856,3 +856,81 @@ fn b510_restore_leaves_secrets_empty_and_names_them() {
         }
     }
 }
+
+/// Before v1.62.25, a `VECTOR(n)` column accepted vectors of every length. A
+/// restore must not lose those rows.
+#[test]
+fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE TABLE kb (id INT, note TEXT, e VECTOR(2))",
+            "INSERT INTO kb (id, note) VALUES (1, 'first'), (2, 'second'), (3, 'third'), (4, 'no vector')",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    assert!(dump(&source, &file, &[]).status.success());
+    let vectors = [
+        serde_json::json!([0.5, 1.5]),
+        serde_json::json!([0.5, 1.5, 2.5]),
+        serde_json::json!([]),
+        Value::Null,
+    ];
+    let old: String = fs::read_to_string(&file)
+        .expect("dump")
+        .lines()
+        .map(|line| {
+            let mut line: Value = serde_json::from_str(line).expect("JSON line");
+            if line["collection"] == "kb" {
+                let id = line["fields"]["id"].as_u64().expect("id") as usize;
+                line["fields"]["e"] = vectors[id - 1].clone();
+            }
+            format!("{line}\n")
+        })
+        .collect();
+    fs::write(&file, old).expect("write dump");
+
+    let target = fixture.path("target.rdb");
+    let output = restore(&target, &file, &[]);
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("warning: 2 row(s) of 'kb' have a vector in 'e'")
+            && text.contains("VECTOR(2)"),
+        "{text}"
+    );
+    // `red query` shows only the length of a vector, a dump has its values.
+    let stored = |database: &Path, name: &str| -> Vec<(u64, String, Value)> {
+        let file = fixture.path(name);
+        assert!(dump(database, &file, &[]).status.success());
+        let mut rows: Vec<_> = lines(&file)
+            .iter()
+            .filter(|line| line["collection"] == "kb")
+            .map(|line| {
+                let fields = &line["fields"];
+                (
+                    fields["id"].as_u64().expect("id"),
+                    fields["note"].as_str().expect("note").to_string(),
+                    fields["e"].clone(),
+                )
+            })
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        rows
+    };
+    let restored = stored(&target, "restored.jsonl");
+    assert_eq!(restored.len(), 4);
+    for (row, vector) in restored.iter().zip(&vectors) {
+        assert_eq!(&row.2, vector, "{row:?}");
+    }
+    // These rows can still change, and can be dumped and restored again.
+    run(&target, &["UPDATE kb SET note = 'changed' WHERE id = 2"]);
+    let again = fixture.path("again.jsonl");
+    assert!(dump(&target, &again, &[]).status.success());
+    let third = fixture.path("third.rdb");
+    assert!(restore(&third, &again, &[]).status.success());
+    let changed = stored(&third, "third.jsonl");
+    assert_eq!(changed[1], (2, "changed".to_string(), vectors[1].clone()));
+}
