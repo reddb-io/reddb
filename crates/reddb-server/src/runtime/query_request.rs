@@ -1,4 +1,5 @@
 use super::{OwnedQueryResult, RedDBRuntime};
+use crate::storage::query::planner::reuse::mixes_up_values;
 use crate::storage::query::planner::shape::{bind_parameterized_query, parameterize_query_expr};
 use crate::storage::query::user_params;
 use crate::{RedDBError, RedDBResult};
@@ -344,9 +345,12 @@ impl PreparedRegistry {
         // Runtime-side view rewrite runs at execute time, not prepare — view
         // bodies may change between the two on another thread, and rewriting
         // here would pin stale bodies into the shape.
+        //
+        // A statement whose values would land in the wrong places reports no
+        // parameters and runs with the values in its text (B-353).
         let (shape, parameter_count) = match parameterize_query_expr(&parsed) {
-            Some(parameterized) => (parameterized.shape, parameterized.parameter_count),
-            None => (parsed, 0),
+            Some(form) if !mixes_up_values(sql, &form) => (form.shape, form.parameter_count),
+            _ => (parsed, 0),
         };
         Ok(self.insert(
             runtime,

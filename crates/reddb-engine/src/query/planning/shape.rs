@@ -1,6 +1,6 @@
 use crate::query::parameters::bind_available_parameters;
 use reddb_rql::ast::{
-    DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, InsertQuery,
+    BinOp, DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, InsertQuery,
     JoinQuery, NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter,
     QueryExpr, SelectItem, TableQuery, TableSource, UnaryOp, UpdateQuery, VectorQuery,
     VectorSource,
@@ -267,6 +267,20 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
             }
         }
         Expr::Column { .. } | Expr::Parameter { .. } => expr.clone(),
+        // The parser writes a condition such as `x IN (SELECT ...)` as
+        // `(x IN (SELECT ...)) = TRUE`. That TRUE is not in the statement's
+        // text, so it must not take one of the values from the text (B-353).
+        Expr::BinaryOp {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+            span,
+        } if is_condition(lhs) && is_true(rhs) => Expr::BinaryOp {
+            op: BinOp::Eq,
+            lhs: Box::new(parameterize_expr(lhs, next_index)),
+            rhs: rhs.clone(),
+            span: *span,
+        },
         Expr::BinaryOp { op, lhs, rhs, span } => Expr::BinaryOp {
             op: *op,
             lhs: Box::new(parameterize_expr(lhs, next_index)),
@@ -377,6 +391,35 @@ fn parameterize_expr(expr: &Expr, next_index: &mut usize) -> Expr {
         // for parameterization. The slice only ships parser/AST, so
         // there are no parameter substitutions to thread through yet.
         Expr::WindowFunctionCall { .. } => expr.clone(),
+    }
+}
+
+fn is_true(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            ..
+        }
+    )
+}
+
+fn is_condition(expr: &Expr) -> bool {
+    match expr {
+        Expr::InList { .. } | Expr::IsNull { .. } | Expr::Between { .. } => true,
+        Expr::UnaryOp { op, .. } => *op == UnaryOp::Not,
+        Expr::BinaryOp { op, .. } => matches!(
+            op,
+            BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or
+        ),
+        _ => false,
     }
 }
 
@@ -1600,6 +1643,10 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
         None => None,
     };
 
+    // Like the parser, fill both forms of the WHERE clause. Code that reads only
+    // `filter`, such as the view rewrite, would otherwise lose it (B-357).
+    let where_expr = bind_optional_expr(query.where_expr.as_ref(), binds)?;
+    let filter = where_expr.as_ref().map(expr_to_filter);
     Some(TableQuery {
         table: query.table.clone(),
         source,
@@ -1614,8 +1661,8 @@ fn bind_table_query(query: &TableQuery, binds: &[Value]) -> Option<TableQuery> {
             .iter()
             .map(|projection| bind_projection(projection, binds))
             .collect::<Option<Vec<_>>>()?,
-        where_expr: bind_optional_expr(query.where_expr.as_ref(), binds)?,
-        filter: None,
+        where_expr,
+        filter,
         group_by_exprs: query
             .group_by_exprs
             .iter()
