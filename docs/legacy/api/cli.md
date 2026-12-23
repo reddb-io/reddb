@@ -62,6 +62,10 @@ red server [--grpc] [--http] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.
 | `--wire-tls-bind` | | | Explicit wire TLS bind address |
 | `--wire-tls-cert` | | | TLS certificate PEM for wire TLS |
 | `--wire-tls-key` | | | TLS private key PEM for wire TLS |
+| `--http-tls-bind` | | | HTTPS address, next to `--http-bind` |
+| `--http-tls-cert` | | | Certificate file (PEM) for HTTPS |
+| `--http-tls-key` | | | Private key file (PEM) for HTTPS |
+| `--pg-bind` | | | Address for PostgreSQL clients, such as `psql` |
 | `--role` | `-r` | `standalone` | Replication role: `standalone`, `primary`, `replica` |
 | `--primary-addr` | | | Primary gRPC address (for replica mode) |
 | `--read-only` | | | Open in read-only mode |
@@ -164,8 +168,8 @@ red service print-unit \
 
 ## red query
 
-One-shot SQL execution against an embedded engine (`--path`) or
-in-memory database.
+Run one SQL statement on a running server (`--bind`), on a local file (`--path`) or on an empty
+database in memory.
 
 ```bash
 red query "SELECT * FROM users WHERE age > 21" --path ./data.rdb
@@ -174,6 +178,8 @@ red query "SELECT * FROM users WHERE age > 21" --path ./data.rdb
 | Flag | Short | Default | Description |
 |:-----|:------|:--------|:------------|
 | `--path` | | (in-memory) | Open a local `.rdb` file |
+| `--bind` | `-b` | | HTTP address of a running server |
+| `--dry-run` | | `false` | Show the plan of the statement and change nothing |
 | `--param` | `-p` | | Positional parameter for `$1`, `$2`, … (repeatable) |
 | `--param-type` | | (auto) | Type override for the preceding `--param` |
 | `--format` | | `table` | Row output format: `table`, `json`, `ndjson`, `csv`, `tsv`, `toon` |
@@ -387,34 +393,31 @@ red health [--bind host:port] [--grpc|--http]
 ## red doctor
 
 Probe the running server's `/metrics` and `/admin/status` against
-operator-tunable thresholds. Designed for CI gates, on-call runbooks,
-and Kubernetes liveness wrappers.
+operator-tunable thresholds. Use it in scripts and runbooks, but not as a check that restarts
+the server: a missing backup is also a warning. For that, use `/health/live`.
 
 ```bash
 red doctor --bind <host>:<port> [--token <admin-token>] [--json] \
   [--backup-age-warn-secs 600] [--backup-age-crit-secs 3600] \
-  [--wal-lag-warn 1000] [--wal-lag-crit 10000] \
-  [--replica-lag-warn 1000] [--replica-lag-crit 100000]
+  [--wal-lag-warn 1000] [--wal-lag-crit 10000]
 ```
 
 | Flag | Default | Description |
 |:-----|:--------|:------------|
 | `--bind` | `127.0.0.1:5000` | Server address (HTTP). |
-| `--token` | `$RED_ADMIN_TOKEN` | Admin bearer token. |
+| `--token` | `$RED_ADMIN_TOKEN` | Admin token, or the login token of an administrator. Without it, a server with an administrator answers 401, and the result is critical. |
 | `--json` | off | Emit a structured report instead of human-readable text. |
 | `--backup-age-warn-secs` | `600` | Warn when `reddb_backup_age_seconds` exceeds this. |
 | `--backup-age-crit-secs` | `3600` | Critical when `reddb_backup_age_seconds` exceeds this. |
 | `--wal-lag-warn` | `1000` | Warn on `reddb_wal_archive_lag_records`. |
 | `--wal-lag-crit` | `10000` | Critical on `reddb_wal_archive_lag_records`. |
-| `--replica-lag-warn` | `1000` | Warn on max `reddb_replica_lag_records`. |
-| `--replica-lag-crit` | `100000` | Critical on max `reddb_replica_lag_records`. |
 
 Exit codes are stable for automation:
 
 | Code | Meaning |
 |------|---------|
 | `0` | Healthy. No checks fired. |
-| `1` | At least one warn (backup older than warn threshold, read-only flag set, etc.). |
+| `1` | At least one warning, for example an old backup, no online backup yet, or a read-only server such as a replica. |
 | `2` | At least one critical (lease lost, divergence, server unreachable, sha256 mismatch). |
 
 Examples:
@@ -423,8 +426,8 @@ Examples:
 # Quick local probe
 red doctor --bind 127.0.0.1:5000
 
-# Kubernetes liveness probe
-red doctor --bind 127.0.0.1:5000 --json | jq -e '.status == "ok"'
+# Show only the checks that need attention
+red doctor --bind 127.0.0.1:5000 --json | jq '.data.checks[] | select(.severity != "ok")'
 
 # Tighter backup SLA
 red doctor --bind 127.0.0.1:5000 \
@@ -480,6 +483,10 @@ red mcp [--uri memory://]
 |:-----|:------|:--------|:------------|
 | `--uri` | | `REDDB_MCP_URI` or `memory://` | Connection URI; `memory://` and `file://` run embedded, remote schemes are selected by URI scheme |
 | `--path` | `-d` | (in-memory) | Legacy file-backed embedded path when `--uri`/`REDDB_MCP_URI` is not set |
+| `--allow-write` | | `false` | Allow tools and statements that change data. Without it, a session can only read |
+| `--allow-admin` | | `false` | Allow the vault and account tools too |
+
+See [MCP](./mcp.md) for the tools and for remote servers.
 
 ## red acp
 

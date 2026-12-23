@@ -1346,7 +1346,7 @@ impl RedDBServer {
                 if verify_mode.is_enabled() {
                     sql.push_str(" RETURNING rid");
                 }
-                match runtime.execute_query_under_commit_policy(&sql) {
+                match runtime.execute_client_query_under_commit_policy(&sql) {
                     Ok(result) => {
                         *row_count += rows.len() as u64;
                         *committed_rid = runtime.cdc_current_lsn();

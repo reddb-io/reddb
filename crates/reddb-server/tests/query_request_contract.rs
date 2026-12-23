@@ -141,7 +141,7 @@ fn prepared_id_is_scoped_to_its_connection_registry() {
 }
 
 #[test]
-fn ddl_epoch_change_rejects_prepared_execution() {
+fn prepared_execution_survives_a_definition_change() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let registry = PreparedRegistry::new();
     let prepared = registry
@@ -152,13 +152,16 @@ fn ddl_epoch_change_rejects_prepared_execution() {
         .execute_query("CREATE TABLE request_epoch_guard (id INTEGER)")
         .expect("execute DDL");
 
-    let error = QueryRequestExecutor::new(&runtime, &registry)
+    let result = QueryRequestExecutor::new(&runtime, &registry)
         .execute(QueryRequest::prepared(
             prepared.id,
             vec![ParamValue::Int64(42)],
         ))
-        .expect_err("DDL must invalidate the prepared shape");
-    assert!(error.to_string().contains("prepared_needs_replan"));
+        .expect("the statement is planned again");
+    assert_eq!(
+        result.result.records[0].get("value"),
+        Some(&Value::Integer(42))
+    );
 }
 
 #[test]

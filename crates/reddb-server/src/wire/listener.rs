@@ -167,6 +167,7 @@ pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<
     }
 
     let (result, post_lsn) = runtime.with_commit_lsn(|| {
+        runtime.check_direct_write()?;
         runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
             collection: decoded.collection,
             rows,
@@ -425,6 +426,9 @@ fn flush_pending_rows(
     if session.pending.is_empty() {
         return Ok(());
     }
+    runtime
+        .check_direct_write()
+        .map_err(|error| error.to_string())?;
     // Refuse a policy that this server cannot meet before anything is stored.
     runtime
         .validated_request_commit_policy(None)
@@ -649,15 +653,9 @@ pub(crate) fn handle_execute_prepared_or_moved(
         Some(prepared) => prepared,
         None => return Ok(make_error(b"unknown prepared stmt_id").into()),
     };
-    // DDL ran between PREPARE and EXECUTE — the cached shape may bind columns
-    // that no longer exist. Force a re-PREPARE rather than executing a stale
-    // plan. Checked ahead of arity so a stale client learns to replan first.
-    match stmts.registry.ddl_epoch(prepared_id) {
-        Some(epoch) if epoch != runtime.ddl_epoch() => {
-            return Ok(make_error(b"prepared_needs_replan").into());
-        }
-        Some(_) => {}
-        None => return Ok(make_error(b"unknown prepared stmt_id").into()),
+    // The registry evicts its oldest entry when it is full.
+    if stmts.registry.ddl_epoch(prepared_id).is_none() {
+        return Ok(make_error(b"unknown prepared stmt_id").into());
     }
     if request.params.len() != parameter_count {
         return Ok(make_error(b"prepared param count mismatch").into());
@@ -1158,12 +1156,9 @@ mod tests {
     }
 
     #[test]
-    fn execute_prepared_after_ddl_returns_needs_replan() {
-        // PREPARE captures runtime.ddl_epoch(); any subsequent
-        // invalidate_plan_cache (CREATE INDEX, DROP TABLE, ALTER TABLE…)
-        // bumps the epoch and EXECUTE must refuse with the
-        // `prepared_needs_replan` sentinel so the client can re-PREPARE
-        // against the new schema instead of running a stale plan.
+    fn execute_prepared_runs_after_a_definition_changed() {
+        // The answer carries its own columns, so the server can plan the
+        // statement again without the client.
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
@@ -1181,17 +1176,36 @@ mod tests {
         );
         assert_eq!(ok.get(4), Some(&MSG_RESULT));
 
-        // CREATE INDEX bumps the epoch.
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        assert!(!String::from_utf8_lossy(&ok[5..]).contains("extra"));
 
-        let stale = handle_execute_prepared(
+        runtime
+            .execute_query("ALTER TABLE users ADD COLUMN extra TEXT DEFAULT 'new'")
+            .unwrap();
+        let wider = handle_execute_prepared(
             &runtime,
             &execute_payload(101, &[Value::Integer(1)]),
             &stmts,
         );
-        assert_eq!(decode_error_message(&stale), "prepared_needs_replan");
+        assert_eq!(wider.get(4), Some(&MSG_RESULT));
+        assert!(String::from_utf8_lossy(&wider[5..]).contains("extra"));
+
+        // CREATE INDEX changes a definition too.
+        runtime
+            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
+            .unwrap();
+        let again = handle_execute_prepared(
+            &runtime,
+            &execute_payload(101, &[Value::Integer(1)]),
+            &stmts,
+        );
+        assert_eq!(again.get(4), Some(&MSG_RESULT));
+
+        // The count of the values stays the one of PREPARE.
+        let short = handle_execute_prepared(&runtime, &execute_payload(101, &[]), &stmts);
+        assert_eq!(
+            decode_error_message(&short),
+            "prepared param count mismatch"
+        );
     }
 
     /// Runs `statement` as `user` over both frames that know the direct scan:

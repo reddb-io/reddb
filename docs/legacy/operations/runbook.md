@@ -108,7 +108,15 @@ curl -s http://<host>:<port>/admin/status -H "Authorization: Bearer $RED_ADMIN_T
 curl -s http://<host>:<port>/metrics -H "Authorization: Bearer $RED_ADMIN_TOKEN" | head
 ```
 
-`red doctor` exits 0 healthy / 1 warn / 2 critical and is safe to run from CI gates and on-call playbooks.
+`red doctor` exits with 0 (healthy), 1 (warning) or 2 (critical). **Without a successful online
+backup it exits with 1 at best,** also when you make your backups as stopped copies. A script
+should then treat only 2 as a failure. On a replica it exits with 1 at best too, because a
+replica is read-only.
+
+**If the server requires a login,** leave `RED_ADMIN_TOKEN` unset on the server. Use the login
+token or an API key of an administrator without a tenant in these three commands. For
+`red doctor`, give it with `--token`. Otherwise `/admin/status` and `/metrics`
+[answer `401`](../reference/limitations.md#known-issues), and `red doctor` exits with 2.
 
 ---
 
@@ -143,7 +151,7 @@ database file that this server has open.
 
 ## 3. Failover and Promotion
 
-RedDB v1 ships **manual** promotion. Auto-promotion lives in a future release after the safety contract has been chaos-tested at scale.
+You promote a replica by hand.
 
 > [!WARNING]
 > **Rows that only the old primary had are not on the promoted server.** Copy the
@@ -349,7 +357,8 @@ Standard Prometheus scrape; metrics exposition format `text/plain; version=0.0.4
 
 ### Patch versions (engine 0.x.y → 0.x.z)
 
-Drop-in. Stop the old pod / restart the systemd unit. WAL format and manifest format are stable across patches.
+[Make a backup](backup.md#make-a-backup), replace the program, and start the server again. Keep
+the backup: an older version may not open a folder that a newer one has used.
 
 ### Minor versions
 
@@ -394,7 +403,5 @@ Run quarterly:
 3. Stop the server and [copy its data folder](backup.md#make-a-backup).
 4. Restore the copy on another machine or volume, with the same certificate.
 5. Start a server on it.
-6. Check that `red doctor` exits 0, the counts are the same, and sample rows have the expected values.
+6. Check that `red doctor` doesn't exit with 2, the counts are the same, and sample rows have the expected values.
 7. Document the drill outcome (duration, any warns, any data loss).
-
-The chaos test suite (`tests/chaos_*` and `tests/drill_*`) covers the unhappy paths automatically; the manual drill covers the operator workflow + integration with your environment.

@@ -129,8 +129,17 @@ The columns are matched by the names in the first line, so their order in the fi
 matter. Values can be in double quotes. Always use `HEADER true`: without the names, the
 values don't go to the columns of your table.
 
-To load a file from another computer, send its rows over HTTP. See
-[Ingest over HTTP](../api/ingest.md).
+#### Large files
+
+**Split a large file into parts of about 10,000 rows, each with the line of column names, and
+run `POST /checkpoint` after each part.** In our test, such a part took about 5 seconds.
+
+Over HTTP, a statement that takes longer than 30 seconds answers `503`, **but the import goes
+on.** Don't send the file again, or its rows are stored twice. Run `SELECT COUNT(*)` until the
+number stops growing, then compare it with the file.
+
+[Sending the rows over HTTP](../api/ingest.md#large-files) was much faster: 10,000 rows took
+0.2 seconds. It also works from another computer.
 
 ## Session functions (quick reference)
 

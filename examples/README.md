@@ -46,8 +46,10 @@ make test-env PROFILE=serverless
 ```
 
 The human-facing examples mount `examples/container-config.json` at
-`/etc/reddb/config.json`. On first boot RedDB seeds missing keys into
-`red.config`; later `SET CONFIG` values in the database win over that file.
+`/etc/reddb/config.json`. The file only sets settings that the database hasn't stored yet, and
+most of them are stored at the first start. Set the log with `--log-level` and `--log-format`,
+slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`, and backups as described in
+[Make online backups regularly](../docs/legacy/operations/backup.md#make-online-backups-regularly).
 
 The environment test harness does two things:
 

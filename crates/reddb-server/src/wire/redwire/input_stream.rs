@@ -154,18 +154,21 @@ impl InputStreamState {
             .validated_request_commit_policy(None)
             .map_err(|err| ("chunk_commit_failed".to_string(), err.to_string()))?;
         // A transaction that the client opened after this stream waits at COMMIT.
-        let in_transaction = runtime.current_xid().is_some();
-        let (result, lsn) = runtime.with_commit_lsn(|| runtime.execute_query(&sql));
+        let policy = match runtime.current_xid() {
+            Some(_) => None,
+            None => runtime.policy_to_wait_for(),
+        };
+        let (result, lsn) = runtime.with_commit_lsn(|| runtime.execute_client_query(&sql));
         match result {
             Ok(_) => {
                 self.row_count += rows.len() as u64;
                 self.committed_rid = runtime.cdc_current_lsn();
                 self.chunk_count += 1;
-                if in_transaction {
+                let Some(policy) = policy else {
                     return Ok(());
-                }
+                };
                 runtime
-                    .enforce_commit_policy(lsn)
+                    .enforce_commit_policy_for_policy(lsn, policy)
                     .map(|_| ())
                     .map_err(|err| ("commit_uncertain".to_string(), err.to_string()))
             }

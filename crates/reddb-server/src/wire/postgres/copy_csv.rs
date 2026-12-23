@@ -1137,6 +1137,9 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await;
     }
+    if let Err(error) = runtime.check_direct_write() {
+        return send_error(stream, "0A000", &error.to_string()).await;
+    }
     let validated = execute_with_pg_auth_context(auth, || {
         let contract = runtime
             .db()

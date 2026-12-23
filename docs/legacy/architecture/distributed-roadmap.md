@@ -5,6 +5,10 @@ cluster** runtimes. This page documents the verified state of the distributed
 engine in production code today and the explicit scope that remains on the
 roadmap.
 
+> [!WARNING]
+> A cluster with several writing servers has no login yet. Run it only in a private network.
+> A primary with replicas can have a login.
+
 ## What ships today
 
 * **Primary-replica WAL replication & quorum policies** — primary writes to WAL;

@@ -2171,6 +2171,57 @@ fn not_in_an_empty_subquery_fails_before_any_row_changes() {
     }
 }
 
+/// `FROM compat_l b` leaves the name `compat_l` to the statement around it.
+#[test]
+fn a_subquery_with_an_alias_for_the_table_of_the_outer_row() {
+    let runtime = runtime_with_rows();
+    let counts = "SELECT row_no, (SELECT COUNT(*) FROM compat_l b
+                                  WHERE b.join_code = compat_l.join_code) AS n
+                  FROM compat_l WHERE join_code IS NOT NULL ORDER BY row_no";
+    assert_eq!(integers(&runtime, counts, "n"), [1, 2, 2]);
+    let twice = "EXISTS (SELECT 1 FROM compat_l b
+                         WHERE b.join_code = compat_l.join_code AND b.row_no < compat_l.row_no)";
+    for (sql, expected) in [
+        (
+            format!("SELECT row_no FROM compat_l WHERE {twice}"),
+            &[4][..],
+        ),
+        (
+            format!("SELECT row_no FROM compat_l WHERE NOT {twice} ORDER BY row_no"),
+            &[1, 2, 3],
+        ),
+    ] {
+        assert_eq!(integers(&runtime, &sql, "row_no"), expected, "{sql}");
+    }
+    runtime
+        .execute_query("CREATE UNIQUE INDEX compat_l_row ON compat_l (row_no)")
+        .expect("index");
+    for condition in [
+        "(SELECT COUNT(*) FROM compat_l b WHERE b.join_code = compat_l.join_code) = 0",
+        "row_no > (SELECT MIN(b.row_no) FROM compat_l b WHERE b.join_code = compat_l.join_code)",
+    ] {
+        for statement in [
+            "SELECT * FROM compat_l",
+            "UPDATE compat_l SET join_code = 1",
+            "DELETE FROM compat_l",
+            "INSERT INTO compat_l (row_no, join_code) VALUES (4, 9)
+             ON CONFLICT (row_no) DO UPDATE SET join_code = 1",
+        ] {
+            let sql = format!("{statement} WHERE {condition}");
+            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("NOT_YET_SUPPORTED"), "{sql}: {error}");
+        }
+    }
+    let rows = "SELECT row_no FROM compat_l
+                WHERE join_code IS NOT NULL AND join_code <> 1 ORDER BY row_no";
+    assert_eq!(integers(&runtime, rows, "row_no"), [1, 2, 4]);
+    runtime
+        .execute_query(&format!("DELETE FROM compat_l WHERE {twice}"))
+        .expect("delete");
+    let rows = "SELECT row_no FROM compat_l ORDER BY row_no";
+    assert_eq!(integers(&runtime, rows, "row_no"), [1, 2, 3]);
+}
+
 #[test]
 fn where_subqueries_refuse_columns_of_the_outer_row() {
     let runtime = runtime_for_where_subqueries();
@@ -2181,6 +2232,9 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
     ] {
         for subquery in [
             "SELECT a_id FROM paid WHERE paid.a_id = acct.id",
+            "SELECT b.id FROM acct b WHERE b.row_no = acct.row_no",
+            "SELECT b.id FROM paid JOIN acct b ON b.id = paid.a_id WHERE b.row_no = acct.row_no",
+            "SELECT p.a_id FROM paid p WHERE p.a_id IN (SELECT b.id FROM acct b WHERE b.id = acct.id)",
             "SELECT a_id FROM paid WHERE plan = 'x'",
             "SELECT a_id FROM paid WHERE plan IS NULL",
             "SELECT id FROM paid",
@@ -2209,6 +2263,8 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
         ),
         ("SELECT a_id FROM paid WHERE created_at > 0", &[1, 3]),
         ("SELECT id FROM acct WHERE plan = 'y'", &[3, 4]),
+        ("SELECT id FROM acct WHERE acct.plan = 'y'", &[3, 4]),
+        ("SELECT b.id FROM acct b WHERE b.plan = 'y'", &[3, 4]),
     ];
     for (subquery, expected) in ALLOWED {
         let sql = format!("SELECT row_no FROM acct WHERE id IN ({subquery})");

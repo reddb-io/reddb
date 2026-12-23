@@ -187,13 +187,15 @@ The compose file mounts `./secrets/reddb_certificate.txt` at
 mode `0400`). The cert never lands on disk inside the container, never
 appears in `docker inspect`, and never gets baked into the image.
 
-Verify the vault is unsealed:
+Check that the vault is open. Log in with the administrator that you created:
 
 ```bash
-curl -s http://127.0.0.1:5000/admin/status \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" | jq '.vault'
-# {"state":"unsealed","backend":"page-2-3","cipher":"aes-256-gcm"}
+curl -s http://127.0.0.1:5000/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username": "admin", "password": "<password>"}'
 ```
+
+If the answer has a `token`, the vault is open.
 
 ---
 
@@ -217,9 +219,10 @@ production rather than `:latest`.
       - "55055:55055"     # gRPC API / replica control plane
 ```
 
-Three standard container transports. PG wire (`--pg-bind`) and a separate
+Three standard container transports. PG wire (`--pg-bind`) and an additional
 admin port (via `RED_ADMIN_BIND`) are off by default; turn them on if you need
-them.
+them. `/admin/*` and `/metrics` also stay reachable on port 5000, so block them
+in your proxy.
 
 ```yaml
     volumes:
@@ -342,12 +345,13 @@ http: listening on 0.0.0.0:5000
 
    ```bash
    docker compose -f examples/docker-compose.vault.yml exec reddb \
-     red doctor --bind 127.0.0.1:5000
+     red health --http --bind 127.0.0.1:5000
    ```
 
-The data file format is forward- and backward-compatible across patch
-and minor releases. Major release bumps (e.g. v1 → v2) include a
-migration note in the release notes.
+   Then log in and compare the number of rows of a few tables.
+
+Keep the copy from step 2: an older version may not open a data folder that a newer one has
+used.
 
 ### Rotate the admin token without a restart
 
@@ -489,7 +493,8 @@ HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
 
 `red health` probes the HTTP health endpoint. Use `red doctor` when you want
 the heavier operator check against `/admin/status` and `/metrics`; it applies
-operator-tunable thresholds and exits `0|1|2`. See
+operator-tunable thresholds, exits `0|1|2`, and needs a token if the server has an
+administrator. Don't use it as a health check that restarts the container. See
 [`docs/api/cli.md#red-doctor`](../api/cli.md#red-doctor).
 
 ### Signal handling
