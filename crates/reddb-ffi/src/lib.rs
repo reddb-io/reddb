@@ -1177,11 +1177,22 @@ mod tests {
             .expect("lifecycle thread")
             .expect("engine");
         let engine = Arc::new(engine);
+        // Linux may give a new thread the larger stack of one that has ended,
+        // so use the stack up until less than 4 MiB are left.
+        fn fits_below_4_mib(engine: &OpenEngine, text: &str) -> bool {
+            if !stack::has_sufficient_stack(4 * 1024 * 1024) {
+                return engine.fits_callers_stack(text);
+            }
+            let used = std::hint::black_box([0u8; 64 * 1024]);
+            let fits = fits_below_4_mib(engine, text);
+            std::hint::black_box(&used);
+            fits
+        }
         let fits = |text: String| {
             let engine = Arc::clone(&engine);
             thread::Builder::new()
                 .stack_size(4 * 1024 * 1024)
-                .spawn(move || engine.fits_callers_stack(&text))
+                .spawn(move || fits_below_4_mib(&engine, &text))
                 .expect("caller")
                 .join()
                 .expect("caller")
