@@ -5,7 +5,7 @@
 //! first, with the conditions that name only its own columns. The values of its
 //! join column then name the rows of the other table, as `IN (SELECT …)` does.
 //! The join and the complete `WHERE` run on these rows as on every other input,
-//! and both tables keep the order of a scan.
+//! and unchanged rows keep the order of a scan.
 //!
 //! This only leaves out rows that cannot be in the answer:
 //! - Only an inner join, or an outer join whose small side keeps all its rows.
