@@ -1,6 +1,9 @@
 //! B-583: with a file store, an online backup must be in the configured
 //! folder, wherever the server was started. The same paths must work for
 //! `red pitr-list` and `red pitr-restore`.
+//!
+//! B-585: scheduled backups follow the environment and the settings, and only
+//! their own old ones are removed.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -29,6 +32,8 @@ fn red(start_folder: &Path) -> Command {
         "RED_REMOTE_KEY",
         "REDDB_REMOTE_KEY",
         "REDDB_LOCAL_BACKEND_ROOT",
+        "RED_BACKUP_INTERVAL_SECS",
+        "RED_BACKUP_RETENTION_COUNT",
     ] {
         command.env_remove(key);
     }
@@ -36,6 +41,16 @@ fn red(start_folder: &Path) -> Command {
 }
 
 fn start(start_folder: &Path, data: &Path, store: (&str, &str), folder: &Path) -> Server {
+    start_with(start_folder, data, store, folder, &[])
+}
+
+fn start_with(
+    start_folder: &Path,
+    data: &Path,
+    store: (&str, &str),
+    folder: &Path,
+    extra: &[(&str, &str)],
+) -> Server {
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("free port")
@@ -48,6 +63,7 @@ fn start(start_folder: &Path, data: &Path, store: (&str, &str), folder: &Path) -
         .env("RED_BACKEND", store.0)
         .env(store.1, folder)
         .env("RED_BACKUP_ON_SHUTDOWN", "false")
+        .envs(extra.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -212,4 +228,134 @@ fn an_online_backup_is_in_the_configured_folder_of_a_file_store() {
 #[test]
 fn an_online_backup_is_in_the_configured_folder_of_an_nfs_store() {
     round(("nfs", "RED_NFS_PATH"));
+}
+
+/// This setting was the way around the wrong folder. It must keep working.
+#[cfg(unix)]
+#[test]
+fn a_backend_root_of_slash_keeps_the_configured_folder() {
+    let folders = folders();
+    let server = folders.server(&[("REDDB_LOCAL_BACKEND_ROOT", "/")]);
+    let answer = server.json("POST", "/admin/backup", "");
+    let named = PathBuf::from(answer["uploaded_to"].as_str().expect("uploaded_to"));
+    assert_eq!(snapshots(&folders.snapshots), [named], "{answer}");
+    assert!(answer.get("warning").is_none(), "{answer}");
+    let started_in = std::fs::read_dir(&folders.start).expect("start folder");
+    assert_eq!(started_in.count(), 0);
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "not in time: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The folders of one test: start folder, data file, store, and the place where
+/// the snapshots belong.
+struct Folders {
+    _root: tempfile::TempDir,
+    start: PathBuf,
+    data: PathBuf,
+    shared: PathBuf,
+    snapshots: PathBuf,
+}
+
+fn folders() -> Folders {
+    let root = tempfile::tempdir().expect("test folder");
+    let [start, data, shared] = ["start", "data", "shared"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(&path).expect("create folder");
+        path
+    });
+    Folders {
+        start,
+        data: data.join("data.rdb"),
+        snapshots: shared.join("clusters").join("dev").join("snapshots"),
+        shared,
+        _root: root,
+    }
+}
+
+impl Folders {
+    fn server(&self, extra: &[(&str, &str)]) -> Server {
+        let store = ("fs", "RED_FS_PATH");
+        start_with(&self.start, &self.data, store, &self.shared, extra)
+    }
+}
+
+const SET: (&str, &str) = ("RED_BACKUP_INTERVAL_SECS", "1");
+const KEEP: (&str, &str) = ("RED_BACKUP_RETENTION_COUNT", "2");
+
+#[test]
+fn the_environment_turns_on_scheduled_backups_and_removes_only_their_old_ones() {
+    let folders = folders();
+    let server = folders.server(&[SET, KEEP]);
+    let by_hand = server.json("POST", "/admin/backup", "");
+    let by_hand = PathBuf::from(by_hand["uploaded_to"].as_str().expect("uploaded_to"));
+    let total = || {
+        server.json("GET", "/backup/status", "")["total_backups"]
+            .as_u64()
+            .expect("total_backups")
+    };
+    wait_for("six scheduled backups", || total() >= 6);
+    wait_for("two scheduled backups and the one made by hand", || {
+        snapshots(&folders.snapshots).len() == 3
+    });
+    assert!(by_hand.is_file(), "a backup made by hand is never removed");
+    let points = server.json("GET", "/recovery/restore-points", "");
+    assert_eq!(points["ok"], true, "{points}");
+}
+
+#[test]
+fn an_interval_alone_or_a_wrong_value_starts_the_server_without_scheduled_backups() {
+    for extra in [
+        &[SET][..],
+        &[("RED_BACKUP_INTERVAL_SECS", "5m"), KEEP],
+        &[SET, ("RED_BACKUP_RETENTION_COUNT", "0")],
+    ] {
+        let folders = folders();
+        let server = folders.server(extra);
+        std::thread::sleep(Duration::from_secs(3));
+        let status = server.json("GET", "/backup/status", "");
+        assert_eq!(status["running"], false, "{extra:?}: {status}");
+        assert_eq!(snapshots(&folders.snapshots).len(), 0, "{extra:?}");
+    }
+}
+
+#[test]
+fn backup_settings_work_at_once_and_after_a_restart() {
+    let folders = folders();
+    let server = folders.server(&[]);
+    let refused = request(
+        server.port,
+        "PUT",
+        "/config/backup.interval_secs",
+        r#"{"value": 0}"#,
+    )
+    .expect("an answer");
+    assert_eq!(refused.0, 400, "{}", refused.1);
+    server.json("PUT", "/config/backup.interval_secs", r#"{"value": 1}"#);
+    assert_eq!(server.json("GET", "/backup/status", "")["running"], false);
+    let answer = server.json("PUT", "/config/backup.enabled", r#"{"value": true}"#);
+    let warning = answer["warning"].as_str().expect("all copies stay");
+    assert!(warning.contains("backup.retention_count"), "{answer}");
+    // Without a number of backups to keep, all of them stay.
+    wait_for("four backups", || snapshots(&folders.snapshots).len() >= 4);
+    let oldest = |folder: &Path| snapshots(folder).into_iter().min();
+    let first = oldest(&folders.snapshots);
+    server.json("PUT", "/config/backup.interval_secs", r#"{"value": 86400}"#);
+    drop(server);
+
+    let count = snapshots(&folders.snapshots).len();
+    let server = folders.server(&[]);
+    let status = server.json("GET", "/backup/status", "");
+    assert_eq!(status["running"], true, "{status}");
+    assert_eq!(status["interval_secs"], 86400, "{status}");
+    server.json("PUT", "/config/backup.interval_secs", r#"{"value": 1}"#);
+    wait_for("the next backup after the restart", || {
+        snapshots(&folders.snapshots).len() > count
+    });
+    assert_eq!(oldest(&folders.snapshots), first);
 }

@@ -198,6 +198,27 @@ pub fn snapshot_manifest_artifact(manifest: &SnapshotManifest) -> io::Result<Bac
     })
 }
 
+/// Marks a backup that the server made by its schedule. Only those may be
+/// removed when there are more of them than wanted. Readers of the manifest
+/// ignore the entry.
+const SCHEDULED_BACKUP: &str = "scheduled";
+
+pub fn scheduled_snapshot_manifest_artifact(
+    manifest: &SnapshotManifest,
+) -> io::Result<BackupJsonArtifact> {
+    let mut value = snapshot_manifest_to_json(manifest);
+    value[SCHEDULED_BACKUP] = JsonValue::Bool(true);
+    Ok(BackupJsonArtifact {
+        key: snapshot_manifest_key(&manifest.snapshot_key),
+        body: encode_value(&value)?,
+    })
+}
+
+pub fn is_scheduled_snapshot_manifest_json(bytes: &[u8]) -> bool {
+    decode_value(bytes)
+        .is_ok_and(|value| value.get(SCHEDULED_BACKUP) == Some(&JsonValue::Bool(true)))
+}
+
 pub fn backup_head_artifact(head_key: &str, head: &BackupHead) -> io::Result<BackupJsonArtifact> {
     Ok(BackupJsonArtifact {
         key: head_key.to_string(),

@@ -2047,6 +2047,7 @@ fn build_runtime_with_bootstrap(
     if let Some(warning) = db_options.misplaced_backups() {
         tracing::warn!(target: "reddb::backup", "{warning}");
     }
+    runtime.log_backup_schedule();
     if let Some(limit) = runtime.db().store().config().resident_memory_bytes_max {
         tracing::info!(
             target: "reddb::storage::residency",
