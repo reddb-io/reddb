@@ -6,7 +6,7 @@
 //! write conflict validation, WAL publication and recovery of transaction outcomes.
 //! Moving this state into the shared engine does not itself provide durability.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -219,8 +219,10 @@ struct ManagerState {
     /// An xmax can name only one writer. Each competing writer still hides
     /// the physical predecessor from its own reads until its xid finishes.
     contested_predecessors: HashMap<Xid, HashSet<(EntityId, Option<u64>)>>,
-    /// xids that have started but not yet committed/rolled back.
-    active: HashSet<Xid>,
+    /// xids that have started but not yet committed/rolled back. Ordered: the
+    /// oldest one is needed at every begin and end, and one UPDATE can hold as
+    /// many xids as it changes rows.
+    active: BTreeSet<Xid>,
     /// Active autocommit updates whose publication is fenced by the durable
     /// result-cache epoch. They remain active for MVCC and vacuum.
     cache_coherent_updates: HashSet<Xid>,
@@ -307,7 +309,7 @@ impl SnapshotManager {
     /// advanced `min_active_xid` without also seeing `aborted_count > 0`.
     #[inline]
     fn sync_fast_visibility_atomics(&self, state: &ManagerState) {
-        let min_active = state.active.iter().copied().min().unwrap_or(u64::MAX);
+        let min_active = state.active.first().copied().unwrap_or(u64::MAX);
         self.aborted_count
             .store(state.aborted.len() as u64, Ordering::SeqCst);
         self.min_active_xid.store(min_active, Ordering::SeqCst);
@@ -488,7 +490,7 @@ impl SnapshotManager {
         self.autocommit_issued.fetch_add(1, Ordering::Release);
         Snapshot {
             xid: self.next_xid.load(Ordering::Relaxed).saturating_sub(1),
-            in_progress: state.active.clone(),
+            in_progress: state.active.iter().copied().collect(),
         }
     }
 
@@ -1070,7 +1072,7 @@ impl SnapshotManager {
         if self.active_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.state.read().active.iter().copied().min()
+        self.state.read().active.first().copied()
     }
 
     /// Whether an active writer lacks the durable result-cache epoch fence.
