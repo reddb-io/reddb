@@ -165,6 +165,10 @@ fn escape_sql_literal(s: &str) -> String {
 
 /// Execute `MessageKind::QueuePush` (`0x36`) directly without RQL lexing/parsing.
 pub(crate) fn run_queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
+    super::session::reply_after_commit_policy(runtime, frame, || queue_push(runtime, frame))
+}
+
+fn queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let req = match decode_queue_push(&frame.payload) {
         Ok(req) => req,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
@@ -276,6 +280,10 @@ pub(crate) fn run_queue_ack(
     frame: &Frame,
     subs: &QueueSubscriptionRegistry,
 ) -> Frame {
+    super::session::reply_after_commit_policy(runtime, frame, || queue_ack(runtime, frame, subs))
+}
+
+fn queue_ack(runtime: &RedDBRuntime, frame: &Frame, subs: &QueueSubscriptionRegistry) -> Frame {
     let req = match decode_queue_ack(&frame.payload) {
         Ok(req) => req,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
@@ -310,35 +318,21 @@ pub(crate) fn run_queue_ack(
         message_ids: id_strings,
     });
 
-    let result = match runtime.execute_prepared_query_clustered(raw_sql, expr) {
-        Ok(result) => result,
-        Err(err) => {
-            return build_error_frame_lossy(
-                frame.correlation_id,
-                &crate::api::client_facing_message(&err),
-            );
-        }
-    };
-
+    let acknowledged = runtime.execute_prepared_query_clustered(raw_sql, expr);
     // The messages are acknowledged here, so their credits are free even when
-    // the replicas have not confirmed it.
-    if req.auto_refill_credits && frame.stream_id != 0 {
+    // the replicas have not confirmed it or do not get it.
+    let stored = matches!(
+        acknowledged,
+        Ok(_) | Err(crate::api::RedDBError::CommitUncertain { .. })
+    );
+    if stored && req.auto_refill_credits && frame.stream_id != 0 {
         subs.refill_credits(frame.stream_id, u32::from(count));
     }
-    // The cluster applies its own policy, and inside a transaction the later
-    // COMMIT does it.
-    let lsn = result
-        .bookmark
-        .as_deref()
-        .and_then(|bookmark| crate::replication::CausalBookmark::decode(bookmark).ok())
-        .map_or(0, |bookmark| bookmark.commit_lsn());
-    if lsn != 0 && !is_clustered && runtime.current_xid().is_none() {
-        if let Err(err) = runtime.enforce_commit_policy(lsn) {
-            return build_error_frame_lossy(
-                frame.correlation_id,
-                &crate::api::client_facing_message(&err),
-            );
-        }
+    if let Err(err) = acknowledged {
+        return build_error_frame_lossy(
+            frame.correlation_id,
+            &crate::api::client_facing_message(&err),
+        );
     }
 
     let mut reply = build_dispatch_reply_frame(

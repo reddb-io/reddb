@@ -371,6 +371,8 @@ pub(crate) struct BulkStreamSession {
     pending: Vec<Vec<reddb_types::Value>>,
     pending_bytes: usize,
     total_flushed: u64,
+    /// The last flush. COMMIT waits for the replicas once, for all flushes.
+    last_lsn: u64,
     flush_row_threshold: usize,
     flush_byte_threshold: usize,
 }
@@ -423,14 +425,22 @@ fn flush_pending_rows(
     if session.pending.is_empty() {
         return Ok(());
     }
+    // Refuse a policy that this server cannot meet before anything is stored.
+    runtime
+        .validated_request_commit_policy(None)
+        .map_err(|error| error.to_string())?;
     let rows = std::mem::take(&mut session.pending);
     let count = rows.len() as u64;
-    match runtime.create_rows_batch_prevalidated_columnar(
-        session.collection.clone(),
-        std::sync::Arc::clone(&session.schema),
-        rows,
-    ) {
+    let (result, lsn) = runtime.with_commit_lsn(|| {
+        runtime.create_rows_batch_prevalidated_columnar(
+            session.collection.clone(),
+            std::sync::Arc::clone(&session.schema),
+            rows,
+        )
+    });
+    match result {
         Ok(_) => {
+            session.last_lsn = lsn;
             session.total_flushed = session.total_flushed.saturating_add(count);
             session.pending_bytes = 0;
             Ok(())
@@ -460,6 +470,7 @@ pub(crate) fn handle_stream_start(
         pending: Vec::new(),
         pending_bytes: 0,
         total_flushed: 0,
+        last_lsn: 0,
         flush_row_threshold,
         flush_byte_threshold,
     });
@@ -538,6 +549,11 @@ pub(crate) fn handle_stream_commit(
     if !state.pending.is_empty() {
         if let Err(msg) = flush_pending_rows(runtime, &mut state) {
             return make_error(format!("stream commit: {msg}").as_bytes());
+        }
+    }
+    if state.last_lsn != 0 && runtime.current_xid().is_none() {
+        if let Err(response) = enforce_wire_commit_policy_after_write(runtime, state.last_lsn) {
+            return response;
         }
     }
     let payload = encode_bulk_ok_count_payload(state.total_flushed);
@@ -1777,6 +1793,7 @@ mod tests {
             pending: Vec::new(),
             pending_bytes: 0,
             total_flushed: 0,
+            last_lsn: 0,
             flush_row_threshold: flush_rows,
             flush_byte_threshold: flush_bytes,
         })

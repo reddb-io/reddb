@@ -254,16 +254,134 @@ fn ack_frame(runtime: &RedDBRuntime) -> Frame {
     reddb_wire::redwire::build_request_frame(3, MessageKind::QueueAck, payload).expect("frame")
 }
 
+/// The binary commands that write, except those that `QueryRequestExecutor` runs.
+fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
+    use reddb_wire::legacy::WireValue;
+    use reddb_wire::redwire::{
+        build_request_frame, encode_bulk_stream_rows_payload, encode_bulk_stream_start_payload,
+        encode_queue_push, BinaryQueuePayload, BinaryQueueSide, FrameBuilder, QueuePushRequest,
+    };
+
+    let frame = |id, kind, payload: Vec<u8>| build_request_frame(id, kind, payload).expect("frame");
+    let insert = |json: &str| {
+        let payload = json.as_bytes().to_vec();
+        vec![frame(3, MessageKind::BulkInsert, payload)]
+    };
+    let stream = |id, kind, json: &str| {
+        FrameBuilder::request(id)
+            .kind(kind)
+            .stream_id(5)
+            .payload(json.as_bytes().to_vec())
+            .build()
+            .expect("stream frame")
+    };
+    let inserted = runtime
+        .execute_query("INSERT INTO commits (id) VALUES (9) RETURNING rid")
+        .expect("a row to delete");
+    let rid = match inserted.result.records[0].get("rid") {
+        Some(reddb_types::Value::UnsignedInteger(rid)) => rid.to_string(),
+        Some(reddb_types::Value::Integer(rid)) => rid.to_string(),
+        other => panic!("no rid: {other:?}"),
+    };
+    let delete = format!(r#"{{"collection":"commits","id":"{rid}"}}"#);
+    let push = encode_queue_push(&QueuePushRequest {
+        queue: "jobs".into(),
+        side: BinaryQueueSide::Right,
+        payloads: vec![BinaryQueuePayload::Text("three".into())],
+    })
+    .expect("push");
+    vec![
+        ("QueueAck", vec![ack_frame(runtime)]),
+        ("QueuePush", vec![frame(3, MessageKind::QueuePush, push)]),
+        (
+            "BulkInsert of one row",
+            insert(r#"{"collection":"commits","payload":{"id":2}}"#),
+        ),
+        (
+            "BulkInsert of two rows",
+            insert(r#"{"collection":"commits","payloads":[{"id":3},{"id":4}]}"#),
+        ),
+        (
+            "BulkInsert as a batch",
+            insert(r#"{"collection":"commits","payloads":[{"fields":{"id":5}}],"batch":true}"#),
+        ),
+        (
+            "Delete",
+            vec![frame(3, MessageKind::Delete, delete.into_bytes())],
+        ),
+        (
+            "BulkStream",
+            vec![
+                frame(
+                    3,
+                    MessageKind::BulkStreamStart,
+                    encode_bulk_stream_start_payload("commits", &["id"]).expect("start"),
+                ),
+                frame(
+                    4,
+                    MessageKind::BulkStreamRows,
+                    encode_bulk_stream_rows_payload(&[vec![WireValue::I64(6)]], 1).expect("rows"),
+                ),
+                frame(5, MessageKind::BulkStreamCommit, Vec::new()),
+            ],
+        ),
+        (
+            "input stream",
+            vec![
+                stream(
+                    3,
+                    MessageKind::OpenStream,
+                    r#"{"direction":"in","target":"commits","columns":["id"]}"#,
+                ),
+                stream(
+                    4,
+                    MessageKind::StreamChunk,
+                    r#"{"seq":0,"rows":[{"id":7}],"terminal":true}"#,
+                ),
+            ],
+        ),
+    ]
+}
+
 #[test]
-fn binary_queue_ack_waits_for_the_replicas_that_the_policy_asks_for() {
+fn binary_writes_wait_for_the_replicas_that_the_policy_asks_for() {
     let _lock = ENV.lock().expect("environment lock");
-    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", Some("ack_n=1"));
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = primary_with_jobs();
-    let reply = redwire_reply(&runtime, &[ack_frame(&runtime)]);
+    for policy in [None, Some("ack_n=1")] {
+        let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", policy);
+        for (name, frames) in binary_writes(&runtime) {
+            let reply = redwire_reply(&runtime, &frames);
+            let text = String::from_utf8_lossy(&reply.payload);
+            let failed = matches!(reply.kind, MessageKind::Error | MessageKind::StreamError);
+            assert_eq!(failed, policy.is_some(), "{name}: {text}");
+            assert_eq!(
+                text.contains("commit_uncertain"),
+                policy.is_some(),
+                "{name}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn binary_writes_store_nothing_when_the_policy_cannot_be_met() {
+    let _lock = ENV.lock().expect("environment lock");
+    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
+    let runtime = primary();
+    let _unusable = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", Some("remote_wal"));
+    let insert = reddb_wire::redwire::build_request_frame(
+        3,
+        MessageKind::BulkInsert,
+        br#"{"collection":"commits","payload":{"id":2}}"#.to_vec(),
+    )
+    .expect("frame");
+    let reply = redwire_reply(&runtime, &[insert]);
     assert_eq!(reply.kind, MessageKind::Error);
-    let text = String::from_utf8_lossy(&reply.payload);
-    assert!(text.contains("commit_uncertain"), "{text}");
+    let rows = runtime
+        .execute_query("SELECT id FROM commits")
+        .expect("read the table");
+    assert!(rows.result.records.is_empty());
 }
 
 #[test]
