@@ -813,10 +813,13 @@ pub fn compute_entity_field_bloom(data: &EntityData) -> u64 {
                 // binary-container `body` field) — `container_field_names`
                 // self-gates on the RDOC magic.
                 if let Some(Value::Json(bytes)) = named.get("body") {
-                    if let Ok(names) = reddb_types::document_body_codec::field_names(bytes) {
-                        for name in names {
-                            bloom |= field_name_bloom(&name);
-                        }
+                    let mut names = 0;
+                    if reddb_types::document_body_codec::visit_field_names(bytes, |name| {
+                        names |= field_name_bloom(name);
+                    })
+                    .is_ok()
+                    {
+                        bloom |= names;
                     }
                 }
                 bloom

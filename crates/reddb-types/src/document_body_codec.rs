@@ -251,6 +251,8 @@ fn named_offsets(
 /// never touched. Used to build a field-name index/bloom over a stored body
 /// (e.g. so a `WHERE`/projection on a promoted field can route to the body)
 /// without paying the cost of a full [`decode`].
+///
+/// [`visit_field_names`] does the same without copying the names.
 pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
     let (n, table) = parse_header_entries(data)?;
     let header_end = 7 + n * ENTRY_SIZE; // where the keys section begins
@@ -270,6 +272,12 @@ pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
     }
 
     Ok(names)
+}
+
+/// Call `visit` with each top-level field name in encode order. Stops with the
+/// error at a name that can't be read, after the names before it.
+pub fn visit_field_names(data: &[u8], mut visit: impl FnMut(&str)) -> Result<(), DocBodyError> {
+    named_offsets(data)?.try_for_each(|field| field.map(|(name, _)| visit(name)))
 }
 
 /// Whether a top-level field can hold a secret, read from the type byte of each
@@ -830,6 +838,28 @@ mod tests {
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("encode");
         decode(&buf).expect("decode")
+    }
+
+    #[test]
+    fn visited_names_are_the_names_of_the_list() {
+        let mut bytes = Vec::new();
+        let null = Value::Null;
+        encode(
+            &[("b", &null), ("", &null), ("é", &null), ("b", &null)],
+            &mut bytes,
+        )
+        .expect("encode");
+        for cut in 0..=bytes.len() {
+            let mut seen = Vec::new();
+            let result = visit_field_names(&bytes[..cut], |name| seen.push(name.to_string()));
+            match field_names(&bytes[..cut]) {
+                Ok(names) => {
+                    assert!(result.is_ok());
+                    assert_eq!(seen, names);
+                }
+                Err(_) => assert!(result.is_err(), "cut at {cut}"),
+            }
+        }
     }
 
     #[test]
