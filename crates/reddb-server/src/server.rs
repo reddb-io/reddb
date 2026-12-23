@@ -170,7 +170,7 @@ pub mod http_principal_limiter;
 pub mod http_request_metrics;
 pub mod ingest_pipeline;
 pub mod output_stream;
-mod patch_support;
+pub(crate) mod patch_support;
 mod request_body;
 mod request_context;
 mod request_identity;

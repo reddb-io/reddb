@@ -6323,4 +6323,92 @@ mod tests {
             assert_eq!(stored("tagged"), None, "{tags}");
         }
     }
+
+    /// B-736: `PatchEntity` ignored `operations`, `CreateDocument` ignored
+    /// `metadata`, and both answered "ok".
+    #[tokio::test]
+    async fn patch_operations_and_document_metadata_are_not_ignored() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let http = crate::server::RedDBServer::new(runtime.clone());
+        let grpc = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let document = r#"{"body":{"name":"Ada","city":"Bern"},"metadata":{"source":"import"}}"#;
+        let bulk = |payloads: &[&str]| {
+            grpc.bulk_create_documents(Request::new(JsonBulkCreateRequest {
+                collection: "people".to_string(),
+                payload_json: payloads.iter().map(|text| text.to_string()).collect(),
+            }))
+        };
+        let create = |payload: &str| {
+            grpc.create_document(Request::new(JsonCreateRequest {
+                collection: "people".to_string(),
+                payload_json: payload.to_string(),
+            }))
+        };
+        let first = create(document).await.expect("create").into_inner().id;
+        let more = bulk(&[document, document])
+            .await
+            .expect("bulk")
+            .into_inner();
+        let other = more.items[0].id;
+        for id in [first, other, more.items[1].id] {
+            let metadata = runtime
+                .db()
+                .store()
+                .get_metadata("people", EntityId::new(id))
+                .expect("metadata");
+            assert!(metadata.fields.contains_key("source"), "{id}");
+        }
+        assert_eq!(
+            create(r#"{"body":{},"metadata":7}"#)
+                .await
+                .expect_err("metadata that is not an object")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let patch = |id: u64, payload: &str| {
+            grpc.patch_entity(Request::new(UpdateEntityRequest {
+                collection: "people".to_string(),
+                id,
+                payload_json: payload.to_string(),
+            }))
+        };
+        let stored = |id: u64| {
+            let rows = runtime
+                .execute_query("SELECT rid, name, city, age FROM people")
+                .expect("read")
+                .result
+                .records;
+            rows.iter()
+                .find(|row| row.get("rid").map(|rid| rid.to_string()) == Some(id.to_string()))
+                .map(|row| {
+                    ["name", "city", "age"]
+                        .map(|field| row.get(field).map_or(String::new(), |v| v.to_string()))
+                })
+                .expect("row")
+        };
+        let before = stored(first);
+        let change = r#"{"operations":[
+            {"op":"replace","path":"/body/name","value":"Grace"},
+            {"op":"set","path":"/body/age","value":36},
+            {"op":"unset","path":"/body/city"}]}"#;
+        assert!(patch(first, change).await.expect("patch").into_inner().ok);
+        assert_ne!(stored(first), before);
+        assert_eq!(stored(first)[0], "Grace");
+        let over_http = http.handle_patch_entity("people", other, change.as_bytes().to_vec());
+        assert_eq!(over_http.status, 200);
+        assert_eq!(stored(first), stored(other), "gRPC and HTTP");
+
+        let after = stored(first);
+        for refused in [
+            r#"{"operations":"set"}"#,
+            r#"{"operations":[{"op":"move","path":"/body/name"}]}"#,
+            r#"{"operations":[{"op":"set","path":"/body/name"}]}"#,
+            r#"{"dry_run":true,"operations":[{"op":"set","path":"/body/name","value":"X"}]}"#,
+        ] {
+            let error = patch(first, refused).await.expect_err(refused);
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{refused}");
+            assert_eq!(stored(first), after, "{refused}");
+        }
+    }
 }

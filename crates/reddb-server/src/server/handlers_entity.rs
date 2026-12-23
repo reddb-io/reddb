@@ -1,7 +1,9 @@
 use super::*;
 use std::sync::Arc;
 
-use crate::application::entity_payload::{json_string_array_field, parse_kv_value};
+use crate::application::entity_payload::{
+    json_string_array_field, parse_kv_value, parse_metadata_object,
+};
 use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;
 
@@ -467,19 +469,7 @@ impl RedDBServer {
             return patch_dry_run_response(parsed.operations.len());
         }
 
-        let operations: Vec<PatchEntityOperation> = parsed
-            .operations
-            .iter()
-            .map(|operation| PatchEntityOperation {
-                op: match operation.op {
-                    PatchOperationType::Set => PatchEntityOperationType::Set,
-                    PatchOperationType::Replace => PatchEntityOperationType::Replace,
-                    PatchOperationType::Unset => PatchEntityOperationType::Unset,
-                },
-                path: operation.path.clone(),
-                value: operation.value.clone(),
-            })
-            .collect();
+        let operations = parsed.entity_operations();
 
         match self.entity_use_cases().patch(PatchEntityInput {
             collection: collection.to_string(),
@@ -573,19 +563,7 @@ impl RedDBServer {
             Err(err) => return patch_error_response(400, &err),
         };
 
-        let entity_operations: Vec<PatchEntityOperation> = parsed
-            .operations
-            .iter()
-            .map(|operation| PatchEntityOperation {
-                op: match operation.op {
-                    PatchOperationType::Set => PatchEntityOperationType::Set,
-                    PatchOperationType::Replace => PatchEntityOperationType::Replace,
-                    PatchOperationType::Unset => PatchEntityOperationType::Unset,
-                },
-                path: operation.path.clone(),
-                value: operation.value.clone(),
-            })
-            .collect();
+        let entity_operations = parsed.entity_operations();
 
         if let Err(message) = crate::application::entity::apply_patch_operations_to_json_public(
             &mut json_value,
@@ -817,7 +795,11 @@ impl RedDBServer {
             .get("body")
             .cloned()
             .unwrap_or_else(|| payload.clone());
-        let metadata = match payload.get("metadata").map(parse_tree_metadata).transpose() {
+        let metadata = match payload
+            .get("metadata")
+            .map(parse_metadata_object)
+            .transpose()
+        {
             Ok(metadata) => metadata.unwrap_or_default(),
             Err(err) => return json_error(400, err),
         };
@@ -1416,7 +1398,7 @@ fn parse_tree_node_input(
         .unwrap_or_default();
     let metadata = object
         .get("metadata")
-        .map(parse_tree_metadata)
+        .map(parse_metadata_object)
         .transpose()?
         .unwrap_or_default();
     let max_children = if allow_max_children {
@@ -1447,20 +1429,6 @@ fn parse_tree_properties(payload: &JsonValue) -> Result<Vec<(String, Value)>, St
             crate::application::entity::json_to_storage_value(value)
                 .map(|value| (key.clone(), value))
                 .map_err(|err| format!("invalid property '{}': {}", key, err))
-        })
-        .collect()
-}
-
-fn parse_tree_metadata(payload: &JsonValue) -> Result<Vec<(String, MetadataValue)>, String> {
-    let JsonValue::Object(object) = payload else {
-        return Err("field 'metadata' must be an object".to_string());
-    };
-    object
-        .iter()
-        .map(|(key, value)| {
-            crate::application::entity::json_to_metadata_value(value)
-                .map(|value| (key.clone(), value))
-                .map_err(|err| format!("invalid metadata '{}': {}", key, err))
         })
         .collect()
 }

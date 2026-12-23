@@ -121,13 +121,19 @@ pub(crate) fn create_document_reply(
         .get("body")
         .cloned()
         .unwrap_or_else(|| payload.clone());
+    let metadata = payload
+        .get("metadata")
+        .map(crate::application::entity_payload::parse_metadata_object)
+        .transpose()
+        .map_err(Status::invalid_argument)?
+        .unwrap_or_default();
 
     runtime
         .entity_use_cases()
         .create_document(crate::application::CreateDocumentInput {
             collection: request.collection,
             body,
-            metadata: Vec::new(),
+            metadata,
             node_links: Vec::new(),
             vector_links: Vec::new(),
         })
@@ -253,13 +259,20 @@ pub(crate) fn patch_entity_reply(
     request: UpdateEntityRequest,
 ) -> Result<EntityReply, Status> {
     let payload = parse_json_payload(&request.payload_json)?;
+    let patch = crate::server::patch_support::parse_patch_payload(&payload)
+        .map_err(|error| Status::invalid_argument(error.message))?;
+    if patch.dry_run {
+        return Err(Status::invalid_argument(
+            "'dry_run' works only over HTTP. Nothing was changed",
+        ));
+    }
     runtime
         .entity_use_cases()
         .patch(PatchEntityInput {
             collection: request.collection,
             id: EntityId::new(request.id),
             payload,
-            operations: Vec::new(),
+            operations: patch.entity_operations(),
         })
         .map(entity_reply_from_output)
         .map_err(entity_error_to_status)

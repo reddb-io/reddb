@@ -88,6 +88,23 @@ pub(crate) fn json_string_array_field(
     }
 }
 
+/// `metadata` of a document or a tree node.
+pub(crate) fn parse_metadata_object(
+    payload: &JsonValue,
+) -> Result<Vec<(String, MetadataValue)>, String> {
+    let JsonValue::Object(object) = payload else {
+        return Err("field 'metadata' must be an object".to_string());
+    };
+    object
+        .iter()
+        .map(|(key, value)| {
+            json_to_metadata_value(value)
+                .map(|value| (key.clone(), value))
+                .map_err(|err| format!("invalid metadata '{}': {}", key, err))
+        })
+        .collect()
+}
+
 fn row_values(row: &Map<String, JsonValue>) -> RedDBResult<Vec<(String, Value)>> {
     row.iter()
         .map(|(key, value)| Ok((key.clone(), row_value(value)?)))
