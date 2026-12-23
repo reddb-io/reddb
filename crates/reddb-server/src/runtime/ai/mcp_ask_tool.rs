@@ -413,7 +413,7 @@ pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
         nocache: None,
     };
 
-    for (key, _) in obj.iter() {
+    for key in obj.keys() {
         if key != "question" && key != "options" {
             return Err(ParseError::UnknownOption { path: key.clone() });
         }
@@ -505,7 +505,7 @@ fn parse_options(opts: &Map<String, Value>, inv: &mut AskInvocation) -> Result<(
                         });
                     }
                 };
-                for (k, _) in m.iter() {
+                for k in m.keys() {
                     if k != "ttl" {
                         return Err(ParseError::UnknownOption {
                             path: format!("options.cache.{}", k),

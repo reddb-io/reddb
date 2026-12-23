@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Parquet magic bytes: "PAR1"
-const PARQUET_MAGIC: [u8; 4] = [b'P', b'A', b'R', b'1'];
+const PARQUET_MAGIC: [u8; 4] = *b"PAR1";
 
 /// Parquet import configuration
 #[derive(Debug, Clone)]
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn test_parquet_magic() {
-        assert_eq!(PARQUET_MAGIC, [b'P', b'A', b'R', b'1']);
+        assert_eq!(PARQUET_MAGIC, *b"PAR1");
     }
 
     #[test]

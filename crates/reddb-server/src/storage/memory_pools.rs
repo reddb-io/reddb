@@ -117,7 +117,7 @@ impl PaddedAtomicU64 {
     where
         F: FnMut(u64) -> Option<u64>,
     {
-        self.0.fetch_update(set_order, fetch_order, f)
+        self.0.try_update(set_order, fetch_order, f)
     }
 
     #[inline]

@@ -1328,6 +1328,7 @@ impl SubtreeSummaryTree {
         let mut repaired_extreme_leaves = 0usize;
         if need_extremes || need_sum {
             let mut dirty_interior = Vec::new();
+            #[allow(clippy::needless_range_loop)]
             for leaf_idx in full_lo..=full_hi {
                 let s = &self.leaf_spans[leaf_idx].summary;
                 if (need_extremes && s.extremes_dirty) || (need_sum && s.sum_dirty) {

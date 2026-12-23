@@ -4822,7 +4822,7 @@ impl RedDBRuntime {
                                         // diverged" conditions an operator must act
                                         // on out-of-band.
                                         match &err {
-                                            crate::replication::logical::LogicalApplyError::Divergence { lsn, expected: _, got: _, .. } => {
+                                            crate::replication::logical::LogicalApplyError::Divergence { lsn, .. } => {
                                                 crate::telemetry::operator_event::OperatorEvent::Divergence {
                                                     peer: "primary".to_string(),
                                                     leader_lsn: *lsn,

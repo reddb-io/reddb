@@ -131,9 +131,7 @@ impl CuckooFilter {
 
     /// Clear all entries
     pub fn clear(&mut self) {
-        for bucket in &mut self.buckets {
-            *bucket = [0u8; BUCKET_SIZE];
-        }
+        self.buckets.fill([0u8; BUCKET_SIZE]);
         self.count = 0;
     }
 

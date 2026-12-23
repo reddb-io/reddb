@@ -753,7 +753,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Resu
 
         let newline = available.iter().position(|byte| *byte == b'\n');
         let consumed = newline.map_or(available.len(), |index| index + 1);
-        let payload_bytes = newline.map_or(consumed, |index| index);
+        let payload_bytes = newline.unwrap_or(consumed);
         if !too_large {
             if line.len().saturating_add(payload_bytes) > MAX_MESSAGE_BYTES {
                 too_large = true;

@@ -160,7 +160,7 @@ fn overlay_id_shard(id: EntityId) -> usize {
 
 #[inline]
 fn sub_atomic_sat(atom: &std::sync::atomic::AtomicUsize, delta: usize) {
-    let _ = atom.fetch_update(
+    let _ = atom.try_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,
         |cur| Some(cur.saturating_sub(delta)),

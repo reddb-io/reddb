@@ -152,7 +152,7 @@ impl<'a> Scope<'a> {
         }
         if let Some(maximum) = concurrent_max {
             slots
-                .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+                .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                     (current < maximum).then(|| current + 1)
                 })
                 .map_err(|current| {
