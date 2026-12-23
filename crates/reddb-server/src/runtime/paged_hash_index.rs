@@ -3378,8 +3378,12 @@ mod tests {
         "runtime::paged_hash_index::tests::rows_replayed_after_a_crash_are_found_by_key";
 
     fn replay_runtime(path: &std::path::Path) -> RedDBRuntime {
+        replay_runtime_with(path, 64)
+    }
+
+    fn replay_runtime_with(path: &std::path::Path, budget_mib: u64) -> RedDBRuntime {
         let options = RedDBOptions::persistent(path)
-            .with_memory_budget(64 * 1024 * 1024)
+            .with_memory_budget(budget_mib * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
@@ -3514,6 +3518,77 @@ mod tests {
             "a lookup walked the replayed rows"
         );
         assert_eq!(rows("SELECT id FROM loaded"), 4);
+    }
+
+    const LONG_REPLAY_CHILD: &str = "REDDB_HASH_LONG_REPLAY_PATH";
+    const LONG_REPLAY_TEST: &str =
+        "runtime::paged_hash_index::tests::a_replay_that_saves_in_the_middle_leaves_usable_indexes";
+
+    #[test]
+    fn a_replay_that_saves_in_the_middle_leaves_usable_indexes() {
+        const ROWS: usize = 2_000;
+        if let Some(path) = std::env::var_os(LONG_REPLAY_CHILD) {
+            // More rows than the next start keeps in memory, only in the WAL.
+            let runtime = replay_runtime_with(std::path::Path::new(&path), 1024);
+            runtime
+                .execute_query("CREATE TABLE long_replay (id INTEGER PRIMARY KEY, note TEXT)")
+                .expect("table");
+            let note = "x".repeat(8 * 1024);
+            for first in (0..ROWS).step_by(100) {
+                let rows: Vec<_> = (first..first + 100)
+                    .map(|id| format!("({id}, '{note}')"))
+                    .collect();
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO long_replay (id, note) VALUES {}",
+                        rows.join(",")
+                    ))
+                    .expect("rows");
+            }
+            std::process::exit(0);
+        }
+        let directory = tempfile::tempdir().expect("replay fixture");
+        let path = directory.path().join("long-replay.rdb");
+        drop(replay_runtime(&path));
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", LONG_REPLAY_TEST, "--nocapture"])
+            .env(LONG_REPLAY_CHILD, &path)
+            .status()
+            .expect("writer child");
+        assert!(status.success(), "writer child failed: {status}");
+
+        let runtime = replay_runtime(&path);
+        assert!(
+            runtime.db().store().replay_checkpoint_flushes() > 0,
+            "the replay has to save in the middle for this test"
+        );
+        let rows = |sql: &str| runtime.execute_query(sql).expect(sql).result.records.len();
+        let before = SCANNING_LOOKUPS.with(std::cell::Cell::get);
+        for id in [0, ROWS / 2, ROWS - 1] {
+            assert_eq!(
+                rows(&format!("SELECT id FROM long_replay WHERE id = {id}")),
+                1
+            );
+            assert!(
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO long_replay (id, note) VALUES ({id}, 'twice')"
+                    ))
+                    .is_err(),
+                "the primary key must still see row {id}"
+            );
+        }
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO long_replay (id, note) VALUES ({ROWS}, 'new')"
+            ))
+            .expect("a new key is admitted");
+        assert_eq!(
+            SCANNING_LOOKUPS.with(std::cell::Cell::get),
+            before,
+            "a lookup walked the table"
+        );
+        assert_eq!(rows("SELECT id FROM long_replay"), ROWS + 1);
     }
 
     const RANGE_REPLAY_CHILD: &str = "REDDB_RANGE_OVERLAY_REPLAY_PATH";

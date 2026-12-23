@@ -1078,6 +1078,10 @@ impl RedDBRuntime {
         // Auto-index declared table PRIMARY KEY columns so O(1) point
         // lookups, unique admission, and ON CONFLICT work out of the box.
         runtime.rehydrate_primary_key_indexes();
+        runtime
+            .db()
+            .store()
+            .publish_secondary_indices_missed_by_replay();
         // Issue #593 slice 9a — replay persisted materialized-view
         // descriptors so `CREATE MATERIALIZED VIEW v AS …` survives a
         // restart. Runs after the system-keyed collections bootstrap
