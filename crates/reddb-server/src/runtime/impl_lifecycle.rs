@@ -1572,6 +1572,7 @@ impl RedDBRuntime {
                                 }
                             }
                             allocator_pressure.tick(&rt);
+                            rt.find_wanted_value_types(&stopped);
                         }
                     },
                 );
