@@ -2510,6 +2510,9 @@ impl RedDBRuntime {
         let storage = store.vault_publication_lock.lock();
         let publication = self.inner.logical_publication.lock();
         let boot_reconcile = primary.needs_boot_projection_reconcile();
+        if boot_reconcile {
+            primary.begin_projection_repair();
+        }
         let Some(manager) = store.get_collection(OUTBOX_COLLECTION) else {
             if boot_reconcile {
                 primary.mark_boot_projection_reconciled();
@@ -2671,6 +2674,11 @@ impl RedDBRuntime {
             primary
                 .sync_durable_projections()
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            if primary.needs_boot_projection_reconcile() {
+                // Some of these records are missing in the files.
+                self.inner.outbox_tracker.lock().invalidate();
+                return Ok(());
+            }
             let _retire_storage = store.vault_publication_lock.lock();
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             for prev in to_retire {
@@ -3055,6 +3063,34 @@ mod receipt_tests {
             .unwrap();
         assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
         assert_eq!(primary.projection_stats().3 - written, 2);
+    }
+
+    /// B-554: the next write also writes what a failed batch left out.
+    #[test]
+    fn records_that_the_background_left_out_are_written_with_the_next_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("left_out.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let _stream = primary.register_active_wal_stream();
+        primary.sync_durable_projections().unwrap();
+        let base = primary.current_logical_lsn();
+
+        primary.break_projection_for_test(false);
+        for id in 1..=2 {
+            rt.execute_query(&format!("INSERT INTO items (id) VALUES ({id})"))
+                .unwrap();
+        }
+        assert_eq!(primary.current_logical_lsn(), base + 2);
+        assert!(b406_published(&rt, base).is_empty());
+        assert_eq!(primary.durable_projection_lsn(), base);
+
+        primary.break_projection_for_test(true);
+        rt.execute_query("INSERT INTO items (id) VALUES (3)")
+            .unwrap();
+        assert!(!primary.needs_boot_projection_reconcile());
+        assert_eq!(b406_published(&rt, base), [base + 1, base + 2, base + 3]);
+        assert_eq!(primary.durable_projection_lsn(), base + 3);
     }
 
     /// B-406: a write that fails after it got its number leaves that number

@@ -951,3 +951,117 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
+
+fn b554_send(primary: &PrimaryReplication, lsns: &[u64]) -> io::Result<()> {
+    let mut records: Vec<_> = lsns.iter().map(|&lsn| (lsn, vec![lsn as u8])).collect();
+    primary.try_append_logical_records_outbox_backed(&mut records)
+}
+
+fn b554_assert_both_files(primary: &PrimaryReplication, last: u64) {
+    let expected: Vec<_> = (1..=last).map(|lsn| (lsn, vec![lsn as u8])).collect();
+    let spool = primary.logical_wal_spool.as_ref().expect("spool");
+    assert_eq!(spool.read_since(0, 100).expect("read spool"), expected);
+    let plan = primary.primary_replica_file_plan.as_ref().expect("plan");
+    let segment = reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
+        .expect("read segment");
+    let written: Vec<_> = segment
+        .records
+        .into_iter()
+        .map(|record| (record.lsn, record.payload))
+        .collect();
+    assert_eq!(written, expected);
+}
+
+/// B-554: both files only grow at their end. A record that is written after a
+/// failed batch leaves a gap that no repair can fill.
+#[test]
+fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let _stream = primary.register_active_wal_stream();
+    b554_send(&primary, &[1]).unwrap();
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 1);
+    {
+        // The next batch arrives while the worker has one that the segment
+        // refuses.
+        let _busy = primary.primary_replica_wal_lock.lock().unwrap();
+        b554_send(&primary, &[2, 2]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        b554_send(&primary, &[3]).unwrap();
+    }
+    assert!(primary.sync_durable_projections().is_err());
+    assert!(primary.needs_boot_projection_reconcile());
+    // The error is reported once. A later sync must not count what is missing.
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 1);
+    b554_assert_both_files(&primary, 1);
+    assert!(primary
+        .try_append_logical_records(&mut [(4, vec![4])])
+        .is_err());
+
+    primary.begin_projection_repair();
+    primary
+        .try_append_logical_records(&mut [(2, vec![2]), (3, vec![3]), (4, vec![4])])
+        .unwrap();
+    primary.sync_durable_projections().unwrap();
+    primary.mark_boot_projection_reconciled();
+    b554_send(&primary, &[5]).unwrap();
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 5);
+    b554_assert_both_files(&primary, 5);
+}
+
+/// B-554: without a connected replica, a record is written directly. Earlier
+/// ones can still wait for the background worker.
+#[test]
+fn a_direct_write_waits_for_the_records_in_the_background() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let stream = primary.register_active_wal_stream();
+    b554_send(&primary, &[1]).unwrap();
+    primary.sync_durable_projections().unwrap();
+
+    let busy = primary.primary_replica_wal_lock.lock().unwrap();
+    b554_send(&primary, &[2]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    b554_send(&primary, &[3]).unwrap();
+    drop(stream);
+    std::thread::scope(|scope| {
+        let direct = scope.spawn(|| b554_send(&primary, &[4]));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(busy);
+        direct.join().unwrap().unwrap();
+    });
+    // Nothing waits any more, so the next direct write goes on at once.
+    let waiting = || {
+        primary
+            .waiting_projections
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    assert_eq!(waiting(), 0);
+    b554_send(&primary, &[5]).unwrap();
+    assert_eq!(waiting(), 0);
+    primary.sync_durable_projections().unwrap();
+    b554_assert_both_files(&primary, 5);
+}
+
+/// B-554: the outbox may forget a record only when both files have it.
+#[test]
+fn a_sync_does_not_count_records_that_still_wait_in_the_background() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let _stream = primary.register_active_wal_stream();
+    b554_send(&primary, &[1]).unwrap();
+    primary.sync_durable_projections().unwrap();
+    {
+        let _busy = primary.primary_replica_wal_lock.lock().unwrap();
+        b554_send(&primary, &[2]).unwrap();
+        assert_eq!(primary.current_logical_lsn(), 2);
+        primary.sync_durable_projections_locked().unwrap();
+        assert_eq!(primary.durable_projection_lsn(), 1);
+    }
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 2);
+    b554_assert_both_files(&primary, 2);
+}

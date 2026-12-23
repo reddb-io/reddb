@@ -1052,6 +1052,16 @@ pub struct PrimaryReplication {
     /// are NEVER retired past this frontier, guaranteeing power-loss durability
     /// while amortizing projection barriers across outbox-backed commits.
     durable_projection_lsn: Arc<std::sync::atomic::AtomicU64>,
+    /// Highest LSN written to both files. Records that still wait for the
+    /// background worker are not included, so a sync must not go past it.
+    written_projection_lsn: Arc<std::sync::atomic::AtomicU64>,
+    /// A background write failed and its records are missing in the files. No
+    /// later record may be written before the outbox scan has repaired this:
+    /// both files only grow at their end, so the gap would stay (B-554).
+    projection_broken: Arc<std::sync::atomic::AtomicBool>,
+    /// Batches that the background worker has not finished yet. Changed and
+    /// read under the publication lock, except when the worker finishes one.
+    waiting_projections: Arc<std::sync::atomic::AtomicUsize>,
     /// Number of outbox-backed projection records written since the last
     /// `sync_durable_projections()` barrier.
     unsynced_projection_records: Arc<std::sync::atomic::AtomicU64>,
@@ -1392,6 +1402,9 @@ impl PrimaryReplication {
             partial_resync_count: std::sync::atomic::AtomicU64::new(0),
             full_resync_count: std::sync::atomic::AtomicU64::new(0),
             durable_projection_lsn: Arc::new(std::sync::atomic::AtomicU64::new(current_lsn)),
+            written_projection_lsn: Arc::new(std::sync::atomic::AtomicU64::new(current_lsn)),
+            projection_broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            waiting_projections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             unsynced_projection_records: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             boot_projection_reconcile_needed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             projection_syncs_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1538,6 +1551,28 @@ impl PrimaryReplication {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The caller holds the publication lock and writes every record of the
+    /// outbox again, starting with the oldest one.
+    pub(crate) fn begin_projection_repair(&self) {
+        // The worker leaves out what still waits, and the outbox has it all.
+        let _ = self.drain_async_projections(false);
+        let _ = self.take_latched_projection_error();
+        self.projection_broken
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The worker leaves records out from now on. `reported` also asks for the
+    /// repair, as a failed write does.
+    #[cfg(test)]
+    pub(crate) fn break_projection_for_test(&self, reported: bool) {
+        self.projection_broken
+            .store(true, std::sync::atomic::Ordering::Release);
+        if reported {
+            self.boot_projection_reconcile_needed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     pub(crate) fn mark_boot_projection_reconciled(&self) {
         if let Ok(mut guard) = self.last_projection_error.lock() {
             *guard = None;
@@ -1675,12 +1710,14 @@ impl PrimaryReplication {
         let logical_wal_spool = self.logical_wal_spool.clone();
         let wal_lock = Arc::clone(&self.primary_replica_wal_lock);
         let durable_projection_lsn = Arc::clone(&self.durable_projection_lsn);
+        let written_projection_lsn = Arc::clone(&self.written_projection_lsn);
+        let projection_broken = Arc::clone(&self.projection_broken);
+        let waiting_projections = Arc::clone(&self.waiting_projections);
         let unsynced_projection_records = Arc::clone(&self.unsynced_projection_records);
         let projection_syncs_total = Arc::clone(&self.projection_syncs_total);
         let projection_records_total = Arc::clone(&self.projection_records_total);
         let last_projection_error = Arc::clone(&self.last_projection_error);
         let boot_projection_reconcile_needed = Arc::clone(&self.boot_projection_reconcile_needed);
-        let wal_buffer = Arc::clone(&self.wal_buffer);
         let spawn_result = std::thread::Builder::new()
             .name("reddb-primary-proj".to_string())
             .spawn(move || {
@@ -1719,14 +1756,14 @@ impl PrimaryReplication {
                         &slots_last_persisted_unix_ms,
                     );
                 };
-                let write_batch = |batch: &[(u64, bytes::Bytes)],
-                                   force_sync: bool|
+                // The caller holds `wal_lock`.
+                let write_batch_locked = |batch: &[(u64, bytes::Bytes)],
+                                          force_sync: bool|
                  -> io::Result<()> {
                     let Some(&(last_lsn, _)) = batch.last() else {
                         return Ok(());
                     };
                     let record_count = batch.len() as u64;
-                    let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
                     // Reuse fixed primary `slot_timeline` directly instead of
                     // acquiring store metadata locks & decoding timeline on
                     // every projection batch (`M-07` Part 7).
@@ -1755,6 +1792,7 @@ impl PrimaryReplication {
                     if let Some((spool, to_spool)) = spool_entries {
                         spool.append_batch_buffered(&to_spool)?;
                     }
+                    written_projection_lsn.fetch_max(last_lsn, std::sync::atomic::Ordering::AcqRel);
                     projection_records_total
                         .fetch_add(record_count, std::sync::atomic::Ordering::Relaxed);
                     let next_unsynced = unsynced_projection_records
@@ -1778,12 +1816,24 @@ impl PrimaryReplication {
                     Ok(())
                 };
 
+                let write_batch =
+                    |batch: &[(u64, bytes::Bytes)], force_sync: bool| -> io::Result<()> {
+                        let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
+                        if projection_broken.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let result = write_batch_locked(batch, force_sync);
+                        if result.is_err() {
+                            projection_broken.store(true, std::sync::atomic::Ordering::Release);
+                            boot_projection_reconcile_needed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        result
+                    };
+
                 let sync_now = || -> io::Result<()> {
                     let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
-                    let target = logical_wal_spool
-                        .as_ref()
-                        .map_or(0, |spool| spool.current_lsn())
-                        .max(wal_buffer.current_lsn());
+                    let target = written_projection_lsn.load(std::sync::atomic::Ordering::Acquire);
                     let prev_durable =
                         durable_projection_lsn.load(std::sync::atomic::Ordering::Acquire);
                     let unsynced =
@@ -1808,6 +1858,7 @@ impl PrimaryReplication {
                     match msg {
                         ProjectionMsg::Append(batch) => {
                             coalesced.extend(batch);
+                            let mut batches = 1;
                             let mut pending_flush: Option<(
                                 bool,
                                 std::sync::mpsc::SyncSender<io::Result<()>>,
@@ -1816,7 +1867,10 @@ impl PrimaryReplication {
                             let mut saw_shutdown = false;
                             while coalesced.len() < 1024 {
                                 match rx.try_recv() {
-                                    Ok(ProjectionMsg::Append(more)) => coalesced.extend(more),
+                                    Ok(ProjectionMsg::Append(more)) => {
+                                        coalesced.extend(more);
+                                        batches += 1;
+                                    }
                                     Ok(ProjectionMsg::Flush { sync_disk, reply }) => {
                                         pending_flush = Some((sync_disk, reply));
                                         break;
@@ -1835,6 +1889,8 @@ impl PrimaryReplication {
                                 .as_ref()
                                 .is_some_and(|(sync_disk, _)| *sync_disk);
                             let res = write_batch(&coalesced, force_sync);
+                            waiting_projections
+                                .fetch_sub(batches, std::sync::atomic::Ordering::AcqRel);
                             coalesced.clear();
                             if coalesced.capacity() > 1024 {
                                 coalesced.shrink_to_fit();
@@ -1844,8 +1900,6 @@ impl PrimaryReplication {
                                 if let Ok(mut latched) = last_projection_error.lock() {
                                     *latched = Some(error.to_string());
                                 }
-                                boot_projection_reconcile_needed
-                                    .store(true, std::sync::atomic::Ordering::Release);
                             }
                             // Reply to foreground `Flush` callers BEFORE running
                             // opportunistic background slot persistence (`B-55`) so
@@ -1915,7 +1969,9 @@ impl PrimaryReplication {
     }
 
     fn sync_durable_projections_locked(&self) -> io::Result<()> {
-        let target = self.current_logical_lsn();
+        let target = self
+            .written_projection_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
         let prev_durable = self
             .durable_projection_lsn
             .load(std::sync::atomic::Ordering::Acquire);
@@ -2005,9 +2061,13 @@ impl PrimaryReplication {
                         self.wal_published.notify_waiters();
                     }
                 }
+                self.waiting_projections
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if tx.send(ProjectionMsg::Append(shared)).is_ok() {
                     return Ok(());
                 }
+                self.waiting_projections
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 // Channel closed unexpectedly: recover owned payloads from RAM
                 // ring and project inline.
                 let cached = self.wal_buffer.read_since_bytes_bounded(
@@ -2033,7 +2093,13 @@ impl PrimaryReplication {
         records: &mut [(u64, Vec<u8>)],
         sync_immediately: bool,
     ) -> io::Result<()> {
-        if sync_immediately {
+        // Earlier records can still wait for the background worker, also after
+        // the last replica has disconnected.
+        if self
+            .waiting_projections
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
             self.drain_async_projections(false)?;
         }
         let Some(&(last_lsn, _)) = records.last() else {
@@ -2044,6 +2110,14 @@ impl PrimaryReplication {
             .primary_replica_wal_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if self
+            .projection_broken
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(io::Error::other(
+                "earlier records are missing in the replication log and are written again first",
+            ));
+        }
         let plan_with_cache = if let Some(plan) = &self.primary_replica_file_plan {
             let timeline = self
                 .current_timeline(&plan.root)
@@ -2085,6 +2159,8 @@ impl PrimaryReplication {
         if let Some((spool, to_spool)) = spool_entries {
             spool.append_batch_buffered(&to_spool)?;
         }
+        self.written_projection_lsn
+            .fetch_max(last_lsn, std::sync::atomic::Ordering::AcqRel);
         self.projection_records_total
             .fetch_add(record_count, std::sync::atomic::Ordering::Relaxed);
         if should_sync {
