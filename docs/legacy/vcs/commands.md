@@ -305,6 +305,11 @@ SELECT * FROM events AS OF TIMESTAMP 1710000000000;
 SELECT * FROM t AS OF SNAPSHOT 42;
 ```
 
+> [!WARNING]
+> **Don't write `AS OF` inside a subquery or a `WITH` query.** It is ignored there, so a
+> `DELETE` can remove rows that it should keep. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 Grammar:
 
 ```

@@ -124,6 +124,30 @@ when `id` has a `BTREE` or `UNIQUE` index.
   If you already wrote rows, restart now. That corrects the answers for them too. For up
   to 30 seconds after the restart, an identical query can still repeat its old answer.
 
+- **`AS OF` is ignored inside a subquery or a `WITH` query, so a `DELETE` can remove
+  rows that it should keep** (measured in v1.62.23, not fixed in v1.62.24). The inner
+  query reads the current rows, and there is no error. This statement should delete only
+  rows that existed at the tag `v1`, but it also deletes rows that were added later:
+
+  ```sql
+  DELETE FROM users WHERE id IN (SELECT id FROM users AS OF TAG 'v1');
+  ```
+
+  With `NOT IN`, it deletes nothing. An `UPDATE` is affected too: in v1.62.23, it changed
+  every row with `NOT IN`, and none with `IN`. In the same way,
+  `SELECT email FROM (SELECT email FROM users AS OF TAG 'v1') u` returns the current
+  values, and so does `AS OF` in a subquery in the select list.
+
+  **Use `AS OF` only in a query that reads one table directly.** To change or delete rows,
+  read the old values first, and write them into a second statement:
+
+  ```sql
+  SELECT id FROM users AS OF TAG 'v1';     -- returns 1 and 3
+  DELETE FROM users WHERE id IN (1, 3);
+  ```
+
+  In a `JOIN`, `AS OF` is a syntax error. `INSERT INTO ... SELECT ... AS OF` gives an
+  error too, and inserts nothing.
 - **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
   value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
@@ -299,6 +323,25 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - restart the server after every `CREATE INDEX`;
   - create the index with `USING HASH`;
   - remove the index: `DROP INDEX name ON table`.
+- **`INSERT` into a large table with a `UNIQUE` column is slow** (measured in v1.60.6 to
+  v1.62.23, not fixed in v1.62.24). Once the table is on disk, each new row reads the
+  whole table. With about 39,000 rows, an `INSERT` of 500 rows took more than 20 seconds.
+  In a table with a million rows, an `INSERT` of one row takes about 1.5 seconds, so
+  smaller `INSERT`s don't solve it. A `PRIMARY KEY` isn't affected.
+
+  After 30 seconds, an HTTP client gets `request deadline expired during engine execution`.
+  **The server continues, and all rows can still be saved.** Check whether they are there
+  before you send them again.
+
+  **Create a `HASH` index on the column:**
+
+  ```sql
+  CREATE UNIQUE INDEX users_email ON users (email) USING HASH;
+  ```
+
+  This also works for a table that is already slow, without a restart. In our tests,
+  `INSERT` was then fast, and duplicates were still refused. Up to v1.62.23, don't leave
+  out `USING HASH`, and don't use `BTREE`: such an index can miss rows (see the entry above).
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
