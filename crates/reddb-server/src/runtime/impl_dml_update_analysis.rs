@@ -85,33 +85,65 @@ pub(super) fn field_ref_matches_update_column(
     }
 }
 
-pub(super) fn try_resolve_update_entity_by_logical_id(
-    runtime: &RedDBRuntime,
-    table: &str,
-    logical_id: EntityId,
-) -> RedDBResult<Option<UnifiedEntity>> {
-    let store = runtime.inner.db.snapshot().store();
+/// Reads the rows an UPDATE changes, each in its latest committed version.
+///
+/// A compound assignment (`n = n + 1`) folds the pre-image value into the
+/// written row, so the pre-image MUST be the LATEST COMMITTED version, read
+/// while the per-row RMW locks are held: every earlier same-row writer has
+/// already committed. Two failure modes must both be avoided:
+///   * `get_table_row_by_logical_id` returns whichever physical version
+///     currently carries `xmax == 0`, which under concurrent same-row
+///     writes can be another transaction's still-uncommitted version —
+///     folding a later-aborted write into committed state (dirty read).
+///   * the pinned *statement* snapshot was captured before this statement
+///     acquired the RMW lock, so it can miss a value a peer committed in
+///     the meantime — every concurrent increment then reads the same stale
+///     pre-image and overwrites its predecessor (lost update).
+///
+/// A snapshot taken under the locks, paired with this connection's own
+/// in-flight xids, threads both: it sees the freshest committed version (no
+/// lost update) and this transaction's own writes, while hiding every other
+/// transaction's uncommitted version (no dirty read).
+///
+/// Every row this statement changed holds an xid until the statement ends, so
+/// a snapshot costs as much as the rows changed so far. One snapshot therefore
+/// serves all rows whose version nobody has replaced; no later snapshot could
+/// choose another one for them. Any other row gets a snapshot of its own,
+/// because a transaction can have committed since.
+pub(super) struct UpdatePreImages<'a> {
+    runtime: &'a RedDBRuntime,
+    table: &'a str,
+    store: Arc<crate::storage::unified::UnifiedStore>,
+    shared: Option<crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver>,
+}
 
-    // Read-modify-write pre-image resolution.
-    //
-    // A compound assignment (`n = n + 1`) folds the pre-image value into the
-    // written row, so the pre-image MUST be the LATEST COMMITTED version,
-    // re-evaluated *now* — this call runs while we hold the per-row RMW lock,
-    // so every earlier same-row writer has already committed. Two failure
-    // modes must both be avoided:
-    //   * `get_table_row_by_logical_id` returns whichever physical version
-    //     currently carries `xmax == 0`, which under concurrent same-row
-    //     writes can be another transaction's still-uncommitted version —
-    //     folding a later-aborted write into committed state (dirty read).
-    //   * the pinned *statement* snapshot was captured before this statement
-    //     acquired the RMW lock, so it can miss a value a peer committed in
-    //     the meantime — every concurrent increment then reads the same stale
-    //     pre-image and overwrites its predecessor (lost update).
-    // A snapshot taken at this instant, paired with this connection's own
-    // in-flight xids, threads both: it sees the freshest committed version
-    // (no lost update) and this transaction's own writes, while hiding every
-    // other transaction's uncommitted version (no dirty read).
-    if let Some(base) = crate::runtime::impl_core::capture_current_snapshot() {
+#[cfg(test)]
+thread_local! {
+    /// Snapshots this thread took to read the rows of its UPDATEs.
+    static PRE_IMAGE_SNAPSHOTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> UpdatePreImages<'a> {
+    /// The caller holds the RMW locks of every row it will read.
+    pub(super) fn under_row_locks(runtime: &'a RedDBRuntime, table: &'a str) -> RedDBResult<Self> {
+        Ok(Self {
+            runtime,
+            table,
+            store: runtime.inner.db.snapshot().store(),
+            shared: Self::latest_committed(runtime)?,
+        })
+    }
+
+    /// `None` without a statement snapshot.
+    fn latest_committed(
+        runtime: &RedDBRuntime,
+    ) -> RedDBResult<Option<crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver>>
+    {
+        let Some(base) = crate::runtime::impl_core::capture_current_snapshot() else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        PRE_IMAGE_SNAPSHOTS.with(|count| count.set(count.get() + 1));
         let snapshot = base.manager.fresh_read_snapshot();
         let ctx = crate::runtime::impl_core::SnapshotContext {
             branch: runtime.vcs_branch_read_view(&snapshot, None)?,
@@ -122,19 +154,39 @@ pub(super) fn try_resolve_update_entity_by_logical_id(
             hidden_writers_only: false,
             serializable_reader: base.serializable_reader,
         };
-        let resolver =
-            crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(Some(ctx));
-        if let Some(entity) = resolver.try_resolve_logical_id(&store, table, logical_id)? {
+        Ok(Some(
+            crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(Some(ctx)),
+        ))
+    }
+
+    pub(super) fn read(&self, logical_id: EntityId) -> RedDBResult<Option<UnifiedEntity>> {
+        if let Some(shared) = &self.shared {
+            let seen = shared.try_resolve_logical_id(&self.store, self.table, logical_id)?;
+            if let Some(entity) = seen {
+                if entity.xmax == 0 && entity.branch_version().is_none() {
+                    return Ok(Some(entity));
+                }
+            }
+            if let Some(fresh) = Self::latest_committed(self.runtime)? {
+                if let Some(entity) =
+                    fresh.try_resolve_logical_id(&self.store, self.table, logical_id)?
+                {
+                    return Ok(Some(entity));
+                }
+            }
+        } else if let Some(entity) = self
+            .store
+            .try_get_table_row_by_logical_id(self.table, logical_id)?
+        {
             return Ok(Some(entity));
         }
-    } else if let Some(entity) = store.try_get_table_row_by_logical_id(table, logical_id)? {
-        return Ok(Some(entity));
+        // Fallback for non-table-row entities (graph nodes/edges, etc.) where
+        // entity_id == logical_id and the MVCC table-row resolver doesn't apply.
+        Ok(self
+            .store
+            .try_get(self.table, logical_id, usize::MAX)?
+            .filter(|entity| !matches!(entity.kind, EntityKind::TableRow { .. })))
     }
-    // Fallback for non-table-row entities (graph nodes/edges, etc.) where
-    // entity_id == logical_id and the MVCC table-row resolver doesn't apply.
-    Ok(store
-        .try_get(table, logical_id, usize::MAX)?
-        .filter(|entity| !matches!(entity.kind, EntityKind::TableRow { .. })))
 }
 
 pub(super) fn update_cdc_item_kind(
@@ -352,6 +404,110 @@ pub(super) fn update_order_value(entity: &UnifiedEntity, field: &FieldRef) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counters(rows: usize) -> RedDBRuntime {
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE counters (id INTEGER, n INTEGER)")
+            .expect("table");
+        let values: Vec<_> = (0..rows).map(|id| format!("({id}, 0)")).collect();
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO counters (id, n) VALUES {}",
+                values.join(",")
+            ))
+            .expect("rows");
+        runtime
+    }
+
+    fn values(runtime: &RedDBRuntime) -> Vec<i64> {
+        runtime
+            .execute_query("SELECT n FROM counters ORDER BY id")
+            .expect("read")
+            .result
+            .records
+            .iter()
+            .map(|row| match row.get("n") {
+                Some(Value::Integer(n)) => *n,
+                other => panic!("unexpected value {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_update_of_many_rows_takes_one_snapshot_to_read_them() {
+        let runtime = counters(400);
+        for round in 1..=2 {
+            let before = PRE_IMAGE_SNAPSHOTS.with(std::cell::Cell::get);
+            let update = runtime
+                .execute_query("UPDATE counters SET n = n + 1")
+                .expect("update");
+            assert_eq!(update.affected_rows, 400);
+            assert_eq!(
+                PRE_IMAGE_SNAPSHOTS.with(std::cell::Cell::get) - before,
+                1,
+                "round {round}"
+            );
+            assert_eq!(values(&runtime), vec![round; 400]);
+        }
+    }
+
+    #[test]
+    fn an_update_reads_what_a_transaction_committed_after_its_first_snapshot() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        let runtime = counters(20);
+        let (written, wait_written) = mpsc::channel();
+        let (commit, wait_commit) = mpsc::channel::<()>();
+        let (committed, wait_committed) = mpsc::channel();
+        let peer = runtime.clone();
+        let writer = std::thread::spawn(move || {
+            set_current_connection_id(875_300);
+            peer.execute_query("BEGIN").expect("begin");
+            peer.execute_query("UPDATE counters SET n = 7 WHERE id = 11")
+                .expect("peer update");
+            written.send(()).expect("written");
+            wait_commit
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the statement reached its rows");
+            peer.execute_query("COMMIT").expect("commit");
+            clear_current_connection_id();
+            committed.send(()).expect("committed");
+        });
+        wait_written
+            .recv_timeout(Duration::from_secs(60))
+            .expect("peer wrote");
+        let gate = Mutex::new(Some((commit, wait_committed)));
+        runtime
+            .index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |table, phase| {
+                if table == "counters"
+                    && phase
+                        == crate::runtime::index_store::MutationTestPhase::DmlPostImageCandidate
+                {
+                    if let Some((commit, committed)) = gate.lock().expect("gate").take() {
+                        commit.send(()).expect("ask for the commit");
+                        committed
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("the peer committed");
+                    }
+                }
+            })));
+        let update = runtime
+            .execute_query("UPDATE counters SET n = n + 1")
+            .expect("update");
+        runtime.index_store_ref().set_mutation_test_hook(None);
+        writer.join().expect("writer");
+        assert_eq!(update.affected_rows, 20);
+        let mut expected = vec![1; 20];
+        expected[11] = 8;
+        assert_eq!(values(&runtime), expected);
+    }
 
     #[test]
     fn ordered_targets_restore_missing_positional_names_before_extracting_keys() {
