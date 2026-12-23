@@ -4797,6 +4797,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("folder");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(dir.path().join("data.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("profile")
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("runtime");
