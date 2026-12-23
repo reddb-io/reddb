@@ -138,11 +138,20 @@ CREATE POLICY my_jobs ON MESSAGES OF jobs
   USING (payload.user_id = CURRENT_USER());
 
 -- timeseries points (tag-scoped)
-CREATE POLICY my_hosts ON POINTS OF metrics
-  USING (tags.host IN (SELECT host FROM my_hosts));
+CREATE POLICY my_hosts ON metrics
+  USING (tags.host IN ('web-1', 'web-3'));
 
 ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE metrics ENABLE ROW LEVEL SECURITY;
 ```
+
+The last policy says `ON metrics`, because `ON POINTS OF metrics` also hides the points
+that it allows. [Known Issues](../reference/limitations.md#known-issues) lists the other
+kinds with this problem.
+
+At the moment, a policy with `IN (SELECT ...)` doesn't work on a table or a time series:
+it hides every row, or the statement fails. List the values, or compare a column with
+`CURRENT_TENANT()` or `CURRENT_USER()`.
 
 The predicate evaluates against the entity's native fields —
 `properties` for nodes/edges, `metadata` for vectors, `payload`
