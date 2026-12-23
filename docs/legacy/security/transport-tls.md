@@ -187,7 +187,7 @@ Env settings:
 
 ```bash
 red server \
-  --vault \
+  --vault --require-auth \
   --path /var/lib/reddb/data.rdb \
   --http-tls-bind 0.0.0.0:55555 --http-tls-cert /etc/reddb/http.crt --http-tls-key /etc/reddb/http.key \
   --wire-tls-bind 0.0.0.0:5443  --wire-tls-cert /etc/reddb/wire.crt --wire-tls-key /etc/reddb/wire.key

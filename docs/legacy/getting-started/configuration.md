@@ -57,8 +57,8 @@ red server \
 
 ```bash
 # First boot from a mounted manifest, with no secrets on argv
-red server \
-  --path /data/reddb.rdb \
+REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
+red server --path /data/reddb.rdb --vault \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
@@ -486,7 +486,9 @@ For a container environment override, set
 
 ### Auth (`auth.*`)
 
-To require a login, start the server with `--require-auth`.
+To require a login, [create the first user](../deployment/first-boot.md) and start the server with
+`--vault --require-auth`. Start an existing database with the same
+login options every time: `--vault --require-auth`.
 
 | Key | Default | Description |
 |:----|:--------|:------------|

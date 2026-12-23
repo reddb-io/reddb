@@ -236,6 +236,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -267,6 +268,7 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -294,6 +296,7 @@ services:
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -338,6 +341,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 
 volumes:
@@ -409,6 +413,7 @@ docker run -d \
   reddb server \
     --path /data/red/database.rdb \
     --vault \
+    --require-auth \
     --wire-bind 0.0.0.0:5050 \
     --grpc-bind 0.0.0.0:55055 \
     --http-bind 0.0.0.0:5000

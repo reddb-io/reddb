@@ -126,7 +126,7 @@ export REDDB_GRPC_TLS_BIND=0.0.0.0:55555
 export REDDB_GRPC_TLS_CERT=/run/secrets/grpc.crt
 export REDDB_GRPC_TLS_KEY=/run/secrets/grpc.key
 export REDDB_GRPC_TLS_CLIENT_CA=/run/secrets/clients-ca.pem
-red server --require-auth --grpc --grpc-bind 127.0.0.1:55055
+red server --vault --require-auth --grpc --grpc-bind 127.0.0.1:55055
 ```
 
 Full flag / env-var reference:
