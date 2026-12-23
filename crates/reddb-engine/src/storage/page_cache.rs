@@ -518,6 +518,17 @@ fn cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> PaddedRwLockReadGuard<'a, T> 
     }
 }
 
+/// `None` while a writer holds the lock or waits for it.
+#[inline]
+fn try_cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> Option<PaddedRwLockReadGuard<'a, T>> {
+    let guard = lock.slots[current_reader_lock_slot()].0.try_read()?;
+    Some(PaddedRwLockReadGuard {
+        _guard: guard,
+        // SAFETY: Holding any slot's read guard excludes all writers.
+        data: unsafe { &*lock.data.get() },
+    })
+}
+
 #[inline]
 fn cache_write<'a, T>(lock: &'a PaddedRwLock<T>) -> PaddedRwLockWriteGuard<'a, T> {
     let guards = std::array::from_fn(|i| lock.slots[i].0.write());
@@ -1943,6 +1954,10 @@ impl PageCacheShard {
         cache_read(&self.index).contains_key(&page_id)
     }
 
+    fn contains_now(&self, page_id: u32) -> bool {
+        try_cache_read(&self.index).is_some_and(|index| index.contains_key(&page_id))
+    }
+
     /// Get all cached page IDs
     pub fn page_ids(&self) -> Vec<u32> {
         cache_read(&self.index).keys().copied().collect()
@@ -2395,6 +2410,12 @@ impl PageCache {
 
     pub fn contains(&self, page_id: u32) -> bool {
         self.shard_for(page_id).contains(page_id)
+    }
+
+    /// [`Self::contains`] that never waits: `false` also while the pages of the
+    /// shard change. Safe to ask while a page is borrowed ([`Self::with_page`]).
+    pub fn contains_now(&self, page_id: u32) -> bool {
+        self.shard_for(page_id).contains_now(page_id)
     }
 
     pub fn flush_dirty(&self) -> Vec<(u32, Page)> {
@@ -4046,6 +4067,18 @@ mod tests {
         assert_eq!(disabled_ring.protected_hot_pages(), 0);
         assert_eq!(disabled_ring.recycled_pages(), 0);
         assert_eq!(disabled_ring.len(), 0);
+    }
+
+    #[test]
+    fn asking_for_a_page_never_waits_for_a_writer() {
+        let cache = PageCache::new(64);
+        cache.insert(7, make_page(7));
+        assert!(cache.contains_now(7));
+        assert!(!cache.contains_now(8));
+        let changing = cache_write(&cache.shard_for(7).index);
+        assert!(!cache.contains_now(7));
+        drop(changing);
+        assert!(cache.contains_now(7));
     }
 
     #[test]
