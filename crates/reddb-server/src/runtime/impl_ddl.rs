@@ -4180,9 +4180,10 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
     if store.get_collection(queue).is_some() {
         return Ok(());
     }
-    store
-        .create_collection(queue)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    let db = runtime.inner.db.snapshot();
+    if !polymorphic_resolver::create_if_missing(&db, queue, CollectionModel::Queue)? {
+        return Ok(());
+    }
     crate::runtime::queue_storage_index::prepare_queue(runtime, queue)?;
     runtime
         .inner

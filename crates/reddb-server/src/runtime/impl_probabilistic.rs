@@ -671,9 +671,11 @@ impl RedDBRuntime {
         let db = self.inner.db.snapshot();
         let store = db.store();
         if store.get_collection(SKETCHES_STATE_COLLECTION).is_none() {
-            store
-                .create_collection(SKETCHES_STATE_COLLECTION)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::runtime::ddl::polymorphic_resolver::create_if_missing(
+                &db,
+                SKETCHES_STATE_COLLECTION,
+                crate::catalog::CollectionModel::KV,
+            )?;
         }
         if db.collection_contract(SKETCHES_STATE_COLLECTION).is_none() {
             db.save_collection_contract(sketches_state_collection_contract())
