@@ -3332,14 +3332,17 @@ impl RedDBRuntime {
             }
         }
         let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-        let Some(actual_model) = snapshot
-            .collections
-            .iter()
-            .find(|collection| collection.name == name)
-            .map(|collection| collection.declared_model.unwrap_or(collection.model))
-        else {
+        let Some(found) = snapshot.collections.iter().find(|c| c.name == name) else {
             return Ok(());
         };
+        let mut actual_model = found.declared_model.unwrap_or(found.model);
+        if found.declared_model.is_none() && actual_model != expected_model {
+            // Another client may just be creating it.
+            let _creating = polymorphic_resolver::CREATING_KV.lock();
+            if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
+                actual_model = contract.declared_model;
+            }
+        }
         polymorphic_resolver::ensure_model_match(expected_model, actual_model)
     }
 
