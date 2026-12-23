@@ -2252,6 +2252,8 @@ mod sealed_timeseries;
 #[cfg(test)]
 mod startup_io_budget;
 #[cfg(test)]
+pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
+#[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
 mod cold_keyed_models;
