@@ -9,7 +9,9 @@ impl RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphNeighborhoodResult> {
+        let started = std::time::Instant::now();
         let graph = materialize_graph_with_projection(self, projection.as_ref())?;
+        let loaded = started.elapsed();
         let node = resolve_graph_node_id(&graph, node)?;
         let edge_filters = merge_edge_filters(edge_labels, projection.as_ref());
 
@@ -49,6 +51,15 @@ impl RedDBRuntime {
             }
         }
 
+        let walked = started.elapsed();
+        drop(graph);
+        if std::env::var_os("RED_GRAPH_STEPS").is_some() {
+            eprintln!(
+                "GRAPHSTEPS load {loaded:?} | walk {:?} | drop {:?}",
+                walked - loaded,
+                started.elapsed() - walked
+            );
+        }
         Ok(RuntimeGraphNeighborhoodResult {
             source: node,
             direction,

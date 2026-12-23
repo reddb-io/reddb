@@ -751,6 +751,9 @@ impl RedDBRuntime {
         use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
         use std::collections::{HashMap, HashSet};
 
+        let steps_started = std::time::Instant::now();
+        let mut in_nodes = std::time::Duration::ZERO;
+        let mut in_edges = std::time::Duration::ZERO;
         let store = self.inner.db.snapshot().store();
         let snap_ctx = capture_current_snapshot();
         let role = current_auth_identity().map(|(_, r)| r.as_str().to_string());
@@ -789,6 +792,7 @@ impl RedDBRuntime {
             properties
         };
 
+        let steps_prepared = steps_started.elapsed();
         // First pass — gather nodes.
         for collection in &collections {
             let Some(manager) = store.get_collection(collection) else {
@@ -804,6 +808,7 @@ impl RedDBRuntime {
                 snap_ctx.as_ref(),
                 GraphEntityKind::Node,
                 |mut entity| {
+                    let _step = Step(&mut in_nodes, std::time::Instant::now());
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
@@ -847,6 +852,7 @@ impl RedDBRuntime {
             )?;
         }
 
+        let steps_nodes = steps_started.elapsed();
         // Second pass — gather edges. An edge appears only when both
         // endpoint nodes survived the RLS pass AND the edge itself
         // passes its own RLS gate.
@@ -864,6 +870,7 @@ impl RedDBRuntime {
                 snap_ctx.as_ref(),
                 GraphEntityKind::Edge,
                 |mut entity| {
+                    let _step = Step(&mut in_edges, std::time::Instant::now());
                     let EntityKind::GraphEdge(ref edge) = entity.kind else {
                         return Ok(());
                     };
@@ -925,8 +932,27 @@ impl RedDBRuntime {
         // are used inside the helper closures via the per-kind helpers
         // declared at the bottom of this file.
         let _ = (PolicyAction::Select, PolicyTargetKind::Nodes);
+        if std::env::var_os("RED_GRAPH_STEPS").is_some() {
+            let all = steps_started.elapsed();
+            eprintln!(
+                "GRAPHSTEPS prepare {:?} | nodes: read {:?} keep {:?} | edges: read {:?} keep {:?}",
+                steps_prepared,
+                (steps_nodes - steps_prepared).saturating_sub(in_nodes),
+                in_nodes,
+                (all - steps_nodes).saturating_sub(in_edges),
+                in_edges,
+            );
+        }
 
         Ok((graph, node_properties, edge_properties))
+    }
+}
+
+struct Step<'a>(&'a mut std::time::Duration, std::time::Instant);
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        *self.0 += self.1.elapsed();
     }
 }
 
