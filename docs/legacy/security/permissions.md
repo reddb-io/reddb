@@ -261,6 +261,19 @@ role of each user. The first grant or policy ends that: from then on, users can
 only do what a grant or a policy allows. `UNMASK` is the exception, because it
 opens no object. It never changes the rights of others.
 
+The administrator can lose rights too. An administrator has no policy if you
+created it with `POST /auth/bootstrap`, or with `REDDB_USERNAME` and
+`REDDB_PASSWORD` but without the preset `production`. In v1.62.23:
+
+- A first `CREATE POLICY` locks it out. It can't even attach that policy.
+- A first `GRANT ALL ON DATABASE main TO root` leaves it only the rights on rows.
+  It can no longer create tables or use `JOIN`, `KV PUT`, `QUEUE PUSH` or
+  `SET CONFIG`.
+
+If you plan to use grants or policies on a new server, start it with
+[the preset `production`](../deployment/first-boot.md#bootstrap-presets). It gives
+the administrator a policy that allows everything.
+
 Before you give the first grant for anything else, list what every user needs
 and grant all of it in one go:
 
