@@ -3843,3 +3843,62 @@ fn h3_ring_k1_returns_self_plus_six_neighbors() {
         other => panic!("expected Array ring, got {other:?}"),
     }
 }
+
+#[test]
+fn a_write_that_compares_with_null_changes_nothing() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    rt.execute_query("CREATE TABLE stock (id INT PRIMARY KEY, n INT)")
+        .expect("create");
+    rt.execute_query("INSERT INTO stock (id, n) VALUES (1, 10), (2, 20), (3, NULL)")
+        .expect("insert");
+    let rows = || {
+        let result = rt
+            .execute_query("SELECT id, n FROM stock ORDER BY id")
+            .expect("select");
+        (0..result.result.records.len())
+            .map(|row| {
+                let n = (!is_null_at(&result, row, "n")).then(|| int_at(&result, row, "n"));
+                (int_at(&result, row, "id"), n)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = rows();
+    for sql in [
+        "DELETE FROM stock WHERE n <> $1",
+        "DELETE FROM stock WHERE NOT (n = $1)",
+        "UPDATE stock SET n = 0 WHERE NOT (n > $1)",
+        "UPDATE stock SET n = 0 WHERE NOT (n IN (10, $1))",
+        "INSERT INTO stock (id, n) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET n = 5 WHERE stock.n <> $1",
+    ] {
+        let error = rt
+            .execute_query_with_params(sql, &[Value::Null])
+            .expect_err(sql)
+            .to_string();
+        assert!(error.contains("use IS NULL or IS NOT NULL"), "{sql}: {error}");
+        assert_eq!(rows(), before, "{sql}");
+    }
+    let error = rt
+        .execute_query("DELETE FROM stock WHERE n <> NULL")
+        .expect_err("NULL in the text");
+    assert!(error.to_string().contains("use IS NULL or IS NOT NULL"));
+
+    // These match no row, as in standard SQL, so they still run.
+    for sql in [
+        "DELETE FROM stock WHERE n > $1",
+        "DELETE FROM stock WHERE n NOT IN (10, $1)",
+    ] {
+        let result = rt
+            .execute_query_with_params(sql, &[Value::Null])
+            .expect(sql);
+        assert_eq!(result.affected_rows, 0, "{sql}");
+        assert_eq!(rows(), before, "{sql}");
+    }
+
+    // With a value the same statements work as before.
+    let result = rt
+        .execute_query_with_params("DELETE FROM stock WHERE n <> $1", &[Value::Integer(10)])
+        .expect("delete with a value");
+    assert!(result.affected_rows >= 1);
+    assert_eq!(rows()[0], (1, Some(10)));
+    assert!(rows().iter().all(|(id, _)| *id != 2));
+}

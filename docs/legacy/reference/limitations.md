@@ -102,8 +102,9 @@ RedDB v0.1 (Beta) has the following known limitations:
   `SELECT`, `UPDATE` and `ON CONFLICT DO UPDATE`. `NOT (n IN (10, $1))` matches
   every row except those with 10. `n NOT IN (10, NULL)` matches no row, as it
   should. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` follow standard SQL.
-  Check that a value isn't `NULL` before you use it with `<>` or `NOT` in a
-  `DELETE` or `UPDATE`.
+  Up to v1.62.23, check that a value isn't `NULL` before you use it with `<>` or
+  `NOT` in a `DELETE` or `UPDATE`. Later versions return an error for such a write
+  and change nothing. `SELECT` has not changed.
 - **`n = NULL` matches the rows whose own value is `NULL`**, as `n IS NULL` does
   (measured in v1.62.23). In standard SQL it matches no row. So
   `DELETE FROM t WHERE n = $1` deletes the rows without an `n` when `$1` is

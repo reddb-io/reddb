@@ -1408,6 +1408,11 @@ impl RedDBRuntime {
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
             }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::null_comparison::matches_through_null(&expr) =>
+            {
+                Err(super::null_comparison::refusal())
+            }
             QueryExpr::Insert(ref insert) => self
                 .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
             QueryExpr::Update(ref update) if update.source.is_some() => self
@@ -4247,6 +4252,11 @@ impl RedDBRuntime {
                 Err(RedDBError::Query(
                     super::red_schema::READ_ONLY_ERROR.to_string(),
                 ))
+            }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::null_comparison::matches_through_null(&expr) =>
+            {
+                Err(super::null_comparison::refusal())
             }
             QueryExpr::Insert(ref insert) => self
                 .with_active_write_collection(&insert.table, || {

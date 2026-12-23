@@ -2270,6 +2270,7 @@ mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
 pub(crate) mod mvcc_maintenance;
 pub(crate) mod node_load_telemetry;
+mod null_comparison;
 pub(crate) mod occupancy_sampler;
 pub(crate) mod owned_query_result;
 #[cfg(test)]
