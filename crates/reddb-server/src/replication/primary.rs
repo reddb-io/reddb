@@ -982,16 +982,42 @@ impl ReplicationProgress {
     }
 }
 
+/// How long a copy is kept after a replica last asked for a piece of it.
 const PINNED_SNAPSHOT_TTL: Duration = Duration::from_secs(600);
-const PINNED_SNAPSHOT_MAX_ENTRIES: usize = 8;
+/// Each copy is as large as the database, so only a few are kept at a time.
+const PINNED_SNAPSHOT_MAX_ENTRIES: usize = 4;
+/// A copy that was used within this time never makes room for another one.
+const PINNED_SNAPSHOT_IN_USE: Duration = Duration::from_secs(30);
 
 struct PinnedReplicationSnapshot {
     _snapshot: reddb_file::ServerlessWriterLeaseTempFile,
     path: PathBuf,
     total_bytes: u64,
     snapshot_lsn: u64,
+    checksum: Option<u32>,
     replica_id: String,
-    created_at: Instant,
+}
+
+/// A piece of a pinned copy, and what it belongs to.
+pub(crate) struct PinnedSnapshotPiece {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+    pub snapshot_lsn: u64,
+    pub checksum: Option<u32>,
+}
+
+/// CRC-32 of a file.
+pub(crate) fn file_checksum(path: &Path) -> std::io::Result<u32> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let (mut checksum, mut buffer) = (0, vec![0u8; 1024 * 1024]);
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(checksum);
+        }
+        checksum = reddb_engine::storage::crc32::crc32_update(checksum, &buffer[..read]);
+    }
 }
 
 /// Primary replication manager.
@@ -1011,7 +1037,8 @@ pub struct PrimaryReplication {
     slot_catalog_path: Option<PathBuf>,
     primary_replica_file_plan: Option<reddb_file::PrimaryReplicaFilePlan>,
     wal_append_cache: Arc<Mutex<reddb_file::PrimaryWalAppendCache>>,
-    pinned_snapshots: Mutex<HashMap<String, Arc<PinnedReplicationSnapshot>>>,
+    /// By token, with the time of the last request.
+    pinned_snapshots: Mutex<HashMap<String, (Instant, Arc<PinnedReplicationSnapshot>)>>,
     primary_replica_wal_lock: Arc<Mutex<()>>,
     slots: Arc<RwLock<BTreeMap<String, ReplicationSlot>>>,
     slots_dirty: Arc<std::sync::atomic::AtomicBool>,
@@ -2474,42 +2501,85 @@ impl PrimaryReplication {
         }
     }
 
+    /// Whether another copy can be kept now.
+    pub(crate) fn has_room_for_snapshot(&self) -> bool {
+        let mut cache = self
+            .pinned_snapshots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Self::make_room_for_snapshot(&mut cache, Instant::now())
+    }
+
+    fn make_room_for_snapshot(
+        cache: &mut HashMap<String, (Instant, Arc<PinnedReplicationSnapshot>)>,
+        now: Instant,
+    ) -> bool {
+        cache.retain(|_, (used, _)| now.duration_since(*used) < PINNED_SNAPSHOT_TTL);
+        if cache.len() < PINNED_SNAPSHOT_MAX_ENTRIES {
+            return true;
+        }
+        let unused = cache
+            .iter()
+            .filter(|(_, (used, _))| now.duration_since(*used) >= PINNED_SNAPSHOT_IN_USE)
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(token, _)| token.clone());
+        unused.is_some_and(|token| cache.remove(&token).is_some())
+    }
+
+    /// Remove copies that nobody asked for in a long time. Returns whether
+    /// there are others left.
+    pub(crate) fn drop_unused_snapshots(&self) -> bool {
+        let mut cache = self
+            .pinned_snapshots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        cache.retain(|_, (used, _)| now.duration_since(*used) < PINNED_SNAPSHOT_TTL);
+        !cache.is_empty()
+    }
+
+    pub(crate) fn unpin_replication_snapshot(&self, token: &str) {
+        self.pinned_snapshots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(token);
+    }
+
+    /// Keep a copy for the next requests of its replica. Returns `false` when
+    /// too many others are in use.
     pub(crate) fn pin_replication_snapshot(
         &self,
         token: String,
         replica_id: String,
         snapshot_lsn: u64,
         total_bytes: u64,
+        checksum: Option<u32>,
         snapshot: reddb_file::ServerlessWriterLeaseTempFile,
-    ) {
+    ) -> bool {
         let mut cache = self
             .pinned_snapshots
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
-        cache.retain(|_, entry| now.duration_since(entry.created_at) < PINNED_SNAPSHOT_TTL);
-        while cache.len() >= PINNED_SNAPSHOT_MAX_ENTRIES {
-            let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.created_at)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            cache.remove(&oldest_key);
+        if !Self::make_room_for_snapshot(&mut cache, now) {
+            return false;
         }
         let path = snapshot.path().to_path_buf();
         cache.insert(
             token,
-            Arc::new(PinnedReplicationSnapshot {
-                _snapshot: snapshot,
-                path,
-                total_bytes,
-                snapshot_lsn,
-                replica_id,
-                created_at: now,
-            }),
+            (
+                now,
+                Arc::new(PinnedReplicationSnapshot {
+                    _snapshot: snapshot,
+                    path,
+                    total_bytes,
+                    snapshot_lsn,
+                    checksum,
+                    replica_id,
+                }),
+            ),
         );
+        true
     }
 
     /// Read a byte range from a previously pinned chunked snapshot without
@@ -2521,18 +2591,22 @@ impl PrimaryReplication {
         replica_id: &str,
         offset: usize,
         max_bytes: usize,
-    ) -> io::Result<Option<(Vec<u8>, u64, u64)>> {
+    ) -> io::Result<Option<PinnedSnapshotPiece>> {
         let entry = {
             let mut cache = self
                 .pinned_snapshots
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let now = Instant::now();
-            cache.retain(|_, entry| now.duration_since(entry.created_at) < PINNED_SNAPSHOT_TTL);
+            cache.retain(|_, (used, _)| now.duration_since(*used) < PINNED_SNAPSHOT_TTL);
             cache
-                .get(token)
-                .filter(|entry| entry.replica_id == replica_id)
-                .cloned()
+                .get_mut(token)
+                .filter(|(_, entry)| entry.replica_id == replica_id)
+                .map(|(used, entry)| {
+                    // A large copy can take longer than the limit above.
+                    *used = now;
+                    Arc::clone(entry)
+                })
         };
         let Some(entry) = entry else {
             return Ok(None);
@@ -2559,7 +2633,12 @@ impl PrimaryReplication {
             file.seek(SeekFrom::Start(offset_u64))?;
             file.read_exact(&mut buf)?;
         }
-        Ok(Some((buf, entry.total_bytes, entry.snapshot_lsn)))
+        Ok(Some(PinnedSnapshotPiece {
+            bytes: buf,
+            total_bytes: entry.total_bytes,
+            snapshot_lsn: entry.snapshot_lsn,
+            checksum: entry.checksum,
+        }))
     }
 
     pub(crate) fn has_dirty_slots(&self) -> bool {

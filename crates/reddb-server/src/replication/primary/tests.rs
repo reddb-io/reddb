@@ -951,3 +951,48 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
+
+#[test]
+fn only_a_few_snapshots_are_kept_and_those_in_use_stay() {
+    let primary = PrimaryReplication::new(None);
+    let pin = |token: &str| {
+        primary.pin_replication_snapshot(
+            token.to_string(),
+            "replica".to_string(),
+            1,
+            0,
+            None,
+            reddb_file::ServerlessWriterLeaseTempFile::new("pin-test"),
+        )
+    };
+    let age = |token: &str, seconds: u64| {
+        let mut cache = primary.pinned_snapshots.lock().unwrap();
+        let used = &mut cache.get_mut(token).unwrap().0;
+        *used = used.checked_sub(Duration::from_secs(seconds)).unwrap();
+    };
+    let kept = |token: &str| {
+        let cache = primary.pinned_snapshots.lock().unwrap();
+        cache.contains_key(token)
+    };
+    for index in 0..PINNED_SNAPSHOT_MAX_ENTRIES {
+        assert!(pin(&format!("copy-{index}")));
+    }
+    assert!(!primary.has_room_for_snapshot());
+    assert!(!pin("one-more"), "all copies are in use");
+
+    // The time counts from the last piece, not from the start of the copy.
+    for _ in 0..3 {
+        age("copy-1", 400);
+        let piece = primary.read_pinned_snapshot_chunk("copy-1", "replica", 0, 1);
+        assert!(piece.expect("read").is_some(), "a slow copy stays");
+    }
+
+    age("copy-2", 40);
+    assert!(pin("one-more"), "an unused copy makes room");
+    assert!(!kept("copy-2") && kept("copy-0") && kept("one-more"));
+
+    primary.unpin_replication_snapshot("one-more");
+    age("copy-0", 601);
+    assert!(primary.drop_unused_snapshots());
+    assert!(!kept("copy-0") && kept("copy-1") && kept("copy-3"));
+}
