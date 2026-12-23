@@ -1183,8 +1183,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   your program.
 - **A window function in `ORDER BY` is ignored, so a `DELETE` with `LIMIT` in its
   subquery can remove the wrong rows** (measured in v1.62.23, not fixed in v1.62.24 for
-  `SELECT` and `DELETE`). There is no error. This statement should delete the row with
-  the highest `score`, but it deletes the row that is stored first:
+  `SELECT` and `DELETE`). There is no error. **Later versions refuse it.** This
+  statement should delete the row with the highest `score`, but it deletes the row that
+  is stored first:
 
   ```sql
   DELETE FROM runs WHERE id IN (
@@ -1210,7 +1211,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   v1.62.23, it changed none. Write the expression again, `ORDER BY ABS(score - 50)`, or
   use the name in an outer `SELECT`:
   `SELECT id FROM (SELECT id, score - 50 AS diff FROM runs) q ORDER BY ABS(diff) LIMIT 1`.
-  The name alone, `ORDER BY diff`, is right.
+  The name alone, `ORDER BY diff`, is right. **Later versions refuse such an expression**
+  when the table can't have a column of that name. In a collection that accepts any
+  field, such as documents, it is still ignored.
+- **`EXISTS` in `ORDER BY` is ignored** (measured in v1.62.23, not fixed in v1.62.24),
+  without an error, so `LIMIT` can return the wrong rows. Later versions refuse it.
+  Sort by a column or a value instead.
 - **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
   `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,

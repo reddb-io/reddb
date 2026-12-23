@@ -18,6 +18,7 @@ use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
 use crate::runtime::text_comparison::bind_join_filter;
+use crate::runtime::where_subquery::join_may_read;
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
 use reddb_engine::query::parameters::visit_expr;
@@ -169,6 +170,10 @@ pub(crate) fn execute_runtime_canonical_join_query(
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
+    // A grouped join accepts only a column, a name or a position (`sort_keys`).
+    validate_sort_keys(&query.order_by, &query.return_items, |name| {
+        !query.group_by.is_empty() || join_may_read(&runtime.inner.db.snapshot(), query, name)
+    })?;
     let _own = join_own_columns::enter(runtime, query);
     if join_own_columns::current().is_empty() {
         if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
