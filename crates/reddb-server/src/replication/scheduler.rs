@@ -19,6 +19,9 @@ pub struct BackupResult {
     pub snapshot_id: u64,
     /// Whether the snapshot was uploaded to remote backend
     pub uploaded: bool,
+    /// Where the uploaded snapshot is: its full path in a file store, or the
+    /// store's name and the object key
+    pub uploaded_to: Option<String>,
     /// Duration of the backup in milliseconds
     pub duration_ms: u64,
     /// When the backup was taken (unix ms)

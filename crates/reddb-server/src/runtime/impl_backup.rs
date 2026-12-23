@@ -100,7 +100,7 @@ impl RedDBRuntime {
                     .unwrap_or_else(|| self.inner.cdc.current_lsn());
                 (snapshot, payload, current_lsn)
             };
-            let mut uploaded = false;
+            let mut uploaded_to = None;
 
             if let (Some(backend), Some(path)) = (
                 &self.inner.db.snapshot().remote_backend,
@@ -131,6 +131,10 @@ impl RedDBRuntime {
                     &snapshot_prefix,
                 )
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                let snapshot_place = backend.local_path(&snapshot_key).map_or_else(
+                    || format!("{}: {snapshot_key}", backend.name()),
+                    |path| path.display().to_string(),
+                );
                 let last_archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
                 // Hash the local snapshot bytes so the manifest can carry
                 // the digest for restore-side verification (PLAN.md
@@ -360,12 +364,13 @@ impl RedDBRuntime {
                     }
                 }
 
-                uploaded = true;
+                uploaded_to = Some(snapshot_place);
             }
 
             Ok(crate::replication::scheduler::BackupResult {
                 snapshot_id: snapshot.snapshot_id,
-                uploaded,
+                uploaded: uploaded_to.is_some(),
+                uploaded_to,
                 duration_ms: started.elapsed().as_millis() as u64,
                 timestamp: snapshot.created_at_unix_ms as u64,
             })

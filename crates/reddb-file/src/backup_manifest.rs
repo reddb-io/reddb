@@ -238,6 +238,23 @@ pub fn remote_database_key(root_prefix: &str) -> String {
     }
 }
 
+/// The folder part of a remote key, with its `/` at the end.
+///
+/// An object store has no root folder, so a `/` in front of its keys has no
+/// meaning and is left out. A store on a file system (`keys_are_paths`) uses
+/// the key as a path: without the first `/`, `/mnt/backups` would name a
+/// folder below the one where the process was started.
+pub fn remote_key_folder(key: &str, keys_are_paths: bool) -> &str {
+    if keys_are_paths {
+        let key = key.trim_end_matches(std::path::is_separator);
+        key.rfind(std::path::is_separator)
+            .map_or("", |end| &key[..=end])
+    } else {
+        let key = key.trim_matches('/');
+        key.rfind('/').map_or("", |end| &key[..=end])
+    }
+}
+
 pub fn backup_root_from_snapshot_prefix(snapshot_prefix: &str) -> String {
     let trimmed = snapshot_prefix.trim_end_matches('/');
     if let Some(idx) = trimmed.rfind("/snapshots") {
@@ -285,9 +302,10 @@ pub fn is_archived_wal_segment_key(key: &str) -> bool {
 }
 
 fn normalize_backup_root_prefix(prefix: &str) -> String {
-    let trimmed = prefix.trim_matches('/');
+    // Keep a `/` in front: on a file system it makes the prefix absolute.
+    let trimmed = prefix.trim_end_matches('/');
     if trimmed.is_empty() {
-        String::new()
+        prefix.chars().take(1).collect()
     } else {
         format!("{trimmed}/")
     }
@@ -894,6 +912,20 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_key_folder_stays_absolute_only_where_keys_are_paths() {
+        for (key, path, object) in [
+            ("/mnt/b/dev/data.rdb", "/mnt/b/dev/", "mnt/b/dev/"),
+            ("red/dev/data.rdb", "red/dev/", "red/dev/"),
+            ("/data.rdb", "/", ""),
+            ("data.rdb", "", ""),
+            ("", "", ""),
+        ] {
+            assert_eq!(remote_key_folder(key, true), path, "{key}");
+            assert_eq!(remote_key_folder(key, false), object, "{key}");
+        }
+    }
+
+    #[test]
     fn backup_artifact_keys_and_prefixes_are_canonical() {
         assert_eq!(
             backup_head_key("tenant/db/"),
@@ -901,8 +933,13 @@ mod tests {
         );
         assert_eq!(
             backup_head_key("/tenant/db/"),
-            "tenant/db/manifests/head.json"
+            "/tenant/db/manifests/head.json"
         );
+        assert_eq!(
+            backup_snapshot_prefix("/tenant/db/"),
+            "/tenant/db/snapshots/"
+        );
+        assert_eq!(backup_wal_prefix("/"), "/wal/");
         assert_eq!(backup_head_key(""), "manifests/head.json");
         assert_eq!(backup_snapshot_prefix("tenant/db"), "tenant/db/snapshots/");
         assert_eq!(backup_wal_prefix("tenant/db"), "tenant/db/wal/");
