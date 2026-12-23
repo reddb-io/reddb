@@ -139,6 +139,13 @@ RedDB v0.1 (Beta) has the following known limitations:
   that others had written to versioned tables. If you used it, compare those
   tables with a backup. Don't revert the commit of a migration by hand: that
   removes the same rows.
+- After `POST /indexes/rebuild`, `/ready` and `/health` answer 503 until the next
+  `POST /checkpoint`, also after a restart (measured in v1.62.23). Reads and
+  writes still work, but a load balancer may stop sending requests. Send
+  `POST /checkpoint` right after the rebuild.
+- `POST /indexes/{name}/warmup` always fails for a graph or vector index, and
+  marks it as `failed` (measured in v1.62.23). Searches still work. The next
+  write followed by a checkpoint clears the mark.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as
