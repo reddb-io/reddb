@@ -703,7 +703,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   After the `UPDATE`, queries no longer show the values, but they can stay in the
-  database file until the `VACUUM`. Two places still keep them:
+  database file until the `VACUUM`. Some values can stay in the file after that too, so
+  treat the folder and its backups as still containing them. Two places still keep them:
   - **Backups** from before. Delete those yourself.
   - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and
     they stay in the file, also after `VACUUM FULL` and `red compact`. To hide them
