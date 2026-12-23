@@ -3820,7 +3820,7 @@ impl RedDBRuntime {
         })
     }
 
-    fn resolve_select_expr_subqueries(
+    pub(super) fn resolve_select_expr_subqueries(
         &self,
         expr: QueryExpr,
         frame: &dyn super::statement_frame::ReadFrame,
