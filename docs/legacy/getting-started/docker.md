@@ -361,7 +361,7 @@ volumes:
     external: true
 ```
 
-**3. Start the primary and log in:**
+**3. Start the primary, wait a few seconds, and log in:**
 
 ```bash
 docker compose -f docker-compose.replica-vault.yml up -d primary
