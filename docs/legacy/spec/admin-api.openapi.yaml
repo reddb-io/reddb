@@ -165,10 +165,10 @@ components:
         next_step:
           type: string
           description: |
-            Operator runbook hint. Promotion does NOT auto-flip the
-            running role; the operator restarts with
-            REDDB_NODE_ROLE=primary and RED_REPLICATION_TERM set to
-            the returned term.
+            Start settings for the next restart: REDDB_NODE_ROLE=primary
+            and RED_REPLICATION_TERM set to the returned term. The text
+            says that the restart starts writes, but the promoted server
+            already accepts them.
 
     HealthReport:
       type: object
@@ -386,9 +386,10 @@ paths:
         reconnecting after a previously observed primary frontier, the
         applied LSN covers that frontier, and the next-term lease can be
         acquired. Bumps lease generation and audits.
-        Does NOT auto-flip the running role — operator restarts with
-        `REDDB_NODE_ROLE=primary` and `RED_REPLICATION_TERM` set to the
-        returned term.
+        The running server becomes the primary and accepts writes at
+        once, without a restart. Every other server then needs an empty
+        folder and `RED_REPLICATION_TERM` set to the returned term: see
+        section 3 of the operator runbook.
       requestBody:
         content:
           application/json:
