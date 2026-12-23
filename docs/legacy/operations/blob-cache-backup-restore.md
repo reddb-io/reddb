@@ -159,19 +159,9 @@ recovery is automatic.
 
 Before bringing the server up against a restored L2 directory:
 
-1. **Manifest checksum.** The L2 metadata B+ tree carries the engine's
-   page-format checksum (per [`docs/spec/manifest-format.md`](../spec/manifest-format.md)
-   and the WAL-ordering note in `docs/perf/blob-cache-l2-spike.md`). Use the
-   shared verifier:
-
-   ```bash
-   red doctor verify-l2 --path "$L2_PATH" --json
-   ```
-
-   Exit 0 means the metadata file passes the page-checksum walk and the
-   B+ tree opens cleanly. Anything else means **do not start with this
-   directory** — fall back to a known-good copy or accept a cold cache by
-   removing the directory entirely.
+1. **Compare the files with the copy that you made,** for example with `sha256sum`. There is
+   no RedDB command that checks this folder yet. If the files are different, don't start with
+   this folder. Use another copy, or remove the folder and start with an empty cache.
 
 2. **Generation counter sanity.** When migrating between hosts, ensure no
    other writer has touched the destination L2 since the dump was taken
@@ -319,8 +309,7 @@ contract.
 
 ### 5.2 CLI wrapper
 
-The `red admin cache` subcommand tree is shipped as of #198. All four
-operations are available:
+Three operations are available:
 
 ```bash
 # Flush a namespace
@@ -328,18 +317,13 @@ red admin cache flush-namespace tenant-42:results --bind <host>:<port>
 
 # Sweep expired entries
 red admin cache sweep --bind <host>:<port>
-red admin cache sweep --limit-entries 10000 --limit-millis 200 --bind <host>:<port>
 
 # Read stats
 red admin cache stats --bind <host>:<port>
-
-# CAS update
-red admin cache compare-and-set \
-  --namespace ns --key k \
-  --new-version 2 --value ./value.bin \
-  [--expected-version 1] \
-  --bind <host>:<port>
 ```
+
+The options `--limit-entries` and `--limit-millis` and the command `compare-and-set` stop with
+`unknown flag`. For a sweep with a limit, use [the HTTP request](#41-post-adminblob_cachesweep).
 
 Set `RED_ADMIN_TOKEN` in the environment to pass the bearer token
 automatically (mirrors `--token`). Set `REDDB_BIND_ADDR` to avoid

@@ -342,12 +342,13 @@ http: listening on 0.0.0.0:5000
 
    ```bash
    docker compose -f examples/docker-compose.vault.yml exec reddb \
-     red doctor --bind 127.0.0.1:5000
+     red health --http --bind 127.0.0.1:5000
    ```
 
-The data file format is forward- and backward-compatible across patch
-and minor releases. Major release bumps (e.g. v1 → v2) include a
-migration note in the release notes.
+   Then log in and compare the number of rows of a few tables.
+
+Keep the copy from step 2: an older version may not open a data folder that a newer one has
+used.
 
 ### Rotate the admin token without a restart
 
@@ -489,7 +490,8 @@ HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
 
 `red health` probes the HTTP health endpoint. Use `red doctor` when you want
 the heavier operator check against `/admin/status` and `/metrics`; it applies
-operator-tunable thresholds and exits `0|1|2`. See
+operator-tunable thresholds, exits `0|1|2`, and needs a token if the server has an
+administrator. Don't use it as a health check that restarts the container. See
 [`docs/api/cli.md#red-doctor`](../api/cli.md#red-doctor).
 
 ### Signal handling
