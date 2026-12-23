@@ -64,7 +64,7 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | Projection aliases | `SELECT name AS user_name FROM users` | supported |
 | Default expression labels | `SELECT id * 2 FROM users` returns column `id * 2` | supported |
 | Table aliases | `SELECT u.name FROM users u` | supported |
-| `INNER JOIN` / plain `JOIN` | `SELECT * FROM users JOIN orders ON users.id = orders.user_id` | supported |
+| `INNER JOIN` / plain `JOIN` | `SELECT * FROM users JOIN orders ON users.id = orders.user_id AND orders.total > 10` | supported |
 | `LEFT [OUTER] JOIN` | `SELECT * FROM users LEFT JOIN orders ON users.id = orders.user_id` | supported |
 | `RIGHT [OUTER] JOIN` | `SELECT * FROM users RIGHT JOIN orders ON users.id = orders.user_id` | partial |
 | `FULL [OUTER] JOIN` | `SELECT * FROM a FULL JOIN b ON a.id = b.id` | partial |
@@ -75,6 +75,13 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | `IN (subquery)` | `SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)` | supported |
 | CTEs | `WITH active AS (SELECT * FROM users WHERE active = true) SELECT * FROM active` | supported |
 | Time travel `AS OF` | `SELECT * FROM orders AS OF TAG 'v1.0'` | supported |
+
+`ON` of an inner join takes the same conditions as `WHERE`. When none of them
+compares a column of one table with a column of the other, every combination of
+rows is read and tested, as in `CROSS JOIN ... WHERE`. In a `LEFT`, `RIGHT` or
+`FULL` join, and in a join with a graph, path or vector search, `ON` takes a
+single `column = column` comparison and refuses a value. A join doesn't support
+a subquery in `ON` or `WHERE`.
 
 ## DML
 
