@@ -235,11 +235,13 @@ This is useful for debugging ingestion pipelines, checking metadata, or auditing
 ```bash
 curl -X POST http://127.0.0.1:5000/collections/docs/bulk/vectors \
   -H 'content-type: application/json' \
-  -d '[
-    {"dense": [0.1, 0.2, 0.3], "content": "Document A"},
-    {"dense": [0.4, 0.5, 0.6], "content": "Document B"},
-    {"dense": [0.7, 0.8, 0.9], "content": "Document C"}
-  ]'
+  -d '{
+    "items": [
+      {"dense": [0.1, 0.2, 0.3], "content": "Document A"},
+      {"dense": [0.4, 0.5, 0.6], "content": "Document B"},
+      {"dense": [0.7, 0.8, 0.9], "content": "Document C"}
+    ]
+  }'
 ```
 
 ## AUTO EMBED
