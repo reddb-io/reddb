@@ -25,12 +25,14 @@ QUEUE READ notifications CONSUMER app_server_1 COUNT 10
 QUEUE READ notifications CONSUMER mobile_push  COUNT 10
 ```
 
-Read from a WORK queue — messages are distributed across workers:
+Read from a WORK queue — messages are distributed across workers. Create the group once. In
+`QUEUE ACK`, use the `message_id` that `QUEUE READ` returned:
 
 ```sql
+QUEUE GROUP CREATE tasks workers
 QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 5
 QUEUE READ tasks GROUP workers CONSUMER worker2 COUNT 5
-QUEUE ACK  tasks GROUP workers 'msg-id-123'
+QUEUE ACK  tasks GROUP workers '1039'
 ```
 
 ## Batch delivery and ACK

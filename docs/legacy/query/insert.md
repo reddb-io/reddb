@@ -223,7 +223,7 @@ Sets a relative expiration on the entity. After the specified duration, RedDB au
 
 ```sql
 INSERT INTO sessions (token, user_id) VALUES ($1, $2) WITH TTL 1 h
-INSERT INTO cache (key, value) VALUES ($1, $2) WITH TTL 30 m
+INSERT INTO cache ("key", value) VALUES ($1, $2) WITH TTL 30 m
 ```
 
 ### WITH EXPIRES AT
@@ -314,7 +314,8 @@ Bulk insert:
 ```
 
 > [!TIP]
-> Collections are created automatically on first insert for generic row-style data. Model-specific
+> Collections are created automatically on first insert for generic row-style data. In a cluster,
+> create the table first with `CREATE TABLE`: rows of the first `INSERT` can be lost otherwise. Model-specific
 > collections such as `CREATE TIMESERIES` and `CREATE QUEUE` should still be declared explicitly so
 > RedDB can enforce the correct native semantics.
 

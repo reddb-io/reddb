@@ -434,15 +434,16 @@ Notes:
 
 ```sql
 -- create or replace
-CREATE POLICY 'analyst' AS $$
+CREATE POLICY 'analyst' AS '
 {
+  "id": "analyst",
   "version": 1,
   "statements": [
     { "effect":"allow", "actions":["select"], "resources":["table:public.*"] },
     { "effect":"deny",  "actions":["select"], "resources":["column:users.email"] }
   ]
 }
-$$;
+';
 
 -- drop
 DROP POLICY 'analyst';
@@ -461,7 +462,7 @@ ALTER USER alice DROP GROUP analysts;
 SHOW POLICIES;
 SHOW POLICIES FOR USER alice;
 SHOW EFFECTIVE PERMISSIONS FOR alice;
-SHOW EFFECTIVE PERMISSIONS FOR alice ON TABLE public.orders;
+SHOW EFFECTIVE PERMISSIONS FOR alice ON table:public.orders;
 
 -- simulate (no side effects)
 SIMULATE alice ACTION select ON table:public.orders;

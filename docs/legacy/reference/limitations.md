@@ -1428,6 +1428,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Once the table has rows, `CREATE TABLE IF NOT EXISTS` answers ok but repairs nothing.**
   Missing default values and duplicates stay, and new rows can still break the rules.
+- **In a cluster, the first `INSERT` into a table that nobody created can lose rows** (not new:
+  measured in v1.62.23 and v1.62.24; a fix is planned). The server answers ok, but some of the
+  rows can't be found afterwards. Always run `CREATE TABLE` first in a cluster. Single servers
+  and replicas are not affected.
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a
@@ -1485,9 +1489,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **After `QUEUE MOVE` and `ROLLBACK`, the messages can be in both queues** and are delivered
   twice. This happens with newer messages, and on a primary with all of them.
 
+  **While a transaction with `QUEUE POP` is open, another consumer can get the same messages**
+  with `QUEUE POP`, `QUEUE READ` or `QUEUE MOVE`. After the `COMMIT`, they were delivered
+  twice. If both consumers use a transaction and both send `ROLLBACK`, the messages are lost.
+
   **Run queue commands outside a transaction.** Instead of `QUEUE MOVE`, read the messages,
   push them to the other queue, and then acknowledge them. If the work stops between the last
   two steps, a message can be in both queues.
+- **`ROLLBACK` doesn't undo tree commands. Data can be lost** (not new: measured in v1.62.23 and
+  v1.62.24; a fix is planned). After `TREE INSERT`, `TREE DELETE`, `TREE MOVE` or
+  `TREE REBALANCE` and a `ROLLBACK`, the links between the existing nodes are gone.
+  `TREE DELETE` also loses the node. After `DROP TREE`, the tree stays deleted. Run tree
+  commands outside a transaction.
 - **A crash can bring back queue messages that a transaction had already removed** (not new:
   measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
   `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power
