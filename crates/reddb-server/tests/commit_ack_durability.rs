@@ -33,10 +33,39 @@ fn primary() -> RedDBRuntime {
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("valid primary setup or SQL statement");
+    create_commits(&runtime);
+    runtime
+}
+
+fn create_commits(runtime: &RedDBRuntime) {
     runtime
         .execute_query("CREATE TABLE commits (id INT)")
         .expect("valid primary setup or SQL statement");
-    runtime
+}
+
+/// The server reads the commit policy when it starts, so `setup` runs before a
+/// restart with `policy`.
+fn primary_restarted_with(
+    folder: &tempfile::TempDir,
+    policy: Option<&str>,
+    setup: impl FnOnce(&RedDBRuntime),
+) -> RedDBRuntime {
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(folder.path().join("data.rdb"))
+                .with_replication(ReplicationConfig::primary()),
+        )
+        .expect("open the primary")
+    };
+    {
+        let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
+        let runtime = open();
+        create_commits(&runtime);
+        setup(&runtime);
+        runtime.checkpoint().expect("checkpoint");
+    }
+    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", policy);
+    open()
 }
 
 #[test]
@@ -224,6 +253,11 @@ fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
 /// A primary with the queue `jobs`, its group `workers` and two messages.
 fn primary_with_jobs() -> RedDBRuntime {
     let runtime = primary();
+    create_jobs(&runtime);
+    runtime
+}
+
+fn create_jobs(runtime: &RedDBRuntime) {
     for sql in [
         "CREATE QUEUE jobs WORK",
         "QUEUE GROUP CREATE jobs workers",
@@ -231,7 +265,6 @@ fn primary_with_jobs() -> RedDBRuntime {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-    runtime
 }
 
 /// Read one message and build the binary acknowledgement for it.
@@ -347,9 +380,9 @@ fn binary_writes(runtime: &RedDBRuntime) -> Vec<(&'static str, Vec<Frame>)> {
 fn binary_writes_wait_for_the_replicas_that_the_policy_asks_for() {
     let _lock = ENV.lock().expect("environment lock");
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
-    let runtime = primary_with_jobs();
     for policy in [None, Some("ack_n=1")] {
-        let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", policy);
+        let folder = tempfile::tempdir().expect("folder");
+        let runtime = primary_restarted_with(&folder, policy, create_jobs);
         for (name, frames) in binary_writes(&runtime) {
             let reply = redwire_reply(&runtime, &frames);
             let text = String::from_utf8_lossy(&reply.payload);
@@ -367,9 +400,8 @@ fn binary_writes_wait_for_the_replicas_that_the_policy_asks_for() {
 #[test]
 fn binary_writes_store_nothing_when_the_policy_cannot_be_met() {
     let _lock = ENV.lock().expect("environment lock");
-    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
-    let runtime = primary();
-    let _unusable = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", Some("remote_wal"));
+    let folder = tempfile::tempdir().expect("folder");
+    let runtime = primary_restarted_with(&folder, Some("remote_wal"), |_| {});
     let insert = reddb_wire::redwire::build_request_frame(
         3,
         MessageKind::BulkInsert,
@@ -481,20 +513,26 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
             )
             .is_err());
     }
-    let _invalid = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", Some("ak_n=1"));
+    let is_unchanged = |runtime: &RedDBRuntime, start: u64| {
+        let rows = runtime
+            .execute_query("SELECT id FROM commits")
+            .expect("read the table");
+        assert!(rows.result.records.is_empty());
+        assert_eq!(runtime.primary_logical_head_lsn(), start);
+    };
+    is_unchanged(&runtime, start);
+
+    let folder = tempfile::tempdir().expect("folder");
+    let runtime = primary_restarted_with(&folder, Some("ak_n=1"), |_| {});
+    let start = runtime.primary_logical_head_lsn();
+    let executor = QueryRequestExecutor::new(&runtime, &registry);
     assert!(executor
         .execute(QueryRequest::sql(
             "INSERT INTO commits (id) VALUES (1)",
             vec![]
         ))
         .is_err());
-    assert!(runtime
-        .execute_query("SELECT id FROM commits")
-        .expect("valid primary setup or SQL statement")
-        .result
-        .records
-        .is_empty());
-    assert_eq!(runtime.primary_logical_head_lsn(), start);
+    is_unchanged(&runtime, start);
 }
 
 #[test]
@@ -638,13 +676,11 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
 #[test]
 fn cte_reads_do_not_acquire_a_write_commit_policy() {
     let _lock = ENV.lock().expect("environment lock");
-    let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
-    let runtime = primary();
-    // Creating the table is replicated too.
+    let folder = tempfile::tempdir().expect("folder");
+    let runtime = primary_restarted_with(&folder, Some("ack_n=1"), |_| {});
     let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
-    let _strict = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", Some("ack_n=1"));
     let result = executor
         .execute(
             QueryRequest::sql(
