@@ -763,6 +763,29 @@ when `id` has a `BTREE` or `UNIQUE` index.
   Use the same form in `ORDER BY`, with and without a `JOIN`. `ORDER BY deep.n` can sort
   documents in the wrong order, and a `DELETE` with `ORDER BY` and `LIMIT` in its subquery
   then removes the wrong ones. `ORDER BY docs.body.deep.n` is right.
+- **A table name or alias in another case than in `FROM` isn't recognized. A `DELETE` can
+  then remove every row** (not new: measured in v1.52.0 to v1.62.23; a fix is planned).
+  Upper and lower case count. After `FROM orders o`, `O.status` and `Orders.status` have no
+  value, and there is no error. This applies to tables and documents. Both statements
+  delete **every** row, also the orders that are `open` or `paid`:
+
+  ```sql
+  DELETE FROM orders WHERE Orders.status NOT IN ('open', 'paid')
+  ```
+
+  ```sql
+  DELETE FROM orders WHERE id IN (
+    SELECT o.id FROM orders o JOIN customers c ON c.order_id = o.id
+    WHERE O.status NOT IN ('open', 'paid'))
+  ```
+
+  `IS NULL` does the same, and an `UPDATE` with `Orders.status NOT IN (...)` changes every
+  row. In a `JOIN`, `=` and `ON` match nothing, and `ORDER BY O.n LIMIT 1` can return the
+  wrong row.
+
+  **Write the name exactly as in `FROM`,** here `orders.status` or `o.status`. Running a
+  `SELECT` with `Orders.status` first is not a safe check: on a table, it can show no rows,
+  and the `DELETE` still removes all of them.
 - **Up to v1.62.23, a `DELETE` can delete every row when it chooses its rows with a
   `JOIN` that has a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The
   subquery never runs, and there is no error. This statement deletes every user with
