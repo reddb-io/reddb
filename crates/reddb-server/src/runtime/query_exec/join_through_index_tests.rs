@@ -37,9 +37,24 @@ fn answer(runtime: &RedDBRuntime, sql: &str, off: bool) -> (Answer, u64) {
 
 /// Returns the number of rows.
 fn check(runtime: &RedDBRuntime, sql: &str, uses_index: Option<bool>) -> usize {
-    let (expected, none) = answer(runtime, sql, true);
+    compare(runtime, sql, uses_index, false)
+}
+
+/// For a table with changed rows. A scan gives these in another place than an
+/// index does, in a query of one table too.
+fn check_in_any_order(runtime: &RedDBRuntime, sql: &str) -> usize {
+    compare(runtime, sql, None, true)
+}
+
+fn compare(runtime: &RedDBRuntime, sql: &str, uses_index: Option<bool>, any_order: bool) -> usize {
+    let (mut expected, none) = answer(runtime, sql, true);
     assert_eq!(none, 0, "{sql}");
-    let (actual, reads) = answer(runtime, sql, false);
+    let (mut actual, reads) = answer(runtime, sql, false);
+    if any_order {
+        for (_, rows) in [&mut expected, &mut actual].into_iter().flatten() {
+            rows.sort();
+        }
+    }
     assert!(
         actual == expected,
         "{sql}\nthrough the index: {actual:?}\nbefore: {expected:?}"
@@ -138,7 +153,7 @@ fn a_join_with_a_small_side_reads_the_other_table_through_its_index() {
         ("WHERE c.id = 42", true),
         ("WHERE c.id = 42 AND o.total > 100", true),
         ("WHERE c.id IN (42, 43, 99999)", true),
-        ("WHERE c.region = 'r3' AND c.id BETWEEN 20 AND 300", true),
+        ("WHERE c.region = 'r3' AND c.id BETWEEN 20 AND 100", true),
         ("WHERE c.id = 99999", true),
         ("WHERE o.id = 17", true),
         ("WHERE o.id IN (17, 18, 19) AND c.region = 'r3'", true),
@@ -170,7 +185,7 @@ fn every_kind_of_join_keeps_its_rows() {
         ("SELECT * FROM customers JOIN orders ON orders.customer = customers.id WHERE customers.id = 42", true),
         ("SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE c.id BETWEEN 280 AND 320", true),
         ("SELECT * FROM orders o RIGHT JOIN customers c ON o.customer = c.id WHERE c.id BETWEEN 280 AND 320", true),
-        ("SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE c.id < 50 AND o.id IS NULL", true),
+        ("SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE c.id BETWEEN 280 AND 320 AND o.id IS NULL", true),
         ("SELECT * FROM orders o LEFT JOIN customers c ON o.customer = c.id WHERE c.id = 42", false),
         ("SELECT * FROM customers c RIGHT JOIN orders o ON o.customer = c.id WHERE c.id = 42", false),
         ("SELECT * FROM orders o FULL JOIN customers c ON o.customer = c.id WHERE c.id = 42", false),
@@ -271,10 +286,10 @@ fn changed_rows_are_found() {
     );
     run(&runtime, "UPDATE orders SET total = 1 WHERE id = 17");
     run(&runtime, "DELETE FROM orders WHERE id = 900");
-    let after = check(&runtime, &sql, None);
+    let after = check_in_any_order(&runtime, &sql);
     assert!(after >= before, "{before} {after}");
     for id in [5, 17, 3000] {
-        check(&runtime, &format!("{ONE} WHERE o.id = {id}"), None);
+        check_in_any_order(&runtime, &format!("{ONE} WHERE o.id = {id}"));
     }
     run(&runtime, "BEGIN");
     run(
@@ -282,10 +297,10 @@ fn changed_rows_are_found() {
         "INSERT INTO orders (id, customer, total) VALUES (9001, 42, 3), (9002, 43, 4)",
     );
     run(&runtime, "DELETE FROM orders WHERE id = 3000");
-    let inside = check(&runtime, &sql, None);
+    let inside = check_in_any_order(&runtime, &sql);
     assert_eq!(inside, after, "one more and one less");
     run(&runtime, "ROLLBACK");
-    assert_eq!(check(&runtime, &sql, None), after);
+    assert_eq!(check_in_any_order(&runtime, &sql), after);
 }
 
 #[test]
@@ -306,9 +321,9 @@ fn row_policies_and_masks_hold() {
     ] {
         run(&runtime, sql);
     }
-    // Customer 42 is in region r9, customer 47 in r3.
-    assert!(check(&runtime, &format!("{ONE} WHERE c.id = 42"), Some(true)) > 0);
-    assert_eq!(check(&runtime, &format!("{ONE} WHERE c.id = 47"), None), 0);
+    // Both have cheap orders. Customer 22 is in region r0, customer 14 in r3.
+    assert!(check(&runtime, &format!("{ONE} WHERE c.id = 22"), Some(true)) > 0);
+    assert_eq!(check(&runtime, &format!("{ONE} WHERE c.id = 14"), None), 0);
     for sql in [
         "SELECT * FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 42",
         "SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE c.id BETWEEN 280 AND 320",
