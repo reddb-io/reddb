@@ -254,6 +254,13 @@ RedDB v0.1 (Beta) has the following known limitations:
   backup, never only the `.rdb` file: such a copy can open without an error and
   have fewer rows. Online backup works only for a single file without a vault,
   and restores only to the moment of a backup. Official builds have no S3.
+- **`SET TENANT` does not last over a network connection** (measured in
+  v1.62.23). Over HTTP, RedWire and the PostgreSQL port the server answers with
+  success, but the next statement has no tenant: it finds no rows, and an
+  `INSERT` without the tenant column fails. No rows of another tenant are shown.
+  Log in as a [user of the tenant](../security/multi-tenancy.md#users-of-a-tenant),
+  or, on a server without login, write `WITHIN TENANT 'acme'` in front of each
+  statement.
 - A row policy written for one kind of data, such as `ON DOCUMENTS OF c` or
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
