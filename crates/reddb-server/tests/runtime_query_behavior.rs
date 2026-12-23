@@ -5303,6 +5303,61 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
     assert!(result.result.records.is_empty());
 }
 
+/// A parameter or a negative number in the list must not hide the text that is
+/// no value: `NOT IN` would select every other row (B-402).
+#[test]
+fn a_list_with_text_that_is_no_value_changes_no_row() {
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let types = [
+        ("INT", "-3", "7"),
+        ("BIGINT", "-3", "7"),
+        ("FLOAT", "-3", "7.5"),
+        ("DECIMAL", "-3", "7.5"),
+        ("DATE", "'1970-01-10'", "'2025-06-01'"),
+        (
+            "TIMESTAMP",
+            "'1970-01-10 00:00:00'",
+            "'2025-06-01 00:00:00'",
+        ),
+    ];
+    for (number, (kind, first, second)) in types.iter().enumerate() {
+        for index in ["", "BTREE", "HASH"] {
+            let t = format!("list_{number}_{}", index.to_lowercase());
+            run(&format!("CREATE TABLE {t} (id INT, hit INT, c {kind})"));
+            if !index.is_empty() {
+                run(&format!("CREATE INDEX {t}_c ON {t} (c) USING {index}"));
+            }
+            run(&format!(
+                "INSERT INTO {t} (id, hit, c) VALUES (1, 0, {first}), (2, 0, {second})"
+            ));
+            for (condition, params) in [
+                (format!("c NOT IN ($1, {first})"), vec![Value::text("abc")]),
+                (format!("c NOT IN ($1, {first})"), vec![Value::text("")]),
+                ("c NOT IN ($1)".to_string(), vec![Value::text("")]),
+                (format!("c NOT IN ('abc', {first})"), vec![]),
+            ] {
+                for sql in [
+                    format!("DELETE FROM {t} WHERE {condition}"),
+                    format!("UPDATE {t} SET hit = 1 WHERE {condition}"),
+                ] {
+                    let what = format!("{sql} with {params:?}, {kind} {index}");
+                    let error = rt
+                        .execute_query_with_params(&sql, &params)
+                        .expect_err(&what)
+                        .to_string();
+                    assert!(error.contains("cannot be compared with"), "{what}: {error}");
+                    let left = run(&format!("SELECT COUNT(*) AS n FROM {t} WHERE hit = 0"));
+                    assert_eq!(uint_at(&left, 0, "n"), 2, "{what}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn built_in_times_compare_with_dates() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
