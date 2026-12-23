@@ -9,7 +9,7 @@
 //! callers.
 use super::*;
 
-const RUNTIME_INDEX_REGISTRY_COLLECTION: &str = "red.index.registry";
+pub(super) const RUNTIME_INDEX_REGISTRY_COLLECTION: &str = "red.index.registry";
 
 /// Borrow one source row, projecting only indexed fields and document bodies.
 /// Neither callback may re-enter storage: the visitor holds publication locks.

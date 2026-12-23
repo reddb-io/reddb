@@ -924,10 +924,18 @@ impl RedDBRuntime {
             return;
         }
         let xid = self.current_xid().map(OpenXid::for_bookkeeping);
+        // The list of indexes and the delivery state of queues have no index,
+        // and some of their rows change at once, whatever the transaction does.
+        let unindexed = |name: &str| {
+            name == super::impl_queue::QUEUE_META_COLLECTION
+                || name == super::impl_runtime_index_registry::RUNTIME_INDEX_REGISTRY_COLLECTION
+        };
         debug_assert_eq!(
             xid.and_then(|xid| {
                 let manager = self.snapshot_manager();
-                actions.changed_collection(|name| !manager.counts_as_writer_of(xid, name))
+                actions.changed_collection(|name| {
+                    !unindexed(name) && !manager.counts_as_writer_of(xid, name)
+                })
             }),
             None,
             "a transaction changed rows without `write_xid`"
