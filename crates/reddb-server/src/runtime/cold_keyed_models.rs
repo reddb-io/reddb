@@ -415,20 +415,14 @@ fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
         .has_backing());
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        runtime.db().reset_physical_root_row_scans_for_test();
         let drop_result = runtime.execute_query("DROP TABLE dropped_rows");
         let lookup_result = runtime.execute_query("SELECT id FROM dropped_rows LIMIT 1");
-        let root_row_scans = runtime.db().physical_root_row_scans_for_test();
-        let _ = done_tx.send((drop_result, lookup_result, root_row_scans));
+        let _ = done_tx.send((drop_result, lookup_result));
     });
-    let (drop_result, lookup_result, root_row_scans) = done_rx
+    let (drop_result, lookup_result) = done_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("cold DROP and missing-table lookup must complete within ten seconds");
     drop_result.expect("cold drop");
-    assert!(
-        root_row_scans.is_empty(),
-        "dropping one cold table must not fingerprint collection rows: {root_row_scans:?}"
-    );
     let error = lookup_result.expect_err("dropped table must be missing");
     assert!(
         error.to_string().contains("dropped_rows")

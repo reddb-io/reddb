@@ -1173,6 +1173,8 @@ impl RedDB {
         states
     }
 
+    /// A number per collection that differs from the last one if the collection
+    /// changed. Every checkpoint takes it while writers wait, so it reads no rows.
     pub(crate) fn physical_collection_roots(&self) -> BTreeMap<String, u64> {
         let mut roots = BTreeMap::new();
 
@@ -1192,22 +1194,7 @@ impl RedDB {
             fnv1a_hash_value(&mut root, &stats.seal_ops);
             fnv1a_hash_value(&mut root, &stats.consolidation.runs_completed);
 
-            let root = manager.cached_physical_root(root, || {
-                manager.for_each_entity_in_id_order(|entity| {
-                    record_physical_root_row_scan(&name);
-                    fnv1a_hash_value(&mut root, &entity.id.raw());
-                    fnv1a_hash_value(&mut root, &entity.kind);
-                    fnv1a_hash_value(&mut root, &entity.created_at);
-                    fnv1a_hash_value(&mut root, &entity.updated_at);
-                    fnv1a_hash_value(&mut root, &entity.data);
-                    fnv1a_hash_value(&mut root, &entity.sequence_id);
-                    fnv1a_hash_value(&mut root, &entity.embeddings().len());
-                    fnv1a_hash_value(&mut root, &entity.cross_refs().len());
-                    true
-                });
-                root
-            });
-
+            fnv1a_hash_value(&mut root, &manager.content_revision());
             roots.insert(name, root);
         }
 
@@ -1732,115 +1719,57 @@ impl RedDB {
     }
 }
 
-#[cfg(not(test))]
-fn record_physical_root_row_scan(_collection: &str) {}
-
-#[cfg(test)]
-std::thread_local! {
-    static PHYSICAL_ROOT_ROW_SCANS: std::cell::RefCell<std::collections::BTreeMap<String, u64>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-}
-
-#[cfg(test)]
-fn record_physical_root_row_scan(collection: &str) {
-    PHYSICAL_ROOT_ROW_SCANS.with(|scans| {
-        *scans
-            .borrow_mut()
-            .entry(collection.to_string())
-            .or_default() += 1;
-    });
-}
-
-#[cfg(test)]
-impl RedDB {
-    pub(crate) fn reset_physical_root_row_scans_for_test(&self) {
-        PHYSICAL_ROOT_ROW_SCANS.with(|scans| scans.borrow_mut().clear());
-    }
-
-    pub(crate) fn physical_root_row_scans_for_test(
-        &self,
-    ) -> std::collections::BTreeMap<String, u64> {
-        PHYSICAL_ROOT_ROW_SCANS.with(|scans| scans.borrow().clone())
-    }
-}
-
 #[cfg(test)]
 mod artifact_memory_tests {
     use super::*;
 
     #[test]
-    fn physical_roots_hash_borrowed_payloads_without_rendered_copies() {
-        fn legacy_root(db: &RedDB) -> u64 {
-            fn hash<T: Debug>(root: &mut u64, value: &T) {
-                fnv1a_hash_bytes(root, format!("{value:?}").as_bytes());
-            }
-            let manager = db.store().get_collection("root_source").expect("source");
-            let stats = manager.stats();
-            let mut root = fnv1a_seed();
-            hash(&mut root, &"root_source".to_string());
-            hash(&mut root, &stats.total_entities);
-            hash(&mut root, &stats.growing_count);
-            hash(&mut root, &stats.sealed_count);
-            hash(&mut root, &stats.archived_count);
-            hash(&mut root, &stats.total_memory_bytes);
-            hash(&mut root, &stats.seal_ops);
-            hash(&mut root, &stats.consolidation.runs_completed);
-            manager.for_each_entity_in_id_order(|entity| {
-                hash(&mut root, &entity.id.raw());
-                hash(&mut root, &entity.kind);
-                hash(&mut root, &entity.created_at);
-                hash(&mut root, &entity.updated_at);
-                hash(&mut root, &entity.data);
-                hash(&mut root, &entity.sequence_id);
-                hash(&mut root, &entity.embeddings().len());
-                hash(&mut root, &entity.cross_refs().len());
-                true
-            });
-            root
-        }
-
-        let runtime =
-            crate::RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE root_source (payload BLOB, label TEXT, body JSON)")
-            .expect("table");
-        let db = runtime.db();
-        let manager = db.store().get_collection("root_source").expect("source");
-        let mut entity = UnifiedEntity::table_row(
-            EntityId::new(1001),
-            "root_source",
-            1,
-            vec![
-                Value::Blob(vec![255; 2 * 1024 * 1024]),
-                Value::text("escaped\n\t\0\"\\ and Unicode ç🦀"),
-                Value::Json(br#"{"nested":[null,true,17,"kept"]}"#.to_vec()),
-            ],
-        );
-        manager.insert(entity.clone()).expect("source row");
-        let expected = legacy_root(&db);
-        let (roots, measured) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
-            db.physical_collection_roots()
-        });
-        assert_eq!(roots["root_source"], expected, "retain legacy hash bytes");
-        eprintln!(
-            "physical root allocation bytes: {}",
-            measured.allocated_bytes
-        );
-        assert!(
-            measured.allocated_bytes < 64 * 1024,
-            "fingerprinting must not render the borrowed payload: {measured:?}"
-        );
-        assert_eq!(db.physical_collection_roots(), roots, "unchanged cache");
-        let EntityData::Row(row) = &mut entity.data else {
-            unreachable!("fixture is a table row");
+    fn a_collection_root_changes_with_every_change_and_only_then() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let run = |sql: &str| {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
         };
-        row.columns[0] = Value::Blob(vec![254; 2 * 1024 * 1024]);
-        manager
-            .update(entity)
-            .expect("replace payload of equal size");
-        let updated = db.physical_collection_roots();
-        assert_ne!(updated["root_source"], roots["root_source"]);
-        assert_eq!(updated["root_source"], legacy_root(&db));
+        run("CREATE TABLE changed (id INT, n INT)");
+        run("CREATE TABLE other (id INT)");
+        run("INSERT INTO changed (id, n) VALUES (1, 10), (2, 20)");
+        run("INSERT INTO other (id) VALUES (1)");
+        let mut before = runtime.db().physical_collection_roots();
+        assert_eq!(runtime.db().physical_collection_roots(), before);
+        for sql in [
+            "UPDATE changed SET n = 30 WHERE id = 1",
+            "UPDATE changed SET n = 10 WHERE id = 1",
+            "DELETE FROM changed WHERE id = 2",
+            "INSERT INTO changed (id, n) VALUES (2, 20)",
+        ] {
+            run(sql);
+            let after = runtime.db().physical_collection_roots();
+            assert_ne!(after["changed"], before["changed"], "{sql}");
+            assert_eq!(after["other"], before["other"], "{sql}");
+            before = after;
+        }
+        runtime.checkpoint().expect("checkpoint");
+        before = runtime.db().physical_collection_roots();
+        run("DELETE FROM changed WHERE id = 1");
+        let after = runtime.db().physical_collection_roots();
+        assert_ne!(after["changed"], before["changed"], "a row on disk");
+        runtime.graceful_shutdown(false).expect("close");
+        drop(runtime);
+
+        // The same first change after two openings must not look like none.
+        let mut first_changes = Vec::new();
+        for n in [1, 2] {
+            let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("reopen");
+            runtime
+                .execute_query(&format!("UPDATE changed SET n = {n} WHERE id = 2"))
+                .expect("update");
+            first_changes.push(runtime.db().physical_collection_roots()["changed"]);
+            runtime.graceful_shutdown(false).expect("close");
+        }
+        assert_ne!(first_changes[0], first_changes[1]);
     }
 
     #[test]
