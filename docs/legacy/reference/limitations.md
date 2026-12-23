@@ -92,6 +92,16 @@ RedDB v0.1 (Beta) has the following known limitations:
   v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
   `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
   out. To leave them out, add `AND tag IS NOT NULL`.
+- **Don't name a column `c` plus a number, such as `c0` or `c1`** (measured in
+  v1.62.23). A statement can read another column instead: `c1` means the second
+  value of the row, whatever that column is called. After
+  `CREATE TABLE t (mark TEXT, other TEXT, c1 TEXT)`,
+  **`DELETE FROM t WHERE c1 = 'x'` deletes the rows whose `other` is `'x'`.**
+  `UPDATE` misses rows that match, and in a graph or a document collection
+  `UPDATE ... WHERE c1 IS NULL` changes every row. `SELECT ... WHERE`,
+  `COUNT(*)`, `MAX` and `GROUP BY` are wrong in the same way. There is no error.
+  If you already have such a column, write `COALESCE(c1, '') = 'x'` in the
+  condition, and `COALESCE(c1, '') = ''` instead of `c1 IS NULL`.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
