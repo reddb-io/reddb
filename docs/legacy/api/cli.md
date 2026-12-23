@@ -75,7 +75,7 @@ red server [--grpc] [--http] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.
 | `--vault` | | `false` | Enable encrypted auth/secret vault |
 | `--no-auth` | | `false` | Hard-disable auth and vault for local/dev boots |
 | `--bootstrap-preset` | | `simple` | First-boot preset: `simple`, `production`, `regulated`, `cloud` |
-| `--bootstrap-manifest` | | | First-boot manifest JSON path; can supply preset/admin intent with `password_file` secrets |
+| `--bootstrap-manifest` | | | First-boot manifest JSON path; can supply preset/admin intent with `password_file` secrets. Set the certificate file with `REDDB_BOOTSTRAP_CERT_OUT` |
 | `--bootstrap-admin` | | | First admin username for production/cloud bootstrap |
 | `--bootstrap-admin-password-file` | | | File containing first admin password |
 | `--cloud-head-admin` | | | Cloud preset head/platform admin username |

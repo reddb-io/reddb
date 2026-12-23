@@ -31,7 +31,7 @@ red server [flags]
 | `--vault` / `REDDB_VAULT=true` | | Enable encrypted auth/secret vault | `false` |
 | `--no-auth` / `REDDB_NO_AUTH=true` | | Hard-disable auth and vault for local/dev boots | `false` |
 | `--bootstrap-preset` / `REDDB_BOOTSTRAP_PRESET` | | First-boot preset: `simple`, `production`, `regulated`, `cloud` | `simple` |
-| `--bootstrap-manifest` / `REDDB_BOOTSTRAP_MANIFEST` | | First-boot manifest JSON path. Can supply the preset/admin intent with `password_file` secrets from mounted files. | |
+| `--bootstrap-manifest` | | First-boot manifest JSON path. Can supply the preset/admin intent with `password_file` secrets from mounted files. Set the certificate file with `REDDB_BOOTSTRAP_CERT_OUT`. | |
 
 Recommended patterns:
 
