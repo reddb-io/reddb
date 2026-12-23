@@ -34,23 +34,25 @@ FROM ANY ORDER BY rid DESC LIMIT 10
 ### Filter by Item Kind
 
 ```sql
-FROM ANY WHERE kind = $1 LIMIT $2
+FROM ANY WHERE kind = $1 LIMIT 10
 ```
 
 ```sql
-FROM ANY WHERE kind = $1 OR kind = $2 LIMIT $3
+FROM ANY WHERE kind = $1 OR kind = $2 LIMIT 10
 ```
+
+Write the `LIMIT` of a `FROM ANY` query as a number. A parameter isn't accepted there yet.
 
 ### Filter by Collection
 
 ```sql
-FROM ANY WHERE collection = $1 LIMIT $2
+FROM ANY WHERE collection = $1 LIMIT 10
 ```
 
 ### Combined Filters
 
 ```sql
-FROM ANY WHERE kind = $1 AND collection = $2 ORDER BY rid DESC LIMIT $3
+FROM ANY WHERE kind = $1 AND collection = $2 ORDER BY rid DESC LIMIT 10
 ```
 
 ### Implicit ANY from SELECT
@@ -109,7 +111,7 @@ This is the power of universal queries. In a single request, you can retrieve a 
 ```bash
 curl -X POST http://127.0.0.1:5000/query \
   -H 'content-type: application/json' \
-  -d '{"query": "FROM ANY ORDER BY _score DESC LIMIT $1", "params": [20]}'
+  -d '{"query": "FROM ANY ORDER BY _score DESC LIMIT 20"}'
 ```
 
 Response:

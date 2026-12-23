@@ -54,23 +54,23 @@ restart.
 
 ## Sequences
 
-Persistent monotonic counters. Values backed by atomic increments
-on `red.config`.
-
 ```sql
 CREATE SEQUENCE order_id_seq START 1000 INCREMENT 1;
 CREATE SEQUENCE IF NOT EXISTS invoice_seq;
-
--- allocate next value
-INSERT INTO orders (id, ...) VALUES (nextval('order_id_seq'), ...);
-
--- read last-allocated without advancing
-SELECT currval('order_id_seq');
 
 DROP SEQUENCE order_id_seq;
 ```
 
 Defaults when omitted: `START 1`, `INCREMENT 1`.
+
+**Reading numbers from a sequence with `nextval` and `currval` is not available yet.** To number
+rows, use a `SERIAL` column:
+
+```sql
+CREATE TABLE invoices (id SERIAL PRIMARY KEY, customer TEXT);
+INSERT INTO invoices (customer) VALUES ('Ana'), ('Bia') RETURNING id;
+-- 1, 2
+```
 
 ## JSON functions
 
@@ -105,9 +105,8 @@ Paths follow the JSONPath subset documented in the DSL reference:
 
 ### COPY FROM
 
-PG-compatible `COPY` statement. Bulk-insert fast path — parses the
-file in the server process and pushes rows through the batched
-mutation engine.
+Reads a CSV file on the server and inserts its rows in batches. The table must exist, and the
+first line of the file must hold the column names.
 
 ```sql
 COPY users FROM '/imports/users.csv' WITH (
@@ -115,10 +114,9 @@ COPY users FROM '/imports/users.csv' WITH (
   HEADER true
 );
 
-COPY sales FROM '/tmp/q1.psv' WITH (
+COPY sales FROM '/imports/q1.psv' WITH (
   DELIMITER '|',
-  QUOTE '"',
-  HEADER false
+  HEADER true
 );
 ```
 
@@ -127,24 +125,12 @@ tenant can use it. Set `REDDB_COPY_IMPORT_ROOT` to a folder to allow only files
 inside it. We recommend this for every server: without it, `COPY FROM` can read
 any file that the server can read, including files with passwords.
 
-Column order in the file must match the table's column order (or a
-`column_list` parenthesised after the table name):
+The columns are matched by the names in the first line, so their order in the file doesn't
+matter. Values can be in double quotes. Always use `HEADER true`: without the names, the
+values don't go to the columns of your table.
 
-```sql
-COPY users (email, id, created_at) FROM '/imports/out-of-order.csv'
-  WITH (HEADER true);
-```
-
-### CLI alternative
-
-For remote files or scripted pipelines:
-
-```bash
-red import csv \
-  --table  users \
-  --file   /imports/users.csv \
-  --header
-```
+To load a file from another computer, send its rows over HTTP. See
+[Ingest over HTTP](../api/ingest.md).
 
 ## Session functions (quick reference)
 

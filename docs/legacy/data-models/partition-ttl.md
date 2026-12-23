@@ -5,8 +5,9 @@ where the `TTL` deletes nothing.
 
 > [!WARNING]
 > **The `TTL` of a hypertable doesn't delete rows.** All rows stay stored, and
-> `COUNT(*)`, `SUM` and a `SELECT` without a filter still include them. Delete old rows
-> [with `DELETE`](#delete-old-rows-from-a-hypertable).
+> `COUNT(*)`, `SUM` and a `SELECT` without a filter still include them. Use `RETENTION`
+> for a new hypertable, and `DELETE` for an existing one. See
+> [Delete old rows from a hypertable](#delete-old-rows-from-a-hypertable).
 
 ## What deletes old data
 
@@ -18,19 +19,33 @@ where the `TTL` deletes nothing.
 | `ALTER COLLECTION … SET RETENTION` | Streams | Yes, by `created_at` |
 | `CREATE TIMESERIES … RETENTION` | Time series | Yes, counted from the **insertion** of the row |
 | `CREATE METRICS … RETENTION` | Metrics | Only when you call `POST /retention/apply`, by the time of the sample |
+| `CREATE HYPERTABLE … RETENTION` | Hypertables | Yes, counted from the **insertion** of the row |
 | `CREATE HYPERTABLE … TTL` | Hypertables | **No** |
 | `HYPERTABLE_SET_TTL`, `HYPERTABLE_SWEEP_EXPIRED`, `HYPERTABLE_DROP_CHUNKS_BEFORE` | Hypertables | **No** |
 
 `Table(Ledger)` collections refuse a TTL, because deleting a row would break the hash
 chain.
 
+**Never use `RETENTION 0` or a negative value** in `CREATE TIMESERIES` or
+`CREATE HYPERTABLE`: every new row disappears at once, without an error. To keep all rows,
+leave `RETENTION` out.
+
 A deleted row no longer appears in queries. That isn't proof that its values are gone
 from the database files, the write-ahead log or backups.
 
 ## Delete old rows from a hypertable
 
-A hypertable is append-only, so it refuses `DELETE`. Turn that off, delete, and turn it
-on again:
+**For a new hypertable,** set `RETENTION` when you create it:
+
+```sql
+CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' RETENTION 90 d;
+```
+
+It deletes each row 90 days after its insertion, not by its time column. If you import old
+data, it stays for the full period after the import.
+
+**In an existing hypertable,** delete the rows yourself. A hypertable is append-only, so it
+refuses `DELETE`. Turn that off, delete, and turn it on again:
 
 ```sql
 ALTER TABLE access_log SET APPEND_ONLY = false;

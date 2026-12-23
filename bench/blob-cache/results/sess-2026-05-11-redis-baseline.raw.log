@@ -1,14 +1,14 @@
    Compiling tokio-stream v0.1.18
-   Compiling reddb-grpc-proto v1.0.0 (/home/cyber/Work/reddb.io/reddb/crates/reddb-grpc-proto)
-   Compiling reddb-wire v1.0.0 (/home/cyber/Work/reddb.io/reddb/crates/reddb-wire)
+   Compiling reddb-grpc-proto v1.0.0 (crates/reddb-grpc-proto)
+   Compiling reddb-wire v1.0.0 (crates/reddb-wire)
    Compiling blake3 v1.8.5
    Compiling arrayvec v0.7.6
    Compiling constant_time_eq v0.4.2
    Compiling arrayref v0.3.9
    Compiling tonic v0.14.5
    Compiling tonic-prost v0.14.5
-   Compiling reddb-client-connector v1.0.0 (/home/cyber/Work/reddb.io/reddb/crates/reddb-client-connector)
-   Compiling reddb-server v1.0.0 (/home/cyber/Work/reddb.io/reddb/crates/reddb-server)
+   Compiling reddb-client-connector v1.0.0 (crates/reddb-client-connector)
+   Compiling reddb-server v1.0.0 (crates/reddb-server)
 warning: unexpected `cfg` condition value: `ai-ner-network`
    --> crates/reddb-server/src/runtime/ai/ner.rs:406:7
     |
@@ -82,7 +82,7 @@ warning: unexpected `cfg` condition value: `ai-ner-network`
 
 warning: `reddb-server` (lib) generated 7 warnings
     Finished `bench` profile [optimized] target(s) in 4m 52s
-     Running benches/blob_cache_bench.rs (/home/cyber/.cache/cargo-target/release/deps/blob_cache_bench-98d83be2052ab60c)
+     Running benches/blob_cache_bench.rs (/home/user/.cache/cargo-target/release/deps/blob_cache_bench-98d83be2052ab60c)
 Gnuplot not found, using plotters backend
 Benchmarking w1-hot-l1-hit/BlobCache-L1
 Benchmarking w1-hot-l1-hit/BlobCache-L1: Warming up for 3.0000 s
