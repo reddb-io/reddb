@@ -218,7 +218,7 @@ impl std::fmt::Display for EvalError {
                 write!(f, "cast {from:?} -> {to:?} failed: {reason}")
             }
             EvalError::ArithmeticOverflow { op } => {
-                write!(f, "arithmetic overflow in {op:?}")
+                write!(f, "numeric overflow in {op:?}")
             }
             EvalError::DivisionByZero => write!(f, "division by zero"),
             EvalError::InvalidNumericResult { function, reason } => {
@@ -653,18 +653,13 @@ fn arith_mod(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
     match entry.return_type {
         DataType::Integer => match (l, r) {
             (Value::Integer(_), Value::Integer(0)) => Err(EvalError::DivisionByZero),
-            (Value::Integer(a), Value::Integer(b)) => a
-                .checked_rem(b)
-                .map(Value::Integer)
-                .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod }),
+            // The smallest number % -1 is 0.
+            (Value::Integer(a), Value::Integer(b)) => Ok(Value::Integer(a.wrapping_rem(b))),
             _ => unreachable_after_coercion("Mod", DataType::Integer),
         },
         DataType::BigInt => match (l, r) {
             (Value::BigInt(_), Value::BigInt(0)) => Err(EvalError::DivisionByZero),
-            (Value::BigInt(a), Value::BigInt(b)) => a
-                .checked_rem(b)
-                .map(Value::BigInt)
-                .ok_or(EvalError::ArithmeticOverflow { op: BinOp::Mod }),
+            (Value::BigInt(a), Value::BigInt(b)) => Ok(Value::BigInt(a.wrapping_rem(b))),
             _ => unreachable_after_coercion("Mod", DataType::BigInt),
         },
         other => Err(EvalError::OperatorMismatch {
@@ -838,6 +833,15 @@ fn eval_cast(
         if let Some(text) = reddb_types::coerce::sql_timestamp_text(&v) {
             return Ok(Value::text(text));
         }
+    }
+    if let (Value::Float(_), DataType::Integer | DataType::BigInt) = (&v, target) {
+        return super::runtime::expression::runtime_cast(&v, target).map_err(|_| {
+            EvalError::CastFailed {
+                from: src,
+                to: target,
+                reason: "numeric overflow".to_string(),
+            }
+        });
     }
     coerce_via_catalog(&v, src, target, None).map_err(|reason| EvalError::CastFailed {
         from: src,
