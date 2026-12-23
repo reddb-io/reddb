@@ -112,6 +112,14 @@ impl RedDBRuntime {
                 value,
                 ..
             } if is_red_config_collection(collection) => {
+                // The parser keeps the single quotes of `'app.color'`, so that
+                // key would be a new one that no setting reads.
+                if key.contains('\'') {
+                    let name = key.trim_matches('\'');
+                    return Err(RedDBError::Query(format!(
+                        "invalid config key {key}: write it without single quotes, for example `SET CONFIG {name} = ...`"
+                    )));
+                }
                 self.authorize_keyed_red_config_write(key)?;
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
                 Some(key.as_str())
