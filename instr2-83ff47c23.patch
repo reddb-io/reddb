@@ -1,0 +1,52 @@
+diff --git a/crates/reddb-server/src/storage/unified/store/mvcc_reclaim.rs b/crates/reddb-server/src/storage/unified/store/mvcc_reclaim.rs
+index 464826b54..3e52940f9 100644
+--- a/crates/reddb-server/src/storage/unified/store/mvcc_reclaim.rs
++++ b/crates/reddb-server/src/storage/unified/store/mvcc_reclaim.rs
+@@ -401,6 +401,7 @@ impl UnifiedStore {
+                 }
+                 std::thread::yield_now();
+             }
++            let b516_asked = std::time::Instant::now();
+             let Some(publication) = (if slice_index == 0 {
+                 self.maintenance_fence()
+             } else {
+@@ -425,8 +426,10 @@ impl UnifiedStore {
+                 publication.unlock_fair();
+                 break;
+             }
++            let b516_t = std::time::Instant::now();
+             let allowance =
+                 self.maintenance_allowance_up_to(&cursor.collection, RECLAIM_DELETE_BATCH_MAX);
++            let b516_count = b516_t.elapsed().as_micros();
+             if allowance == 0 {
+                 // The pass ends here: the caller moves on to the next collection
+                 // and comes back to this one after the checkpoint.
+@@ -609,6 +612,8 @@ impl UnifiedStore {
+                 }
+             } // Release primary and visibility generation pins before publication.
+ 
++            let b516_scan = slice_started.elapsed().as_micros();
++            let b516_rows = reclaim.len();
+             if !reclaim.is_empty() {
+                 reclaim.sort_unstable();
+                 reclaim.dedup();
+@@ -627,7 +632,19 @@ impl UnifiedStore {
+             // Fair handoff: if any foreground writer is parked on
+             // `vault_publication_lock`, hand ownership directly to it instead
+             // of allowing the next slice's `try_lock` to barge ahead.
++            let b516_held = slice_started.elapsed().as_micros();
+             publication.unlock_fair();
++            eprintln!(
++                "B516 {} {} {} {} {} {}",
++                std::time::SystemTime::now()
++                    .duration_since(std::time::UNIX_EPOCH)
++                    .map_or(0, |at| at.as_micros()),
++                slice_started.duration_since(b516_asked).as_micros(),
++                b516_scan,
++                b516_held,
++                b516_rows,
++                b516_count
++            );
+             #[cfg(test)]
+             slice_test_hooks::run_between_slices(slice_index);
+         }
