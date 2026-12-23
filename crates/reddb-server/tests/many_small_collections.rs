@@ -11,19 +11,20 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const CHILD_PATH: &str = "REDDB_TEST_MANY_SMALL_COLLECTIONS";
-/// The page lists the descriptors of fewer than 140 of them.
-const VECTOR_COLLECTIONS: usize = 150;
+/// The page lists the descriptors of fewer than 40 of them: their names are long,
+/// so that few are enough.
+const VECTOR_COLLECTIONS: usize = 45;
 
 /// The numbers have no leading zeros, so a new name moves the end of the page to
 /// another part of a descriptor. A cut inside a name made the list unreadable.
 fn vectors(number: usize) -> String {
-    format!("vectors_{number}_{}", "x".repeat(28))
+    format!("vectors_{number}_{}", "x".repeat(180))
 }
 
 /// Here the page always ends inside the numbers of the same descriptor. The list
 /// was cut as well, but nothing reported it.
 fn vectors_of_one_length(number: usize) -> String {
-    format!("vectors_{number:03}_{}", "x".repeat(16))
+    format!("vectors_{number:03}_{}", "x".repeat(187))
 }
 
 fn open(path: &Path) -> RedDBRuntime {
