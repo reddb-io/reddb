@@ -139,7 +139,7 @@ fn a_restore_keeps_a_vector_of_another_length() {
     };
     row.value_exprs = Vec::new();
     row.values = vec![vec![Value::Integer(1), Value::text("old"), old.clone()]];
-    db.import_dump_row(row).expect("restored as it was");
+    db.import_dump_row(row, false).expect("restored as it was");
     db.execute_query("UPDATE kb SET note = 'new' WHERE id = 1")
         .expect("another column");
     let rows = db.execute_query("SELECT note, e FROM kb").expect("rows");
