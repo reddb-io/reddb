@@ -391,6 +391,12 @@ For any setting, RedDB checks in order:
 2. **`red.config` Config collection** (e.g., `ai.inference.provider`)
 3. **Hardcoded default**
 
+**When the server starts, a setting stored in the database wins over the config file**
+(`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file only fills in settings
+that are not stored yet. Use `SET CONFIG` to change a stored one. There is one exception: if
+you change a `logging.*` setting in the file while the server runs, the new value replaces the
+stored one.
+
 ### AI & LLM (`ai.*` inside `red.config`)
 
 The AI namespace splits **inference** (generation, ASK) from **embeddings**

@@ -123,7 +123,7 @@ CREATE QUEUE tasks WORK
 -- FANOUT mode
 CREATE QUEUE notifications FANOUT
 
--- Bounded queue (stops accepting when full)
+-- Bounded queue (stops accepting when full, see "Size limit")
 CREATE QUEUE tasks MAX_SIZE 10000
 
 -- With message TTL (messages expire after 24 h)
@@ -323,6 +323,13 @@ write to the audit log. Significant overrides (≥ 60 s, or any
 override that lands on a DLQ promotion or drop) emit a
 `queue/nack/override` audit event so operators see decisions that
 re-shape operational risk.
+
+### Size limit
+
+`MAX_SIZE` is exact while one connection writes. A write doesn't count messages that other
+connections are still writing, so with several writers the queue can hold more. Usually that
+is one message more for each other writer. But it is a whole batch, or all messages of an
+open transaction, if that is what the other writer adds.
 
 ### Deliveries after a restart
 
