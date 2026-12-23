@@ -275,6 +275,15 @@ fn aggregates() {
         assert_eq!(values(&null_rows, name), vec![Value::Null]);
     }
     assert_eq!(values(&null_rows, "COUNT"), integers(&[0]));
+    // Above the i64 range, like the aggregate `SUM` (B-744).
+    let mut large = vec![
+        row("a", 1, Value::Integer(i64::MAX)),
+        row("a", 2, Value::UnsignedInteger(u64::MAX)),
+        row("a", 3, Value::Integer(-1)),
+    ];
+    run(&Host::default(), &mut large, &projections).expect("large sums");
+    let sum = (i64::MAX as i128 + u64::MAX as i128 - 1) as f64;
+    assert_eq!(values(&large, "whole"), vec![Value::Float(sum); 3]);
 }
 fn wide_offsets() {
     let host = Host::default();

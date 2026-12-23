@@ -1448,6 +1448,14 @@ impl Value {
 /// of them.
 pub const DECIMAL_SCALE: u8 = 4;
 
+/// `value` without its fraction, or `None` when an `i64` can't hold it.
+/// `value as i64` gives the nearest `i64` then, which is a wrong number.
+pub fn f64_to_i64(value: f64) -> Option<i64> {
+    crate::utils::json::I64_RANGE
+        .contains(&value)
+        .then_some(value as i64)
+}
+
 /// Convert a [`Value::Decimal`] payload to its true numeric value.
 ///
 /// The single authority for that conversion. It used to be open-coded at nine
