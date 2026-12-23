@@ -4317,6 +4317,20 @@ impl SegmentManager {
         );
     }
 
+    /// Visit every resident entity of the segments that may hold a graph
+    /// record, whatever its visibility. A collection without any costs one
+    /// check per segment.
+    pub(super) fn for_each_entity_near_graph(&self, callback: impl FnMut(&UnifiedEntity) -> bool) {
+        self.for_each_entity_in_segments(
+            |segment| {
+                segment.may_contain_graph_kind(GraphEntityKind::Node)
+                    || segment.may_contain_graph_kind(GraphEntityKind::Edge)
+            },
+            || true,
+            callback,
+        );
+    }
+
     /// Visit every entity visible under an explicit MVCC snapshot.
     ///
     /// Returning `false` from `callback` stops the scan early. Hidden entities
