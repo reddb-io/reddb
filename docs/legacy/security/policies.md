@@ -40,13 +40,13 @@ REDDB_USERNAME=admin REDDB_PASSWORD=changeme \
   --http-bind 127.0.0.1:5000 --bootstrap-cert-out ./policy-demo-certificate
 ```
 
-Keep the file `policy-demo-certificate`. The preset uses a vault, and the vault
-can't be opened without this certificate.
+Keep the file `policy-demo-certificate` private, and don't lose it. The preset uses
+a vault, and the vault can't be opened without this certificate.
 
 > [!WARNING]
-> Don't create the first policy before the admin has one. The first policy ends
-> the rights that users have from their role, and this locks the admin out. An
-> admin has no policy if you created it with `POST /auth/bootstrap`, or with
+> Don't create the first access policy before the admin has one. The first access
+> policy ends the rights that users have from their role, and this locks the admin
+> out. An admin has no policy if you created it with `POST /auth/bootstrap`, or with
 > `REDDB_USERNAME` and `REDDB_PASSWORD` but without the preset `production`.
 > We saw this in v1.62.23.
 
