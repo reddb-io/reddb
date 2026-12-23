@@ -966,6 +966,9 @@ fn commit_statement_kind(
     if super::statement_frame::statement_is_write(inner) {
         return Ok((true, false));
     }
+    if super::statement_frame::statement_is_vector_search(inner) {
+        return Ok((false, false));
+    }
     let parsed = if prepared.is_some() {
         None
     } else {
@@ -1551,6 +1554,64 @@ mod fast_classify_tests {
                 slow_commit_statement_kind(sql).expect("slow oracle"),
                 "fallback oracle mismatch for: {sql}"
             );
+        }
+    }
+
+    #[test]
+    fn a_vector_search_is_known_by_its_first_words() {
+        let same_as_the_full_parser = [
+            ("VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT 3", true),
+            (
+                "-- COMMIT
+ vector /* a */ search v similar to [1, 2] where a = 'COMMIT'",
+                true,
+            ),
+            (
+                "WITHIN TENANT 'acme' VECTOR SEARCH v SIMILAR TO [1, 2]",
+                true,
+            ),
+            (
+                "VECTOR SEARCH v SIMILAR TO [1, 2] WHERE a = 'x;y' LIMIT 3",
+                false,
+            ),
+            ("VECTOR SEARCH v SIMILAR TO [1, 2];", false),
+            (
+                "VECTOR SEARCH v SIMILAR TO [1, 2]; DELETE FROM t WHERE id = 1",
+                false,
+            ),
+            ("VECTOR SEARCH v SIMILAR TO [1, 2]; COMMIT", false),
+            ("VECTORS", false),
+            ("VECTOR", false),
+            ("CREATE VECTOR v DIM 2", false),
+            ("EXPLAIN VECTOR SEARCH v SIMILAR TO [1, 2]", false),
+        ];
+        for (sql, short) in same_as_the_full_parser {
+            let inner = sql.trim_start_matches("WITHIN TENANT 'acme'");
+            assert_eq!(
+                super::super::statement_frame::statement_is_vector_search(inner),
+                short,
+                "{sql}"
+            );
+            assert_eq!(
+                commit_statement_kind(sql, None, 0).expect("short way"),
+                slow_commit_statement_kind(sql).expect("full way"),
+                "{sql}"
+            );
+        }
+        // A wrong text is refused before anything happens, whatever its kind.
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE VECTOR v DIM 2 METRIC cosine")
+            .expect("collection");
+        for sql in [
+            "VECTOR SEARCH v SIMILAR TO [1, 2] LIMIT",
+            "VECTOR SEARCH v SIMILAR TO [1, 2] DELETE FROM v",
+            "VECTOR SEARCH",
+        ] {
+            let kind = commit_statement_kind(sql, None, 0).expect("kind");
+            assert_eq!(kind, (false, false), "{sql}");
+            let error = runtime.execute_query(sql).expect_err(sql).to_string();
+            assert!(error.contains("Parse error"), "{sql}: {error}");
         }
     }
 
