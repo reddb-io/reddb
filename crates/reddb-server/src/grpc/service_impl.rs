@@ -334,7 +334,6 @@ fn ask_stream_events_from_runtime_result(
 
 const WAL_STREAM_VERSION: u32 = 1;
 const DEFAULT_WAL_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
-const WAL_STREAM_ENVELOPE_RESERVE: usize = 64 * 1024;
 
 struct PreparedWalPull {
     primary: Arc<crate::replication::primary::PrimaryReplication>,
@@ -565,10 +564,13 @@ fn grpc_wal_record_encoded_len(lsn: u64, payload_len: usize) -> usize {
     lsn_len + data_len
 }
 
+/// Take the records that fit in `max_chunk_bytes`. A record is never split, so
+/// one that needs more is sent alone, up to `max_message_bytes`.
 fn take_wal_stream_chunk(
     metadata: &GrpcWalStreamChunk,
     records: &mut std::collections::VecDeque<(u64, bytes::Bytes)>,
     max_chunk_bytes: usize,
+    max_message_bytes: usize,
 ) -> Result<GrpcWalStreamChunk, Status> {
     let mut chunk = metadata.clone();
     let mut chunk_encoded_len = chunk.encoded_len();
@@ -580,12 +582,14 @@ fn take_wal_stream_chunk(
             .saturating_add(prost::length_delimiter_len(record_len))
             .saturating_add(record_len);
         if next_encoded_len > max_chunk_bytes {
-            if chunk.records.is_empty() {
+            if !chunk.records.is_empty() {
+                break;
+            }
+            if next_encoded_len > max_message_bytes {
                 return Err(Status::resource_exhausted(format!(
-                    "logical record at LSN {lsn} exceeds WAL stream chunk limit"
+                    "logical record at LSN {lsn} needs {next_encoded_len} bytes, but one gRPC message can hold {max_message_bytes}; raise REDDB_GRPC_MAX_MESSAGE_BYTES on the primary and its replicas"
                 )));
             }
-            break;
         }
         let (lsn, data) = records.pop_front().expect("checked front");
         chunk.records.push(grpc_wal_record(lsn, data));
@@ -656,8 +660,7 @@ async fn start_wal_stream_sender(
     if request.max_count == 0 {
         return Err(Status::invalid_argument("max_count must be positive"));
     }
-    let server_budget =
-        crate::transport::grpc_max_message_bytes().saturating_sub(WAL_STREAM_ENVELOPE_RESERVE);
+    let server_budget = crate::transport::grpc_wal_stream_budget();
     let requested_chunk_bytes = usize::try_from(request.max_chunk_bytes)
         .map_err(|_| Status::invalid_argument("max_chunk_bytes is too large"))?;
     let max_chunk_bytes = if requested_chunk_bytes == 0 {
@@ -732,7 +735,12 @@ async fn start_wal_stream_sender(
         .await?
     };
     let mut pending = std::collections::VecDeque::from(first_records);
-    let first_chunk = take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes)?;
+    let first_chunk = take_wal_stream_chunk(
+        &metadata_probe,
+        &mut pending,
+        max_chunk_bytes,
+        server_budget,
+    )?;
     let runtime = grpc.runtime.clone();
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
@@ -878,8 +886,12 @@ async fn start_wal_stream_sender(
                         .or_else(|| primary.wal_buffer.oldest_lsn());
                 }
             }
-            next_chunk = match take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes)
-            {
+            next_chunk = match take_wal_stream_chunk(
+                &metadata_probe,
+                &mut pending,
+                max_chunk_bytes,
+                server_budget,
+            ) {
                 Ok(chunk) => chunk,
                 Err(error) => {
                     let _ = tx.send(Err(error)).await;
@@ -5061,18 +5073,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn binary_wal_stream_rejects_a_record_larger_than_the_chunk_budget() {
-        let service = grpc_primary_with_wal(&[(1, vec![0x55; 2048])]);
+    async fn binary_wal_stream_sends_a_record_larger_than_the_chunk_budget_alone() {
+        let expected = vec![
+            (1, vec![0x11; 64]),
+            (2, vec![0x55; 2048]),
+            (3, vec![0x33; 64]),
+        ];
+        let service = grpc_primary_with_wal(&expected);
+
+        let mut stream =
+            RedDb::stream_wal_records(&service, Request::new(wal_stream_request(1024)))
+                .await
+                .expect("open stream")
+                .into_inner();
+        let mut chunks = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let records = chunk.expect("chunk").records;
+            chunks.push(
+                records
+                    .into_iter()
+                    .map(|record| (record.lsn, record.data.to_vec()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        assert_eq!(chunks.len(), 3, "the large record needs its own message");
+        assert_eq!(chunks.concat(), expected);
+    }
+
+    #[tokio::test]
+    async fn binary_wal_stream_rejects_a_record_larger_than_a_grpc_message() {
+        let oversized = crate::transport::grpc_wal_stream_budget() + 1;
+        let service = grpc_primary_with_wal(&[(1, vec![0x55; oversized])]);
 
         let error =
             match RedDb::stream_wal_records(&service, Request::new(wal_stream_request(1024))).await
             {
-                Ok(_) => panic!("oversized record must fail without splitting"),
+                Ok(_) => panic!("a record above the gRPC limit cannot be sent"),
                 Err(error) => error,
             };
 
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
         assert!(error.message().contains("logical record at LSN 1"));
+        assert!(error.message().contains("REDDB_GRPC_MAX_MESSAGE_BYTES"));
     }
 
     #[tokio::test]
@@ -5206,21 +5249,21 @@ mod tests {
 
         // Exact cap for 2 records splits 4 records cleanly into 2 chunks of 2.
         let mut two_probe: std::collections::VecDeque<_> = batch[..2].iter().cloned().collect();
-        let two_chunk =
-            take_wal_stream_chunk(&metadata, &mut two_probe, usize::MAX).expect("two-record probe");
+        let two_chunk = take_wal_stream_chunk(&metadata, &mut two_probe, usize::MAX, usize::MAX)
+            .expect("two-record probe");
         let two_cap = two_chunk.encoded_len();
 
         let mut replica_wire_outputs = Vec::new();
         for _replica in 0..4 {
             let mut pending: std::collections::VecDeque<_> = batch.iter().cloned().collect();
-            let first = take_wal_stream_chunk(&metadata, &mut pending, two_cap)
+            let first = take_wal_stream_chunk(&metadata, &mut pending, two_cap, two_cap)
                 .expect("first partial chunk");
             assert_eq!(first.records.len(), 2);
             assert_eq!(first.records[0].data.as_ptr(), ptrs[0]);
             assert_eq!(first.records[1].data.as_ptr(), ptrs[1]);
             assert_eq!(pending.len(), 2);
 
-            let second = take_wal_stream_chunk(&metadata, &mut pending, two_cap)
+            let second = take_wal_stream_chunk(&metadata, &mut pending, two_cap, two_cap)
                 .expect("second partial chunk");
             assert_eq!(second.records.len(), 2);
             assert_eq!(second.records[0].data.as_ptr(), ptrs[2]);
@@ -5233,15 +5276,21 @@ mod tests {
             assert_eq!(pair, &replica_wire_outputs[0]);
         }
 
-        // Indivisible oversize record returns ResourceExhausted without dropping it.
+        // An indivisible record above the chunk size is sent alone. Above the
+        // message size it returns ResourceExhausted without being dropped.
+        let small = metadata.encoded_len() + 4;
         let mut oversize_pending: std::collections::VecDeque<_> =
-            batch[..1].iter().cloned().collect();
-        let err =
-            take_wal_stream_chunk(&metadata, &mut oversize_pending, metadata.encoded_len() + 4)
-                .expect_err("oversize single record must fail with resource_exhausted");
+            batch[..2].iter().cloned().collect();
+        let err = take_wal_stream_chunk(&metadata, &mut oversize_pending, small, small)
+            .expect_err("a record above the message size must fail with resource_exhausted");
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
-        assert_eq!(oversize_pending.len(), 1);
+        assert_eq!(oversize_pending.len(), 2);
         assert_eq!(oversize_pending[0].0, 1);
+        let alone = take_wal_stream_chunk(&metadata, &mut oversize_pending, small, usize::MAX)
+            .expect("a record above the chunk size is sent alone");
+        assert_eq!(alone.records.len(), 1);
+        assert_eq!(alone.records[0].data.as_ptr(), ptrs[0]);
+        assert_eq!(oversize_pending.len(), 1);
     }
 
     #[tokio::test]

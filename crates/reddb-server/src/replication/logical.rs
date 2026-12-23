@@ -2088,7 +2088,7 @@ impl LogicalChangeApplier {
             .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
         if encoded.is_empty()
             || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > 16 * 1024 * 1024
+            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
         {
             return Err(RedDBError::InvalidOperation(
                 "invalid replication transaction size".into(),
@@ -2145,7 +2145,7 @@ impl LogicalChangeApplier {
             .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
         if encoded.is_empty()
             || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > 16 * 1024 * 1024
+            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
         {
             return Err(RedDBError::InvalidOperation(
                 "invalid replication transaction size".into(),
@@ -2272,6 +2272,12 @@ pub(crate) fn range_position_hash(record: &ChangeRecord) -> [u8; 32] {
     let bytes =
         reddb_wire::replication::encode_change_record_fragments(std::slice::from_ref(record));
     *blake3::hash(&bytes).as_bytes()
+}
+
+/// A replacement of one large row travels as a transaction, so a transaction
+/// may be as large as the message that brought it.
+fn max_transaction_bytes() -> usize {
+    crate::transport::grpc_max_message_bytes().max(16 * 1024 * 1024)
 }
 
 fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
@@ -2405,6 +2411,36 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn a_large_row_can_be_replaced_in_one_transaction() {
+        let replica =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
+        let applier = LogicalChangeApplier::new(0);
+        let large = vec![7; 17 * 1024 * 1024];
+        let replace = |lsn: u64| {
+            let mut deletion = record(lsn, b"");
+            deletion.operation = ChangeOperation::Delete;
+            deletion.entity_id = lsn - 1;
+            deletion.entity_bytes = None;
+            ChangeRecord::for_transaction(lsn, 1, vec![deletion, record(lsn, &large)])
+        };
+        let db = replica.db();
+        applier
+            .apply(db.as_ref(), &record(1, b"small"), ApplyMode::Replica)
+            .expect("row");
+        applier
+            .apply(db.as_ref(), &replace(2), ApplyMode::Replica)
+            .expect("replacement alone");
+        applier
+            .apply_replica_batch(db.as_ref(), &[replace(3), record(4, b"small")], None)
+            .expect("replacement in a batch");
+        let rows = db.store().get_collection("users").expect("rows");
+        let live = rows.query_all(|row| row.xmax == 0);
+        let mut ids: Vec<_> = live.iter().map(|row| row.id.raw()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [3, 4]);
     }
 
     #[test]

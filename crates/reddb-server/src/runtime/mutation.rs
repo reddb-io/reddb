@@ -28,6 +28,15 @@ use crate::storage::unified::{
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 
+/// An item too large to replicate is the client's to fix. Any other failure to
+/// store it is internal.
+pub(crate) fn entity_write_error(error: crate::storage::StoreError) -> RedDBError {
+    match error {
+        crate::storage::StoreError::TooLargeToReplicate { .. } => error.into(),
+        other => RedDBError::Internal(format!("{other:?}")),
+    }
+}
+
 /// One row queued for insertion, already schema-normalised and
 /// validated by the application layer.
 pub(crate) struct MutationRow {
@@ -619,7 +628,7 @@ impl<'rt> MutationEngine<'rt> {
                     let (id, row_action, entity_bytes) = self
                         .store
                         .insert_auto_staged(&collection, entity)
-                        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                        .map_err(entity_write_error)?;
                     match self.runtime.enqueue_autocommit_primary_outbox_with_actions(
                         &collection,
                         id,
@@ -643,7 +652,7 @@ impl<'rt> MutationEngine<'rt> {
                     let (id, deferred_wal) = self
                         .store
                         .insert_auto_enqueued(&collection, entity)
-                        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                        .map_err(entity_write_error)?;
                     (id, deferred_wal, None)
                 };
             if !hypertable_timestamps.is_empty() {
@@ -791,7 +800,7 @@ impl<'rt> MutationEngine<'rt> {
         let ids = self
             .store
             .bulk_insert(&collection, entities)
-            .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            .map_err(entity_write_error)?;
         if ids.len() != n {
             return Err(RedDBError::Internal(format!(
                 "bulk_insert returned {} ids for {} rows",
@@ -1085,7 +1094,7 @@ impl<'rt> MutationEngine<'rt> {
                 let (id, row_action, entity_bytes) = self
                     .store
                     .insert_auto_staged(&collection, entity)
-                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                    .map_err(entity_write_error)?;
                 match self.runtime.enqueue_autocommit_primary_outbox_with_actions(
                     &collection,
                     id,
@@ -1109,7 +1118,7 @@ impl<'rt> MutationEngine<'rt> {
                 let (id, pending) = self
                     .store
                     .insert_auto_enqueued(&collection, entity)
-                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                    .map_err(entity_write_error)?;
                 (id, pending, None)
             }
         } else if can_defer_keyed_wal {
@@ -1121,7 +1130,7 @@ impl<'rt> MutationEngine<'rt> {
                 let staged = self
                     .store
                     .write_keyed_row_staged(&collection, entity, metadata, previous)
-                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                    .map_err(entity_write_error)?;
                 let id = staged.id;
                 let rollback_before = staged.rollback_before;
                 match self
@@ -1152,7 +1161,7 @@ impl<'rt> MutationEngine<'rt> {
                 let staged = self
                     .store
                     .write_keyed_row_staged(&collection, entity, metadata, previous)
-                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                    .map_err(entity_write_error)?;
                 let id = staged.id;
                 let rollback_before = staged.rollback_before;
                 let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
@@ -1181,13 +1190,13 @@ impl<'rt> MutationEngine<'rt> {
             let id = self
                 .store
                 .write_keyed_row(&collection, entity, metadata, previous)
-                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                .map_err(entity_write_error)?;
             (id, None, None)
         } else {
             let id = self
                 .store
                 .insert_auto(&collection, entity)
-                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                .map_err(entity_write_error)?;
             (id, None, None)
         };
 
@@ -1542,7 +1551,7 @@ impl<'rt> MutationEngine<'rt> {
         let ids = self
             .store
             .bulk_insert(&collection, entities)
-            .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            .map_err(entity_write_error)?;
 
         if ids.len() != n {
             return Err(RedDBError::Internal(format!(

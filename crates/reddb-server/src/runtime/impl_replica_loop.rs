@@ -3794,6 +3794,13 @@ impl RedDBRuntime {
                     bidi_stream_supported = None;
                     needs_reconnect = true;
                     pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
+                    tracing::warn!(
+                        target: "reddb::replication::replica",
+                        endpoint = %endpoint,
+                        since_lsn,
+                        error = %error,
+                        "primary WAL stream request failed"
+                    );
                     persist_health(
                         "connecting",
                         &format!("primary WAL stream request failed: {error}"),

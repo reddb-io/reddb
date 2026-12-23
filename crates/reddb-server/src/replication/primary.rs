@@ -1481,6 +1481,7 @@ impl PrimaryReplication {
             super::metadata::retire_legacy(path)?;
         }
         primary.pg_slots = parking_lot::Mutex::new(pg_slots::PgSlots::load(&store)?);
+        store.set_replicated_entity_limit(crate::transport::max_replicated_entity_bytes());
         primary.metadata_store = Some(store);
         Ok(primary)
     }
@@ -2154,6 +2155,9 @@ impl PrimaryReplication {
             }
         }
         self.flush_dirty_slots();
+        if let Some(store) = &self.metadata_store {
+            store.set_replicated_entity_limit(0);
+        }
         if let Ok(mut cache) = self.wal_append_cache.lock() {
             cache.clear();
         }

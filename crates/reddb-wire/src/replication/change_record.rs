@@ -155,12 +155,13 @@ impl ChangeRecord {
 
     /// Older peers reject the new operation before applying any member.
     pub fn for_transaction(lsn: u64, timestamp: u64, records: Vec<ChangeRecord>) -> Self {
-        let mut record = Self::for_refresh(
-            lsn,
-            timestamp,
-            "",
-            records.iter().map(Self::encode).collect(),
-        );
+        // JSON doubles the size of an entity, so large ones use the compact form.
+        let encode = |record: &Self| match &record.entity_bytes {
+            Some(bytes) if bytes.len() > 1024 * 1024 => record.encode_compact(),
+            _ => record.encode(),
+        };
+        let members = records.iter().map(encode).collect();
+        let mut record = Self::for_refresh(lsn, timestamp, "", members);
         record.operation = ChangeOperation::Transaction;
         record.entity_kind = "transaction".into();
         record
@@ -918,6 +919,20 @@ mod tests {
         assert_eq!(decoded.entity_id, record.entity_id);
         assert_eq!(decoded.entity_bytes, record.entity_bytes);
         assert_eq!(decoded.metadata, record.metadata);
+    }
+
+    #[test]
+    fn a_large_transaction_member_does_not_double_in_size() {
+        let mut member = ChangeRecord::for_refresh(7, 1234, "files", Vec::new());
+        member.operation = ChangeOperation::Insert;
+        member.refresh_records = None;
+        member.entity_bytes = Some(vec![7; 2 * 1024 * 1024]);
+        let transaction = ChangeRecord::for_transaction(7, 1234, vec![member.clone()]);
+        let members = transaction.refresh_records.expect("members");
+        assert!(members[0].len() < 2 * 1024 * 1024 + 1024);
+        let decoded = ChangeRecord::decode(&members[0]).expect("decode");
+        assert_eq!(decoded.entity_bytes, member.entity_bytes);
+        assert_eq!(decoded.collection, member.collection);
     }
 
     #[test]
