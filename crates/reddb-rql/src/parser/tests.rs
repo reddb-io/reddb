@@ -1489,6 +1489,96 @@ fn test_parse_select_led_multiple_table_joins() {
 }
 
 #[test]
+fn test_parse_inner_join_on_keeps_every_condition() {
+    let join = |on: &str| {
+        let sql = format!("SELECT u.id FROM users u JOIN orders o ON {on}");
+        match parse(&sql) {
+            Ok(QueryExpr::Join(join)) => join,
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    let key = |on: &str| {
+        let on = join(on).on;
+        match (on.left_field, on.right_field) {
+            (
+                FieldRef::TableColumn { table, column },
+                FieldRef::TableColumn {
+                    table: other,
+                    column: other_column,
+                },
+            ) => format!("{table}.{column}={other}.{other_column}"),
+            other => panic!("unexpected key {other:?}"),
+        }
+    };
+    let total = Some(Filter::Compare {
+        field: FieldRef::column("o", "total"),
+        op: CompareOp::Eq,
+        value: Value::Integer(50),
+    });
+
+    for on in [
+        "u.id = o.user_id AND o.total = 50",
+        "o.total = 50 AND u.id = o.user_id",
+        "(u.id = o.user_id AND o.total = 50)",
+        "(u.id = o.user_id) AND (o.total = 50)",
+    ] {
+        assert_eq!(join(on).join_type, JoinType::Inner, "{on}");
+        assert_eq!(key(on), "u.id=o.user_id", "{on}");
+        assert_eq!(join(on).filter, total, "{on}");
+    }
+    assert_eq!(join("u.id = o.user_id").filter, None);
+
+    // Two columns of one input are a condition, not the join key.
+    let on = "u.id = u.boss AND o.user_id = u.id";
+    assert_eq!(key(on), "o.user_id=u.id");
+    assert_eq!(
+        join(on).filter,
+        Some(Filter::CompareFields {
+            left: FieldRef::column("u", "id"),
+            op: CompareOp::Eq,
+            right: FieldRef::column("u", "boss"),
+        })
+    );
+    // An unqualified column can still be the key.
+    assert_eq!(key("id = user_id AND o.total = 50"), ".id=.user_id");
+
+    // Without a key, the conditions are tested on every combination.
+    for on in [
+        "o.total = 50",
+        "u.id = u.boss",
+        "u.id = o.user_id OR o.total = 50",
+        "1 = 1",
+        "TRUE",
+    ] {
+        assert_eq!(join(on).join_type, JoinType::Cross, "{on}");
+        assert!(join(on).filter.is_some(), "{on}");
+    }
+
+    // WHERE comes after the conditions of ON.
+    let sql = "u.id = o.user_id AND o.total = 50 WHERE u.id = 1";
+    let Some(Filter::And(first, _)) = join(sql).filter else {
+        panic!("expected both conditions");
+    };
+    assert_eq!(Some(*first), total);
+}
+
+#[test]
+fn test_parse_join_on_refuses_a_value_as_join_key() {
+    for sql in [
+        "SELECT u.id FROM users u LEFT JOIN orders o ON o.total = 50",
+        "SELECT u.id FROM users u LEFT JOIN orders o ON 1 = 1",
+        "SELECT u.id FROM users u RIGHT JOIN orders o ON o.state = 'open'",
+        "SELECT u.id FROM users u FULL JOIN orders o ON o.open = true",
+        "SELECT u.id FROM users u FULL JOIN orders o ON NULL = o.total",
+        "SELECT u.id FROM users u LEFT JOIN orders o ON o.total = $1",
+        "FROM hosts h JOIN GRAPH (n:Host) ON 2 = n.id",
+    ] {
+        let error = parse(sql).expect_err(sql).to_string();
+        assert!(error.contains("not a value"), "{sql}: {error}");
+    }
+}
+
+#[test]
 fn test_parse_join_vector_query() {
     let query = parse(
         "FROM docs d JOIN VECTOR SEARCH embeddings SIMILAR TO [0.1, 0.2] LIMIT 5 AS sim ON d.id = sim.entity_id RETURN d.id, sim.score",

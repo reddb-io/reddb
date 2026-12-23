@@ -3966,6 +3966,17 @@ impl RedDBRuntime {
         statement: &'static str,
         expr: &QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
+        if let QueryExpr::Graph(graph) = expr {
+            use reddb_rql::sql_lowering::{effective_graph_filter, filter_to_expr};
+            if effective_graph_filter(graph).is_some_and(|filter| {
+                super::where_subquery::contains_subquery(&filter_to_expr(&filter))
+            }) {
+                return Err(RedDBError::Query(
+                    "MATCH does not support a subquery in WHERE; run it first and pass its values"
+                        .to_string(),
+                ));
+            }
+        }
         // Apply MVCC visibility + RLS gate while materialising the
         // graph: every node entity is screened against the source
         // collection's policy chain (basic and `Nodes`-targeted)

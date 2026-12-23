@@ -75,6 +75,19 @@ RedDB v0.1 (Beta) has the following known limitations:
   after about five minutes; under a lighter load it can take much longer. No known
   setting avoids it. Until the fix, let a service manager start the server again,
   such as systemd with `Restart=always`, or a container restart policy.
+- **A comparison with `NULL` can match every row** (measured in v1.62.23). In
+  standard SQL, `n <> NULL` matches no row. In RedDB it matches every row that has
+  a value in `n`, so **`DELETE FROM t WHERE n <> $1` deletes all of them when `$1`
+  is `NULL`.** The same happens with `NOT (n = $1)` and `NOT (n > $1)`, and in
+  `SELECT`, `UPDATE` and `ON CONFLICT DO UPDATE`. `NOT (n IN (10, $1))` matches
+  every row except those with 10. `n = NULL` and `n NOT IN (10, NULL)` match no
+  row, as they should. `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` follow
+  standard SQL. Check that a value isn't `NULL` before you use it with `<>` or
+  `NOT` in a `DELETE` or `UPDATE`.
+- **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
+  v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
+  `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
+  out. To leave them out, add `AND tag IS NOT NULL`.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
@@ -83,6 +96,13 @@ RedDB v0.1 (Beta) has the following known limitations:
   `INSERT INTO c DOCUMENT ... ON CONFLICT`, some statements fail with
   `serialization conflict` and change nothing. Run a failed statement again.
   With 8 clients writing to one key, about 28% of the statements failed this way.
+- **A condition on the first column that was added to a graph reads it as `NULL`**
+  (measured in v1.62.23). After `ALTER TABLE g ADD COLUMN town TEXT`,
+  `WHERE town = 'Rio'` finds nothing in `SELECT`, `UPDATE` and `DELETE`.
+  **`UPDATE g NODES SET ... WHERE town IS NULL` and `WHERE NOT (town = 'Rio')`
+  change every node.** There is no error. `MATCH`, `COUNT(*)` and columns added
+  later are right. Until the fix, write `COALESCE(town, '') = 'Rio'`, and
+  `COALESCE(town, '') = ''` instead of `town IS NULL`.
 - A unique index on a graph does not reject a second node with the same value.
   `INSERT INTO g NODE ... ON CONFLICT` adds another node instead of using the
   existing one.
