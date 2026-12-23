@@ -236,6 +236,225 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     task_b.abort();
 }
 
+fn run(runtime: &RedDBRuntime, sql: &str) -> reddb_server::RuntimeQueryResult {
+    runtime
+        .execute_query(sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn texts(result: &reddb_server::RuntimeQueryResult, column: &str) -> Vec<String> {
+    let mut texts: Vec<_> = result
+        .result
+        .records
+        .iter()
+        .filter_map(|record| record.get(column))
+        .filter_map(|value| value.as_text().map(str::to_string))
+        .collect();
+    texts.sort();
+    texts
+}
+
+fn take(runtime: &RedDBRuntime, queue: &str, count: usize) -> Vec<String> {
+    let sql = format!("QUEUE READ {queue} GROUP g CONSUMER c COUNT {count}");
+    texts(&run(runtime, &sql), "message_id")
+}
+
+fn in_transaction(runtime: &RedDBRuntime, statements: impl FnOnce()) {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    set_current_connection_id(9500);
+    run(runtime, "BEGIN");
+    statements();
+    run(runtime, "COMMIT");
+    clear_current_connection_id();
+}
+
+type QueueStep = fn(&RedDBRuntime, &str);
+
+/// Each starts with six messages in the queue and an empty queue `<queue>_to`.
+const QUEUE_STEPS: &[(&str, QueueStep)] = &[
+    ("read", |rt, queue| {
+        take(rt, queue, 2);
+    }),
+    ("ack", |rt, queue| {
+        for id in &take(rt, queue, 3)[..2] {
+            run(rt, &format!("QUEUE ACK {queue} GROUP g '{id}'"));
+        }
+    }),
+    // One wrong id: nothing changes, so nothing may be sent either.
+    ("refused_ack", |rt, queue| {
+        let ids = take(rt, queue, 2);
+        let sql = format!(
+            "QUEUE ACK {queue} BATCH GROUP g ('{}', '999999999')",
+            ids[0]
+        );
+        assert!(rt.execute_query(&sql).is_err(), "{sql}");
+    }),
+    ("claim", |rt, queue| {
+        take(rt, queue, 2);
+        std::thread::sleep(Duration::from_millis(5));
+        run(
+            rt,
+            &format!("QUEUE CLAIM {queue} GROUP g CONSUMER other MIN_IDLE 1"),
+        );
+    }),
+    ("pop", |rt, queue| {
+        run(rt, &format!("QUEUE POP {queue} COUNT 2"));
+    }),
+    ("purge", |rt, queue| {
+        run(rt, &format!("QUEUE PURGE {queue}"));
+    }),
+    ("truncate", |rt, queue| {
+        run(rt, &format!("TRUNCATE QUEUE {queue}"));
+    }),
+    ("move", |rt, queue| {
+        run(
+            rt,
+            &format!("QUEUE MOVE FROM {queue} TO {queue}_to LIMIT 2"),
+        );
+    }),
+    ("move_in_transaction", |rt, queue| {
+        in_transaction(rt, || {
+            run(
+                rt,
+                &format!("QUEUE MOVE FROM {queue} TO {queue}_to LIMIT 2"),
+            );
+        });
+    }),
+    ("push_once", |rt, queue| {
+        run(rt, &format!("QUEUE PUSH {queue} 'msg-6' DEDUP 'key'"));
+    }),
+    ("push_once_in_transaction", |rt, queue| {
+        in_transaction(rt, || {
+            run(rt, &format!("QUEUE PUSH {queue} 'msg-6' DEDUP 'key'"));
+        });
+    }),
+];
+
+/// Every queue command that stores or removes something must reach the replica.
+/// After a takeover no message may be missing, and none may come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_takeover() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let options = |name: &str, replication: ReplicationConfig| {
+        RedDBOptions::persistent(dir.path().join(name))
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile")
+            .with_replication(replication)
+    };
+    let primary = RedDBRuntime::with_options(options("primary.rdb", ReplicationConfig::primary()))
+        .expect("primary");
+    let (port, task) = spawn_grpc(primary.clone());
+    wait_for_port(port).await;
+    let mut follow = ReplicationConfig::replica(format!("http://127.0.0.1:{port}"));
+    follow.poll_interval_ms = 20;
+    let replica_options = options("replica.rdb", follow);
+    let replica = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(replica_options).expect("replica")
+    })
+    .await
+    .expect("join replica boot");
+
+    let mut queues = Vec::new();
+    for (kind, fanout, versioned) in [
+        ("work", "", false),
+        ("versioned_work", "", true),
+        ("fanout", "FANOUT", false),
+        ("versioned_fanout", "FANOUT", true),
+    ] {
+        for (step, apply) in QUEUE_STEPS {
+            let queue = format!("{step}_{kind}");
+            for name in [&queue, &format!("{queue}_to")] {
+                run(
+                    &primary,
+                    &format!("CREATE QUEUE {name} {fanout} LOCK_DEADLINE_MS 900000"),
+                );
+                if versioned {
+                    run(
+                        &primary,
+                        &format!("ALTER TABLE {name} SET VERSIONED = true"),
+                    );
+                }
+                run(&primary, &format!("QUEUE GROUP CREATE {name} g"));
+            }
+            for number in 0..6 {
+                run(&primary, &format!("QUEUE PUSH {queue} 'msg-{number}'"));
+            }
+            apply(&primary, &queue);
+            queues.push(queue);
+        }
+    }
+
+    let head = primary.primary_logical_head_lsn();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let applied = loop {
+        let applied = match replica
+            .db()
+            .store()
+            .get_config("replication.last_applied_lsn")
+        {
+            Some(Value::UnsignedInteger(lsn)) => lsn,
+            Some(Value::Integer(lsn)) => lsn as u64,
+            _ => 0,
+        };
+        if applied >= head {
+            break applied;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replica is at {applied} of {head}: {:?}",
+            replica.replica_apply_health()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    let mut different = Vec::new();
+    let mut compare = |what: String, on_primary: Vec<String>, on_replica: Vec<String>| {
+        if on_primary != on_replica {
+            different.push(format!(
+                "{what}: primary {on_primary:?}, replica {on_replica:?}"
+            ));
+        }
+    };
+    for queue in &queues {
+        for name in [queue, &format!("{queue}_to")] {
+            let held = |rt| texts(&run(rt, &format!("QUEUE PEEK {name} 50")), "payload");
+            if queue.starts_with("move") {
+                let count = if name == queue { 4 } else { 2 };
+                assert_eq!(held(&primary).len(), count, "{name} on the primary");
+            }
+            compare(format!("{name} holds"), held(&primary), held(&replica));
+            let taken = |rt| {
+                let sql = format!("QUEUE PENDING {name} GROUP g");
+                texts(&run(rt, &sql), "message_id")
+            };
+            compare(format!("{name} in work"), taken(&primary), taken(&replica));
+        }
+    }
+
+    replica
+        .promote_to_primary_in_process("replica", 2, applied)
+        .expect("takeover");
+    for queue in &queues {
+        for name in [queue, &format!("{queue}_to")] {
+            let next = |rt| {
+                if queue.starts_with("push_once") && name == queue {
+                    run(rt, &format!("QUEUE PUSH {name} 'again' DEDUP 'key'"));
+                }
+                let sql = format!("QUEUE READ {name} GROUP g CONSUMER new COUNT 50");
+                texts(&run(rt, &sql), "payload")
+            };
+            compare(format!("{name} delivers"), next(&primary), next(&replica));
+        }
+    }
+    assert!(
+        different.is_empty(),
+        "{} differences:\n{}",
+        different.len(),
+        different.join("\n")
+    );
+    task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
