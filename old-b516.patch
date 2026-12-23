@@ -1,0 +1,295 @@
+diff --git a/crates/reddb-server/src/runtime/mvcc_maintenance.rs b/crates/reddb-server/src/runtime/mvcc_maintenance.rs
+index fb2c132..081a6b9 100644
+--- a/crates/reddb-server/src/runtime/mvcc_maintenance.rs
++++ b/crates/reddb-server/src/runtime/mvcc_maintenance.rs
+@@ -12,9 +12,14 @@ pub(super) struct MvccMaintenance {
+     after_collection: Option<String>,
+     retry_after: Option<Instant>,
+     last_warning: Option<Instant>,
++    waiting: Option<String>,
++    next_checkpoint: Option<Instant>,
+ }
+ 
+ impl RedDBRuntime {
++    #[cfg(test)]
++    fn checkpoint_for_waiting_reclaim(&self) {}
++
+     /// Foreground pressure and the periodic worker share one paced cursor.
+     /// Never wait behind another collector while a mutation holds row locks.
+     pub(super) fn try_reclaim_history_tick(&self) -> bool {
+@@ -169,6 +174,245 @@ impl RedDBRuntime {
+ mod tests {
+     use crate::{RedDBOptions, RedDBRuntime};
+ 
++    /// Reclaim stopped for as long as the machine was busy. A server busy with
++    /// its own updates kept every old version (B-516).
++    #[test]
++    fn reclaim_goes_on_while_the_machine_stays_busy() {
++        use std::time::{Duration, Instant};
++        const ROWS: usize = 2_000;
++        const PER_STATEMENT: usize = 500;
++        const STATEMENTS: usize = 8;
++        let directory = tempfile::tempdir().unwrap();
++        // With its background worker, which is what stopped.
++        let runtime = RedDBRuntime::with_options(
++            RedDBOptions::persistent(directory.path().join("busy.rdb"))
++                .with_memory_budget(256 * 1024 * 1024)
++                .with_bounded_disk_residency(true),
++        )
++        .unwrap();
++        runtime.hardware_governor().stay_busy_for_test();
++        runtime
++            .execute_query("CREATE TABLE busy (id INTEGER PRIMARY KEY, n INTEGER)")
++            .unwrap();
++        for start in (0..ROWS).step_by(500) {
++            let values = (start..start + 500)
++                .map(|id| format!("({id}, 0)"))
++                .collect::<Vec<_>>()
++                .join(",");
++            runtime
++                .execute_query(&format!("INSERT INTO busy (id, n) VALUES {values}"))
++                .unwrap();
++        }
++        let store = runtime.db().store();
++        let manager = store.get_collection("busy").unwrap();
++        for statement in 0..STATEMENTS {
++            let from = statement * PER_STATEMENT % ROWS;
++            runtime
++                .execute_query(&format!(
++                    "UPDATE busy SET n = n + 1 WHERE id >= {from} AND id < {}",
++                    from + PER_STATEMENT
++                ))
++                .unwrap();
++            let deadline = Instant::now() + Duration::from_secs(30);
++            while manager.count() - ROWS > PER_STATEMENT {
++                assert!(
++                    Instant::now() < deadline,
++                    "{} old versions left after {} updates",
++                    manager.count() - ROWS,
++                    (statement + 1) * PER_STATEMENT
++                );
++                std::thread::sleep(Duration::from_millis(20));
++            }
++        }
++        assert!(runtime.hardware_governor().should_shed_background());
++        let result = runtime
++            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM busy")
++            .unwrap();
++        let record = &result.result.records[0];
++        assert_eq!(record.get("c").unwrap().display_string(), ROWS.to_string());
++        assert_eq!(
++            record.get("s").unwrap().display_string(),
++            (STATEMENTS * PER_STATEMENT).to_string()
++        );
++    }
++
++    /// Reclaim took a fixed share of each checkpoint. Statements that changed
++    /// more rows than that between two checkpoints left old versions behind
++    /// for good, and every scan of the table read them (B-516).
++    #[test]
++    fn reclaim_keeps_pace_with_steady_updates_of_a_large_table() {
++        use crate::storage::unified::store::{
++            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
++        };
++        const PER_STATEMENT: usize = 2_500;
++        const STATEMENTS: usize = 8;
++        let directory = tempfile::tempdir().unwrap();
++        let mut runtime = RedDBRuntime::with_options(
++            RedDBOptions::persistent(directory.path().join("steady.rdb"))
++                .with_memory_budget(256 * 1024 * 1024)
++                .with_bounded_disk_residency(true),
++        )
++        .unwrap();
++        drop(runtime.background_tasks.take());
++        runtime
++            .execute_query("CREATE TABLE steady (id INTEGER PRIMARY KEY, n INTEGER)")
++            .unwrap();
++        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 7_232;
++        for start in (0..rows).step_by(500) {
++            let values = (start..start + 500)
++                .map(|id| format!("({id}, 0)"))
++                .collect::<Vec<_>>()
++                .join(",");
++            runtime
++                .execute_query(&format!("INSERT INTO steady (id, n) VALUES {values}"))
++                .unwrap();
++        }
++        runtime.checkpoint().unwrap();
++        take_republished_collections();
++
++        let store = runtime.db().store();
++        let manager = store.get_collection("steady").unwrap();
++        assert_eq!(manager.count(), rows);
++        for statement in 0..STATEMENTS {
++            let from = statement * PER_STATEMENT % rows;
++            runtime
++                .execute_query(&format!(
++                    "UPDATE steady SET n = n + 1 WHERE id >= {from} AND id < {}",
++                    from + PER_STATEMENT
++                ))
++                .unwrap();
++            // What the periodic worker does between two statements.
++            let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
++            for _ in 0..10_000 {
++                store
++                    .reclaim_mvcc_tick(
++                        &mut cursor,
++                        &runtime.snapshot_manager(),
++                        runtime.mvcc_vacuum_cutoff_xid(),
++                        4096,
++                        1024,
++                    )
++                    .unwrap();
++                if cursor.finished() {
++                    break;
++                }
++            }
++            assert!(cursor.finished(), "the pass over the table did not end");
++        }
++        let left = manager.count() - rows;
++        assert!(
++            left <= 2 * PER_STATEMENT,
++            "{left} old versions left after {} updates",
++            STATEMENTS * PER_STATEMENT
++        );
++        let copied: Vec<_> = take_republished_collections()
++            .into_iter()
++            .filter(|collection| collection.starts_with("steady:"))
++            .collect();
++        assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
++        let result = runtime
++            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM steady")
++            .unwrap();
++        let record = &result.result.records[0];
++        assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
++        assert_eq!(
++            record.get("s").unwrap().display_string(),
++            (STATEMENTS * PER_STATEMENT).to_string()
++        );
++    }
++
++    /// Reclaim of a large table waits for a checkpoint once it used up its
++    /// share. Without statements none came, and the old versions of a burst of
++    /// updates stayed (B-516).
++    #[test]
++    fn reclaim_after_a_burst_of_updates_takes_the_checkpoints_it_waits_for() {
++        use crate::storage::unified::store::{
++            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
++            MAINTENANCE_ROWS_PER_CHECKPOINT,
++        };
++        const UPDATED: usize = 3 * MAINTENANCE_ROWS_PER_CHECKPOINT;
++        let directory = tempfile::tempdir().unwrap();
++        let mut runtime = RedDBRuntime::with_options(
++            RedDBOptions::persistent(directory.path().join("burst.rdb"))
++                .with_memory_budget(256 * 1024 * 1024)
++                .with_bounded_disk_residency(true),
++        )
++        .unwrap();
++        drop(runtime.background_tasks.take());
++        runtime
++            .execute_query("CREATE TABLE burst (id INTEGER PRIMARY KEY, n INTEGER)")
++            .unwrap();
++        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 1_232;
++        for start in (0..rows).step_by(500) {
++            let values = (start..start + 500)
++                .map(|id| format!("({id}, 0)"))
++                .collect::<Vec<_>>()
++                .join(",");
++            runtime
++                .execute_query(&format!("INSERT INTO burst (id, n) VALUES {values}"))
++                .unwrap();
++        }
++        runtime.checkpoint().unwrap();
++        for from in (0..UPDATED).step_by(1_024) {
++            runtime
++                .execute_query(&format!(
++                    "UPDATE burst SET n = n + 1 WHERE id >= {from} AND id < {}",
++                    from + 1_024
++                ))
++                .unwrap();
++        }
++        runtime.checkpoint().unwrap();
++        take_republished_collections();
++
++        let store = runtime.db().store();
++        let manager = store.get_collection("burst").unwrap();
++        assert_eq!(manager.count(), rows + UPDATED);
++        // The periodic worker from here on, and no statement.
++        let mut checkpoints = 0;
++        while manager.count() > rows {
++            assert!(
++                checkpoints <= 8,
++                "{} old versions left after {checkpoints} checkpoints",
++                manager.count() - rows
++            );
++            for _ in 0..1_000 {
++                runtime.try_reclaim_history_tick();
++                if manager.count() == rows
++                    || runtime.inner.mvcc_maintenance.lock().waiting.is_some()
++                {
++                    break;
++                }
++            }
++            runtime.inner.mvcc_maintenance.lock().next_checkpoint = None;
++            store.expire_heavy_sorted_cooldown_for_test();
++            runtime.checkpoint_for_waiting_reclaim();
++            checkpoints += 1;
++            let mut state = runtime.inner.mvcc_maintenance.lock();
++            if state.next_checkpoint.is_some() {
++                // One was taken. The next has to wait, whoever asks for it.
++                state.waiting = Some("burst".into());
++                drop(state);
++                runtime.checkpoint_for_waiting_reclaim();
++                let mut state = runtime.inner.mvcc_maintenance.lock();
++                assert!(state.waiting.take().is_some(), "two checkpoints in a row");
++            }
++        }
++        let copied: Vec<_> = take_republished_collections()
++            .into_iter()
++            .filter(|collection| collection.starts_with("burst:"))
++            .collect();
++        assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
++        let result = runtime
++            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM burst")
++            .unwrap();
++        let record = &result.result.records[0];
++        assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
++        assert_eq!(
++            record.get("s").unwrap().display_string(),
++            UPDATED.to_string()
++        );
++    }
++
+     /// Reclaim took 512 rows a second. Over a large backlog it changed more
+     /// rows between two checkpoints than a delta takes, and every checkpoint
+     /// copied the collection again with the writers waiting.
+diff --git a/crates/reddb-server/src/utils/hardware_governor.rs b/crates/reddb-server/src/utils/hardware_governor.rs
+index 83572dc..a233828 100644
+--- a/crates/reddb-server/src/utils/hardware_governor.rs
++++ b/crates/reddb-server/src/utils/hardware_governor.rs
+@@ -383,6 +383,25 @@ impl HardwareGovernor {
+         Some(self.evaluate_sample(sample, memory_utilization_ratio, elapsed_secs))
+     }
+ 
++    /// Busy from here on: no live sample is due while the test runs.
++    #[cfg(test)]
++    pub(crate) fn stay_busy_for_test(&self) {
++        let busy = PsiMetric {
++            some_avg10: 90.0,
++            ..PsiMetric::default()
++        };
++        self.inner.lock().last_sample_at = Some(Instant::now() + Duration::from_secs(3_600));
++        self.evaluate_sample(
++            HostPressureSample {
++                cpu_psi: Some(busy),
++                ..HostPressureSample::default()
++            },
++            0.0,
++            2.0,
++        );
++        assert!(self.should_shed_background());
++    }
++
+     /// Deterministic state-machine evaluation used by both live ticks and unit tests.
+     pub fn evaluate_sample(
+         &self,

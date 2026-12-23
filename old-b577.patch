@@ -1,0 +1,193 @@
+diff --git a/crates/reddb-server/src/runtime/config_watcher.rs b/crates/reddb-server/src/runtime/config_watcher.rs
+index 2b1cec7..82e332d 100644
+--- a/crates/reddb-server/src/runtime/config_watcher.rs
++++ b/crates/reddb-server/src/runtime/config_watcher.rs
+@@ -317,6 +317,45 @@ mod tests {
+         assert!(HOT_RELOAD_WHITELIST.contains(&"disk_space.critical_pct"));
+     }
+ 
++    #[test]
++    fn every_listed_setting_has_a_reader() {
++        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
++        let folder = tempfile::tempdir().expect("folder");
++        let file = folder.path().join("config.json");
++        std::fs::write(
++            &file,
++            r#"{
++                "disk_space": {"critical_pct": 42},
++                "logging": {
++                    "level": "debug", "format": "json", "keep_days": 3,
++                    "dir": "/logs", "file_prefix": "other.log"
++                },
++                "slow_query": {"threshold_ms": 5, "sample_pct": 50}
++            }"#,
++        )
++        .expect("config file");
++
++        apply_hot_reload(&file, &runtime.db().store());
++
++        let logging = crate::service_cli::merge_telemetry_with_config(
++            crate::telemetry::TelemetryConfig::default(),
++            &runtime,
++        );
++        for name in HOT_RELOAD_WHITELIST.iter() {
++            let new_value_is_read = match *name {
++                "disk_space.critical_pct" => runtime.config_u64("disk_space.critical_pct", 90) == 42,
++                "logging.level" => logging.level_filter == "debug",
++                "logging.format" => logging.format == crate::telemetry::LogFormat::Json,
++                "logging.keep_days" => logging.rotation_keep_days == 3,
++                "logging.dir" => logging.log_dir.as_deref() == Some(std::path::Path::new("/logs")),
++                "logging.file_prefix" => logging.file_prefix == "other.log",
++                other => panic!("nothing reads {other}"),
++            };
++            assert!(new_value_is_read, "{name}");
++        }
++
++    }
++
+     #[test]
+     fn flatten_json_produces_dotted_keys() {
+         let raw =
+diff --git a/crates/reddb-server/src/runtime/disk_space_monitor.rs b/crates/reddb-server/src/runtime/disk_space_monitor.rs
+index a33e3ef..6b02c28 100644
+--- a/crates/reddb-server/src/runtime/disk_space_monitor.rs
++++ b/crates/reddb-server/src/runtime/disk_space_monitor.rs
+@@ -260,6 +260,18 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_changed_threshold_applies_to_the_next_check() {
++        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
++        let store = runtime.db().store();
++        let monitor = DiskSpaceMonitor::new("/tmp", 90);
++        assert_eq!(monitor.critical_pct, 90);
++        for (configured, used) in [(80_u64, 80), (0, 1), (100, 99)] {
++            store.set_config_tree("disk_space.critical_pct", &crate::json!(configured));
++            assert_eq!(monitor.critical_pct, used);
++        }
++    }
++
+     #[test]
+     fn check_threshold_zero_excluded_by_clamp() {
+         // clamp(0, 1, 99) → 1, which is always ≥1% used → fires on any non-empty disk
+diff --git a/crates/reddb-server/src/runtime/impl_telemetry_accessors.rs b/crates/reddb-server/src/runtime/impl_telemetry_accessors.rs
+index dcca62d..427b80a 100644
+--- a/crates/reddb-server/src/runtime/impl_telemetry_accessors.rs
++++ b/crates/reddb-server/src/runtime/impl_telemetry_accessors.rs
+@@ -574,3 +574,102 @@ impl RedDBRuntime {
+         self.inner.metrics_tenant_activity_stats.snapshot()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::runtime::resource_limits::ResourceLimits;
++    use crate::{RedDBOptions, RedDBRuntime};
++
++    #[test]
++    fn metrics_show_the_disk_and_what_uses_it() {
++        let folder = tempfile::tempdir().expect("folder");
++        let path = folder.path().join("data.rdb");
++        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
++        for sql in [
++            "CREATE TABLE t (id INTEGER)",
++            "INSERT INTO t (id) VALUES (1)",
++        ] {
++            runtime.execute_query(sql).expect(sql);
++        }
++        let export = reddb_file::layout::physical_export_data_path(&path, "monday");
++        std::fs::write(export, [0; 1000]).expect("export");
++        std::fs::write(folder.path().join("other.export.monday.rdb"), [0; 9]).expect("other");
++        std::fs::write(reddb_file::layout::logical_wal_path(&path), [0; 300]).expect("log");
++        let segments = reddb_file::layout::primary_replica_root(&path).join("wal");
++        std::fs::create_dir_all(&segments).expect("segments");
++        std::fs::write(segments.join("1"), [0; 40]).expect("segment");
++
++        let metrics = crate::server::RedDBServer::new(runtime).handle_metrics();
++        let metrics = String::from_utf8(metrics.body.to_vec()).expect("text");
++        let value = |name: &str| {
++            metrics
++                .lines()
++                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
++                .unwrap_or_else(|| panic!("{name} is missing in {metrics}"))
++                .parse::<u64>()
++                .expect("number")
++        };
++        assert_eq!(value("reddb_disk_used_bytes{kind=\"exports\"}"), 1000);
++        assert_eq!(
++            value("reddb_disk_used_bytes{kind=\"replication_log\"}"),
++            340
++        );
++        assert!(value("reddb_disk_used_bytes{kind=\"wal\"}") > 0);
++        assert_eq!(
++            value("reddb_disk_used_bytes{kind=\"data\"}"),
++            value("reddb_db_size_bytes")
++        );
++        assert!(value("reddb_volume_available_bytes") <= value("reddb_volume_total_bytes"));
++    }
++
++    #[test]
++    fn a_database_above_its_size_limit_answers_507() {
++        let folder = tempfile::tempdir().expect("folder");
++        let runtime = RedDBRuntime::with_pool_and_limits(
++            RedDBOptions::persistent(folder.path().join("data.rdb")),
++            crate::runtime::ConnectionPoolConfig::default(),
++            ResourceLimits {
++                max_db_size_bytes: Some(1),
++                ..Default::default()
++            },
++        )
++        .expect("runtime");
++        runtime
++            .execute_query("CREATE TABLE t (id INTEGER)")
++            .expect("table");
++        runtime.checkpoint().expect("checkpoint");
++        let answer = crate::server::RedDBServer::new(runtime)
++            .handle_query(br#"{"query":"INSERT INTO t (id) VALUES (1)"}"#.to_vec());
++        // 429 would tell the client to send the same request again later.
++        let text = String::from_utf8_lossy(&answer.body);
++        assert_eq!(answer.status, 507, "{text}");
++        assert!(text.contains("max_db_size_bytes"), "{text}");
++    }
++
++    #[test]
++    fn an_insert_above_the_batch_limit_answers_413() {
++        let runtime = RedDBRuntime::with_pool_and_limits(
++            RedDBOptions::in_memory(),
++            crate::runtime::ConnectionPoolConfig::default(),
++            ResourceLimits {
++                max_batch_size: Some(2),
++                ..Default::default()
++            },
++        )
++        .expect("runtime");
++        runtime
++            .execute_query("CREATE TABLE t (id INTEGER)")
++            .expect("table");
++        let server = crate::server::RedDBServer::new(runtime);
++        let insert = |rows: &str| {
++            let query = format!(r#"{{"query":"INSERT INTO t (id) VALUES {rows}"}}"#);
++            server.handle_query(query.into_bytes())
++        };
++        assert_eq!(insert("(1), (2)").status, 200);
++        // 429 would tell the client to send the same request again later.
++        let answer = insert("(3), (4), (5)");
++        let text = String::from_utf8_lossy(&answer.body);
++        assert_eq!(answer.status, 413, "{text}");
++        assert!(text.contains("max_batch_size"), "{text}");
++    }
++}
+diff --git a/crates/reddb-server/src/service_cli.rs b/crates/reddb-server/src/service_cli.rs
+index 5ba8ecd..a1de83d 100644
+--- a/crates/reddb-server/src/service_cli.rs
++++ b/crates/reddb-server/src/service_cli.rs
+@@ -2901,7 +2901,7 @@ fn persist_bootstrap_state(
+ /// config whenever the CLI-derived default diverged from
+ /// `TelemetryConfig::default()` (e.g. path-derived `log_dir`,
+ /// non-TTY `format`) and that silently overrode `--no-log-file`.
+-fn merge_telemetry_with_config(
++pub(crate) fn merge_telemetry_with_config(
+     mut cli: crate::telemetry::TelemetryConfig,
+     runtime: &RedDBRuntime,
+ ) -> crate::telemetry::TelemetryConfig {
