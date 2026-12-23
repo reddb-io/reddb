@@ -924,8 +924,10 @@ impl RedDBRuntime {
             return;
         }
         let xid = self.current_xid().map(OpenXid::for_bookkeeping);
-        // The list of indexes and the delivery state of queues have no index,
-        // and some of their rows change at once, whatever the transaction does.
+        // The check covers every collection that can have an index. The list of
+        // indexes and the delivery state of queues can't: `CREATE INDEX` refuses
+        // system collections. Some of their rows change at once, whatever the
+        // transaction does.
         let unindexed = |name: &str| {
             name == super::impl_queue::QUEUE_META_COLLECTION
                 || name == super::impl_runtime_index_registry::RUNTIME_INDEX_REGISTRY_COLLECTION
