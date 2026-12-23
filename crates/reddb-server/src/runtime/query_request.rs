@@ -812,6 +812,76 @@ impl<'a> QueryRequestExecutor<'a> {
     }
 }
 
+/// What a client reads when it uses a direct write in a cluster (B-635).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const DIRECT_WRITE_IN_CLUSTER: &str = "this call can't be used in a cluster: it writes on one server only, and the rows would be lost. Send the change as SQL, with query() of the client or with POST /query";
+
+impl RedDBRuntime {
+    /// Run the SQL text of a client. In a cluster it goes to the owners of the
+    /// rows, as over `POST /query`; the plain `execute_query` would change only
+    /// what this server holds (B-635).
+    pub(crate) fn execute_client_query(&self, sql: &str) -> RedDBResult<super::RuntimeQueryResult> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cluster) = self.cluster_coordinator() {
+            if self.is_complete_snapshot_read(&cluster, sql) {
+                return self.execute_query(sql);
+            }
+            if let Some(result) = cluster.intercept_query(sql, &[], None, 0, false)? {
+                return Ok(result);
+            }
+        }
+        self.execute_query(sql)
+    }
+
+    /// Whether `sql` only reads, in a transaction with one snapshot, and this
+    /// server has a copy of every row that it can read. The owners have no
+    /// common snapshot, but the one of this server is then enough.
+    #[cfg(not(target_family = "wasm"))]
+    fn is_complete_snapshot_read(
+        &self,
+        cluster: &crate::cluster::live_coordinator::LiveClusterCoordinator,
+        sql: &str,
+    ) -> bool {
+        if !cluster.in_snapshot_transaction(self) {
+            return false;
+        }
+        let Some(expr) = parse_client_statement(sql) else {
+            return false;
+        };
+        matches!(
+            expr,
+            QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Explain(_)
+        ) && super::impl_core::query_expr_result_cache_scopes(&expr)
+            .iter()
+            .all(|collection| cluster.has_copy_of_every_range(collection))
+    }
+
+    /// Refuse a write without SQL in a cluster: nothing would send its rows to
+    /// their owners.
+    pub(crate) fn check_direct_write(&self) -> RedDBResult<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
+            return Err(RedDBError::InvalidOperation(
+                DIRECT_WRITE_IN_CLUSTER.to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The statement that the runtime executes for `sql`, with its CTEs inlined.
+fn parse_client_statement(sql: &str) -> Option<QueryExpr> {
+    if super::impl_core::has_with_prefix(sql) {
+        reddb_rql::parser::parse(sql)
+            .ok()
+            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
+    } else {
+        parse_multi(sql).ok()
+    }
+}
+
 // Durability cannot rely on the first token: comments and WITHIN wrappers
 // must have the same contract as the statement that the runtime executes.
 fn commit_statement_kind(
@@ -835,12 +905,8 @@ fn commit_statement_kind(
     }
     let parsed = if prepared.is_some() {
         None
-    } else if super::impl_core::has_with_prefix(inner) {
-        reddb_rql::parser::parse(inner)
-            .ok()
-            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
     } else {
-        parse_multi(inner).ok()
+        parse_client_statement(inner)
     };
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
@@ -894,12 +960,8 @@ fn check_session_read_only_sql_with_params(
     }
     let parsed = if prepared.is_some() {
         None
-    } else if super::impl_core::has_with_prefix(inner) {
-        reddb_rql::parser::parse(inner)
-            .ok()
-            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
     } else {
-        parse_multi(inner).ok()
+        parse_client_statement(inner)
     };
     let expr = prepared.or(parsed.as_ref());
     if expr.is_some_and(is_read_only_query_expr) {
