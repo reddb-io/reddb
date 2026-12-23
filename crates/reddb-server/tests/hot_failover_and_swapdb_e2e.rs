@@ -274,12 +274,12 @@ fn take(runtime: &RedDBRuntime, queue: &str, count: usize) -> Vec<String> {
     texts(&run(runtime, &sql), "message_id")
 }
 
-fn in_transaction(runtime: &RedDBRuntime, statements: impl FnOnce()) {
+fn in_transaction(runtime: &RedDBRuntime, end: &str, statements: impl FnOnce()) {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     set_current_connection_id(9500);
     run(runtime, "BEGIN");
     statements();
-    run(runtime, "COMMIT");
+    run(runtime, end);
     clear_current_connection_id();
 }
 
@@ -328,7 +328,27 @@ const QUEUE_STEPS: &[(&str, QueueStep)] = &[
         );
     }),
     ("move_in_transaction", |rt, queue| {
-        in_transaction(rt, || {
+        in_transaction(rt, "COMMIT", || {
+            run(
+                rt,
+                &format!("QUEUE MOVE FROM {queue} TO {queue}_to LIMIT 2"),
+            );
+        });
+    }),
+    // The messages stay in work on both sides, not only on the replica.
+    ("ack_rolled_back", |rt, queue| {
+        let ids = take(rt, queue, 3);
+        if queue.ends_with("fanout") {
+            return; // Refused in a transaction.
+        }
+        in_transaction(rt, "ROLLBACK", || {
+            for id in &ids[..2] {
+                run(rt, &format!("QUEUE ACK {queue} GROUP g '{id}'"));
+            }
+        });
+    }),
+    ("move_rolled_back", |rt, queue| {
+        in_transaction(rt, "ROLLBACK", || {
             run(
                 rt,
                 &format!("QUEUE MOVE FROM {queue} TO {queue}_to LIMIT 2"),
@@ -339,7 +359,7 @@ const QUEUE_STEPS: &[(&str, QueueStep)] = &[
         run(rt, &format!("QUEUE PUSH {queue} 'msg-6' DEDUP 'key'"));
     }),
     ("push_once_in_transaction", |rt, queue| {
-        in_transaction(rt, || {
+        in_transaction(rt, "COMMIT", || {
             run(rt, &format!("QUEUE PUSH {queue} 'msg-6' DEDUP 'key'"));
         });
     }),
@@ -434,7 +454,11 @@ async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_tak
         for name in [queue, &format!("{queue}_to")] {
             let held = |rt| texts(&run(rt, &format!("QUEUE PEEK {name} 50")), "payload");
             if queue.starts_with("move") {
-                let count = if name == queue { 4 } else { 2 };
+                let count = match (queue.starts_with("move_rolled_back"), name == queue) {
+                    (true, source) => 6 * usize::from(source),
+                    (false, true) => 4,
+                    (false, false) => 2,
+                };
                 assert_eq!(held(&primary).len(), count, "{name} on the primary");
             }
             compare(format!("{name} holds"), held(&primary), held(&replica));
