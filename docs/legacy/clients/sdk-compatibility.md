@@ -101,7 +101,7 @@ For dashboard / dev workloads pick HTTP or PG wire instead.
 
 ### Reference drivers
 
-See the [Driver Matrix](./drivers.md) for the full per-language hub. RedWire-capable drivers:
+See the [Driver Matrix](./drivers.md) for the full per-language hub and for which drivers are published. RedWire-capable drivers:
 
 | Driver | Status | RedWire | HTTP / HTTPS | PG wire | mTLS | OAuth-JWT | SCRAM |
 |--------|--------|---------|--------------|---------|------|-----------|-------|

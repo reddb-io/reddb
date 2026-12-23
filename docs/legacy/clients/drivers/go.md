@@ -2,14 +2,19 @@
 
 Pure-Go client for RedDB — speaks the RedWire binary TCP protocol and the HTTP REST surface from a single facade. No cgo.
 
-- **Module:** `github.com/reddb-io/reddb-go`
+- **Module:** `github.com/reddb-io/reddb-go`, not published yet
 - **Source:** [`drivers/go/`](https://github.com/reddb-io/reddb/tree/main/drivers/go)
 - **Status:** Preview
 
 ## Install
 
+This module is not published yet. Use the source. Clone the repository next to your module, then run in
+your module:
+
 ```bash
-go get github.com/reddb-io/reddb-go@latest
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+go mod edit -replace github.com/reddb-io/reddb-go=../reddb/drivers/go
+go get github.com/reddb-io/reddb-go
 ```
 
 ## Quickstart

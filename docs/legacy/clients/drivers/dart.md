@@ -2,17 +2,17 @@
 
 Pure-Dart client for RedDB. Speaks the RedWire binary protocol over TCP / TLS and the REST/HTTP transport. Works on the Dart VM (server, CLI) and Flutter (mobile, desktop, web — HTTP only on browsers since `dart:io` isn't available there).
 
-- **Package:** pub.dev: [`reddb`](https://pub.dev/packages/reddb)
+- **Package:** `reddb`, not published yet
 - **Source:** [`drivers/dart/`](https://github.com/reddb-io/reddb/tree/main/drivers/dart)
 - **Status:** Preview
 
 ## Install
 
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
 ```bash
-dart pub add reddb
-# or, in pubspec.yaml:
-#   dependencies:
-#     reddb: ^1.0.0
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+dart pub add reddb --path ../reddb/drivers/dart
 ```
 
 ## Quickstart

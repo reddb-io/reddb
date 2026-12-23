@@ -4,6 +4,19 @@ Pure-Go driver for [RedDB](https://github.com/reddb-io/reddb). Speaks the
 RedWire binary TCP protocol, gRPC query API, and HTTP REST surface from a
 single facade.
 
+## Install
+
+This module is not published yet. Use the source. Clone the repository next to your module, then run in
+your module:
+
+```bash
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+go mod edit -replace github.com/reddb-io/reddb-go=../reddb/drivers/go
+go get github.com/reddb-io/reddb-go
+```
+
+## Quickstart
+
 ```go
 import reddb "github.com/reddb-io/reddb-go"
 

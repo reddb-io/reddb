@@ -1,16 +1,24 @@
 # Python driver (embedded, PyO3)
 
-The `reddb` PyPI package ships the **engine compiled into a Python wheel** via [pyo3](https://pyo3.rs). `import reddb` gives you the database in-process — no server, no subprocess. The same package also speaks gRPC for remote use.
+The `reddb` package ships the **engine compiled into a Python wheel** via [pyo3](https://pyo3.rs). `import reddb` gives you the database in-process — no server, no subprocess. The same package also speaks gRPC for remote use.
 
-- **Package:** [`reddb`](https://pypi.org/project/reddb/) on PyPI
+- **Package:** `reddb`, not published yet
 - **Source:** [`drivers/python/`](https://github.com/reddb-io/reddb/tree/main/drivers/python)
 - **Status:** Preview
 - **Sibling:** for a pure-asyncio, native-build-free driver, use [`reddb-asyncio`](./python-asyncio.md).
 
 ## Install
 
+This package is not published yet. Install it from the source. You need a working Rust toolchain:
+
 ```bash
-pip install reddb
+git clone --depth 1 https://github.com/reddb-io/reddb.git
+cd reddb/drivers/python
+python3 -m venv .venv
+source .venv/bin/activate
+pip install maturin
+maturin develop --release
+python -c "import reddb; print(reddb.connect('memory://').version())"
 ```
 
 The wheel statically links the engine (~10 MB+ per arch).
@@ -135,21 +143,6 @@ Raised as `ValueError("[CODE] message")`. Stable codes:
 | `FEATURE_DISABLED`   | Path gated behind a Cargo feature              |
 | `CLIENT_CLOSED`      | Method called after `close()`                   |
 | `PARAMS_UNSUPPORTED` | Bind values sent to a backend that lacks `FEATURE_PARAMS` (e.g. gRPC today) |
-
-## Build from source
-
-If a prebuilt wheel isn't available for your platform:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install maturin
-cd drivers/python
-maturin develop --release
-python -c "import reddb; print(reddb.connect('memory://').version())"
-```
-
-Requires a working Rust toolchain.
 
 ## Limits
 

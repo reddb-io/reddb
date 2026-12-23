@@ -2,14 +2,18 @@
 
 Official PHP client for RedDB. Speaks the binary `redwire/1` TCP protocol and the HTTP REST surface from a single entry point. Targets PHP 8.2+.
 
-- **Package:** Composer: [`reddb-io/reddb`](https://packagist.org/packages/reddb-io/reddb)
+- **Package:** `reddb-io/reddb`, not published yet
 - **Source:** [`drivers/php/`](https://github.com/reddb-io/reddb/tree/main/drivers/php)
 - **Status:** Preview
 
 ## Install
 
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
 ```bash
-composer require reddb-io/reddb
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+composer config repositories.reddb path ../reddb/drivers/php
+composer require "reddb-io/reddb:@dev"
 ```
 
 Optional: install the PECL `zstd` extension if you need to receive zstd-compressed frames. Without it the driver still talks to zstd-capable servers as long as they don't actually flip the `COMPRESSED` bit (otherwise raises `CompressedButNoZstd`).
