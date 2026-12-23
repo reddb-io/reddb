@@ -1982,7 +1982,25 @@ impl RedDB {
     }
 
     /// Full logical catalog snapshot including inferred collection models and indices.
+    ///
+    /// After a restart, queues show the default settings here until their settings
+    /// are in memory. `stored_catalog_model_snapshot` reads them.
     pub fn catalog_model_snapshot(&self) -> CatalogModelSnapshot {
+        self.model_snapshot(crate::catalog::resident_queue_policies(&self.store))
+    }
+
+    /// The same, with the settings of every queue. It reads all deliveries that
+    /// are not finished, so it is for views, not for each statement.
+    pub(crate) fn stored_catalog_model_snapshot(
+        &self,
+    ) -> Result<CatalogModelSnapshot, crate::storage::StoreError> {
+        Ok(self.model_snapshot(crate::catalog::stored_queue_policies(&self.store)?))
+    }
+
+    fn model_snapshot(
+        &self,
+        queue_policies: HashMap<String, crate::catalog::QueuePolicySnapshot>,
+    ) -> CatalogModelSnapshot {
         let catalog = self.runtime_index_catalog();
         let contracts = self.collection_contracts();
         let declarations = self
@@ -1996,12 +2014,13 @@ impl RedDB {
                 operational_graph_projections: metadata.graph_projections,
                 operational_analytics_jobs: metadata.analytics_jobs,
             });
-        snapshot_store_with_declarations(
+        crate::catalog::snapshot_store_with_queue_policies(
             "reddb",
             self.store.as_ref(),
             Some(&catalog),
             declarations.as_ref(),
             Some(contracts.as_slice()),
+            queue_policies,
         )
     }
 
