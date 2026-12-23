@@ -22,6 +22,14 @@ fn collect_relation_scopes(query: &QueryExpr, scopes: &mut Vec<String>) {
             collect_relation_scopes(&join.left, scopes);
             collect_relation_scopes(&join.right, scopes);
         }
+        QueryExpr::Graph(graph) => {
+            scopes.extend(graph.alias.clone());
+            scopes.extend(graph.pattern.nodes.iter().map(|node| node.alias.clone()));
+            scopes.extend(graph.pattern.edges.iter().flat_map(|e| e.alias.clone()));
+        }
+        QueryExpr::Path(path) => scopes.extend(path.alias.clone()),
+        QueryExpr::Vector(vector) => scopes.extend(vector.alias.clone()),
+        QueryExpr::Hybrid(hybrid) => scopes.extend(hybrid.alias.clone()),
         _ => {}
     }
 }

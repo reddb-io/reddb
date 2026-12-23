@@ -1,15 +1,17 @@
 //! Run the subqueries of a WHERE clause once, before any row is read.
 
 use super::authz::policy_columns::returning_public_envelope_column;
+use super::impl_core_outer_scope::relation_scopes_for_query;
 use super::join_filter::may_have_undeclared_field;
 use super::statement_frame::ReadFrame;
 use super::RedDBRuntime;
 use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::visit_expr;
 use reddb_rql::ast::{
-    BinOp, CompareOp, Expr, FieldRef, Filter, QueryExpr, SelectItem, Span, TableSource, EXISTS_EXPR,
+    BinOp, CompareOp, Expr, FieldRef, Filter, JoinQuery, QueryExpr, SelectItem, Span, TableSource,
+    UnaryOp, EXISTS_EXPR,
 };
-use reddb_rql::sql_lowering::expr_to_filter;
+use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 use reddb_types::Value;
 use std::collections::BTreeSet;
 
@@ -30,6 +32,27 @@ fn both(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
         rhs: Box::new(rhs),
         span: Span::synthetic(),
     }
+}
+
+/// Conditions that a `Filter` tests wrong when an operand is NULL.
+pub(super) fn needs_null_logic(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::BinaryOp {
+            op: BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge,
+            ..
+        } | Expr::UnaryOp {
+            op: UnaryOp::Not,
+            ..
+        }
+    )
 }
 
 /// Make a condition false where SQL makes it unknown. `Filter` has no third
@@ -55,7 +78,13 @@ fn only_true(part: Expr) -> Expr {
         }
         Filter::Compare { value, .. } => !value.is_null(),
         Filter::CompareExpr { lhs, op, rhs } => {
-            op != CompareOp::Ne && (is_value(&lhs) || is_value(&rhs))
+            op != CompareOp::Ne
+                && (is_value(&lhs) || is_value(&rhs))
+                && ![&lhs, &rhs].into_iter().any(|side| {
+                    any_part(side, |inner| {
+                        needs_null_logic(inner) || matches!(inner, Expr::Between { .. })
+                    })
+                })
         }
         Filter::In { values, .. } => !values.iter().any(Value::is_null),
         Filter::Between { low, high, .. } => !low.is_null() && !high.is_null(),
@@ -68,9 +97,14 @@ fn only_true(part: Expr) -> Expr {
         Filter::CompareFields { .. } | Filter::And(..) | Filter::Or(..) | Filter::Not(_) => false,
     };
     if exact {
-        part
+        return part;
+    }
+    let is_true = |part| both(BinOp::Eq, part, Expr::lit(Value::Boolean(true)));
+    // A JOIN sends only these to the expression evaluator.
+    if needs_null_logic(&part) {
+        is_true(part)
     } else {
-        both(BinOp::Eq, part, Expr::lit(Value::Boolean(true)))
+        is_true(is_true(part))
     }
 }
 
@@ -137,6 +171,40 @@ impl RedDBRuntime {
                 Ok(if has_exists { part } else { only_true(part) })
             }
         }
+    }
+
+    /// Replace the subqueries in the clauses of a JOIN with their results. The
+    /// conditions in the `ON` of an inner join are part of its filter. HAVING
+    /// refuses a subquery, and a table or SELECT that is joined runs its own.
+    pub(super) fn resolve_join_subqueries(
+        &self,
+        join: &mut JoinQuery,
+        frame: &dyn ReadFrame,
+    ) -> RedDBResult<()> {
+        let mut outer_scopes = Vec::new();
+        for side in [&mut join.left, &mut join.right] {
+            if let QueryExpr::Join(inner) = side.as_mut() {
+                self.resolve_join_subqueries(inner, frame)?;
+            }
+            outer_scopes.extend(relation_scopes_for_query(side));
+        }
+        if let Some(condition) = join.filter.as_ref().map(filter_to_expr) {
+            if contains_subquery(&condition) {
+                let condition = self.resolve_where_subqueries(condition, &outer_scopes, frame)?;
+                join.filter = Some(expr_to_filter(&condition));
+            }
+        }
+        let selected = join.return_items.iter_mut().filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard => None,
+        });
+        let sorted = join.order_by.iter_mut().flat_map(|key| &mut key.expr);
+        for expr in selected.chain(sorted) {
+            if contains_subquery(expr) {
+                *expr = self.resolve_expr_subqueries(expr.clone(), &outer_scopes, frame)?;
+            }
+        }
+        Ok(())
     }
 
     /// SQL reads an unqualified name that only the outer table declares from

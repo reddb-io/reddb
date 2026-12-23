@@ -1371,7 +1371,8 @@ impl RedDBRuntime {
                     })
                 })
             }
-            QueryExpr::Join(join) => {
+            QueryExpr::Join(mut join) => {
+                self.resolve_join_subqueries(&mut join, &frame)?;
                 // Fold per-table RLS filters into each `QueryExpr::Table`
                 // leaf of the join tree before executing. Without this
                 // the join executor scans both tables raw and ignores
@@ -3824,6 +3825,7 @@ impl RedDBRuntime {
             QueryExpr::Join(mut join) => {
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
+                self.resolve_join_subqueries(&mut join, frame)?;
                 Ok(QueryExpr::Join(join))
             }
             other => Ok(other),
@@ -4234,8 +4236,9 @@ impl RedDBRuntime {
                     },
                 )
             }
-            QueryExpr::Join(join) => {
+            QueryExpr::Join(mut join) => {
                 let scope = self.ai_scope();
+                self.resolve_join_subqueries(&mut join, &scope)?;
                 let Some(join_with_rls) = self.authorize_relational_join_select(
                     join,
                     &scope as &dyn super::statement_frame::ReadFrame,

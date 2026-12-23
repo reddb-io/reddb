@@ -4037,6 +4037,12 @@ impl RedDBRuntime {
         let mut row_modified_columns = Vec::new();
 
         for (idx, (column, expr)) in query.assignment_exprs.iter().enumerate() {
+            // It would count as "no value" for every row.
+            if super::where_subquery::contains_subquery(expr) {
+                return Err(RedDBError::Query(format!(
+                    "NOT_YET_SUPPORTED: SET {column} uses a subquery; run it first and use its result"
+                )));
+            }
             let compound_op = query.compound_assignment_ops.get(idx).copied().flatten();
             let metadata_key = resolve_sql_ttl_metadata_key(column);
             if compound_op.is_some() && metadata_key.is_some() {
