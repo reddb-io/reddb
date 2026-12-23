@@ -30,12 +30,13 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
 use super::distance::DistanceMetric;
 use super::simd_distance::{dot_product_simd, simd_level};
+use crate::storage::unified::SegmentManager;
 use crate::storage::EntityId;
 
 /// Minimum vector count before admitting a collection into [`VectorSq8Cache`].
@@ -189,8 +190,11 @@ pub struct Sq8Candidate {
 }
 
 /// Collection generation key binding a cached [`Sq8Index`] to an exact storage state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VectorCollectionGeneration {
+    /// The collection itself. The counters below repeat when a collection is
+    /// dropped and created again with the same name and number of rows.
+    pub source: Weak<SegmentManager>,
     pub dim: usize,
     pub count: usize,
     /// `(backing_revision, total_entities)` when the collection has paged backing.
@@ -198,6 +202,18 @@ pub struct VectorCollectionGeneration {
     /// `(segment_id, checkpoint_revision)` snapshot of all resident segments.
     pub segment_revisions: Vec<(u64, u64)>,
 }
+
+impl PartialEq for VectorCollectionGeneration {
+    fn eq(&self, other: &Self) -> bool {
+        self.source.ptr_eq(&other.source)
+            && self.dim == other.dim
+            && self.count == other.count
+            && self.backing == other.backing
+            && self.segment_revisions == other.segment_revisions
+    }
+}
+
+impl Eq for VectorCollectionGeneration {}
 
 /// Immutable flat-arena `SQ8` quantized vector index (~4× smaller than raw `f32`).
 #[derive(Debug)]
@@ -1081,6 +1097,7 @@ mod tests {
             let n = 256;
             let dataset = make_synthetic_vectors(n, dim, 0x9E37_79B9 ^ dim as u64);
             let gen = VectorCollectionGeneration {
+                source: Weak::new(),
                 dim,
                 count: n,
                 backing: None,
@@ -1191,6 +1208,7 @@ mod tests {
             dataset[row].1 = dataset[2].1.clone();
         }
         let generation = VectorCollectionGeneration {
+            source: Weak::new(),
             dim,
             count: n,
             backing: None,

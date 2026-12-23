@@ -363,6 +363,7 @@ pub(crate) fn runtime_vector_matches(
             None
         };
         crate::storage::engine::vector_sq8::VectorCollectionGeneration {
+            source: std::sync::Arc::downgrade(&manager),
             dim: vector.len(),
             count: manager.count(),
             backing,
@@ -1821,6 +1822,40 @@ mod b234_vector_cache_snapshot_tests {
     const SEEDED: [&str; 5] = ["c0", "c1", "c2", "c3", "c4"];
     const WITH_BEST: [&str; 5] = ["best", "c0", "c1", "c2", "c3"];
     const WITHOUT_C0: [&str; 5] = ["c1", "c2", "c3", "c4", "c5"];
+
+    /// B-306: a collection that is dropped and created again with the same name
+    /// and number of rows has the same counters. A search of the new one must not
+    /// use the copy of the dropped one.
+    #[test]
+    fn b306_recreated_collection_does_not_reuse_the_dropped_copy() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            for sql in [EXACT, APPROXIMATE] {
+                let (_dir, rt) = database(paged);
+                let recreate = || {
+                    rt.execute_query("DROP VECTOR v").expect("drop");
+                    seed(&rt);
+                    if paged {
+                        rt.checkpoint().expect("checkpoint");
+                    }
+                    let manager = rt.db().store().get_collection("v").expect("collection");
+                    (
+                        manager.count(),
+                        manager.backing_revision(),
+                        manager.checkpoint_revisions(),
+                    )
+                };
+                let dropped = recreate();
+                search(&rt, &frame(&rt), sql, true);
+                assert_eq!(recreate(), dropped, "this case needs equal counters");
+                let found = search(&rt, &frame(&rt), sql, true).0;
+                let full_scan = search(&rt, &frame(&rt), sql, false).0;
+                assert_eq!(found, full_scan, "paged {paged}: {sql}");
+                let contents: Vec<&str> = found.iter().map(|hit| hit.2.as_str()).collect();
+                assert_eq!(contents, SEEDED, "paged {paged}: {sql}");
+            }
+        }
+    }
 
     #[test]
     fn b234_transaction_committed_in_the_gap_is_found_later() {
