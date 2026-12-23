@@ -1620,6 +1620,46 @@ impl RedDBRuntime {
                 );
         }
 
+        // The replication log has its own thread: a cleanup of a large one
+        // takes seconds.
+        {
+            let weak = Arc::downgrade(&runtime.inner);
+            runtime
+                .background_tasks
+                .as_ref()
+                .expect("foreground runtime")
+                .spawn(
+                    std::thread::Builder::new().name("reddb-log-limit".into()),
+                    move |stopped| {
+                        if bg_maintenance_low_priority {
+                            crate::utils::apply_background_thread_priority();
+                        }
+                        let interval = std::time::Duration::from_secs(5);
+                        let mut wait = interval;
+                        loop {
+                            std::thread::park_timeout(wait);
+                            if stopped.load(AtomicOrdering::Acquire) {
+                                break;
+                            }
+                            let Some(inner) = weak.upgrade() else {
+                                break;
+                            };
+                            let rt = RedDBRuntime {
+                                background_tasks: None,
+                                inner,
+                            };
+                            wait = match rt.limit_replication_log() {
+                                Ok(()) => interval,
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not clean up the replication log");
+                                    std::time::Duration::from_secs(60)
+                                }
+                            };
+                        }
+                    },
+                );
+        }
+
         // Start backup scheduler if enabled via red.config
         {
             let store = runtime.inner.db.snapshot().store();

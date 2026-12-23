@@ -1778,13 +1778,11 @@ impl RedDBRuntime {
             self.prune_primary_replica_wal_segments_at(current_lsn)?;
         }
         if due.spool {
-            let mut held_lsns = self.primary_replica_fork_lsns()?;
-            // The next online backup continues where the last one ended, and
-            // fails when records in between are missing.
-            let archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
-            if archived_lsn > 0 && self.db().remote_backend.is_some() {
-                held_lsns.push(archived_lsn);
-            }
+            let held_lsns: Vec<_> = self
+                .log_readers_besides_replicas()?
+                .iter()
+                .map(|reader| reader.since_lsn)
+                .collect();
             if let Err(error) = repl.maybe_prune_logical_wal_spool(&held_lsns) {
                 tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
             }

@@ -31,6 +31,7 @@
 
 use crate::json::{Map, Value as JsonValue};
 use crate::runtime::node_load_telemetry::NodeLoadSnapshot;
+use crate::runtime::replication_log_limit::ReplicationLogUsage;
 
 /// What the snapshot can see at one moment in time.
 ///
@@ -147,6 +148,8 @@ pub(crate) struct StorageSnapshot {
 pub(crate) struct WalSnapshot {
     pub(crate) current_lsn: u64,
     pub(crate) last_archived_lsn: u64,
+    /// `None` on a node without a replication log on disk.
+    pub(crate) replication_log: Option<ReplicationLogUsage>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -495,6 +498,33 @@ fn wal_json(wal: &WalSnapshot) -> JsonValue {
         "bytes".to_string(),
         unavailable_json("wal_bytes_not_tracked"),
     );
+    if let Some(usage) = &wal.replication_log {
+        object.insert("replication_log".to_string(), replication_log_json(usage));
+    }
+    JsonValue::Object(object)
+}
+
+pub(crate) fn replication_log_json(usage: &ReplicationLogUsage) -> JsonValue {
+    let number = |value: u64| JsonValue::Number(value as f64);
+    let mut object = Map::new();
+    object.insert("bytes".to_string(), number(usage.bytes));
+    object.insert("max_bytes".to_string(), number(usage.max_bytes));
+    object.insert("needed_bytes".to_string(), number(usage.needed_bytes));
+    object.insert(
+        "near_limit".to_string(),
+        JsonValue::Bool(usage.near_limit()),
+    );
+    let held_by = usage.held_by.as_ref().map_or(JsonValue::Null, |reader| {
+        let mut object = Map::new();
+        object.insert(
+            "kind".to_string(),
+            JsonValue::String(reader.kind.as_str().to_string()),
+        );
+        object.insert("name".to_string(), JsonValue::String(reader.name.clone()));
+        object.insert("since_lsn".to_string(), number(reader.since_lsn));
+        JsonValue::Object(object)
+    });
+    object.insert("held_by".to_string(), held_by);
     JsonValue::Object(object)
 }
 
@@ -728,6 +758,7 @@ mod tests {
             wal: WalSnapshot {
                 current_lsn: 100,
                 last_archived_lsn: 100,
+                replication_log: None,
             },
             system: SystemSnapshot {
                 pid: 4242,

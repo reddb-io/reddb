@@ -646,34 +646,54 @@ impl PrimaryReplicaFilePlan {
         current_lsn: u64,
     ) -> RdbFileResult<WalPruneResult> {
         let plan = self.plan_wal_retention_with_fork_lsns(slots, fork_lsns, current_lsn)?;
-        if !plan.removable_segments.is_empty() {
-            if let Some(cache) = &self.append_cache {
-                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .active
-                    .as_ref()
-                    .is_some_and(|open| plan.removable_segments.iter().any(|p| p == &open.path))
-                {
-                    guard.active = None;
-                }
-            }
-        }
-        let mut removed_segments = Vec::new();
-        for path in &plan.removable_segments {
-            fs::remove_file(path)?;
-            removed_segments.push(path.clone());
-        }
-        if !removed_segments.is_empty() {
-            if let Ok(dir) = File::open(self.wal_dir()) {
-                let _ = dir.sync_all();
-            }
-        }
+        self.remove_wal_segment_files(plan.removable_segments.iter())?;
         Ok(WalPruneResult {
             oldest_required_lsn: plan.oldest_required_lsn,
             retained_bytes_before_prune: plan.retained_bytes_before_prune,
             retained_bytes_after_prune: plan.retained_bytes_after_prune,
-            removed_segments,
+            removed_segments: plan.removable_segments,
         })
+    }
+
+    /// Bytes of all segments of this timeline.
+    pub fn wal_segments_bytes(&self) -> RdbFileResult<u64> {
+        let segments = self.existing_wal_segments()?;
+        Ok(segments.iter().map(|(_, _, bytes)| bytes).sum())
+    }
+
+    /// Remove the segments that have no record behind `upto_lsn`.
+    pub fn remove_wal_segments_through(&self, upto_lsn: u64) -> RdbFileResult<usize> {
+        let mut segments = self.existing_wal_segments()?;
+        segments.retain(|(index, _, _)| self.wal_segment_end_lsn(*index) <= upto_lsn);
+        self.remove_wal_segment_files(segments.iter().map(|(_, path, _)| path))?;
+        Ok(segments.len())
+    }
+
+    fn remove_wal_segment_files<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a PathBuf>,
+    ) -> RdbFileResult<()> {
+        let mut removed = false;
+        for path in paths {
+            if let Some(cache) = &self.append_cache {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.active.as_ref().is_some_and(|open| open.path == *path) {
+                    guard.active = None;
+                }
+            }
+            match fs::remove_file(path) {
+                Ok(()) => removed = true,
+                // Another cleanup was faster.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if removed {
+            if let Ok(dir) = File::open(self.wal_dir()) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     }
 
     fn existing_wal_segments(&self) -> RdbFileResult<Vec<(u64, PathBuf, u64)>> {

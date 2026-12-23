@@ -891,6 +891,27 @@ mod tests {
     }
 
     #[test]
+    fn segments_are_removed_only_when_their_last_record_is_released() {
+        let root = temp_root("primary-wal-remove-through");
+        let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1));
+        for index in 0..3 {
+            let path = plan.wal_segment_path(plan.wal_segment_start_lsn(index));
+            write_bytes_atomically(&path, &[index as u8]).expect("write fake redwal");
+        }
+        assert_eq!(plan.wal_segments_bytes().expect("measure"), 3);
+
+        let end = plan.wal_segment_end_lsn(1);
+        let removed = |upto| plan.remove_wal_segments_through(upto).expect("remove");
+        assert_eq!(removed(end - 1), 1);
+        assert_eq!(removed(end), 1);
+        assert_eq!(removed(end), 0);
+        assert!(plan.wal_segment_path(end + 1).exists());
+        assert_eq!(plan.wal_segments_bytes().expect("measure"), 1);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn wal_retention_keeps_segments_needed_by_slowest_replica() {
         let root = temp_root("primary-wal-retention-slow");
         let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1))

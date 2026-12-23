@@ -15,8 +15,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use reddb_file::{ReplicationSlot, ReplicationSlotInvalidationCause};
 use tracing::warn;
 
+mod log_readers;
 mod pg_slots;
 mod slots;
+pub use log_readers::{LogReader, LogReaderKind};
 use slots::{
     load_replication_slot_catalog, load_replication_slots, persist_replication_slot_catalog,
     persist_replication_slots,
@@ -887,6 +889,34 @@ impl LogicalWalSpool {
             .collect())
     }
 
+    pub(crate) fn file_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_offset
+    }
+
+    /// Bytes of the records behind `lsn`, up to one seek interval too many.
+    pub(crate) fn bytes_after(&self, lsn: u64) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if lsn >= state.current_lsn {
+            return 0;
+        }
+        state.write_offset - state.seek_floor_offset(lsn)
+    }
+
+    /// The position to clean up to so that about the last `bytes` stay.
+    pub(crate) fn lsn_before_last_bytes(&self, bytes: u64) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let from = state.write_offset.saturating_sub(bytes);
+        let first_kept = state
+            .seek_index
+            .iter()
+            .find(|(_, offset)| *offset >= from)
+            .or(state.seek_index.last());
+        first_kept.map_or(0, |(lsn, _)| lsn.saturating_sub(1))
+    }
+
     /// Byte offset a resume at `since_lsn` would seek to before
     /// forward-scanning. Exposed for tests asserting the resume is
     /// sub-linear (starts past offset 0 for a mid-spool LSN).
@@ -956,6 +986,10 @@ impl LogicalWalSpool {
         let KeptRecords {
             mut copy, upto_lsn, ..
         } = kept;
+        // The system gives back the space of the old file when it is closed
+        // here, after the lock. That takes long for a large one.
+        #[cfg(unix)]
+        let _old_file = File::open(&self.path)?;
         let mut state = self.open_state()?;
         copy.copy_until(state.write_offset, u64::MAX, complete_legacy_entry)?;
         // Windows can't replace a file that is open.
@@ -1079,9 +1113,8 @@ pub struct PrimaryReplication {
     rebuild_pins: parking_lot::Mutex<BTreeMap<String, u64>>,
     /// Snapshot position of a running online backup, or 0.
     backup_pin: Arc<std::sync::atomic::AtomicU64>,
+    log_near_limit: std::sync::atomic::AtomicBool,
     slot_timeline: reddb_file::TimelineId,
-    slot_retention_max_lag_lsn: u64,
-    slot_idle_timeout_ms: u64,
     /// PLAN.md Phase 11.4 — ack-driven commit synchronization. Always
     /// allocated so the policy enum can flip from `Local` to
     /// `AckN`/`Quorum` without touching this struct's shape.
@@ -1416,13 +1449,6 @@ impl PrimaryReplication {
     }
 
     pub fn new(data_path: Option<&Path>) -> Self {
-        Self::new_with_config(data_path, &crate::replication::ReplicationConfig::primary())
-    }
-
-    pub fn new_with_config(
-        data_path: Option<&Path>,
-        config: &crate::replication::ReplicationConfig,
-    ) -> Self {
         let now_ms = crate::utils::now_unix_millis() as u128;
         let slot_path = data_path.map(Self::slot_path_for);
         let slot_catalog_path = data_path.map(Self::slot_catalog_path_for);
@@ -1462,6 +1488,7 @@ impl PrimaryReplication {
             pg_slots: Default::default(),
             rebuild_pins: Default::default(),
             backup_pin: Default::default(),
+            log_near_limit: Default::default(),
             slots: Arc::new(RwLock::new(slots)),
             slots_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slots_last_persisted_lsn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1473,8 +1500,6 @@ impl PrimaryReplication {
             // Legacy JSON cannot encode a timeline. Native catalogs are
             // rebound to authoritative history by new_with_store instead.
             slot_timeline: reddb_file::TimelineId::initial(),
-            slot_retention_max_lag_lsn: config.slot_retention_max_lag_lsn,
-            slot_idle_timeout_ms: config.slot_idle_timeout_ms,
             commit_waiter: Arc::new(crate::replication::commit_waiter::CommitWaiter::new()),
             topology_epoch: std::sync::atomic::AtomicU64::new(0),
             partial_resync_count: std::sync::atomic::AtomicU64::new(0),
@@ -1496,10 +1521,9 @@ impl PrimaryReplication {
 
     pub(crate) fn new_with_store(
         data_path: Option<&Path>,
-        config: &crate::replication::ReplicationConfig,
         store: Arc<crate::storage::unified::UnifiedStore>,
     ) -> io::Result<Self> {
-        let mut primary = Self::new_with_config(data_path, config);
+        let mut primary = Self::new(data_path);
         if let Some(path) = data_path.filter(|_| primary.logical_wal_spool.is_none()) {
             // A persistent primary must not silently downgrade to an in-memory
             // stream when its durable spool cannot be opened.
@@ -2801,6 +2825,12 @@ impl PrimaryReplication {
             && self.spool_prune_target(floor).is_some()
     }
 
+    pub(crate) fn log_near_limit_changed(&self, near: bool) -> bool {
+        self.log_near_limit
+            .swap(near, std::sync::atomic::Ordering::AcqRel)
+            != near
+    }
+
     /// The next online backup continues after `lsn`. Call it under the
     /// publication lock that gave the backup its snapshot.
     pub(crate) fn hold_log_for_backup(&self, lsn: u64) -> BackupLogHold {
@@ -2901,7 +2931,6 @@ impl PrimaryReplication {
     }
 
     pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
-        self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
         self.prune_released_wal_through(archived_lsn)
     }
 
@@ -3121,45 +3150,6 @@ impl PrimaryReplication {
         if changed {
             self.persist_slots_locked(&slots);
         }
-    }
-
-    pub fn enforce_retention_limits(
-        &self,
-        now_ms: u128,
-    ) -> Vec<(String, ReplicationSlotInvalidationCause)> {
-        let current_lsn = self.current_logical_lsn();
-        let mut invalidated = Vec::new();
-        let _publication = self
-            .metadata_store
-            .as_ref()
-            .map(|store| store.vault_publication_lock.lock());
-        let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        for slot in slots.values_mut() {
-            if slot.invalidation_reason.is_some() {
-                continue;
-            }
-            let reason = if self.slot_retention_max_lag_lsn > 0
-                && current_lsn.saturating_sub(slot.restart_lsn) > self.slot_retention_max_lag_lsn
-            {
-                Some(ReplicationSlotInvalidationCause::Horizon)
-            } else if self.slot_idle_timeout_ms > 0
-                && now_ms.saturating_sub(slot.last_seen_at_unix_ms)
-                    > u128::from(self.slot_idle_timeout_ms)
-            {
-                Some(ReplicationSlotInvalidationCause::IdleTimeout)
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                slot.invalidation_reason = Some(reason);
-                slot.invalidated_at_unix_ms = Some(now_ms);
-                invalidated.push((slot.replica_id.clone(), reason));
-            }
-        }
-        if !invalidated.is_empty() {
-            self.persist_slots_locked(&slots);
-        }
-        invalidated
     }
 
     pub fn slot_rebootstrap_reason(

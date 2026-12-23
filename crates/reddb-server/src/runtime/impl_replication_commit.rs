@@ -65,14 +65,6 @@ impl RedDBRuntime {
         self.inner.replica_link_metrics.observe_state(state);
     }
 
-    pub fn enforce_primary_replica_retention_limits(
-        &self,
-    ) -> Vec<(String, reddb_file::ReplicationSlotInvalidationCause)> {
-        self.primary_replication()
-            .map(|repl| repl.enforce_retention_limits(crate::utils::now_unix_millis() as u128))
-            .unwrap_or_default()
-    }
-
     /// Issue #839 — this node's stable identity, surfaced as the leader
     /// identity in `/replication/status` when the node is the primary.
     /// Reuses the same persisted id a replica advertises to the primary,

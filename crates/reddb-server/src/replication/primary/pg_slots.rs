@@ -1,5 +1,5 @@
 //! PG slots use database-scoped cursors and share the native logical WAL retention floor.
-use super::PrimaryReplication;
+use super::{LogReader, LogReaderKind, PrimaryReplication};
 use crate::replication::metadata;
 use crate::storage::unified::UnifiedStore;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,19 @@ impl PgSlots {
             self.needs_sync = false;
         }
         Ok(())
+    }
+
+    /// `None` when the stored positions are uncertain.
+    pub(super) fn readers(&self) -> Option<Vec<LogReader>> {
+        if self.needs_sync {
+            return None;
+        }
+        let reader = |(name, slot): (&String, &Slot)| LogReader {
+            kind: LogReaderKind::PostgresSlot,
+            name: name.clone(),
+            since_lsn: slot.confirmed,
+        };
+        Some(self.slots.iter().map(reader).collect())
     }
 
     pub(super) fn floor(&self) -> Option<u64> {

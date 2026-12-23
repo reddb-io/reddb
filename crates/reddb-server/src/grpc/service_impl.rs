@@ -5147,9 +5147,10 @@ mod tests {
 
     #[tokio::test]
     async fn binary_wal_stream_never_sends_records_with_rebootstrap_notice() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory().with_replication(
-            crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1),
-        ))
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::in_memory()
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
         .expect("primary runtime");
         let primary = runtime.primary_replication().expect("primary replication");
         primary.ensure_replica_registered("binary-stream-test", 0);
@@ -5159,7 +5160,7 @@ mod tests {
                 vec![u8::try_from(lsn).expect("fixture LSN fits in u8"); 32],
             );
         }
-        primary.enforce_retention_limits(0);
+        primary.take_log_place_of("binary-stream-test");
         let service = RedDBGrpcServer::new(runtime).grpc_runtime();
 
         let request = Request::new(wal_stream_request(0, 1024));

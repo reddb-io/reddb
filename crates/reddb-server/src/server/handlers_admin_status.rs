@@ -462,6 +462,7 @@ impl RedDBServer {
             wal: WalSnapshot {
                 current_lsn,
                 last_archived_lsn,
+                replication_log: self.runtime.replication_log_usage().ok().flatten(),
             },
             system: system_view,
             replication: ReplicationSnapshot {

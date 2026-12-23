@@ -159,6 +159,12 @@ impl RedDBServer {
                             JsonValue::Number(floor as f64),
                         );
                     }
+                    if let Ok(Some(usage)) = self.runtime.replication_log_usage() {
+                        object.insert(
+                            "replication_log".to_string(),
+                            crate::presentation::cluster_status_json::replication_log_json(&usage),
+                        );
+                    }
                     match self.runtime.primary_replica_wal_retention_plan() {
                         Ok(Some(retention)) => {
                             object.insert(
@@ -487,8 +493,7 @@ mod tests {
     #[test]
     fn replication_status_surfaces_slot_invalidation_reason() {
         let runtime = RedDBRuntime::with_options(
-            RedDBOptions::in_memory()
-                .with_replication(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3)),
+            RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
         )
         .expect("runtime");
         let primary = runtime.primary_replication().expect("primary replication");
@@ -504,7 +509,7 @@ mod tests {
                 .append_with_term_and_timestamp(1, lsn, lsn, &[lsn as u8])
                 .expect("append logical WAL");
         }
-        primary.enforce_retention_limits(0);
+        primary.take_log_place_of("slow");
 
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();

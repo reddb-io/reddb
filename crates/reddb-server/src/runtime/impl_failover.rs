@@ -293,12 +293,11 @@ impl RedDBRuntime {
         promoted_cfg.term = adopted_term;
 
         let primary = Arc::new(
-            PrimaryReplication::new_with_store(db.path(), &promoted_cfg, Arc::clone(&store))
-                .map_err(|err| {
-                    RedDBError::Internal(format!(
-                        "initialize primary replication on hot promotion: {err}"
-                    ))
-                })?,
+            PrimaryReplication::new_with_store(db.path(), Arc::clone(&store)).map_err(|err| {
+                RedDBError::Internal(format!(
+                    "initialize primary replication on hot promotion: {err}"
+                ))
+            })?,
         );
 
         let promotion_lsn = history

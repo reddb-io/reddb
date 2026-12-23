@@ -296,6 +296,43 @@ this order:
 3. Build every replica again from an empty folder. See
    [Before you start a new replica](#before-you-start-a-new-replica).
 
+### Size of the replication log
+
+A primary keeps every change that a replica still needs, also when that replica is stopped.
+The setting `storage.replication_log.max_bytes` limits the disk space for this. It is 4 GB by
+default and counts both copies of the log: `data.rdb.logical.wal` and the segment files.
+`0` turns the limit off.
+
+```sql
+SET CONFIG storage.replication_log.max_bytes = 17179869184
+```
+
+- **A replica that needs more than the limit loses its place.** It gets a new copy of all data
+  when it connects again. The primary logs this with the name of the replica. Choose a higher
+  limit when your replicas can be away for a long time, or when a new copy takes long.
+- **PostgreSQL replication slots, forks and online backups are not limited.** They keep the log
+  for as long as they need it. Remove a slot or a fork that you no longer use.
+- **A primary that knows no replica, slot or fork** keeps at most 256 MB. After a failover, the
+  other replicas can continue with this part.
+- Shortly before a cleanup the log can be larger than the limit, and the cleanup itself needs
+  free disk space for the part that stays.
+
+`GET /cluster/status` (in `wal`) and `GET /replication/status` show the log of a primary:
+
+```json
+"replication_log": {
+  "bytes": 3650722201,
+  "max_bytes": 4294967296,
+  "needed_bytes": 3521873182,
+  "near_limit": true,
+  "held_by": { "kind": "replica", "name": "replica-2", "since_lsn": 81234 }
+}
+```
+
+`held_by` is the reader that is furthest behind, and `needed_bytes` is the part of the log that
+it still needs. At 80% of the limit `near_limit` is `true`, and the primary logs a warning with
+the same name.
+
 ### Replication Snapshot
 
 Get a full snapshot for bootstrapping a new replica:

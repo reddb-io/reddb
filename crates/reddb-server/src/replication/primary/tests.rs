@@ -10,12 +10,8 @@ fn pg_publisher_identity_survives_reopen_and_reports_native_progress() {
     let path = directory.path().join("primary.rdb");
     let open = || {
         let store = UnifiedStore::open(&path).expect("open publisher");
-        PrimaryReplication::new_with_store(
-            Some(&path),
-            &crate::replication::ReplicationConfig::primary(),
-            Arc::new(store),
-        )
-        .expect("open replication metadata")
+        PrimaryReplication::new_with_store(Some(&path), Arc::new(store))
+            .expect("open replication metadata")
     };
     let first = open();
     let (system_id, timeline, head) = first.pg_identify_system().expect("identify publisher");
@@ -39,12 +35,8 @@ fn failed_internal_slot_publication_blocks_wal_pruning_until_durable_retry() {
     let directory = tempfile::tempdir().expect("fixture");
     let path = directory.path().join("data.rdb");
     let store = Arc::new(UnifiedStore::open(&path).expect("store"));
-    let primary = PrimaryReplication::new_with_store(
-        Some(&path),
-        &crate::replication::ReplicationConfig::primary(),
-        Arc::clone(&store),
-    )
-    .expect("primary");
+    let primary =
+        PrimaryReplication::new_with_store(Some(&path), Arc::clone(&store)).expect("primary");
     primary.register_replica("replica-a".into());
     primary.ack_replica_lsn("replica-a", 10, 8);
     assert_eq!(primary.retention_floor_lsn(), Some(8));
@@ -455,18 +447,8 @@ fn bootstrap_slot_pin_prevents_wal_removed_rebootstrap_after_prune() {
 }
 
 #[test]
-fn default_config_enables_finite_slot_retention_cap() {
-    let config = crate::replication::ReplicationConfig::primary();
-
-    assert!(config.slot_retention_max_lag_lsn > 0);
-}
-
-#[test]
-fn retention_cap_invalidates_slow_slot_and_releases_wal_floor() {
-    let primary = PrimaryReplication::new_with_config(
-        None,
-        &crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3),
-    );
+fn a_replica_that_lost_its_place_releases_the_log() {
+    let primary = PrimaryReplication::new(None);
     primary.register_replica("fast".to_string());
     primary.register_replica("slow".to_string());
 
@@ -474,7 +456,9 @@ fn retention_cap_invalidates_slow_slot_and_releases_wal_floor() {
         primary.wal_buffer.append(lsn, vec![lsn as u8]);
     }
     primary.ack_replica_lsn("fast", 6, 6);
+    assert_eq!(primary.prune_retained_wal_through(6).unwrap(), 0);
 
+    primary.take_log_place_of("slow");
     assert_eq!(primary.prune_retained_wal_through(6).unwrap(), 6);
 
     let slow = primary
@@ -502,8 +486,6 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
 
     let directory = tempfile::tempdir().expect("fixture");
     let path = directory.path().join("data.rdb");
-    let config =
-        crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1);
     let replica_id = "replica-a";
     let snapshot_lsn = 2;
     let snapshot_token = "snapshot:replica-a:2:fixture:nonce";
@@ -511,12 +493,12 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
 
     {
         let store = Arc::new(UnifiedStore::open(&path).expect("store"));
-        let primary = PrimaryReplication::new_with_store(Some(&path), &config, Arc::clone(&store))
-            .expect("primary");
+        let primary =
+            PrimaryReplication::new_with_store(Some(&path), Arc::clone(&store)).expect("primary");
         primary.register_replica(replica_id.into());
         primary.append_logical_record(1, vec![1]);
         primary.append_logical_record(snapshot_lsn, vec![2]);
-        primary.enforce_retention_limits(0);
+        primary.take_log_place_of(replica_id);
         assert_eq!(
             primary.slot_snapshots()[0].invalidation_reason,
             Some(ReplicationSlotInvalidationCause::Horizon)
@@ -545,7 +527,7 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
 
     {
         let store = Arc::new(UnifiedStore::open(&path).expect("reopen store"));
-        let primary = PrimaryReplication::new_with_store(Some(&path), &config, Arc::clone(&store))
+        let primary = PrimaryReplication::new_with_store(Some(&path), Arc::clone(&store))
             .expect("reopen primary");
         let invalidated = primary
             .slot_snapshots()
@@ -589,8 +571,8 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
     }
 
     let store = Arc::new(UnifiedStore::open(&path).expect("verify repaired store"));
-    let primary = PrimaryReplication::new_with_store(Some(&path), &config, store)
-        .expect("verify repaired primary");
+    let primary =
+        PrimaryReplication::new_with_store(Some(&path), store).expect("verify repaired primary");
     let repaired = primary
         .slot_snapshots()
         .into_iter()
@@ -605,28 +587,20 @@ fn invalidated_slot_only_accepts_its_durable_snapshot_proof_across_reopen() {
 }
 
 #[test]
-fn slot_invalidation_cause_codes_cover_wal_removed_horizon_and_idle_timeout() {
-    let wal_removed = PrimaryReplication::new_with_config(
-        None,
-        &crate::replication::ReplicationConfig::primary()
-            .with_slot_retention_max_lag_lsn(3)
-            .with_slot_idle_timeout_ms(10),
-    );
+fn slot_invalidation_cause_codes_cover_wal_removed_and_horizon() {
+    let wal_removed = PrimaryReplication::new(None);
     wal_removed.register_replica("wal".to_string());
     assert_eq!(
         wal_removed.slot_rebootstrap_reason("wal", 0, Some(2)),
         Some(ReplicationSlotInvalidationCause::WalRemoved)
     );
 
-    let horizon = PrimaryReplication::new_with_config(
-        None,
-        &crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3),
-    );
+    let horizon = PrimaryReplication::new(None);
     horizon.register_replica("horizon".to_string());
     for lsn in 1..=4 {
         horizon.wal_buffer.append(lsn, vec![lsn as u8]);
     }
-    horizon.enforce_retention_limits(0);
+    horizon.take_log_place_of("horizon");
     assert_eq!(
         horizon
             .slot_snapshots()
@@ -634,21 +608,6 @@ fn slot_invalidation_cause_codes_cover_wal_removed_horizon_and_idle_timeout() {
             .find(|slot| slot.replica_id == "horizon")
             .and_then(|slot| slot.invalidation_reason),
         Some(ReplicationSlotInvalidationCause::Horizon)
-    );
-
-    let idle = PrimaryReplication::new_with_config(
-        None,
-        &crate::replication::ReplicationConfig::primary().with_slot_idle_timeout_ms(10),
-    );
-    idle.register_replica("idle".to_string());
-    idle.touch_slot("idle", 1);
-    idle.enforce_retention_limits(12);
-    assert_eq!(
-        idle.slot_snapshots()
-            .into_iter()
-            .find(|slot| slot.replica_id == "idle")
-            .and_then(|slot| slot.invalidation_reason),
-        Some(ReplicationSlotInvalidationCause::IdleTimeout)
     );
 }
 
@@ -720,15 +679,12 @@ fn plan_replica_resume_partial_within_window_full_past_cap() {
     assert_eq!(within.partial_resync_count(), before + 1);
     assert_eq!(within.full_resync_count(), 0);
 
-    let past_cap = PrimaryReplication::new_with_config(
-        None,
-        &crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3),
-    );
+    let past_cap = PrimaryReplication::new(None);
     past_cap.register_replica("slow".to_string());
     for lsn in 1..=6 {
         past_cap.wal_buffer.append(lsn, vec![lsn as u8]);
     }
-    past_cap.enforce_retention_limits(0);
+    past_cap.take_log_place_of("slow");
     let before_full = past_cap.partial_resync_count();
     let before_full_count = past_cap.full_resync_count();
     match past_cap.plan_replica_resume("slow", 0, past_cap.wal_buffer.oldest_lsn()) {
@@ -1036,10 +992,7 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
 #[test]
 fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     let data_path = temp_data_path("cleanup_late_replica");
-    let config = crate::replication::ReplicationConfig::primary()
-        .with_slot_retention_max_lag_lsn(1_000)
-        .with_slot_idle_timeout_ms(0);
-    let primary = PrimaryReplication::new_with_config(Some(&data_path), &config);
+    let primary = PrimaryReplication::new(Some(&data_path));
     primary.register_replica("fast".to_string());
     primary.register_replica("late".to_string());
     let mut records: Vec<_> = (1..=9_000u64).map(|lsn| (lsn, vec![7; 8])).collect();
@@ -1085,12 +1038,9 @@ fn a_cleanup_keeps_what_follows_the_snapshot_of_a_rebuilt_replica() {
 
     let directory = tempfile::tempdir().expect("folder");
     let path = directory.path().join("data.rdb");
-    let config = crate::replication::ReplicationConfig::primary()
-        .with_slot_retention_max_lag_lsn(1_000)
-        .with_slot_idle_timeout_ms(0);
     let open = || {
         let store = Arc::new(UnifiedStore::open(&path).expect("store"));
-        PrimaryReplication::new_with_store(Some(&path), &config, store).expect("primary")
+        PrimaryReplication::new_with_store(Some(&path), store).expect("primary")
     };
     let append = |primary: &PrimaryReplication, lsns: std::ops::RangeInclusive<u64>| {
         let mut records: Vec<_> = lsns.map(|lsn| (lsn, vec![7; 8])).collect();
@@ -1105,8 +1055,7 @@ fn a_cleanup_keeps_what_follows_the_snapshot_of_a_rebuilt_replica() {
         primary.register_replica("lost".to_string());
         append(&primary, 1..=6_000);
         primary.ack_replica_lsn("fast", 6_000, 6_000);
-        let lost = primary.enforce_retention_limits(0);
-        assert_eq!(lost.len(), 1, "only `lost` is behind");
+        primary.take_log_place_of("lost");
         assert!(primary
             .record_replica_rebootstrap_snapshot(
                 "lost",

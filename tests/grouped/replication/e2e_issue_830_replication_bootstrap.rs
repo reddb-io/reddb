@@ -198,8 +198,7 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
     let data_path = support::temp_db_file("issue-830-catchup-mode");
 
     let primary = RedDBRuntime::with_options(
-        RedDBOptions::persistent(&data_path)
-            .with_replication(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1)),
+        RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
 
@@ -256,12 +255,19 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         .expect("create basebackup")
         .expect("basebackup manifest");
     assert!(manifest.checkpoint_lsn > 1);
-    let invalidated = primary.enforce_primary_replica_retention_limits();
+    primary
+        .execute_query("SET CONFIG storage.replication_log.max_bytes = 1")
+        .expect("set the limit");
+    primary.limit_replication_log().expect("limit the log");
+    let slots = primary
+        .primary_replication()
+        .expect("primary")
+        .slot_snapshots();
     assert!(
-        invalidated
+        slots
             .iter()
-            .any(|(replica, _)| replica == "replica_c"),
-        "replica_c slot should be invalidated after falling behind retention"
+            .any(|slot| slot.replica_id == "replica_c" && slot.invalidation_reason.is_some()),
+        "replica_c needs more of the log than the limit allows: {slots:?}"
     );
 
     let response = client

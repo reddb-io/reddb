@@ -232,6 +232,12 @@ pub const MATRIX: &[ConfigDefault] = &[
         tier: Tier::Optional,
         default: || num(4.0),
     },
+    // Both copies of a primary's replication log together. 0: no limit.
+    ConfigDefault {
+        key: "storage.replication_log.max_bytes",
+        tier: Tier::Optional,
+        default: || num(super::replication_log_limit::DEFAULT_MAX_BYTES as f64),
+    },
     // storage.deploy.* — official deploy/storage profile selection.
     ConfigDefault {
         key: "storage.deploy.profile",
@@ -485,6 +491,7 @@ mod tests {
         let must_be_optional = [
             "concurrency.locking.deadlock_timeout_ms",
             "storage.wal.min_batch_size",
+            "storage.replication_log.max_bytes",
             "storage.bgwriter.max_pages_per_round",
             "storage.bgwriter.lru_multiplier",
             "storage.bulk_insert.max_buffered_rows",

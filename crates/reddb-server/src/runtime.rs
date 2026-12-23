@@ -2205,6 +2205,7 @@ mod impl_telemetry_accessors;
 mod impl_tenant_registry;
 #[cfg(not(target_family = "wasm"))]
 mod impl_volume_topology;
+pub mod replication_log_limit;
 mod store_forks;
 pub(crate) mod temporary_tables;
 mod transactional_replication;

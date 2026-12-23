@@ -133,6 +133,45 @@ async fn the_log_gets_shorter_while_a_replica_follows() {
 
 /// Runs until the crash point inside the cleanup. `late` still needs
 /// everything after `base + 4_000`.
+/// Both copies of the log, by the files alone.
+fn log_bytes(directory: &Path, in_log: bool) -> u64 {
+    let entries = std::fs::read_dir(directory).expect("read the folder");
+    let bytes = entries.flatten().map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let in_log = in_log || name.contains(".logical.wal") || name.ends_with(".redwal");
+        match entry.metadata() {
+            Ok(file) if file.is_dir() => log_bytes(&entry.path(), in_log),
+            Ok(file) if in_log => file.len(),
+            _ => 0,
+        }
+    });
+    bytes.sum()
+}
+
+#[test]
+fn without_a_replica_the_log_stays_below_its_limit() {
+    let directory = tempfile::tempdir().expect("folder");
+    let primary = open_primary(directory.path());
+    primary
+        .execute_query("CREATE TABLE items (id INTEGER, note TEXT)")
+        .expect("create table");
+    for first in (0..40_000).step_by(1_000) {
+        insert_thousand(&primary, first);
+    }
+    let before = log_bytes(directory.path(), false);
+    let limit = before / 2;
+    primary
+        .execute_query(&format!(
+            "SET CONFIG storage.replication_log.max_bytes = {limit}"
+        ))
+        .expect("set the limit");
+    wait_for("the log gets shorter", || {
+        log_bytes(directory.path(), false) <= limit
+    });
+    let head = primary.primary_logical_head_lsn();
+    assert_kept(&primary, head - 1_024, head);
+}
+
 #[test]
 fn child_that_stops_inside_the_cleanup() {
     let Some(directory) = std::env::var_os(CHILD_ENV) else {

@@ -242,13 +242,11 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     let primary_path = dir.path().join("primary.rdb");
     let replica_path = dir.path().join("replica.rdb");
 
-    let mut primary_cfg = ReplicationConfig::primary();
-    primary_cfg.slot_retention_max_lag_lsn = 5;
     let primary = RedDBRuntime::with_options(
         RedDBOptions::persistent(&primary_path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("primary profile")
-            .with_replication(primary_cfg),
+            .with_replication(ReplicationConfig::primary()),
     )
     .expect("boot primary");
     let (primary_port, primary_task) = spawn_grpc(primary.clone());
@@ -284,7 +282,7 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     .await;
 
     // Pause replica briefly by demoting/re-pointing to an unreachable port so
-    // it falls behind the primary's 5-LSN retention horizon, then advance primary.
+    // it needs more of the log than the limit allows, then advance primary.
     replica
         .demote_to_replica_in_process("http://127.0.0.1:1".into(), 1)
         .expect("park replica briefly");
@@ -296,10 +294,22 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
             ))
             .expect("insert gap row");
     }
-    // Force retention enforcement & WAL prune past the replica's old LSN.
+    let limit = |bytes: u64| {
+        primary
+            .execute_query(&format!(
+                "SET CONFIG storage.replication_log.max_bytes = {bytes}"
+            ))
+            .expect("set the limit");
+    };
+    limit(1);
+    primary
+        .limit_replication_log()
+        .expect("take the place of the lagging replica");
+    limit(4 * 1024 * 1024 * 1024);
     let repl = primary.primary_replication().expect("primary repl");
-    let head = repl.current_logical_lsn();
-    repl.prune_retained_wal_through(head)
+    let slots = repl.slot_snapshots();
+    assert!(slots.iter().any(|slot| slot.invalidation_reason.is_some()));
+    repl.prune_retained_wal_through(repl.current_logical_lsn())
         .expect("prune primary wal past lagging slot");
 
     // Re-point the EXACT SAME live replica runtime back to primary (ZERO restart!).
