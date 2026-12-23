@@ -163,6 +163,7 @@ pub fn coerce(
         }
         DataType::ColorAlpha => parse_color_alpha(input),
         DataType::BigInt => parse_signed_integer(input).map(Value::BigInt),
+        DataType::Vector => parse_vector(input),
         DataType::KeyRef => parse_key_ref(input),
         DataType::DocRef => parse_doc_ref(input),
         DataType::TableRef => Ok(Value::TableRef(input.to_string())),
@@ -176,7 +177,6 @@ pub fn coerce(
         | DataType::BlobZstd
         | DataType::Json
         | DataType::Array
-        | DataType::Vector
         | DataType::Secret
         | DataType::Password => Err(format!("{target} requires a typed value")),
     }
@@ -790,6 +790,30 @@ fn parse_color_alpha(input: &str) -> Result<Value, String> {
     Ok(Value::ColorAlpha([r, g, b, a]))
 }
 
+/// Parse a list of numbers such as `[0.1, 0.2]`.
+fn parse_vector(input: &str) -> Result<Value, String> {
+    let list = input
+        .trim()
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .ok_or("expected a list of numbers such as [0.1, 0.2]")?;
+    if list.trim().is_empty() {
+        return Ok(Value::Vector(Vec::new()));
+    }
+    list.split(',')
+        .enumerate()
+        .map(|(index, number)| {
+            number
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| format!("value {} isn't a number that a vector can hold", index + 1))
+        })
+        .collect::<Result<_, _>>()
+        .map(Value::Vector)
+}
+
 fn parse_key_ref(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.splitn(2, ':').collect();
     if parts.len() != 2 {
@@ -875,6 +899,37 @@ mod tests {
             ),
         ] {
             assert_eq!(coerce(input, target, None), Ok(expected), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_numbers_becomes_a_vector() {
+        for (input, expected) in [
+            ("[1,2,3]", vec![1.0, 2.0, 3.0]),
+            (" [ -0.5, 1e-3 ] ", vec![-0.5, 0.001]),
+            ("[]", vec![]),
+        ] {
+            assert_eq!(
+                coerce(input, DataType::Vector, None),
+                Ok(Value::Vector(expected)),
+                "{input}"
+            );
+        }
+        let list = Value::Array(vec![
+            Value::Integer(-1),
+            Value::UnsignedInteger(2),
+            Value::Float(0.1),
+            Value::DecimalText("0.12345678901234567890".into()),
+        ]);
+        assert_eq!(
+            coerce_via_catalog(&list, DataType::Array, DataType::Vector, None),
+            Ok(Value::Vector(vec![-1.0, 2.0, 0.1, 0.123_456_79]))
+        );
+        for input in [
+            "", "1,2", "[1,2", "[1,,2]", "[1,]", "[NULL]", "['1']", "[[1]]", "[NaN]", "[inf]",
+            "[1e39]",
+        ] {
+            assert!(coerce(input, DataType::Vector, None).is_err(), "{input}");
         }
     }
 

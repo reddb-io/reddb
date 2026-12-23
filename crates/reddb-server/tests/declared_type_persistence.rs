@@ -150,3 +150,65 @@ fn a_restore_keeps_a_vector_of_another_length() {
     db.execute_query_with_params("INSERT INTO kb (id, e) VALUES (2, $1)", &[old])
         .expect_err("a new row");
 }
+
+#[test]
+fn a_vector_column_accepts_a_written_list() {
+    let db = RedDBRuntime::in_memory().expect("runtime");
+    let run = |sql: &str| db.execute_query(sql);
+    run("CREATE TABLE kb (id INT, e VECTOR(2))").expect("create");
+    for (id, list) in [
+        (1, "[0.5, -1.5]"),
+        (2, "[1, 2]"),
+        (3, "'[0.25, 3]'"),
+        (4, "CAST('[4, 5]' AS VECTOR)"),
+        (5, "[0.12345678901234567890, 0]"),
+    ] {
+        let sql = format!("INSERT INTO kb (id, e) VALUES ({id}, {list})");
+        run(&sql).expect(&sql);
+    }
+    run("INSERT INTO kb (id, e) SELECT 6, [6, 7]").expect("select");
+    run("UPDATE kb SET e = [8, 9] WHERE id = 2").expect("update");
+    let rows = run("SELECT e FROM kb ORDER BY id").expect("rows");
+    let found: Vec<_> = rows
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("e").cloned().expect("e"))
+        .collect();
+    let expected = [
+        [0.5, -1.5],
+        [8.0, 9.0],
+        [0.25, 3.0],
+        [4.0, 5.0],
+        [0.123_456_79, 0.0],
+        [6.0, 7.0],
+    ]
+    .map(|vector| Value::Vector(vector.to_vec()));
+    assert_eq!(found, expected);
+
+    for wrong in [
+        "[1, 2, 3]",
+        "[1]",
+        "[]",
+        "[1, NULL]",
+        "[1, 'x']",
+        "'text'",
+        "7",
+    ] {
+        for sql in [
+            format!("INSERT INTO kb (id, e) VALUES (9, {wrong})"),
+            format!("UPDATE kb SET e = {wrong} WHERE id = 1"),
+        ] {
+            assert!(run(&sql).is_err(), "{sql}");
+        }
+    }
+    let rows = run("SELECT e FROM kb ORDER BY id").expect("rows");
+    assert_eq!(rows.result.records.len(), 6);
+    assert_eq!(rows.result.records[0].get("e"), Some(&expected[0]));
+
+    for cast in ["CAST('[1,2,3]' AS VECTOR)", "CAST([1, 2, 3] AS VECTOR)"] {
+        let rows = run(&format!("SELECT {cast} AS v")).expect(cast);
+        let vector = Value::Vector(vec![1.0, 2.0, 3.0]);
+        assert_eq!(rows.result.records[0].get("v"), Some(&vector), "{cast}");
+    }
+}

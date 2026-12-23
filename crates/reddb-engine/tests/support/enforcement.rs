@@ -124,7 +124,13 @@ fn coercion_and_nulls() {
             Value::Json(b"{\"n\":1}".to_vec()),
             Some(Value::Json(b"{\"n\":1}".to_vec())),
         ),
-        (DataType::Vector, Value::text("[1,2]"), None),
+        // A written list is accepted since B-568.
+        (
+            DataType::Vector,
+            Value::text("[1,2]"),
+            Some(Value::Vector(vec![1.0, 2.0])),
+        ),
+        (DataType::Vector, Value::text("one"), None),
         (DataType::Array, Value::text("[1,2]"), None),
         (
             DataType::Enum,
@@ -412,6 +418,25 @@ fn vector_column_length() {
             assert!(normalizer.normalize(row(good.clone())).is_ok());
             assert!(enforcer.ensure_assigned_vector("e", &good).is_ok());
             assert!(assign("e", good).is_ok());
+        }
+        // A list that is written in the statement.
+        let list = |length: i64| Value::Array((0..length).map(Value::Integer).collect());
+        assert!(enforcer.ensure_assigned_vector("e", &list(2)).is_ok());
+        assert_eq!(
+            assign("e", list(2)).expect("list"),
+            Value::Vector(vec![0.0, 1.0])
+        );
+        let inserted = enforcer
+            .normalize_insert_at(row(list(2)), 100)
+            .expect("list");
+        assert!(inserted.contains(&("e".to_string(), Value::Vector(vec![0.0, 1.0]))));
+        for wrong in [
+            list(3),
+            Value::Array(vec![Value::Null, Value::Integer(1)]),
+            Value::text("[1]"),
+        ] {
+            assert!(enforcer.ensure_assigned_vector("e", &wrong).is_err());
+            assert!(enforcer.normalize_insert_at(row(wrong), 100).is_err());
         }
         for length in [0, 1, 3] {
             for error in [

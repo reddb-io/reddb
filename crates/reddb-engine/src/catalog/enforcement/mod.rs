@@ -156,14 +156,17 @@ impl<'a> CollectionContractEnforcer<'a> {
     /// another length. [`Self::normalize_update_at`] can't do it: it doesn't
     /// know which columns the statement assigns.
     pub fn ensure_assigned_vector(&self, column: &str, value: &Value) -> ContractResult<()> {
-        if !matches!(value, Value::Vector(_)) {
+        if !matches!(
+            value,
+            Value::Vector(_) | Value::Array(_) | Value::Text(_) | Value::Json(_)
+        ) {
             return Ok(());
         }
         match resolved_contract_columns(self.contract)?
             .iter()
-            .find(|rule| rule.name == column)
+            .find(|rule| rule.name == column && rule.vector_dimension.is_some())
         {
-            Some(rule) => check_vector_length(&self.contract.name, rule, value),
+            Some(rule) => normalize_new_value(&self.contract.name, rule, value.clone()).map(drop),
             None => Ok(()),
         }
     }
@@ -1128,6 +1131,14 @@ fn normalize_contract_value(
                     ))
                 });
         }
+        (DataType::Vector, Value::Array(_)) => {
+            return coerce_contract_literal(
+                collection,
+                &column.name,
+                column,
+                &value.display_string(),
+            );
+        }
         _ => {}
     }
 
@@ -1217,7 +1228,9 @@ fn column_default_value(
         })?;
         return Ok(Some(Value::Json(default.as_bytes().to_vec())));
     }
-    coerce_contract_literal(collection, &column.name, column, default).map(Some)
+    let value = coerce_contract_literal(collection, &column.name, column, default)?;
+    check_vector_length(collection, column, &value)?;
+    Ok(Some(value))
 }
 
 fn coerce_contract_literal(
@@ -1264,7 +1277,7 @@ fn coerce_contract_literal(
                     "invalid CRON for column '{column_name}' in collection '{collection}': {error}"
                 )))
         }
-        DataType::Vector | DataType::Array => Err(ContractError::Query(format!(
+        DataType::Array => Err(ContractError::Query(format!(
             "column '{}' in collection '{}' requires '{}' and only typed values are accepted for this type",
             column_name, collection, column.data_type_name
         ))),
