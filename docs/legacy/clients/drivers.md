@@ -38,6 +38,23 @@ transaction pinning, consistency options, and the scope of driver support.
 > *Preview* — feature-complete for the documented transports but the public surface may still shift in minor releases; pin the version in production.
 > *Planned* — scaffold + tracking issue; not usable yet.
 
+### Which calls work
+
+**Use `query()` with SQL.** It works in every driver and over every transport. The other calls
+have limits today:
+
+| Call | RedWire | HTTP | gRPC |
+|---|---|---|---|
+| `query` | ✅ | ✅ | ✅ |
+| `insert` | ✅ | only in some drivers | refused |
+| bulk insert | ✅ | refused | refused |
+| `get` by ID | tells only whether the item exists | refused | refused |
+| `delete` by ID | ✅ | refused | only in some drivers |
+| `transaction` (JavaScript) | ✅ | refused | refused |
+
+A refused call returns an error and stores nothing. In a cluster, use only `query()`, see
+[Known Issues](../reference/limitations.md#known-issues).
+
 ### Deployment modes are a separate contract
 
 The transport table above does **not** establish support for the four RedDB
@@ -82,7 +99,7 @@ Full reference: [Connection Strings](./connection-strings.md).
 
 - **App talks to a remote RedDB server, latency-critical.** Use the RedWire-speaking driver for your language. RedWire gives sub-50µs round-trips on point reads.
 - **App needs to embed the engine.** Use `memory://` or `file://` with the public facade and install the version-matched native component documented for that driver.
-- **No driver for your language.** Fall back to one of the standard transports — every RedDB server speaks **PostgreSQL wire v3** (use any `libpq`-compatible client), **HTTP REST**, and **gRPC** (generate stubs from [`proto/reddb.proto`](../../proto/reddb.proto)). See [SDK & Client Compatibility](./sdk-compatibility.md) for the verified-client matrix.
+- **No driver for your language.** Fall back to one of the standard transports — every RedDB server speaks **PostgreSQL wire v3** (use any `libpq`-compatible client), **HTTP REST**, and **gRPC** (generate stubs from [`proto/reddb.proto`](../../../crates/reddb-grpc-proto/proto/reddb.proto)). See [SDK & Client Compatibility](./sdk-compatibility.md) for the verified-client matrix.
 
 ## Reporting driver issues
 

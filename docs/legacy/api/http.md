@@ -198,6 +198,10 @@ Deprecated granular catalog endpoints return `Deprecation: 2026-08-08` and `Suns
 
 ## Entity CRUD
 
+> [!WARNING]
+> In a cluster, create the table first and write only with SQL over `POST /query`.
+> Other writes [can be lost](../reference/limitations.md#known-issues).
+
 | Method | Path | Description |
 |:-------|:-----|:------------|
 | `POST` | `/collections/{name}/rows` | Create a row |
@@ -1133,7 +1137,7 @@ The server never removes old backups, and each one is a full copy. See
 The log archive doesn't let you restore to a chosen time yet. You can only go
 back to the moment of a backup.
 
-See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-redbackup) for the full list of keys.
+See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-backup-wal-cdc) for the full list of keys.
 
 ## Graph Analytics
 

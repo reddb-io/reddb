@@ -566,6 +566,12 @@ impl UnifiedStore {
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
 
+    /// Postings of a collection without rows on disk: none.
+    pub(crate) fn empty_secondary_index(&self) -> Option<SecondaryIndexRead> {
+        let tree = Self::new_derived_btree(self.pager.as_ref()?).ok()?;
+        Some(SecondaryIndexRead::new(tree))
+    }
+
     /// [`Self::secondary_index`] without the publication lock, for a reader that
     /// must not wait for a checkpoint. The data tree and the key generation are
     /// read under their own locks; a checkpoint between the two reads makes

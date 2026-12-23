@@ -42,7 +42,7 @@ JsonNode? envelope = await conn.QueryAsync<JsonNode>(
     30);
 
 ReadOnlyMemory<byte> nearest = await conn.QueryAsync(
-    "SELECT * FROM docs ORDER BY embedding <-> $1 LIMIT 3",
+    "SEARCH SIMILAR $1 COLLECTION docs LIMIT 3",
     new float[] { 0.12f, 0.34f, 0.56f });
 ```
 

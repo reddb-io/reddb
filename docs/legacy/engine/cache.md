@@ -208,4 +208,4 @@ Applications can access the native module through the HTTP data plane and
 `db.cache.*` in the remote JavaScript client using HTTP. See
 [Remote Blob Cache](/api/cache.md) for supported policies, tenant isolation,
 limits and node-local invalidation behavior, and
-[ADR 0006](/adr/0006-tiered-blob-cache.md) for the architecture.
+[ADR 0006](../../../.red/adr/0006-tiered-blob-cache.md) for the architecture.

@@ -4640,7 +4640,7 @@ mod tests {
         runtime
             .execute_query("CREATE TABLE redwire_prepared_epoch (id INTEGER)")
             .expect("advance DDL epoch");
-        let stale = rewrap_length_prefixed_handler_response(
+        let again = rewrap_length_prefixed_handler_response(
             &crate::wire::listener::handle_execute_prepared(
                 &runtime,
                 &execute_payload,
@@ -4648,11 +4648,7 @@ mod tests {
             ),
             103,
         );
-        assert_eq!(stale.kind, MessageKind::Error);
-        assert_eq!(
-            String::from_utf8_lossy(&stale.payload),
-            "prepared_needs_replan"
-        );
+        assert_eq!(again.kind, MessageKind::Result);
 
         first_connection.registry().disable();
         let disabled = rewrap_length_prefixed_handler_response(
@@ -4703,7 +4699,7 @@ mod tests {
         assert_eq!(reply.kind, MessageKind::Error);
         let body = String::from_utf8_lossy(&reply.payload);
         assert!(
-            body.contains("commit policy timed out") && body.contains("local commit is durable"),
+            body.contains("commit_uncertain: ") && body.contains("is stored on this server"),
             "request ack_n should wait for replica ack, got {body}"
         );
         let _ = std::fs::remove_file(data_path);

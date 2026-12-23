@@ -1581,10 +1581,8 @@ impl RedDB {
     }
 
     /// Lazily-initialised ML runtime. First caller wins; subsequent
-    /// callers observe the same instance. The runtime is created
-    /// with an in-memory persistence backend by default — production
-    /// deployments that need durable model state will swap this for
-    /// a store-backed backend when the persistence integration lands.
+    /// callers observe the same instance. The active version of each
+    /// model is stored by `save_model` and loaded at the start.
     pub fn ml_runtime(&self) -> &crate::storage::ml::MlRuntime {
         self.ml_runtime.get_or_init(|| {
             crate::storage::ml::MlRuntime::in_memory(std::sync::Arc::new(

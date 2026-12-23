@@ -81,23 +81,23 @@ SQL-injection footgun. The cross-driver contract is tracked in
 [ADR #352](https://github.com/reddb-io/reddb/issues/352):
 
 ```python
-# Scalar params: int / text / null
+# Scalar params: int / text
 rows = db.query(
-    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
-    42, "acme", None,
+    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
+    42, "acme",
 )["rows"]
 
 # Vector param (HNSW / IVF similarity search):
 rows = db.query(
-    "SEARCH SIMILAR $1 IN embeddings K 5",
+    "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5",
     [0.1, 0.2, 0.3],
 )["rows"]
 
 # `params=` kwarg form is byte-equivalent — useful when composing dynamic
 # bind lists:
-binds = [42, "acme", None]
+binds = [42, "acme"]
 rows = db.query(
-    "SELECT id FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
+    "SELECT id FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
     params=binds,
 )["rows"]
 ```

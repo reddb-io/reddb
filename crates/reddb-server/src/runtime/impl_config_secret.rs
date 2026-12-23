@@ -63,9 +63,77 @@ pub(crate) fn secret_sql_value_to_string(value: &Value) -> RedDBResult<String> {
     }
 }
 
+/// The value that `SET CONFIG` stores. A setting is text, so a value that
+/// would become a placeholder, such as `***`, is refused instead of lost.
+pub(crate) fn config_sql_value_to_json(value: &Value) -> RedDBResult<crate::serde_json::Value> {
+    fn any(value: &Value, test: fn(&Value) -> bool) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(|item| any(item, test)),
+            value => test(value),
+        }
+    }
+    if any(value, |v| {
+        matches!(v, Value::Password(_) | Value::Secret(_))
+    }) {
+        return Err(RedDBError::Query(
+            "SET CONFIG can't store PASSWORD() or SECRET(); use SET SECRET for a secret"
+                .to_string(),
+        ));
+    }
+    if any(value, |v| matches!(v, Value::Json(_) | Value::Blob(_))) {
+        return Err(RedDBError::Query(
+            "SET CONFIG can't store an object or binary data; set each key on its own, or write the object as text in quotes"
+                .to_string(),
+        ));
+    }
+    Ok(match value {
+        Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
+        Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
+        Value::Float(n) => crate::serde_json::Value::Number(*n),
+        Value::Boolean(b) => crate::serde_json::Value::Bool(*b),
+        _ => crate::serde_json::Value::String(value.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_config_refuses_values_that_it_would_lose() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("SET CONFIG app.token = 'first'")
+            .expect("text");
+        for value in [
+            "SECRET('five')",
+            "PASSWORD('five')",
+            "[SECRET('five'), 'open']",
+            "{k: SECRET('five')}",
+            r#"{"k": "five"}"#,
+            r#"[{"k": "five"}]"#,
+        ] {
+            let error = runtime
+                .execute_query(&format!("SET CONFIG app.token = {value}"))
+                .expect_err(value)
+                .to_string();
+            assert!(error.contains("SET CONFIG can't store"), "{value}: {error}");
+            assert!(!error.contains("five"), "{value}: {error}");
+        }
+        let stored = runtime.db().store().get_config("app.token");
+        assert_eq!(stored, Some(Value::text("first")));
+
+        for (value, expected) in [
+            ("[1, 2]", "[1, 2]"),
+            (r#"'{"k": "five"}'"#, r#"{"k": "five"}"#),
+        ] {
+            runtime
+                .execute_query(&format!("SET CONFIG app.token = {value}"))
+                .expect(value);
+            let stored = runtime.db().store().get_config("app.token");
+            assert_eq!(stored, Some(Value::text(expected)));
+        }
+    }
 
     #[test]
     fn show_secrets_allows_only_user_managed_keys() {

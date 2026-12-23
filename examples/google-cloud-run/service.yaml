@@ -77,10 +77,6 @@ spec:
             - name: RED_AUTO_RESTORE
               value: "true"
             # This setup makes no online backups. See docs/legacy/operations/backup.md
-            - name: RED_LOG_FORMAT
-              value: "json"
-            - name: RED_LOG_LEVEL
-              value: "info"
             - name: RED_LEASE_REQUIRED
               value: "true"
             # Encrypted-vault key. Out-of-band create:

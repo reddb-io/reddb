@@ -2851,14 +2851,22 @@ impl RedDBRuntime {
                     self.check_queue_ack(queue, EntityId::new(message_id))?;
                 }
                 let ps = PrimaryQueueStore::new(self.clone());
+                let mut acked = false;
                 if volatile {
-                    if fanout {
+                    let result = if fanout {
                         ps.ack_volatile_fanout_batch(queue, group, &parsed_ids)
-                            .map_err(map_qse)?;
                     } else {
                         ps.ack_volatile_batch(queue, group, &parsed_ids)
-                            .map_err(map_qse)?;
-                    }
+                    };
+                    acked = match result {
+                        Ok(()) => true,
+                        // They can be deliveries from before the queue changed
+                        // to VOLATILE, which are stored.
+                        Err(QueueStoreError::UnknownDelivery(_)) => false,
+                        Err(error) => return Err(map_qse(error)),
+                    };
+                }
+                if acked {
                     self.queue_telemetry().record_acked_many(
                         queue,
                         group,

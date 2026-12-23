@@ -75,6 +75,77 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Changing `durability.mode` while the server runs can lose confirmed rows** (measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens on a server that was started with
+  `REDDB_DURABILITY=strict`, when you change the mode with `SET CONFIG durability.mode`, for
+  example to `grouped` or `async`. In our tests, the server then lost all 40 rows that it had
+  confirmed after the change when it was killed. `POST /checkpoint` failed with
+  `page ownership WAL is not complete`.
+
+  **Choose the mode only at the start, with `REDDB_DURABILITY`,** and don't change it while the
+  server runs. A server that was started without this variable didn't lose rows in the same
+  test.
+
+  **If you already changed the mode, don't stop the server yet:**
+
+  1. Run `SET CONFIG durability.mode = 'strict'`. Without step 2, this protects only the rows
+     that you write from now on.
+  2. Run `POST /checkpoint` until it answers `200`. In our tests, the first call sometimes
+     answered `500` with `WAL queue offset differs from writer`, and the second one worked.
+     After that, a killed server kept all rows, changes and deletions.
+
+  If no checkpoint works, export the rows that were written in between with `SELECT`, before
+  you stop the server.
+- **With many vector collections, a primary can stop saving. After the next stop, it
+  doesn't start again** (measured in v1.62.23 and v1.62.24; a fix is being written). In our
+  tests this began at 159 to 215 vector collections with one row each, and at 317 graphs with
+  edges. Longer names lower the number. Empty collections don't count.
+
+  We have seen this only on servers started with `--role primary`. A server without that role
+  had no error with 700 vector collections. We haven't tested clusters. Tables, documents and
+  graphs without edges had no error with 700 collections of each kind.
+
+  **How to notice it:** `CREATE` fails with `truncated native string payload`,
+  `POST /checkpoint` answers `500`, and `GET /health` answers `503`. `/health/ready` still
+  answered `200` in our test.
+
+  **How to avoid it:** stay well below 100 vector collections and graphs with edges. Keep the
+  vectors of several groups in one collection, and tell them apart in the metadata:
+
+  ```sql
+  CREATE VECTOR articles DIM 2 METRIC cosine;
+  INSERT INTO articles VECTOR (dense, content, metadata) VALUES
+    ([0.8, 0.2], 'Account recovery', {"team": "support"}),
+    ([0.9, 0.1], 'Billing', {"team": "finance"});
+  VECTOR SEARCH articles SIMILAR TO [1, 0] WHERE team = 'support' LIMIT 5;
+  ```
+
+  **If you see this error, don't stop the server.** Stop writing to it, and copy your data
+  out first. Reads still work. Dropping collections doesn't help any more.
+
+  - Tables and documents: use `SELECT`.
+  - Vectors: use `GET /collections/articles/scan?offset=0&limit=100`, and continue with
+    `next_offset` until it is `null`. `SELECT` doesn't return the numbers of a vector.
+    Neither of them returns the metadata, so take that from your own source.
+
+  **If the server no longer starts,** keep a copy of the whole data folder and don't delete
+  anything. You can still export tables, one at a time. With a vault, set
+  `REDDB_CERTIFICATE` too:
+
+  ```sh
+  red dump --path data.rdb -c orders -o orders.jsonl
+  ```
+
+  In our test, all confirmed rows of the tables were in the export. `red dump` can't export
+  vectors or graphs.
+- **With many tables, `GET /health` can answer `503` permanently, although the server works**
+  (measured in v1.62.24; a fix is being written). In our test this began at about 320 tables
+  with names of 40 letters. Longer names lower the number. Queries, `CREATE` and checkpoints
+  still work, and a restart doesn't change it.
+
+  **If your platform restarts the server when a check fails, let it check `/health/live`.** To
+  decide whether to send requests, use `/health/ready`. Both answered `200` in this state.
+  `GET /ready` answers `503` too.
 - **Don't join a view. A `JOIN` with a view gives wrong rows, and a `DELETE` that uses
   one can delete every row** (not fixed in v1.62.24). There is no error. In v1.62.23, 50
   of the 55 simple joins with a view that we tried were wrong, also with a view like
@@ -265,7 +336,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   | Way to set the mode | Result |
   |---|---|
   | `REDDB_DURABILITY` | works at every start |
-  | `SET CONFIG durability.mode` | works at once, but only until the next restart |
+  | `SET CONFIG durability.mode` | don't use it: it lasts only until the next restart, and [can lose rows](#known-issues) |
   | `PUT /config/durability.mode` | no effect, although the answer is `200` |
   | `durability.mode` in the configuration file | no effect |
   | `REDDB_DURABILITY_MODE` | no effect |
@@ -1432,10 +1503,59 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Once the table has rows, `CREATE TABLE IF NOT EXISTS` answers ok but repairs nothing.**
   Missing default values and duplicates stay, and new rows can still break the rules.
-- **In a cluster, the first `INSERT` into a table that nobody created can lose rows** (not new:
-  measured in v1.62.23 and v1.62.24; a fix is planned). The server answers ok, but some of the
-  rows can't be found afterwards. Always run `CREATE TABLE` first in a cluster. Single servers
-  and replicas are not affected.
+- **In a cluster, some writes can be lost, although the server answers with success** (not new;
+  a fix is planned). Create the table first with `CREATE TABLE`. Then write only with SQL over
+  `POST /query`, or with `query()` of our clients. Other writes can be lost or change only a
+  part of the rows:
+  - `psql` and other PostgreSQL tools, and `COPY`;
+  - `insert`, `bulkInsert` and `inputStream` of the clients;
+  - the `/collections/…` addresses;
+  - the first `INSERT` into a table that was not created before.
+
+  If this happened to you, stop writing to that table and copy the data folders of all servers.
+
+  **`SELECT` through the PostgreSQL port can also return only a part of the rows,** without an
+  error, when the cluster has more servers than copies of each row
+  ([`replication_factor`](https://docs.reddb.io/guide/cluster/#collection-replication)).
+  Backups made with `pg_dump` can be incomplete for the same reason. Read with SQL over
+  `POST /query`, and don't use `pg_dump` there.
+
+  Single servers, and a primary with replicas, are not affected.
+- **`red delete` deletes nothing, although it reports `ok`** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). It answers `delete ok (0 rows affected)`. `DELETE` and `UPDATE`
+  with `WHERE _entity_id = ...` also change nothing, although `SELECT` finds the row with that
+  condition. **If you deleted data with `red delete`, check whether it is still there.** Use SQL
+  with `rid`:
+
+  ```sh
+  red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
+  ```
+
+- **Over gRPC, a document that you read by its `rid` can arrive as invalid JSON** (measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens with `SELECT * FROM events WHERE rid = 1029`
+  on documents: the text in `result_json` contains the document in a binary form. The stored
+  document is right. Use `WHERE rid IN (1029)`, or HTTP. Tables are not affected.
+- **Don't name a table or collection `any`, `_any`, `entity`, `universal` or `mixed`**
+  (measured in v1.62.24; a fix is planned). `SELECT ... FROM mixed` then also returns rows of
+  other tables, while `COUNT(*)` is right. Use another name.
+- **On a replica, approximate vector search can miss new vectors** (measured in v1.62.24; a fix
+  is planned). `VECTOR SEARCH ... MODE APPROXIMATE` doesn't find vectors that arrive after the
+  first approximate search on that replica. The vectors are stored. Use the default search,
+  `MODE EXACT`: it found every vector in our tests. A restart only helps for the vectors that
+  the replica has at that moment.
+- **`SEARCH CONTEXT ... DEPTH n` can leave out connected nodes of a graph** (measured in v1.62.23
+  and v1.62.24; a fix is planned), without an error, after the first checkpoint or a restart.
+  To read the neighbours of a node, use
+  `GRAPH NEIGHBORHOOD 'alice' DEPTH 2 DIRECTION both`.
+- **Binary answers over RedWire can contain `NULL` instead of a value** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). This affects columns of the types `BIGINT`, `DECIMAL`, `DATE`,
+  `UUID`, `BLOB` and `EMAIL`, without an error. The stored data is right. Only programs that ask
+  for binary answers are affected, such as those that call `query_binary_with` of the Rust
+  client. The usual query calls of our clients don't. Use those.
+- **Some driver calls are refused** (not new; a fix is planned). Over gRPC and HTTP, `insert`,
+  bulk insert, `get` and `delete` by ID can return an error, depending on the driver. Nothing is
+  stored in that case. Use `query()` with SQL, or RedWire. `get` over RedWire tells only whether
+  the item exists. [See the table](../clients/drivers.md#which-calls-work).
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a
@@ -1664,18 +1784,19 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - **In a stream with a retention period, a row without `created_at` doesn't appear in
   `SELECT`** (not new: measured in v1.62.23, not fixed in v1.62.24). The row is stored, and
   `COUNT(*)` includes it. Always write `created_at` in the `INSERT`, with `NOW()`.
-- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart**
-  (not new: measured in v1.62.23, not fixed in v1.62.24). `CA_QUERY` and `ML_CLASSIFY` then
-  return `NULL` without an error. Register both again after every start, and run
-  `CA_REFRESH`.
+- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart
+  in versions up to v1.62.24.** `CA_QUERY` and `ML_CLASSIFY` then return `NULL` without an
+  error. In those versions, register both again after every start. Later versions keep them,
+  except on a read-only server or a replica. The results of an aggregate are not kept in any
+  version, so run `CA_REFRESH` after a start.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as
 pending. See
-[`src/storage/query/executors/window.rs`](../../src/storage/query/executors/window.rs),
-[`src/storage/query/executors/cte.rs`](../../src/storage/query/executors/cte.rs),
+[`window.rs`](../../../crates/reddb-engine/src/query/executors/window.rs),
+[`cte.rs`](../../../crates/reddb-server/src/storage/query/executors/cte.rs),
 and
-[`src/storage/query/executors/aggregation.rs`](../../src/storage/query/executors/aggregation.rs)
+[`aggregation.rs`](../../../crates/reddb-engine/src/query/executors/aggregation.rs)
 for the surface.
 
 ## Planned for Future Releases

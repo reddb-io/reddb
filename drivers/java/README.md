@@ -53,7 +53,7 @@ using the legacy RedWire `Query` frame.
 
 ```java
 byte[] rows = conn.query(
-    "VECTOR SEARCH embeddings SIMILAR TO $1 LIMIT $2",
+    "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2",
     new float[]{0.1f, 0.2f, 0.3f},
     10
 );

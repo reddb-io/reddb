@@ -284,6 +284,8 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
         .expect("walk");
     assert!(asked);
     assert!(manager.get_with(on_disk, |_| ()).is_some(), "not loaded");
+    // The rows on disk are read through this reference, so it keeps the file open.
+    drop(manager);
 
     assert_eq!(whole_copies(&runtime), Vec::<String>::new());
     assert_eq!(notes(&runtime, 1, all), committed);
