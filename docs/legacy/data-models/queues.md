@@ -133,7 +133,7 @@ CREATE QUEUE urgent_tasks PRIORITY
 CREATE QUEUE tasks WITH DLQ failed_tasks MAX_ATTEMPTS 3
 
 -- Keep deliveries in memory only, see "Deliveries after a restart"
-CREATE QUEUE tasks LEASE_DURABILITY VOLATILE
+CREATE QUEUE tasks WORK LEASE_DURABILITY VOLATILE
 
 -- Combined: bounded FANOUT queue with TTL
 CREATE QUEUE updates FANOUT MAX_SIZE 50000 WITH TTL 1h
@@ -333,20 +333,38 @@ and how often. Pushed and acknowledged messages are stored in both modes.
 | Messages that a worker had received | stay with that worker until its deadline | available to every worker at once |
 | `delivery_count` and `attempts` | continue | start again at 1 |
 
+> [!WARNING]
+> **Use `VOLATILE` only for `WORK` queues for now.** A group of a `FANOUT` queue can
+> miss messages with it, or get one twice without a restart. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 `VOLATILE` saves a write to disk for every delivery. Use it when a message may
 be processed twice, and note that `MAX_ATTEMPTS` starts again too: a message
 that always fails can be delivered more than `MAX_ATTEMPTS` times if the server
 restarts in between.
 
 After a restart, read the messages again. Don't use a `delivery_id` that a
-`VOLATILE` queue issued before. The same applies when you change the setting:
-an `ACK` for a message that was received before the change fails, and the message
-is delivered again.
+`VOLATILE` queue issued before.
+
+Choose the setting when you create the queue:
 
 ```sql
-CREATE QUEUE jobs MAX_ATTEMPTS 5 LEASE_DURABILITY VOLATILE
-ALTER QUEUE jobs SET LEASE_DURABILITY DURABLE
+CREATE QUEUE jobs WORK MAX_ATTEMPTS 5 LEASE_DURABILITY VOLATILE
 ```
+
+If you change it later, messages that a worker has received and not acknowledged
+are treated differently in each direction:
+
+- **From `VOLATILE` to `DURABLE`:** they are delivered again, and an `ACK` for the
+  earlier delivery fails. A message can be processed twice.
+- **From `DURABLE` to `VOLATILE`, on a `WORK` queue:** they are **not delivered
+  again**, not even after a restart. Let the workers finish and acknowledge what they
+  have before you make this change. If it has already happened, change the queue back
+  and wait until the deadline of those messages has passed:
+
+  ```sql
+  ALTER QUEUE jobs SET LEASE_DURABILITY DURABLE
+  ```
 
 ### Pending messages
 
