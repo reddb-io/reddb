@@ -6923,9 +6923,14 @@ mod tests {
             };
             statements.push(format!("DELETE FROM docs WHERE {condition} {returning}"));
         }
-        for set in ["n = n + 1", "copy = org", "copy = deep.org, n = NULL"] {
+        for (set, condition) in [
+            // Refused for a document without the field, in both forms.
+            ("n = n + 1", "WHERE n IS NOT NULL"),
+            ("copy = org", ""),
+            ("copy = deep.org, n = NULL", ""),
+        ] {
             statements.push(format!(
-                "UPDATE docs SET {set} RETURNING code, org, n, copy"
+                "UPDATE docs SET {set} {condition} RETURNING code, org, n, copy"
             ));
         }
         statements.push("UPDATE docs SET hit = 1 ORDER BY n DESC LIMIT 1".into());

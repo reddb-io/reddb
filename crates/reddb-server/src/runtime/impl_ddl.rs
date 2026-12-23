@@ -5028,7 +5028,12 @@ mod tests {
                 let events: Vec<_> = queue_payloads(&rt, "docs_events")
                     .into_iter()
                     .map(|event| {
-                        let part = |name: &str| event.get(name).cloned();
+                        // The default form repeats the fields that an UPDATE
+                        // changed next to the body, the text form does not.
+                        let part = |name: &str| {
+                            let row = event.get(name)?;
+                            row.get("body").or(Some(row)).cloned()
+                        };
                         (
                             part("op").and_then(|op| op.as_str().map(String::from)),
                             part("before"),
