@@ -2146,7 +2146,8 @@ fn execute_runtime_canonical_table_query_inner(
     // non-hypertable collections fall through untouched: the pruner keeps
     // every chunk conservatively, so `kept` is non-empty and the scan
     // proceeds as before.
-    if let Some(spec) = db.hypertables().get(&query.table) {
+    let spec = db.hypertables().get(&query.table);
+    if let Some(spec) = spec.filter(|spec| spec.chunks_complete) {
         let chunks = db.hypertables().show_chunks(&query.table);
         if !chunks.is_empty() {
             let kept = crate::storage::query::planner::hypertable_pruning::prune_hypertable_chunks(

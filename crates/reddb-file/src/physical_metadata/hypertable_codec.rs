@@ -91,6 +91,9 @@ pub(super) fn hypertable_json_value(hypertable: &PersistedPhysicalHypertable) ->
     if let Some(seal) = hypertable.projection_seal {
         object.insert("projection_seal".to_string(), serde_json::json!(seal));
     }
+    if hypertable.chunks_complete {
+        object.insert("chunks_complete".to_string(), serde_json::json!(true));
+    }
     object.insert(
         "chunks".to_string(),
         serde_json::Value::Array(
@@ -119,6 +122,10 @@ pub(super) fn hypertable_from_json_value(
         projection_seal: object
             .get("projection_seal")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        chunks_complete: object
+            .get("chunks_complete")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         chunks: object
             .get("chunks")
             .and_then(serde_json::Value::as_array)

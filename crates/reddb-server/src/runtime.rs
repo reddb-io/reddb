@@ -2123,6 +2123,7 @@ pub(crate) use authz::denied_columns::DENIED_COLUMN;
 mod background_tasks;
 pub mod batch_insert;
 pub mod blockchain_kind;
+pub(crate) mod chunk_list;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
