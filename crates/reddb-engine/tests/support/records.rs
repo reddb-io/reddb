@@ -161,6 +161,24 @@ fn projection() {
         "binary body overrides shadow field"
     );
     assert!(!projected.contains_column("nested"));
+    // The text of the whole document only where it can be read.
+    let text = Value::Json(br#"{"answer":42,"nested":{"n":7}}"#.to_vec());
+    for (names, whole) in [
+        (vec!["answer"], false),
+        (vec!["answer", "missing_1"], false),
+        (vec!["answer", "body"], true),
+        (vec!["BODY"], true),
+        (vec!["nested.n"], true),
+    ] {
+        let columns: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        for record in [
+            runtime_table_record_from_entity_ref_projected(document, &columns),
+            runtime_table_record_from_entity_projected(document.clone(), &columns),
+        ] {
+            let record = record.expect("projected document");
+            assert_eq!(record.get("body"), whole.then_some(&text), "{names:?}");
+        }
+    }
     let schema = Arc::new(vec![
         "answer".into(),
         "created_at".into(),
