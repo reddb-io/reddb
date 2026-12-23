@@ -770,7 +770,7 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
         Some(&Value::DecimalText("12.5000000000000000".into()))
     );
     assert_eq!(record.get("integer_division"), Some(&Value::Integer(8)));
-    assert_eq!(record.get("float_division"), Some(&Value::Integer(10)));
+    assert_eq!(record.get("float_division"), Some(&Value::Float(10.0)));
 }
 
 #[test]
@@ -938,7 +938,7 @@ fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
     );
     assert_eq!(
         record.get("float_total"),
-        Some(&Value::Integer(36_028_797_018_963_968))
+        Some(&Value::Float(36_028_797_018_963_968.0))
     );
 }
 

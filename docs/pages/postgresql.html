@@ -4,6 +4,7 @@
 <p>Start a disposable database on loopback, then run the second command in another terminal. A local server without an auth store accepts loopback trust connections.</p>
 <pre><code class="language-bash">red server --path ./local.rdb --pg-bind 127.0.0.1:5432
 psql 'postgres://reddb@127.0.0.1:5432/reddb' -c 'SELECT 1'</code></pre>
+<aside data-note="warning" title="SET LOCAL TENANT has no effect here"><p>Over the PostgreSQL port, the server answers <code>SET</code> to <code>SET LOCAL TENANT</code>, but the following statements run <strong>without</strong> a tenant. Put <code>WITHIN TENANT 'name'</code> in front of each statement, or use a login with its own tenant.</p></aside>
 <h2 id="pgx">Go with pgx</h2>
 <p>Pass the URI to pgx v5 or pgxpool. The default pgx execution mode supports bound parameters. In this example <code>DATABASE_URL</code> contains the connection URI.</p>
 <pre><code class="language-go">pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))

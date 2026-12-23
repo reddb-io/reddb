@@ -161,12 +161,12 @@ Don't use counters for money: they calculate with floating-point numbers. Use an
 
 ```sql
 -- Register fields for eventual consistency
-SET CONFIG 'ec.wallets.fields' = '["balance", "points"]'
-SET CONFIG 'ec.wallets.balance.reducer' = 'sum'
-SET CONFIG 'ec.wallets.balance.mode' = 'async'
-SET CONFIG 'ec.wallets.balance.interval_secs' = '60'
-SET CONFIG 'ec.wallets.points.reducer' = 'sum'
-SET CONFIG 'ec.wallets.points.mode' = 'sync'
+SET CONFIG ec.wallets.fields = '["balance", "points"]';
+SET CONFIG ec.wallets.balance.reducer = 'sum';
+SET CONFIG ec.wallets.balance.mode = 'async';
+SET CONFIG ec.wallets.balance.interval_secs = '60';
+SET CONFIG ec.wallets.points.reducer = 'sum';
+SET CONFIG ec.wallets.points.mode = 'sync';
 ```
 
 The settings are read once, when the server starts. After a checkpoint has moved them to disk, a restart doesn't find them, and the field counts with the defaults again: `sum` and `async`, without a background worker.

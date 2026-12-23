@@ -2016,7 +2016,14 @@ fn build_runtime_with_bootstrap(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        crate::runtime::disk_space_monitor::DiskSpaceMonitor::new(watch_dir, 90).spawn();
+        use crate::runtime::disk_space_monitor::{
+            DiskSpaceMonitor, CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT,
+        };
+        let config = runtime.clone();
+        DiskSpaceMonitor::new(watch_dir, move || {
+            config.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
+        })
+        .spawn();
     }
 
     // #214 — inotify config hot-reload watcher. Watches the config file

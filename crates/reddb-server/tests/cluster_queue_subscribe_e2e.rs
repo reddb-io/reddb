@@ -31,10 +31,10 @@ use reddb_server::wire::redwire::start_redwire_listener_on;
 use reddb_types::Value;
 use reddb_wire::redwire::{
     build_auth_response_anonymous_payload, build_client_hello_frame, build_query_frame,
-    build_request_frame, decode_queue_ack_ok, decode_queue_push_batch_event, decode_queue_push_ok,
-    encode_frame, encode_queue_ack, encode_queue_push, encode_queue_subscribe, read_frame_async,
-    BinaryQueuePayload, BinaryQueueSide, FrameBuilder, MessageKind, QueueAckRequest,
-    QueuePushRequest, QueueSubscribeRequest, REDWIRE_MAGIC,
+    build_request_frame, build_stream_frame, decode_queue_ack_ok, decode_queue_push_batch_event,
+    decode_queue_push_ok, encode_queue_ack, encode_queue_push, encode_queue_subscribe,
+    read_frame_async, write_frame_async, BinaryQueuePayload, BinaryQueueSide, MessageKind,
+    QueueAckRequest, QueuePushRequest, QueueSubscribeRequest, REDWIRE_MAGIC,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -193,9 +193,7 @@ async fn connect_anonymous(addr: std::net::SocketAddr) -> TcpStream {
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("magic");
     let hello = build_client_hello_frame(1, ["anonymous"], 0, None).expect("hello");
-    s.write_all(&encode_frame(&hello))
-        .await
-        .expect("send hello");
+    write_frame_async(&mut s, &hello).await.expect("send hello");
     let ack = read_frame_async(&mut s).await.expect("hello ack");
     assert_eq!(ack.kind, MessageKind::HelloAck);
     let auth = build_request_frame(
@@ -204,7 +202,7 @@ async fn connect_anonymous(addr: std::net::SocketAddr) -> TcpStream {
         build_auth_response_anonymous_payload(),
     )
     .expect("auth");
-    s.write_all(&encode_frame(&auth)).await.expect("send auth");
+    write_frame_async(&mut s, &auth).await.expect("send auth");
     let auth_ok = read_frame_async(&mut s).await.expect("auth ok");
     assert_eq!(auth_ok.kind, MessageKind::AuthOk);
     s
@@ -272,23 +270,21 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     let mut pub_client = connect_anonymous(pub_addr).await;
 
     // 1. Subscribing to an unknown consumer group on a non-owner node must fail before OpenAck.
-    let bad_sub = FrameBuilder::request(10)
-        .kind(MessageKind::QueueSubscribe)
-        .stream_id(99)
-        .payload(
-            encode_queue_subscribe(&QueueSubscribeRequest {
-                queue: queue_name.clone(),
-                group: "does_not_exist".into(),
-                consumer: "c0".into(),
-                prefetch_credits: 4,
-                max_batch: 2,
-            })
-            .expect("encode bad sub"),
-        )
-        .build()
-        .expect("bad sub frame");
-    sub_client
-        .write_all(&encode_frame(&bad_sub))
+    let bad_sub = build_stream_frame(
+        10,
+        99,
+        MessageKind::QueueSubscribe,
+        encode_queue_subscribe(&QueueSubscribeRequest {
+            queue: queue_name.clone(),
+            group: "does_not_exist".into(),
+            consumer: "c0".into(),
+            prefetch_credits: 4,
+            max_batch: 2,
+        })
+        .expect("encode bad sub"),
+    )
+    .expect("bad sub frame");
+    write_frame_async(&mut sub_client, &bad_sub)
         .await
         .expect("send bad sub");
     let bad_reply = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut sub_client))
@@ -302,23 +298,21 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     );
 
     // 2. Open valid QueueSubscribe on the NON-OWNER node while the queue is empty.
-    let sub_frame = FrameBuilder::request(11)
-        .kind(MessageKind::QueueSubscribe)
-        .stream_id(7)
-        .payload(
-            encode_queue_subscribe(&QueueSubscribeRequest {
-                queue: queue_name.clone(),
-                group: "workers".into(),
-                consumer: "c0".into(),
-                prefetch_credits: 2,
-                max_batch: 2,
-            })
-            .expect("encode sub"),
-        )
-        .build()
-        .expect("sub frame");
-    sub_client
-        .write_all(&encode_frame(&sub_frame))
+    let sub_frame = build_stream_frame(
+        11,
+        7,
+        MessageKind::QueueSubscribe,
+        encode_queue_subscribe(&QueueSubscribeRequest {
+            queue: queue_name.clone(),
+            group: "workers".into(),
+            consumer: "c0".into(),
+            prefetch_credits: 2,
+            max_batch: 2,
+        })
+        .expect("encode sub"),
+    )
+    .expect("sub frame");
+    write_frame_async(&mut sub_client, &sub_frame)
         .await
         .expect("send sub");
     let open_ack = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut sub_client))
@@ -351,8 +345,7 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         .expect("encode push"),
     )
     .expect("push frame");
-    pub_client
-        .write_all(&encode_frame(&push_frame))
+    write_frame_async(&mut pub_client, &push_frame)
         .await
         .expect("send push");
     let push_ok = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut pub_client))
@@ -378,22 +371,20 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     assert_eq!(msgs1.len(), 2);
 
     // 5. ACK first 2 messages with auto_refill_credits = true -> receive remaining 2 messages.
-    let ack1 = FrameBuilder::request(12)
-        .kind(MessageKind::QueueAck)
-        .stream_id(7)
-        .payload(
-            encode_queue_ack(&QueueAckRequest {
-                queue: queue_name.clone(),
-                group: "workers".into(),
-                message_ids: msgs1.iter().map(|m| m.message_id).collect(),
-                auto_refill_credits: true,
-            })
-            .expect("encode ack1"),
-        )
-        .build()
-        .expect("ack1 frame");
-    sub_client
-        .write_all(&encode_frame(&ack1))
+    let ack1 = build_stream_frame(
+        12,
+        7,
+        MessageKind::QueueAck,
+        encode_queue_ack(&QueueAckRequest {
+            queue: queue_name.clone(),
+            group: "workers".into(),
+            message_ids: msgs1.iter().map(|m| m.message_id).collect(),
+            auto_refill_credits: true,
+        })
+        .expect("encode ack1"),
+    )
+    .expect("ack1 frame");
+    write_frame_async(&mut sub_client, &ack1)
         .await
         .expect("send ack1");
 
@@ -419,22 +410,20 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     assert_eq!(msgs2.len(), 2);
 
     // ACK final 2 messages and cancel cleanly.
-    let ack2 = FrameBuilder::request(13)
-        .kind(MessageKind::QueueAck)
-        .stream_id(7)
-        .payload(
-            encode_queue_ack(&QueueAckRequest {
-                queue: queue_name.clone(),
-                group: "workers".into(),
-                message_ids: msgs2.iter().map(|m| m.message_id).collect(),
-                auto_refill_credits: false,
-            })
-            .expect("encode ack2"),
-        )
-        .build()
-        .expect("ack2 frame");
-    sub_client
-        .write_all(&encode_frame(&ack2))
+    let ack2 = build_stream_frame(
+        13,
+        7,
+        MessageKind::QueueAck,
+        encode_queue_ack(&QueueAckRequest {
+            queue: queue_name.clone(),
+            group: "workers".into(),
+            message_ids: msgs2.iter().map(|m| m.message_id).collect(),
+            auto_refill_credits: false,
+        })
+        .expect("encode ack2"),
+    )
+    .expect("ack2 frame");
+    write_frame_async(&mut sub_client, &ack2)
         .await
         .expect("send ack2");
     let ack2_ok = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut sub_client))
@@ -443,14 +432,8 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         .expect("ack2 ok");
     assert_eq!(ack2_ok.kind, MessageKind::BulkOk);
 
-    let cancel = FrameBuilder::request(14)
-        .kind(MessageKind::StreamCancel)
-        .stream_id(7)
-        .payload(Vec::new())
-        .build()
-        .expect("cancel");
-    sub_client
-        .write_all(&encode_frame(&cancel))
+    let cancel = build_stream_frame(14, 7, MessageKind::StreamCancel, Vec::new()).expect("cancel");
+    write_frame_async(&mut sub_client, &cancel)
         .await
         .expect("send cancel");
     let end = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut sub_client))
@@ -479,8 +462,7 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
     );
 
     let len_q = build_query_frame(21, &format!("QUEUE LEN {queue_name}")).expect("len frame");
-    pub_client
-        .write_all(&encode_frame(&len_q))
+    write_frame_async(&mut pub_client, &len_q)
         .await
         .expect("send len");
     let len_reply = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut pub_client))

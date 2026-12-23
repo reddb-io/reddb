@@ -1142,6 +1142,32 @@ impl RedDBServer {
         let _ = writeln!(body, "# TYPE reddb_db_size_bytes gauge");
         let _ = writeln!(body, "reddb_db_size_bytes {}", db_size_bytes);
 
+        let disk_used = self.runtime.disk_used_bytes();
+        if !disk_used.is_empty() {
+            let _ = writeln!(
+                body,
+                "# HELP reddb_disk_used_bytes Bytes on disk by kind of file."
+            );
+            let _ = writeln!(body, "# TYPE reddb_disk_used_bytes gauge");
+            for (kind, bytes) in disk_used {
+                let _ = writeln!(body, "reddb_disk_used_bytes{{kind=\"{kind}\"}} {bytes}");
+            }
+        }
+        if let Some((total, available)) = self.runtime.local_volume_bytes() {
+            let _ = writeln!(
+                body,
+                "# HELP reddb_volume_total_bytes Size of the volume with the database file."
+            );
+            let _ = writeln!(body, "# TYPE reddb_volume_total_bytes gauge");
+            let _ = writeln!(body, "reddb_volume_total_bytes {total}");
+            let _ = writeln!(
+                body,
+                "# HELP reddb_volume_available_bytes Free bytes on the volume with the database file."
+            );
+            let _ = writeln!(body, "# TYPE reddb_volume_available_bytes gauge");
+            let _ = writeln!(body, "reddb_volume_available_bytes {available}");
+        }
+
         if let Some(pager) = self.runtime.db().store().pager() {
             let total_pages = pager.page_count().unwrap_or(0);
             let free_pages = pager.free_page_count().unwrap_or(0);
