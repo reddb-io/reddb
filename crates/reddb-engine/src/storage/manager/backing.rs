@@ -538,6 +538,13 @@ impl SegmentManager {
         self.backing.read().is_some()
     }
 
+    /// Load a row into memory without changing it, as a removal does before a
+    /// walk of the base keeps it out.
+    #[doc(hidden)]
+    pub fn load_from_backing_for_test(&self, id: EntityId) -> Result<(), SegmentError> {
+        self.materialize_backing_entity(id)
+    }
+
     /// Execute `f` with a pinned immutable backing view while holding
     /// `self.backing.read()`. Returns `Ok(None)` when the collection has no
     /// paged backing.
