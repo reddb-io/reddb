@@ -170,6 +170,26 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   Write `n / CAST($1 AS FLOAT)`. It was right in the `SELECT`, `WHERE`, `DELETE` and
   `SET` in both versions, and in the `UPDATE` with the subquery from v1.62.24.
+- **A switch to `sync` with `SET CONFIG durability.mode` is lost at a restart, and a
+  crash can then lose confirmed rows** (measured in v1.62.23, not fixed in v1.62.24).
+  This happens if the server starts with `REDDB_DURABILITY=async_window(1000)` or
+  `async`. After the restart it uses that mode again, but `SHOW CONFIG durability.mode`
+  still shows `sync`. In our test with `async_window(1000)`, a killed server lost all 40
+  rows that it had just confirmed. With `async`, rows can be lost too.
+
+  **To change the mode for good, change `REDDB_DURABILITY` and restart the server.**
+  Without this variable, the server starts with `sync`, which is safe.
+
+  | Way to set the mode | Result |
+  |---|---|
+  | `REDDB_DURABILITY` | works at every start |
+  | `SET CONFIG durability.mode` | works at once, but only until the next restart |
+  | `PUT /config/durability.mode` | no effect, although the answer is `200` |
+  | `durability.mode` in the configuration file | no effect |
+  | `REDDB_DURABILITY_MODE` | no effect |
+
+  `SHOW CONFIG` shows the saved value, not the active mode. The option of a table,
+  `WITH (durability = '...')`, is separate.
 - **Automatic failover can lose confirmed rows. Don't set `REDDB_SUPERVISOR_PEERS`
   for a primary with replicas** (measured in v1.62.23, with three servers and the
   default times). Two servers can accept writes as primary at the same time.
