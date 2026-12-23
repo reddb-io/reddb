@@ -1141,7 +1141,7 @@ mod grpc_query_value_tests {
     }
 
     #[tokio::test]
-    async fn grpc_execute_prepared_rejects_a_stale_ddl_epoch() {
+    async fn grpc_execute_prepared_runs_after_a_definition_changed() {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
@@ -1159,7 +1159,7 @@ mod grpc_query_value_tests {
             .execute_query("CREATE TABLE grpc_prepared_epoch (id INTEGER)")
             .expect("execute DDL");
 
-        let error = RedDb::execute_prepared(
+        RedDb::execute_prepared(
             &service,
             Request::new(ExecutePreparedRequest {
                 prepared_id: prepared.prepared_id,
@@ -1167,9 +1167,7 @@ mod grpc_query_value_tests {
             }),
         )
         .await
-        .expect_err("DDL must invalidate the gRPC prepared shape");
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(error.message(), "prepared_needs_replan");
+        .expect("the server plans the statement again");
     }
 
     #[tokio::test]

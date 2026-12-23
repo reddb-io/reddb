@@ -372,7 +372,7 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
 }
 
 #[tokio::test]
-async fn postgres_extended_execute_rejects_stale_ddl_epoch() {
+async fn postgres_extended_execute_runs_after_a_definition_changed() {
     let (addr, _server) = start_server().await;
     let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
 
@@ -383,6 +383,13 @@ async fn postgres_extended_execute_rejects_stale_ddl_epoch() {
         &mut stream,
         b'Q',
         query_body("CREATE TABLE pg_ext_epoch (id INT)"),
+    )
+    .await;
+    read_until_ready(&mut stream).await;
+    write_frontend_frame(
+        &mut stream,
+        b'Q',
+        query_body("INSERT INTO pg_ext_epoch (id) VALUES (1)"),
     )
     .await;
     read_until_ready(&mut stream).await;
@@ -442,14 +449,10 @@ async fn postgres_extended_execute_rejects_stale_ddl_epoch() {
 
     write_frontend_frame(&mut stream, b'E', execute_body("epoch_portal", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-    let stale_frames = read_until_ready(&mut stream).await;
+    let frames = read_until_ready(&mut stream).await;
     assert_eq!(
-        stale_frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
-        b"EZ"
-    );
-    assert_eq!(
-        decode_error_message(&stale_frames[0].1),
-        Some("prepared_needs_replan".to_string())
+        frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"TDCZ"
     );
 
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
