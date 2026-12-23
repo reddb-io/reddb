@@ -1362,8 +1362,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `body` field of the answer. Up to v1.62.23, restart the server first after
   `ADD COLUMN`, because of the problem near the top of this list.
 - **`<>` and `NOT` also match rows whose own value is `NULL`** (measured in
-  v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')` and
-  `tag NOT LIKE 'a%'` include the rows without a `tag`. Standard SQL leaves them
+  v1.62.23). `tag <> 'a'`, `NOT (tag = 'a')`, `tag NOT IN ('a')`,
+  `tag NOT LIKE 'a%'` and `n NOT BETWEEN 1 AND 3` include the rows without a value. Standard SQL leaves them
   out. To leave them out, add `AND tag IS NOT NULL`. A row policy follows the same
   rule, so [add the condition there too](../security/rls.md#hide-some-values).
   With `NOT enabled` and `NOT ILIKE`, up to v1.62.23 a `SELECT` leaves these rows
