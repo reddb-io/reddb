@@ -204,6 +204,30 @@ fn a_hypertable_stays_a_hypertable() {
     run(&rt, "DROP TABLE plain");
     run(&rt, "CREATE TABLE plain (id INT)");
     assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");
+    run(&rt, "INSERT INTO plain (id) VALUES (7)");
+    assert_eq!(text(&rt, "SELECT id FROM plain", "id"), "7");
+}
+
+#[test]
+fn a_dropped_hypertable_stays_dropped_after_a_restart() {
+    let folder = tempfile::tempdir().expect("folder");
+    let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
+    {
+        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        run(
+            &rt,
+            "CREATE HYPERTABLE plain TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+        );
+        run(&rt, "INSERT INTO plain (ts, v) VALUES (3600000000000, 1)");
+        run(&rt, "DROP TABLE plain");
+        run(&rt, "CREATE TABLE plain (id INT)");
+        run(&rt, "INSERT INTO plain (id) VALUES (7)");
+        rt.checkpoint().expect("checkpoint");
+    }
+    let rt = RedDBRuntime::with_options(options).expect("restart");
+    assert!(rt.db().hypertables().get("plain").is_none());
+    assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");
+    assert_eq!(text(&rt, "SELECT id FROM plain", "id"), "7");
 }
 
 #[test]
