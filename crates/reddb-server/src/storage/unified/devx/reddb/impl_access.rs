@@ -1537,7 +1537,7 @@ impl RedDB {
     }
 
     /// Tell the vector index of `collection` about an entity that was stored
-    /// without `create_vector`: on a replica, by a change or by a merge.
+    /// without `create_vector`: on a replica or by a change.
     pub(crate) fn refresh_turbo_vector(&self, collection: &str, entity: &UnifiedEntity) {
         let EntityData::Vector(vector) = &entity.data else {
             return;

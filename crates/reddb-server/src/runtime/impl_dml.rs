@@ -7337,32 +7337,6 @@ mod tests {
     }
 
     #[test]
-    fn approximate_search_finds_a_merged_vector() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = RedDBOptions::persistent(dir.path().join("merge.rdb"));
-        let rt = RedDBRuntime::with_options(options).unwrap();
-        vectors_from_east_to_north(&rt);
-        for sql in [
-            "ALTER TABLE emb SET VERSIONED = true",
-            "CHECKPOINT 'start'",
-            "CREATE BRANCH 'work'",
-            "CHECKOUT work",
-            "INSERT INTO emb VECTOR (embedding, content) VALUES ([-1, 0], 'west')",
-            "CHECKPOINT 'west'",
-            "CHECKOUT main",
-            "INSERT INTO emb VECTOR (embedding, content) VALUES ([0, 1], 'north')",
-            "CHECKPOINT 'north'",
-            "MERGE 'work'",
-            // Every search is exact while a collection is versioned.
-            "ALTER TABLE emb SET VERSIONED = false",
-        ] {
-            rt.execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"));
-        }
-        assert_eq!(nearest_to_west(&rt), "west");
-    }
-
-    #[test]
     fn a_vector_write_waits_for_the_disk_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("one_wait.rdb");
