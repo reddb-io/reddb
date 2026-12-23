@@ -68,6 +68,12 @@ RedDB v0.1 (Beta) has the following known limitations:
   table instead, or put the view in a subquery:
   `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
   at the end of the statement also works.
+- **The server can stop while several connections read at the same time**
+  (v1.62.21 to v1.62.23). It ends with `query buffer released once` in the log.
+  The cause is a wrong check in the memory accounting, not a memory error. It
+  depends on timing, so a server can run for a long time before it happens. No
+  known setting avoids it. Until the fix, let a service manager start the server
+  again, such as systemd with `Restart=always`, or a container restart policy.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
