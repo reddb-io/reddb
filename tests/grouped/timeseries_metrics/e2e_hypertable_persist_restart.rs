@@ -39,6 +39,13 @@ fn hypertable_chunk_metadata_survives_restart() {
     let path = PersistentDbPath::new("hypertable_persist_restart");
     let rt = path.open_runtime();
     let q = &rt;
+    // Today: the server deletes chunks that are older than their TTL while the test runs.
+    let day0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64
+        / DAY_NS
+        * DAY_NS;
 
     q.execute(ExecuteQueryInput {
         query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'".into(),
@@ -50,12 +57,16 @@ fn hypertable_chunk_metadata_survives_restart() {
     {
         let db = rt.db();
         let reg = db.hypertables();
-        for t in [10u64, 100, DAY_NS - 1] {
+        for t in [day0 + 10, day0 + 100, day0 + DAY_NS - 1] {
             reg.route("metrics", t).expect("route day-0");
         }
-        reg.route("metrics", DAY_NS + 5).expect("route day-1");
-        reg.route("metrics", 2 * DAY_NS + 9).expect("route day-2");
-        let last = reg.route("metrics", 5 * DAY_NS).expect("route day-5");
+        reg.route("metrics", day0 + DAY_NS + 5)
+            .expect("route day-1");
+        reg.route("metrics", day0 + 2 * DAY_NS + 9)
+            .expect("route day-2");
+        let last = reg
+            .route("metrics", day0 + 5 * DAY_NS)
+            .expect("route day-5");
 
         // Exercise the bits that are NOT derivable from row data: a
         // sealed flag and a per-chunk TTL override must persist too.
@@ -107,7 +118,7 @@ fn hypertable_chunk_metadata_survives_restart() {
     let recovered = rt.db().hypertables().show_chunks("metrics");
     let last = recovered
         .iter()
-        .find(|c| c.id.start_ns == 5 * DAY_NS)
+        .find(|c| c.id.start_ns == day0 + 5 * DAY_NS)
         .expect("day-5 chunk recovered");
     assert!(last.sealed, "sealed flag must survive restart");
     assert_eq!(last.ttl_override_ns, Some(3 * HOUR_NS));
@@ -116,21 +127,23 @@ fn hypertable_chunk_metadata_survives_restart() {
     // duplicate / incorrect allocation.
     let db = rt.db();
     let reg = db.hypertables();
-    let routed = reg.route("metrics", 42).expect("route after restart");
-    assert_eq!(routed.start_ns, 0, "post-restart write routes to day-0");
+    let routed = reg
+        .route("metrics", day0 + 42)
+        .expect("route after restart");
+    assert_eq!(routed.start_ns, day0, "post-restart write routes to day-0");
     assert_eq!(
         reg.show_chunks("metrics").len(),
         4,
         "post-restart write must not allocate a new chunk"
     );
     // The existing chunk's row_count advanced from the recovered value.
-    let day0 = reg
+    let first = reg
         .show_chunks("metrics")
         .into_iter()
-        .find(|c| c.id.start_ns == 0)
+        .find(|c| c.id.start_ns == day0)
         .expect("day-0 chunk");
     assert_eq!(
-        day0.row_count, 4,
+        first.row_count, 4,
         "3 pre-restart rows + 1 post-restart row in day-0 chunk"
     );
 }
