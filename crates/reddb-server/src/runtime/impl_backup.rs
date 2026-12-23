@@ -290,15 +290,8 @@ impl RedDBRuntime {
                 // /metrics and /admin/status so the operator can decide.
                 match self.commit_policy() {
                     crate::replication::CommitPolicy::AckN(n) if n > 0 => {
-                        let timeout = std::env::var("RED_REPLICATION_ACK_TIMEOUT_MS")
-                            .ok()
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(5_000);
-                        let outcome = self.await_replica_acks(
-                            archived_lsn,
-                            n,
-                            std::time::Duration::from_millis(timeout),
-                        );
+                        let timeout = self.inner.commit_settings.ack_timeout;
+                        let outcome = self.await_replica_acks(archived_lsn, n, timeout);
                         match outcome {
                             crate::replication::AwaitOutcome::Reached(count) => {
                                 tracing::debug!(
@@ -315,7 +308,7 @@ impl RedDBRuntime {
                                     archived_lsn,
                                     observed,
                                     required,
-                                    timeout_ms = timeout,
+                                    timeout_ms = timeout.as_millis() as u64,
                                     "ack_n: timed out waiting for replicas; backup uploaded but DR posture degraded"
                                 );
                             }
