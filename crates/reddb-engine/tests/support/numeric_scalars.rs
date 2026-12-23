@@ -181,10 +181,10 @@ fn legacy_precision() {
     assert_eq!(operand.as_f64(), -1.0);
     assert_eq!(
         arith_binop("ADD", Value::UnsignedInteger(u64::MAX), Value::Integer(1)),
-        Value::Integer(0)
+        Value::Null
     );
-    // Integers stay exact above 2^53. Only a result that does not fit still
-    // takes the way through f64.
+    // Integers stay exact above 2^53. A result that does not fit has no value
+    // (B-744): this function can't report an error.
     assert_eq!(
         arith_binop(
             "ADD",
@@ -195,7 +195,7 @@ fn legacy_precision() {
     );
     assert_eq!(
         arith_binop("ADD", Value::Integer(i64::MAX), Value::Integer(1)),
-        Value::Integer(i64::MAX)
+        Value::Null
     );
 }
 
@@ -227,6 +227,7 @@ fn cast_validation() {
     for (input, target, expected) in [
         (Value::text("42"), DataType::Integer, Value::Integer(42)),
         (Value::text("invalid"), DataType::Integer, Value::Null),
+        (Value::Float(1e300), DataType::Integer, Value::Null),
         (Value::Integer(-1), DataType::UnsignedInteger, Value::Null),
         (
             Value::UnsignedInteger(u64::MAX),

@@ -392,7 +392,7 @@ fn eval_runtime_filter_adapter(case: &Case) -> String {
     };
     match evaluate_runtime_filter_result_with_db(None, &record, &filter, None, None) {
         Ok(value) => value.to_string(),
-        Err(crate::RedDBError::Query(message)) if message.contains("arithmetic overflow") => {
+        Err(crate::RedDBError::Query(message)) if message.contains("numeric overflow") => {
             "error:overflow".to_string()
         }
         Err(crate::RedDBError::Query(message)) if message.contains("division by zero") => {
