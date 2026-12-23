@@ -290,9 +290,11 @@ the original requests.
 
 ## 5. Retention
 
-Old rows aren't deleted automatically, also not with a `TTL` on the hypertable. Delete
-them yourself, for example once a day. This removes the rows before a time in Unix
-nanoseconds:
+To delete each row 90 days after its insertion, add `RETENTION 90 d` when you create the
+hypertable. A `TTL` on the hypertable doesn't delete rows.
+
+In a hypertable that already exists, delete old rows yourself, for example once a day. This
+removes the rows before a time in Unix nanoseconds:
 
 ```sql
 ALTER TABLE access_log SET APPEND_ONLY = false;
@@ -444,7 +446,7 @@ Check `last_error` in `red.materialized_views` and run
 `REFRESH MATERIALIZED VIEW access_5m` to see any refresh error directly.
 
 **Q: Disk usage keeps climbing.**
-A hypertable keeps all rows until you
+Without `RETENTION`, a hypertable keeps all rows until you
 [delete them](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable), also with
 a `TTL`.
 
