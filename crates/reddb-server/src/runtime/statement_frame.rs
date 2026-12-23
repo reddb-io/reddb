@@ -7,8 +7,9 @@ use super::execution_context::capture_current_snapshot;
 use super::impl_core::{
     collections_referenced, current_auth_identity, current_connection_id, current_tenant,
     has_with_prefix, intent_lock_modes_for, peek_top_level_as_of_with_table,
-    query_has_volatile_builtin, query_is_ask_statement, ConfigSnapshotGuard, CurrentSnapshotGuard,
-    KvStoreGuard, SecretStoreGuard, SnapshotContext, TxLocalTenantGuard,
+    query_has_volatile_builtin, query_is_ask_statement, query_reads_changing_state,
+    ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext,
+    TxLocalTenantGuard,
 };
 use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
@@ -548,7 +549,7 @@ impl StatementExecutionFrame {
                     let peer = super::execution_context::current_peer_ip();
                     key.push_str(&format!("\u{001e}{peer:?}"));
                 }
-                (key, has_volatile_plan)
+                (key, has_volatile_plan || query_reads_changing_state(query))
             }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from

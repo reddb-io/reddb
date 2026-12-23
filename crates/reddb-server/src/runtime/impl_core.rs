@@ -193,6 +193,38 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
         b"$red.secret",
         b"$kv",
     ];
+    query_has_token(sql, VOLATILE_TOKENS)
+}
+
+/// Whether a function in the query answers from the clock or from state that
+/// can change without a write to a collection the query names, or changes such
+/// state itself. Its plan can be cached, its result cannot.
+pub(super) fn query_reads_changing_state(sql: &str) -> bool {
+    query_has_token(
+        sql,
+        &[
+            b"now(",
+            b"current_date",
+            b"current_time",
+            b"kv(",
+            b"semantic_cache_",
+            b"ml_classify(",
+            b"ml_predict_proba(",
+            b"model_register(",
+            b"model_drop(",
+            b"list_models(",
+            b"show_models(",
+            b"hypertable_",
+            b"list_hypertables(",
+            b"show_hypertables(",
+            b"ts_adaptive_",
+        ],
+    )
+}
+
+/// Whether the text has one of the lowercase tokens, in any case. A token that
+/// ends in `(` also stands for a call with a space before the parenthesis.
+fn query_has_token(sql: &str, tokens: &[&[u8]]) -> bool {
     let bytes = sql.as_bytes();
     let has_dollar = bytes.contains(&b'$');
     let has_paren = bytes.contains(&b'(');
@@ -200,7 +232,11 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
     if !has_dollar && !has_paren && !has_underscore {
         return false;
     }
-    let contains_ascii_ci = |needle: &[u8]| -> bool {
+    let contains_ascii_ci = |token: &[u8]| -> bool {
+        let (needle, is_call) = match token.strip_suffix(b"(") {
+            Some(name) => (name, true),
+            None => (token, false),
+        };
         if needle.len() > bytes.len() {
             return false;
         }
@@ -208,11 +244,13 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
         let mut i = 0;
         let limit = bytes.len() - needle.len();
         while i <= limit {
+            let rest = &bytes[i + needle.len()..];
             if bytes[i].to_ascii_lowercase() == first
                 && bytes[i + 1..i + needle.len()]
                     .iter()
                     .zip(&needle[1..])
                     .all(|(a, b)| a.to_ascii_lowercase() == *b)
+                && (!is_call || rest.trim_ascii_start().first() == Some(&b'('))
             {
                 return true;
             }
@@ -220,7 +258,7 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
         }
         false
     };
-    VOLATILE_TOKENS.iter().any(|needle| {
+    tokens.iter().any(|needle| {
         if needle[0] == b'$' {
             has_dollar && contains_ascii_ci(needle)
         } else if needle.contains(&b'(') {
