@@ -1494,6 +1494,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `ALTER COLLECTION … SET RETENTION` on a time series and `POST /logs/{name}/retention`
   succeed without an error, but delete nothing.
   See [Expiry and Retention](../data-models/partition-ttl.md).
+- **`SUM` over a time range of a hypertable can change from a whole number to a `FLOAT`**
+  (in versions since v1.62.20; a fix is planned). The sum itself stays right. But once newer
+  rows have started the next chunk and a checkpoint has run, a calculation with the sum can
+  give another result: `270 / 4` is `67` before that and `67.5` after it. Dividing by `4.0`
+  doesn't avoid this. Give the sum a fixed type in an outer query:
+
+  ```sql
+  SELECT CAST(s AS FLOAT) / 4 AS quarter
+  FROM (SELECT SUM(value) AS s FROM cpu WHERE ts BETWEEN 2 AND 7) x;
+  ```
+
+  Use `CAST(s AS INTEGER)` if you want a whole number.
 - **In a stream with a retention period, a row without `created_at` doesn't appear in
   `SELECT`** (not new: measured in v1.62.23, not fixed in v1.62.24). The row is stored, and
   `COUNT(*)` includes it. Always write `created_at` in the `INSERT`, with `NOW()`.
