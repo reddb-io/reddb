@@ -31,8 +31,12 @@ DEPENDS ON add_display_name
 AS
   UPDATE users
   SET display_name = user_name
-  WHERE display_name IS NULL;
+  WHERE display_name IS NULL
+    AND user_name IS NOT NULL;
 ```
+
+Keep the second condition. Without it, the migration fails if a row was inserted without
+`user_name`.
 
 **Phase 3: Apply phases 1 and 2**
 
