@@ -1210,18 +1210,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   restart and `red compact` don't change that. A new column with the same name
   shows the old values again.
 
-  To remove the values, empty the column too. This also works if you dropped it
+  To hide the values from queries, empty the column too. This also works if you dropped it
   long ago:
 
   ```sql
   UPDATE users SET phone = NULL;
   ALTER TABLE users DROP COLUMN phone;
-  VACUUM users;
   ```
 
-  After the `UPDATE`, queries no longer show the values, but they can stay in the
-  database file until the `VACUUM`. Some values can stay in the file after that too, so
-  treat the folder and its backups as still containing them. Two places still keep them:
+  After the `UPDATE`, queries no longer show the values. **Old values can stay in the
+  database file, also after `red compact`, and we have no tested way to remove them
+  from it yet.** Treat the data folder as still containing them. Two other places also
+  keep them:
   - **Backups** from before. Delete those yourself.
   - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and
     they stay in the file, also after `VACUUM FULL` and `red compact`. To hide them

@@ -7,14 +7,17 @@ Grab-bag of PG-compatible commands that don't fit other doc pages:
 
 ### VACUUM
 
-Triggers segment/page flush + planner stats refresh. Optional
-`FULL` rewrites entities into compacted segments; without `FULL` the
-command reclaims tombstoned tuples but keeps the segment layout.
+Removes old row versions that no running transaction needs, and refreshes
+the planner statistics. `FULL` also compacts the stored data.
+
+A standalone server removes old row versions by itself, a little at a time,
+unless `runtime.mvcc.autovacuum.enabled` is `false`. So it doesn't need this
+command as a routine step. A primary or a replica doesn't remove them by itself.
 
 ```sql
 VACUUM;             -- every collection
 VACUUM users;        -- just users
-VACUUM FULL users;   -- aggressive rewrite
+VACUUM FULL users;   -- also compact the stored data
 ```
 
 ### ANALYZE
@@ -27,8 +30,6 @@ whenever you notice plan regressions.
 ANALYZE;             -- every collection
 ANALYZE users;        -- just users
 ```
-
-Both commands are idempotent and safe to run during live traffic.
 
 ## Schemas
 

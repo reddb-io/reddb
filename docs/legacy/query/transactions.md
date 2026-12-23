@@ -9,7 +9,7 @@ The v1 table-row guarantee is the MVCC history-store contract from
 and [PRD #432](https://github.com/reddb-io/reddb/issues/432): SQL
 table rows use stable logical identity, versioned `UPDATE`, tombstone
 `DELETE`, first-committer-wins conflict checks, atomic `TxCommitBatch`
-recovery, and manual `VACUUM` for obsolete history.
+recovery, and later removal of obsolete history.
 
 Non-table models keep their existing documented transaction behavior
 until each path adopts the same history-store resolver. Some paths
@@ -217,8 +217,8 @@ ROLLBACK;
 ```
 
 Autocommit table-row `DELETE` uses the same tombstone/history path as
-explicit transactions. Physical removal is a maintenance concern for
-manual `VACUUM`.
+explicit transactions. A standalone server removes these rows by itself later;
+see the notes about automatic clean-up below.
 
 ## Commit recovery boundary
 

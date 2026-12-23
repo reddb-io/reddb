@@ -150,8 +150,8 @@ their authority are preserved. Runtime checkpoints serialize probabilistic
 snapshots before discarding these records. A turbo index rebuild also scans the
 durable vector entities because an existing snapshot may be older than the WAL.
 
-`VACUUM FULL` currently vacuums MVCC history and checkpoints. It does not rewrite
-or shrink a native paged file. Use the explicit offline operation to reclaim
+`VACUUM FULL` can make a native paged file smaller, but it doesn't always, and it can
+leave unused space in the file. Use the explicit offline operation to reclaim
 historical physical allocation:
 
 ```sh
