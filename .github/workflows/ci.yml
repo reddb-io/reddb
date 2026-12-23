@@ -359,7 +359,13 @@ jobs:
       - name: Run Rust driver conformance over RedWire
         env:
           RED_BIN: ${{ github.workspace }}/target/debug/red
-        run: cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
+        run: cargo test --locked -p reddb-io-client --features redwire,http,grpc --test conformance redwire
+      - name: Run JavaScript client against the server over RedWire, HTTP and gRPC
+        working-directory: drivers/js-client
+        env:
+          RED_BIN: ${{ github.workspace }}/target/debug/red
+          RED_SMOKE: '1'
+        run: node --test test/redwire-result.test.mjs test/grpc.test.mjs
       - name: Run Rust client router, remote routing, causal fail-closed, and topology E2E regressions
         run: |
           cargo test --locked -p reddb-io-wire --lib sql_routing
