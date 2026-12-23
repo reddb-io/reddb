@@ -203,6 +203,11 @@ logical identity instead of physically removing the row immediately:
    after no active transaction, snapshot, VCS pin, or retention horizon
    can still need them.
 
+> [!WARNING]
+> **For now, run queue commands outside a transaction.** On a server that isn't a primary,
+> `ROLLBACK` doesn't bring back messages that were stored before the last checkpoint or
+> restart: they are lost. See the [known issue](../reference/limitations.md#known-issues).
+
 Queue `ACK` (via `QUEUE POP`) inside a transaction keeps its existing
 tombstone-based transaction behavior: the message is not made
 permanently unavailable until the transaction commits. That is not the
