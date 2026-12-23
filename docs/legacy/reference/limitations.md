@@ -1855,8 +1855,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   The stored data is right. Use HTTP or `QueryWithParams` requests, as the current
   JavaScript client does. Rebuilding the index or restarting the server doesn't help.
-- After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their
-  IDs, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
+- After RedDB has saved a node to disk (at a checkpoint or a restart), `INSERT INTO g EDGE`
+  doesn't find it by its label (measured in v1.62.23 and v1.62.24; a fix is planned). Use the
+  IDs of the nodes, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
 - `ROLLBACK MIGRATION` is always refused. To undo a migration, write a new one
   that reverses the change. Up to v1.62.23, the command could also remove rows
   that others had written to versioned tables. If you used it, compare those
