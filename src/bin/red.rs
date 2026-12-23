@@ -29,6 +29,8 @@ use reddb_client::http::{HttpClient, HttpOptions};
 use reddb_client::{format_query_result, JsonValue, QueryResult, RowFormat};
 use reddb_types::encoding::json_escape;
 
+#[path = "dump/mod.rs"]
+mod dump;
 #[path = "vcs_impact/mod.rs"]
 mod vcs_impact;
 
@@ -2588,212 +2590,40 @@ fn run_cli() {
             // red dump [--path file] [--collection NAME] [-o FILE]
             //
             // JSONL format: one `{"collection": "...", "fields": {...}}` per
-            // line. A full dump also appends one encrypted vault-KV record
-            // for secrets. `restore` reads the same format back. When
-            // --collection is not provided, every collection in the database
-            // is dumped.
+            // line, plus `"model"` for documents and keys. A full dump also
+            // appends one encrypted vault-KV record for secrets. `restore`
+            // reads the same format back. When --collection is not provided,
+            // every collection in the database is dumped.
             let json_mode = wants_json(&result.flags);
-            let rt = open_local_runtime(&result.flags).unwrap_or_else(|err| {
+            let summary = dump::run(&result.flags).unwrap_or_else(|err| {
                 if json_mode {
                     json_error("dump", &err);
                 }
-                eprintln!("error: {err}");
+                eprintln!("dump error: {err}");
                 std::process::exit(1);
             });
-            let auth_store = attach_cli_vault(&rt, false).unwrap_or_else(|err| {
-                if json_mode {
-                    json_error("dump", &err);
-                }
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            });
-            let store = rt.db().store();
-            let mut targets: Vec<String> = match flag_string(&result.flags, "collection") {
-                Some(name) if !name.is_empty() => {
-                    let name =
-                        reddb_engine::storage::system_collection_names::canonical_or_self(&name)
-                            .to_string();
-                    let mut names = vec![name];
-                    if names.iter().all(|name| name != "red.config")
-                        && store.get_collection("red.config").is_some()
-                    {
-                        names.push("red.config".to_string());
-                    }
-                    names
-                }
-                _ => store.list_collections(),
-            };
-            targets.sort();
-            targets.dedup();
-            // Virtual system rows are rebuilt by the runtime, not writable imports.
-            targets.retain(|name| {
-                name == "red.config"
-                    || name == "red.vault"
-                    || (name != "red"
-                        && !name.starts_with("red.")
-                        && !name.starts_with("__red_schema_"))
-            });
-            let output_path = flag_string(&result.flags, "output");
-
-            let mut buf = String::new();
-            let mut total_rows = 0usize;
-            let mut secret_keys = 0usize;
-            if let Some(auth_store) = auth_store.as_ref() {
-                match auth_store.vault_kv_export_encrypted() {
-                    Ok(Some(blob)) => {
-                        let mut keys = auth_store.vault_kv_keys();
-                        keys.sort();
-                        secret_keys = keys.len();
-                        let keys_json = keys
-                            .iter()
-                            .map(|key| reddb::json::Value::String(key.clone()))
-                            .collect();
-                        let mut wrapper = reddb::json::Map::new();
-                        wrapper.insert(
-                            "kind".to_string(),
-                            reddb::json::Value::String("reddb.vault_kv.v1".to_string()),
-                        );
-                        wrapper.insert("encrypted".to_string(), reddb::json::Value::Bool(true));
-                        wrapper.insert("keys".to_string(), reddb::json::Value::Array(keys_json));
-                        wrapper.insert("blob".to_string(), reddb::json::Value::String(blob));
-                        buf.push_str(&reddb::json::Value::Object(wrapper).to_string_compact());
-                        buf.push('\n');
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        if json_mode {
-                            json_error("dump", &err.to_string());
-                        }
-                        eprintln!("dump error: {err}");
-                        std::process::exit(1);
-                    }
-                }
+            if summary.masked > 0 {
+                eprintln!(
+                    "warning: {} password or secret value(s) were exported as ***.                      `red restore` can't bring them back.",
+                    summary.masked
+                );
             }
-
-            for collection in &targets {
-                let manager = match store.get_collection(collection) {
-                    Some(m) => m,
-                    None => continue,
-                };
-                if rt
-                    .db()
-                    .collection_contract(collection)
-                    .is_some_and(|contract| {
-                        contract.declared_model == reddb::catalog::CollectionModel::VAULT
-                    })
-                {
-                    let records = rt
-                        .export_vault_collection_records(collection)
-                        .unwrap_or_else(|error| {
-                            eprintln!("dump error: {error}");
-                            std::process::exit(1);
-                        });
-                    // A newly opened database declares an empty red.vault even
-                    // when no vault pager exists. There is no secret to seal.
-                    if records.is_empty() {
-                        continue;
-                    }
-                    total_rows += records.len();
-                    let exported = (|| -> Result<String, String> {
-                        let pager = store
-                            .pager()
-                            .ok_or("vault dump requires persistent storage")?;
-                        let vault = reddb::auth::vault::Vault::open(pager)
-                            .map_err(|error| error.to_string())?;
-                        let state = reddb::auth::vault::VaultState {
-                            kv: std::collections::HashMap::from([
-                                ("collection".into(), collection.clone()),
-                                ("format_version".into(), store.format_version().to_string()),
-                                ("records".into(), reddb::json!(records).to_string_compact()),
-                            ]),
-                            ..Default::default()
-                        };
-                        vault
-                            .seal_logical_export(&state)
-                            .map_err(|error| error.to_string())
-                    })()
-                    .unwrap_or_else(|error| {
-                        eprintln!("dump error: {error}");
-                        std::process::exit(1);
-                    });
-                    let wrapper = reddb::json!({
-                        "kind": "reddb.vault_entries.v1",
-                        "encrypted": true,
-                        "blob": exported,
-                    });
-                    buf.push_str(&wrapper.to_string_compact());
-                    buf.push('\n');
-                    continue;
-                }
-                // Config resolves repeated keys by newest entity id. Preserve
-                // that insertion order when restore assigns fresh entity ids.
-                let mut entities = manager.query_all(|_| true);
-                entities.sort_unstable_by_key(|entity| entity.id.raw());
-                for entity in entities {
-                    let mut row_obj = reddb::json::Map::new();
-                    if let reddb::storage::EntityData::Row(ref row) = entity.data {
-                        for (name, value) in row.iter_fields() {
-                            row_obj.insert(name.to_string(), value.to_json());
-                        }
-                    }
-                    let mut wrapper = reddb::json::Map::new();
-                    wrapper.insert(
-                        "collection".to_string(),
-                        reddb::json::Value::String(collection.clone()),
-                    );
-                    wrapper.insert("fields".to_string(), reddb::json::Value::Object(row_obj));
-                    let line = reddb::json::Value::Object(wrapper).to_string_compact();
-                    buf.push_str(&line);
-                    buf.push('\n');
-                    total_rows += 1;
-                }
-            }
-
-            match output_path {
-                Some(path) if !path.is_empty() => {
-                    if let Err(e) = std::fs::write(&path, &buf) {
-                        if json_mode {
-                            json_error("dump", &format!("write failed: {e}"));
-                        }
-                        eprintln!("write failed: {e}");
-                        std::process::exit(1);
-                    }
-                    if json_mode {
-                        json_ok(
-                            "dump",
-                            &format!(
-                                "{{\"path\":\"{}\",\"rows\":{},\"collections\":{},\"secret_keys\":{}}}",
-                                path,
-                                total_rows,
-                                targets.len(),
-                                secret_keys
-                            ),
-                        );
-                    } else {
-                        println!(
-                            "dumped {} rows from {} collection(s), {} secret key(s) to {}",
-                            total_rows,
-                            targets.len(),
-                            secret_keys,
-                            path
-                        );
-                    }
-                }
-                _ => {
-                    // Stdout stream.
-                    print!("{}", buf);
-                    if json_mode {
-                        json_ok(
-                            "dump",
-                            &format!(
-                                "{{\"rows\":{},\"collections\":{},\"secret_keys\":{}}}",
-                                total_rows,
-                                targets.len(),
-                                secret_keys
-                            ),
-                        );
-                    }
-                }
+            if json_mode {
+                let path = summary.path.as_ref().map_or_else(String::new, |path| {
+                    format!("\"path\":\"{}\",", json_escape(path))
+                });
+                json_ok(
+                    "dump",
+                    &format!(
+                        "{{{path}\"rows\":{},\"collections\":{},\"secret_keys\":{}}}",
+                        summary.rows, summary.collections, summary.secret_keys
+                    ),
+                );
+            } else if let Some(path) = &summary.path {
+                println!(
+                    "dumped {} rows from {} collection(s), {} secret key(s) to {}",
+                    summary.rows, summary.collections, summary.secret_keys, path
+                );
             }
         }
 
@@ -2999,8 +2829,16 @@ fn run_cli() {
                         continue;
                     }
                 }
-                let (collection, fields) = match &parsed {
+                let (collection, entity_type, fields) = match &parsed {
                     reddb::json::Value::Object(map) => {
+                        let entity_type = match dump::entity_type(map) {
+                            Ok(entity_type) => entity_type,
+                            Err(error) => {
+                                errors += 1;
+                                eprintln!("line {}: {error}", line_no + 1);
+                                continue;
+                            }
+                        };
                         let embedded_collection = map
                             .get("collection")
                             .and_then(|v| v.as_str())
@@ -3016,7 +2854,7 @@ fn run_cli() {
                         };
                         let fields = map.get("fields").cloned();
                         match (coll, fields) {
-                            (Some(c), Some(f)) => (c, f),
+                            (Some(c), Some(f)) => (c, entity_type, f),
                             _ => {
                                 errors += 1;
                                 continue;
@@ -3059,8 +2897,8 @@ fn run_cli() {
                         break;
                     }
                     cols.push(k.clone());
-                    match reddb::runtime::query_request::ParamValue::decode_json(v) {
-                        Ok(value) => values.push(value.into()),
+                    match dump::decode_value(v) {
+                        Ok(value) => values.push(value),
                         Err(err) => {
                             eprintln!("line {}: {}", line_no + 1, err);
                             invalid = true;
@@ -3078,7 +2916,7 @@ fn run_cli() {
                 }
                 let insert = reddb_rql::ast::InsertQuery {
                     table: collection,
-                    entity_type: reddb_rql::ast::InsertEntityType::Row,
+                    entity_type,
                     columns: cols,
                     value_exprs: Vec::new(),
                     values: vec![values],

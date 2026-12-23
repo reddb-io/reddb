@@ -1,9 +1,14 @@
 # CLI logical JSON export
 
-**`red dump` is a partial JSONL export.** For recovery or moving a database,
-use a [physical backup or a snapshot and archived WAL](https://docs.reddb.io/guide/server/#backup).
-A successful exit can accompany an empty file even when SQL returns rows.
-Check counts and representative values against the source before using the export.
+`red dump` writes the current rows of tables, documents and key-value
+collections as JSON lines. It is not a full copy: for recovery or moving a
+database, use a [physical backup or a snapshot and archived WAL](https://docs.reddb.io/guide/server/#backup).
+
+> [!WARNING]
+> **Check dumps made with v1.61.0 to v1.62.23.** They can be empty or miss rows,
+> although the command reported success. Make them again with v1.62.24 or later,
+> which reads the same database files. Dumps from v1.62.23 and earlier can also
+> contain deleted rows and old versions of updated rows.
 
 ## Export and import rows
 
@@ -12,9 +17,20 @@ red dump --path source.rdb -o rows.jsonl
 red restore --path scratch.rdb -i rows.jsonl
 ```
 
+Create the tables before the import, with the same columns as the source.
+Without them, `red restore` creates tables without column types, and a date or
+an amount of money becomes text.
+
+If a collection holds rows that the format can't store, `red dump` fails, names
+the collections and writes nothing. Use `--collection NAME` to export the others
+one at a time. A dump that fails or is interrupted doesn't replace an earlier
+file. An interrupted one can leave a `.partial` file, which you can delete.
+
 Row fields use RedDB's canonical JSON representation. Text is exported as its
 actual contents, booleans and null remain JSON scalars, and exact large integers
-and decimals use `$int`, `$uint` and `$decimal` envelopes. Restore uses the shared parameter decoder and a typed INSERT through the
+and decimals use `$int`, `$uint` and `$decimal` envelopes. Binary data uses
+`$bytes` with base64, and arrays use `$array`. Lines of documents and keys carry
+a `model`, so that they come back as documents and keys. Restore uses the shared parameter decoder and a typed INSERT through the
 runtime execution frame, preserving field names, quotes, backslashes and
 Unicode without SQL-literal escaping. Earlier dumps containing SQL-formatted strings cannot be
 unambiguously repaired: regenerate them from the original database.
@@ -23,11 +39,11 @@ unambiguously repaired: regenerate them from the original database.
 
 - Table definitions, indexes, tenancy and permissions are absent.
 - Typed `SECRET` and `PASSWORD` values serialize as `***`. Import cannot recover
-  those values. Ordinary text can still contain sensitive data.
-- Graph node and edge records can have empty `fields` objects. Their properties
-  and connections cannot be rebuilt from those objects.
-- UUIDs can become text and timestamps can become integers. Numeric arrays bind
-  as f32 vectors during import.
+  those values, and a table that declares such a column rejects the row. Ordinary text can still contain sensitive data.
+- Graphs, vectors, time series, queues and `CONFIG` collections can't be
+  exported.
+- Expiry times, tags and other metadata are absent. Expired rows are left out,
+  and imported rows don't expire.
 
 Virtual `red`, `red.*` and `__red_schema_*` collections are excluded because
 they are rebuilt by the runtime and cannot be inserted into. The exporter also selects
