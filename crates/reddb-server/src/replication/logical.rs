@@ -1948,6 +1948,7 @@ impl LogicalChangeApplier {
                 store
                     .context_index()
                     .index_entity(&record.collection, &entity);
+                db.refresh_turbo_vector(&record.collection, &entity);
                 // Keep HypertableRegistry chunk bounds synchronized on hot-mirrors
                 // and rebalanced nodes so promoted owners retain accurate chunk
                 // pruning and columnar sealing metadata without full scans.

@@ -1721,6 +1721,8 @@ impl RedDBRuntime {
             store
                 .context_index()
                 .index_entity(&applied.collection, &applied.entity);
+            self.db()
+                .refresh_turbo_vector(&applied.collection, &applied.entity);
         }
         // Secondary-index maintenance for SQL UPDATE / JSON-Patch flows.
         // Skip when pre_mutation_fields is empty (entity wasn't a row, or

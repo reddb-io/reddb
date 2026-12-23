@@ -1510,6 +1510,21 @@ impl RedDB {
             .get_or_init(|| Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())))
     }
 
+    /// Tell the vector index of `collection` about an entity that was stored
+    /// without `create_vector`: on a replica, by a change or by a merge.
+    pub(crate) fn refresh_turbo_vector(&self, collection: &str, entity: &UnifiedEntity) {
+        let EntityData::Vector(vector) = &entity.data else {
+            return;
+        };
+        let state = self
+            .turbo_collections
+            .get()
+            .and_then(|states| states.lock().get(collection).cloned());
+        if let Some(state) = state {
+            state.refresh(entity.id, &vector.dense);
+        }
+    }
+
     /// Look up (or lazily create) the runtime state for a turbo
     /// collection. Returns `None` for collections that are not marked
     /// `turbo` in the catalog.
