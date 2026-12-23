@@ -51,7 +51,9 @@ The first-boot presets are `simple` (default, creates nothing), `production`
 (one policy-governed admin with an allow-all policy), `cloud` (a head admin
 plus a customer admin), and `regulated` (no admin; installs audit/evidence
 guardrails and enables query-audit infrastructure). `production` and `cloud`
-auto-enable auth and the vault. `regulated` doesn't turn on the login. Every preset is policy-first — see
+auto-enable auth and the vault. `regulated` doesn't turn on the login: add
+`--vault --require-auth` and [create the first administrator](../deployment/first-boot.md#bootstrap-presets).
+Every preset is policy-first — see
 [First Boot Contract](../deployment/first-boot.md#bootstrap-presets) for the
 per-preset behavior and credential flags.
 

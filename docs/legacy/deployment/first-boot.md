@@ -113,7 +113,27 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
 | `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
 
-`regulated` doesn't turn on the login.
+`regulated` doesn't turn on the login. Add `--vault --require-auth`, then create the first
+administrator with `POST /auth/bootstrap` before you open the port to others. Keep the
+`certificate` from the answer: you need it at every later start.
+`REDDB_USERNAME` and `REDDB_PASSWORD` have no effect with this preset.
+
+```bash
+red server --path ./data.rdb --http-bind 127.0.0.1:5000 \
+  --bootstrap-preset regulated --vault --require-auth
+
+# In a second terminal:
+curl -X POST http://127.0.0.1:5000/auth/bootstrap \
+  -H 'content-type: application/json' \
+  -d '{"username": "root", "password": "<password>"}'
+```
+
+Later starts use the certificate and the same login options:
+
+```bash
+REDDB_CERTIFICATE='<certificate>' red server --path ./data.rdb \
+  --http-bind 127.0.0.1:5000 --vault --require-auth
+```
 
 Admin credentials are supplied per preset:
 
