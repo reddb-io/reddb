@@ -225,13 +225,17 @@ pub(crate) fn runtime_vector_matches(
         // An RLS predicate can reject every normally overfetched candidate.
         // Consider the whole index before authorizing and exact ranking;
         // limiting first would lose lower-scoring records the caller may read.
-        let search_k = if rls_enabled || effective_vector_filter(query).is_some() {
-            collection_count
+        let mut candidates_left = if rls_enabled || effective_vector_filter(query).is_some() {
+            usize::MAX
         } else {
-            k.saturating_mul(RERANK_OVERFETCH).min(collection_count)
+            k.saturating_mul(RERANK_OVERFETCH)
         };
         let raw = {
             let index = state.index.read();
+            // Deleted and replaced vectors stay in the index. They must not
+            // take the places of vectors that can be found.
+            let removed = index.len().saturating_sub(collection_count);
+            let search_k = candidates_left.saturating_add(removed);
             stats.approximate_distance_evaluations = index.len() as u64;
             if crate::runtime::function_budget::active() {
                 index.search_checked(
@@ -250,6 +254,9 @@ pub(crate) fn runtime_vector_matches(
             crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
         let needs_metadata = rls_enabled || filter.is_some();
         for hit in raw {
+            if candidates_left == 0 {
+                break;
+            }
             crate::runtime::function_budget::charge(1)?;
             stats.candidates_examined += 1;
             let (entity, metadata) = if needs_metadata {
@@ -284,6 +291,7 @@ pub(crate) fn runtime_vector_matches(
                 stats.visibility_rejected += 1;
                 continue;
             }
+            candidates_left -= 1;
             if rls_enabled
                 && !runtime.search_entity_rls_allowed_with_metadata(
                     &query.collection,
@@ -1462,6 +1470,44 @@ mod b144_vector_topk_tests {
                     // The first search builds the cache when it is missing.
                     search(&rt, &sql);
                     assert_eq!(search(&rt, &sql).0, full, "{metric}: {sql}");
+                }
+            }
+        }
+    }
+
+    /// Deleted vectors stay in the index of `CREATE VECTOR`.
+    #[test]
+    fn approximate_search_finds_the_rest_after_deletes() {
+        let rt = runtime("cosine");
+        let query = vector(42);
+        let near = search(
+            &rt,
+            &format!("VECTOR SEARCH v SIMILAR TO {query} MODE EXACT LIMIT 200"),
+        )
+        .0;
+        for hit in &near {
+            let Some(Value::Text(content)) = &hit.3 else {
+                panic!("content: {:?}", hit.3);
+            };
+            let delete = format!("DELETE FROM v WHERE content = '{content}'");
+            let deleted = rt.execute_query(&delete).expect(&delete);
+            assert_eq!(deleted.affected_rows, 1, "{delete}");
+        }
+        for filter in ["", "WHERE bucket = 7", "WHERE bucket < 50 AND tag != 't3'"] {
+            for limit in [1, 10, ROWS - 200, ROWS, ROWS * 2] {
+                let sql = |mode: &str| {
+                    format!("VECTOR SEARCH v SIMILAR TO {query} {filter} MODE {mode} LIMIT {limit}")
+                };
+                let full = search(&rt, &sql("EXACT")).0;
+                let (hits, stats) = search(&rt, &sql("APPROXIMATE"));
+                assert_eq!(stats.access_path, "vector_turbo_search");
+                assert_eq!(hits.len(), full.len(), "{filter} {limit}");
+                if !filter.is_empty() || limit >= ROWS - 200 {
+                    // Every vector is a candidate, so the answer is exact.
+                    assert_eq!(hits, full, "{filter} {limit}");
+                } else {
+                    let most = limit * 32 + near.len();
+                    assert!(stats.candidates_examined <= most as u64);
                 }
             }
         }
