@@ -16,4 +16,5 @@ These calls need an update of the client library, because the client asked for a
 
 - `get` and `delete` over HTTP, in every client. In the JavaScript and the Rust client, `delete` now answers `0` for a row that does not exist, as over RedWire.
 - `insert` and `bulkInsert` over HTTP in the Java, Kotlin, .NET and C++ clients.
+- `Scan` of the Go HTTP client.
 - `ping` over HTTP in the Java, Kotlin, .NET, PHP and Dart clients, and the health calls of the C++ and Zig clients.

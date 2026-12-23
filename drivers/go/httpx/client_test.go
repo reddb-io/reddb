@@ -299,23 +299,26 @@ func TestClient_StructuredOverloadError(t *testing.T) {
 
 func TestClient_Scan(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/scan", func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var obj map[string]any
-		_ = json.Unmarshal(body, &obj)
+	mux.HandleFunc("/collections/x/scan", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.RawQuery != "limit=2" {
+			t.Errorf("request = %s %s", r.Method, r.URL)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":     true,
-			"result": map[string]any{"records": []any{obj}},
+			"result": map[string]any{"records": []any{}},
 		})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	c, _ := NewClient(Options{BaseURL: srv.URL})
-	out, err := c.Scan(context.Background(), map[string]any{"collection": "x"})
+	out, err := c.Scan(context.Background(), map[string]any{"collection": "x", "limit": 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out == nil {
 		t.Fatal("nil result")
+	}
+	if _, err := c.Scan(context.Background(), map[string]any{"limit": 2}); err == nil {
+		t.Fatal("a scan without a collection needs an error")
 	}
 }

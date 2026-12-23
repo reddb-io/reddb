@@ -209,13 +209,25 @@ func (c *Client) BulkInsert(ctx context.Context, collection string, payloads []a
 	return parseEnvelope(resp)
 }
 
-// Scan posts an ad-hoc scan request and returns the parsed envelope.
+// Scan reads the rows of params["collection"] and returns the parsed envelope.
+// The other entries of params, such as "limit" and "offset", go into the query
+// string.
 func (c *Client) Scan(ctx context.Context, params map[string]any) (any, error) {
-	body, err := json.Marshal(params)
-	if err != nil {
-		return nil, fmt.Errorf("httpx: encode scan: %w", err)
+	collection, _ := params["collection"].(string)
+	if collection == "" {
+		return nil, fmt.Errorf("httpx: scan needs params[%q]", "collection")
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/scan", body)
+	query := url.Values{}
+	for name, value := range params {
+		if name != "collection" {
+			query.Set(name, fmt.Sprint(value))
+		}
+	}
+	path := "/collections/" + url.PathEscape(collection) + "/scan"
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	resp, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
