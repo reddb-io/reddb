@@ -1,6 +1,9 @@
 //! `red dump`: writes tables, documents and key-value collections as JSON
 //! lines that `red restore` reads back.
 
+mod definitions;
+mod secrets;
+
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -13,6 +16,7 @@ use reddb::cli::types::FlagValue;
 use reddb::json::{Map, Value as JsonValue};
 use reddb::physical::CollectionContract;
 use reddb::runtime::query_request::ParamValue;
+use reddb::runtime::RowExpiry;
 use reddb::storage::{EntityData, UnifiedEntity};
 use reddb::RedDBRuntime;
 use reddb_engine::storage::system_collection_names::canonical_or_self;
@@ -20,14 +24,19 @@ use reddb_rql::ast::InsertEntityType;
 use reddb_types::encoding::base64::Base64;
 use reddb_types::Value;
 
+use definitions::Definitions;
+pub(super) use definitions::{Contents, KIND as DEFINITIONS_KIND};
+pub(super) use secrets::{Found as FoundSecrets, Secrets};
+
 #[derive(Default)]
 pub(super) struct Summary {
     pub(super) path: Option<String>,
     pub(super) rows: usize,
     pub(super) collections: usize,
     pub(super) secret_keys: usize,
-    /// Passwords and secrets that were written as `***`.
-    pub(super) masked: usize,
+    /// Passwords and secrets that aren't in the dump.
+    pub(super) secrets: usize,
+    pub(super) not_included: Vec<String>,
 }
 
 pub(super) fn run(flags: &HashMap<String, FlagValue>) -> Result<Summary, String> {
@@ -47,19 +56,36 @@ pub(super) fn run(flags: &HashMap<String, FlagValue>) -> Result<Summary, String>
     if !unsupported.is_empty() {
         return Err(unsupported_error(&unsupported));
     }
+    let targets = definitions::parents_first(&rt, targets);
+    let definitions = Definitions::of(&rt, &targets)?;
 
     let mut summary = Summary {
         path: super::flag_string(flags, "output").filter(|path| !path.is_empty()),
         collections: targets.len(),
+        not_included: definitions.not_included.clone(),
         ..Summary::default()
     };
     match summary.path.clone() {
         Some(path) => write_file(Path::new(&path), |out| {
-            export(&rt, auth_store.as_ref(), &targets, out, &mut summary)
+            export(
+                &rt,
+                auth_store.as_ref(),
+                &targets,
+                &definitions,
+                out,
+                &mut summary,
+            )
         })?,
         None => {
             let mut out = BufWriter::new(io::stdout().lock());
-            export(&rt, auth_store.as_ref(), &targets, &mut out, &mut summary)?;
+            export(
+                &rt,
+                auth_store.as_ref(),
+                &targets,
+                &definitions,
+                &mut out,
+                &mut summary,
+            )?;
             out.flush().map_err(write_error)?;
         }
     }
@@ -107,7 +133,7 @@ fn unsupported(rt: &RedDBRuntime, targets: &[String]) -> Result<Vec<String>, Str
             continue;
         }
         let mut supported = true;
-        rt.for_each_dump_row(collection, |entity| {
+        rt.for_each_dump_row(collection, |entity, _| {
             supported = is_supported(collection, contract.as_ref(), entity);
             false
         })
@@ -212,9 +238,11 @@ fn export(
     rt: &RedDBRuntime,
     auth_store: Option<&Arc<AuthStore>>,
     targets: &[String],
+    definitions: &Definitions,
     out: &mut dyn Write,
     summary: &mut Summary,
 ) -> Result<(), String> {
+    write_line(out, &definitions.to_line())?;
     if let Some(auth_store) = auth_store {
         let blob = auth_store
             .vault_kv_export_encrypted()
@@ -240,17 +268,16 @@ fn export(
             export_vault(rt, collection, out, summary)?;
             continue;
         }
+        let has_default_ttl = rt.db().collection_default_ttl_ms(collection).is_some();
         let mut written = Ok(());
-        rt.for_each_dump_row(collection, |entity| {
+        rt.for_each_dump_row(collection, |entity, expiry| {
             written = match &entity.data {
                 EntityData::Row(row) if is_supported(collection, contract.as_ref(), entity) => {
                     let fields = row
                         .iter_fields()
                         .map(|(name, value)| {
-                            if matches!(value, Value::Password(_) | Value::Secret(_)) {
-                                summary.masked += 1;
-                            }
                             let value = encode_value(value, enum_variants(contract.as_ref(), name));
+                            summary.secrets += secrets::marks(&value);
                             (name.to_string(), value)
                         })
                         .collect::<Map<_, _>>();
@@ -258,7 +285,16 @@ fn export(
                     if fields.is_empty() && !row.columns.is_empty() {
                         Err(format!("'{collection}' has a row without column names"))
                     } else {
-                        write_line(out, &row_line(collection, contract.as_ref(), fields))
+                        let mut line = row_line(collection, contract.as_ref(), fields);
+                        // `null`: the default time to live of the table
+                        // doesn't apply to this row.
+                        if has_default_ttl || expiry.expires_at_ms.is_some() {
+                            line.insert(EXPIRES_AT.to_string(), number(expiry.expires_at_ms));
+                        }
+                        if expiry.ttl_ms.is_some() {
+                            line.insert(TTL_MS.to_string(), number(expiry.ttl_ms));
+                        }
+                        write_line(out, &JsonValue::Object(line))
                     }
                 }
                 _ => Err(unsupported_error(std::slice::from_ref(collection))),
@@ -275,7 +311,7 @@ fn row_line(
     collection: &str,
     contract: Option<&CollectionContract>,
     fields: Map<String, JsonValue>,
-) -> JsonValue {
+) -> Map<String, JsonValue> {
     let mut line = Map::new();
     line.insert(
         "collection".to_string(),
@@ -292,7 +328,34 @@ fn row_line(
         line.insert("model".to_string(), JsonValue::String(model.to_string()));
     }
     line.insert("fields".to_string(), JsonValue::Object(fields));
-    JsonValue::Object(line)
+    line
+}
+
+const EXPIRES_AT: &str = "expires_at_ms";
+const TTL_MS: &str = "ttl_ms";
+
+fn number(value: Option<u64>) -> JsonValue {
+    value.map_or(JsonValue::Null, |value| match i64::try_from(value) {
+        Ok(value) => JsonValue::Integer(value),
+        Err(_) => JsonValue::Decimal(value.to_string()),
+    })
+}
+
+/// When the row of `line` expires. `None`: the dump doesn't tell, because it is
+/// from an earlier version or the row never expires.
+pub(super) fn expiry(line: &Map<String, JsonValue>) -> Result<Option<RowExpiry>, String> {
+    let read = |key: &str| match line.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} {value} isn't a time in milliseconds")),
+    };
+    let expiry = RowExpiry {
+        expires_at_ms: read(EXPIRES_AT)?,
+        ttl_ms: read(TTL_MS)?,
+    };
+    Ok(line.contains_key(EXPIRES_AT).then_some(expiry))
 }
 
 fn export_vault(
@@ -355,6 +418,7 @@ fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
         JsonValue::Object([(tag.to_string(), value)].into_iter().collect())
     };
     match value {
+        Value::Password(_) | Value::Secret(_) => secrets::mark(),
         Value::Blob(bytes) => tagged("$bytes", JsonValue::String(Base64::Standard.encode(bytes))),
         // JSON has no such numbers, and one would replace the whole line by `null`.
         Value::Float(number) if !number.is_finite() => {
@@ -392,8 +456,11 @@ fn encode_value(value: &Value, enum_variants: &[String]) -> JsonValue {
     }
 }
 
-/// The opposite of `encode_value`, for `red restore`.
+/// The opposite of `encode_value`, for `red restore`. A secret is `NULL`.
 pub(super) fn decode_value(value: &JsonValue) -> Result<Value, String> {
+    if secrets::is_mark(value) {
+        return Ok(Value::Null);
+    }
     if let JsonValue::Object(map) = value {
         if let (1, Some(JsonValue::Array(items))) = (map.len(), map.get("$array")) {
             let items = items.iter().map(decode_value).collect::<Result<_, _>>()?;
@@ -439,6 +506,21 @@ mod tests {
         }
         let nan = decode_value(&encode_value(&Value::Float(f64::NAN), &[]));
         assert!(matches!(nan, Ok(Value::Float(number)) if number.is_nan()));
+    }
+
+    #[test]
+    fn a_secret_is_only_marked_and_comes_back_empty() {
+        let secret = || Value::Secret(b"hidden".to_vec());
+        let password = Value::Password("hash".to_string());
+        let value = Value::Array(vec![Value::text("***"), secret(), password]);
+        let line = encode_value(&value, &[]);
+        assert_eq!(secrets::marks(&line), 2);
+        let line = line.to_string_compact();
+        assert!(!line.contains("hidden") && !line.contains("hash"), "{line}");
+        let json: JsonValue = reddb::json::from_str(&line).expect("valid JSON");
+        let empty = Value::Array(vec![Value::text("***"), Value::Null, Value::Null]);
+        assert_eq!(decode_value(&json), Ok(empty));
+        assert_eq!(decode_value(&encode_value(&secret(), &[])), Ok(Value::Null));
     }
 
     #[test]

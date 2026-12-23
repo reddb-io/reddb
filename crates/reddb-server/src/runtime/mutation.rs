@@ -1771,6 +1771,10 @@ pub(crate) fn enforce_tenant_fields(
     let Some(tenant_column) = runtime.tenant_column(collection) else {
         return Ok(());
     };
+    // A dumped row keeps what it had.
+    if runtime.importing_dump(collection) {
+        return Ok(());
+    }
     let active_tenant = crate::runtime::execution_context::current_tenant();
     if let Some((root, tail)) = tenant_column.split_once('.') {
         let existing = fields

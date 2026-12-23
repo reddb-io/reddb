@@ -30,6 +30,10 @@ impl RedDBRuntime {
         let Some(tenant_col) = self.tenant_column(&query.table) else {
             return Ok(None);
         };
+        // A dumped row keeps what it had.
+        if self.importing_dump(&query.table) {
+            return Ok(None);
+        }
         if let Some(index) = query
             .columns
             .iter()
