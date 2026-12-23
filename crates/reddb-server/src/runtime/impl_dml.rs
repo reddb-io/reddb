@@ -4185,8 +4185,8 @@ impl RedDBRuntime {
     }
 
     /// Whether `expr` has no value because one of its operands is `NULL`. It
-    /// also has none after an overflow, a division by zero or with a wrong
-    /// type, and a name that is no column is an error.
+    /// also has none after a division by zero or with a wrong type, and a name
+    /// that is no column is an error.
     fn has_null_operand(
         &self,
         table: &str,

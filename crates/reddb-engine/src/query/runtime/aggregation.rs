@@ -1010,10 +1010,9 @@ fn update_extreme_value_slot<H: AggregateHost>(
 }
 
 pub fn sum_f64_to_value(f: f64) -> Value {
-    if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
-        Value::Integer(f as i64)
-    } else {
-        Value::Float(f)
+    match reddb_types::types::f64_to_i64(f) {
+        Some(whole) if f.fract() == 0.0 => Value::Integer(whole),
+        _ => Value::Float(f),
     }
 }
 

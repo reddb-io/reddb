@@ -502,6 +502,9 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost for
         self.functions.set(self.functions.get() + 1);
         Ok(arguments.first().cloned())
     }
+    fn numeric_overflow(&self, _operation: &str) -> Result<Option<Value>, Self::Error> {
+        Err("numeric overflow")
+    }
 }
 fn try_evaluate(host: &FallibleProbe, expression: &Expr) -> Result<Option<Value>, &'static str> {
     reddb_engine::query::runtime::expression::try_evaluate_runtime_expr_with_host(host, expression)
@@ -510,6 +513,73 @@ fn unreadable() -> Expr {
     function("CONFIG", vec![literal(Value::text("unreadable"))])
 }
 fn fallible_error_propagation() {
+    let host = FallibleProbe::default();
+    let cast = |value, target| Expr::Cast {
+        inner: Box::new(literal(value)),
+        target,
+        span: Span::synthetic(),
+    };
+    let big = || literal(Value::Integer(i64::MAX));
+    let small = || literal(Value::BigInt(i64::MIN));
+    for expression in [
+        binary(BinOp::Add, big(), integer(1)),
+        binary(BinOp::Sub, small(), integer(1)),
+        binary(BinOp::Mul, big(), integer(2)),
+        binary(BinOp::Div, small(), integer(-1)),
+        binary(
+            BinOp::Mul,
+            literal(Value::Float(1e300)),
+            literal(Value::Float(1e300)),
+        ),
+        binary(
+            BinOp::Add,
+            literal(Value::UnsignedInteger(u64::MAX)),
+            integer(1),
+        ),
+        unary(UnaryOp::Neg, small()),
+        cast(Value::Float(9_223_372_036_854_775_808.0), DataType::Integer),
+        cast(Value::Float(-1e300), DataType::BigInt),
+        cast(Value::Float(f64::NAN), DataType::Integer),
+        cast(
+            Value::Float(18_446_744_073_709_551_616.0),
+            DataType::UnsignedInteger,
+        ),
+    ] {
+        assert_eq!(try_evaluate(&host, &expression), Err("numeric overflow"));
+    }
+    for (expression, expected) in [
+        (binary(BinOp::Mod, small(), integer(-1)), Value::Integer(0)),
+        (
+            binary(BinOp::Sub, big(), integer(1)),
+            Value::Integer(i64::MAX - 1),
+        ),
+        (
+            binary(
+                BinOp::Add,
+                literal(Value::UnsignedInteger(1 << 63)),
+                integer(1),
+            ),
+            Value::UnsignedInteger((1 << 63) + 1),
+        ),
+        (
+            binary(
+                BinOp::Sub,
+                literal(Value::UnsignedInteger(1 << 63)),
+                integer(1),
+            ),
+            Value::Integer(i64::MAX),
+        ),
+        (
+            cast(Value::Float(-9_223_372_036_854_775_808.0), DataType::BigInt),
+            Value::BigInt(i64::MIN),
+        ),
+        (
+            cast(Value::Float(-2.9), DataType::Integer),
+            Value::Integer(-2),
+        ),
+    ] {
+        assert_eq!(try_evaluate(&host, &expression), Ok(Some(expected)));
+    }
     for expression in [
         unary(UnaryOp::Not, unreadable()),
         binary(BinOp::Add, integer(1), unreadable()),
