@@ -899,10 +899,13 @@ impl LogicalWalSpool {
         Self::sync_written(&self.path, &mut state)?;
         state.writer = None;
         let previous_lsn = state.current_lsn;
-        let mut retained: Vec<_> = reddb_file::read_and_repair_logical_wal_entries(&self.path)?
-            .into_iter()
-            .filter(|entry| entry.lsn > upto_lsn)
-            .collect();
+        // Only the kept part is read: after an upgrade the rest can be large.
+        let start_offset = state.seek_floor_offset(upto_lsn);
+        let mut retained: Vec<_> =
+            reddb_file::read_logical_wal_entries_from(&self.path, start_offset)?
+                .into_iter()
+                .filter(|entry| entry.lsn > upto_lsn)
+                .collect();
         for entry in &mut retained {
             entry.term = logical_wal_entry_term(entry);
         }
@@ -1160,6 +1163,14 @@ impl Drop for BackgroundPruneGuard {
     fn drop(&mut self) {
         self.flag.store(false, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// The parts of the replication log to clean up. The next cleanup can start
+/// when this is dropped.
+pub(crate) struct DueLogCleanup {
+    pub(crate) segments: bool,
+    pub(crate) spool: bool,
+    _turn: BackgroundPruneGuard,
 }
 
 const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 2_048;
@@ -2770,38 +2781,49 @@ impl PrimaryReplication {
             .map(|plan| plan.segment_bytes)
     }
 
+    /// What may be cleaned up after a replica confirmed its position. `None`
+    /// when there is nothing to do or another cleanup is still running.
+    pub(crate) fn begin_due_log_cleanup(&self, current_lsn: u64) -> Option<DueLogCleanup> {
+        // The turn comes first: a cleanup that can't start now must not mark
+        // its segments as checked.
+        let turn = self.try_begin_background_prune()?;
+        let segments = self
+            .wal_segment_bytes()
+            .is_some_and(|bytes| self.should_check_wal_segment_prune(current_lsn, bytes));
+        let spool = self.spool_prune_candidate();
+        (segments || spool).then_some(DueLogCleanup {
+            segments,
+            spool,
+            _turn: turn,
+        })
+    }
+
     pub(crate) fn spool_prune_candidate(&self) -> bool {
-        if self
-            .prune_in_flight
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return false;
-        }
-        let Some(spool) = &self.logical_wal_spool else {
-            return false;
-        };
-        let Some(floor) = self.retention_floor_lsn() else {
-            return false;
-        };
-        let keep_tail = primary_wal_prune_keep_tail();
+        self.logical_wal_spool.is_some()
+            && self
+                .retention_floor_lsn()
+                .is_some_and(|floor| self.spool_prune_target(floor).is_some())
+    }
+
+    /// Last record that may leave `logical.wal` now, if a rewrite is worth it.
+    fn spool_prune_target(&self, floor: u64) -> Option<u64> {
+        let target = floor.saturating_sub(primary_wal_prune_keep_tail());
         let stride = primary_wal_prune_stride();
-        let target = floor.saturating_sub(keep_tail);
-        if target == 0 {
-            return false;
-        }
         let prev_pruned = self
             .last_spool_pruned_lsn
             .load(std::sync::atomic::Ordering::Acquire);
         // Fast lock-free stride gate: avoids locking `LogicalWalSpool` on
         // every inline binary ACK when fewer than `stride` LSNs have advanced
         // since the last prune (`B-39`).
-        if target < prev_pruned.saturating_add(stride) {
-            return false;
+        if target == 0 || target < prev_pruned.saturating_add(stride) {
+            return None;
         }
-        let Ok(Some(oldest)) = spool.oldest_lsn() else {
-            return false;
-        };
-        target >= oldest.saturating_add(stride)
+        let spool = self.logical_wal_spool.as_ref()?;
+        let removable = target.saturating_sub(spool.oldest_lsn().ok()??);
+        // A cleanup writes the kept part again. Without this limit, a replica
+        // that is far behind would cost a rewrite of the whole log per stride.
+        let kept = spool.current_lsn().saturating_sub(target);
+        (removable >= stride.max(kept)).then_some(target)
     }
 
     /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
@@ -2813,9 +2835,9 @@ impl PrimaryReplication {
         &self,
         fork_lsns: &[u64],
     ) -> io::Result<Option<u64>> {
-        let Some(spool) = &self.logical_wal_spool else {
+        if self.logical_wal_spool.is_none() {
             return Ok(None);
-        };
+        }
         let _ = self.drain_async_projections(false);
         let Some(mut floor) = self.retention_floor_lsn() else {
             return Ok(None);
@@ -2823,28 +2845,13 @@ impl PrimaryReplication {
         if let Some(&min_fork) = fork_lsns.iter().min() {
             floor = floor.min(min_fork);
         }
-        let keep_tail = primary_wal_prune_keep_tail();
-        let stride = primary_wal_prune_stride();
-        let target = floor.saturating_sub(keep_tail);
-        if target == 0 {
-            return Ok(None);
-        }
-        let Some(oldest) = spool.oldest_lsn()? else {
+        let Some(target) = self.spool_prune_target(floor) else {
             return Ok(None);
         };
-        if target < oldest.saturating_add(stride) {
-            return Ok(None);
-        }
-        let prev_pruned = self
-            .last_spool_pruned_lsn
-            .load(std::sync::atomic::Ordering::Acquire);
-        if target <= prev_pruned {
-            return Ok(None);
-        }
         // Persist any buffered slot advances BEFORE pruning WAL so restart
         // recovery never sees a slot floor older than the pruned spool.
         self.flush_dirty_slots();
-        let pruned = self.prune_retained_wal_through(target)?;
+        let pruned = self.prune_released_wal_through(target)?;
         if pruned > 0 {
             self.last_spool_pruned_lsn
                 .store(pruned, std::sync::atomic::Ordering::Release);
@@ -2901,10 +2908,25 @@ impl PrimaryReplication {
             .as_ref()
             .map(|store| store.vault_publication_lock.lock());
         self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
+        self.prune_released_wal_locked(archived_lsn)
+    }
+
+    /// Removes only what every replica has. A replica that is far behind keeps
+    /// its place, also while it catches up.
+    fn prune_released_wal_through(&self, upto_lsn: u64) -> io::Result<u64> {
+        self.sync_durable_projections()?;
+        let _publication = self
+            .metadata_store
+            .as_ref()
+            .map(|store| store.vault_publication_lock.lock());
+        self.prune_released_wal_locked(upto_lsn)
+    }
+
+    fn prune_released_wal_locked(&self, upto_lsn: u64) -> io::Result<u64> {
         let prune_lsn = self
             .retention_floor_lsn()
-            .map(|floor| floor.min(archived_lsn))
-            .unwrap_or(archived_lsn);
+            .map(|floor| floor.min(upto_lsn))
+            .unwrap_or(upto_lsn);
         if prune_lsn > 0 {
             if let Some(spool) = &self.logical_wal_spool {
                 spool.prune_through(prune_lsn)?;
