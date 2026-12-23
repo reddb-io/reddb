@@ -217,6 +217,11 @@ A target queue without a `MAX_SIZE` and without a reader grows without a limit
 and can fill the disk. That includes the queue RedDB creates for you. Read the
 events, or create the queue with a `MAX_SIZE` before you subscribe.
 
+`MAX_SIZE` is exact while one connection writes. A write doesn't count messages
+that other connections are still writing, so with several writers the queue can
+hold more: usually one message more for each other writer, but a whole batch, or
+all messages of an open transaction, if that is what the other writer adds.
+
 If the target queue has a `MAX_SIZE` and is full, RedDB routes the payload to
 `<queue>_outbox_dlq`, emits an operator event, and
 updates Prometheus counters:
