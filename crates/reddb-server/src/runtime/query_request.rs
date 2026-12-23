@@ -343,7 +343,9 @@ impl PreparedRegistry {
         // Read before the text: a definition that changes meanwhile makes the
         // plan old, never new.
         let ddl_epoch = runtime.ddl_epoch();
-        let parsed = super::impl_core::parse_for_binding(sql)?;
+        // Each run applies the scope of a `WITHIN` prefix from the text.
+        let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
+        let parsed = super::impl_core::parse_for_binding(statement)?;
         let indices = user_params::collect_indices(&parsed);
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
             let parameter_count = indices.iter().copied().max().map_or(0, |index| index + 1);
@@ -364,7 +366,7 @@ impl PreparedRegistry {
         // A statement whose values would land in the wrong places reports no
         // parameters and runs with the values in its text (B-353).
         let (shape, parameter_count) = match parameterize_query_expr(&parsed) {
-            Some(form) if !mixes_up_values(sql, &form) => (form.shape, form.parameter_count),
+            Some(form) if !mixes_up_values(statement, &form) => (form.shape, form.parameter_count),
             _ => (parsed, 0),
         };
         Ok(PreparedStatement {
@@ -564,12 +566,21 @@ pub struct BoundRequest {
 
 impl BoundRequest {
     /// The bound expression of a prepared request, or `None` for text SQL,
-    /// which the runtime parses inside its own statement frame.
+    /// which the runtime parses inside its own statement frame. It doesn't
+    /// carry the scope of a `WITHIN` prefix; see [`Self::names_a_scope`].
     pub fn prepared_expr(&self) -> Option<&QueryExpr> {
         match &self.statement {
             BoundStatement::Prepared { expr, .. } => Some(expr.as_ref()),
             BoundStatement::Sql { .. } => None,
         }
+    }
+
+    /// Whether the statement has a `WITHIN` prefix. Only `execute_bound`
+    /// applies it, so nothing else may run such a statement.
+    pub(crate) fn names_a_scope(&self) -> bool {
+        let (BoundStatement::Prepared { sql, .. } | BoundStatement::Sql { sql, .. }) =
+            &self.statement;
+        !matches!(super::within_clause::try_strip_within_prefix(sql), Ok(None))
     }
 }
 
@@ -744,13 +755,17 @@ impl<'a> QueryRequestExecutor<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         if let Some(cluster) = self.runtime.cluster_coordinator() {
+            // The router reads the text of a statement with `WITHIN`, as it
+            // does when it is sent unprepared.
+            let names_a_scope = bound.names_a_scope();
             let (sql_ref, params_slice, preparsed): (&str, &[Value], Option<&QueryExpr>) =
                 match &bound.statement {
                     BoundStatement::Sql { sql, params, .. } => {
                         (sql.as_str(), params.as_slice(), None)
                     }
                     BoundStatement::Prepared { sql, expr, params } => {
-                        (sql.as_str(), params.as_slice(), Some(expr.as_ref()))
+                        let expr = (!names_a_scope).then_some(expr.as_ref());
+                        (sql.as_str(), params.as_slice(), expr)
                     }
                 };
             if let Some(cluster_result) = cluster.intercept_query_with_expr(
@@ -1913,6 +1928,146 @@ mod fast_classify_tests {
         // Once for each change, not once for each run.
         assert_eq!(registry.parse_count(), 2);
         executor.execute(request().pinned()).unwrap();
+    }
+
+    const TENANT_ROWS: [&str; 5] = [
+        "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+        "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G'), (3, 'acme', 'B')",
+        "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        "CREATE TABLE side (num INT)",
+        "INSERT INTO side (num) VALUES (1), (2)",
+    ];
+
+    fn values(result: &crate::runtime::RuntimeQueryResult, column: &str) -> Vec<String> {
+        let mut values: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| row.get(column).expect("column").display_string())
+            .collect();
+        values.sort();
+        values
+    }
+
+    #[test]
+    fn a_prepared_statement_runs_in_the_tenant_that_it_names() {
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        let everyone = "SELECT val FROM ten";
+        let before = values(&runtime.execute_query(everyone).unwrap(), "val");
+        for (statement, column, acme, globex) in [
+            ("SELECT val FROM ten", "val", &["A", "B"][..], &["G"][..]),
+            (
+                "SELECT val FROM ten WHERE id IN (1, 2)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT val FROM ten WHERE id IN (SELECT num FROM side)",
+                "val",
+                &["A"],
+                &["G"],
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM ten WHERE id IN (1, 2, 3)",
+                "n",
+                &["2"],
+                &["1"],
+            ),
+            (
+                "WITH t AS (SELECT val FROM ten) SELECT val FROM t",
+                "val",
+                &["A", "B"],
+                &["G"],
+            ),
+        ] {
+            for (tenant, expected) in [("acme", acme), ("globex", globex)] {
+                let sql = format!("WITHIN TENANT '{tenant}' {statement}");
+                assert_eq!(
+                    values(&runtime.execute_query(&sql).unwrap(), column),
+                    expected
+                );
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                for _ in 0..2 {
+                    let result = executor
+                        .execute(QueryRequest::prepared(id, Vec::new()))
+                        .unwrap();
+                    assert_eq!(values(&result, column), expected, "{sql}");
+                    // The next statement of the connection is outside of it.
+                    let after = runtime.execute_query(everyone).unwrap();
+                    assert_eq!(values(&after, "val"), before, "after {sql}");
+                }
+            }
+        }
+
+        let by_id = "WITHIN TENANT 'acme' SELECT val FROM ten WHERE id = $1";
+        let id = registry.prepare(&runtime, by_id).unwrap().id;
+        for (row, expected) in [(1, &["A"][..]), (2, &[]), (3, &["B"])] {
+            let params = vec![ParamValue::Int64(row)];
+            let result = executor
+                .execute(QueryRequest::prepared(id, params.clone()))
+                .unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+            // The same text with values, not prepared.
+            let result = executor.execute(QueryRequest::sql(by_id, params)).unwrap();
+            assert_eq!(values(&result, "val"), expected, "row {row}");
+        }
+
+        // A failed run leaves no tenant behind either.
+        let sql = "WITHIN TENANT 'acme' INSERT INTO ten (id, val) VALUES ($1, $2)";
+        let id = registry.prepare(&runtime, sql).unwrap().id;
+        assert!(executor
+            .execute(QueryRequest::prepared(id, vec![ParamValue::Int64(4)]))
+            .is_err());
+        assert_eq!(
+            values(&runtime.execute_query(everyone).unwrap(), "val"),
+            before
+        );
+        let params = vec![ParamValue::Int64(4), ParamValue::Text("C".to_string())];
+        executor
+            .execute(QueryRequest::prepared(id, params))
+            .unwrap();
+        for (tenant, expected) in [("acme", &["A", "B", "C"][..]), ("globex", &["G"])] {
+            let sql = format!("WITHIN TENANT '{tenant}' {everyone}");
+            assert_eq!(
+                values(&runtime.execute_query(&sql).unwrap(), "val"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_prepared_statement_cannot_name_the_tenant_of_others() {
+        use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).unwrap();
+        for sql in TENANT_ROWS {
+            runtime.execute_query(sql).unwrap();
+        }
+        let clerk = SnapshotBundle {
+            anonymous: false,
+            peer: Default::default(),
+            snapshot: None,
+            auth: Some(("clerk".to_string(), crate::auth::Role::Read)),
+            auth_principal: Some(crate::auth::UserId::scoped("acme", "clerk")),
+            tenant: Some("acme".to_string()),
+        };
+        let registry = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &registry);
+        with_snapshot_bundle(&clerk, || {
+            for (tenant, own) in [("acme", true), ("globex", false)] {
+                let sql =
+                    format!("WITHIN TENANT '{tenant}' SELECT val FROM ten WHERE id IN (1, 2)");
+                let id = registry.prepare(&runtime, &sql).unwrap().id;
+                let prepared = executor.execute(QueryRequest::prepared(id, Vec::new()));
+                assert_eq!(prepared.is_ok(), own, "{sql}");
+                assert_eq!(runtime.execute_query(&sql).is_ok(), own, "{sql}");
+            }
+        });
     }
 
     #[test]

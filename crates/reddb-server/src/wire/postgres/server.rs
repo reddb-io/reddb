@@ -1203,6 +1203,9 @@ fn plan_statement(
     // old, never new.
     let ddl_epoch = runtime.ddl_epoch();
     let query = pg_prepared_body(&text).map_err(|message| ("42601", message.to_string()))?;
+    // The columns are read from the statement behind a `WITHIN` prefix.
+    let statement = crate::runtime::within_clause::inner_statement(query).unwrap_or(query);
+    let (scope, query) = query.split_at(query.len() - statement.len());
     let expanded = if references_temporary_table(query) {
         None
     } else {
@@ -1219,7 +1222,11 @@ fn plan_statement(
     } else {
         (Vec::new(), query.to_owned())
     };
-    let metadata = MetadataQuery::parse(query);
+    let sql = format!("{scope}{sql}");
+    let metadata = scope
+        .is_empty()
+        .then(|| MetadataQuery::parse(query))
+        .flatten();
     let plan = (!sql.is_empty() && metadata.is_none()).then(|| {
         prepared_registry.prepare(
             runtime,
@@ -5990,6 +5997,44 @@ mod tests {
             rows.result.records[0].get("a"),
             Some(&Value::text("second"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_prepared_statement_runs_in_the_tenant_that_it_names() {
+        let runtime = session_runtime(&[
+            "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+            "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G')",
+            "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        ]);
+        let mut client = open_session(&runtime).await;
+        for (tenant, id, val) in [("acme", "1", "A"), ("globex", "2", "G")] {
+            let row = [id, tenant, val].map(|value| Some(value.as_bytes().to_vec()));
+            let within = |statement: &str| format!("WITHIN TENANT '{tenant}' {statement}");
+            for (statement, params) in [
+                (within("SELECT * FROM ten"), &[][..]),
+                (within("SELECT * FROM ten WHERE id IN (1, 2)"), &[]),
+                (
+                    within("SELECT * FROM ten WHERE id = $1::int"),
+                    &[Some(id.as_bytes())],
+                ),
+            ] {
+                let mut frames = vec![
+                    (b'P', parse_body("", &statement, &[])),
+                    (b'D', describe_body(b'S', "")),
+                ];
+                frames.extend(run_statement("", params));
+                let (tags, answer) = exchange(&mut client, frames).await;
+                assert_eq!(tags, "1tT2DCZ", "{statement}: {answer:?}");
+                assert_eq!(
+                    decode_row_description(&answer[2].1)
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect::<Vec<_>>(),
+                    ["id", "org", "val"]
+                );
+                assert_eq!(decode_data_row(&answer[4].1), row, "{statement}");
+            }
+        }
     }
 
     #[tokio::test]
