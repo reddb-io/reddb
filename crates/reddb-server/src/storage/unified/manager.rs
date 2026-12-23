@@ -245,8 +245,10 @@ mod tests {
             (
                 "runtime/impl_graph_commands.rs",
                 include_str!("../../runtime/impl_graph_commands.rs"),
-                0,
-                "native node properties resolve one snapshot-visible, RLS-admitted version",
+                2,
+                "documented exception: since #3620 a spatial search also reads the rows \
+                 on disk. Both scans keep a row only if scan_entity_visible admits it; \
+                 native node properties resolve one snapshot-visible, RLS-admitted version",
             ),
             (
                 "runtime/graph_dsl.rs",
@@ -286,10 +288,10 @@ mod tests {
             (
                 "runtime/impl_queue.rs",
                 include_str!("../../runtime/impl_queue.rs"),
-                8,
+                9,
                 "maintenance: red.queue.meta bookkeeping (config, groups, acks, \
-                 pending, gauge counts) — queue message bodies are \
-                 read through scan. \
+                 pending, gauge counts, also on disk since #3628) — queue \
+                 message bodies are read through scan. \
                  TODO(#2138 follow-up): QUEUE PENDING projects meta rows to clients",
             ),
             (
