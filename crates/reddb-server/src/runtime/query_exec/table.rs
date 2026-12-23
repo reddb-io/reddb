@@ -2467,7 +2467,6 @@ fn execute_runtime_canonical_table_query_inner(
             &query.order_by,
             reuse_rows.then_some(&mut validated),
         )?;
-        let uses_paged_range = paged_result.is_some();
         let sorted_res = match paged_result {
             Some(ids) => Some(ids),
             None => try_sorted_index_lookup(filter, &query.table, idx_store, sorted_lookup_limit)?,
@@ -2487,47 +2486,26 @@ fn execute_runtime_canonical_table_query_inner(
             let mut explicit_cols = extract_select_column_names(&effective_projections);
             let has_added_order_by_columns = append_order_by_columns(&mut explicit_cols, query);
 
-            // Re-apply the full filter — when the filter is a compound AND, the
-            // sorted lookup used only the range predicate to narrow candidates.
-            // Residual predicates (equality, other ranges) must be checked here.
-            //
-            // But: when the filter is a *leaf* predicate (single Between /
-            // Compare / In on a sorted-indexed column) the sorted lookup
-            // already returned exactly the matching ids — every candidate
-            // passes the residual check by construction. Skipping the
-            // re-compile + re-evaluate shaves ~20% off range/filtered
-            // scans on `SELECT * WHERE age BETWEEN X AND Y`.
+            // Check the full filter again. The lookup can use only a part of
+            // it, and a row can change between the lookup and the read.
             let table_name = query.table.as_str();
             let table_alias = query.alias.as_deref().unwrap_or(table_name);
-            let filter_fully_covered = !uses_paged_range
-                && matches!(
+            let schema_arc = db
+                .store()
+                .get_collection(table_name)
+                .and_then(|m| m.column_schema());
+            let compiled_filter = match schema_arc.as_ref() {
+                Some(schema) => super::filter_compiled::CompiledEntityFilter::compile_with_schema(
                     filter,
-                    reddb_rql::ast::Filter::Between { .. }
-                        | reddb_rql::ast::Filter::Compare { .. }
-                        | reddb_rql::ast::Filter::In { .. }
-                );
-            let compiled_filter = if filter_fully_covered {
-                None
-            } else {
-                let schema_arc = db
-                    .store()
-                    .get_collection(table_name)
-                    .and_then(|m| m.column_schema());
-                Some(match schema_arc.as_ref() {
-                    Some(schema) => {
-                        super::filter_compiled::CompiledEntityFilter::compile_with_schema(
-                            filter,
-                            table_name,
-                            table_alias,
-                            schema.as_ref(),
-                        )
-                    }
-                    None => super::filter_compiled::CompiledEntityFilter::compile(
-                        filter,
-                        table_name,
-                        table_alias,
-                    ),
-                })
+                    table_name,
+                    table_alias,
+                    schema.as_ref(),
+                ),
+                None => super::filter_compiled::CompiledEntityFilter::compile(
+                    filter,
+                    table_name,
+                    table_alias,
+                ),
             };
             let limit =
                 if (query.order_by.is_empty() && query.offset.is_none()) || paged_order_satisfied {
@@ -2556,7 +2534,7 @@ fn execute_runtime_canonical_table_query_inner(
                 |entity| {
                     optional_compiled_entity_filter_matches(
                         db,
-                        compiled_filter.as_ref(),
+                        Some(&compiled_filter),
                         entity,
                         Some(filter),
                         table_name,

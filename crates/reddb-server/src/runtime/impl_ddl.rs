@@ -2447,7 +2447,9 @@ impl RedDBRuntime {
             );
         // Paged secondary providers (`Hash` / `BTree` when `resident_memory_bytes_max`
         // is set) are installed by `persist_runtime_index_descriptor` and read
-        // cold rows on demand without hydrating postings into RAM. Every other
+        // cold rows on demand without hydrating postings into RAM. They get no
+        // keys in memory here: a reader could use those before the provider
+        // takes over, and they would lack every cold row. Every other
         // index kind (`Bitmap`, `H3`, and resident `Hash`/`BTree` on unbounded
         // paged stores) stays strictly in-memory, so post-checkpoint `CREATE INDEX`
         // must walk both paged-disk base rows and the resident overlay.
@@ -2502,12 +2504,16 @@ impl RedDBRuntime {
             let col0 = query.columns[0].as_str();
             let col1 = query.columns.get(1).map(String::as_str);
             let mut total_count = 0usize;
+            let mut keyed_count = 0usize;
             let mut growth_bytes = 0u64;
             manager.for_each_entity(|e| {
                 total_count += 1;
                 let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
                 let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns, is_document));
                 let vals = [v0.as_deref(), v1.as_deref()];
+                if vals.into_iter().flatten().count() == query.columns.len() {
+                    keyed_count += 1;
+                }
                 growth_bytes = growth_bytes.saturating_add(
                     crate::runtime::memory_admission::estimate_index_entry_growth_values(
                         vals.into_iter().flatten(),
@@ -2520,26 +2526,31 @@ impl RedDBRuntime {
                 &format!("create index {}", query.name),
                 growth_bytes,
             )?;
-            let indexed_count = self
-                .inner
-                .index_store
-                .create_index_streaming(
-                    &query.name,
-                    &query.table,
-                    &query.columns,
-                    method_kind,
-                    total_count,
-                    |visit| {
-                        manager.for_each_entity(|e| {
-                            let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
-                            let v1 = col1
-                                .and_then(|c| resolve_entity_col(e, c, &uuid_columns, is_document));
-                            visit(e.id, v0.as_deref(), v1.as_deref());
-                            true
-                        });
-                    },
-                )
-                .map_err(RedDBError::Internal)?;
+            self.drop_replaced_index(query, method_kind)?;
+            let indexed_count = if uses_paged_provider {
+                keyed_count
+            } else {
+                self.inner
+                    .index_store
+                    .create_index_streaming(
+                        &query.name,
+                        &query.table,
+                        &query.columns,
+                        method_kind,
+                        total_count,
+                        |visit| {
+                            manager.for_each_entity(|e| {
+                                let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
+                                let v1 = col1.and_then(|c| {
+                                    resolve_entity_col(e, c, &uuid_columns, is_document)
+                                });
+                                visit(e.id, v0.as_deref(), v1.as_deref());
+                                true
+                            });
+                        },
+                    )
+                    .map_err(RedDBError::Internal)?
+            };
             if let Some(analyzed) =
                 crate::storage::query::planner::stats_catalog::analyze_collection(
                     &store,
@@ -2644,19 +2655,27 @@ impl RedDBRuntime {
             ),
         )?;
 
+        super::index_store::check_path_columns(&query.columns).map_err(RedDBError::Internal)?;
+        self.drop_replaced_index(query, method_kind)?;
         // Build the index
-        let indexed_count = self
-            .inner
-            .index_store
-            .create_index(
-                &query.name,
-                &query.table,
-                &query.columns,
-                method_kind,
-                query.unique,
-                &entity_fields,
-            )
-            .map_err(RedDBError::Internal)?;
+        let indexed_count = if uses_paged_provider {
+            entity_fields
+                .iter()
+                .filter(|(_, fields)| fields.len() == query.columns.len())
+                .count()
+        } else {
+            self.inner
+                .index_store
+                .create_index(
+                    &query.name,
+                    &query.table,
+                    &query.columns,
+                    method_kind,
+                    query.unique,
+                    &entity_fields,
+                )
+                .map_err(RedDBError::Internal)?
+        };
         let total_count = entity_fields.len();
         drop(entity_fields);
 
@@ -2666,6 +2685,45 @@ impl RedDBRuntime {
             crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);
         }
         self.finish_create_index(raw_query, query, method_kind, indexed_count, total_count)
+    }
+
+    /// Remove an index of the same name with another definition. The keys that
+    /// it leaves in memory would no longer be updated.
+    fn drop_replaced_index(
+        &self,
+        query: &CreateIndexQuery,
+        method: super::index_store::IndexMethodKind,
+    ) -> RedDBResult<()> {
+        let indexes = self.inner.index_store.list_indices(&query.table);
+        if indexes.iter().any(|index| {
+            index.name == query.name
+                && (index.columns != query.columns
+                    || index.method != method
+                    || index.unique != query.unique)
+        }) {
+            self.inner.index_store.drop_index(&query.name, &query.table);
+            self.persist_runtime_index_drop(&query.table, &query.name)?;
+        }
+        Ok(())
+    }
+
+    /// Publish an index only when every row can be found through it.
+    fn persist_and_register_index(
+        &self,
+        index: super::index_store::RegisteredIndex,
+    ) -> RedDBResult<()> {
+        let persisted = self.persist_runtime_index_descriptor(index.clone());
+        self.inner.index_store.register(index.clone());
+        if persisted.is_err() {
+            self.inner
+                .index_store
+                .drop_index(&index.name, &index.collection);
+            // Its description may be on disk already, and a restart would build it.
+            if let Err(error) = self.persist_runtime_index_drop(&index.collection, &index.name) {
+                tracing::warn!(index = %index.name, %error, "a failed index may return after a restart");
+            }
+        }
+        persisted
     }
 
     fn finish_create_index(
@@ -2688,13 +2746,7 @@ impl RedDBRuntime {
         self.inner
             .index_store
             .bind_uuid_columns(&query.table, &self.db());
-        self.inner.index_store.register(descriptor.clone());
-        if let Err(error) = self.persist_runtime_index_descriptor(descriptor) {
-            if method_kind == super::index_store::IndexMethodKind::Cron {
-                self.inner.index_store.drop_index(&query.name, &query.table);
-            }
-            return Err(error);
-        }
+        self.persist_and_register_index(descriptor)?;
         // Issue #120 — surface the index name + indexed columns in
         // the schema-vocabulary so AskPipeline (#121) can resolve
         // "the email index" back to its collection.
@@ -2819,7 +2871,7 @@ impl RedDBRuntime {
                     true
                 })
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        } else {
+        } else if !uses_paged_provider {
             manager.for_each_entity(|e| {
                 entity_fields.push((e.id, project_replicated_fields(e)));
                 true
@@ -2828,17 +2880,19 @@ impl RedDBRuntime {
         self.inner
             .index_store
             .bind_uuid_columns(&spec.table, &self.db());
-        self.inner
-            .index_store
-            .create_index(
-                &spec.name,
-                &spec.table,
-                &spec.columns,
-                method_kind,
-                spec.unique,
-                &entity_fields,
-            )
-            .map_err(RedDBError::Query)?;
+        if !uses_paged_provider {
+            self.inner
+                .index_store
+                .create_index(
+                    &spec.name,
+                    &spec.table,
+                    &spec.columns,
+                    method_kind,
+                    spec.unique,
+                    &entity_fields,
+                )
+                .map_err(RedDBError::Query)?;
+        }
         let descriptor = super::index_store::RegisteredIndex {
             name: spec.name.clone(),
             collection: spec.table.clone(),
@@ -2846,8 +2900,7 @@ impl RedDBRuntime {
             method: method_kind,
             unique: spec.unique,
         };
-        self.inner.index_store.register(descriptor.clone());
-        self.persist_runtime_index_descriptor(descriptor)?;
+        self.persist_and_register_index(descriptor)?;
         self.invalidate_plan_cache();
         self.invalidate_result_cache_process_only();
         Ok(())
