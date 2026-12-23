@@ -2797,6 +2797,164 @@ mod receipt_tests {
         }
     }
 
+    fn b406_open_primary(path: &std::path::Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(path)
+                .with_storage_profile(
+                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaProductionHa
+                        .selection(),
+                )
+                .unwrap()
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .unwrap()
+    }
+
+    /// B-406: the holder of the publication fence waited for an earlier
+    /// record, whose writer needed that fence to finish it.
+    #[test]
+    fn a_fence_holder_leaves_its_record_to_the_earlier_writer() {
+        for earlier_fails in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let rt = b406_open_primary(&directory.path().join("fence.rdb"));
+            rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+            let primary = rt.primary_replication().unwrap();
+            let store = rt.db().store();
+            let base = primary.current_logical_lsn();
+
+            let earlier = rt
+                .enqueue_autocommit_primary_outbox_with_actions(
+                    "items",
+                    store.next_entity_id(),
+                    "table",
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(matches!(earlier, StagedPrimaryOutbox::PendingFsync { .. }));
+            let (done, finished) = std::sync::mpsc::channel();
+            let later = rt.clone();
+            std::thread::spawn(move || {
+                let store = later.db().store();
+                let _fence = store.vault_publication_lock.lock();
+                let id = store.next_entity_id().raw();
+                done.send(later.cdc_emit(ChangeOperation::Delete, "items", id, "table"))
+            });
+            finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the fence holder waits for the earlier record")
+                .unwrap();
+            assert_eq!(primary.current_logical_lsn(), base, "published too early");
+
+            if earlier_fails {
+                rt.abort_staged_primary_outbox(earlier, "injected");
+            } else {
+                rt.complete_staged_primary_outbox_with_rollback(earlier, || {})
+                    .unwrap();
+            }
+            primary.sync_durable_projections().unwrap();
+            let spool = primary.logical_wal_spool.as_ref().unwrap();
+            let published: Vec<u64> = spool
+                .read_since(base, 10)
+                .unwrap()
+                .iter()
+                .map(|(lsn, _)| *lsn)
+                .collect();
+            let expected: &[u64] = if earlier_fails {
+                &[base + 2]
+            } else {
+                &[base + 1, base + 2]
+            };
+            assert_eq!(published, expected);
+        }
+    }
+
+    /// B-406: queue commands that hold the publication fence run next to
+    /// ordinary writers. Every message is delivered exactly once.
+    #[test]
+    fn concurrent_queue_commands_on_a_primary_always_finish() {
+        const WORKERS: usize = 4;
+        const MESSAGES: usize = 60;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("queues.rdb"));
+        // Commands on a queue with history hold the fence until they finish.
+        for sql in [
+            "CREATE TABLE items (id INTEGER)",
+            "CREATE QUEUE jobs LOCK_DEADLINE_MS 600000",
+            "QUEUE GROUP CREATE jobs workers",
+            "CREATE QUEUE history LOCK_DEADLINE_MS 600000",
+            "QUEUE GROUP CREATE history workers",
+        ] {
+            rt.execute_query(sql).unwrap();
+        }
+        rt.vcs_set_versioned("history", true).unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        for worker in 0..WORKERS {
+            for queue in ["jobs", "history"] {
+                let (rt, done) = (rt.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let connection = 40_600 + worker * 2 + usize::from(queue == "jobs");
+                    crate::runtime::execution_context::set_current_connection_id(connection as u64);
+                    let run = |sql: String| rt.execute_query(&sql).expect(&sql);
+                    let mut taken = Vec::new();
+                    for number in 0..MESSAGES {
+                        let id = worker * MESSAGES + number;
+                        run(format!("QUEUE PUSH {queue} '{queue}-{id}'"));
+                        run(format!("INSERT INTO items (id) VALUES ({id})"));
+                        let read = run(format!(
+                            "QUEUE READ {queue} GROUP workers CONSUMER c{worker} COUNT 1"
+                        ));
+                        for row in &read.result.records {
+                            let field = |name| match row.get(name) {
+                                Some(reddb_types::Value::Text(text)) => text.to_string(),
+                                other => panic!("{name}: {other:?}"),
+                            };
+                            taken.push(field("payload"));
+                            run(format!(
+                                "QUEUE ACK {queue} GROUP workers '{}'",
+                                field("message_id")
+                            ));
+                        }
+                    }
+                    done.send(taken).unwrap();
+                });
+            }
+        }
+        let mut taken = Vec::new();
+        for _ in 0..WORKERS * 2 {
+            taken.extend(
+                finished
+                    .recv_timeout(std::time::Duration::from_secs(120))
+                    .expect("queue commands stopped answering"),
+            );
+        }
+        for queue in ["jobs", "history"] {
+            let left = rt
+                .execute_query(&format!("QUEUE PEEK {queue} 1000"))
+                .unwrap();
+            for row in &left.result.records {
+                match row.get("payload") {
+                    Some(reddb_types::Value::Text(text)) => taken.push(text.to_string()),
+                    other => panic!("payload: {other:?}"),
+                }
+            }
+        }
+        let mut expected: Vec<String> = (0..WORKERS * MESSAGES)
+            .flat_map(|id| [format!("jobs-{id}"), format!("history-{id}")])
+            .collect();
+        taken.sort();
+        expected.sort();
+        assert_eq!(taken, expected);
+        assert!(!rt.has_inflight_primary_outboxes());
+        assert_eq!(
+            rt.primary_replication().unwrap().current_logical_lsn(),
+            rt.inner.logical_allocated_lsn.load(Ordering::Acquire),
+            "every record is published"
+        );
+    }
+
     #[test]
     fn retained_outbox_keeps_the_original_wire_encoding() {
         let payload = r#"{ "lsn": 1, "operation":"delete", "collection":"keys", "rid":12, "kind":"kv", "timestamp":7, "term":1 }"#;
