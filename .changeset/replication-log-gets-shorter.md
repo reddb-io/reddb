@@ -1,0 +1,9 @@
+---
+"@reddb-io/cli": patch
+---
+
+The replication log of a primary gets shorter again while its replicas follow.
+
+- **The log `data.rdb.logical.wal` no longer grows without end** when every replica has the newest changes. Before, the cleanup never started for a connected replica, and only a restart of the primary made the file small.
+- **A replica that is behind keeps its place.** The primary keeps every change that a replica still needs, also when it was away for a long time. The log then stays large until that replica has caught up.
+- **After an upgrade, a large log shrinks by itself** once all replicas have caught up and new changes arrive. You don't need to do anything.
