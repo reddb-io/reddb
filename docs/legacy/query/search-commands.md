@@ -62,7 +62,7 @@ SEARCH SIMILAR TEXT $1 COLLECTION logs LIMIT $2
 SEARCH SIMILAR TEXT $1 COLLECTION cves LIMIT $2 USING openai
 
 -- Specify provider
-SEARCH SIMILAR TEXT $1 COLLECTION events USING groq
+SEARCH SIMILAR TEXT $1 COLLECTION events USING openrouter
 SEARCH SIMILAR TEXT $1 COLLECTION logs USING ollama
 ```
 
@@ -78,7 +78,7 @@ VECTOR SEARCH cves SIMILAR TO 'remote code execution' LIMIT 5
 | `TEXT 'query'` | Yes | Natural-language query to embed |
 | `COLLECTION col` | Yes | Collection to search |
 | `LIMIT n` | No | Number of results (default 10) |
-| `USING provider` | No | Embedding provider (`openai`, `groq`, `ollama`, `anthropic`) |
+| `USING provider` | No | A provider with embeddings, such as `openai`, `ollama`, `openrouter`, `together` or `huggingface`. `groq` and `anthropic` have none |
 
 > [!TIP]
 > `VECTOR SEARCH ... SIMILAR TO 'text'` uses the runtime's configured default embedding provider
@@ -385,10 +385,10 @@ Manage runtime configuration directly from the query engine. Most changes take e
 
 ```sql
 -- Set a config value
-SET CONFIG ai.default.provider = 'groq'
-SET CONFIG ai.default.model = 'llama-3.3-70b-versatile'
-SET CONFIG storage.hnsw.ef_search = 100
-SET CONFIG search.rag.graph_depth = 3
+SET CONFIG ai.default.provider = 'groq';
+SET CONFIG ai.default.model = 'llama-3.3-70b-versatile';
+SET CONFIG storage.hnsw.ef_search = 100;
+SET CONFIG search.rag.graph_depth = 3;
 ```
 
 ### SHOW CONFIG

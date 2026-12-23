@@ -191,7 +191,7 @@ SEARCH SPATIAL NEAREST 48.8566 2.3522 K 5 COLLECTION sites COLUMN location
 ## JSON inline (no quotes needed)
 
 ```sql
-INSERT INTO logs (data) VALUES ({level: 'info', msg: 'deploy complete', meta: {env: 'prod'}})
+INSERT INTO logs ("data") VALUES ({level: 'info', msg: 'deploy complete', meta: {env: 'prod'}})
 QUEUE PUSH tasks {job: 'email', to: 'alice@co.com', template: 'welcome'}
 ```
 

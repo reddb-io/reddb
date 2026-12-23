@@ -290,7 +290,7 @@ curl -X POST http://127.0.0.1:5000/config \
   -d '{"ai":{"inference":{"provider":"ollama"},"embeddings":{"provider":"ollama"},"providers":{"ollama":{"models":{"inference":"llama3","embeddings":"nomic-embed-text"}}}}}'
 ```
 
-See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a complete example with all defaults.
+See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a longer example.
 
 ### SQL Commands
 
@@ -298,8 +298,8 @@ You can read and write configuration directly from the query engine:
 
 ```sql
 -- Set a config value
-SET CONFIG ai.inference.provider = 'groq'
-SET CONFIG storage.hnsw.ef_search = 100
+SET CONFIG ai.inference.provider = 'groq';
+SET CONFIG storage.hnsw.ef_search = 100;
 
 -- Show all config
 SHOW CONFIG

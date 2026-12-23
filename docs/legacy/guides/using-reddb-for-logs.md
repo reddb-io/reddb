@@ -98,7 +98,7 @@ dashboard below. Include it in each write that feeds the chart.
 
 ```sql
 CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d';
-INSERT INTO access_log (ts, bucket, service, status, path, latency_ms) VALUES
+INSERT INTO access_log (ts, bucket, service, status, "path", latency_ms) VALUES
   (1714000000000000000, 1713999900000000000, 'api', 200, '/health', 3),
   (1714000000100000000, 1713999900000000000, 'api', 500, '/checkout', 842);
 ```
@@ -120,35 +120,28 @@ CREATE INDEX access_log_trace_id    ON access_log (trace_id);
 
 ### HTTP — JSON-first (recommended)
 
-Don't synthesise INSERT statements from your log pipeline. Use the
-`/ingest/{collection}` endpoint with a JSON body:
+Don't build `INSERT` statements in your log pipeline. Send many rows in one JSON request:
 
 ```bash
-curl -X POST http://localhost:5000/ingest/access_log \
+curl -X POST http://localhost:5000/collections/access_log/bulk/rows \
   -H 'Content-Type: application/json' \
-  -d '[
-    {"ts": 1714000000000000000, "bucket": 1713999900000000000, "service": "api", "severity": 2, "status": 200, "method": "GET", "path": "/health", "latency_ms": 3},
-    {"ts": 1714000000100000000, "bucket": 1713999900000000000, "service": "api", "severity": 3, "status": 500, "method": "POST", "path": "/checkout", "latency_ms": 842}
-  ]'
+  -d '{
+    "items": [
+      {"fields": {"ts": 1714000000000000000, "bucket": 1713999900000000000, "service": "api", "severity": 2, "status": 200, "method": "GET", "path": "/health", "latency_ms": 3}},
+      {"fields": {"ts": 1714000000100000000, "bucket": 1713999900000000000, "service": "api", "severity": 3, "status": 500, "method": "POST", "path": "/checkout", "latency_ms": 842}}
+    ]
+  }'
 ```
 
-Or pipe NDJSON from any tool that can emit one JSON object per line:
-
-```bash
-cat today.ndjson | curl -X POST http://localhost:5000/ingest/access_log \
-  -H 'Content-Type: application/x-ndjson' --data-binary @-
-```
-
-See the [Ingest API](../api/ingest.md) page for the full contract
-(ack shape, envelope form, WebSocket, Vector / Fluent Bit config,
-auth, troubleshooting).
+If one item is wrong, the whole request is refused and nothing is stored. See
+[Ingest over HTTP](../api/ingest.md) for documents, files and the answers.
 
 ### HTTP — SQL (when you need expressions)
 
 ```bash
 curl -X POST http://localhost:5000/query \
   -H 'Content-Type: application/json' \
-  -d '{"query":"INSERT INTO access_log (ts, bucket, service, severity, status, method, path, latency_ms) VALUES (1714000000000000000, 1713999900000000000, '\''api'\'', 2, 200, '\''GET'\'', '\''/health'\'', 3)"}'
+  -d '{"query":"INSERT INTO access_log (ts, bucket, service, severity, status, method, \"path\", latency_ms) VALUES (1714000000000000000, 1713999900000000000, '\''api'\'', 2, 200, '\''GET'\'', '\''/health'\'', 3)"}'
 ```
 
 ### gRPC / drivers

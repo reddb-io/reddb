@@ -61,6 +61,10 @@ pub enum WriteKind {
     /// Serverless lifecycle endpoints that mutate state (attach / warmup
     /// / reclaim).
     Serverless,
+    /// CHECKPOINT, MERGE, RESET and every other change of branches, tags or
+    /// checkpoints. A replica gets its rows from the primary, so a history of
+    /// its own hides rows that the primary sends later.
+    History,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +87,7 @@ impl WriteKind {
             WriteKind::Maintenance => "maintenance",
             WriteKind::Backup => "backup trigger",
             WriteKind::Serverless => "serverless lifecycle",
+            WriteKind::History => "branch or checkpoint change",
         }
     }
 }
@@ -224,7 +229,7 @@ impl WriteGate {
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
         if self.is_replica_role.load(Ordering::Acquire) {
             return Err(RedDBError::ReadOnly(format!(
-                "instance is a replica — {} rejected on public surface",
+                "instance is a replica — {} rejected on public surface; run it on the primary",
                 kind.label()
             )));
         }

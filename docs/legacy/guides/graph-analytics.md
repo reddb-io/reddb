@@ -12,35 +12,45 @@ for name in alice bob charlie diana eve frank; do
     -d "{\"label\": \"$name\", \"node_type\": \"person\"}"
 done
 
-# Create relationships
+# Create relationships. The first node of a new database has the ID 1024; use the `rid` from the answers above.
 curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
-  -d '{"label": "FOLLOWS", "from": 1, "to": 2}'
+  -d '{"label": "FOLLOWS", "from": 1024, "to": 1025}'
 
 curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
-  -d '{"label": "FOLLOWS", "from": 1, "to": 3}'
+  -d '{"label": "FOLLOWS", "from": 1024, "to": 1026}'
 
 curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
-  -d '{"label": "FOLLOWS", "from": 2, "to": 3}'
+  -d '{"label": "FOLLOWS", "from": 1025, "to": 1026}'
 
 curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
-  -d '{"label": "FOLLOWS", "from": 3, "to": 4}'
+  -d '{"label": "FOLLOWS", "from": 1026, "to": 1027}'
 
 curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
-  -d '{"label": "FOLLOWS", "from": 4, "to": 5}'
+  -d '{"label": "FOLLOWS", "from": 1027, "to": 1028}'
 
 curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
-  -d '{"label": "FOLLOWS", "from": 5, "to": 6}'
+  -d '{"label": "FOLLOWS", "from": 1028, "to": 1029}'
 ```
 
 ## 2. Find Influential People
 
+**Over HTTP, [declare the analysis](../api/http.md#graph-analytics) once before the first call.** Without it,
+the answer is `409`. The SQL commands don't need this.
+
 ```bash
+# Declare every analysis of this guide
+for kind in centrality.pagerank centrality.degree centrality.betweenness community.louvain properties cycles; do
+  curl -X POST http://127.0.0.1:5000/graph/jobs \
+    -H 'content-type: application/json' \
+    -d "{\"kind\": \"graph.$kind\"}"
+done
+
 # PageRank
 curl -X POST http://127.0.0.1:5000/graph/analytics/centrality \
   -H 'content-type: application/json' \

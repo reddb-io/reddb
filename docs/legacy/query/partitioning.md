@@ -1,9 +1,13 @@
 # Partitioning
 
-RedDB supports three PostgreSQL partition strategies: RANGE, LIST,
-and HASH. Partitioning splits a parent table into child collections
-bound by a key predicate — useful for large tables where retention,
-pruning, or parallel scans matter.
+RedDB can record that a table is split by RANGE, LIST or HASH, and which child table belongs
+to which part. **It doesn't move rows yet:** a row that you insert into the parent stays in
+the parent, and a query on the parent doesn't read the children.
+
+> [!IMPORTANT]
+> Write to the right child yourself, and read from the children that you need. If you want the
+> database to split and delete old data for you, use a
+> [hypertable](../data-models/hypertables.md).
 
 ## Declaring a partitioned parent
 
@@ -14,9 +18,6 @@ CREATE TABLE events (
   payload JSON
 ) PARTITION BY RANGE (ts);
 ```
-
-The parent holds no rows itself — it's a routing / registry entry.
-Actual data lives in child partitions bound via `ATTACH PARTITION`.
 
 ## Partition strategies
 
@@ -40,50 +41,42 @@ ALTER TABLE events ATTACH PARTITION events_2026_q1
 
 ### List
 
-Good for fixed enumerations like region, status, or product category.
+Good for fixed enumerations like region, status, or product category. Only one value for each
+child works today. A list such as `IN ('us', 'ca')` is not available yet.
 
 ```sql
 CREATE TABLE orders (id BIGINT, region TEXT, total DECIMAL)
   PARTITION BY LIST (region);
 
-ALTER TABLE orders ATTACH PARTITION orders_americas
-  FOR VALUES IN ('us', 'ca', 'br', 'mx');
+CREATE TABLE orders_us (id BIGINT, region TEXT, total DECIMAL);
+CREATE TABLE orders_br (id BIGINT, region TEXT, total DECIMAL);
 
-ALTER TABLE orders ATTACH PARTITION orders_europe
-  FOR VALUES IN ('de', 'fr', 'uk', 'es');
+ALTER TABLE orders ATTACH PARTITION orders_us FOR VALUES IN ('us');
+ALTER TABLE orders ATTACH PARTITION orders_br FOR VALUES IN ('br');
 ```
 
 ### Hash
 
-Good for even row distribution when there's no natural range/list
-discriminator.
+You can declare the parent:
 
 ```sql
 CREATE TABLE metrics (id BIGINT, host TEXT, value DOUBLE)
   PARTITION BY HASH (host);
-
-ALTER TABLE metrics ATTACH PARTITION metrics_p0
-  FOR VALUES WITH (MODULUS 4, REMAINDER 0);
-
-ALTER TABLE metrics ATTACH PARTITION metrics_p1
-  FOR VALUES WITH (MODULUS 4, REMAINDER 1);
-
-ALTER TABLE metrics ATTACH PARTITION metrics_p2
-  FOR VALUES WITH (MODULUS 4, REMAINDER 2);
-
-ALTER TABLE metrics ATTACH PARTITION metrics_p3
-  FOR VALUES WITH (MODULUS 4, REMAINDER 3);
 ```
+
+Attaching children with `FOR VALUES WITH (MODULUS …, REMAINDER …)` is not available yet.
 
 ## Detaching
 
 ```sql
--- stop routing new rows, keep the child table
+-- remove the entry, keep the child table and its rows
 ALTER TABLE events DETACH PARTITION events_2025_q4;
 
--- now safe to archive or drop
+-- delete the child table and its rows
 DROP TABLE events_2025_q4;
 ```
+
+Neither statement touches rows that are in the parent.
 
 ## Registry storage
 
@@ -91,7 +84,7 @@ Partition metadata is persisted in `red.config`:
 
 - `partition.{parent}.by` — kind (`range` / `list` / `hash`)
 - `partition.{parent}.column` — partition key
-- Child bounds are round-tripped as raw strings under the same prefix
+- `partition.{parent}.children.{child}` — the bounds of the child, as text
 
 This means partition topology survives restart without any extra
 rehydration logic.
@@ -100,9 +93,8 @@ rehydration logic.
 
 Logical partitioning and cluster sharding are related but not the same thing.
 
-`PARTITION BY RANGE`, `LIST`, and `HASH` are user-facing table/collection
-layout tools. They decide which child partition receives a row and let the
-planner prune partitions when a predicate proves some children cannot match.
+`PARTITION BY RANGE`, `LIST`, and `HASH` describe the layout of a table. Today they are only
+a record: they don't choose the child for a row, and the planner doesn't use them.
 
 Cluster sharding is a physical ownership model for multi-writer clusters. The
 cluster owns cataloged shard/ranges with an owner, replicas, bounds, and
@@ -115,29 +107,24 @@ range-vs-hash contract and current implementation boundary.
 
 ## Current status
 
-Phase 2.2 (registry-only):
-- Parser + AST: ✅
-- Parent declaration + attach/detach: ✅
-- Catalog persistence: ✅
-- **Partition pruning in the planner: Phase 4 — not yet live**
-
-Today, reads against the parent don't automatically fan out into
-children. Applications that need the pruning benefit should route
-queries at the application layer by date / region / hash, or wait
-for Phase 4's planner rewrite.
+| Feature | State |
+|---|---|
+| `PARTITION BY` on the parent | Works |
+| `ATTACH PARTITION` with `FROM … TO …` or one value in `IN (…)` | Works |
+| `DETACH PARTITION` | Works |
+| Several values in `IN (…)`, `MODULUS` and `REMAINDER` | Not available yet |
+| Rows inserted into the parent go to a child | Not available yet: they stay in the parent |
+| A query on the parent reads the children, or skips some | Not available yet |
 
 ## Recipe: rolling retention window
 
-Drop old quarters by detaching the partition — constant-time
-regardless of row count:
+This works when your application writes each quarter to its own child table. Dropping the
+child removes its rows at once:
 
 ```sql
-ALTER TABLE events DETACH PARTITION events_2025_q1;
-DROP TABLE events_2025_q1;
+ALTER TABLE events DETACH PARTITION events_2025_q4;
+DROP TABLE events_2025_q4;
 ```
-
-No tombstones, no VACUUM. The next `ATTACH PARTITION` claims a new
-range for fresh data.
 
 ## See also
 
