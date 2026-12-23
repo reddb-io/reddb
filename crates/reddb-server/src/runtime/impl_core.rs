@@ -1668,6 +1668,7 @@ impl RedDBRuntime {
                     Err(err) => Err(err),
                     Ok(()) => {
                         self.check_config_write_privilege(key)?;
+                        self.check_backup_setting(key, value)?;
                         let store = self.inner.db.snapshot().store();
                         let json_val = match value {
                             Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
@@ -1681,6 +1682,7 @@ impl RedDBRuntime {
                         if login_settings {
                             self.reload_login_settings();
                         }
+                        let note = self.backup_settings_written(std::iter::once(key.as_str()));
                         if control_events_retention {
                             self.apply_control_events_retention()?;
                         }
@@ -1717,7 +1719,10 @@ impl RedDBRuntime {
                         self.invalidate_result_cache();
                         Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
-                            &format!("config set: {key}"),
+                            &match note {
+                                Some(note) => format!("config set: {key}; {note}"),
+                                None => format!("config set: {key}"),
+                            },
                             "set",
                         ))
                     }

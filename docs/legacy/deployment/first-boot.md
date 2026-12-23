@@ -12,7 +12,7 @@ Every `red server` boot follows this order:
 2. Seed built-in `red.config` defaults and apply `REDDB_CONFIG_FILE` with
    write-if-absent semantics.
 3. Build the auth store. If `--vault` is active, open the encrypted vault from
-   `REDDB_CERTIFICATE` or `REDDB_VAULT_KEY` and their `_FILE` companions.
+   `REDDB_CERTIFICATE` or `REDDB_VAULT_PASSPHRASE` and their `_FILE` companions.
 4. If `--no-auth` or `--dev` is active, skip every auth bootstrap path.
 5. Otherwise apply `REDDB_BOOTSTRAP_MANIFEST` when set, or the configured
    bootstrap preset.

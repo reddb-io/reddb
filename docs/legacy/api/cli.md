@@ -14,13 +14,13 @@ red <command> [args] [flags]
 |:--------|:------------|
 | `server` | Start the database server (router, HTTP, gRPC, or wire) |
 | `query` | One-shot SQL with `--path` (embedded) and `--param` bindings |
-| `insert` | Insert command (currently placeholder; execution not wired) |
-| `get` | Get command (currently placeholder; execution not wired) |
-| `delete` | Delete command (currently placeholder; execution not wired) |
+| `insert` | Insert one row from a JSON object |
+| `get` | Show one item by its `rid` |
+| `delete` | Delete command (does not delete anything yet) |
 | `health` | Run a health check against a server |
 | `doctor` | Probe `/metrics` + `/admin/status` against operator-tunable thresholds |
 | `replica` | Start as a read replica connected to a primary |
-| `status` | Replication status command (currently placeholder) |
+| `status` | Status command (does not contact a server yet) |
 | `tick` | Run maintenance/reclaim tick operations |
 | `service` | Install or inspect a systemd service |
 | `mcp` | Start MCP server for AI agent integration |
@@ -254,8 +254,11 @@ param fills `$1`, the second `$2`, and so on. Values are auto-typed:
 anything that parses as JSON is taken as that JSON type, otherwise
 the value is bound as text.
 
+Put the SQL in **single quotes**. Inside double quotes, the shell replaces `$1` before `red`
+sees it.
+
 ```bash
-red query "SELECT $1" -p 42
+red query 'SELECT $1' -p 42
 ```
 
 | Input | Bound as |
@@ -271,7 +274,7 @@ red query "SELECT $1" -p 42
 the parameter — useful for large vectors:
 
 ```bash
-red query "SEARCH SIMILAR $1 IN embeddings K 5" \
+red query 'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5' \
   --param @query_vec.json \
   --path ./data.rdb
 ```
@@ -282,12 +285,12 @@ red query "SEARCH SIMILAR $1 IN embeddings K 5" \
 
 ```bash
 # Force "42" to bind as a text literal (otherwise it would auto-type to int).
-red query "SELECT * FROM t WHERE name = $1" \
+red query 'SELECT * FROM t WHERE name = $1' \
   --param 42 --param-type text \
   --path ./data.rdb
 
 # Two-arg INSERT.
-red query "INSERT INTO articles (title, body) VALUES ($1, $2)" \
+red query 'INSERT INTO articles (title, body) VALUES ($1, $2)' \
   --param 'AI Safety' --param @body.txt \
   --path ./data.rdb
 ```
@@ -328,41 +331,43 @@ curl -X POST http://127.0.0.1:5000/query -H 'content-type: application/json' -d 
 
 ## red insert
 
-Insert command scaffold.
-
-> [!WARNING]
-> `red insert` is not wired yet. For inserts today, use HTTP `POST /collections/{name}/rows` or the gRPC `CreateRow` RPC.
+Insert one row from a JSON object.
 
 ```bash
-red insert <collection> '<json>'
+red insert <collection> '<json>' --path <file>
+red insert <collection> '<json>' --bind <host:port>
 ```
 
-| Flag | Short | Default | Description |
-|:-----|:------|:--------|:------------|
-| `--bind` | `-b` | `0.0.0.0:6380` | Reserved for future runtime wiring |
+> [!IMPORTANT]
+> Always give `--path` or `--bind`. Without them, `red insert`, `red get`, `red delete` and
+> `red query` use an empty database in memory, which is gone when the command ends.
 
-Example:
+| Flag | Short | Description |
+|:-----|:------|:------------|
+| `--path` | `-p` | Local database file |
+| `--bind` | `-b` | HTTP address of a running server |
+
+Examples:
 
 ```bash
-curl -X POST http://127.0.0.1:5000/collections/users/rows \
-  -H 'content-type: application/json' \
-  -d '{"fields":{"name":"Alice","age":30}}'
+red insert users '{"name":"Alice","age":30}' --path ./data.rdb
+red insert users '{"name":"Alice","age":30}' --bind 127.0.0.1:5000
 ```
 
 ## red get
 
-Get command scaffold (`not yet wired`).
+Show one item by its `rid`. The flags are the same as for `red insert`.
 
 ```bash
-red get <collection> <rid>
+red get users 1029 --path ./data.rdb
 ```
 
 ## red delete
 
-Delete command scaffold (`not yet wired`).
+`red delete` answers `0 rows affected` and doesn't delete the item. Use SQL:
 
 ```bash
-red delete <collection> <rid>
+red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
 ```
 
 ## red health

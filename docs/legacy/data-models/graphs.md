@@ -2,6 +2,11 @@
 
 RedDB includes a first-class graph engine for nodes, edges, traversals, pathfinding, and analytics. The graph model is fully integrated with the query engine and shares the same storage layer as tables and vectors.
 
+> [!WARNING]
+> Don't create hundreds of graphs. With about 300 graphs that have edges, a server started with
+> `--role primary` can stop saving, and **after the next stop it doesn't start again**. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 ## SQL First
 
 Graph usage in RedDB is not an afterthought. The query engine has graph-native commands, so the shortest explanation is with query examples:
