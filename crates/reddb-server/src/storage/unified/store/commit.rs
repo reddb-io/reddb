@@ -2193,10 +2193,7 @@ impl StoreCommitCoordinator {
         }
         let lane = self.primary();
         let _epoch = lane.queue.epoch.read();
-        if matches!(
-            record,
-            WalRecord::ProbabilisticDelta { .. } | WalRecord::VectorInsert { .. }
-        ) {
+        if matches!(record, WalRecord::ProbabilisticDelta { .. }) {
             self.runtime_wal_state.store(2, Ordering::Release);
         }
         let blob = record.encode();
@@ -5483,29 +5480,6 @@ impl UnifiedStore {
             guard.commit();
         }
         Ok(())
-    }
-
-    /// Emit a [`WalRecord::VectorInsert`] for a `vector.turbo`
-    /// collection (issue #693). Returns `Ok(())` when no commit
-    /// coordinator is configured (in-memory mode) so callers don't
-    /// have to special-case the missing WAL — the in-memory index
-    /// update remains durable enough for in-memory runtimes by
-    /// construction.
-    pub(crate) fn append_vector_insert_record(
-        &self,
-        collection: &str,
-        entity_id: u64,
-        vector: &[f32],
-    ) -> std::io::Result<()> {
-        let Some(commit) = &self.commit else {
-            return Ok(());
-        };
-        let record = WalRecord::VectorInsert {
-            collection: collection.to_string(),
-            entity_id,
-            vector: vector.to_vec(),
-        };
-        commit.append_single_record(record)
     }
 
     pub(crate) fn append_probabilistic_delta_record(
