@@ -271,15 +271,14 @@ impl<'a> PostingPlan<'a> {
         self.change_count += added_count;
     }
 
-    /// Add and remove the planned entries, each tree's additions in one
-    /// sorted pass instead of a descent and a leaf write for every entry.
     pub(super) fn trees(&self) -> Vec<&'a Arc<BTree>> {
         self.buckets.iter().map(|bucket| bucket.tree).collect()
     }
 
-    pub(super) fn apply(self, batch_removals: bool) -> Result<PostingApplyTiming, StoreError> {
+    /// Add and remove the planned entries, each tree's in one sorted pass
+    /// instead of a descent and a leaf write for every entry.
+    pub(super) fn apply(self) -> Result<PostingApplyTiming, StoreError> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
-        let missing = || StoreError::Serialization("validated index posting disappeared".into());
         let mut timing = PostingApplyTiming::default();
         for mut bucket in self.buckets {
             if !bucket.sorted {
@@ -305,20 +304,14 @@ impl<'a> PostingPlan<'a> {
             if !bucket.removed.is_empty() {
                 let removed_refs: Vec<&[u8]> = bucket.removed.iter().map(Vec::as_slice).collect();
                 let started = std::time::Instant::now();
-                if batch_removals {
-                    if !bucket
-                        .tree
-                        .delete_sorted_postings(&removed_refs)
-                        .map_err(failed)?
-                    {
-                        return Err(missing());
-                    }
-                } else {
-                    for key in &removed_refs {
-                        if !bucket.tree.delete(key).map_err(failed)? {
-                            return Err(missing());
-                        }
-                    }
+                if !bucket
+                    .tree
+                    .delete_sorted_postings(&removed_refs)
+                    .map_err(failed)?
+                {
+                    return Err(StoreError::Serialization(
+                        "validated index posting disappeared".into(),
+                    ));
                 }
                 timing.remove += started.elapsed();
                 timing.removed += bucket.removed.len();
@@ -1628,11 +1621,7 @@ impl UnifiedStore {
                             }
                             let updating_indexes = std::time::Instant::now();
                             let posting_changes = postings.len();
-                            let batch_removals = std::env::var_os(
-                                "REDDB_EXPERIMENTAL_CHECKPOINT_BATCH_POSTING_DELETES",
-                            )
-                            .is_some_and(|value| value == "1");
-                            let posting_timing = postings.apply(batch_removals)?;
+                            let posting_timing = postings.apply()?;
                             let finished = std::time::Instant::now();
                             let held_ms = finished.duration_since(started).as_millis() as u64;
                             let validate_ms = projecting.duration_since(started).as_millis() as u64;
@@ -1661,7 +1650,6 @@ impl UnifiedStore {
                                     posting_remove_us = posting_timing.remove.as_micros() as u64,
                                     bulk_trees = posting_timing.bulk_trees,
                                     sorted_trees = posting_timing.sorted_trees,
-                                    batch_removals,
                                     "checkpoint applied cold delta"
                                 );
                             } else {
@@ -1678,7 +1666,6 @@ impl UnifiedStore {
                                     posting_remove_us = posting_timing.remove.as_micros() as u64,
                                     bulk_trees = posting_timing.bulk_trees,
                                     sorted_trees = posting_timing.sorted_trees,
-                                    batch_removals,
                                     "checkpoint applied cold delta"
                                 );
                             }

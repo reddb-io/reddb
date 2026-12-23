@@ -1,5 +1,8 @@
 # Posting deletions by B-tree leaf on main
 
+This is a record of 2026-12-01. The path it measures has since become the only one, and the
+switch it names is gone.
+
 The checkpoint uses the same sorted keys, page ownership epoch, and catalog publication
 sequence in both arms. The optional path removes several empty-valued postings from
 the current leaf before writing it. It runs the existing rebalance as soon as a delete
