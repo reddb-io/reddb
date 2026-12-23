@@ -1683,6 +1683,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   first approximate search on that replica. The vectors are stored. Use the default search,
   `MODE EXACT`: it found every vector in our tests. A restart only helps for the vectors that
   the replica has at that moment.
+- **After a hard stop, approximate vector search can miss new vectors** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). If the server is killed while a transaction with inserted vectors
+  is open, `VECTOR SEARCH ... MODE APPROXIMATE` can miss vectors that you insert after the
+  restart. A normal restart doesn't help. The vectors are stored, and the default search and
+  `MODE EXACT` find them. **Call `POST /checkpoint` once:** after that, the search found all
+  vectors in our tests.
 - **`SEARCH CONTEXT ... DEPTH n` can leave out connected nodes of a graph** (measured in v1.62.23
   and v1.62.24; a fix is planned), without an error, after the first checkpoint or a restart.
   To read the neighbours of a node, use
