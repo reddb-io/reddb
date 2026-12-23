@@ -161,3 +161,22 @@ fn other_errors_and_not_null_still_refuse_the_update() {
         assert_eq!(rows, ["1 7", "2 NULL"], "{sql}");
     }
 }
+
+#[test]
+fn a_short_assignment_says_what_to_write_for_null() {
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    for sql in [
+        "CREATE TABLE t (id INTEGER, a INTEGER)",
+        "INSERT INTO t (id, a) VALUES (1, 7), (2, NULL)",
+    ] {
+        run(&runtime, sql);
+    }
+    let error = runtime
+        .execute_query("UPDATE t SET a -= 1")
+        .expect_err("NULL")
+        .to_string();
+    assert!(error.contains("a = COALESCE(a, 0) - ..."), "{error}");
+    run(&runtime, "UPDATE t SET a = COALESCE(a, 0) - 1");
+    let rows = text(&run(&runtime, "SELECT id, a AS v FROM t"));
+    assert_eq!(rows, ["1 6", "2 -1"]);
+}
