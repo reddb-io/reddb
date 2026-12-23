@@ -1756,12 +1756,14 @@ impl UnifiedStore {
     /// chunks avoid that, at the price of the statement, and every other
     /// writer, waiting through each of them: an UPDATE of 24,000 rows of a
     /// 60,000-row table took 24 seconds that way instead of 10.6, and the copy
-    /// it avoided takes three. So they are taken only where the copy is the
-    /// worse deal: a collection too large to copy in a delta's time, or one so
-    /// much larger than the statement that the deltas cost less than the copy.
-    /// An UPDATE of 12,800 rows of a 160,000-row table takes 7.9 seconds with
-    /// them instead of 4.2, and saves a checkpoint that held every writer for
-    /// 5.6 while it copied the table.
+    /// it avoided takes three. So they are taken only where the collection is
+    /// so much larger than the statement that the deltas cost less than the
+    /// copy.
+    ///
+    /// The size of the collection alone is no reason: its rows are copied
+    /// before the checkpoint holds writers. With deltas for every collection
+    /// over 65,536 rows, an UPDATE of all 75,000 rows of a table ran into the
+    /// statement deadline, and writers of other tables waited for all of it.
     pub(crate) fn chunks_checkpoint_by_volume(&self, collection: &str, rows: usize) -> bool {
         if self.pager.is_none() || self.config.resident_memory_bytes_max.is_none() {
             return false;
@@ -1770,9 +1772,8 @@ impl UnifiedStore {
             return false;
         };
         let stored = manager.count() as u64;
-        stored > SHORT_COPY_ROWS
-            || (stored > MAINTENANCE_PACED_FROM_ROWS
-                && (rows as u64).saturating_mul(COPIED_ROWS_PER_UPDATED_ROW) <= stored)
+        stored > MAINTENANCE_PACED_FROM_ROWS
+            && (rows as u64).saturating_mul(COPIED_ROWS_PER_UPDATED_ROW) <= stored
     }
 
     /// Whether to ask for the first publication of a large collection with

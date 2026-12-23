@@ -779,11 +779,10 @@ mod tests {
         );
     }
 
-    /// On a table too large to copy in a delta's time the same statement does
-    /// take its deltas between chunks: leaving it to the next checkpoint held
-    /// every writer for 8.3 seconds while 172,800 rows were copied.
+    /// Where the table is much larger than the statement, the statement does
+    /// take its deltas between chunks: they cost less than copying the table.
     #[test]
-    fn a_statement_on_a_table_too_large_to_copy_checkpoints_between_its_chunks() {
+    fn a_statement_on_a_much_larger_table_checkpoints_between_its_chunks() {
         use crate::storage::unified::store::{
             take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
         };
@@ -798,7 +797,8 @@ mod tests {
         runtime
             .execute_query("CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER)")
             .unwrap();
-        let rows = 2 * MAINTENANCE_PACED_FROM_ROWS as usize + 500;
+        let rows = 12 * 7_000;
+        assert!(rows > 2 * MAINTENANCE_PACED_FROM_ROWS as usize);
         for start in (0..rows).step_by(500) {
             let values = (start..(start + 500).min(rows))
                 .map(|id| format!("({id}, 0)"))
@@ -843,6 +843,24 @@ mod tests {
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             "7000"
+        );
+        // One that changes more of the same table leaves it to be copied once.
+        let before = checkpoints();
+        let changed = runtime
+            .execute_query("UPDATE wide SET grp = 2 WHERE id < 20000")
+            .unwrap()
+            .affected_rows;
+        assert_eq!(changed, 20_000);
+        assert!(
+            checkpoints() - before <= 1,
+            "the statement took checkpoints between its chunks"
+        );
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM wide WHERE grp = 2")
+            .unwrap();
+        assert_eq!(
+            result.result.records[0].get("n").unwrap().display_string(),
+            "20000"
         );
     }
 
