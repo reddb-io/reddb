@@ -1913,32 +1913,29 @@ impl RedDBServer {
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return Vec::new();
         };
-        let entities = manager.query_all(|_| true);
         let mut out = Vec::new();
-        for entity in entities {
+        let read = manager.try_for_each_entity(usize::MAX, |entity| {
             let EntityData::Row(row) = &entity.data else {
-                continue;
+                return true;
             };
-            let Some(named) = row.named.as_ref() else {
-                continue;
-            };
-            let key = match named.get("key") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
+            let (Some(Value::Text(key)), Some(Value::Text(value))) =
+                (row.get_field("key"), row.get_field("value"))
+            else {
+                return true;
             };
             let Some(model_name) = key.strip_prefix(AI_MODEL_KEY_PREFIX) else {
-                continue;
+                return true;
             };
             if model_name.is_empty() || model_name.contains('.') {
-                continue;
+                return true;
             }
-            let value = match named.get("value") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
-            };
-            if let Ok(parsed) = crate::json::parse_json(&value) {
+            if let Ok(parsed) = crate::json::parse_json(value) {
                 out.push((model_name.to_string(), JsonValue::from(parsed)));
             }
+            true
+        });
+        if let Err(error) = read {
+            tracing::warn!(%error, "not all registered AI models can be read");
         }
         out
     }
