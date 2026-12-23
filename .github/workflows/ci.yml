@@ -11,44 +11,19 @@ env:
   CARGO_BUILD_JOBS: 4
 
 jobs:
-  lag:
-    name: ${{ matrix.version }} ${{ matrix.kind }} ${{ matrix.clients }}
+  pairs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        version: [v1.62.23, v1.62.24, main]
-        kind: [insert, update]
-        clients: [8]
-        include:
-          - { version: v1.62.24, kind: insert, clients: 1 }
-          - { version: main, kind: insert, clients: 1 }
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-      - if: matrix.version == 'main'
-        uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - if: matrix.version == 'main'
-        uses: ./.github/actions/install-protoc
-        with:
-          version: '28.3'
-      - if: matrix.version == 'main'
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - name: Get the server
+      - name: Both releases by turns on one machine
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp replica_lag.py "$RUNNER_TEMP/"
-          if [ "${{ matrix.version }}" = main ]; then
-            cargo build --locked --release -p reddb-io --bin red
-            cp target/release/red "$RUNNER_TEMP/red"
-          else
-            gh release download "${{ matrix.version }}" -R reddb-io/reddb -p red-linux-x86_64 -O "$RUNNER_TEMP/red"
-            chmod +x "$RUNNER_TEMP/red"
-          fi
-          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" > /dev/null || true
-      - env:
-          KIND: ${{ matrix.kind }}
-        run: python3 -u "$RUNNER_TEMP/replica_lag.py" "$RUNNER_TEMP/red" "$RUNNER_TEMP/work" ${{ matrix.clients }} 60 3600 perf
+          lscpu | grep "Model name"
+          for v in 23 24; do gh release download "v1.62.$v" -R reddb-io/reddb -p red-linux-x86_64 -O "$RUNNER_TEMP/red-$v"; chmod +x "$RUNNER_TEMP/red-$v"; done
+          for clients in 8 1; do for turn in 1 2 3; do for v in 23 24; do
+            python3 -u replica_lag.py "$RUNNER_TEMP/red-$v" "$RUNNER_TEMP/w-$clients-$turn-$v" $clients 25 120 > out.txt || tail -20 out.txt
+            echo "v1.62.$v, $clients clients, turn $turn: $(grep 'PER CHANGE' out.txt) $(grep RESULT out.txt)"
+            rm -rf "$RUNNER_TEMP/w-$clients-$turn-$v"
+          done; done; done

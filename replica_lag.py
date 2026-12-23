@@ -146,6 +146,7 @@ try:
     workers = [threading.Thread(target=client, args=(n,)) for n in range(CLIENTS)]
     begun = time.monotonic()
     before = {name: used(name) for name in procs}
+    at_start = dict(before)
     lines = threads("replica")
     [w.start() for w in workers]
     last, still, stopped_at, profiled = None, 0, None, False
@@ -203,6 +204,8 @@ try:
             if still >= 18:
                 print(f"RESULT stopped: nothing new on the replica for {still * TICK} s, it has {count} of {sum(written)}")
                 break
+    total = max(sum(written), 1)
+    print("PER CHANGE", " | ".join(f"{name}: {(used(name)[0] - at_start[name][0]) / total * 1e6:.0f} us CPU, {(used(name)[1] - at_start[name][1]) / total / 1000:.1f} KB to disk" for name in procs), f"| {sum(written) / SECONDS:.0f} changes/s")
     print("replica, CPU seconds by thread:", ", ".join(f"{k} {v - lines.get(k, 0):.1f}" for k, v in sorted(threads("replica").items(), key=lambda x: -x[1])[:10]))
     for text in ("SELECT COUNT(*), MIN(id), MAX(id), SUM(id), SUM(client) FROM t",):
         a, b = one(PRIMARY, text), one(REPLICA, text)
