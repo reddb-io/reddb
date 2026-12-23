@@ -112,6 +112,8 @@ sudo red service install \
   --http-bind 0.0.0.0:5000
 ```
 
+To listen only on this machine, for example behind a proxy, use `127.0.0.1` in both addresses.
+
 ## Health Monitoring
 
 ```bash

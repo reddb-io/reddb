@@ -163,7 +163,7 @@ spec:
                   app.kubernetes.io/component: cluster
       containers:
         - name: reddb
-          image: ghcr.io/reddb-io/reddb:1.62.20
+          image: ghcr.io/reddb-io/reddb:1.62.24
           imagePullPolicy: IfNotPresent
           args:
             - server
