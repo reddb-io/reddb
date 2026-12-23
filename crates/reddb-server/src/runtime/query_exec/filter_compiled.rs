@@ -64,9 +64,6 @@ pub enum EntityFieldKind {
     /// (named path). Replaces `RowField` when the collection schema is
     /// available at filter compile time.
     RowFieldFast { name: String, idx: u16 },
-    /// A column named `c0`, `c1`, ... Rows stored without column names show
-    /// their values under these names. Every other row reads it by its name.
-    RowFieldPosition { name: String, idx: usize },
     /// Document path traversal (`column.nested.field`). Falls back
     /// to the slow `resolve_entity_document_path` only on rows
     /// that have a matching root field.
@@ -142,17 +139,6 @@ fn classify_field_inner(
     // Document path? Detected by the dot-separator in the column.
     if column.contains('.') {
         return EntityFieldKind::DocumentPath(column.to_string());
-    }
-
-    // `c0`, `c1`, ... can be a real column or the position in a row without names.
-    if let Some(idx) = column
-        .strip_prefix('c')
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        return EntityFieldKind::RowFieldPosition {
-            name: column.to_string(),
-            idx,
-        };
     }
 
     // Schema-resolved fast path: when the collection schema is known at
@@ -313,12 +299,6 @@ pub(crate) fn resolve_kind<'a>(
             }
             None
         }
-        EntityFieldKind::RowFieldPosition { name, idx } => match entity.data.as_row() {
-            Some(row) if row.named.is_none() && row.schema.is_none() => {
-                row.columns.get(*idx).map(Cow::Borrowed)
-            }
-            _ => resolve_named_field(name, entity),
-        },
         EntityFieldKind::DocumentPath(_path) => {
             // Document path needs the slow walker because the path
             // segments are dynamic. Compile-time we can't resolve
@@ -1246,14 +1226,14 @@ mod tests {
     }
 
     #[test]
-    fn classify_positional_column() {
+    fn classify_column_named_like_a_position() {
         let f = FieldRef::TableColumn {
             table: String::new(),
             column: "c3".to_string(),
         };
         match classify_field(&f, "users", "u") {
-            EntityFieldKind::RowFieldPosition { name, idx: 3 } => assert_eq!(name, "c3"),
-            other => panic!("expected position 3, got {other:?}"),
+            EntityFieldKind::RowField(name) => assert_eq!(name, "c3"),
+            other => panic!("expected RowField(c3), got {other:?}"),
         }
     }
 

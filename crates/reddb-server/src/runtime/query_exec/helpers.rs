@@ -15,7 +15,7 @@ use super::json_writers::timeseries_tags_json_value;
 use super::*;
 
 /// A sealed SQL bound describes the physical row column. A runtime field
-/// that resolves to a system field, positional slot, or path can differ.
+/// that resolves to a system field or path can differ.
 pub(super) fn sealed_time_filter<'a>(
     spec: &'a crate::storage::timeseries::HypertableSpec,
     query: &TableQuery,
@@ -621,17 +621,6 @@ pub(crate) fn resolve_entity_field<'a>(
         }
         if let Some(value) = row.get_field(column) {
             return Some(Cow::Borrowed(value));
-        }
-        // Only a row without column names is read by position (c0, c1, ...).
-        if row.named.is_none() && row.schema.is_none() {
-            if let Some(index) = column
-                .strip_prefix('c')
-                .and_then(|index| index.parse::<usize>().ok())
-            {
-                if let Some(value) = row.columns.get(index) {
-                    return Some(Cow::Borrowed(value));
-                }
-            }
         }
     }
 
