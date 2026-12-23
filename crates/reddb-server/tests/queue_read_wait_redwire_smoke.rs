@@ -33,9 +33,10 @@ use reddb_types::Value;
 use reddb_wire::redwire::{
     build_auth_response_anonymous_payload, build_auth_response_bearer_payload,
     build_auth_response_frame, build_client_hello_frame, build_ping_frame, build_query_frame,
-    build_queue_wait_open_frame, decode_queue_push_batch_event, encode_queue_subscribe,
-    read_frame_async, write_frame_async, BinaryQueuePayload, Frame, FrameBuilder, MessageKind,
-    QueueSubscribeRequest, QueueWaitOpenRequest, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
+    build_queue_wait_open_frame, build_stream_frame, decode_queue_push_batch_event,
+    encode_queue_subscribe, read_frame_async, write_frame_async, BinaryQueuePayload, Frame,
+    MessageKind, QueueSubscribeRequest, QueueWaitOpenRequest, MAX_KNOWN_MINOR_VERSION,
+    REDWIRE_MAGIC,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -410,7 +411,15 @@ async fn native_waiters_do_not_consume_execution_workers() {
     wait_for_waiters(&server.runtime, "", "jobs", 2).await;
 
     assert_eq!(execution_limits.http_execution_workers(), 2);
-    assert_eq!(execution_limits.http_execution_active(), 0);
+    // A waiter reads the queue once more after it has registered. It holds a
+    // worker for that read only, not while it waits.
+    timeout(Duration::from_secs(1), async {
+        while execution_limits.http_execution_active() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a waiting client must not hold an execution worker");
 
     let mut query_client = connect_and_handshake(server.addr).await;
     write_frame(
@@ -1067,12 +1076,13 @@ fn queue_subscribe(consumer: &str, credits: u16) -> Frame {
         prefetch_credits: credits.into(),
         max_batch: 8,
     };
-    FrameBuilder::request(900)
-        .kind(MessageKind::QueueSubscribe)
-        .stream_id(90)
-        .payload(encode_queue_subscribe(&request).expect("subscription"))
-        .build()
-        .expect("subscription frame")
+    build_stream_frame(
+        900,
+        90,
+        MessageKind::QueueSubscribe,
+        encode_queue_subscribe(&request).expect("subscription"),
+    )
+    .expect("subscription frame")
 }
 
 /// The next frame ends the wait, and its text says why.

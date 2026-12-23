@@ -90,7 +90,7 @@ These are deterministic page-space observations, not runtime RSS/boot evidence.
 This policy applies to new or rebuilt cells. Existing trees retain their layout
 until rewritten; enabling the policy does not start a bulk rewrite at boot.
 Qualification on rewritten historical data and an actual older public-binary
-read/update/reopen remain required before release or STG use of the amendment.
+read/update/reopen remain required before release or operational use of the amendment.
 
 ## Consequences
 

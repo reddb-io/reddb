@@ -198,6 +198,10 @@ Deprecated granular catalog endpoints return `Deprecation: 2026-08-08` and `Suns
 
 ## Entity CRUD
 
+> [!WARNING]
+> In a cluster, create the table first and write only with SQL over `POST /query`.
+> Other writes [can be lost](../reference/limitations.md#known-issues).
+
 | Method | Path | Description |
 |:-------|:-----|:------------|
 | `POST` | `/collections/{name}/rows` | Create a row |
@@ -1133,7 +1137,7 @@ The server never removes old backups, and each one is a full copy. See
 The log archive doesn't let you restore to a chosen time yet. You can only go
 back to the moment of a backup.
 
-See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-redbackup) for the full list of keys.
+See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-backup-wal-cdc) for the full list of keys.
 
 ## Graph Analytics
 
@@ -1150,8 +1154,32 @@ See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backu
 | `POST` | `/graph/analytics/hits` | HITS algorithm |
 | `POST` | `/graph/analytics/cycles` | Cycle detection |
 | `POST` | `/graph/analytics/topological-sort` | Topological ordering |
+| `POST` | `/graph/analytics/properties` | Graph properties |
 | `GET` | `/graph/projections` | List projections |
 | `GET` | `/graph/jobs` | List analytics jobs |
+| `POST` | `/graph/jobs` | Declare an analytics job |
+
+**Declare an analysis before you call its `/graph/analytics/` path.** Without it, the answer is `409`
+with `is not declared in physical metadata`. The SQL commands, such as
+`GRAPH CENTRALITY ALGORITHM pagerank`, don't need this.
+
+```bash
+curl -X POST http://127.0.0.1:5000/graph/jobs \
+  -H 'content-type: application/json' \
+  -d '{"kind": "graph.centrality.pagerank"}'
+```
+
+| Analysis | `kind` |
+|:---------|:-------|
+| Centrality | `graph.centrality.<algorithm>`, such as `graph.centrality.pagerank` |
+| Community | `graph.community.<algorithm>`, such as `graph.community.louvain` |
+| Components | `graph.components` |
+| Clustering coefficient | `graph.clustering` |
+| Cycles | `graph.cycles` |
+| HITS | `graph.hits` |
+| Personalized PageRank | `graph.pagerank.personalized` |
+| Properties | `graph.properties` |
+| Topological sort | `graph.topological_sort` |
 
 ## Snapshots & Operations
 

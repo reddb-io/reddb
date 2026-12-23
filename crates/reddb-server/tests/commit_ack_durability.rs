@@ -54,7 +54,7 @@ fn ack_timeout_is_uncertain_even_without_the_old_opt_in_flag() {
             .enforce_commit_policy_for_request(lsn, Some(CommitPolicy::AckN(1)))
             .expect_err("policy must reject this operation");
         assert!(matches!(error, RedDBError::CommitUncertain { lsn: actual, .. } if actual == lsn));
-        assert!(error.to_string().contains("local commit is durable"));
+        assert!(error.to_string().contains("is stored on this server"));
         assert_eq!(
             runtime
                 .execute_query("SELECT id FROM commits")

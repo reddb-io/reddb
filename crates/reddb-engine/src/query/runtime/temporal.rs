@@ -129,7 +129,7 @@ pub fn resolve_time_bucket_duration(args: &[Projection], index: usize) -> Option
     let Projection::Column(column) = args.get(index)? else {
         return None;
     };
-    let literal = column.strip_prefix("LIT:")?;
+    let literal = reddb_rql::projection_literal::literal_text(column)?;
     reddb_types::duration::parse_duration_ns(literal)
 }
 

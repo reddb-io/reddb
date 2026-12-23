@@ -266,6 +266,19 @@ assert_env_count "${TMP}/image-auth.yaml" REDDB_REPLICATION_USERNAME '"$(POD_NAM
 assert_env_count "${TMP}/image-auth.yaml" REDDB_REPLICATION_API_KEY_FILE '"/run/secrets/reddb-replication/$(POD_NAME)"' 1
 assert_env_count "${TMP}/image-auth.yaml" RED_REPLICATION_QUORUM_MIN_REPLICAS '"2"' 2
 assert_grep 'secretName: smoke-reddb-replication$' "${TMP}/image-auth.yaml"
+
+# The commit policy and its limits reach the server under the names it reads.
+commit_policy=(-f "${CHART}/ci/primary-replica-values.yaml" --set replication.commitDeadlineMs=1200)
+for policy in "--set replication.commitPolicy=ack_n --set replication.commitAckN=2"   "--set-string replication.commitPolicy=ack_n=2"; do
+  # shellcheck disable=SC2086
+  helm template smoke "${CHART}" --namespace reddb-test "${commit_policy[@]}" ${policy} >"${TMP}/ack-n.yaml"
+  assert_env_count "${TMP}/ack-n.yaml" RED_PRIMARY_COMMIT_POLICY '"ack_n=2"' 2
+  assert_env_count "${TMP}/ack-n.yaml" RED_REPLICATION_ACK_TIMEOUT_MS '"1200"' 2
+  assert_not_grep 'name: RED_PRIMARY_COMMIT_(ACK_N|DEADLINE_MS)$' "${TMP}/ack-n.yaml"
+done
+assert_template_fails 'commitPolicy=ack_n needs replication.commitAckN' "${commit_policy[@]}" --set replication.commitPolicy=ack_n
+assert_template_fails 'commitAckN needs replication.commitPolicy=ack_n' "${commit_policy[@]}" --set replication.commitAckN=2
+assert_template_fails 'commitPolicy' "${commit_policy[@]}" --set replication.commitPolicy=remote_wal
 # REDDB_NODE_ROLE alone leaves releases up to 1.62.22 in the standalone role.
 for role in primary replica; do
   if [ "$(grep -A1 -E '^ +- --role$' "${TMP}/image-auth.yaml" | grep -cE "^ +- ${role}\$")" != 1 ]; then

@@ -271,11 +271,7 @@ uses remote storage for snapshot/WAL persistence and replay.
 ### Replication Status
 
 ```bash
-# From primary
 curl http://primary:5000/replication/status
-
-# Via CLI
-red status --bind primary:5000
 ```
 
 Replica status includes operational fields beyond role and LSN:

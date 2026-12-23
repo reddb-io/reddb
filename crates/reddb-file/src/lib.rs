@@ -130,8 +130,10 @@ pub use backup_manifest::{
     decode_unified_manifest_json, decode_wal_segment_manifest_json,
     encode_archived_logical_wal_records, encode_backup_head_json, encode_snapshot_manifest_json,
     encode_unified_manifest_json, encode_wal_segment_manifest_json, is_archived_snapshot_key,
-    is_archived_wal_segment_key, is_backup_manifest_sidecar_key, parse_archived_snapshot_key,
-    parse_archived_wal_segment_key, remote_database_key, sha256_bytes_hex, sha256_file_hex,
+    is_archived_wal_segment_key, is_backup_manifest_sidecar_key,
+    is_scheduled_snapshot_manifest_json, parse_archived_snapshot_key,
+    parse_archived_wal_segment_key, remote_database_key, remote_key_folder,
+    scheduled_snapshot_manifest_artifact, sha256_bytes_hex, sha256_file_hex,
     snapshot_manifest_artifact, snapshot_manifest_key, unified_manifest_artifact,
     unified_manifest_key, wal_segment_manifest_artifact, wal_segment_manifest_key,
     ArchivedLogicalWalRecord, BackupHead, BackupJsonArtifact, SnapshotManifest, UnifiedManifest,
@@ -450,6 +452,24 @@ pub use scrub::{
 };
 #[cfg(feature = "full")]
 pub use serverless::{
+    choose_serverless_start, decode_serverless_snapshot_head_json,
+    decode_serverless_writer_lease_json, encode_serverless_snapshot_head_json,
+    encode_serverless_writer_lease_json, install_serverless_copy, serverless_incoming_path,
+    serverless_local_crash_point, serverless_local_stamp, serverless_local_state_path,
+    serverless_snapshot_head_key, serverless_snapshot_key, serverless_writer_lease_key,
+    serverless_writer_lease_temp_path, ServerlessBootIndex, ServerlessBootIndexEntry,
+    ServerlessBootPlan, ServerlessCacheEntry, ServerlessCacheEvictionPlan, ServerlessCachePolicy,
+    ServerlessContentHash, ServerlessExtentIndex, ServerlessExtentRef, ServerlessFilePlan,
+    ServerlessGenerationPointer, ServerlessHydratedRange, ServerlessHydrationPlan,
+    ServerlessHydrationRequest, ServerlessLocalCache, ServerlessLocalState, ServerlessManifest,
+    ServerlessManifestEntry, ServerlessPackKind, ServerlessReplacement, ServerlessSecondaryIndex,
+    ServerlessSecondaryIndexEntry, ServerlessSetAside, ServerlessSnapshotHead, ServerlessStart,
+    ServerlessWriterLease, ServerlessWriterLeaseTempFile, SERVERLESS_LOCAL_CRASH_ENV,
+    SERVERLESS_LOCAL_CRASH_POINTS, SERVERLESS_SNAPSHOT_HEAD_FORMAT_VERSION,
+    SERVERLESS_WRITER_LEASE_DEFAULT_TERM,
+};
+#[cfg(feature = "full")]
+pub use serverless::{
     decode_serverless_generation_manifest_json, decode_serverless_wal_segment,
     encode_serverless_generation_manifest_json, encode_serverless_wal_segment,
     parse_serverless_sha256_hex, parse_serverless_wal_segment_key,
@@ -460,20 +480,6 @@ pub use serverless::{
     ServerlessGenerationFile, ServerlessGenerationFileRole, ServerlessGenerationManifest,
     ServerlessGenerationRef, ServerlessWalEpoch, ServerlessWalSegment, ServerlessWalSegmentHeader,
     SERVERLESS_GENERATION_HEAD_FORMAT_VERSION,
-};
-#[cfg(feature = "full")]
-pub use serverless::{
-    decode_serverless_snapshot_head_json, decode_serverless_writer_lease_json,
-    encode_serverless_snapshot_head_json, encode_serverless_writer_lease_json,
-    serverless_snapshot_head_key, serverless_snapshot_key, serverless_writer_lease_key,
-    serverless_writer_lease_temp_path, ServerlessBootIndex, ServerlessBootIndexEntry,
-    ServerlessBootPlan, ServerlessCacheEntry, ServerlessCacheEvictionPlan, ServerlessCachePolicy,
-    ServerlessContentHash, ServerlessExtentIndex, ServerlessExtentRef, ServerlessFilePlan,
-    ServerlessGenerationPointer, ServerlessHydratedRange, ServerlessHydrationPlan,
-    ServerlessHydrationRequest, ServerlessLocalCache, ServerlessManifest, ServerlessManifestEntry,
-    ServerlessPackKind, ServerlessSecondaryIndex, ServerlessSecondaryIndexEntry,
-    ServerlessSnapshotHead, ServerlessWriterLease, ServerlessWriterLeaseTempFile,
-    SERVERLESS_SNAPSHOT_HEAD_FORMAT_VERSION, SERVERLESS_WRITER_LEASE_DEFAULT_TERM,
 };
 pub use shm::{
     initialize_shm_file, read_shm_header_from_file, write_shm_header_to_file, ShmHeader,

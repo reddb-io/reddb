@@ -2,6 +2,9 @@
 
 Centrality algorithms measure the importance of nodes in a graph. RedDB supports five centrality measures.
 
+**Over HTTP, [declare the analysis](../api/http.md#graph-analytics) once before the first call.** Without it,
+the answer is `409`. The SQL commands don't need this.
+
 ## Default row cap
 
 The SQL form `GRAPH CENTRALITY` applies an **implicit top-100 cap** when no
@@ -94,12 +97,12 @@ curl -X POST http://127.0.0.1:5000/graph/analytics/centrality \
 
 ### Personalized PageRank
 
-Run PageRank biased toward a specific source node:
+Run PageRank biased toward the nodes in `seeds`. Use their RedDB IDs, as text, not their labels:
 
 ```bash
 curl -X POST http://127.0.0.1:5000/graph/analytics/pagerank/personalized \
   -H 'content-type: application/json' \
-  -d '{"source": "alice"}'
+  -d '{"seeds": ["1024"]}'
 ```
 
 ## HITS (Hubs and Authorities)

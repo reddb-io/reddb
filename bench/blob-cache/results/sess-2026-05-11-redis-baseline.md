@@ -5,7 +5,7 @@ Session id: `sess-2026-05-11-redis-baseline`
 ## Host / build
 
 - Git SHA: `47d5493366329e36f7162eec8628684b9a36bf40`
-- Host: `Linux cyber-XPS-13-9300 6.17.0-23-generic #23~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Apr 14 16:11:48 UTC 2 x86_64`
+- Host: `Linux laptop 6.17.0-23-generic #23~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Apr 14 16:11:48 UTC 2 x86_64`
 - Rust: `rustc 1.95.0 (59807616e 2026-04-14)`
 - Cargo: `cargo 1.95.0 (f2d3ce0bd 2026-03-21)`
 - Redis image: `redis:7.4`

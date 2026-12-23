@@ -48,11 +48,11 @@ That's it. RedDB serves RedWire on port `5050`, gRPC on `55055` and
 HTTP/Web/health on `5000`, and starts an in-container ephemeral database. The
 `127.0.0.1:` prefix makes the ports reachable only from your machine.
 
-Open the admin health endpoint:
+Check that the server is up:
 
 ```bash
-curl http://127.0.0.1:5000/admin/health
-# {"ok":true,"version":"x.y.z"}
+curl http://127.0.0.1:5000/health/live
+# {"phase":"ready","status":"alive"}
 ```
 
 Run a query:
@@ -342,12 +342,13 @@ http: listening on 0.0.0.0:5000
 
    ```bash
    docker compose -f examples/docker-compose.vault.yml exec reddb \
-     red doctor --bind 127.0.0.1:5000
+     red health --http --bind 127.0.0.1:5000
    ```
 
-The data file format is forward- and backward-compatible across patch
-and minor releases. Major release bumps (e.g. v1 → v2) include a
-migration note in the release notes.
+   Then log in and compare the number of rows of a few tables.
+
+Keep the copy from step 2: an older version may not open a data folder that a newer one has
+used.
 
 ### Rotate the admin token without a restart
 
@@ -361,10 +362,10 @@ NEW_TOKEN=$(curl -X POST http://127.0.0.1:5000/auth/api-keys \
 
 # Update the secret file (the tmpfs mount picks up the change)
 echo "$NEW_TOKEN" > ./secrets/reddb_admin_token.txt
-
-# Reload secrets in the running process
-docker compose -f examples/docker-compose.vault.yml kill -s SIGHUP reddb
 ```
+
+With `RED_ADMIN_TOKEN_FILE`, the new token works at once and the old one stops working,
+without a signal.
 
 ---
 
@@ -489,7 +490,8 @@ HEALTHCHECK --interval=10s --timeout=5s --retries=3 \
 
 `red health` probes the HTTP health endpoint. Use `red doctor` when you want
 the heavier operator check against `/admin/status` and `/metrics`; it applies
-operator-tunable thresholds and exits `0|1|2`. See
+operator-tunable thresholds, exits `0|1|2`, and needs a token if the server has an
+administrator. Don't use it as a health check that restarts the container. See
 [`docs/api/cli.md#red-doctor`](../api/cli.md#red-doctor).
 
 ### Signal handling
@@ -498,9 +500,11 @@ operator-tunable thresholds and exits `0|1|2`. See
 |:-----------|:-----------------------------------------------------------------|
 | `SIGTERM`  | Graceful drain: stop accepting new connections, flush WAL, optionally take a final backup if `RED_BACKUP_ON_SHUTDOWN=true`, exit. Container orchestrators send this on stop. |
 | `SIGINT`   | Same as `SIGTERM`.                                               |
-| `SIGHUP`   | Reload every `*_FILE` companion env var in place. Used for token rotation. |
-| `SIGUSR1`  | Trigger a checkpoint immediately. Useful for forcing a stable state before a snapshot. |
+| `SIGHUP`   | The server keeps running and writes an audit event. New certificates and storage credentials need a restart. |
 | `SIGKILL`  | Process dies immediately. WAL replay on next start recovers any in-flight commits. |
+
+Don't send `SIGUSR1`: the server doesn't handle it, and the operating system then stops
+the process. For a checkpoint, call `POST /checkpoint`.
 
 The default termination grace period in the example compose file is
 30 seconds. For workloads with large WAL queues, bump it via

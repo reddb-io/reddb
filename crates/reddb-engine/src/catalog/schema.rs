@@ -2,7 +2,7 @@
 use super::{CollectionContract, DeclaredColumnContract};
 use reddb_rql::analyzer::resolve_declared_data_type;
 use reddb_rql::expr_typing::type_expr;
-use reddb_types::DataType;
+use reddb_types::{DataType, SqlTypeName, TypeModifier};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
@@ -31,6 +31,20 @@ pub struct ResolvedColumnRule {
     pub not_null: bool,
     pub default: Option<String>,
     pub enum_variants: Vec<String>,
+    /// The length in `VECTOR(n)`. `None` for `VECTOR` and for other types.
+    pub vector_dimension: Option<usize>,
+}
+
+/// The `n` of a column that is declared as `VECTOR(n)`.
+pub(super) fn declared_vector_dimension(sql_type: &SqlTypeName) -> Option<usize> {
+    match (sql_type.base_name().as_str(), sql_type.modifiers.as_slice()) {
+        ("VECTOR", [TypeModifier::Number(dimension)]) => Some(*dimension as usize),
+        _ => None,
+    }
+}
+
+fn column_vector_dimension(column: &DeclaredColumnContract) -> Option<usize> {
+    column.sql_type.as_ref().and_then(declared_vector_dimension)
 }
 
 pub fn resolved_contract_columns(
@@ -58,6 +72,16 @@ pub fn resolved_contract_columns(
                     .as_ref()
                     .map(|bytes| String::from_utf8_lossy(bytes).to_string()),
                 enum_variants: column.enum_variants.clone(),
+                // The table definition doesn't have the length.
+                vector_dimension: (column.data_type == DataType::Vector)
+                    .then(|| {
+                        contract
+                            .declared_columns
+                            .iter()
+                            .find(|declared| declared.name == column.name)
+                            .and_then(column_vector_dimension)
+                    })
+                    .flatten(),
             })
             .collect());
     }
@@ -80,6 +104,7 @@ pub fn resolved_contract_columns(
                 not_null: column.not_null,
                 default: column.default.clone(),
                 enum_variants: column.enum_variants.clone(),
+                vector_dimension: column_vector_dimension(column),
             })
         })
         .collect()

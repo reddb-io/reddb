@@ -1262,8 +1262,6 @@ impl RedDBRuntime {
                         &crate::json!({
                             "enabled": false,
                             "interval_secs": 3600,
-                            "retention_count": 24,
-                            "upload": false,
                             "backend": "local"
                         }),
                     );
@@ -1621,45 +1619,7 @@ impl RedDBRuntime {
                 );
         }
 
-        // Start backup scheduler if enabled via red.config
-        {
-            let store = runtime.inner.db.snapshot().store();
-            let mut backup_enabled = false;
-            let mut backup_interval = 3600u64;
-
-            if let Some(manager) = store.get_collection("red.config") {
-                manager.for_each_entity(|entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        let key = row.get_field("key").and_then(|v| match v {
-                            reddb_types::Value::Text(s) => Some(s.as_ref()),
-                            _ => None,
-                        });
-                        let val = row.get_field("value");
-                        if key == Some("backup.enabled") {
-                            backup_enabled = match val {
-                                Some(reddb_types::Value::Boolean(true)) => true,
-                                Some(reddb_types::Value::Text(s)) => &**s == "true",
-                                _ => false,
-                            };
-                        } else if key == Some("backup.interval_secs") {
-                            if let Some(reddb_types::Value::Integer(n)) = val {
-                                backup_interval = *n as u64;
-                            }
-                        }
-                    }
-                    true
-                });
-            }
-
-            if backup_enabled && runtime.db().options().background_work {
-                runtime.inner.backup_scheduler.set_interval(backup_interval);
-                let rt = runtime.clone();
-                runtime
-                    .inner
-                    .backup_scheduler
-                    .start(move || rt.trigger_backup().map_err(|e| format!("{}", e)));
-            }
-        }
+        runtime.apply_backup_schedule();
 
         // Load EC registry from red.config and start worker
         {

@@ -40,6 +40,6 @@ Passed:
 
 Feedback loops:
 
-- `rtk pnpm test` skips without `REDDB_BINARY_PATH` because the binary is built under `/home/cyber/.cache/cargo-target`.
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red rtk pnpm test` still has the pre-existing builder row count and ASK cost default failures.
+- `rtk pnpm test` skips without `REDDB_BINARY_PATH` because the binary is built under `/home/user/.cache/cargo-target`.
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red rtk pnpm test` still has the pre-existing builder row count and ASK cost default failures.
 - `rtk pnpm typecheck` exits 1 while reporting `TypeScript: No errors found`.

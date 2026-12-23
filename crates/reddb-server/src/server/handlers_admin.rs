@@ -312,6 +312,9 @@ impl RedDBServer {
                     JsonValue::Number(result.snapshot_id as f64),
                 );
                 details.insert("uploaded".to_string(), JsonValue::Bool(result.uploaded));
+                if let Some(place) = result.uploaded_to {
+                    details.insert("uploaded_to".to_string(), JsonValue::String(place));
+                }
                 details.insert(
                     "duration_ms".to_string(),
                     JsonValue::Number(result.duration_ms as f64),
@@ -334,6 +337,7 @@ impl RedDBServer {
                         JsonValue::String(crate::replication::scheduler::NOT_UPLOADED.to_string()),
                     );
                 }
+                self.warn_about_misplaced_backups(&mut object);
                 json_response(200, JsonValue::Object(object))
             }
             Err(err) => {

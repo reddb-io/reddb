@@ -38,6 +38,9 @@ serverless:
     required: true
 ```
 
+**The official images don't include S3** and don't start with `backend: s3`. Build your own
+image with the Cargo feature `backend-s3`, and set `image.repository` and `image.tag`.
+
 `serverless.lease.required=true` should be used when more than one runtime can
 attach to the same remote key. The selected backend must support CAS/conditional
 writes.

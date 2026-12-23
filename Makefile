@@ -339,8 +339,8 @@ package-check:
 # (kernel.perf_event_paranoid <= 1, kernel.yama.ptrace_scope = 0)
 # and how to relax them.
 #
-# Bench load comes from the sibling repo at
-# /home/cyber/Work/reddb.io/rdb-benchmark — assumed cloned there.
+# Bench load comes from a benchmark checkout next to this repository.
+# Set RDB_BENCHMARK_DIR to use another folder.
 # If the bench finishes before the 30 s perf-record window closes,
 # re-run the bench loop in another terminal until perf record exits.
 #
@@ -350,7 +350,7 @@ PERF_RED_BIN := target/release/red
 PERF_DB_PATH := /tmp/reddb-perf-bench.rdb
 PERF_BIND := 127.0.0.1:5050
 PERF_DURATION := 30
-RDB_BENCHMARK_DIR := /home/cyber/Work/reddb.io/rdb-benchmark
+RDB_BENCHMARK_DIR ?= ../rdb-benchmark
 
 perf-bench:
 	@set -e; \

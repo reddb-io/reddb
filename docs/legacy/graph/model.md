@@ -33,8 +33,8 @@ An edge represents a directed relationship between two nodes:
 | Field | Required | Description |
 |:------|:---------|:------------|
 | `label` | Yes | Relationship type (e.g., `"FOLLOWS"`, `"REPORTS_TO"`) |
-| `from_rid` | Yes | Source node RedDB ID |
-| `to_rid` | Yes | Target node RedDB ID |
+| `from` | Yes | RedDB ID of the source node |
+| `to` | Yes | RedDB ID of the target node |
 | `weight` | No | Numeric weight (default `1.0`) |
 | `properties` | No | Arbitrary key-value properties |
 | `metadata` | No | Operational metadata |
@@ -44,8 +44,8 @@ curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
   -d '{
     "label": "FOLLOWS",
-    "from_rid": 102,
-    "to_rid": 103,
+    "from": 1024,
+    "to": 1025,
     "weight": 1.0,
     "properties": {"since": "2024-01-01"}
   }'
@@ -131,5 +131,7 @@ Graph entities from different collections can be queried together using graph pr
 ## RedDB ID Referencing
 
 Edges reference nodes by RedDB ID (`rid`), which is a globally unique u64.
-Use `from_rid` for the source endpoint and `to_rid` for the target endpoint.
+The HTTP request calls these fields `from` and `to`. In SQL you can write `from_rid` and `to_rid`,
+and queries return these names. **Take the IDs from the answers of the node requests:** an edge to an
+ID that doesn't exist is stored without an error.
 This means edges can connect nodes across collections when using projections.

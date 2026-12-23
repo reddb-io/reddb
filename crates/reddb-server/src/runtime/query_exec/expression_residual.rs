@@ -176,11 +176,13 @@ pub(super) fn lookup_filter(filter: &Filter, table: &str, store: &IndexStore) ->
 
 /// Candidate rows for `lookup`, from the lookups the sorted-index and hash
 /// paths use: a superset of the rows `lookup` admits, or `None` when no index
-/// answers it. Admission failures are authoritative.
+/// answers it. Admission failures are authoritative. `every_row`: the
+/// statement does not stop at a `LIMIT`.
 pub(super) fn candidates(
     lookup: &Filter,
     table: &str,
     store: &IndexStore,
+    every_row: bool,
 ) -> RedDBResult<Option<HashCandidates>> {
     let mut ids = store.paged_btree_lookup_for_query(table, lookup, &[])?.0;
     if ids.is_none() {
@@ -199,6 +201,9 @@ pub(super) fn candidates(
                 ids = (!found.is_empty()).then_some(found);
             }
         }
+    }
+    if ids.is_none() && every_row {
+        ids = store.paged_btree_wide_lookup(table, lookup)?;
     }
     if index_trace_enabled() {
         eprintln!(

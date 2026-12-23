@@ -17,11 +17,11 @@ kubectl create secret generic reddb-vault \
   --from-literal=vault-passphrase="$(openssl rand -base64 32)"
 
 # 1. Standalone single-writer (dev/edge)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set auth.vaultPassphrase.existingSecret=reddb-vault
 
 # 2. Serverless writer with bounded memory, remote backend, and lease
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set mode=serverless \
   --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set storage.memoryBudget=256MiB \
@@ -33,7 +33,7 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
 
 # 3. Primary + configurable N read replicas (1P+NR).
 #    Then follow "Replica credentials": replica pods wait for them.
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set mode=primary-replica \
   --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set replica.replicaCount=3 \
@@ -41,7 +41,7 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
 
 # 4. 3N+ RF=3 HA cluster (required anti-affinity, PDB, NetworkPolicy, supervisor secret).
 #    Clusters do not support auth yet: anyone who can reach the client Service has full access.
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set mode=cluster \
   --set auth.enabled=false \
   --set cluster.replicaCount=3 \
@@ -54,7 +54,7 @@ The chart generates the admin password. With the release name `reddb`, read it w
 kubectl get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d
 ```
 
-*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3` with `./charts/reddb` when installing from a local checkout.)*
+*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4` with `./charts/reddb` when installing from a local checkout.)*
 
 ## Replica credentials
 

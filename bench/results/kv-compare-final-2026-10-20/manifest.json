@@ -180,7 +180,7 @@
       "mounts": [
         {
           "Type": "bind",
-          "Source": "C:\\Users\\filip\\dev\\reddb-kv-index\\bench\\kv",
+          "Source": "C:\\Users\\user\\dev\\reddb-kv-index\\bench\\kv",
           "Destination": "/bench",
           "Mode": "",
           "RW": false,
@@ -188,7 +188,7 @@
         },
         {
           "Type": "bind",
-          "Source": "C:\\Users\\filip\\dev\\reddb-kv-index\\bench\\results\\kv-compare-final-2026-10-20",
+          "Source": "C:\\Users\\user\\dev\\reddb-kv-index\\bench\\results\\kv-compare-final-2026-10-20",
           "Destination": "/results",
           "Mode": "",
           "RW": true,
