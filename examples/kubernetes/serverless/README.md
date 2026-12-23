@@ -9,7 +9,7 @@ Single-writer `Deployment` tuned for ephemeral / scale-to-zero / remote-backed
 environments:
 
 - **Bounded memory (`REDDB_MEMORY_BUDGET=256MiB`):** Explicit memory budget matching container limits (`256Mi` request / `512Mi` limit).
-- **Fast drain & shutdown:** `RED_DRAIN_TIMEOUT_SECS=10`, `RED_SHUTDOWN_TIMEOUT_SECS=15`, `terminationGracePeriodSeconds: 20`.
+- **Fast shutdown:** `terminationGracePeriodSeconds: 20`.
 - **Strict network separation:** Client Service (`sessionAffinity: None`) exposes HTTP and RedWire ONLY (never internal gRPC `55055`).
 
 ## Deploy with `kubectl`

@@ -120,7 +120,7 @@ let rows = db
 
 The driver pins writes and arbitrary `query()` calls to the primary. Explicit
 read-consistency options enable health-aware replica routing. See [Connection
-Strings — gRPC cluster](../connection-strings.md#grpc-cluster-primary--read-replicas).
+Strings — gRPC cluster](../connection-strings.md#topology-discovery-primary--read-replicas).
 
 ## What's in the crate
 

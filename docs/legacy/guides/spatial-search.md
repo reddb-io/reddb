@@ -266,7 +266,7 @@ spatial searches — no stale hit survives.
 ## Searching
 
 Three verbs read the index — plus `WITHIN POLYGON`, documented in the
-[reference](/query/spatial-search.md#polygon-search). All latitudes and
+[reference](/query/spatial-search.md#polygon-search-geofencing). All latitudes and
 longitudes are degrees; all distances are **kilometres**.
 
 ### Syntax

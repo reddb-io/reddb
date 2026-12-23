@@ -129,9 +129,9 @@ Flags and env companions:
 | Setting | Purpose |
 |---|---|
 | `--http-tls-bind` / `REDDB_HTTP_TLS_BIND` | HTTPS listener address |
-| `--http-tls-cert` / `REDDB_HTTP_TLS_CERT` / `REDDB_HTTP_TLS_CERT_FILE` | Path to cert PEM |
-| `--http-tls-key` / `REDDB_HTTP_TLS_KEY` / `REDDB_HTTP_TLS_KEY_FILE` | Path to key PEM |
-| `--http-tls-client-ca` / `REDDB_HTTP_TLS_CLIENT_CA` / `REDDB_HTTP_TLS_CLIENT_CA_FILE` | Trusted client-CA bundle — enables mTLS |
+| `--http-tls-cert` / `REDDB_HTTP_TLS_CERT` | Path to cert PEM |
+| `--http-tls-key` / `REDDB_HTTP_TLS_KEY` | Path to key PEM |
+| `--http-tls-client-ca` / `REDDB_HTTP_TLS_CLIENT_CA` | Trusted client-CA bundle — enables mTLS |
 | `RED_HTTP_TLS_DEV` | `1` to allow an auto-generated self-signed cert when cert/key are omitted |
 
 #### Optional post-quantum key exchange
@@ -182,9 +182,9 @@ Env settings:
 | Variable | Purpose |
 |---|---|
 | `REDDB_GRPC_TLS_BIND` | TLS gRPC listener address |
-| `REDDB_GRPC_TLS_CERT` / `REDDB_GRPC_TLS_CERT_FILE` | Path to cert PEM |
-| `REDDB_GRPC_TLS_KEY` / `REDDB_GRPC_TLS_KEY_FILE` | Path to key PEM |
-| `REDDB_GRPC_TLS_CLIENT_CA` / `REDDB_GRPC_TLS_CLIENT_CA_FILE` | Trusted client-CA bundle — enables mTLS |
+| `REDDB_GRPC_TLS_CERT` | Path to cert PEM |
+| `REDDB_GRPC_TLS_KEY` | Path to key PEM |
+| `REDDB_GRPC_TLS_CLIENT_CA` | Trusted client-CA bundle — enables mTLS |
 | `RED_GRPC_TLS_DEV` | `1` to allow an auto-generated self-signed cert when cert/key are omitted |
 
 ### Run all three TLS transports together
@@ -273,11 +273,8 @@ systemctl restart reddb
 
 or, in Kubernetes, roll the deployment and let readiness checks drain old pods.
 
-`SIGHUP` re-reads `*_FILE` companions for per-request secrets and records a
-reload audit event, but TLS listener cert material is loaded when the listener
-starts. Treat TLS certificate rotation as a restart/rolling-restart operation
-in this release. This keeps the public contract honest: secret values can be
-re-read lazily; active rustls listener configs are not hot-swapped yet.
+The server loads certificates and keys only when it starts. `SIGHUP` doesn't load
+them again, so every new certificate needs a restart or a rolling restart.
 
 ### Validity windows
 
@@ -403,14 +400,14 @@ A JWT is accepted only when:
 - `nbf` is in the past
 - The signature verifies against a JWK from the JWKS cache, matched on `kid` and `alg`
 
-Source of truth: [`src/auth/oauth.rs`](../../src/auth/oauth.rs).
+Source of truth: [`oauth.rs`](../../../crates/reddb-server/src/auth/oauth.rs).
 
 ### Configuration
 
 OAuth is configured through `AuthConfig.oauth`. The env names below are the
 recommended deployment convention for wrappers and launchers that map env into
 `AuthConfig`; when in doubt, the source of truth is
-[`src/auth/oauth.rs`](../../src/auth/oauth.rs).
+[`oauth.rs`](../../../crates/reddb-server/src/auth/oauth.rs).
 
 | Variable                            | Maps to                       | Notes                       |
 |-------------------------------------|-------------------------------|-----------------------------|
@@ -476,7 +473,7 @@ Authorization: Bearer <token>
 ### Audit log
 
 `AuthSource::Oauth` vs `AuthSource::ApiKey` shows up in
-[`.audit.log`](../security/tokens.md#audit-trail) so operators can
+[the audit log](../operations/logging.md#21-audit-log-operator-grade-events) so operators can
 distinguish federated identities from local credentials at a glance.
 
 ```
@@ -641,7 +638,7 @@ spec:
 > against compromised credentials or compromised hosts. Pair TLS
 > with **at-rest encryption** ([encryption.md](encryption.md)),
 > **vault sealing** ([vault.md](vault.md)), and **audit logging**
-> ([tokens.md](tokens.md#audit-trail)) for defense in depth.
+> ([logging.md](../operations/logging.md#21-audit-log-operator-grade-events)) for defense in depth.
 
 ---
 
@@ -694,9 +691,9 @@ for now. HTTP/3 is on the [v1.1 roadmap](../release/v1.0-gate.md).
 The PG wire listener supports SSL request negotiation per the PG
 protocol — clients send the `SSLRequest` packet, server responds `S` to
 upgrade. Configure with the same `--wire-tls-cert` / `--wire-tls-key`
-flags or via the `RED_PG_TLS_*_FILE` companions. SCRAM-SHA-256 inside
+flags. SCRAM-SHA-256 inside
 TLS gives both confidentiality and replay-resistant auth on a single
-port. See [postgres-wire.md](../api/postgres-wire.md#tls-ssl).
+port. See [postgres-wire.md](../api/postgres-wire.md).
 
 ### How do I generate a dev cert manually?
 
@@ -721,11 +718,11 @@ the fingerprint to stderr — copy that into your driver's `tls.pin`.
    set the engine's `*-tls-bind` to a closed address).
 2. Issue a new cert + key from your CA.
 3. Replace `*.crt` and `*.key` on disk.
-4. `kill -HUP` the engine (or restart).
+4. Restart the server. Until then, it keeps using the old key.
 5. Audit-log and rotate any bearer tokens that traversed the
    compromised window — a leaked key implies a leaked session.
 
-See the [vault incident playbook](vault.md#incident-recovery) for the
+See the [vault incident playbook](vault.md#13-recovery-from-a-lost-or-leaked-certificate) for the
 full recovery flow.
 
 ---
@@ -740,5 +737,5 @@ full recovery flow.
 - [Connection Strings](../clients/connection-strings.md) — `https://`, `grpcs://`, `reds://` URL syntax
 - [Secret Inventory](../operations/secrets.md) — every secret in the stack, rotation matrix
 - [Operator Runbook](../operations/runbook.md) — day-2 operations
-- [PostgreSQL Wire](../api/postgres-wire.md#tls-ssl) — `SSLRequest` upgrade and SCRAM
+- [PostgreSQL Wire](../api/postgres-wire.md) — `SSLRequest` upgrade and SCRAM
 - [v1.0 Gate](../release/v1.0-gate.md) — what's wired, what's roadmap

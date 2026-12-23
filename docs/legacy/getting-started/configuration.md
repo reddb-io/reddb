@@ -82,7 +82,7 @@ hand.
 |------|---------|---------|
 | `--log-dir <path>` | parent dir of `--path` + `/logs` | Directory for rotating daily log files |
 | `--log-level <level>` | `info` | trace / debug / info / warn / error (or RUST_LOG expression) |
-| `--log-format <fmt>` | `pretty` on TTY, `json` otherwise | `pretty` (coloured) or `json` (NDJSON) |
+| `--log-format <fmt>` | `pretty` | `pretty` (coloured) or `json` (NDJSON) |
 | `--log-keep-days <N>` | `14` | How many rotated files to keep — janitor purges older |
 | `--no-log-file` | off | Disables file output, stderr-only |
 
@@ -172,7 +172,7 @@ support directory next to the data file (`<data>.red/`):
 
 | Path | Contents |
 |---|---|
-| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives |
+| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives. On a primary or a replica, it is `.audit.log` in the folder of the data file |
 | `<data>.red/tmp/` | Scratch: aggregation spill batches, backup and WAL-archive staging, lease and snapshot staging, credential and control-record transfers |
 
 Both directories are created with mode `0700`. At startup the server locks the

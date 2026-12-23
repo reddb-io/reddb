@@ -256,9 +256,7 @@ current.
 | `RED_ADMIN_TOKEN`     | `RED_ADMIN_TOKEN_FILE`      | Token used by `/admin/*` endpoints                 |
 | `RED_S3_ACCESS_KEY`   | `RED_S3_ACCESS_KEY_FILE`    | S3 backend creds                                   |
 | `RED_S3_SECRET_KEY`   | `RED_S3_SECRET_KEY_FILE`    | S3 backend creds                                   |
-| `RED_TURSO_TOKEN`     | `RED_TURSO_TOKEN_FILE`      | Turso backend token                                |
-| `RED_D1_TOKEN`        | `RED_D1_TOKEN_FILE`         | Cloudflare D1 backend token                        |
-| `RED_BACKEND_HTTP_AUTH` | `RED_BACKEND_HTTP_AUTH_FILE` | Generic HTTP backend bearer                     |
+| `RED_HTTP_BACKEND_AUTH_HEADER` | `RED_HTTP_BACKEND_AUTH_HEADER_FILE` | `Authorization` header for the generic HTTP backend |
 
 Setting an inline variable and its `*_FILE` companion at the same time is
 invalid. Pick one form per secret. The boot sequence reads the file once, places the
@@ -272,16 +270,18 @@ still accepted when `REDDB_BOOTSTRAP_PRESET` is unset. `production` and
 `cloud` enable auth, require-auth, and vault unless `REDDB_NO_AUTH=true`
 or `--no-auth` is present.
 
-### Rotation without restart (`SIGHUP`)
+### Rotation without restart
 
-Sending `SIGHUP` to the running process re-reads every `*_FILE`
-companion in place. Used for token rotation without a pod roll:
+With `RED_ADMIN_TOKEN_FILE`, a new admin token works as soon as the file has it.
+Replace the file in one step:
 
 ```bash
 # Rotate the admin token
-echo "$NEW_TOKEN" > /run/secrets/admin-token
-kill -HUP $(pgrep red)
+printf '%s' "$NEW_TOKEN" > /run/secrets/admin-token.new
+mv /run/secrets/admin-token.new /run/secrets/admin-token
 ```
+
+The other secrets need a restart. `SIGHUP` doesn't load them.
 
 The certificate itself is **not** hot-reloadable — it sealed the vault
 when the process opened it, and changing it after the fact would
@@ -491,7 +491,7 @@ history, and is unmounted on container stop.
 |:----------------------------------------------------------|:--------------------------------------------------|
 | Docker secret + tmpfs + `*_FILE` env var                  | Cert never hits disk in the container, never appears in `docker inspect`. |
 | K8s Secret + `secretKeyRef` env var                       | Cert injected by the kubelet at pod start; etcd-encrypted at rest if cluster is configured. |
-| K8s Secret + projected volume + `*_FILE`                  | Same as above, plus rotation via SIGHUP without a pod roll. |
+| K8s Secret + projected volume + `*_FILE`                  | Same as above, plus a new admin token without a pod roll. |
 | Cloud-provider secret manager + workload identity         | Cert never touches your manifests; the SDK fetches it at runtime over an authenticated channel. |
 | Vault Agent Injector (HashiCorp Vault)                    | Same as above; PKI rotation handled by Vault itself. |
 
@@ -598,7 +598,7 @@ spec:
         resources: { requests: { storage: 10Gi } }
 ```
 
-### Projected volume + `*_FILE` (preferred — supports SIGHUP rotation)
+### Projected volume + `*_FILE` (preferred)
 
 ```yaml
 spec:
@@ -627,8 +627,8 @@ spec:
 ```
 
 When the Secret is updated, the kubelet rewrites the projected files
-within ~60 seconds. A `SIGHUP` to the process picks up the new admin
-token without a pod restart. The certificate cannot rotate this way —
+within ~60 seconds. The server then uses the new admin token, without a
+pod restart. The certificate cannot rotate this way —
 it requires a full restart (see [section 12](#12-operational-hygiene)).
 
 ### Helm chart knobs
@@ -695,8 +695,7 @@ you get rotation in minutes without code changes.
 
 The pattern is consistent across providers: store the cert in the
 managed secret service, wire it into the workload through whatever
-mechanism the platform offers, and use `*_FILE` whenever possible to
-support SIGHUP rotation.
+mechanism the platform offers, and use `*_FILE` whenever possible.
 
 ### AWS Secrets Manager
 
@@ -799,7 +798,7 @@ gcloud run deploy reddb \
 The runtime service account needs `roles/secretmanager.secretAccessor`.
 Cloud Run mounts secrets as env vars by default; mount them as files
 with `--update-secrets=/etc/reddb/cert=reddb-certificate:latest` and
-set `REDDB_CERTIFICATE_FILE=/etc/reddb/cert` to enable SIGHUP rotation.
+set `REDDB_CERTIFICATE_FILE=/etc/reddb/cert`.
 
 #### GKE (Workload Identity + Secret Manager CSI driver)
 
@@ -913,8 +912,8 @@ spec:
 ```
 
 The Vault Agent sidecar renders the secret to `/vault/secrets/certificate`
-and re-renders on rotation, which combined with SIGHUP gives you fully
-automatic short-lived secrets.
+and writes it again on rotation. The server reads the certificate only at the
+start.
 
 #### Nomad
 
@@ -931,8 +930,7 @@ job "reddb" {
       template {
         data        = "{{ with secret \"secret/data/reddb/certificate\" }}{{ .Data.data.value }}{{ end }}"
         destination = "secrets/certificate"
-        change_mode = "signal"
-        change_signal = "SIGHUP"
+        change_mode = "noop"
       }
       env {
         REDDB_CERTIFICATE_FILE = "${NOMAD_SECRETS_DIR}/certificate"
@@ -950,7 +948,7 @@ fly secrets set REDDB_CERTIFICATE=4b7d1e2c... -a my-reddb
 
 # fly.toml
 [env]
-  RED_HTTP_BIND_ADDR = "0.0.0.0:5000"
+  REDDB_HTTP_BIND_ADDR = "0.0.0.0:5000"
 
 [[mounts]]
   source = "reddb_data"
@@ -988,8 +986,8 @@ allows; do not drop below tier 4 in production.
 | Rank | Pattern                                                            | Leak vectors                          | Rotation cost |
 |:-----|:-------------------------------------------------------------------|:--------------------------------------|:--------------|
 | 1    | Cloud KMS / Secret Manager fetched at runtime via workload identity, no env var ever set | Cloud audit log + IAM only; cert never touches your manifests, CI, or container image | Minutes (rotate in cloud, app re-fetches) |
-| 2    | Docker / K8s secret on tmpfs read via `*_FILE`                     | Pod spec, kubelet, etcd (encrypt-at-rest)     | Minutes (Secret update + SIGHUP) |
-| 3    | Env var injected by orchestrator (`docker compose env_file`, K8s `secretKeyRef`) | `docker inspect`, kubelet logs, no SIGHUP rotation | Hours (pod restart) |
+| 2    | Docker / K8s secret on tmpfs read via `*_FILE`                     | Pod spec, kubelet, etcd (encrypt-at-rest)     | Minutes (Secret update + restart) |
+| 3    | Env var injected by orchestrator (`docker compose env_file`, K8s `secretKeyRef`) | `docker inspect`, kubelet logs | Hours (pod restart) |
 | 4    | Env var on operator shell (`docker run -e CERT=...`)               | `ps aux`, daemon log, shell history       | Hours (manual restart) |
 | 5    | ❌ Anything baked into the image (`ENV`, `ARG`, `COPY cert`)        | Image registry, image layer history, anyone with `docker pull` | Image rebuild + redeploy |
 

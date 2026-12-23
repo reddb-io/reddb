@@ -361,10 +361,10 @@ NEW_TOKEN=$(curl -X POST http://127.0.0.1:5000/auth/api-keys \
 
 # Update the secret file (the tmpfs mount picks up the change)
 echo "$NEW_TOKEN" > ./secrets/reddb_admin_token.txt
-
-# Reload secrets in the running process
-docker compose -f examples/docker-compose.vault.yml kill -s SIGHUP reddb
 ```
+
+With `RED_ADMIN_TOKEN_FILE`, the new token works at once and the old one stops working,
+without a signal.
 
 ---
 
@@ -498,9 +498,11 @@ operator-tunable thresholds and exits `0|1|2`. See
 |:-----------|:-----------------------------------------------------------------|
 | `SIGTERM`  | Graceful drain: stop accepting new connections, flush WAL, optionally take a final backup if `RED_BACKUP_ON_SHUTDOWN=true`, exit. Container orchestrators send this on stop. |
 | `SIGINT`   | Same as `SIGTERM`.                                               |
-| `SIGHUP`   | Reload every `*_FILE` companion env var in place. Used for token rotation. |
-| `SIGUSR1`  | Trigger a checkpoint immediately. Useful for forcing a stable state before a snapshot. |
+| `SIGHUP`   | The server keeps running and writes an audit event. New certificates and storage credentials need a restart. |
 | `SIGKILL`  | Process dies immediately. WAL replay on next start recovers any in-flight commits. |
+
+Don't send `SIGUSR1`: the server doesn't handle it, and the operating system then stops
+the process. For a checkpoint, call `POST /checkpoint`.
 
 The default termination grace period in the example compose file is
 30 seconds. For workloads with large WAL queues, bump it via

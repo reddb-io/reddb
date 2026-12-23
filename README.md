@@ -140,7 +140,7 @@ ASK 'summarize alerts' USING anthropic
 Set a default provider so you can drop `USING` from every query:
 
 ```bash
-# Set default provider -- no more USING on every query
+# Set default provider -- no more USING on every query. Needs a vault: red server --vault
 curl -X POST http://127.0.0.1:5000/ai/credentials \
   -d '{"provider":"groq","api_key":"gsk_xxx","default":true}'
 ```
@@ -414,7 +414,7 @@ curl -X POST localhost:5000/query -H 'Content-Type: application/json' \
   -d '{"query": "UPDATE urls SET clicks = clicks + 1 WHERE slug = '"'"'home'"'"'"}'
 ```
 
-The [Eventual Consistency Guide](https://reddb-io.github.io/reddb/#/guides/eventual-consistency) explains what the counters can do today in the embedded Rust API.
+The [Eventual Consistency Guide](./docs/legacy/guides/eventual-consistency.md) explains what the counters can do today in the embedded Rust API.
 
 ---
 
@@ -447,7 +447,7 @@ curl -X POST localhost:5000/geo/distance -d '{
 | `GEO_BEARING` | Compass direction (degrees) |
 | `GEO_MIDPOINT` | Great-circle midpoint |
 
-Also available: destination point, bounding box, polygon area, spatial search (RADIUS, BBOX, NEAREST). See the [Geo Operations Guide](https://reddb-io.github.io/reddb/#/guides/geo-operations).
+Also available: destination point, bounding box, polygon area, spatial search (RADIUS, BBOX, NEAREST). See the [Geo Operations Guide](./docs/legacy/guides/geo-operations.md).
 
 ---
 
@@ -467,7 +467,7 @@ curl -X POST localhost:5000/vectors/cluster -d '{
 }'
 ```
 
-K-Means uses parallel assignment (multi-threaded for datasets > 1K vectors). DBSCAN labels unreachable points as noise (-1), useful for outlier detection. See the [Vector Clustering Guide](https://reddb-io.github.io/reddb/#/guides/vector-clustering).
+K-Means uses parallel assignment (multi-threaded for datasets > 1K vectors). DBSCAN labels unreachable points as noise (-1), useful for outlier detection. See the [Vector Clustering Guide](./docs/legacy/guides/vector-clustering.md).
 
 ---
 
@@ -486,7 +486,7 @@ All drivers accept the same URIs:
 ```
 memory://                   ephemeral in-memory
 file:///absolute/path       embedded engine on disk
-grpc://host:port            remote server (planned — tracked in PLAN_DRIVERS.md)
+grpc://host:port            remote server
 ```
 
 Example — the same app in three languages:
@@ -515,8 +515,7 @@ with reddb.connect("memory://") as db:
 ```
 
 Driver docs live in `crates/reddb-client/README.md`, `drivers/js/README.md`, and
-`drivers/python/README.md`. The full protocol spec and roadmap are in
-[`PLAN_DRIVERS.md`](./PLAN_DRIVERS.md).
+`drivers/python/README.md`. See also [which calls work in which driver](./docs/legacy/clients/drivers.md).
 
 For JavaScript and TypeScript, RedDB ships three packages under the
 `@reddb-io/` scope. Pick the one that matches your scenario — see the
@@ -618,7 +617,7 @@ RedDB ships as a Cargo workspace:
 
 | Resource | Purpose |
 |:---------|:---------|
-| 📖 [Documentation](https://reddb-io.github.io/reddb) | Full guides, API reference, tutorials |
+| 📖 [Documentation](https://docs.reddb.io) | Full guides, API reference, tutorials |
 | 🐙 [GitHub](https://github.com/reddb-io/reddb) | Source code, issues, discussions |
 | 📦 [npm CLI](https://www.npmjs.com/package/@reddb-io/cli) | Install & run via `npx` |
 | 📤 [npm Drivers](https://www.npmjs.com/package/@reddb-io/sdk) | Node/Bun/Deno SDK |

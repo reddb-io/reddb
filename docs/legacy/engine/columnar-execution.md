@@ -58,7 +58,7 @@ AVX2 path: four f64 (or four i64) per lane, scalar tail. Falls back
 to scalar on CPUs without AVX2 and on non-x86 architectures. All
 reducers have a `*_scalar` sibling the tests use as ground truth.
 
-See [`src/storage/query/batch/simd.rs`](../../../src/storage/query/batch/simd.rs).
+See [`simd.rs`](../../../crates/reddb-server/src/storage/query/batch/simd.rs).
 
 ## Codecs
 

@@ -7,8 +7,8 @@ PLAN.md Phase 10.4. RedDB exposes four transports — PostgreSQL wire (v3), gRPC
 | Transport | Default port | Bind env | Auth |
 |-----------|--------------|----------|------|
 | PostgreSQL wire | none (off by default) | `--pg-bind` flag | password / token / SCRAM |
-| gRPC | `:55055` | `RED_GRPC_BIND_ADDR` / `--grpc-bind` | bearer (per RPC) |
-| HTTP / HTTPS | `:5000` | `RED_HTTP_BIND_ADDR` / `--http-bind` | bearer / login / mTLS / OAuth-JWT / HMAC |
+| gRPC | `:55055` | `REDDB_GRPC_BIND_ADDR` / `--grpc-bind` | bearer (per RPC) |
+| HTTP / HTTPS | `:5000` | `REDDB_HTTP_BIND_ADDR` / `--http-bind` | bearer / login / mTLS / OAuth-JWT / HMAC |
 | RedWire (TCP) | `:5050` | `--wire-bind` | bearer / SCRAM-SHA-256 / OAuth-JWT / HMAC |
 | RedWire (TLS / mTLS) | `:5050` | `--wire-tls-bind` + `--wire-tls-cert` / `--wire-tls-key` | mTLS + bearer / SCRAM / OAuth |
 
@@ -60,7 +60,7 @@ the transaction. PostgreSQL commits that DML; RedDB never commits under
 
 ## gRPC
 
-Schema in [`proto/reddb.proto`](../../proto/reddb.proto). Code-gen with `tonic-build` for Rust or your favourite gRPC compiler for Go/Java/Python/etc.
+Schema in [`proto/reddb.proto`](../../../crates/reddb-grpc-proto/proto/reddb.proto). Code-gen with `tonic-build` for Rust or your favourite gRPC compiler for Go/Java/Python/etc.
 
 - Every public RPC accepts a JSON payload via `JsonPayloadRequest` to keep the API forward-compatible without proto bumps for every new field.
 - Bearer token via `Authorization` metadata header.

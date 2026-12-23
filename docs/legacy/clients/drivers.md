@@ -98,7 +98,7 @@ Full reference: [Connection Strings](./connection-strings.md).
 
 - **App talks to a remote RedDB server, latency-critical.** Use the RedWire-speaking driver for your language. RedWire gives sub-50µs round-trips on point reads.
 - **App needs to embed the engine.** Use `memory://` or `file://` with the public facade and install the version-matched native component documented for that driver.
-- **No driver for your language.** Fall back to one of the standard transports — every RedDB server speaks **PostgreSQL wire v3** (use any `libpq`-compatible client), **HTTP REST**, and **gRPC** (generate stubs from [`proto/reddb.proto`](../../proto/reddb.proto)). See [SDK & Client Compatibility](./sdk-compatibility.md) for the verified-client matrix.
+- **No driver for your language.** Fall back to one of the standard transports — every RedDB server speaks **PostgreSQL wire v3** (use any `libpq`-compatible client), **HTTP REST**, and **gRPC** (generate stubs from [`proto/reddb.proto`](../../../crates/reddb-grpc-proto/proto/reddb.proto)). See [SDK & Client Compatibility](./sdk-compatibility.md) for the verified-client matrix.
 
 ## Reporting driver issues
 
