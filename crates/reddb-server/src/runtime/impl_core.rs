@@ -193,38 +193,6 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
         b"$red.secret",
         b"$kv",
     ];
-    query_has_token(sql, VOLATILE_TOKENS)
-}
-
-/// Whether a function in the query answers from the clock or from state that
-/// can change without a write to a collection the query names, or changes such
-/// state itself. Its plan can be cached, its result cannot.
-pub(super) fn query_reads_changing_state(sql: &str) -> bool {
-    query_has_token(
-        sql,
-        &[
-            b"now(",
-            b"current_date",
-            b"current_time",
-            b"kv(",
-            b"semantic_cache_",
-            b"ml_classify(",
-            b"ml_predict_proba(",
-            b"model_register(",
-            b"model_drop(",
-            b"list_models(",
-            b"show_models(",
-            b"hypertable_",
-            b"list_hypertables(",
-            b"show_hypertables(",
-            b"ts_adaptive_",
-        ],
-    )
-}
-
-/// Whether the text has one of the lowercase tokens, in any case. A token that
-/// ends in `(` also stands for a call with a space before the parenthesis.
-fn query_has_token(sql: &str, tokens: &[&[u8]]) -> bool {
     let bytes = sql.as_bytes();
     let has_dollar = bytes.contains(&b'$');
     let has_paren = bytes.contains(&b'(');
@@ -232,11 +200,7 @@ fn query_has_token(sql: &str, tokens: &[&[u8]]) -> bool {
     if !has_dollar && !has_paren && !has_underscore {
         return false;
     }
-    let contains_ascii_ci = |token: &[u8]| -> bool {
-        let (needle, is_call) = match token.strip_suffix(b"(") {
-            Some(name) => (name, true),
-            None => (token, false),
-        };
+    let contains_ascii_ci = |needle: &[u8]| -> bool {
         if needle.len() > bytes.len() {
             return false;
         }
@@ -244,13 +208,11 @@ fn query_has_token(sql: &str, tokens: &[&[u8]]) -> bool {
         let mut i = 0;
         let limit = bytes.len() - needle.len();
         while i <= limit {
-            let rest = &bytes[i + needle.len()..];
             if bytes[i].to_ascii_lowercase() == first
                 && bytes[i + 1..i + needle.len()]
                     .iter()
                     .zip(&needle[1..])
                     .all(|(a, b)| a.to_ascii_lowercase() == *b)
-                && (!is_call || rest.trim_ascii_start().first() == Some(&b'('))
             {
                 return true;
             }
@@ -258,7 +220,7 @@ fn query_has_token(sql: &str, tokens: &[&[u8]]) -> bool {
         }
         false
     };
-    tokens.iter().any(|needle| {
+    VOLATILE_TOKENS.iter().any(|needle| {
         if needle[0] == b'$' {
             has_dollar && contains_ascii_ci(needle)
         } else if needle.contains(&b'(') {
@@ -267,6 +229,55 @@ fn query_has_token(sql: &str, tokens: &[&[u8]]) -> bool {
             has_underscore && contains_ascii_ci(needle)
         }
     })
+}
+
+/// Whether a function in the query answers from the clock or from state that
+/// can change without a write to a collection the query names, or changes such
+/// state itself. Its plan can be cached, its result cannot.
+pub(super) fn query_reads_changing_state(sql: &str) -> bool {
+    const NAMES: &[&[u8]] = &[
+        b"current_date",
+        b"current_time",
+        b"semantic_cache_",
+        b"hypertable_",
+        b"ts_adaptive_",
+    ];
+    const CALLS: &[&[u8]] = &[
+        b"now",
+        b"random",
+        b"uuidv7",
+        b"uuid_v7",
+        b"gen_random_uuid",
+        b"kv",
+        b"ml_classify",
+        b"ml_predict_proba",
+        b"model_register",
+        b"model_drop",
+        b"list_models",
+        b"show_models",
+        b"list_hypertables",
+        b"show_hypertables",
+    ];
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let mut rest = sql.as_bytes();
+    // One pass over the words, because every cache hit runs this.
+    while let Some(start) = rest.iter().position(is_word) {
+        let from_word = &rest[start..];
+        let end = from_word.iter().position(|byte| !is_word(byte));
+        let (word, after) = from_word.split_at(end.unwrap_or(from_word.len()));
+        rest = after;
+        let begins_with = |name: &&[u8]| {
+            word.len() >= name.len() && word[..name.len()].eq_ignore_ascii_case(name)
+        };
+        // A space or a comment can stand before the parenthesis.
+        if NAMES.iter().any(begins_with)
+            || (CALLS.iter().any(|name| word.eq_ignore_ascii_case(name))
+                && matches!(after.trim_ascii_start().first(), Some(b'(' | b'/' | b'-')))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn query_is_ask_statement(sql: &str) -> bool {

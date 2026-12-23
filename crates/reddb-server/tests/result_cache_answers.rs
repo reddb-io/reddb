@@ -207,6 +207,8 @@ fn the_clock_does_not_stand_still() {
     for read in [
         "SELECT NOW() AS n",
         "SELECT NOW () AS n",
+        "SELECT now /* clock */ () AS n",
+        "SELECT UUIDV7 () AS n",
         "SELECT CURRENT_TIME AS n",
         "SELECT id, CURRENT_TIMESTAMP AS n FROM t",
     ] {
