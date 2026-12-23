@@ -17,6 +17,12 @@ impl RedDBRuntime {
         name: &str,
         default_ttl_ms: Option<u64>,
     ) -> RedDBResult<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator() {
+            return Err(RedDBError::InvalidOperation(
+                "this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query".to_string(),
+            ));
+        }
         self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
             name: name.to_string(),
             description: None,
@@ -60,7 +66,7 @@ impl RedDBRuntime {
                 "collection name cannot be used in DROP COLLECTION".to_string(),
             ));
         }
-        self.execute_query(&statement)?;
+        self.execute_client_query(&statement)?;
         self.db().clear_collection_default_ttl_ms(name);
         self.db()
             .persist_metadata()

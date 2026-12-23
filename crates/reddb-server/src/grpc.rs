@@ -1137,7 +1137,7 @@ mod grpc_query_value_tests {
     }
 
     #[tokio::test]
-    async fn grpc_execute_prepared_rejects_a_stale_ddl_epoch() {
+    async fn grpc_execute_prepared_runs_after_a_definition_changed() {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
@@ -1155,7 +1155,7 @@ mod grpc_query_value_tests {
             .execute_query("CREATE TABLE grpc_prepared_epoch (id INTEGER)")
             .expect("execute DDL");
 
-        let error = RedDb::execute_prepared(
+        RedDb::execute_prepared(
             &service,
             Request::new(ExecutePreparedRequest {
                 prepared_id: prepared.prepared_id,
@@ -1163,9 +1163,7 @@ mod grpc_query_value_tests {
             }),
         )
         .await
-        .expect_err("DDL must invalidate the gRPC prepared shape");
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(error.message(), "prepared_needs_replan");
+        .expect("the server plans the statement again");
     }
 
     #[tokio::test]
@@ -1256,6 +1254,45 @@ mod grpc_query_value_tests {
             .await
             .expect("complete batch");
         assert_eq!(rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn grpc_patch_entity_waits_for_the_commit_policy() {
+        if crate::ran_with_test_env(&[
+            ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
+            ("RED_REPLICATION_ACK_TIMEOUT_MS", "1"),
+        ]) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("folder");
+        let runtime = RedDBRuntime::with_options(
+            crate::api::RedDBOptions::persistent(dir.path().join("data.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("runtime");
+        for sql in [
+            "CREATE TABLE patched (id INTEGER, name TEXT)",
+            "INSERT INTO patched (id, name) VALUES (1, 'old')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let page = runtime.scan_collection("patched", None, 1).expect("scan");
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let error = RedDb::patch_entity(
+            &service,
+            Request::new(UpdateEntityRequest {
+                collection: "patched".to_string(),
+                id: page.items[0].id.raw(),
+                payload_json: r#"{"fields":{"name":"new"}}"#.to_string(),
+            }),
+        )
+        .await
+        .expect_err("no replica confirms");
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error:?}");
+        let rows = runtime
+            .execute_query("SELECT id FROM patched WHERE name = 'new'")
+            .expect("rows");
+        assert_eq!(rows.result.records.len(), 1, "the change is stored");
     }
 
     #[tokio::test]

@@ -59,17 +59,58 @@ counted from 0:
 ## Tips
 
 - Send many rows in one request. A request for every row is much slower.
-- To load a file with one JSON object on each line, build the request with `jq`. Use jq 1.7 or
-  newer: older versions round large numbers, such as times in nanoseconds.
-
-  ```bash
-  jq -c -s '{items: map({fields: .})}' today.ndjson |
-    curl -X POST http://127.0.0.1:5000/collections/access_log/bulk/rows \
-      -H 'content-type: application/json' --data-binary @-
-  ```
-
 - For the highest speed from your own program, use the
   [binary bulk insert over gRPC](grpc.md#binary-bulk-insert).
+
+## Large files
+
+**Send at most 10,000 rows in one request, and run `POST /checkpoint` now and then and once at
+the end.** Otherwise the server may stop saving in the background: memory, log and files grow,
+and the start after a crash takes long.
+
+This loads a file with one JSON object on each line. It needs jq 1.7 or newer: older versions
+round large numbers, such as times in nanoseconds.
+
+```bash
+split -l 10000 today.ndjson part-
+for file in part-*; do
+  jq -c -s '{items: map({fields: .})}' "$file" |
+    curl --fail-with-body -X POST http://127.0.0.1:5000/collections/access_log/bulk/rows \
+      -H 'content-type: application/json' --data-binary @-
+done
+curl -X POST http://127.0.0.1:5000/checkpoint
+```
+
+For more than about 100,000 rows, call `/checkpoint` inside the loop too.
+
+## A CSV file
+
+Create the table first. The first line of the file holds the names of the columns. The server
+turns the values into the types of the table, and an empty value becomes `NULL`.
+
+```python
+import csv, itertools, json, urllib.request
+
+URL = "http://127.0.0.1:5000"
+
+def post(path, body):
+    request = urllib.request.Request(
+        URL + path, json.dumps(body).encode(), {"content-type": "application/json"})
+    with urllib.request.urlopen(request) as answer:  # an error stops the script
+        return json.load(answer)
+
+with open("users.csv", encoding="utf-8", newline="") as file:
+    rows = csv.DictReader(file)
+    while part := list(itertools.islice(rows, 10_000)):
+        items = [{"fields": {k: v or None for k, v in row.items()}} for row in part]
+        post("/collections/users/bulk/rows", {"items": items})
+        post("/checkpoint", {})
+```
+
+If it stops with an error, the parts before it are already stored. Give the table a primary
+key: then a repeated part is refused instead of being stored twice.
+
+A `JSON` column refuses text. For such a column, send `json.loads(v)` instead of `v`.
 
 ## See also
 

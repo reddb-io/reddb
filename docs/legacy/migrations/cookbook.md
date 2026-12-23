@@ -376,7 +376,7 @@ AS
   );
 
 -- Step 2: (Load the CSV into staging — done outside migrations)
--- COPY import_users_staging FROM '/tmp/users_import.csv' CSV HEADER;
+-- See https://github.com/reddb-io/reddb/blob/main/docs/legacy/api/ingest.md#a-csv-file
 
 -- Step 3: Copy the people whose external_id and email are both new
 CREATE MIGRATION import_users_from_staging

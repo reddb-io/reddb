@@ -50,6 +50,12 @@ filter = 'test(massive_catalog_forces_meta_overflow_chain)'
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# They fill a whole vault, or check every file of a database: 64 to 70 s on
+# a fast public runner, and past the 120 s ceiling on the slower ones.
+[[profile.default.overrides]]
+filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [[profile.default.overrides]]
 filter = 'test(column_policy_conformance_corpus_covers_required_surface)'
 slow-timeout = { period = "60s", terminate-after = 4 }
@@ -107,6 +113,11 @@ retries = 0
 [[profile.ci.overrides]]
 filter = 'test(massive_catalog_forces_meta_overflow_chain)'
 threads-required = "num-cpus"
+slow-timeout = { period = "60s", terminate-after = 5 }
+retries = 0
+
+[[profile.ci.overrides]]
+filter = 'test(=runtime::access_rules::tests::a_change_that_replicas_cannot_receive_is_refused) | test(=runtime::repair_secrets_tests::repaired_copy_has_every_row_and_no_readable_secret) | test(=runtime::secret_storage_tests::no_statement_leaves_a_secret_in_plain_text)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 retries = 0
 

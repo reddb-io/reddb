@@ -46,6 +46,8 @@ pub const MAX_ASYNC_WINDOW_MS: u64 = 60_000;
 pub(crate) const EPHEMERAL_RUNTIME_METADATA_KEY: &str = "__reddb_ephemeral_runtime";
 /// Set by `red server`. Offline tools leave it out.
 pub(crate) const SERVER_METADATA_KEY: &str = "__reddb_server";
+/// Data file with confirmed rows that this start could not use.
+pub(crate) const UNUSED_LOCAL_DATA_METADATA_KEY: &str = "__reddb_unused_local_data";
 
 pub type RedDBResult<T> = Result<T, RedDBError>;
 

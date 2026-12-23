@@ -275,6 +275,9 @@ impl<S: QueueStore> QueueLifecycle<S> {
             }
         };
         let mut out = Vec::with_capacity(count.min(available.len()));
+        // A reserved message is hidden from everyone else and has used up an
+        // attempt. So a later failure must not keep the others from the caller.
+        let mut failed = None;
         let mut available = available.into_iter().peekable();
         while out.len() < count {
             let mut selected = Vec::new();
@@ -307,7 +310,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
             if selected.is_empty() {
                 break;
             }
-            let deliveries = self.store.mark_pending_many_for_read(
+            let deliveries = match self.store.mark_pending_many_for_read(
                 txn,
                 queue,
                 &selected,
@@ -315,7 +318,13 @@ impl<S: QueueStore> QueueLifecycle<S> {
                 consumer,
                 now + self.config.lock_duration,
                 self.config.mode == QueueMode::Work,
-            )?;
+            ) {
+                Ok(deliveries) => deliveries,
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            };
             assert_eq!(
                 deliveries.len(),
                 selected.len(),
@@ -325,13 +334,15 @@ impl<S: QueueStore> QueueLifecycle<S> {
             {
                 let max_attempts = self.store.read_max_attempts(queue, message_id);
                 if delivery_count > max_attempts {
-                    self.retire_exhausted(txn, &delivery_id)?;
+                    if let Err(error) = self.retire_exhausted(txn, &delivery_id) {
+                        failed = Some(error);
+                    }
                     continue;
                 }
-                let payload = self
-                    .store
-                    .read_message(queue, message_id)
-                    .ok_or_else(|| QueueStoreError::UnknownQueue(queue.to_string()))?;
+                let Some(payload) = self.store.read_message(queue, message_id) else {
+                    failed = Some(QueueStoreError::UnknownQueue(queue.to_string()));
+                    continue;
+                };
                 out.push(DeliveredMessage {
                     delivery_id,
                     message_id,
@@ -340,6 +351,12 @@ impl<S: QueueStore> QueueLifecycle<S> {
                     delivery_count,
                 });
             }
+        }
+        if let Some(error) = failed {
+            if out.is_empty() {
+                return Err(error);
+            }
+            tracing::warn!(queue, error = %error, "a queue read returns only a part of the messages");
         }
         if !out.is_empty() {
             if let Some(telemetry) = self.telemetry.as_ref() {
@@ -565,43 +582,66 @@ impl<S: QueueStore> QueueLifecycle<S> {
         candidates.sort_by_key(|p| p.deadline);
 
         let mut claimed = Vec::with_capacity(candidates.len());
+        let mut failed = None;
         for entry in candidates {
-            let bumped = self.store.bump_attempt(txn, &entry.delivery_id)?;
-            let max_attempts = self
-                .store
-                .read_max_attempts(&bumped.queue, bumped.message_id);
-            if bumped.attempts > max_attempts {
-                self.retire_exhausted(txn, &entry.delivery_id)?;
-                continue;
+            match self.claim_one(entry, new_consumer, now, txn) {
+                Ok(delivery) => claimed.extend(delivery),
+                Err(error) => failed = Some(error),
             }
-            let payload = self
-                .store
-                .read_pending_payload(&entry.delivery_id)
-                .ok_or_else(|| QueueStoreError::UnknownDelivery(entry.delivery_id.clone()))?;
-            // Refresh the lock on the same (queue, message_id, group) key.
-            // `mark_pending` is idempotent on that key — it returns the
-            // existing delivery_id and refreshes the deadline.
-            let new_deadline = now + self.config.lock_duration;
-            self.store.mark_pending(
-                txn,
-                &entry.queue,
-                entry.message_id,
-                &entry.group,
-                new_consumer,
-                new_deadline,
-            )?;
-            claimed.push(ClaimedDelivery {
-                delivery_id: entry.delivery_id.clone(),
-                message: DeliveredMessage {
-                    delivery_id: entry.delivery_id,
-                    message_id: entry.message_id,
-                    payload,
-                    consumer: new_consumer.to_string(),
-                    delivery_count: bumped.attempts,
-                },
-            });
+        }
+        // As in `group_read`: the deliveries that are claimed already belong
+        // to this consumer.
+        if let Some(error) = failed {
+            if claimed.is_empty() {
+                return Err(error);
+            }
+            tracing::warn!(queue, error = %error, "a queue claim returns only a part of the messages");
         }
         Ok(claimed)
+    }
+
+    /// `None` when the delivery has used up its attempts and is retired.
+    fn claim_one(
+        &self,
+        entry: PendingDeliveryView,
+        new_consumer: &str,
+        now: Instant,
+        txn: &QueueTxn,
+    ) -> Result<Option<ClaimedDelivery>> {
+        let bumped = self.store.bump_attempt(txn, &entry.delivery_id)?;
+        let max_attempts = self
+            .store
+            .read_max_attempts(&bumped.queue, bumped.message_id);
+        if bumped.attempts > max_attempts {
+            self.retire_exhausted(txn, &entry.delivery_id)?;
+            return Ok(None);
+        }
+        let payload = self
+            .store
+            .read_pending_payload(&entry.delivery_id)
+            .ok_or_else(|| QueueStoreError::UnknownDelivery(entry.delivery_id.clone()))?;
+        // Refresh the lock on the same (queue, message_id, group) key.
+        // `mark_pending` is idempotent on that key — it returns the
+        // existing delivery_id and refreshes the deadline.
+        let new_deadline = now + self.config.lock_duration;
+        self.store.mark_pending(
+            txn,
+            &entry.queue,
+            entry.message_id,
+            &entry.group,
+            new_consumer,
+            new_deadline,
+        )?;
+        Ok(Some(ClaimedDelivery {
+            delivery_id: entry.delivery_id.clone(),
+            message: DeliveredMessage {
+                delivery_id: entry.delivery_id,
+                message_id: entry.message_id,
+                payload,
+                consumer: new_consumer.to_string(),
+                delivery_count: bumped.attempts,
+            },
+        }))
     }
 
     /// Route an over-budget pending delivery through retirement: move to the

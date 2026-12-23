@@ -537,7 +537,14 @@ impl RedDB {
                     );
                 }
                 if let Some(metadata) = metadata_for_native.as_ref() {
-                    if native_state.collection_roots != metadata.superblock.collection_roots {
+                    // The page holds the first roots that fit.
+                    let roots = &metadata.superblock.collection_roots;
+                    let listed = reddb_file::native_collection_roots_page_entries(roots);
+                    if !native_state
+                        .collection_roots
+                        .iter()
+                        .eq(roots.iter().take(listed))
+                    {
                         report.issue(
                             "native_collection_roots",
                             "native collection roots diverge from physical metadata",

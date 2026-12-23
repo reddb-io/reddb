@@ -15,6 +15,7 @@ use reddb::application::vcs::{
     ResetInput, ResetMode, StatusInput,
 };
 use reddb::application::VcsUseCases;
+use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn rt() -> Arc<RedDBRuntime> {
@@ -455,4 +456,108 @@ fn status_reflects_checkout() {
         .unwrap();
     let status = vcs(&rt).status(StatusInput { connection_id: 7 }).unwrap();
     assert_eq!(status.head_ref.as_deref(), Some("refs/heads/side"));
+}
+
+/// `main` one commit behind `feature`, and a table without history.
+fn branch_ahead() -> Arc<RedDBRuntime> {
+    let rt = rt();
+    for sql in [
+        "CREATE TABLE kept (id INT)",
+        "ALTER TABLE kept SET VERSIONED = true",
+        "INSERT INTO kept (id) VALUES (1)",
+        "CHECKPOINT 'one'",
+        "CREATE TABLE plain (id INT)",
+        "CREATE BRANCH 'feature'",
+        "CHECKOUT feature",
+        "INSERT INTO kept (id) VALUES (2)",
+        "CHECKPOINT 'two'",
+        "CHECKOUT main",
+    ] {
+        rt.execute_query(sql).expect(sql);
+    }
+    rt
+}
+
+fn count(rt: &RedDBRuntime, table: &str) -> usize {
+    let sql = format!("SELECT id FROM {table}");
+    rt.execute_query(&sql).expect(&sql).result.records.len()
+}
+
+#[test]
+fn a_finished_insert_does_not_stop_a_merge() {
+    set_current_connection_id(5890);
+    for diverge in [false, true] {
+        let rt = branch_ahead();
+        if diverge {
+            for sql in ["INSERT INTO kept (id) VALUES (3)", "CHECKPOINT 'three'"] {
+                rt.execute_query(sql).expect(sql);
+            }
+        }
+        rt.execute_query("INSERT INTO plain (id) VALUES (1)")
+            .expect("insert");
+        rt.execute_query("MERGE 'feature'").expect("merge");
+        let rows = if diverge { 3 } else { 2 };
+        assert_eq!(count(&rt, "kept"), rows, "diverge {diverge}");
+        // Later rows belong to the merged branch, and the merge is still clean.
+        for sql in [
+            "INSERT INTO plain (id) VALUES (2)",
+            "INSERT INTO kept (id) VALUES (4)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        assert_eq!(count(&rt, "plain"), 2);
+        assert_eq!(count(&rt, "kept"), rows + 1, "diverge {diverge}");
+        rt.execute_query("CHECKOUT feature").expect("checkout");
+        assert_eq!(count(&rt, "kept"), 2, "diverge {diverge}");
+    }
+    clear_current_connection_id();
+}
+
+#[test]
+fn an_open_transaction_still_stops_a_merge() {
+    for work in [
+        "SELECT id FROM plain",
+        "INSERT INTO plain (id) VALUES (7)",
+        "UPDATE plain SET id = 8",
+        "INSERT INTO kept (id) VALUES (9)",
+    ] {
+        set_current_connection_id(5891);
+        let rt = branch_ahead();
+        let run = |connection: u64, statements: &[&str]| {
+            set_current_connection_id(connection);
+            for sql in statements {
+                rt.execute_query(sql).expect(sql);
+            }
+        };
+        run(5891, &["INSERT INTO plain (id) VALUES (1)"]);
+        run(5892, &["BEGIN", work]);
+        set_current_connection_id(5891);
+        let error = rt
+            .execute_query("MERGE 'feature'")
+            .expect_err(work)
+            .to_string();
+        assert!(
+            error.contains("finish active transactions"),
+            "{work}: {error}"
+        );
+        assert_eq!(count(&rt, "kept"), 1, "{work}");
+        run(5892, &["ROLLBACK"]);
+        run(5891, &["MERGE 'feature'"]);
+        assert_eq!(count(&rt, "kept"), 2, "{work}");
+    }
+    clear_current_connection_id();
+}
+
+#[test]
+fn uncommitted_rows_of_a_versioned_table_still_stop_a_merge() {
+    set_current_connection_id(5893);
+    let rt = branch_ahead();
+    rt.execute_query("INSERT INTO kept (id) VALUES (3)")
+        .expect("insert");
+    let error = rt
+        .execute_query("MERGE 'feature'")
+        .expect_err("changes without a commit")
+        .to_string();
+    assert!(error.contains("commit changes in `kept`"), "{error}");
+    clear_current_connection_id();
 }

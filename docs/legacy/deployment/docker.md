@@ -119,7 +119,8 @@ runtime still applies the file after storage opens so write-if-absent
 - `primary-replica` declares `REDDB_NODE_ROLE=primary|replica`; the rendered
   command selects the process role.
 - `cluster` runs the standalone process role today with cluster storage and
-  cluster discovery env. The range ownership and sharding contract is documented
+  cluster discovery env. **It has no login yet, so run it only in a private
+  network.** The range ownership and sharding contract is documented
   in [Cluster Sharding](../architecture/cluster-sharding.md); the container
   profile should not be treated as full production multi-writer serving yet.
 
@@ -236,6 +237,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -267,6 +269,7 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -294,6 +297,7 @@ services:
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
     healthcheck:
       test: ["CMD", "red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 10s
@@ -338,6 +342,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 
 volumes:
@@ -397,11 +402,10 @@ Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
 
 For runtime config, env overrides for matrix keys such as
 `REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted. The
-mounted config file writes missing keys into `red.config` with write-if-absent
-semantics. Existing rows from a prior boot, `SET CONFIG`, or boot defaults are
-not overwritten.
-
-Use `SET CONFIG` or an explicit migration when a stored value must change.
+mounted config file only writes settings that are not stored yet. A new database
+stores its own default for most settings, so **the file doesn't set most of
+them**. Don't use it for backups, the log or the durability:
+[see what to use instead](../reference/limitations.md#known-issues).
 
 You can still pass flags via the Docker `command` for ad hoc overrides:
 
@@ -410,6 +414,7 @@ docker run -d \
   reddb server \
     --path /data/red/database.rdb \
     --vault \
+    --require-auth \
     --wire-bind 0.0.0.0:5050 \
     --grpc-bind 0.0.0.0:55055 \
     --http-bind 0.0.0.0:5000

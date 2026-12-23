@@ -8,6 +8,7 @@
 INSERT INTO links KV (key, value)
 VALUES ('start', '/guide/getting-started/');
 SELECT value FROM links WHERE key = 'start';</code></pre>
+<p>Change a value with <code>KV PUT links.'start' = '/guide/'</code>. Use <code>INSERT</code> only for keys that don't exist yet: with an existing key, it can store the key twice.</p>
 
 <h2 id="settings">Settings and secrets</h2>
 <p>Use a specialized key–value profile when the value represents application policy or a credential.</p>

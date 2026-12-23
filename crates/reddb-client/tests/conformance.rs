@@ -13,6 +13,8 @@
 //!   Each case starts a `red server` process and runs the same case body over
 //!   the wire. `RED_BIN` can override the server path; otherwise the harness
 //!   expects the `red` binary beside the current test profile.
+//! - **HTTP** and **gRPC** — the calls that send rows without SQL, when these
+//!   features are enabled too.
 //!
 //! The shared case list generates one `#[tokio::test]` per case and transport,
 //! named after the case ID (dots → underscores) so CI exposes every wire-path
@@ -112,6 +114,10 @@ async fn case_generic_bulk_insert_rids(db: &Reddb) {
     assert_eq!(empty.affected, 0);
     assert!(empty.rids.is_empty());
 
+    bulk_insert_three_rows(db).await;
+}
+
+async fn bulk_insert_three_rows(db: &Reddb) {
     // Non-empty preserves order and length.
     let payloads = vec![
         JsonValue::object([("idx", JsonValue::number(0.0))]),
@@ -677,6 +683,34 @@ mod redwire {
 
     conformance_cases!(redwire_case);
 
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn insert_calls_over_http() {
+        insert_calls("http", "--http-bind").await;
+    }
+
+    #[cfg(feature = "grpc")]
+    #[tokio::test]
+    async fn insert_calls_over_grpc() {
+        insert_calls("grpc", "--grpc-bind").await;
+    }
+
+    /// The calls that send rows in their own request format, without SQL.
+    #[cfg(any(feature = "http", feature = "grpc"))]
+    async fn insert_calls(scheme: &str, bind: &str) {
+        let fixture = RedWireFixture::start_over(scheme, bind).await;
+        super::case_generic_insert_rid(&fixture.db).await;
+        super::bulk_insert_three_rows(&fixture.db).await;
+        for (sql, count) in [
+            ("SELECT name FROM generic_ins WHERE name = 'eve'", 1),
+            ("SELECT idx FROM generic_bulk WHERE idx < 3", 3),
+        ] {
+            let stored = fixture.db.query(sql).await.expect(sql);
+            assert_eq!(stored.rows.len(), count, "{sql}");
+        }
+        fixture.close().await;
+    }
+
     struct RedWireFixture {
         db: Reddb,
         server: std::process::Child,
@@ -685,6 +719,10 @@ mod redwire {
 
     impl RedWireFixture {
         async fn start() -> Self {
+            Self::start_over("red", "--wire-bind").await
+        }
+
+        async fn start_over(scheme: &str, bind: &str) -> Self {
             let bin = red_bin();
             assert!(
                 bin.is_file(),
@@ -699,7 +737,7 @@ mod redwire {
                 .expect("scratch dir");
             let mut server = Command::new(&bin)
                 .arg("server")
-                .arg("--wire-bind")
+                .arg(bind)
                 .arg(format!("127.0.0.1:{port}"))
                 .arg("--path")
                 .arg(data_dir.path().join("data.db"))
@@ -707,7 +745,7 @@ mod redwire {
                 .stderr(Stdio::inherit())
                 .spawn()
                 .expect("spawn red server");
-            let db = match wait_for_connection(port, &mut server).await {
+            let db = match wait_for_connection(scheme, port, &mut server).await {
                 Ok(db) => db,
                 Err(error) => {
                     let _ = server.kill();
@@ -749,10 +787,11 @@ mod redwire {
     }
 
     async fn wait_for_connection(
+        scheme: &str,
         port: u16,
         server: &mut std::process::Child,
     ) -> Result<Reddb, Box<dyn std::error::Error>> {
-        let uri = format!("red://127.0.0.1:{port}");
+        let uri = format!("{scheme}://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut last_error = None;
         while Instant::now() < deadline {
