@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn reclaim_keeps_pace_with_steady_updates_of_a_large_table() {
         use crate::storage::unified::store::{
-            take_republished_collections, DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
+            take_republished_collections, MAINTENANCE_PACED_FROM_ROWS,
         };
         const PER_STATEMENT: usize = 2_500;
         const STATEMENTS: usize = 8;
@@ -334,7 +334,7 @@ mod tests {
         }
         let left = manager.count() - rows;
         assert!(
-            left <= DELTA_CHECKPOINT_ROWS,
+            left <= 2 * PER_STATEMENT,
             "{left} old versions left after {} updates",
             STATEMENTS * PER_STATEMENT
         );
