@@ -226,11 +226,12 @@ const NEWEST: &str = "SELECT id, at FROM t ORDER BY at DESC LIMIT 10";
 #[test]
 fn many_equal_values_at_the_border_keep_their_order() {
     let directory = tempfile::tempdir().expect("directory");
-    let runtime = table_with_times(&directory, 12_000);
+    // The two reads across a border take all 600 rows of both values.
+    let runtime = table_with_times(&directory, 24_000);
     let (newest, used) = same(&runtime, NEWEST, "equal values");
-    assert!(used, "300 equal values are few of 12,000 rows");
+    assert!(used, "300 equal values are few of 24,000 rows");
     let ids: Vec<_> = newest.into_iter().map(|(id, _)| id).collect();
-    let expected: Vec<_> = (11_700..11_710)
+    let expected: Vec<_> = (23_700..23_710)
         .map(|id| Some(Value::Integer(id)))
         .collect();
     assert_eq!(ids, expected);
