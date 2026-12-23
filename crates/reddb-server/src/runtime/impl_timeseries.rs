@@ -4481,6 +4481,56 @@ mod hydration_tests {
         assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(20)));
     }
 
+    /// The clean-up of deleted rows has to wait for a running read. It must not
+    /// load a deleted row first and leave it in memory: every later `GROUP BY`
+    /// over a range of time then reads more blocks than it needs (B-728).
+    #[test]
+    fn a_clean_up_that_meets_a_read_leaves_no_row_in_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut opts = crate::api::RedDBOptions::persistent(dir.path().join("cleaned.rdb"))
+            .with_memory_budget(64 * 1024 * 1024);
+        opts.bounded_disk_residency = true;
+        let mut rt = RedDBRuntime::with_options(opts).expect("open");
+        // Only the clean-up below runs.
+        rt.stop_background_tasks_for_test();
+        let rows: Vec<_> = (0..500).map(|n| format!("({n}, {n})")).collect();
+        for sql in [
+            "CREATE HYPERTABLE cleaned TIME_COLUMN ts CHUNK_INTERVAL '10s'".to_string(),
+            format!("INSERT INTO cleaned (ts, v) VALUES {}", rows.join(", ")),
+            "ALTER TABLE cleaned SET APPEND_ONLY = false".to_string(),
+            "DELETE FROM cleaned WHERE v = 7".to_string(),
+        ] {
+            rt.execute_query(&sql).expect("setup");
+        }
+        rt.checkpoint().expect("checkpoint");
+
+        let manager = rt.db().store().get_collection("cleaned").expect("table");
+        let resident = || {
+            manager
+                .try_with_pinned_backing(|view| Ok(view.resident_identities()))
+                .expect("view")
+                .expect("rows on disk")
+        };
+        assert!(resident().is_empty(), "before: {:?}", resident());
+        manager
+            .try_with_pinned_backing(|_| {
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        for _ in 0..50 {
+                            rt.try_reclaim_history_tick();
+                        }
+                    });
+                });
+                Ok(())
+            })
+            .expect("read");
+        assert!(resident().is_empty(), "after: {:?}", resident());
+        let count = rt
+            .execute_query("SELECT COUNT(*) AS n FROM cleaned")
+            .expect("count");
+        assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(499)));
+    }
+
     #[test]
     fn b79b_hypertable_windowed_group_by_exact_sql_parity_and_selectivity_gate() {
         use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
