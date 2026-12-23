@@ -189,6 +189,31 @@ RedDB v0.1 (Beta) has the following known limitations:
   `SET state = CASE WHEN id IN (SELECT ...) THEN 'x' ELSE 'y' END` stores `'y'`
   everywhere. Run the subquery first and write its values in the statement:
   `CASE WHEN id IN (1, 3) THEN 'x' ELSE 'y' END`.
+- **A `JOIN` with a `WITH` query reads its columns as `NULL`** (measured in v1.62.6 to
+  v1.62.23), without an error. **An `INSERT` can write too many rows.** This one
+  should copy the users without an order, but it copies every user:
+
+  ```sql
+  WITH v AS (SELECT user_id FROM orders)
+  INSERT INTO inactive (id)
+  SELECT u.id FROM users u LEFT JOIN v ON v.user_id = u.id
+  WHERE v.user_id IS NULL
+  ```
+
+  A `JOIN` without `LEFT` finds too few rows, and an `UPDATE` that chooses its rows
+  this way changes too few. Until the fix, join the table itself
+  (`LEFT JOIN orders v ON ...`) or use
+  `WHERE id NOT IN (SELECT user_id FROM orders)`.
+- **`EXISTS` and `NOT EXISTS` find nothing in a nested `SELECT`** (measured in v1.62.6
+  to v1.62.23). In `FROM (SELECT ... WHERE EXISTS (...))` and in a `WITH` query, both
+  find no rows, without an error. In `IN (SELECT ... WHERE EXISTS (...))` the
+  statement fails or finds no rows, so a `DELETE` can remove too few. In the `WHERE`
+  of the outer `SELECT` they work. Until the fix, use `IN` or `NOT IN` in the nested
+  `SELECT`: `WHERE id IN (SELECT user_id FROM orders)`.
+- **In a subquery on documents, write the table name in front of each column**, such as
+  `docs.name` (measured in v1.62.23). A name without a table is read from the
+  documents, even when only the outer table has that column. The subquery then finds
+  nothing, without an error.
 - **A repeated statement can use the wrong values** (at least v1.60.0 to v1.62.23).
   The first run is right. A later run with the same text, or with other values,
   can read, change or delete the wrong rows, and there is no error. Another
