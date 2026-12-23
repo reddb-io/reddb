@@ -1733,6 +1733,14 @@ fn parse_entity_lookup(query: &str) -> Option<(&str, &str, u64)> {
     Some((head, table.split_whitespace().next()?, entity_id))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called when a fast update of this thread is logged and not yet
+    /// committed. A hook of the index store turns the fast way off.
+    pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl RedDBRuntime {
     /// Zero-parse Express path for simple `KV GET <col>.<key>` and
     /// `KV PUT <col>.<key> = '<text>'` commands, bypassing RQL lexing/parsing
@@ -5099,6 +5107,11 @@ impl RedDBRuntime {
                 topology_lock.read_recursive(),
             );
             return Some(Err(RedDBError::Internal(error.to_string())));
+        }
+
+        #[cfg(test)]
+        if let Some(pause) = FAST_UPDATE_LOGGED.take() {
+            pause();
         }
 
         // Hold `begin_indexed_mutation` ONLY across the ~0.5us publish-new ->
