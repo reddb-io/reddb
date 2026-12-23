@@ -1,5 +1,6 @@
 //! Every statement here runs twice, with the reads through the index and
 //! without them. The rows, their order and the errors must be the same.
+use crate::runtime::execution_context::{clear_current_connection_id, set_current_connection_id};
 use crate::runtime::impl_core::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
     set_current_tenant,
@@ -197,6 +198,10 @@ fn every_kind_of_join_keeps_its_rows() {
         ("SELECT * FROM orders o JOIN customers c ON o.customer = c.big WHERE c.id IN (42, 45, 447)", true),
         ("SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.big WHERE c.id IN (42, 45, 447)", true),
         ("SELECT * FROM orders o JOIN customers c ON o.big = c.id WHERE c.id < 9", true),
+        // The same key twice on both sides, and one row without a key.
+        ("SELECT * FROM orders o JOIN customers c ON o.customer = c.big WHERE c.id IN (42, 442, 45)", true),
+        ("SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.big WHERE c.id IN (42, 442, 45)", true),
+        ("SELECT * FROM orders o RIGHT JOIN customers c ON o.code = c.name WHERE c.id IN (42, 492, 942)", true),
         // Two types.
         ("SELECT * FROM orders o JOIN customers c ON o.code = c.id WHERE c.id = 42", false),
         // One table twice.
@@ -291,16 +296,49 @@ fn changed_rows_are_found() {
     for id in [5, 17, 3000] {
         check_in_any_order(&runtime, &format!("{ONE} WHERE o.id = {id}"));
     }
-    run(&runtime, "BEGIN");
-    run(
-        &runtime,
-        "INSERT INTO orders (id, customer, total) VALUES (9001, 42, 3), (9002, 43, 4)",
-    );
-    run(&runtime, "DELETE FROM orders WHERE id = 3000");
-    let inside = check_in_any_order(&runtime, &sql);
-    assert_eq!(inside, after, "one more and one less");
-    run(&runtime, "ROLLBACK");
-    assert_eq!(check_in_any_order(&runtime, &sql), after);
+}
+
+#[test]
+fn a_transaction_sees_its_own_changes_and_others_do_not() {
+    let runtime = shop();
+    let sql = format!("{ONE} WHERE c.id = 42");
+    let left =
+        "SELECT * FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE c.id IN (42, 320)";
+    let before = check(&runtime, &sql, Some(true));
+    let before_left = check(&runtime, left, Some(true));
+    for end in ["ROLLBACK", "COMMIT"] {
+        set_current_connection_id(901);
+        run(&runtime, "BEGIN");
+        assert_eq!(check_in_any_order(&runtime, &sql), before);
+        for change in [
+            "INSERT INTO orders (id, customer, total) VALUES (9001, 42, 3), (9002, 42, 4), (9003, 320, 5), (9004, NULL, 6)",
+            // Order 1 comes to this customer, order 9002 leaves.
+            "UPDATE orders SET customer = 42 WHERE id = 1",
+            "UPDATE orders SET customer = 43 WHERE id = 9002",
+        ] {
+            run(&runtime, change);
+        }
+        assert_eq!(check_in_any_order(&runtime, &sql), before + 2, "{end}");
+        // Customer 320 had one row without an order, now one with an order.
+        assert_eq!(check_in_any_order(&runtime, left), before_left + 2, "{end}");
+        run(&runtime, "DELETE FROM orders WHERE id = 9001");
+        assert_eq!(check_in_any_order(&runtime, &sql), before + 1, "{end}");
+
+        set_current_connection_id(902);
+        assert_eq!(check_in_any_order(&runtime, &sql), before, "{end}");
+        assert_eq!(check_in_any_order(&runtime, left), before_left, "{end}");
+
+        set_current_connection_id(901);
+        run(&runtime, end);
+        clear_current_connection_id();
+        let stays = usize::from(end == "COMMIT");
+        assert_eq!(check_in_any_order(&runtime, &sql), before + stays, "{end}");
+        assert_eq!(
+            check_in_any_order(&runtime, left),
+            before_left + stays,
+            "{end}"
+        );
+    }
 }
 
 #[test]
@@ -331,6 +369,20 @@ fn row_policies_and_masks_hold() {
     ] {
         check(&runtime, sql, Some(true));
     }
+    // A transaction's own rows are hidden too.
+    set_current_connection_id(901);
+    run(&runtime, "BEGIN");
+    let seen = check_in_any_order(&runtime, &format!("{ONE} WHERE c.id = 22"));
+    run(
+        &runtime,
+        "INSERT INTO orders (id, customer, total) VALUES (9001, 22, 3), (9002, 22, 900), (9003, 14, 3)",
+    );
+    for (customer, rows) in [(22, seen + 1), (14, 0)] {
+        let sql = format!("{ONE} WHERE c.id = {customer}");
+        assert_eq!(check_in_any_order(&runtime, &sql), rows, "{sql}");
+    }
+    run(&runtime, "ROLLBACK");
+    clear_current_connection_id();
     // A policy with a subquery stays with the normal read.
     run(
         &runtime,
