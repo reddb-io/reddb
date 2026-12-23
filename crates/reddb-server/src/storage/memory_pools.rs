@@ -1147,8 +1147,14 @@ impl MemoryAccounting {
     }
 
     /// Charge `bytes` to a pool. One relaxed fetch-add on a 128-byte-padded atomic.
+    /// Query buffers also count towards admission at once; the other pools reach
+    /// it through `reconcile_non_query_admission`.
     pub fn charge(&self, pool: MemoryPool, bytes: u64) {
         self.used_bytes[pool.index()].fetch_add(bytes, Ordering::Relaxed);
+        if pool == MemoryPool::QueryBuffers {
+            self.admission_committed_bytes
+                .fetch_add(bytes, Ordering::AcqRel);
+        }
     }
 
     /// Return `bytes` to a pool, saturating at zero.
@@ -1158,9 +1164,14 @@ impl MemoryAccounting {
     /// underflowing to 18 exabytes would make `red.stats` lie spectacularly.
     pub fn release(&self, pool: MemoryPool, bytes: u64) {
         let slot = &self.used_bytes[pool.index()];
-        let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        let used = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
             Some(used.saturating_sub(bytes))
         });
+        if pool == MemoryPool::QueryBuffers {
+            let released = used.map_or(0, |used| used.min(bytes));
+            self.admission_committed_bytes
+                .fetch_sub(released, Ordering::AcqRel);
+        }
     }
 
     /// High-concurrency hot-path charge backed by per-thread `±1 MiB`
@@ -1871,6 +1882,20 @@ mod tests {
         accounting.report(MemoryPool::SegmentArena, 42);
         assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), 42);
         assert_eq!(accounting.total_used_bytes(), 106);
+    }
+
+    #[test]
+    fn charged_query_buffers_count_towards_admission() {
+        let accounting = MemoryAccounting::new(budget(64 * MIB), DeployProfile::Embedded);
+        accounting.charge(MemoryPool::QueryBuffers, 64 * MIB);
+        assert!(!accounting.try_charge_query_buffer(1));
+
+        // Releasing too much returns only what was charged.
+        accounting.release(MemoryPool::QueryBuffers, 65 * MIB);
+        assert!(!accounting.try_charge_query_buffer(64 * MIB + 1));
+        assert!(accounting.try_charge_query_buffer(64 * MIB));
+        accounting.release_query_buffer(64 * MIB);
+        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
     }
 
     #[test]
