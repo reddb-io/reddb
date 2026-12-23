@@ -223,7 +223,16 @@ impl Contents {
                 .collect()
         };
         let tables = missing(false);
-        if !tables.is_empty() {
+        let mut notes = Vec::new();
+        if !tables.is_empty() && !has_definitions {
+            // A dump from an earlier version: import it as that version does.
+            notes.push(format!(
+                "this dump has no table definitions. These tables were created without column \
+                 types, keys, indexes, masks, tenancy and row policies: {}. To have them, create \
+                 the tables before the import",
+                join(&tables)
+            ));
+        } else if !tables.is_empty() {
             return Err(format!(
                 "this dump has no definition of: {}. Create these tables first, with the same \
                  columns. With {OPTION}, `red restore` creates them without column types, keys, \
@@ -231,7 +240,6 @@ impl Contents {
                 join(&tables)
             ));
         }
-        let mut notes = Vec::new();
         let others = missing(true);
         if !others.is_empty() {
             notes.push(format!(
