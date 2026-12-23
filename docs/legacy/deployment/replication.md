@@ -32,6 +32,11 @@ red server \
   --http-bind 0.0.0.0:5000
 ```
 
+**Use an empty folder, or one that a primary created.** A database that a single server
+created with v1.60.6 or later can't be started with `--role primary`. Its rows aren't lost.
+See [how to move them to a primary](../reference/limitations.md#known-issues),
+"A database created by a single server can't be started as a primary".
+
 ### Before you start a new replica
 
 **Only do this with up to 700 MB of rows on the primary.** With more rows, we don't

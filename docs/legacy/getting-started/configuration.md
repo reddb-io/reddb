@@ -228,6 +228,9 @@ curl http://127.0.0.1:5000/deployment/profiles?profile=server
 
 ### Primary Mode
 
+Use an empty folder, or one that a primary created. The database of a single server can't be
+started with `--role primary`. See [how to move it](../reference/limitations.md#known-issues).
+
 ```bash
 red server \
   --path ./data/primary.rdb \

@@ -41,6 +41,10 @@ Every response can carry an `observed_lsn` for clients that need to wait for cat
 | Need cross-region read latency | Replica close to readers | Deploy replica in target region with `region` field in handshake. |
 | Need DR posture | Survive primary loss | At least 2 replicas in distinct failure domains. |
 
+**Do you run a single server now?** Its database can't be started with `--role primary`.
+First [move the rows to a primary](../reference/limitations.md#known-issues), see
+"A database created by a single server can't be started as a primary".
+
 ## When NOT to add a replica
 
 - Write-heavy workload — replicas don't help; they increase WAL fanout cost on primary.
