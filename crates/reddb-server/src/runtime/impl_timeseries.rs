@@ -622,7 +622,10 @@ impl RedDBRuntime {
                 continue;
             }
             if let Some(types) = self.sealed_value_types(&name, &projection, stopped) {
-                found |= registry.remember_value_types(&name, &projection, types);
+                if registry.remember_value_types(&name, &projection, types) {
+                    found = true;
+                    self.invalidate_result_cache_for_table(&name);
+                }
             }
         }
         // A server that may not write finds them again after a restart.
@@ -3911,7 +3914,8 @@ mod hydration_tests {
 
     /// B-588: a seal of an older version has no value types. The start and the
     /// checkpoints trust its blocks and compare no rows. The first SUM asks
-    /// for the types of its table, and a SUM has the right type all the time.
+    /// for the types of its table. Until they are found, a SUM over the blocks
+    /// is a FLOAT, as in that version.
     #[test]
     fn the_first_sum_finds_the_value_types_of_an_older_seal() {
         use reddb_engine::storage::scan_metrics::capture;
@@ -3936,10 +3940,14 @@ mod hydration_tests {
                 let db = rt.db();
                 let projection = db.hypertables().sql_projection(table);
                 assert_eq!(projection.expect("projection").value_types, types);
+                let sum = match (types, sum) {
+                    (None, Value::Integer(sum)) => Value::Float(*sum as f64),
+                    (_, sum) => sum.clone(),
+                };
                 for filter in ["", " WHERE ts >= 1"] {
                     let sql = format!("SELECT SUM(value) AS s FROM {table}{filter}");
                     let result = rt.execute_query(&sql).expect("sum").result;
-                    assert_eq!(result.records[0].get("s"), Some(sum), "{types:?}: {sql}");
+                    assert_eq!(result.records[0].get("s"), Some(&sum), "{types:?}: {sql}");
                 }
             }
         };
@@ -4037,7 +4045,8 @@ mod hydration_tests {
         ];
         for (name, statements, checkpoint, same_base) in changes {
             let dir = tempfile::tempdir().expect("tempdir");
-            let opts = RedDBOptions::persistent(dir.path().join("changed.rdb"));
+            let opts = RedDBOptions::persistent(dir.path().join("changed.rdb"))
+                .with_columnar_projection_size_floor_rows(1);
             let open = || {
                 let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
                 run(&rt, "SET CONFIG runtime.result_cache.enabled = false");
@@ -4059,12 +4068,26 @@ mod hydration_tests {
                 db.persist_metadata().expect("metadata");
             }
             // The second question can't use the blocks, so it reads the rows.
+            // The type can come later than the value, but never a wrong one.
             let check = |rt: &RedDBRuntime, when: &str| {
-                let [blocks, rows] = ["", " WHERE value >= 0"].map(|filter| {
+                let ask = |filter| {
                     let answer = run(rt, &format!("SELECT SUM(value) AS s FROM m{filter}"));
                     answer.result.records[0].get("s").cloned().expect("sum")
-                });
-                assert_eq!(blocks, rows, "{name}, {when}");
+                };
+                let rows = ask(" WHERE value >= 0");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    let blocks = ask("");
+                    if blocks == rows {
+                        break;
+                    }
+                    assert_eq!(field_as_f64(&blocks), field_as_f64(&rows), "{name}, {when}");
+                    assert!(
+                        matches!(blocks, Value::Float(_)) && std::time::Instant::now() < deadline,
+                        "{name}, {when}: {blocks:?} instead of {rows:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             };
             {
                 let rt = open();

@@ -6532,13 +6532,18 @@ fn columnar_range_state(
             // The whole table has a FLOAT.
             Some(SealedValueTypes::Mixed) if filter.is_none() => true,
             // Only the rows can tell 1 + 2 from 0.5 + 2.5.
-            types if state.count > 0 && sum.fract() == 0.0 => {
-                if types.is_none() {
-                    registry.want_value_types(&query.table);
-                }
+            Some(SealedValueTypes::Mixed) if state.count > 0 && sum.fract() == 0.0 => {
                 return Ok(None);
             }
-            _ => true,
+            Some(SealedValueTypes::Mixed) => true,
+            // A file of an older version. Until the background has read the
+            // types once, the answer is the one that version gives.
+            None => {
+                if sum.fract() == 0.0 {
+                    registry.want_value_types(&query.table);
+                }
+                true
+            }
         };
         if has_float {
             state.fill_sum_float(sum, state.count);
