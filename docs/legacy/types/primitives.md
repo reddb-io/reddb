@@ -157,7 +157,7 @@ VALUES ('boarding');
 SELECT stage FROM demo_stages;
 ```
 
-Don't compare an `ENUM` column in a `WHERE` yet: `stage = 'boarding'` finds nothing and `stage <> 'boarding'` matches every row. See the [known issues](../reference/limitations.md#known-issues).
+Don't compare an `ENUM` column in a `WHERE` yet: `stage = 'boarding'` finds nothing and `stage <> 'boarding'` matches every row. See the [known issues](https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues).
 
 ## Array
 
