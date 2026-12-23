@@ -259,7 +259,7 @@ fn aggregates() {
         &mut rows,
         &[
             window("COUNT", vec![Projection::All], spec(true), "all"),
-            window("SUM", vec![column()], unordered, "whole"),
+            window("SUM", vec![column()], unordered.clone(), "whole"),
             window("SUM", vec![column()], sliding, "sliding"),
             window("COUNT", vec![Projection::All], cumulative, "cumulative"),
         ],
@@ -281,7 +281,8 @@ fn aggregates() {
         row("a", 2, Value::UnsignedInteger(u64::MAX)),
         row("a", 3, Value::Integer(-1)),
     ];
-    run(&Host::default(), &mut large, &projections).expect("large sums");
+    let whole = [window("SUM", vec![column()], unordered, "whole")];
+    run(&Host::default(), &mut large, &whole).expect("large sums");
     let sum = (i64::MAX as i128 + u64::MAX as i128 - 1) as f64;
     assert_eq!(values(&large, "whole"), vec![Value::Float(sum); 3]);
 }

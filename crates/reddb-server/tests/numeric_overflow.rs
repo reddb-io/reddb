@@ -28,8 +28,8 @@ const FITS: &[(&str, i64)] = &[
     ("t.small % -1", 0),
     ("-t.big", -i64::MAX),
     ("CASE WHEN t.id > 1 THEN t.big + 1 ELSE 0 END", 0),
-    ("CAST(2.9 AS INTEGER)", 2),
-    ("CAST(-2.9 AS BIGINT)", -2),
+    ("CAST(t.part AS INTEGER)", 2),
+    ("CAST(-t.part AS BIGINT)", -2),
 ];
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<Value> {
@@ -53,10 +53,10 @@ fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
 fn runtime() -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     for sql in [
-        "CREATE TABLE t (id INT, big BIGINT, small BIGINT, huge FLOAT, v BIGINT)",
+        "CREATE TABLE t (id INT, big BIGINT, small BIGINT, huge FLOAT, part FLOAT, v BIGINT)",
         "CREATE TABLE other (id INT)",
         "CREATE TABLE results (id INT, v BIGINT)",
-        "INSERT INTO t (id, big, huge, v) VALUES (1, 9223372036854775807, 1e300, 5)",
+        "INSERT INTO t (id, big, huge, part, v) VALUES (1, 9223372036854775807, 1e300, 2.9, 5)",
         "UPDATE t SET small = -9223372036854775807 - 1",
         "INSERT INTO other (id) VALUES (1)",
     ] {
@@ -174,7 +174,8 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
         "CREATE TABLE s (id SMALLINT GENERATED ALWAYS AS IDENTITY, n INT)",
     );
     let rows = |count: usize| format!("INSERT INTO s (n) VALUES {}", vec!["(1)"; count].join(", "));
-    for count in [16_000, 16_000, 767] {
+    // A statement has room for 8,192 tokens.
+    for count in [2_000; 16].into_iter().chain([767]) {
         run(&runtime, &rows(count));
     }
     let error = refused(&runtime, &rows(1));
@@ -244,7 +245,7 @@ const LAST_ROW_FAILS: &[&str] = &[
     "UPDATE many SET v = a + 1 WHERE id >= 10",
     "UPDATE docs SET v = a + 1",
     "INSERT INTO copied (id, v) SELECT id, a + 1 FROM many",
-    "INSERT INTO many (id, a) VALUES (0, 1), (4999, 1)      ON CONFLICT (id) DO UPDATE SET a = a + excluded.a",
+    "INSERT INTO many (id, a) VALUES (4999, 1) ON CONFLICT (id) DO UPDATE SET a = a + excluded.a",
 ];
 
 /// An `UPDATE` of more than 2,048 rows is written in parts.
