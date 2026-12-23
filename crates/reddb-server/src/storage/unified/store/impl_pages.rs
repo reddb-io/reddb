@@ -3724,6 +3724,13 @@ impl UnifiedStore {
         let hidden_graph_ids = self
             .resident
             .snapshot_excluded_graph_ids(&pending_vault_versions, &excluded);
+        // Only the full copy filters references to a record it hides. Every
+        // other collection keeps the cheaper paths.
+        let references_hidden = self.resident.collections_referencing_excluded(
+            &hidden_graph_ids,
+            &pending_vault_versions,
+            &excluded,
+        );
         let collections = self.resident.collections.read();
         let mut btree_indices = self.btree_indices.write();
         drop(timing);
@@ -3842,7 +3849,7 @@ impl UnifiedStore {
                     .get(name)
                     .filter(|tree| tree.has_page_proofs()),
             ) {
-                if hidden_graph_ids.is_empty()
+                if !references_hidden.contains(name)
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.segments == version.segments
                     && previous.format_version == version.format_version
@@ -3876,7 +3883,7 @@ impl UnifiedStore {
                     &excluded,
                     &pending_vault_versions,
                     untracked_visibility_revision,
-                    &hidden_graph_ids,
+                    references_hidden.contains(name),
                     &mut version,
                 )? {
                     if reader_waits.is_some() {
@@ -3898,7 +3905,7 @@ impl UnifiedStore {
                     .get(name)
                     .filter(|tree| tree.has_page_proofs()),
             ) {
-                if hidden_graph_ids.is_empty()
+                if !references_hidden.contains(name)
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.format_version == version.format_version
                 {
@@ -4663,6 +4670,10 @@ impl UnifiedStore {
         self.db_path.as_deref()
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint_hidden_refs_test.rs"]
+mod checkpoint_hidden_refs;
 
 #[cfg(test)]
 #[path = "checkpoint_overlap_test.rs"]
