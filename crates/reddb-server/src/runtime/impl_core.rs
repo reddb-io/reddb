@@ -5229,11 +5229,11 @@ mod inline_graph_tvf_tests {
 
     #[test]
     fn graph_collection_tvf_cache_scope_is_graph_argument() {
-        // The graph-collection form still materializes the active graph, but
-        // result-cache invalidation is scoped to the named graph argument so
-        // INSERT INTO g NODE/EDGE invalidates cached TVF rows.
+        // The graph-collection form materializes the active graph, so a write
+        // to any collection must invalidate cached TVF rows.
         let scopes = scopes_for("SELECT * FROM components(g)");
         assert!(scopes.contains("g"), "collection form scoped: {scopes:?}");
+        assert!(scopes.contains("\0any"), "every graph scoped: {scopes:?}");
     }
 
     #[test]

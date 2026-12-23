@@ -10,6 +10,7 @@ use super::impl_core::{
     query_has_volatile_builtin, query_is_ask_statement, ConfigSnapshotGuard, CurrentSnapshotGuard,
     KvStoreGuard, SecretStoreGuard, SnapshotContext, TxLocalTenantGuard,
 };
+use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
 use crate::api::{RedDBError, RedDBResult};
 use crate::auth::Role;
@@ -674,6 +675,8 @@ impl StatementExecutionFrame {
             && result.statement_type == "select"
             && result.engine != "vault"
             && result.engine != "runtime-rank"
+            // Adding to a sketch does not change the data epoch.
+            && result.engine != "runtime-probabilistic"
             // `QUEUE READ` is a stateful read: a delayed message
             // (issue #722) becomes deliverable over time without a
             // producer push to invalidate the cache, so a cached empty
@@ -722,14 +725,19 @@ impl StatementExecutionFrame {
         &self,
         runtime: &RedDBRuntime,
         result: &RuntimeQueryResult,
-        scopes: HashSet<String>,
+        mut scopes: HashSet<String>,
         range: Option<crate::storage::unified::store::ResultCacheRange>,
     ) {
-        if self.should_write_result_cache(result)
-            && !scopes
-                .iter()
-                .any(|scope| runtime.db().collection_has_timed_visibility(scope))
-        {
+        if !self.should_write_result_cache(result) {
+            return;
+        }
+        // A name that is not a collection can be a view.
+        let store = self.db_snapshot.store();
+        let is_collection = |name: &String| store.get_collection(name).is_some();
+        if scopes.is_empty() || !scopes.iter().all(is_collection) {
+            scopes.insert(ANY_COLLECTION.to_string());
+        }
+        if !runtime.result_depends_on_time(&scopes) {
             let l2_ready = if result.result.retained_memory_bytes()
                 <= super::result_cache_runtime::FIRST_READ_L2_BYTES_MAX
             {
