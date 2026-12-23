@@ -344,6 +344,107 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
     handle.abort();
 }
 
+/// The pieces of the first copy need the same rights as the whole one, also
+/// when the server accepts requests without a login.
+#[tokio::test]
+async fn pieces_of_the_first_copy_need_the_replication_right() {
+    let directory = tempfile::tempdir().expect("test directory");
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(directory.path().join("primary.rdb"))
+            .with_replication(ReplicationConfig::primary()),
+    )
+    .expect("runtime");
+    for require_auth in [true, false] {
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth,
+            ..AuthConfig::default()
+        }));
+        let mut keys = Vec::new();
+        for user in ["reader", "replica_a", "replica_b"] {
+            store.create_user(user, "p", Role::Read).unwrap();
+            keys.push(store.create_api_key(user, "key", Role::Read).unwrap().key);
+        }
+        install_policy(&store, "reader", "p_reader", &["select"], "table:*");
+        for user in ["replica_a", "replica_b"] {
+            install_policy(
+                &store,
+                user,
+                &format!("p_{user}"),
+                &["cluster:replication:stream"],
+                "cluster:replication",
+            );
+        }
+        let port = pick_port();
+        let server = RedDBGrpcServer::with_options(
+            runtime.clone(),
+            GrpcServerOptions {
+                bind_addr: format!("127.0.0.1:{port}"),
+                tls: None,
+            },
+            store,
+        );
+        let handle = tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+        wait_for_port(port, 5000).await;
+        let mut client = connect_client(port).await;
+        let piece = |key: Option<&str>, token: Option<&str>| {
+            let mut request = match key {
+                Some(key) => bearer_request(Empty {}, key),
+                None => tonic::Request::new(Empty {}),
+            };
+            let mut header = |name: &'static str, value: &str| {
+                request.metadata_mut().insert(name, value.parse().unwrap());
+            };
+            header("x-reddb-replica-id", "replica_a");
+            header("x-reddb-snapshot-image", "1");
+            header("x-reddb-snapshot-max-bytes", "64");
+            header(
+                "x-reddb-snapshot-offset",
+                if token.is_some() { "64" } else { "0" },
+            );
+            if let Some(token) = token {
+                header("x-reddb-snapshot-token", token);
+            }
+            request
+        };
+
+        let first = client
+            .replication_snapshot(piece(Some(&keys[1]), None))
+            .await
+            .expect("a replica gets the first piece")
+            .into_inner();
+        let first: serde_json::Value = serde_json::from_str(&first.payload).expect("JSON");
+        assert_eq!(first["snapshot_complete"].as_bool(), Some(false));
+        let token = first["snapshot_token"].as_str().expect("token");
+
+        for token in [None, Some(token)] {
+            for (key, code) in [
+                (None, Code::Unauthenticated),
+                (Some("wrong-key"), Code::Unauthenticated),
+                (Some(keys[0].as_str()), Code::PermissionDenied),
+            ] {
+                let refused = client
+                    .replication_snapshot(piece(key, token))
+                    .await
+                    .expect_err("only replicas may fetch pieces");
+                assert_eq!(refused.code(), code, "login required: {require_auth}");
+            }
+        }
+        let other = client
+            .replication_snapshot(piece(Some(&keys[2]), Some(token)))
+            .await
+            .expect_err("a copy belongs to one replica");
+        assert_eq!(other.code(), Code::FailedPrecondition);
+        client
+            .replication_snapshot(piece(Some(&keys[1]), Some(token)))
+            .await
+            .expect("the replica gets the next piece");
+        handle.abort();
+    }
+}
+
 /// Exercise the engine's own bootstrap and background follower, rather than
 /// hand-built requests that accidentally supply headers the follower omits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

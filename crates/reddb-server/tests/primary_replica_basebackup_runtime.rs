@@ -90,6 +90,7 @@ fn runtime_creates_chunked_primary_replica_basebackup() {
             snapshot_lsn: Some(manifest.checkpoint_lsn),
             snapshot_token: None,
             snapshot_total_bytes: Some(manifest.snapshot_bytes),
+            snapshot_checksum: None,
             snapshot_offset: chunk.snapshot_offset,
             next_snapshot_offset: None,
             snapshot_complete: chunk.ordinal as usize + 1 == manifest.chunks.len(),
