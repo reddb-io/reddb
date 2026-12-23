@@ -517,7 +517,7 @@ mod tests {
         for (table, ids) in [
             ("numbers", ["1", "2"]),
             ("texts", ["'a'", "'b'"]),
-            ("mixed", ["1", "NULL"]),
+            ("with_null", ["1", "NULL"]),
         ] {
             let kind = if table == "texts" { "TEXT" } else { "BIGINT" };
             for sql in [
