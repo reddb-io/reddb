@@ -1059,6 +1059,36 @@ when `id` has a `BTREE` or `UNIQUE` index.
   doesn't set it.
 - **Priority queues ignore the priority.** Messages come in the order they arrived.
   For urgent messages, use [a second queue or `QUEUE LPUSH`](../data-models/queues.md#priority-queues).
+- **`VOLATILE` fanout queues can skip messages, without an error** (measured in
+  v1.62.23, not fixed in v1.62.24). When consumers and producers of a `FANOUT` queue with
+  `LEASE_DURABILITY VOLATILE` start at the same time, for example after a restart, a group
+  may never receive some of the messages pushed in that moment. The messages stay in the
+  queue, but another restart doesn't deliver them. The same kind of queue can also deliver
+  a message twice without a restart.
+
+  With the default setting, `DURABLE`, we saw no loss in 30 restarts. Change
+  such a queue to `DURABLE`:
+
+  ```sql
+  ALTER QUEUE events SET LEASE_DURABILITY DURABLE
+  ```
+
+  You can do this while the queue is in use. Messages that a consumer is working on at
+  that moment are delivered again, and its `ACK` for them fails, so a message can be
+  processed twice.
+
+  The change doesn't bring back messages that were already skipped. To get those, run
+  `QUEUE GROUP SEEK events billing TO EARLIEST`. That group then receives every message in
+  the queue again.
+- **Changing a `WORK` queue from `DURABLE` to `VOLATILE` can leave messages behind**
+  (measured in v1.62.23, not fixed in v1.62.24). Messages that a worker has received but
+  not acknowledged at the moment of the change are never delivered again, not even after a
+  restart. They stay in the queue.
+
+  Before the change, let the workers finish and acknowledge what they have. If it has
+  already happened, change the queue to `DURABLE` again. The messages are delivered once
+  their deadline has passed. See
+  [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
 - **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
   in v1.62.24). The change is stored, and there is no error:
   - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;
