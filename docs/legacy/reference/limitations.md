@@ -161,6 +161,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   `SHOW CONFIG` shows the stored value. For `logging.*` and `slow_query.*`, the server doesn't
   use that value, so check the log itself.
+- **With a required login, `/metrics`, `/admin/status` and `/admin/audit` answer `401` if
+  `RED_ADMIN_TOKEN` is set,** even with the right token (measured in v1.62.24). If your server requires a login, leave `RED_ADMIN_TOKEN` unset, and read these
+  addresses with the login or an API key of an administrator without a tenant.
+  [Example for Prometheus](../operations/monitoring.md#prometheus-with-a-login).
 - **Two HTTP environment variables have no effect** (measured in v1.62.24; a fix is planned):
   `REDDB_HTTP_HANDLER_TIMEOUT_MS` and `REDDB_HTTP_RETRY_AFTER_SECS`. Use the options
   `--http-handler-timeout-ms` and `--http-retry-after-secs` of `red server`.
@@ -1602,7 +1606,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   Keep both conditions: the first one leaves out the rows of other tables. For the second one,
   use a column that has a value in every row. Then compare `SELECT COUNT(*)` of both tables, and
   change every statement that reads from the old table. Start with `DELETE`, `UPDATE` and
-  `INSERT ... SELECT`.
+  `INSERT ... SELECT`. Then remove the old table with `DROP TABLE entity`, not with `DELETE`.
 - **A key/value collection can store a key twice, and a deleted key can come back** (not new:
   measured in v1.62.23 and v1.62.24; a fix is planned). There is no error. It happens when:
   - one `INSERT INTO c KV (key, value)` with a single row names a key that already exists;
@@ -1626,6 +1630,27 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   The `DELETE` removes both rows, so note the value that you want to keep first.
+- **`KV INCR` and `KV DECR` can lose counts while a transaction is open** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens when several connections change the same
+  key at the same moment and any other connection has an open transaction, even an idle one that
+  only reads. There is no error, and the key can be stored twice. `KV PUT` with `EXPIRE` or
+  `TAGS` can also store a key twice then. Without an open transaction, all of these are right,
+  and so is a plain `KV PUT c.k = 'text'`.
+
+  Until then, count in a table. Every count was right in our tests:
+
+  ```sql
+  UPDATE counters SET n = n + 1 WHERE id = 7;
+  ```
+
+  [Keep transactions short](../query/make-queries-fast.md#keep-transactions-short): while one is
+  open, these updates are much slower.
+- **A query can miss a key while another connection overwrites it** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). `SELECT ... FROM` a key/value collection missed such
+  a key in about 1 of 200 reads. While a transaction is open, it can miss it every time.
+  `KV GET` can also say that there is no value, but rarely. Nothing is lost: the next read after
+  the write finds the key. Read keys that change often with `KV GET`, and read again if one seems
+  to be missing. Or keep such values in a table and change them with `UPDATE`.
 - **On a replica, approximate vector search can miss new vectors** (measured in v1.62.24; a fix
   is planned). `VECTOR SEARCH ... MODE APPROXIMATE` doesn't find vectors that arrive after the
   first approximate search on that replica. The vectors are stored. Use the default search,

@@ -76,6 +76,9 @@ from tests without Kubernetes.
 
 ## Cluster
 
+**A cluster with several writing servers has no login yet.** Run it only in a private network.
+[See the messages](../architecture/cluster-sharding.md).
+
 ```yaml
 mode: cluster
 cluster:

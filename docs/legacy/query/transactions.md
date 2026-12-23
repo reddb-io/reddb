@@ -54,6 +54,11 @@ If the application crashes or the connection drops before `COMMIT`,
 in-flight transaction state is discarded because the WAL never sees a
 complete commit record.
 
+**Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** While a
+transaction is open, even an idle or read-only one, queries on other connections can't
+use indexes and read the whole table. The results stay right.
+[See the measured times](./make-queries-fast.md#keep-transactions-short).
+
 ## Commit-time observable effects
 
 Observable effects fire only at `COMMIT`. Subscription event delivery,
