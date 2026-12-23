@@ -64,6 +64,13 @@ replica:
 
 The chart renders replicas only when `replica.replicaCount > 0`.
 
+**Don't change `mode` from `standalone` to `primary-replica` on an existing release.** Both
+modes use the same volume, and a primary can't start with the database of a single server.
+Install a new release with `mode: primary-replica` instead, and
+[move the rows](../reference/limitations.md#known-issues), see "A database created by a
+single server can't be started as a primary". We know this from the chart's templates and
+from tests without Kubernetes.
+
 ## Cluster
 
 ```yaml

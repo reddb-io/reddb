@@ -285,9 +285,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - **A database created by a single server can't be started as a primary** (measured in
   v1.62.23, not fixed in v1.62.24). With `--role primary`, the start stops with
   `Invalid database: prepared disk-resident database requires a disk-resident writer`. This
-  affects databases created with v1.60.6 or later and the default storage settings.
-  Databases created with v1.60.4 or earlier still started as a primary in our tests, also
-  after a newer version had opened them.
+  affects databases created with v1.60.6 or later, and with the default storage settings or
+  the preset `embedded`, as in our Docker examples. Databases created with v1.60.4 or
+  earlier still started as a primary in our tests, also after a newer version had opened
+  them.
 
   **Nothing is lost.** Start the server without `--role primary`, and all rows are there.
 
@@ -312,10 +313,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
      Don't let `red restore` create the folder. A database that it creates can't be started
      as a primary either.
   3. Start the new server with `--role primary`, and compare the number of rows in each
-     table with the old database.
+     table with the old database. **With tenancy or a row policy, the administrator can see
+     0 rows, although they are all there.** Then compare them as in step 5 of
+     [Move tables to a new database](../operations/cli-logical-export.md#move-tables-to-a-new-database).
   4. **Only now start the replicas, each with an empty folder.** A replica that was connected
-     before the import doesn't get the imported rows, and there is no error. With more than
-     8 MB of rows, first read
+     before the import doesn't get the imported rows, and there is no error. First read
      [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 - **With the default settings, a new replica only starts while the primary is small**
   (measured in v1.62.23, not fixed in v1.62.24). With up to 8 MB of rows it started. With
