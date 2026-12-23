@@ -3782,6 +3782,153 @@ fn graph_shortest_path_limit_zero_returns_no_rows() {
     assert_eq!(res.result.records.len(), 0, "LIMIT 0 returns zero rows");
 }
 
+/// A declared column has a position, but only table rows are stored by position.
+/// Nodes and edges keep the value under its name, and a condition used to read it
+/// as NULL: at once for the first added column, after a restart for all of them.
+#[test]
+fn conditions_on_added_columns_work_for_every_kind_of_data() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let options = RedDBOptions::persistent(dir.path().join("added-columns.rdb"));
+    let rt = RedDBRuntime::with_options(options.clone()).expect("runtime boots");
+    for sql in [
+        "CREATE GRAPH nodes",
+        "CREATE GRAPH edges",
+        "CREATE TIMESERIES series RETENTION 90 d",
+        "CREATE DOCUMENT docs",
+        "CREATE TABLE records (id INT, mark TEXT)",
+        "CREATE VECTOR content_vectors DIM 2 METRIC cosine",
+        "ALTER TABLE content_vectors ADD COLUMN content TEXT",
+        "INSERT INTO content_vectors VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
+        "INSERT INTO content_vectors VECTOR (dense, content) VALUES ([0.0, 1.0], 'b')",
+    ] {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    for name in ["nodes", "edges", "series", "docs", "records"] {
+        for column in ["town", "city"] {
+            rt.execute_query(&format!("ALTER TABLE {name} ADD COLUMN {column} TEXT"))
+                .expect("add column");
+        }
+    }
+    let ends = ["n1", "n2"].map(|label| {
+        let node = rt
+            .execute_query(&format!(
+                "INSERT INTO edges NODE (label) VALUES ('{label}') RETURNING *"
+            ))
+            .expect("node");
+        u64_at(&node, 0, "rid")
+    });
+    drop(rt);
+    let rt = RedDBRuntime::with_options(options).expect("runtime reopens");
+    let run = |sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let marks = |name: &str, condition: &str| {
+        let result = run(&format!("SELECT mark FROM {name} WHERE {condition}"));
+        let mut marks: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .filter_map(|record| match record.get("mark") {
+                Some(Value::Text(mark)) => Some(mark.to_string()),
+                _ => None,
+            })
+            .collect();
+        marks.sort();
+        marks
+    };
+
+    let edge = format!("'e', {}, {}, ", ends[0], ends[1]);
+    // How to insert each kind, and the UPDATE when the kind allows one.
+    let kinds = [
+        ("nodes", "NODE (label, ", "'n', ", Some("nodes NODES")),
+        (
+            "edges",
+            "EDGE (label, from, to, ",
+            edge.as_str(),
+            Some("edges EDGES"),
+        ),
+        ("series", "(metric, value, ", "'m', 1.0, ", None),
+        ("docs", "DOCUMENT", "", Some("docs")),
+        ("records", "(id, ", "1, ", Some("records")),
+    ];
+    for (name, columns, values, update) in kinds {
+        let insert = || {
+            for (mark, place) in [("a", Some("Rio")), ("b", None), ("c", Some("SP"))] {
+                run(&match (name, place) {
+                    ("docs", Some(place)) => format!(
+                        r#"INSERT INTO docs DOCUMENT VALUES ({{"mark": "{mark}", "town": "{place}", "city": "{place}"}})"#
+                    ),
+                    ("docs", None) => {
+                        format!(r#"INSERT INTO docs DOCUMENT VALUES ({{"mark": "{mark}"}})"#)
+                    }
+                    (_, Some(place)) => format!(
+                        "INSERT INTO {name} {columns}mark, town, city) VALUES ({values}'{mark}', '{place}', '{place}')"
+                    ),
+                    (_, None) => {
+                        format!("INSERT INTO {name} {columns}mark) VALUES ({values}'{mark}')")
+                    }
+                });
+            }
+        };
+        let fill = || {
+            run(&format!("DELETE FROM {name} WHERE mark IS NOT NULL"));
+            insert();
+        };
+        insert();
+        for column in ["town", "city"] {
+            for (condition, expected) in [
+                (format!("{column} = 'Rio'"), &["a"][..]),
+                (format!("{column} <> 'Rio'"), &["c"][..]),
+                (format!("{column} IS NULL"), &["b"][..]),
+                (
+                    format!("NOT ({column} = 'Rio') AND {column} IS NOT NULL"),
+                    &["c"][..],
+                ),
+            ] {
+                assert_eq!(marks(name, &condition), expected, "{name}: {condition}");
+                let Some(update) = update else {
+                    continue; // append-only
+                };
+                let others: Vec<_> = ["a", "b", "c"]
+                    .into_iter()
+                    .filter(|mark| !expected.contains(mark))
+                    .collect();
+                run(&format!(
+                    "UPDATE {update} SET mark = 'hit' WHERE {condition}"
+                ));
+                assert_eq!(
+                    marks(name, "mark <> 'hit'"),
+                    others,
+                    "UPDATE {name}: {condition}"
+                );
+                fill();
+                run(&format!(
+                    "DELETE FROM {name} WHERE {condition} AND mark IS NOT NULL"
+                ));
+                assert_eq!(
+                    marks(name, "mark IS NOT NULL"),
+                    others,
+                    "DELETE {name}: {condition}"
+                );
+                fill();
+            }
+        }
+    }
+
+    // A vector stores only its content, which is right with or without a position.
+    let found = run("SELECT content FROM content_vectors WHERE content = 'a'");
+    assert_eq!(found.result.records.len(), 1);
+    assert_eq!(
+        run("DELETE FROM content_vectors WHERE content = 'a'").affected_rows,
+        1
+    );
+    let left = run("SELECT content FROM content_vectors WHERE content IS NOT NULL");
+    assert_eq!(left.result.records.len(), 1);
+    assert_eq!(text_at(&left, 0, "content"), "b");
+}
+
 // ── H3 spatial scalar functions (PRD #1574 slice 1, #1575) ──────────
 
 #[test]
