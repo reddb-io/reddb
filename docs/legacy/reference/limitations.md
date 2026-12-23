@@ -41,6 +41,29 @@ RedDB v0.1 (Beta) has the following known limitations:
 
 ## Known Issues
 
+- **A `BTREE` or `UNIQUE` index can miss rows that were written after
+  `CREATE INDEX`** (v1.60.6 to v1.62.23). There is no error, and a `DELETE` can
+  remove rows that it should keep: with an index on `users.state`,
+  **`DELETE FROM files WHERE owner NOT IN (SELECT id FROM users WHERE state >= 1)`
+  also deletes files of users with state 1 who were added after the index**,
+  because the inner `SELECT` doesn't find them. An index on one column is
+  affected, from `CREATE INDEX` until the server restarts:
+  - `<`, `>`, `>=`, `BETWEEN`, `IN` and `OR` on that column miss rows that were
+    inserted or updated since `CREATE INDEX`, in `SELECT`, `UPDATE` and `DELETE`;
+  - a `SELECT` can return a row by a value that it no longer has.
+
+  The stored rows are right. So are `v = 10`, `HASH` indexes, primary keys and
+  indexes on two columns, and `UNIQUE` still refuses duplicates. Creating the index
+  after the rows doesn't help, because later rows are still missed. Until the fix,
+  do one of these:
+  - restart the server after every `CREATE INDEX`;
+  - create the index with `USING HASH`;
+  - remove the index: `DROP INDEX name ON table`.
+- **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
+  `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
+  There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
+  read the ids with a `SELECT` first and write them into the `UPDATE`:
+  `UPDATE t SET n = 0 WHERE id NOT IN (1, 2, 3)`.
 - **A condition on a date, a decimal or another typed column can match the wrong
   rows** (measured in v1.62.23). The server compares the stored number with your
   text character by character, without an error.
