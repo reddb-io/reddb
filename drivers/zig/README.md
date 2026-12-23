@@ -101,8 +101,8 @@ pub fn main() !void {
     std.debug.print("server said: {s}\n", .{result});
 
     const rows = try conn.query(
-        "SELECT * FROM users WHERE id = $1 AND name = $2 OR note IS $3",
-        .{ @as(i64, 42), "Ada", null },
+        "SELECT * FROM users WHERE id = $1 AND name = $2 OR note IS NULL",
+        .{ @as(i64, 42), "Ada" },
     );
     defer a.free(rows);
 

@@ -26,7 +26,7 @@ Run `.github/workflows/changesets.yml` manually on `main` from Actions or with `
 
 - **If there are pending changesets**, the action runs `pnpm release:version` to generate the synchronized versions and changelogs in a single "Version Packages" PR.
 - **On the next manual run after that PR is merged**, the action tags and pushes `v<version>`, then explicitly dispatches `.github/workflows/release.yml` on that tag. Checkout uses the workflow token, whose tag pushes do not trigger another workflow. An existing tag without a release run is recovered; an existing run for its commit is not submitted again.
-- The release workflow builds all platform binaries, creates the GitHub Release with the assets, and only **after** that succeeds publishes to npm, crates.io, PyPI, and GHCR. The four `publish-*` jobs in `release.yml` have `needs: [plan, publish-github]` — so npm never has a version that lacks a GitHub Release.
+- The release workflow builds all platform binaries, creates the GitHub Release with the assets, and only **after** that succeeds publishes to npm, crates.io, and GHCR. The `publish-*` jobs in `release.yml` have `needs: [plan, publish-github]` — so npm never has a version that lacks a GitHub Release.
 
 ## What changed vs the old flow
 

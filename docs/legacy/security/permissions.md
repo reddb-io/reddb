@@ -139,7 +139,7 @@ Evaluation is easier to reason about if you keep the layers distinct.
 
 | Layer | Purpose | Example |
 |---|---|---|
-| Authentication | Prove who the caller is | API key, session token, OAuth JWT, SCRAM, mTLS |
+| Authentication | Prove who the caller is | API key, session token, SCRAM |
 | Principal | The user/service account identity | `alice`, `svc_ingest`, `tenant/acme/alice` |
 | Group | Shared policy attachment target | `analysts`, `tenant_admins`, `ingest_workers` |
 | Legacy role | Coarse compatibility fallback | `read`, `write`, `admin` |

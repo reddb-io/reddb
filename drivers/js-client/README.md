@@ -56,7 +56,7 @@ const kv = db.kv('settings')
 await kv.put('characters:hansel', 'crumbs')
 console.log(await kv.get('characters:hansel'))
 
-await db.queues.create('jobs')
+await db.query('CREATE QUEUE jobs')
 await db.queues.push('jobs', { task: 'email', orderId: 42 }, { dedup: 'outbox:email:42' })
 await db.queues.push(
   'jobs',
@@ -87,7 +87,8 @@ keep the same JSON-compatible parameter envelopes. See the measured
 
 Use `db.transaction()` when a group of writes must commit or roll back together.
 The callback receives a transaction handle with the same `query`, `insert`, and
-`bulkInsert` methods as `db`.
+`bulkInsert` methods as `db`. Transactions need a RedWire connection (`red://`). Over
+`http://` and `grpc://`, the server refuses them.
 
 ```js
 const userId = await db.transaction(async (tx) => {
@@ -144,7 +145,8 @@ The client follows the SDK Helper Spec for the shared JS/TS surface:
   legacy alias for `rid`.
 - `db.bulkInsert(collection, payloads)` returns `{ affected, rids, ids }`; `ids`
   is a legacy alias for `rids`.
-- `db.documents.insert/get/list/patch/delete` covers document CRUD. Insert
+- `db.documents.insert/list/patch/delete` covers document CRUD. `get` doesn't work yet; use
+  `db.query('SELECT * FROM events WHERE rid = $1', rid)`. Insert
   creates the document collection when needed; patch currently accepts top-level
   fields.
 - `db.kv(collection?)` preserves exact keys, including namespaced keys such as

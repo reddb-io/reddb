@@ -7,10 +7,10 @@ PLAN.md Phase 10.4. RedDB exposes four transports — PostgreSQL wire (v3), gRPC
 | Transport | Default port | Bind env | Auth |
 |-----------|--------------|----------|------|
 | PostgreSQL wire | none (off by default) | `--pg-bind` flag | password / token / SCRAM |
-| gRPC | `:55055` | `RED_GRPC_BIND_ADDR` / `--grpc-bind` | bearer (per RPC) |
-| HTTP / HTTPS | `:5000` | `RED_HTTP_BIND_ADDR` / `--http-bind` | bearer / login / mTLS / OAuth-JWT / HMAC |
-| RedWire (TCP) | `:5050` | `--wire-bind` | bearer / SCRAM-SHA-256 / OAuth-JWT / HMAC |
-| RedWire (TLS / mTLS) | `:5050` | `--wire-tls-bind` + `--wire-tls-cert` / `--wire-tls-key` | mTLS + bearer / SCRAM / OAuth |
+| gRPC | `:55055` | `REDDB_GRPC_BIND_ADDR` / `--grpc-bind` | bearer (per RPC) |
+| HTTP / HTTPS | `:5000` | `REDDB_HTTP_BIND_ADDR` / `--http-bind` | bearer / login |
+| RedWire (TCP) | `:5050` | `--wire-bind` | bearer / SCRAM-SHA-256 |
+| RedWire (TLS) | `:5050` | `--wire-tls-bind` + `--wire-tls-cert` / `--wire-tls-key` | bearer / SCRAM-SHA-256 |
 
 `/admin/*` and `/metrics` always live on the HTTP transport. Operators can split them onto dedicated listeners via `RED_ADMIN_BIND` and `RED_METRICS_BIND` (see [scaling.md](../operations/scaling.md)).
 
@@ -60,7 +60,7 @@ the transaction. PostgreSQL commits that DML; RedDB never commits under
 
 ## gRPC
 
-Schema in [`proto/reddb.proto`](../../proto/reddb.proto). Code-gen with `tonic-build` for Rust or your favourite gRPC compiler for Go/Java/Python/etc.
+Schema in [`proto/reddb.proto`](../../../crates/reddb-grpc-proto/proto/reddb.proto). Code-gen with `tonic-build` for Rust or your favourite gRPC compiler for Go/Java/Python/etc.
 
 - Every public RPC accepts a JSON payload via `JsonPayloadRequest` to keep the API forward-compatible without proto bumps for every new field.
 - Bearer token via `Authorization` metadata header.
@@ -90,7 +90,7 @@ openapi-generator-cli generate -i admin.openapi.yaml -g go -o ./reddb-admin-go
 
 ## Native binary wire (RedWire)
 
-Length-framed binary protocol used for the highest-throughput path (point lookups, bulk insert) on port 5050. Frame layout: `[u32 length][u8 kind][u8 flags][u16 stream][u64 corr_id][payload]`. Adds a Hello/Auth handshake (SCRAM-SHA-256, bearer, OAuth-JWT, mTLS), per-frame zstd compression, multiplexing via `correlation_id`, and version negotiation. Documented in [`.red/adr/0001-redwire-tcp-protocol.md`](../../../.red/adr/0001-redwire-tcp-protocol.md).
+Length-framed binary protocol used for the highest-throughput path (point lookups, bulk insert) on port 5050. Frame layout: `[u32 length][u8 kind][u8 flags][u16 stream][u64 corr_id][payload]`. Adds a Hello/Auth handshake (SCRAM-SHA-256, bearer), per-frame zstd compression, multiplexing via `correlation_id`, and version negotiation. Documented in [`.red/adr/0001-redwire-tcp-protocol.md`](../../../.red/adr/0001-redwire-tcp-protocol.md).
 
 Use the binary wire when:
 
@@ -101,7 +101,7 @@ For dashboard / dev workloads pick HTTP or PG wire instead.
 
 ### Reference drivers
 
-See the [Driver Matrix](./drivers.md) for the full per-language hub. RedWire-capable drivers:
+See the [Driver Matrix](./drivers.md) for the full per-language hub and for which drivers are published. RedWire-capable drivers:
 
 | Driver | Status | RedWire | HTTP / HTTPS | PG wire | mTLS | OAuth-JWT | SCRAM |
 |--------|--------|---------|--------------|---------|------|-----------|-------|

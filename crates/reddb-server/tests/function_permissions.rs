@@ -362,6 +362,18 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
         scalar(&runtime, "CA_QUERY('total', 0, 'total')"),
         Value::Float(777001.0)
     );
+    // An application may register its own aggregate at every start. Changing it
+    // is a replacement.
+    let register = |field: &str| {
+        let sql =
+            format!("SELECT CA_REGISTER('own', 'plain', '1s', 'total', 'sum', '{field}') AS v");
+        run(&runtime, "clerk", &sql)
+    };
+    for _ in 0..2 {
+        register("amount").expect("the same aggregate");
+    }
+    let error = register("id").expect_err("another aggregate");
+    assert!(error.contains("permission denied"), "{error}");
     for sql in changes {
         run(&runtime, "owner", sql).expect(sql);
     }

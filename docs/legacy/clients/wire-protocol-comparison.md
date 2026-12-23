@@ -13,7 +13,7 @@ with the two databases everyone benchmarks against.
 | **Multiplexing**       | extended query    | `requestId`    | `correlation_id`   |
 | **Pipelining**         | yes               | yes            | yes                |
 | **Cancellation**       | side-socket       | killOp         | in-band Cancel     |
-| **Auth in handshake**  | SCRAM/MD5/cert    | SASL           | SCRAM/Bearer/mTLS/OAuth |
+| **Auth in handshake**  | SCRAM/MD5/cert    | SASL           | SCRAM/Bearer            |
 | **TLS upgrade**        | StartTLS          | StartTLS       | direct TLS / ALPN  |
 | **Streaming results**  | RowDescription + DataRow* | bulk reply | RowDescription + DataRow* |
 | **Server push**        | LISTEN/NOTIFY     | change streams | Notice frame       |
@@ -49,7 +49,7 @@ S → C  saslFinal
 
 **RedWire SCRAM-SHA-256 handshake:**
 ```
-C → S  Hello { versions: [2], auth_methods: ["scram-sha-256", "bearer", "oauth-jwt", "mtls"] }
+C → S  Hello { versions: [2], auth_methods: ["scram-sha-256", "bearer"] }
 S → C  HelloAck { version: 2, server_caps, advertised_methods }
 C → S  AuthStart { mechanism: "scram-sha-256", client-first }
 S → C  AuthChallenge { server-first }
@@ -57,13 +57,11 @@ C → S  AuthResponse { client-final }
 S → C  AuthOk { session_id, server_caps_final }
 ```
 
-3 round-trips for SCRAM in all three. Bearer/mTLS/JWT skip the
+3 round-trips for SCRAM in all three. Bearer tokens skip the
 challenge-response (1 RTT). RedWire's `Hello` carries the auth
 methods inline so caller doesn't need a probe round-trip like
 Mongo's `hello`. SCRAM primitives live in `src/auth/scram.rs`
-(server) and `crates/reddb-client/src/redwire/scram.rs` (client); the
-JWT validator path is shared with the HTTP and gRPC surfaces
-through `AuthConfig.oauth`.
+(server) and `crates/reddb-client/src/redwire/scram.rs` (client).
 
 ## What RedWire gives us
 
@@ -105,9 +103,6 @@ this protocol directly:
 - CBOR with RedDB tag extensions for `Vector`, `NodeRef`, `EdgeRef`,
   `Decimal`, `Timestamp` — typed scalars don't lose precision through
   JSON.
-- Tier-0 OAuth/JWT support (Postgres has it via the `clientcert`
-  hack; MongoDB has it via `MONGODB-OIDC` since 7.0). RedWire treats
-  it as a first-class auth method.
 
 ## Performance
 

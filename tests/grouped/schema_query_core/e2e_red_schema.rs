@@ -1974,6 +1974,9 @@ fn scrub_background_tick_is_bounded_and_visible_in_red_stats() {
 fn segment_and_index_usage_move_under_load() {
     cleanup_scope();
     let rt = runtime();
+    // The server also removes deleted rows in the background. Without this, it can shrink
+    // the segment arena before this test reads it.
+    exec(&rt, "SET CONFIG runtime.mvcc.autovacuum.enabled = false");
 
     let baseline_segment = pool_metric(&rt, "segment_arena", "used_bytes");
     let baseline_index = pool_metric(&rt, "index_memory", "used_bytes");

@@ -11,6 +11,10 @@ Send logs, events and other JSON rows without writing `INSERT` statements.
 
 If your server has a login, add `-H "Authorization: Bearer $TOKEN"` to every request.
 
+> [!WARNING]
+> In a cluster, create the table first and write only with SQL over `POST /query`.
+> Other writes [can be lost](../reference/limitations.md#known-issues).
+
 ## Rows
 
 ```bash

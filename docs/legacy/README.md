@@ -89,9 +89,9 @@ that data lives.
 |:------|:---------|:--------------|
 | Tables & Rows | Structured records, typed columns | `SELECT * FROM users WHERE active = true` |
 | Documents | Schema-free payloads, nested fields | `SELECT * FROM logs WHERE payload.level = 'error'` |
-| Key-Value | Config, sessions, feature flags | `GET config/max_retries` |
-| Graphs | Relationships, traversals, analytics | `GRAPH SHORTEST_PATH FROM 'A' TO 'Z' IN network` |
-| Vectors | Embeddings, semantic search, RAG | `SEARCH SIMILAR [0.12, 0.91, 0.44] IN embeddings K 5` |
+| Key-Value | Config, sessions, feature flags | `KV GET config.max_retries` |
+| Graphs | Relationships, traversals, analytics | `GRAPH SHORTEST_PATH FROM 'A' TO 'Z'` |
+| Vectors | Embeddings, semantic search, RAG | `SEARCH SIMILAR [0.12, 0.91, 0.44] COLLECTION embeddings LIMIT 5` |
 | Time-Series | Metrics, telemetry, bucketed aggregations | `SELECT avg(value) FROM cpu_metrics GROUP BY time_bucket(5m)` |
 | Queues | Jobs, retries, consumer groups, DLQ | `QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 5` |
 

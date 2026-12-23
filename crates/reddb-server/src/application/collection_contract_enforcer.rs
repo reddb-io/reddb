@@ -342,9 +342,12 @@ mod write_adapter {
 
             let now_ms = current_unix_ms_u64();
             let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
-            if let Some(normalizer) =
+            if let Some(mut normalizer) =
                 InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)?
             {
+                if self.runtime.importing_dump(self.collection) {
+                    normalizer = normalizer.keep_vector_lengths();
+                }
                 for row in rows.iter_mut() {
                     let fields = std::mem::take(&mut row.fields);
                     row.fields = normalizer.normalize(fields)?;

@@ -81,13 +81,12 @@ strings. The parameterized-query design is tracked in
 
 auto conn = reddb::connect("red://localhost:5050");
 
-std::array<reddb::Value, 3> scalar_params = {
+std::array<reddb::Value, 2> scalar_params = {
     reddb::Value::int64(42),
     reddb::Value("acme"),
-    reddb::Value(std::nullopt),
 };
 auto rows = conn->query(
-    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
+    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
     scalar_params);
 
 std::array<float, 3> embedding = {0.1f, 0.2f, 0.3f};
@@ -95,7 +94,7 @@ std::array<reddb::Value, 1> vector_params = {
     reddb::Value::vector(embedding),
 };
 auto hits = conn->query(
-    "SEARCH SIMILAR $1 IN embeddings K 5",
+    "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5",
     vector_params);
 ```
 

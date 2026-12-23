@@ -854,13 +854,21 @@ impl PrimaryQueueStore {
             && super::vcs_queue::runtime(store.as_ref()).is_none()
     }
 
+    // The `ensure_*_seeded` functions read the queue and keep the result. Both
+    // happen under the publication fence. Otherwise a push or an ACK that was
+    // published between the two would be missing from the result, and a FANOUT
+    // group would skip those messages for good (B-515).
     fn ensure_pending_seeded(&self, queue: &str) {
         let hot = self.runtime.queue_hot_index();
         if hot.is_pending_seeded(queue) {
             return;
         }
-        let mut seed = super::queue_hot_index::PendingSeed::default();
         let store = self.store();
+        let _publication = store.vault_publication_lock.lock();
+        if hot.is_pending_seeded(queue) {
+            return;
+        }
+        let mut seed = super::queue_hot_index::PendingSeed::default();
         let use_disk_index =
             store.config().resident_memory_bytes_max.is_some() && store.pager().is_some();
         if use_disk_index {
@@ -976,6 +984,10 @@ impl PrimaryQueueStore {
     fn ensure_ready_seeded(&self, queue: &str) {
         let store = self.store();
         let hot = self.runtime.queue_hot_index();
+        if hot.is_ready_seeded(store.as_ref(), queue) {
+            return;
+        }
+        let _publication = store.vault_publication_lock.lock();
         if hot.is_ready_seeded(store.as_ref(), queue) {
             return;
         }
@@ -1798,6 +1810,10 @@ impl PrimaryQueueStore {
         if volatile.is_seeded(store.as_ref(), queue) {
             return;
         }
+        let _publication = store.vault_publication_lock.lock();
+        if volatile.is_seeded(store.as_ref(), queue) {
+            return;
+        }
         let durable_pending: std::collections::HashSet<MessageId> =
             self.pending_message_ids(queue, None).into_iter().collect();
         let ordered: Vec<(MessageId, u64)> = self
@@ -1822,10 +1838,17 @@ impl PrimaryQueueStore {
         config: &super::impl_queue::QueueRuntimeConfig,
     ) -> Result<Option<Vec<super::queue_lifecycle::DeliveredMessage>>> {
         let store = self.store();
-        let volatile = self.runtime.queue_hot_index().volatile();
+        let hot = self.runtime.queue_hot_index();
+        let volatile = hot.volatile();
         self.ensure_volatile_seeded(queue);
 
         let wall_now_ns = now_unix_ns();
+        // Messages that were being processed when the queue changed from
+        // DURABLE to VOLATILE come back after their deadline (B-517).
+        self.ensure_pending_seeded(queue);
+        if hot.has_expired_deadline(queue, wall_now_ns).unwrap_or(true) {
+            self.reclaim_expired(&self.new_txn(), queue, Instant::now())?;
+        }
         let lock_deadline_ns =
             wall_now_ns.saturating_add(config.lock_deadline_ms.saturating_mul(1_000_000));
         let mut batch = match volatile.claim_batch(
@@ -1978,12 +2001,15 @@ impl PrimaryQueueStore {
 
         let wall_now_ns = now_unix_ns();
         // If pre-existing durable pending rows exist and have expired (e.g.
-        // right after `ALTER QUEUE ... SET LEASE_DURABILITY VOLATILE`), let
-        // the durable path reclaim them once.
-        if hot.has_expired_deadline(queue, wall_now_ns).unwrap_or(true)
-            || hot.has_legacy_pending(queue)
-        {
+        // right after `ALTER QUEUE ... SET LEASE_DURABILITY VOLATILE`),
+        // release them here: the durable path doesn't know which other
+        // messages are leased in memory.
+        if hot.has_legacy_pending(queue) {
             return Ok(None);
+        }
+        if hot.has_expired_deadline(queue, wall_now_ns).unwrap_or(true) {
+            self.reclaim_expired(&self.new_txn(), queue, Instant::now())?;
+            self.ensure_pending_seeded(queue);
         }
 
         let lock_deadline_ns =
@@ -3672,6 +3698,7 @@ impl QueueStore for PrimaryQueueStore {
             }
         };
         let mut deleted_meta = Vec::new();
+        let mut released = Vec::new();
         for (id, row) in rows {
             if row_text(&row, "kind").as_deref() == Some(KIND_PENDING_LC)
                 && row_u64(&row, "lock_deadline_ns").is_some_and(|deadline| deadline <= now_ns)
@@ -3706,12 +3733,28 @@ impl QueueStore for PrimaryQueueStore {
                 }
                 if super::vcs_queue::delete_metadata(self.store().as_ref(), id).is_ok() {
                     deleted_meta.push(id);
+                    released.extend(row_u64(&row, "message_id"));
                 }
             }
         }
         if !deleted_meta.is_empty() {
             let _ = self.emit_meta_delete_ids(&deleted_meta);
-            self.runtime.queue_hot_index().invalidate_pending(queue);
+            let hot = self.runtime.queue_hot_index();
+            hot.reload_pending(queue);
+            // The in-memory list of a WORK queue left these messages out while
+            // they were being processed.
+            let store = self.store();
+            let released: Vec<(u64, MessageId)> = released
+                .into_iter()
+                .filter_map(|id| {
+                    let message = store.try_get(queue, EntityId::new(id), usize::MAX).ok()??;
+                    match message.kind {
+                        EntityKind::QueueMessage { position, .. } => Some((position, id)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            hot.volatile().record_pushed(queue, &released, true, true);
         }
         Ok(())
     }
@@ -6356,6 +6399,129 @@ mod tests {
             g2_rec.result.records[0].get("payload"),
             Some(&Value::text("vf-01"))
         );
+    }
+
+    #[test]
+    fn messages_in_progress_survive_a_change_to_volatile() {
+        for kind in ["WORK", "FANOUT"] {
+            let rt = boot();
+            let read = |consumer: &str| {
+                rt.execute_query(&format!(
+                    "QUEUE READ switched GROUP g CONSUMER {consumer} COUNT 10"
+                ))
+                .expect("read")
+                .result
+                .records
+                .iter()
+                .map(|record| {
+                    let text = |name: &str| match record.get(name) {
+                        Some(Value::Text(text)) => text.to_string(),
+                        other => panic!("unexpected {name}: {other:?}"),
+                    };
+                    (text("payload"), text("message_id"), text("delivery_id"))
+                })
+                .collect::<Vec<_>>()
+            };
+            let ack = |id: &str| {
+                rt.execute_query(&format!("QUEUE ACK switched BATCH GROUP g ('{id}')"))
+                    .is_ok()
+            };
+            rt.execute_query(&format!(
+                "CREATE QUEUE switched {kind} LEASE_DURABILITY DURABLE LOCK_DEADLINE_MS 1500"
+            ))
+            .expect("create");
+            rt.execute_query("QUEUE GROUP CREATE switched g")
+                .expect("group");
+            for payload in ["a", "b", "c", "d"] {
+                push(&rt, "switched", payload);
+            }
+            let held = read("before");
+            assert_eq!(held.len(), 4, "{kind}");
+            rt.execute_query("ALTER QUEUE switched SET LEASE_DURABILITY VOLATILE")
+                .expect("alter");
+
+            // The worker can still finish what it has, with both forms of ACK.
+            rt.execute_query(&format!(
+                "QUEUE ACK switched WITH delivery_id = '{}'",
+                held[0].2
+            ))
+            .expect("ACK by delivery");
+            assert!(ack(&held[1].1), "{kind}: ACK by message");
+            assert!(!ack(&held[1].1), "{kind}: a second ACK is refused");
+            assert!(read("other").is_empty(), "{kind}: c and d are held");
+
+            push(&rt, "switched", "later");
+            let later = read("other");
+            assert_eq!(later.len(), 1, "{kind}");
+
+            std::thread::sleep(Duration::from_millis(1100));
+            rt.execute_query(&format!(
+                "QUEUE EXTEND switched WITH delivery_id = '{}'",
+                later[0].2
+            ))
+            .expect("extend");
+            std::thread::sleep(Duration::from_millis(500));
+            let back = read("after");
+            let mut payloads: Vec<_> = back.iter().map(|m| m.0.as_str()).collect();
+            payloads.sort_unstable();
+            assert_eq!(payloads, ["c", "d"], "{kind}: they come back once");
+            for message in back.iter().chain(&later) {
+                assert!(ack(&message.1), "{kind}: {}", message.0);
+            }
+        }
+    }
+
+    #[test]
+    fn first_read_of_a_queue_waits_for_writes_in_progress() {
+        for (kind, durability) in [
+            ("FANOUT", "VOLATILE"),
+            ("FANOUT", "DURABLE"),
+            ("WORK", "VOLATILE"),
+            ("WORK", "DURABLE"),
+        ] {
+            let rt = boot();
+            rt.execute_query(&format!(
+                "CREATE QUEUE first_read {kind} LEASE_DURABILITY {durability}"
+            ))
+            .expect("create");
+            rt.execute_query("QUEUE GROUP CREATE first_read g")
+                .expect("group");
+            for index in 0..20 {
+                push(&rt, "first_read", &format!("before-{index}"));
+            }
+            // The state right after a start.
+            let hot = rt.queue_hot_index();
+            hot.invalidate_queue("first_read");
+            let store = rt.db().store();
+            let publication = store.vault_publication_lock.lock();
+            let reader = {
+                let rt = rt.clone();
+                std::thread::spawn(move || {
+                    rt.execute_query("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
+                        .expect("read")
+                        .result
+                        .records
+                        .len()
+                })
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !hot.is_pending_seeded("first_read")
+                    && !hot.is_ready_seeded(store.as_ref(), "first_read")
+                    && !hot.volatile().is_seeded(store.as_ref(), "first_read"),
+                "{kind} {durability}: the lists were loaded during a write"
+            );
+            push(&rt, "first_read", "during");
+            drop(publication);
+            let mut seen = reader.join().expect("reader");
+            seen += rt
+                .execute_query("QUEUE READ first_read GROUP g CONSUMER c COUNT 50")
+                .expect("read the rest")
+                .result
+                .records
+                .len();
+            assert_eq!(seen, 21, "{kind} {durability}");
+        }
     }
 
     #[test]

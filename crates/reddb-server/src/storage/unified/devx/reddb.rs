@@ -407,6 +407,7 @@ mod impl_core_b;
 mod impl_ec;
 mod impl_metadata;
 mod impl_registry;
+mod registrations;
 
 impl Default for RedDB {
     fn default() -> Self {

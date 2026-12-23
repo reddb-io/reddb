@@ -55,15 +55,15 @@ parameterized-query design is tracked in
 
 ```zig
 const rows = try conn.query(
-    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
-    .{ @as(i64, 42), "acme", null },
+    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
+    .{ @as(i64, 42), "acme" },
 );
 defer a.free(rows);
 
 const embedding = [_]f32{ 0.1, 0.2, 0.3 };
 const vector_params = [_]reddb.redwire.Value{.{ .vector = &embedding }};
 const hits = try conn.query(
-    "SEARCH SIMILAR $1 IN embeddings K 5",
+    "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5",
     &vector_params,
 );
 defer a.free(hits);
