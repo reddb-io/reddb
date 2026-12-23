@@ -115,11 +115,11 @@ sudo red service install \
 ## Health Monitoring
 
 ```bash
-# Liveness
-curl http://localhost:5000/health
+# Does the process answer? Use this to decide about a restart
+curl http://localhost:5000/health/live
 
-# Readiness
-curl http://localhost:5000/ready
+# Can it take requests?
+curl http://localhost:5000/health/ready
 
 # Statistics
 curl http://localhost:5000/stats
