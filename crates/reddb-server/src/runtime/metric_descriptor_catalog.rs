@@ -3,10 +3,10 @@
 //! Analytics v0 starts with descriptor state only: CREATE METRIC stores a
 //! catalog record and `red.analytics.metrics` projects it back for reads.
 
+use super::definition_list;
 use crate::api::{RedDBError, RedDBResult};
-use crate::storage::unified::{EntityData, UnifiedStore};
-use crate::utils::json::{parse_json, JsonValue};
-use reddb_types::Value;
+use crate::storage::unified::UnifiedStore;
+use crate::utils::json::JsonValue;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -111,7 +111,7 @@ pub fn create(
     validate_role(role)?;
     validate_derived(&derived)?;
 
-    let mut entries = load(store);
+    let mut entries = load(store)?;
     if entries.iter().any(|entry| entry.path == path) {
         return Err(RedDBError::Query(format!(
             "metric descriptor '{path}' already exists"
@@ -129,12 +129,12 @@ pub fn create(
         time_field: derived.time_field,
     };
     entries.push(descriptor.clone());
-    save(store, &entries);
+    save(store, &entries)?;
     Ok(descriptor)
 }
 
 pub fn list(store: &UnifiedStore) -> Vec<MetricDescriptor> {
-    load(store)
+    load(store).unwrap_or_default()
 }
 
 /// Update mutable fields of an existing metric descriptor.
@@ -170,7 +170,7 @@ pub fn update(
         )));
     }
 
-    let mut entries = load(store);
+    let mut entries = load(store)?;
     let idx = entries
         .iter()
         .position(|entry| entry.path == path)
@@ -182,7 +182,7 @@ pub fn update(
     }
 
     let updated = entries[idx].clone();
-    save(store, &entries);
+    save(store, &entries)?;
     Ok(updated)
 }
 
@@ -260,42 +260,10 @@ fn validate_identifier(value: &str, label: &str) -> RedDBResult<()> {
     Ok(())
 }
 
-fn read_latest_registry_json(store: &UnifiedStore) -> Option<String> {
-    let manager = store.get_collection("red.config")?;
-    let mut all = manager.query_all(|_| true);
-    all.sort_by_key(|entity| std::cmp::Reverse(entity.id.raw()));
-    for entity in all {
-        let EntityData::Row(row) = &entity.data else {
-            continue;
-        };
-        let Some(named) = &row.named else { continue };
-        let matches = matches!(
-            named.get("key"),
-            Some(Value::Text(value)) if value.as_ref() == REGISTRY_KEY
-        );
-        if matches {
-            if let Some(Value::Text(value)) = named.get("value") {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn load(store: &UnifiedStore) -> Vec<MetricDescriptor> {
-    let raw = match read_latest_registry_json(store) {
-        Some(raw) => raw,
-        None => return Vec::new(),
-    };
-    let Ok(parsed) = parse_json(&raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = parsed.as_array() else {
-        return Vec::new();
-    };
-
+fn load(store: &UnifiedStore) -> RedDBResult<Vec<MetricDescriptor>> {
+    let arr = definition_list::read(store, REGISTRY_KEY)?;
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    for item in &arr {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -335,15 +303,15 @@ fn load(store: &UnifiedStore) -> Vec<MetricDescriptor> {
             time_field,
         });
     }
-    out
+    Ok(out)
 }
 
-fn save(store: &UnifiedStore, entries: &[MetricDescriptor]) {
-    let arr = crate::serde_json::Value::Array(entries.iter().map(entry_to_json).collect());
-    store.set_config_tree(
+fn save(store: &UnifiedStore, entries: &[MetricDescriptor]) -> RedDBResult<()> {
+    definition_list::write(
+        store,
         REGISTRY_KEY,
-        &crate::serde_json::Value::String(arr.to_string()),
-    );
+        entries.iter().map(entry_to_json).collect(),
+    )
 }
 
 fn entry_to_json(entry: &MetricDescriptor) -> crate::serde_json::Value {

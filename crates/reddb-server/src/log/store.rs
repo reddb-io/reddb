@@ -1,6 +1,7 @@
 //! Append-only log collection backed by UnifiedStore.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use super::id::{LogId, LogIdGenerator};
@@ -48,38 +49,6 @@ impl LogCollectionConfig {
 pub struct LogEntry {
     pub id: LogId,
     pub fields: HashMap<String, Value>,
-}
-
-/// Keep the top `k` items under `cmp` without a full sort when it pays off.
-/// Output is **bit-identical** to `items.sort_by(cmp); items.truncate(k)` for
-/// any input: the small-`n` branch is exactly that stable sort, and the
-/// quickselect branch appends the original index as the final tie-break so the
-/// unstable partition/sort reproduces the stable sort's first `k` elements,
-/// preserving `cmp`'s own tie-breaks. Mirrors
-/// `join_filter::ordering::top_k_records_by_order_by_with_db`.
-fn partial_top_k<T: Clone>(
-    items: &mut Vec<T>,
-    k: usize,
-    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-) {
-    let n = items.len();
-    if k == 0 {
-        items.clear();
-        return;
-    }
-    if n <= k.saturating_mul(2) {
-        items.sort_by(|a, b| cmp(a, b));
-        items.truncate(k);
-        return;
-    }
-    let mut idxs: Vec<usize> = (0..n).collect();
-    idxs.select_nth_unstable_by(k - 1, |&a, &b| {
-        cmp(&items[a], &items[b]).then_with(|| a.cmp(&b))
-    });
-    idxs.truncate(k);
-    idxs.sort_by(|&a, &b| cmp(&items[a], &items[b]).then_with(|| a.cmp(&b)));
-    let orig = std::mem::take(items);
-    *items = idxs.into_iter().map(|i| orig[i].clone()).collect();
 }
 
 /// Append-only log collection.
@@ -201,119 +170,93 @@ impl LogCollection {
 
     /// Query recent entries (newest first).
     pub fn recent(&self, limit: usize) -> Vec<LogEntry> {
-        self.flush_buffer();
-
-        let manager = match self.store.get_collection(&self.config.name) {
-            Some(m) => m,
-            None => return Vec::new(),
-        };
-
-        // Phase 1: collect top-k log IDs + entity IDs using a bounded min-heap.
-        // Only stores (log_id, entity_id) — no field cloning until phase 2.
-        use std::cmp::Reverse;
-        use std::collections::BinaryHeap;
-
-        // `limit` comes from the request, so it must not size an allocation:
-        // the heap grows to at most the number of matching entries.
-        if limit == 0 {
-            return Vec::new();
-        }
-        let mut heap: BinaryHeap<Reverse<(u64, crate::storage::unified::entity::EntityId)>> =
-            BinaryHeap::new();
-
-        manager.for_each_entity(|entity| {
-            if !entity_visible_under_current_snapshot(entity) {
-                return true;
-            }
-            if let Some(row) = entity.data.as_row() {
-                let id_val = row
-                    .get_field("id")
-                    .and_then(|v| match v {
-                        Value::UnsignedInteger(n) => Some(*n),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-
-                if heap.len() < limit {
-                    heap.push(Reverse((id_val, entity.id)));
-                } else if let Some(&Reverse((min_id, _))) = heap.peek() {
-                    if id_val > min_id {
-                        heap.pop();
-                        heap.push(Reverse((id_val, entity.id)));
-                    }
-                }
-            }
-            true
-        });
-
-        // Phase 2: fetch full entities only for top-k (avoids cloning all fields)
-        let mut top_ids: Vec<(u64, crate::storage::unified::entity::EntityId)> = heap
-            .into_vec()
-            .into_iter()
-            .map(|Reverse(pair)| pair)
-            .collect();
-        top_ids.sort_by_key(|b| std::cmp::Reverse(b.0)); // newest first
-
-        top_ids
-            .into_iter()
-            .filter_map(|(log_id, entity_id)| {
-                let entity = manager.get(entity_id)?;
-                let row = entity.data.as_row()?;
-                let mut fields = HashMap::new();
-                for (key, value) in row.iter_fields() {
-                    if key != "id" {
-                        fields.insert(key.to_string(), value.clone());
-                    }
-                }
-                Some(LogEntry {
-                    id: LogId(log_id),
-                    fields,
-                })
-            })
-            .collect()
+        self.or_empty(self.try_recent(limit))
     }
 
-    /// Query entries within a time range (by ID boundaries).
+    /// Query entries within a time range (by ID boundaries), oldest first.
     pub fn range(&self, from_id: LogId, to_id: LogId, limit: usize) -> Vec<LogEntry> {
-        self.flush_buffer();
+        self.or_empty(self.try_range(from_id, to_id, limit))
+    }
 
+    fn or_empty(&self, entries: Result<Vec<LogEntry>, StoreError>) -> Vec<LogEntry> {
+        entries.unwrap_or_else(|error| {
+            tracing::error!(%error, collection = self.config.name, "log query failed");
+            Vec::new()
+        })
+    }
+
+    /// Like [`Self::recent`], with the error when the log can't be read.
+    pub(crate) fn try_recent(&self, limit: usize) -> Result<Vec<LogEntry>, StoreError> {
+        let mut entries = self.select(0..=u64::MAX, limit, true)?;
+        entries.reverse();
+        Ok(entries)
+    }
+
+    /// Like [`Self::range`], with the error when the log can't be read.
+    pub(crate) fn try_range(
+        &self,
+        from_id: LogId,
+        to_id: LogId,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, StoreError> {
+        self.select(from_id.raw()..=to_id.raw(), limit, false)
+    }
+
+    /// The `limit` newest or oldest visible entries of an ID range, oldest
+    /// first. Reads one row at a time, from disk and memory, and keeps only
+    /// the entries of the answer.
+    fn select(
+        &self,
+        range: RangeInclusive<u64>,
+        limit: usize,
+        newest: bool,
+    ) -> Result<Vec<LogEntry>, StoreError> {
+        self.flush_buffer();
         let manager = match self.store.get_collection(&self.config.name) {
-            Some(m) => m,
-            None => return Vec::new(),
+            Some(manager) if limit > 0 => manager,
+            _ => return Ok(Vec::new()),
         };
 
-        let mut entries = Vec::new();
-        manager.for_each_entity(|entity| {
-            if !entity_visible_under_current_snapshot(entity) {
+        // `limit` comes from the request, so it must not size an allocation.
+        let mut kept: BTreeMap<(u64, u64), LogEntry> = BTreeMap::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let Some(row) = entity.data.as_row() else {
+                return true;
+            };
+            let log_id = match row.get_field("id") {
+                Some(Value::UnsignedInteger(id)) => *id,
+                _ => 0,
+            };
+            let key = (log_id, entity.id.raw());
+            let full = kept.len() >= limit;
+            let improves = !full
+                || if newest {
+                    kept.first_key_value()
+                        .is_some_and(|(worst, _)| key > *worst)
+                } else {
+                    kept.last_key_value().is_some_and(|(worst, _)| key < *worst)
+                };
+            if !improves
+                || !range.contains(&log_id)
+                || !entity_visible_under_current_snapshot(entity)
+            {
                 return true;
             }
-            if let Some(row) = entity.data.as_row() {
-                let id_val = row
-                    .get_field("id")
-                    .and_then(|v| match v {
-                        Value::UnsignedInteger(n) => Some(*n),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-
-                if id_val >= from_id.raw() && id_val <= to_id.raw() {
-                    let mut fields = HashMap::new();
-                    for (key, value) in row.iter_fields() {
-                        if key != "id" {
-                            fields.insert(key.to_string(), value.clone());
-                        }
-                    }
-                    entries.push(LogEntry {
-                        id: LogId(id_val),
-                        fields,
-                    });
-                }
+            if full && newest {
+                kept.pop_first();
+            } else if full {
+                kept.pop_last();
             }
+            let fields = row
+                .iter_fields()
+                .filter(|(name, _)| *name != "id")
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect();
+            let id = LogId(log_id);
+            kept.insert(key, LogEntry { id, fields });
             true
-        });
-
-        partial_top_k(&mut entries, limit, |a, b| a.id.cmp(&b.id));
-        entries
+        })?;
+        Ok(kept.into_values().collect())
     }
 
     /// Apply retention policy: delete entries older than the threshold.

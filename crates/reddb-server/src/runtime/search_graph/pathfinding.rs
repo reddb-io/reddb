@@ -82,6 +82,7 @@ impl RedDBRuntime {
         let store = self.db().store();
         let mut collections = store.list_collections();
         self.retain_graph_readable(&mut collections);
+        let _row_policies = self.prepare_read_policies(None)?;
         let mut memory = GraphMemory::new(self);
         let Some(coverage) = indexed_coverage(&store, &collections, &memory)? else {
             return Ok(None);
@@ -291,7 +292,7 @@ impl PathAccess {
                         self.role.as_ref().map(|role| role.as_str()),
                         &mut self.node_policies,
                         &entity,
-                    ) {
+                    )? {
                         memory.admit(2 * (20 + data.label.len() + data.node_type.len()))?;
                         node = Some(RuntimeGraphNode {
                             id: id.raw().to_string(),
@@ -345,7 +346,7 @@ impl PathAccess {
                         self.role.as_ref().map(|role| role.as_str()),
                         &mut self.edge_policies,
                         &entity,
-                    )
+                    )?
                 {
                     continue;
                 }

@@ -1,6 +1,7 @@
 //! Bind a HAVING EXISTS to one outer group and an ordinary inner SELECT.
 
 use super::authz::policy_columns::collect_expr_columns;
+use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::join_filter::evaluate_runtime_filter_result_with_db;
 use super::query_exec::{
     execute_runtime_table_query_with_exists, table_query_is_implicit_scalar_select, RowBufferArena,
@@ -28,7 +29,7 @@ fn query_error(message: impl Into<String>) -> RedDBError {
     RedDBError::Query(message.into())
 }
 
-fn visit_exists(expr: Option<&Expr>, mut visit: impl FnMut(&QueryExpr)) {
+pub(super) fn visit_exists(expr: Option<&Expr>, mut visit: impl FnMut(&QueryExpr)) {
     if let Some(having) = expr {
         visit_expr(having, &mut |expr| {
             if let Expr::FunctionCall { name, args, .. } = expr {
@@ -428,6 +429,8 @@ impl DeletePredicate<'_> {
 
 pub(super) struct RowExists<'a> {
     rows: HashMap<String, Vec<UnifiedRecord>>,
+    /// The columns of the outer row that a subquery reads.
+    pub(super) outer_columns: BTreeSet<String>,
     memory: super::memory_admission::MutationMemoryReservations<'a>,
     runtime: &'a RedDBRuntime,
 }
@@ -442,21 +445,16 @@ impl<'a> RowExists<'a> {
         scope: &dyn ReadFrame,
     ) -> RedDBResult<Option<Self>> {
         use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
-        let mut found = false;
-        if let Some(expr) = original {
-            visit_expr(expr, &mut |part| {
-                if matches!(part, Expr::Subquery { .. }) {
-                    found = true;
-                }
-            });
-        }
-        if !found {
+        if !original.is_some_and(super::where_subquery::contains_subquery) {
             return Ok(None);
         }
         // Resolve ordinary IN/scalar SELECTs once in the statement snapshot.
         // EXISTS retains its inner scope for correlation against each target.
-        let mut predicate =
-            runtime.resolve_expr_subqueries(filter_to_expr(filter), &[table.to_owned()], scope)?;
+        let mut predicate = runtime.resolve_where_subqueries(
+            filter_to_expr(filter),
+            &OuterScope::of([&written_table(table, alias)]),
+            scope,
+        )?;
         let mut has_exists = false;
         visit_expr(&predicate, &mut |expr| {
             if matches!(expr, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR) {
@@ -474,9 +472,9 @@ impl<'a> RowExists<'a> {
             alias: None,
         }];
         let outer = Relation::new(runtime, &outer_query);
-        let mut outer_columns = BTreeSet::new();
         let mut plan = Self {
             rows: HashMap::new(),
+            outer_columns: BTreeSet::new(),
             memory: super::memory_admission::MutationMemoryReservations::new(runtime),
             runtime,
         };
@@ -495,7 +493,7 @@ impl<'a> RowExists<'a> {
             };
             let bindings = runtime.bind_exists(inner, &outer, None, scope)?;
             for binding in &bindings {
-                collect_expr_columns(binding, table, alias, &mut outer_columns);
+                collect_expr_columns(binding, table, alias, &mut plan.outer_columns);
             }
             if inner.limit != Some(0) && !plan.rows.contains_key(&inner.table) {
                 // Materialize the statement snapshot before acquiring target row locks.
@@ -529,11 +527,11 @@ impl<'a> RowExists<'a> {
             args.extend(bindings);
             Ok(true)
         })?;
-        if !outer_columns.is_empty() {
+        if !plan.outer_columns.is_empty() {
             runtime.check_table_column_projection_authz_with_columns(
                 &outer_query,
                 scope,
-                outer_columns,
+                plan.outer_columns.clone(),
             )?;
         }
         *filter = expr_to_filter(&predicate);

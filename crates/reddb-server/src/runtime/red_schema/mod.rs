@@ -896,6 +896,36 @@ pub(super) fn catalog_collection_visible(
         .is_ok()
 }
 
+/// The rows of `red.collections`, `red.columns` and `red.indices` about what
+/// the caller may read. Unlike the views, these ask for no right on the view
+/// and for no tenant: drivers read the PostgreSQL catalog for every user.
+impl RedDBRuntime {
+    pub(crate) fn collections_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
+        catalog_views::collections_snapshot(
+            self,
+            super::execution_context::current_tenant().as_deref(),
+            None,
+            &TableQuery::new(COLLECTIONS_INTERNAL),
+        )
+    }
+
+    pub(crate) fn columns_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
+        // The columns of a document collection are read from its rows.
+        let (snapshot, _retention) = self.native_read_snapshot()?;
+        let _snapshot = super::execution_context::CurrentSnapshotGuard::install(snapshot);
+        catalog_views::columns_snapshot(self, &self.ai_scope(), None)
+    }
+
+    pub(crate) fn indexes_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
+        let visible = (!self.caller_is_platform_admin()).then(|| {
+            let mut names = self.db().store().list_collections();
+            self.retain_listable(&mut names, |name| Some(name.as_str()));
+            names.into_iter().collect::<HashSet<_>>()
+        });
+        catalog_views::indices_snapshot(self, visible.as_ref())
+    }
+}
+
 pub(super) fn red_query(
     runtime: &RedDBRuntime,
     virtual_name: &str,
@@ -925,6 +955,21 @@ pub(super) fn red_query(
         frame.visible_collections()
     };
     let db = runtime.db();
+    // An administrator of a tenant has no visible set, and still does not see
+    // the materialized views of the others.
+    let without_refused = if caller_is_admin && runtime.authentication_enabled().is_some() {
+        let refused = super::authz::privilege::refused_views(db.store().as_ref(), None)?;
+        (!refused.is_empty()).then(|| {
+            let mut names: HashSet<String> = db.store().list_collections().into_iter().collect();
+            for (name, _) in &refused {
+                names.remove(name);
+            }
+            names
+        })
+    } else {
+        None
+    };
+    let visible_collections = visible_collections.or(without_refused.as_ref());
     let mut _event_snapshot = None;
     let control_events = matches!(virtual_kind, VirtualTableKind::ControlEvents);
     let mut records = match virtual_kind {
@@ -948,13 +993,30 @@ pub(super) fn red_query(
             governance_views::policies_snapshot(runtime, tenant, visible_collections)
         }
         VirtualTableKind::Stats => {
-            catalog_views::stats_snapshot(runtime, visible_collections, query)?
+            let mut rows = catalog_views::stats_snapshot(runtime, visible_collections, query)?;
+            // These are values of stored rows, of every tenant and before
+            // masks and row policies.
+            if !super::authz::privilege::caller_is_platform_admin() {
+                rows.retain(|row| {
+                    !matches!(row.get("metric"), Some(Value::Text(metric)) if metric.as_ref() == "most_common_values")
+                });
+            }
+            rows
         }
         VirtualTableKind::Subscriptions => {
             ops_views::subscriptions_snapshot(runtime, visible_collections)?
         }
         VirtualTableKind::Retention => ops_views::retention_snapshot(runtime, visible_collections)?,
-        VirtualTableKind::MaterializedViews => ops_views::materialized_views_snapshot(runtime),
+        VirtualTableKind::MaterializedViews => {
+            let mut views = ops_views::materialized_views_snapshot(runtime);
+            if !caller_is_admin || tenant.is_some() {
+                views.retain(|view| match view.get("name") {
+                    Some(Value::Text(name)) => catalog_collection_visible(runtime, tenant, name),
+                    _ => false,
+                });
+            }
+            views
+        }
         VirtualTableKind::QueuePending => {
             ops_views::queue_pending_snapshot(runtime, visible_collections)?
         }

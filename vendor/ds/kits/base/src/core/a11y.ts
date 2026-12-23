@@ -1,12 +1,6 @@
-/** Development detection works in Vite and native React build pipelines. */
-function a11yDevelopment(): boolean {
-  return (import.meta as { env?: { DEV?: boolean } }).env?.DEV ??
-    (globalThis as { process?: { env?: { NODE_ENV?: string } } }).process?.env?.NODE_ENV === "development";
-}
+import { inDevelopment as a11yDevelopment, warnDevelopment } from "./development";
 
 // Framework-independent accessible-name diagnostics. Never changes DOM semantics.
-
-const warned = new Set<string>();
 
 /**
  * Warn, once per session and only in development, that `component` broke an
@@ -14,11 +8,7 @@ const warned = new Set<string>();
  * supply it. The sibling of `warnDeprecated`, for the same audience.
  */
 export function warnA11y(component: string, problem: string, fix: string): void {
-  if (!a11yDevelopment()) return;
-  const key = `${component}\u0000${problem}`;
-  if (warned.has(key)) return;
-  warned.add(key);
-  console.warn(`[reddb ${component}] ${problem}. ${fix}`);
+  warnDevelopment(component, problem, fix);
 }
 
 function nonEmpty(value: string | null | undefined): boolean {

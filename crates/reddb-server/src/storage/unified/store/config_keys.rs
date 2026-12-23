@@ -5,6 +5,38 @@ thread_local! {
     static ALLOW_LEGACY_CONFIG_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Where versions before v1.48.5 kept the rows of `red.config`.
+const OLD_CONFIG: &str = "red_config";
+
+/// Settings that describe the old server and not a wish of its user. The new
+/// start writes its own.
+///
+/// "Bootstrap is complete" goes along only if the file holds a vault. Without
+/// one that version lost its users at every stop, and the marker would refuse
+/// the first start that requires a login. With one, the marker keeps a start
+/// that can't read the vault from offering to create a first administrator.
+fn describes_old_server(key: &str, has_vault: bool) -> bool {
+    match key {
+        "system.arch"
+        | "system.available_memory_bytes"
+        | "system.cpu_cores"
+        | "system.hostname"
+        | "system.os"
+        | "system.pid"
+        | "system.started_at"
+        | "system.total_memory_bytes" => true,
+        "system.bootstrap.completed"
+        | "system.bootstrap.preset"
+        | "system.bootstrap.first_admin_id" => !has_vault,
+        _ => key.starts_with("storage.deploy."),
+    }
+}
+
+/// Settings that decide who sees which rows of a table.
+fn is_access_rule(key: &str) -> bool {
+    key.starts_with("tenant_tables.") || key.starts_with("rls.")
+}
+
 fn canonical_key(legacy: &str) -> Option<&str> {
     legacy
         .strip_prefix("red.config.")
@@ -69,14 +101,130 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// The settings are still where a version before v1.48.5 left them. With a
+    /// vault, such a store also holds an empty `red.config`.
+    pub(crate) fn old_config_to_move(&self) -> bool {
+        let has_rows = |name| {
+            self.get_collection(name)
+                .is_some_and(|rows| rows.count() > 0)
+        };
+        has_rows(OLD_CONFIG) && !has_rows("red.config")
+    }
+
+    fn holds_vault(&self) -> bool {
+        self.pager()
+            .is_some_and(|pager| crate::auth::vault::Vault::has_saved_state(pager))
+    }
+
+    /// The newest row of every setting in one collection, under its canonical name.
+    fn newest_settings(
+        &self,
+        collection: &str,
+    ) -> Result<BTreeMap<String, (EntityId, Option<Value>)>, StoreError> {
+        let mut found = BTreeMap::<String, (EntityId, Option<Value>)>::new();
+        let Some(manager) = self.get_collection(collection) else {
+            return Ok(found);
+        };
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let row = entity.data.as_row();
+            if let Some(Value::Text(key)) = row.and_then(|row| row.get_field("key")) {
+                let key = canonical_key(key).unwrap_or(key).to_string();
+                if found
+                    .get(&key)
+                    .is_none_or(|(id, _)| id.raw() < entity.id.raw())
+                {
+                    let value = row.and_then(|row| row.get_field("value")).cloned();
+                    found.insert(key, (entity.id, value));
+                }
+            }
+            true
+        })?;
+        Ok(found)
+    }
+
+    /// Names of tenancy and row security settings that `red.config` lacks
+    /// although it holds other rows. One that it holds stays as it is, also if
+    /// it says "off": an administrator may have decided that on a newer version.
+    pub(crate) fn access_rules_to_move(&self) -> Result<Vec<String>, StoreError> {
+        let mut names: Vec<String> = self
+            .newest_settings(OLD_CONFIG)?
+            .into_keys()
+            .filter(|key| is_access_rule(key))
+            .collect();
+        if !names.is_empty() {
+            let current = self.newest_settings("red.config")?;
+            names.retain(|key| !current.contains_key(key));
+        }
+        Ok(names)
+    }
+
+    /// Names of settings in `red_config` that `red.config` lacks or holds with
+    /// another value, tenancy and row security first.
+    pub(crate) fn unread_old_settings(&self) -> Result<Vec<String>, StoreError> {
+        let old = self.newest_settings(OLD_CONFIG)?;
+        if old.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current = self.newest_settings("red.config")?;
+        let mut names: Vec<String> = old
+            .into_iter()
+            .filter(|(key, _)| !describes_old_server(key, false))
+            .filter(|(key, (_, value))| current.get(key).map(|(_, now)| now) != Some(value))
+            .map(|(key, _)| key)
+            .collect();
+        names.sort_by_key(|key| !is_access_rule(key));
+        Ok(names)
+    }
+
     /// Move legacy `red.*` histories to their canonical names before runtime config is read.
+    /// Settings that are still in `red_config` move to `red.config` in the same batch. If
+    /// `red.config` holds rows too, only the tenancy and row security settings it lacks move, in
+    /// a second batch: a stop between the two leaves them for the next start.
     ///
     /// This is a boot-only migration. Any canonical history wins over every legacy spelling.
     /// When legacy spellings collide, the spelling with the newest physical row wins and its
     /// complete history is cloned. Every insert and legacy-row deletion is published in one store
     /// batch so a failed WAL publication restores the pre-migration state.
     pub(crate) fn normalize_red_config_keys(&self) -> Result<usize, StoreError> {
-        let Some(manager) = self.get_collection("red.config") else {
+        let (mut renamed, mut rules) = (0, None);
+        if !self.old_config_to_move() {
+            renamed = self.rename_config_keys("red.config", None)?;
+            let names = self.access_rules_to_move()?;
+            if names.is_empty() {
+                return Ok(renamed);
+            }
+            rules = Some(names);
+        }
+        // The rows are already stored. One with a secret that is not encrypted
+        // must not keep `red repair-secrets` from opening the database.
+        let moved = super::secret_guard::with_plaintext_allowed(|| {
+            self.rename_config_keys(OLD_CONFIG, rules.as_deref())
+        })
+        .map_err(|error| {
+            StoreError::Internal(format!(
+                "the settings from a version before v1.48.5 could not be moved, so this \
+                 database was not opened: {error}"
+            ))
+        })?;
+        if let Some(names) = rules {
+            eprintln!(
+                "moved {moved} tenancy and row security settings from a version before v1.48.5 \
+                 to their new place, so they are in force again: {}",
+                names.join(", ")
+            );
+        } else if moved > 0 {
+            eprintln!("moved {moved} settings from a version before v1.48.5 to their new place");
+        }
+        Ok(renamed + moved)
+    }
+
+    /// With `only`, every row of another name stays where it is.
+    fn rename_config_keys(
+        &self,
+        collection: &str,
+        only: Option<&[String]>,
+    ) -> Result<usize, StoreError> {
+        let Some(manager) = self.get_collection(collection) else {
             return Ok(0);
         };
 
@@ -98,8 +246,16 @@ impl UnifiedStore {
             let Some(Value::Text(key)) = row.get_field("key") else {
                 return true;
             };
-            if let Some(canonical) = canonical_key(key) {
-                deletes.push(("red.config".to_string(), entity.id));
+            let name = canonical_key(key).unwrap_or(key);
+            if only.is_some_and(|only| !only.iter().any(|wanted| wanted == name)) {
+                return true;
+            }
+            let moved_as_is = collection == OLD_CONFIG && !key.starts_with("red.");
+            if moved_as_is {
+                canonical_keys.insert(key.to_string());
+            }
+            if let Some(canonical) = canonical_key(key).or(moved_as_is.then_some(&**key)) {
+                deletes.push((collection.to_string(), entity.id));
                 let source = legacy
                     .entry(key.to_string())
                     .or_insert_with(|| LegacySource {
@@ -132,10 +288,16 @@ impl UnifiedStore {
             return Ok(0);
         }
 
-        let migrated = legacy.len();
+        let mut migrated = legacy.len();
+        let has_vault = self.holds_vault();
         let mut winners = BTreeMap::<String, LegacySource>::new();
         for source in legacy.into_values() {
-            if canonical_keys.contains(&source.canonical_key) {
+            if source.source_key != source.canonical_key
+                && canonical_keys.contains(&source.canonical_key)
+            {
+                continue;
+            }
+            if collection == OLD_CONFIG && describes_old_server(&source.canonical_key, has_vault) {
                 continue;
             }
             let replace = winners.get(&source.canonical_key).is_none_or(|winner| {
@@ -148,6 +310,9 @@ impl UnifiedStore {
             }
         }
 
+        if collection == OLD_CONFIG {
+            migrated = winners.len();
+        }
         let mut inserts = Vec::new();
         for (canonical, mut source) in winners {
             source.rows.sort_by_key(|(entity, _)| entity.id.raw());
@@ -171,6 +336,9 @@ impl UnifiedStore {
                     }
                 }
                 debug_assert!(replaced, "classified config row retains its key field");
+                if let EntityKind::TableRow { table, .. } = &mut entity.kind {
+                    *table = Arc::from("red.config");
+                }
                 entity.id = EntityId::new(0);
                 inserts.push(("red.config".to_string(), entity, metadata));
             }
@@ -802,6 +970,413 @@ pub(crate) mod tests {
             "validation must happen before the old version is retired"
         );
         assert_eq!(stored_config_keys(&store), vec!["auth.enabled".to_string()]);
+    }
+
+    /// The settings of a store from before v1.48.5: names with and without
+    /// `red.`, one name in both spellings, an older value, and tenancy markers.
+    fn insert_old_config(store: &UnifiedStore) {
+        for (key, value) in [
+            ("my.setting", Value::text("first")),
+            ("my.setting", Value::text("second")),
+            ("red.backup.enabled", Value::Boolean(true)),
+            ("cdc.enabled", Value::Boolean(false)),
+            ("red.cdc.enabled", Value::Boolean(true)),
+            ("tenant_tables.ten.column", Value::text("tenant_id")),
+            ("tenant_tables.made.column", Value::Null),
+            ("rls.enabled.ten", Value::Boolean(true)),
+            ("red.system.pid", Value::Integer(7)),
+            ("storage.deploy.profile", Value::text("embedded")),
+            ("system.bootstrap.completed", Value::Boolean(true)),
+            ("my.secret", Value::Secret(b"@@plain@@old".to_vec())),
+        ] {
+            insert_old_setting(store, key, value);
+        }
+    }
+
+    fn insert_old_setting(store: &UnifiedStore, key: &str, value: Value) {
+        let mut row = config_entity(key, value);
+        if let EntityKind::TableRow { table, .. } = &mut row.kind {
+            *table = Arc::from(OLD_CONFIG);
+        }
+        crate::storage::unified::store::secret_guard::with_plaintext_allowed(|| {
+            store.insert_auto(OLD_CONFIG, row).expect("old setting")
+        });
+    }
+
+    /// Rows in `red.config` beside those of `insert_old_config`. A user of the
+    /// old version can store one there by accident, and a newer version that
+    /// opened the store once left its own.
+    fn insert_newer_config(store: &UnifiedStore) {
+        for (key, value) in [
+            ("my.setting", Value::text("second")),
+            ("red.backup.enabled", Value::Boolean(false)),
+            ("rls.enabled.ten", Value::Null),
+        ] {
+            insert_persisted_legacy_config(store, key, value);
+        }
+    }
+
+    /// Only the tenancy that `red.config` did not know has moved.
+    fn assert_access_rules_moved_once(store: &UnifiedStore) {
+        assert_eq!(
+            stored_config_keys(store),
+            [
+                "backup.enabled",
+                "my.setting",
+                "rls.enabled.ten",
+                "tenant_tables.made.column",
+                "tenant_tables.ten.column",
+            ]
+        );
+        for (key, value) in [
+            ("backup.enabled", Value::Boolean(false)),
+            ("my.setting", Value::text("second")),
+            ("rls.enabled.ten", Value::Null),
+            ("tenant_tables.made.column", Value::Null),
+            ("tenant_tables.ten.column", Value::text("tenant_id")),
+        ] {
+            assert_eq!(store.get_config(key), Some(value), "{key}");
+        }
+        let old = store.get_collection(OLD_CONFIG).expect("old").count();
+        assert_eq!(old, 10, "every other old row stays");
+        assert!(store.access_rules_to_move().unwrap().is_empty());
+    }
+
+    fn assert_old_config_moved_once(store: &UnifiedStore) {
+        assert_eq!(
+            stored_config_keys(store),
+            [
+                "backup.enabled",
+                "cdc.enabled",
+                "my.secret",
+                "my.setting",
+                "my.setting",
+                "rls.enabled.ten",
+                "tenant_tables.made.column",
+                "tenant_tables.ten.column",
+            ]
+        );
+        for (key, value) in [
+            ("my.setting", Value::text("second")),
+            ("backup.enabled", Value::Boolean(true)),
+            ("cdc.enabled", Value::Boolean(false)),
+            ("tenant_tables.ten.column", Value::text("tenant_id")),
+            ("tenant_tables.made.column", Value::Null),
+            ("rls.enabled.ten", Value::Boolean(true)),
+        ] {
+            assert_eq!(store.get_config(key), Some(value), "{key}");
+        }
+        let left = store
+            .get_collection(OLD_CONFIG)
+            .map_or(0, |old| old.count());
+        assert_eq!(left, 0, "the old rows are gone");
+        assert!(!store.old_config_to_move());
+    }
+
+    #[test]
+    fn old_config_moves_once_with_and_without_an_empty_red_config() {
+        for empty_red_config in [false, true] {
+            for checkpoint in [false, true] {
+                let directory = tempfile::tempdir().expect("fixture");
+                let path = directory.path().join("old.rdb");
+                {
+                    let store = UnifiedStore::open(&path).expect("old store");
+                    if empty_red_config {
+                        store.create_collection("red.config").expect("empty");
+                    }
+                    insert_old_config(&store);
+                    assert!(store.old_config_to_move());
+                    if checkpoint {
+                        store.persist().expect("checkpoint");
+                    }
+                }
+                {
+                    let store = UnifiedStore::open(&path).expect("first start");
+                    assert_old_config_moved_once(&store);
+                    store.set_config_tree("my", &crate::json!({ "setting": "third" }));
+                }
+                let store = UnifiedStore::open(&path).expect("second start");
+                assert_eq!(store.get_config("my.setting"), Some(Value::text("third")));
+                assert_eq!(store.normalize_red_config_keys().unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_completed_bootstrap_moves_only_with_a_vault() {
+        use crate::auth::store::AuthStore;
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("old.rdb");
+        {
+            let store = UnifiedStore::open(&path).expect("old store");
+            insert_old_config(&store);
+            let pager = store.pager().expect("paged").clone();
+            let auth = AuthStore::with_vault_passphrase(Default::default(), pager, "local-test")
+                .expect("vault");
+            auth.create_user("root", "local-root", crate::auth::Role::Admin)
+                .expect("administrator");
+            store.persist().expect("checkpoint");
+        }
+        let store = UnifiedStore::open(&path).expect("first start");
+        assert_eq!(
+            store.get_config("system.bootstrap.completed"),
+            Some(Value::Boolean(true))
+        );
+        assert_eq!(store.get_config("system.pid"), None);
+        let pager = store.pager().expect("paged").clone();
+        let auth = AuthStore::with_vault_passphrase(Default::default(), pager, "local-test")
+            .expect("vault");
+        assert!(!auth.needs_bootstrap());
+    }
+
+    /// The data file as it was before and after the open, each with the log cut
+    /// at about 150 points: cut off, and followed by the zeros that the log keeps
+    /// in reserve.
+    #[test]
+    fn old_config_survives_a_kill_at_any_point_of_the_move() {
+        kill_at_every_point_of_the_move(false);
+    }
+
+    #[test]
+    fn access_rules_survive_a_kill_at_any_point_of_the_move() {
+        kill_at_every_point_of_the_move(true);
+    }
+
+    fn kill_at_every_point_of_the_move(newer_rows: bool) {
+        let assert_moved_once = if newer_rows {
+            assert_access_rules_moved_once
+        } else {
+            assert_old_config_moved_once
+        };
+        let used = |log: &[u8]| {
+            log.iter()
+                .rposition(|byte| *byte != 0)
+                .map_or(0, |at| at + 1)
+        };
+        for checkpoint in [true, false] {
+            let directory = tempfile::tempdir().expect("fixture");
+            let path = directory.path().join("old.rdb");
+            let wal = reddb_file::layout::unified_wal_path(&path);
+            {
+                let store = UnifiedStore::open(&path).expect("old store");
+                insert_old_config(&store);
+                if newer_rows {
+                    insert_newer_config(&store);
+                }
+                if checkpoint {
+                    store.persist().expect("checkpoint");
+                }
+            }
+            let old_data = std::fs::read(&path).expect("data");
+            let old_log = std::fs::read(&wal).expect("log");
+            let store = UnifiedStore::open(&path).expect("move");
+            assert_moved_once(&store);
+            let new_data = std::fs::read(&path).expect("data");
+            let new_log = std::fs::read(&wal).expect("log");
+            // A record can end with zeros, so look for the first new byte.
+            let changed = |(at, byte): (usize, &u8)| old_log.get(at).unwrap_or(&0) != byte;
+            let first_new = new_log
+                .iter()
+                .enumerate()
+                .position(changed)
+                .expect("written");
+            let (old_end, end) = (used(&old_log), (used(&new_log) + 16).min(new_log.len()));
+            // Appended to the old log, or written to a new one behind its header?
+            let appended = first_new >= old_end;
+            let start = if appended { first_new.max(8) } else { 8 };
+            println!(
+                "checkpoint {checkpoint}: old log {old_end} bytes, new log {end}, appended {appended}, data file changed {}",
+                old_data != new_data
+            );
+            assert!(
+                new_log[start..end]
+                    .windows(10)
+                    .any(|part| part == b"red.config"),
+                "the move is in the log"
+            );
+            // Only a checkpoint or an untouched old log lets the old data file
+            // stand beside the new log.
+            assert!(checkpoint || appended, "settings only in the replaced log");
+            let mut cuts: Vec<usize> = (start..end).step_by(((end - start) / 150).max(1)).collect();
+            cuts.push(end);
+            if !appended {
+                cuts.push(0);
+            }
+            let (mut before_the_move, mut after_the_move) = (0, 0);
+            for data in [&old_data, &new_data] {
+                for &cut in &cuts {
+                    for reserve in [0, new_log.len() - cut] {
+                        let copy = tempfile::tempdir().expect("copy");
+                        let killed = copy.path().join("old.rdb");
+                        let killed_wal = reddb_file::layout::unified_wal_path(&killed);
+                        std::fs::create_dir_all(killed_wal.parent().unwrap()).expect("folder");
+                        std::fs::write(&killed, data).expect("data");
+                        let mut log = new_log[..cut].to_vec();
+                        log.resize(cut + reserve, 0);
+                        std::fs::write(&killed_wal, &log).expect("log");
+                        let place = format!("checkpoint {checkpoint}, byte {cut}, {reserve} zeros");
+                        // A read-only open may refuse a torn log. If it reads
+                        // one, it must see all of the old rows or all new ones.
+                        let config = UnifiedStoreConfig::default();
+                        if let Ok(seen) = UnifiedStore::open_read_only_with_config(&killed, config)
+                        {
+                            if !seen.access_rules_to_move().unwrap().is_empty() {
+                                before_the_move += 1;
+                                let old = seen.get_collection(OLD_CONFIG).expect("old").count();
+                                assert_eq!(old, 12, "all or nothing, {place}");
+                            } else {
+                                after_the_move += 1;
+                                assert_moved_once(&seen);
+                            }
+                        }
+                        let again = UnifiedStore::open(&killed)
+                            .unwrap_or_else(|error| panic!("start after a kill, {place}: {error}"));
+                        assert_moved_once(&again);
+                    }
+                }
+            }
+            println!("read-only: {before_the_move} before the move, {after_the_move} after it");
+            assert!(before_the_move > 0 && after_the_move > 0);
+        }
+    }
+
+    #[test]
+    fn a_failed_move_keeps_the_old_settings_and_refuses_the_open() {
+        for newer_row in [false, true] {
+            let store = UnifiedStore::new();
+            insert_old_config(&store);
+            if newer_row {
+                insert_raw_config(&store, "my.setting", Value::text("second"));
+            }
+            store
+                .test_fail_deferred_wal_append
+                .store(true, std::sync::atomic::Ordering::Release);
+            let error = store.normalize_red_config_keys().expect_err("failed move");
+            assert!(error.to_string().contains("was not opened"), "{error}");
+            assert_eq!(store.get_config("tenant_tables.ten.column"), None);
+            assert_eq!(store.old_config_to_move(), !newer_row);
+            assert_eq!(store.access_rules_to_move().unwrap().len(), 3);
+            assert_eq!(store.get_collection(OLD_CONFIG).unwrap().count(), 12);
+            store.normalize_red_config_keys().expect("next start");
+            if newer_row {
+                assert!(store.access_rules_to_move().unwrap().is_empty());
+                assert_eq!(
+                    store.get_config("tenant_tables.ten.column"),
+                    Some(Value::text("tenant_id"))
+                );
+            } else {
+                assert_old_config_moved_once(&store);
+            }
+        }
+    }
+
+    #[test]
+    fn old_config_beside_used_settings_stays_and_is_named() {
+        let store = UnifiedStore::new();
+        insert_old_config(&store);
+        insert_newer_config(&store);
+        assert!(!store.old_config_to_move());
+        assert_eq!(
+            store.access_rules_to_move().unwrap(),
+            ["tenant_tables.made.column", "tenant_tables.ten.column"]
+        );
+        // `red.backup.enabled` gets its name without `red.` too.
+        assert_eq!(store.normalize_red_config_keys().unwrap(), 3);
+        assert_access_rules_moved_once(&store);
+        let unread = store.unread_old_settings().unwrap();
+        for key in ["my.setting", "system.pid", "tenant_tables.ten.column"] {
+            assert!(!unread.contains(&key.to_string()), "{key}: {unread:?}");
+        }
+        for key in ["backup.enabled", "cdc.enabled", "rls.enabled.ten"] {
+            assert!(unread.contains(&key.to_string()), "{key}: {unread:?}");
+        }
+        assert_eq!(unread[0], "rls.enabled.ten");
+        assert_eq!(store.normalize_red_config_keys().unwrap(), 0);
+        assert_access_rules_moved_once(&store);
+    }
+
+    #[test]
+    fn a_moved_access_rule_can_be_switched_off_for_good() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("old.rdb");
+        {
+            let store = UnifiedStore::open(&path).expect("old store");
+            insert_old_config(&store);
+            insert_newer_config(&store);
+        }
+        {
+            let store = UnifiedStore::open(&path).expect("first start");
+            assert_access_rules_moved_once(&store);
+            store
+                .try_set_config_tree("tenant_tables.ten.column", &crate::json!(null))
+                .expect("switch off");
+        }
+        for start in ["second", "third"] {
+            let store = UnifiedStore::open(&path).expect("start");
+            assert_eq!(
+                store.get_config("tenant_tables.ten.column"),
+                Some(Value::Null),
+                "{start} start"
+            );
+            assert!(store.access_rules_to_move().unwrap().is_empty());
+            assert_eq!(store.get_collection(OLD_CONFIG).unwrap().count(), 10);
+        }
+    }
+
+    #[test]
+    fn access_rules_are_compared_without_their_old_prefix() {
+        let name = "tenant_tables.ten.column";
+        for old in ["", "red.", "red.config."] {
+            for newer in [None, Some(""), Some("red."), Some("red.config.")] {
+                let store = UnifiedStore::new();
+                insert_old_setting(&store, &format!("{old}{name}"), Value::text("tenant_id"));
+                // This row has no name left without its prefix. It stays.
+                insert_old_setting(&store, "red.", Value::Boolean(true));
+                insert_raw_config(&store, "other", Value::text("x"));
+                if let Some(prefix) = newer {
+                    insert_raw_config(&store, &format!("{prefix}{name}"), Value::Null);
+                }
+                store.normalize_red_config_keys().expect("start");
+                let (value, left) = match newer {
+                    None => (Value::text("tenant_id"), 1),
+                    Some(_) => (Value::Null, 2),
+                };
+                assert_eq!(store.get_config(name), Some(value), "{old:?}, {newer:?}");
+                assert_eq!(store.get_collection(OLD_CONFIG).unwrap().count(), left);
+                assert_eq!(stored_config_keys(&store), ["other", name]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_only_server_refuses_access_rules_that_did_not_move() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("old.rdb");
+        {
+            let store = UnifiedStore::open(&path).expect("old store");
+            insert_old_config(&store);
+            insert_newer_config(&store);
+            store.persist().expect("checkpoint");
+        }
+        let refusal = || {
+            let mut options = crate::RedDBOptions::persistent(&path).with_read_only(true);
+            options.metadata.insert(
+                crate::api::SERVER_METADATA_KEY.to_string(),
+                "true".to_string(),
+            );
+            let error = crate::RedDBRuntime::with_options(options).err();
+            error.map_or(String::new(), |error| error.to_string())
+        };
+        // The first writable start gives `backup.enabled` its name, too.
+        {
+            let store = UnifiedStore::open(&path).expect("first start");
+            assert_access_rules_moved_once(&store);
+            insert_old_setting(&store, "rls.enabled.new", Value::Boolean(true));
+            store.persist().expect("checkpoint");
+        }
+        assert!(refusal().contains("can't move them"), "{}", refusal());
+        drop(UnifiedStore::open(&path).expect("next start"));
+        assert!(!refusal().contains("can't move them"), "{}", refusal());
     }
 
     #[test]

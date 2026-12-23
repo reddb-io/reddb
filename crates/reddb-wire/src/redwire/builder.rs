@@ -263,6 +263,20 @@ pub fn build_reply_frame(
         .build()
 }
 
+/// A frame of one stream, in either direction.
+pub fn build_stream_frame(
+    correlation_id: u64,
+    stream_id: u16,
+    kind: MessageKind,
+    payload: Vec<u8>,
+) -> Result<Frame, BuildError> {
+    FrameBuilder::reply_to(correlation_id)
+        .kind(kind)
+        .stream_id(stream_id)
+        .payload(payload)
+        .build()
+}
+
 pub fn build_error_frame(correlation_id: u64, message: &str) -> Result<Frame, BuildError> {
     build_reply_frame(
         correlation_id,

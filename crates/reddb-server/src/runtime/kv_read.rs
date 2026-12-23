@@ -4,11 +4,15 @@
 //! owned results leave this module; projection callbacks cannot be supplied by
 //! callers or re-enter storage while the segment read guard is held.
 
+use super::rls_injection::{entity_passes_rls_action, rls_is_enabled};
 use crate::catalog::CollectionModel;
+use crate::storage::transaction::snapshot::SnapshotRetentionGuard;
 use crate::storage::unified::Metadata;
 use crate::storage::{EntityId, UnifiedEntity};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
+use reddb_rql::ast::PolicyAction;
 use reddb_types::Value;
+use std::cell::RefCell;
 
 #[inline]
 fn current_unix_ms() -> u64 {
@@ -32,6 +36,43 @@ fn entity_metadata_expired(
 enum FastKeyedOutcome<T> {
     NeedsVersionedFallback,
     Live(T),
+}
+
+/// What the caller finds under a key.
+enum KeyLookup {
+    Absent,
+    /// The key has rows, and the caller may see none of them.
+    Hidden,
+    Admitted(UnifiedEntity),
+}
+
+thread_local! {
+    /// The collections whose policies `KV()` is testing on this thread.
+    static TESTING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct TestingPolicies;
+
+impl TestingPolicies {
+    /// A policy may call `KV()` itself, so stop when it reads its own rows.
+    fn enter(collection: &str) -> RedDBResult<Self> {
+        TESTING.with(|testing| {
+            let mut testing = testing.borrow_mut();
+            if testing.iter().any(|name| name == collection) {
+                return Err(RedDBError::Query(format!(
+                    "infinite recursion detected in the row policies of '{collection}'"
+                )));
+            }
+            testing.push(collection.to_string());
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for TestingPolicies {
+    fn drop(&mut self) {
+        TESTING.with(|testing| testing.borrow_mut().pop());
+    }
 }
 
 pub(crate) struct KvReadRecord {
@@ -84,7 +125,7 @@ impl<'a> KvReadResolver<'a> {
     }
 
     pub(crate) fn record(&self, key: &str) -> RedDBResult<Option<KvReadRecord>> {
-        self.project(key, |entity| KvReadRecord {
+        self.visible(key, |entity| KvReadRecord {
             id: entity.id,
             created_at: entity.created_at,
             updated_at: entity.updated_at,
@@ -93,11 +134,117 @@ impl<'a> KvReadResolver<'a> {
     }
 
     pub(super) fn owned_entity(&self, key: &str) -> RedDBResult<Option<UnifiedEntity>> {
-        self.project(key, Clone::clone)
+        self.visible(key, Clone::clone)
     }
 
     pub(super) fn identity(&self, key: &str) -> RedDBResult<Option<EntityId>> {
-        self.project(key, |entity| entity.id)
+        self.visible(key, |entity| entity.id)
+    }
+
+    /// Read a key as SELECT would: a row that the caller's row policies or
+    /// tenant hide does not exist for them.
+    fn visible<T>(
+        &self,
+        key: &str,
+        projection: impl Fn(&UnifiedEntity) -> T,
+    ) -> RedDBResult<Option<T>> {
+        if !rls_is_enabled(self.runtime, self.collection) {
+            return self.project(key, projection);
+        }
+        let _row_policies = self
+            .runtime
+            .prepare_entity_policies(self.collection, &[PolicyAction::Select])?;
+        Ok(match self.lookup(key)? {
+            KeyLookup::Admitted(entity) => Some(projection(&entity)),
+            KeyLookup::Absent | KeyLookup::Hidden => None,
+        })
+    }
+
+    /// Find the row of `key` that the caller may SELECT. The policies must be
+    /// prepared. They are tested outside of the segment lock.
+    fn lookup(&self, key: &str) -> RedDBResult<KeyLookup> {
+        let newest = self.project(key, Clone::clone)?;
+        let mut found = newest.is_some();
+        if let Some(entity) = newest {
+            if self.admits(PolicyAction::Select, &entity)? {
+                return Ok(KeyLookup::Admitted(entity));
+            }
+        }
+        // A key can have more than one row. The newest one must not hide the
+        // caller's own.
+        for entity in self.live_rows(key)? {
+            found = true;
+            if self.admits(PolicyAction::Select, &entity)? {
+                return Ok(KeyLookup::Admitted(entity));
+            }
+        }
+        Ok(if found {
+            KeyLookup::Hidden
+        } else {
+            KeyLookup::Absent
+        })
+    }
+
+    fn admits(&self, action: PolicyAction, entity: &UnifiedEntity) -> RedDBResult<bool> {
+        entity_passes_rls_action(self.runtime, self.collection, action, entity)
+    }
+
+    fn live_rows(&self, key: &str) -> RedDBResult<Vec<UnifiedEntity>> {
+        let store = self.runtime.db().store();
+        let Some(manager) = store.get_collection(self.collection) else {
+            return Ok(Vec::new());
+        };
+        store.read_keyed(self.collection, key, manager.has_backing(), || {
+            let (mut snapshot, _retention) =
+                read_snapshot(self.runtime, super::impl_core::capture_current_snapshot())?;
+            // As in `project_from_manager`, an autocommit command that waited
+            // for the key must see what the previous one stored.
+            if self.runtime.current_xid().is_none()
+                && !self.runtime.inner.db.snapshot().is_replica_role()
+                && snapshot.branch.is_none()
+                && snapshot.serializable_reader.is_none()
+                && snapshot.own_xids.is_empty()
+            {
+                snapshot.snapshot = snapshot.manager.fresh_read_snapshot();
+            }
+            live_rows(&manager, key, &snapshot)
+        })
+    }
+
+    /// Refuse a write to a key when the caller may see none of its rows or,
+    /// when `replaces`, may not change the one they see. A write never
+    /// replaces a hidden row and never adds a second one beside it. The
+    /// error is the one of a refused insert, so it does not say that the key
+    /// exists.
+    pub(super) fn check_write(&self, key: &str, replaces: bool) -> RedDBResult<()> {
+        if !rls_is_enabled(self.runtime, self.collection) {
+            return Ok(());
+        }
+        // Without the permission the answer must not depend on the key.
+        self.runtime
+            .check_collection_privilege(PolicyAction::Insert, self.collection)?;
+        let actions: &[PolicyAction] = if replaces {
+            &[PolicyAction::Select, PolicyAction::Update]
+        } else {
+            &[PolicyAction::Select]
+        };
+        let _row_policies = self
+            .runtime
+            .prepare_entity_policies(self.collection, actions)?;
+        let allowed = match self.lookup(key)? {
+            KeyLookup::Absent => true,
+            KeyLookup::Hidden => false,
+            KeyLookup::Admitted(entity) => {
+                !replaces || self.admits(PolicyAction::Update, &entity)?
+            }
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(RedDBError::Query(format!(
+            "insert into collection '{}' denied by row-level security",
+            self.collection
+        )))
     }
 
     pub(crate) fn value_with_manager(
@@ -136,6 +283,75 @@ impl<'a> KvReadResolver<'a> {
             projection,
         )
     }
+}
+
+/// The snapshot of the running statement, or a new one outside of a statement.
+fn read_snapshot(
+    runtime: &RedDBRuntime,
+    current: Option<super::impl_core::SnapshotContext>,
+) -> RedDBResult<(
+    super::impl_core::SnapshotContext,
+    Option<SnapshotRetentionGuard>,
+)> {
+    if let Some(snapshot) = current {
+        return Ok((snapshot, None));
+    }
+    let (snapshot, retention) = runtime.native_read_snapshot()?;
+    Ok((snapshot, Some(retention)))
+}
+
+/// The rows of `key` that `snapshot` sees and that have not expired, newest
+/// first.
+fn live_rows(
+    manager: &crate::storage::SegmentManager,
+    key: &str,
+    snapshot: &super::impl_core::SnapshotContext,
+) -> RedDBResult<Vec<UnifiedEntity>> {
+    let now_ms = current_unix_ms();
+    Ok(manager
+        .try_visible_key_entities(key, snapshot)?
+        .into_iter()
+        .filter(|(entity, metadata)| !entity_metadata_expired(entity, metadata.as_ref(), now_ms))
+        .map(|(entity, _)| entity)
+        .collect())
+}
+
+/// `KV(collection, key)` in SQL: the value of the newest row that the caller
+/// may SELECT. It runs while a statement reads its own rows. A write that waits
+/// for those can hold `vault_publication_lock`, so this never waits for it.
+pub(super) fn sql_function_value(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    key: &str,
+) -> RedDBResult<Option<Value>> {
+    let db = runtime.db();
+    if db
+        .collection_contract_arc(collection)
+        .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT)
+    {
+        return Ok(None);
+    }
+    let Some(manager) = db.store().get_collection(collection) else {
+        return Ok(None);
+    };
+    let (snapshot, _retention) =
+        read_snapshot(runtime, super::impl_core::capture_current_snapshot())?;
+    let rows = live_rows(&manager, key, &snapshot)?;
+    super::function_budget::charge(rows.len() as u64)?;
+    let value = |entity: &UnifiedEntity| {
+        super::impl_kv::kv_value_from_entity(entity).unwrap_or(Value::Null)
+    };
+    if !rls_is_enabled(runtime, collection) {
+        return Ok(rows.first().map(value));
+    }
+    let _testing = TestingPolicies::enter(collection)?;
+    let _row_policies = runtime.prepare_entity_policies(collection, &[PolicyAction::Select])?;
+    for entity in &rows {
+        if entity_passes_rls_action(runtime, collection, PolicyAction::Select, entity)? {
+            return Ok(Some(value(entity)));
+        }
+    }
+    Ok(None)
 }
 
 fn project_from_manager<T>(
@@ -187,12 +403,7 @@ fn project_from_manager<T>(
                 None => return Ok(None),
             }
         }
-        let (snapshot, _retention) = if let Some(snapshot) = current_snapshot {
-            (snapshot, None)
-        } else {
-            let (snapshot, retention) = runtime.native_read_snapshot()?;
-            (snapshot, Some(retention))
-        };
+        let (snapshot, _retention) = read_snapshot(runtime, current_snapshot)?;
         manager
             .try_project_key_entity_with_metadata(
                 key,

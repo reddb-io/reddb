@@ -55,6 +55,10 @@ pub fn resolve_geo_arg(
                     return Some((lat, lon));
                 }
             }
+            // The text of a constant is not a column, also if it looks like a path.
+            if col.starts_with("LIT:") {
+                return None;
+            }
             // Column reference → look up in record values
             let val = source
                 .get(col.as_str())

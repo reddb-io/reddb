@@ -715,9 +715,16 @@ pub fn runtime_table_record_with_col_indices(
         return None;
     }
     if row.schema.as_ref().is_some_and(|schema| {
-        idx_map
+        let moved = idx_map
             .iter()
-            .any(|&(ci, si)| schema.get(si) != columns.get(ci))
+            .any(|&(ci, si)| schema.get(si) != columns.get(ci));
+        // A row written after `ADD COLUMN` can hold a column that the map lacks.
+        let holds_unmapped = || {
+            columns.iter().enumerate().any(|(ci, column)| {
+                !idx_map.iter().any(|&(mapped, _)| mapped == ci) && schema.contains(column)
+            })
+        };
+        moved || (idx_map.len() < columns.len() && holds_unmapped())
     }) {
         return None;
     }

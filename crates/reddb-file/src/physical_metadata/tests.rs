@@ -78,6 +78,16 @@ fn physical_metadata_journal_paths_are_listed_and_pruned_by_file_contract() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn journal_paths_of_a_bare_file_name_are_looked_up_in_the_current_folder() {
+    let data_path = PathBuf::from(format!("bare-name-{}.rdb", std::process::id()));
+    assert!(list_physical_metadata_journal_paths(&data_path)
+        .unwrap()
+        .is_empty());
+    prune_physical_metadata_journal_paths(&data_path, 1).unwrap();
+    remove_imported_physical_metadata_sidecars(&data_path).unwrap();
+}
+
 /// #2376: a plain truncate-then-write let a concurrent reader observe an
 /// empty or half-written document. Saves must publish atomically.
 #[test]

@@ -310,6 +310,9 @@ message ClusterForwardRequest {
   string read_preference = 15;
   // Maximum acceptable mirror lag in ms when read_preference == "mirror_bounded".
   uint64 max_lag_ms = 16;
+  // Address of the client connection at the ingress node, for `source_ip`
+  // policy conditions. Empty when unknown.
+  string client_ip = 17;
 }
 
 message ClusterForwardReply {

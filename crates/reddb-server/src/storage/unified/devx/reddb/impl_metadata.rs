@@ -139,6 +139,8 @@ impl RedDB {
                 })
     }
 
+    /// Whether a read may use this stored row: it has not expired, and the row
+    /// policy that a mask took out of the query admits it.
     pub fn entity_visible_at_read(
         &self,
         collection: &str,
@@ -146,7 +148,7 @@ impl RedDB {
     ) -> bool {
         self.store.get_collection(collection).is_none_or(|manager| {
             self.entity_visible_in_collection_at_read(collection, &manager, entity)
-        })
+        }) && crate::runtime::masking::stored_row_admitted(self, collection, entity)
     }
 
     pub(crate) fn entity_visible_in_collection_at_read(
@@ -614,6 +616,7 @@ impl RedDB {
         if let Some(metadata) = &boot_metadata {
             self.load_hypertables_from_metadata(metadata);
         }
+        self.load_registrations();
         // Pending deliveries retain their persisted lock deadlines on recovery
         // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
         // deleting every pending row here would redeliver still-owned work.
@@ -695,6 +698,7 @@ impl RedDB {
                     .as_deref()
                     .is_some_and(|collection| removed.contains(collection))
             });
+            self.list_document_indexes(&previous.collection_contracts, &mut indexes);
         }
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "index-state");
@@ -716,6 +720,42 @@ impl RedDB {
         #[cfg(test)]
         metadata_qualification_phase(&qualification_started, "native-header");
         Ok(())
+    }
+
+    /// Add the full-text index of document collections.
+    ///
+    /// A document is stored as a table row, so `physical_index_state` can't
+    /// tell from the rows that a collection holds documents.
+    fn list_document_indexes(
+        &self,
+        contracts: &[crate::physical::CollectionContract],
+        indexes: &mut Vec<PhysicalIndexState>,
+    ) {
+        if !self.options.has_capability(Capability::FullText) {
+            return;
+        }
+        for contract in contracts {
+            let name = format!("{}::text-fulltext", contract.name);
+            if contract.declared_model != CollectionModel::Document
+                || indexes.iter().any(|index| index.name == name)
+            {
+                continue;
+            }
+            indexes.push(PhysicalIndexState {
+                name,
+                kind: IndexKind::FullText,
+                collection: Some(contract.name.clone()),
+                enabled: true,
+                entries: 0,
+                estimated_memory_bytes: 0,
+                last_refresh_ms: None,
+                backend: index_backend_name(IndexKind::FullText).to_string(),
+                artifact_kind: None,
+                artifact_root_page: None,
+                artifact_checksum: None,
+                build_state: "catalog-derived".to_string(),
+            });
+        }
     }
 
     fn bootstrap_metadata_from_native_state(&self) -> Result<bool, Box<dyn std::error::Error>> {

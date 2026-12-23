@@ -5,6 +5,7 @@ thread_local! {
     static DEFERRED_CACHE_INVALIDATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
 use crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version;
 
@@ -14,7 +15,9 @@ const RESULT_CACHE_MAX_ENTRIES: usize = 1000;
 const RESULT_CACHE_ENABLED_KEY: &str = "runtime.result_cache.enabled";
 const RESULT_CACHE_TTL_KEY: &str = "runtime.result_cache.ttl_seconds";
 const RESULT_CACHE_CAPACITY_KEY: &str = "runtime.result_cache.capacity_entries";
-const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0003";
+/// Raise the number also when a release answers a statement differently. A
+/// result that an older version stored must not outlive the upgrade.
+const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0004";
 const RESULT_CACHE_WRITE_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const FIRST_READ_L2_BYTES_MAX: usize = 64 * 1024;
 
@@ -595,18 +598,28 @@ impl RedDBRuntime {
         epoch.and_then(|epoch| self.get_blob_result_cache_entry(key, epoch))
     }
 
+    /// Whether rows of these scopes can expire without a write.
+    pub(super) fn result_depends_on_time(&self, scopes: &HashSet<String>) -> bool {
+        let db = self.inner.db.snapshot();
+        if scopes.contains(ANY_COLLECTION) {
+            // The stored answers expire too, but no statement reads them.
+            return db.store().list_collections().iter().any(|name| {
+                name != crate::storage::cache::blob::INTERNAL_L2_COLLECTION
+                    && db.collection_has_timed_visibility(name)
+            });
+        }
+        scopes
+            .iter()
+            .any(|scope| db.collection_has_timed_visibility(scope))
+    }
+
     fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry) -> bool {
         let store = self.inner.db.snapshot().store();
         let runtime_table_entry = matches!(
             entry.result.engine,
             "runtime-table" | "runtime-table-rls" | "runtime-join" | "runtime-join-rls"
         ) && !entry.scopes.is_empty();
-        if entry.scopes.iter().any(|scope| {
-            self.inner
-                .db
-                .snapshot()
-                .collection_has_timed_visibility(scope)
-        }) {
+        if self.result_depends_on_time(&entry.scopes) {
             return false;
         }
         if runtime_table_entry
@@ -842,16 +855,41 @@ impl RedDBRuntime {
     pub(super) fn put_result_cache_entry(
         &self,
         key: &str,
-        entry: RuntimeResultCacheEntry,
+        mut entry: RuntimeResultCacheEntry,
         epoch: Option<u64>,
         revision: u64,
     ) {
         if !self.result_cache_enabled() {
             return;
         }
-        if epoch.is_some() {
+        if epoch.is_some() && !self.may_hold_typed_secret(&entry) {
+            // Writes report system tables by their canonical name, but a query
+            // may use the legacy one.
+            entry.scopes = entry
+                .scopes
+                .into_iter()
+                .map(reddb_engine::storage::system_collection_names::canonical_owned)
+                .collect();
             self.put_blob_result_cache_entry(key, entry, revision);
         }
+    }
+
+    /// The cache writes the text of a statement to the database file. That text
+    /// must not take a typed password or secret there, so such a statement is
+    /// not cached: it calls `PASSWORD()` or `SECRET()`, it read a stored secret,
+    /// or one of its tables has a protected column.
+    fn may_hold_typed_secret(&self, entry: &RuntimeResultCacheEntry) -> bool {
+        super::execution_context::statement_read_a_secret()
+            || super::impl_core::calls_password_function(&entry.result.query)
+            || entry.scopes.iter().any(|name| {
+                let contract = self.inner.db.snapshot().collection_contract_arc(name);
+                contract.is_some_and(|contract| {
+                    contract.declared_columns.iter().any(|column| {
+                        column.data_type.eq_ignore_ascii_case("password")
+                            || column.data_type.eq_ignore_ascii_case("secret")
+                    })
+                })
+            })
     }
 
     fn put_blob_result_cache_entry(
@@ -1023,6 +1061,7 @@ impl RedDBRuntime {
         table: &str,
         native_row_update: bool,
     ) {
+        let table = reddb_engine::storage::system_collection_names::canonical_or_self(table);
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
             table,
@@ -1070,7 +1109,10 @@ impl RedDBRuntime {
                 }
                 if previous_epoch.checked_add(1) == Some(epoch) {
                     for entry in blob_entries.0.values_mut() {
-                        if entry.data_epoch == previous_epoch && !entry.scopes.contains(table) {
+                        if entry.data_epoch == previous_epoch
+                            && !entry.scopes.contains(table)
+                            && !entry.scopes.contains(ANY_COLLECTION)
+                        {
                             entry.data_epoch = epoch;
                         }
                     }
@@ -1177,6 +1219,7 @@ mod vector_tests {
             .expect("fractional vector");
 
         let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
+        let key = crate::runtime::statement_frame::result_cache_key(sql);
         let search = || {
             rt.execute_query(sql)
                 .expect("search")
@@ -1193,12 +1236,12 @@ mod vector_tests {
         let promotion = rt.inner.result_blob_promotion.lock();
         assert!(!search().cache_hit);
         drop(promotion);
-        assert!(!rt.inner.result_blob_entries.read().4.contains(sql));
+        assert!(!rt.inner.result_blob_entries.read().4.contains(&key));
 
         // The blocked admission left no entry. Require a cold search followed
         // by a hit, then prove ANALYZE bypasses that same warm entry.
         assert!(!search().cache_hit);
-        assert!(rt.inner.result_blob_entries.read().4.contains(sql));
+        assert!(rt.inner.result_blob_entries.read().4.contains(&key));
         assert!(search().cache_hit);
         let analyzed = rt
             .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
@@ -1311,6 +1354,10 @@ mod crash_tests {
         let mut old = b"RDRC0002".to_vec();
         old.extend_from_slice(&bytes[super::RESULT_CACHE_PAYLOAD_MAGIC.len() + 4..]);
         assert!(super::decode_result_cache_payload(&old).is_none());
+        // Version 3 has today's layout, but not today's number.
+        let mut old = bytes.clone();
+        old[..8].copy_from_slice(b"RDRC0003");
+        assert!(super::decode_result_cache_payload(&old).is_none());
         let _legacy = crate::storage::unified::store::secondary_index::use_legacy_runtime_secondary_index_identity();
         assert!(super::decode_result_cache_payload(&bytes).is_none());
     }
@@ -1370,9 +1417,12 @@ mod crash_tests {
     #[test]
     fn a_statement_leaves_the_durable_tier_to_the_sweeper() {
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
+        use std::time::Instant;
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        // Both foreground admission and promotion try the same locks. Give
+        // this test sole control of the sweeper and its quiet-period deadline.
+        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime.stop_background_tasks_for_test();
         for sql in [
             "CREATE TABLE cached_rows (id INT)",
             "INSERT INTO cached_rows (id) VALUES (1)",
@@ -1381,7 +1431,7 @@ mod crash_tests {
         }
         // Writes have been quiet: a read used to publish its own result to the
         // durable tier here, waiting for the WAL under the publication fence.
-        std::thread::sleep(super::RESULT_CACHE_WRITE_QUIET_PERIOD + Duration::from_millis(50));
+        runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
         let sql = "SELECT id FROM cached_rows ORDER BY id";
         runtime.execute_query(sql).expect("read");
         assert_eq!(
@@ -1406,7 +1456,7 @@ mod crash_tests {
             "a result held in memory answers the next statement"
         );
 
-        std::thread::sleep(super::RESULT_CACHE_WRITE_QUIET_PERIOD + Duration::from_millis(50));
+        runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
         runtime.promote_volatile_result_cache_entry();
         assert!(
             runtime.inner.result_blob_entries.read().4.is_empty(),

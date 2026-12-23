@@ -7,9 +7,11 @@ use super::execution_context::capture_current_snapshot;
 use super::impl_core::{
     collections_referenced, current_auth_identity, current_connection_id, current_tenant,
     has_with_prefix, intent_lock_modes_for, peek_top_level_as_of_with_table,
-    query_has_volatile_builtin, query_is_ask_statement, ConfigSnapshotGuard, CurrentSnapshotGuard,
-    KvStoreGuard, SecretStoreGuard, SnapshotContext, TxLocalTenantGuard,
+    query_has_volatile_builtin, query_is_ask_statement, query_reads_changing_state,
+    ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext,
+    TxLocalTenantGuard,
 };
+use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
 use crate::api::{RedDBError, RedDBResult};
 use crate::auth::Role;
@@ -372,9 +374,11 @@ pub(super) struct StatementFrameGuards {
     _sql_time: SqlTimeGuard,
     _tx_local_guard: TxLocalTenantGuard,
     _config_snapshot_guard: ConfigSnapshotGuard,
+    _universal_source_guard: super::execution_context::UniversalSourceGuard,
     _secret_store_guard: SecretStoreGuard,
     _kv_store_guard: KvStoreGuard,
     _masking_guard: super::masking::ActiveMaskingGuard,
+    _row_policy_scope: super::rls_injection::RowPolicyScope,
     _snapshot_guard: CurrentSnapshotGuard,
 }
 
@@ -383,6 +387,9 @@ pub(super) struct PreparedStatement {
     pub(super) mode: QueryMode,
 }
 
+// Every statement returns one by value and matches on it at once, so the size
+// costs nothing. Boxing the result would add an allocation to each short circuit.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum DispatchPreparation {
     Proceed(Option<crate::runtime::locking::LockerGuard>),
     ShortCircuit(super::RuntimeQueryResult),
@@ -533,7 +540,17 @@ impl StatementExecutionFrame {
         };
         let (cache_key, is_volatile_query) = match identity_source {
             StatementIdentity::Text(_) if uses_result_cache => {
-                (result_cache_key(query), has_volatile_plan)
+                let mut key = result_cache_key(query);
+                // A hit skips the privilege check, and a `source_ip` policy
+                // can answer the same caller differently per address.
+                if runtime
+                    .auth_store()
+                    .is_some_and(|store| store.iam_authorization_enabled())
+                {
+                    let peer = super::execution_context::current_peer_ip();
+                    key.push_str(&format!("\u{001e}{peer:?}"));
+                }
+                (key, has_volatile_plan || query_reads_changing_state(query))
             }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from
@@ -546,7 +563,9 @@ impl StatementExecutionFrame {
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
         let cache_safe = !super::execution_context::UncachedResults::active()
+            && !caller_policies_depend_on_time(runtime)
             && !runtime.has_masked_tables()
+            && !runtime.has_subquery_policies()
             && as_of_floor.is_none()
             && branch.is_none()
             && graph_insert_xid.is_none()
@@ -621,9 +640,13 @@ impl StatementExecutionFrame {
                 Arc::clone(&self.db_snapshot),
                 self.auth_store.clone(),
             ),
+            _universal_source_guard: super::execution_context::UniversalSourceGuard::install(
+                runtime,
+            ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
             _kv_store_guard: KvStoreGuard::install(self.auth_store.clone()),
             _masking_guard: super::masking::ActiveMaskingGuard::enter(runtime),
+            _row_policy_scope: super::rls_injection::RowPolicyScope::enter(),
             _snapshot_guard: CurrentSnapshotGuard::install(SnapshotContext {
                 branch: self.branch.clone(),
                 snapshot: self.snapshot.clone(),
@@ -652,9 +675,12 @@ impl StatementExecutionFrame {
         // (statement shape, result size) that aren't part of the
         // safety contract.
         <Self as ReadFrame>::should_cache_result(self)
+            && !super::execution_context::universal_source_was_read()
             && result.statement_type == "select"
             && result.engine != "vault"
             && result.engine != "runtime-rank"
+            // Adding to a sketch does not change the data epoch.
+            && result.engine != "runtime-probabilistic"
             // `QUEUE READ` is a stateful read: a delayed message
             // (issue #722) becomes deliverable over time without a
             // producer push to invalidate the cache, so a cached empty
@@ -703,14 +729,19 @@ impl StatementExecutionFrame {
         &self,
         runtime: &RedDBRuntime,
         result: &RuntimeQueryResult,
-        scopes: HashSet<String>,
+        mut scopes: HashSet<String>,
         range: Option<crate::storage::unified::store::ResultCacheRange>,
     ) {
-        if self.should_write_result_cache(result)
-            && !scopes
-                .iter()
-                .any(|scope| runtime.db().collection_has_timed_visibility(scope))
-        {
+        if !self.should_write_result_cache(result) {
+            return;
+        }
+        // A name that is not a collection can be a view.
+        let store = self.db_snapshot.store();
+        let is_collection = |name: &String| store.get_collection(name).is_some();
+        if !scopes.iter().all(is_collection) {
+            scopes.insert(ANY_COLLECTION.to_string());
+        }
+        if !runtime.result_depends_on_time(&scopes) {
             let l2_ready = if result.result.retained_memory_bytes()
                 <= super::result_cache_runtime::FIRST_READ_L2_BYTES_MAX
             {
@@ -807,7 +838,9 @@ impl StatementExecutionFrame {
             // A JSON object or array is a single AST literal. Its inner
             // numbers and strings are separate lexical binds, even when
             // the counts happen to match. Reuse only the exact SQL here.
-            if shape.contains(['-', '{', '[']) {
+            // A backslash can change a string, or keep it open after a quote.
+            // Only the parser decodes that.
+            if shape.contains(['-', '{', '[']) || query.contains('\\') {
                 (query.to_owned(), Vec::new())
             } else {
                 (shape, binds)
@@ -822,46 +855,20 @@ impl StatementExecutionFrame {
             //
             // peek() is a non-mutating probe: no LRU promotion, no touch().
             // This lets concurrent readers proceed without blocking each other.
-            // On hit we bind literals if needed and return immediately.
+            // The same text gets its stored statement. Other values are filled
+            // in only when that gives what the parser would give (B-353).
             // Only on miss do we drop to a write lock to parse + insert.
-            let hit = {
-                let plan_cache = runtime.inner.query_cache.read();
-                plan_cache.peek(&cache_key).map(|cached| {
-                    let parameter_count = cached.parameter_count;
-                    let optimized = cached.plan.optimized.clone();
-                    let exact_query = cached.exact_query.clone();
-                    (parameter_count, optimized, exact_query)
-                })
-            };
+            let cached = runtime
+                .inner
+                .query_cache
+                .read()
+                .peek(&cache_key)
+                .map(|cached| cached.statement_for(query, &prescan_binds));
 
-            if let Some((parameter_count, optimized, exact_query)) = hit {
-                if parameter_count > 0 {
-                    // Shape hit: use the binds extracted during normalise.
-                    let shape_binds = prescan_binds.clone();
-                    if let Some(bound) =
-                        crate::storage::query::planner::shape::bind_parameterized_query(
-                            &optimized,
-                            &shape_binds,
-                            parameter_count,
-                        )
-                    {
-                        bound
-                    } else {
-                        // A failed bind leaves placeholders in the cached AST,
-                        // even for the same exact SQL. Never execute it unbound.
-                        parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
-                    }
-                } else {
-                    // No parameters means either there truly are no literals,
-                    // or this statement type does not participate in shape
-                    // parameterization (for example graph/queue commands).
-                    // Reusing a normalized-cache hit across a different exact
-                    // query can therefore leak stale literals into execution.
-                    if exact_query.as_deref() == Some(query) {
-                        optimized
-                    } else {
-                        parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
-                    }
+            if let Some(statement) = cached {
+                match statement {
+                    Some(statement) => statement,
+                    None => parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?,
                 }
             } else {
                 // Cache miss — parse, parameterize, store.
@@ -899,7 +906,7 @@ impl StatementExecutionFrame {
         // appears in the expression with its stored body. Runs after
         // parse and before dispatch so the SQL entrypoint gets the
         // same view resolution `execute_query_expr` already does.
-        let expr = runtime.rewrite_view_refs(expr);
+        let expr = runtime.rewrite_view_refs(expr)?;
 
         Ok(PreparedStatement { expr, mode })
     }
@@ -1072,6 +1079,11 @@ impl StatementExecutionFrame {
             })
         };
         let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
+        // DDL can be waiting for a write that waits for these rows, so this
+        // transaction must be able to finish first.
+        if coll_mode == LockMode::IntentExclusive && runtime.transaction_has_reserved_rows() {
+            guard.pass_queue();
+        }
         acquire(&mut guard, Resource::Global, global_mode)?;
         // DDL takes X on its own collection, but every DDL also rewrites
         // shared catalog state the collection lock does not cover: the
@@ -1460,16 +1472,50 @@ fn is_graph_tvf_engine(engine: &str) -> bool {
     matches!(engine, "runtime-graph-tvf" | "runtime-graph-tvf-inline")
 }
 
-fn result_cache_key(query: &str) -> String {
-    let tenant = current_tenant().unwrap_or_default();
-    let auth = current_auth_identity()
-        .map(|(user, role)| format!("{}|{:?}", user, role))
-        .unwrap_or_default();
-    if tenant.is_empty() && auth.is_empty() {
-        query.to_string()
-    } else {
-        format!("{query}\u{001e}{tenant}\u{001e}{auth}")
-    }
+/// A result cache hit skips the privilege check, so a caller whose policies
+/// carry `expires_at`, `valid_from` or `time_window` cannot use the cache: a
+/// hit would outlive the permission that produced it.
+fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
+    let Some(store) = runtime
+        .auth_store()
+        .filter(|store| store.iam_authorization_enabled())
+    else {
+        return false;
+    };
+    // The principal the privilege check evaluates.
+    current_auth_identity().is_some_and(|(user, _)| {
+        let principal = crate::auth::UserId::from_parts(current_tenant().as_deref(), &user);
+        store
+            .effective_policies(&principal)
+            .iter()
+            .any(|policy| policy.depends_on_time())
+    })
+}
+
+/// Everything about the caller that an answer can depend on, for the key of
+/// whatever keeps answers. `CURRENT_USER()` and `CURRENT_ROLE()` follow
+/// `WITHIN … USER … AS ROLE …`, which is no longer part of the statement here.
+/// The debug form quotes each name, so that none imitates another caller.
+pub(super) fn answer_cache_caller() -> String {
+    use super::execution_context as context;
+    let caller = (
+        context::current_auth_principal(),
+        current_tenant(),
+        current_auth_identity(),
+        (
+            context::current_user_projected(),
+            context::current_role_projected(),
+        ),
+        context::anonymous_request_active(),
+    );
+    format!("{caller:?}")
+}
+
+pub(super) fn result_cache_key(query: &str) -> String {
+    // The length tells where the statement ends, so each caller has a key of
+    // their own.
+    let caller = answer_cache_caller();
+    format!("{}\u{001e}{query}\u{001e}{caller}", query.len())
 }
 
 #[cfg(test)]
@@ -2200,6 +2246,58 @@ mod tests {
         reset_thread_locals();
     }
 
+    /// No tenant or user name can make two callers share a cached answer.
+    #[test]
+    fn every_caller_has_a_result_cache_key_of_its_own() {
+        use crate::auth::UserId;
+        use crate::runtime::execution_context::set_current_auth_principal;
+        let callers = [
+            (None, None),
+            (Some(""), None),
+            (Some("a"), None),
+            (Some("a\u{1e}b|Read"), None),
+            (Some("a"), Some(UserId::platform("b"))),
+            (Some("a"), Some(UserId::from_parts(Some("a"), "b"))),
+            (Some("a\u{1e}b"), Some(UserId::platform("c"))),
+            (Some("a"), Some(UserId::platform("b\u{1e}c"))),
+            (Some("a\"), \"b"), Some(UserId::platform("c"))),
+            (Some("a"), Some(UserId::platform("b\"), \"c"))),
+        ];
+        let mut keys = HashSet::new();
+        for (tenant, principal) in callers.clone() {
+            reset_thread_locals();
+            if let Some(tenant) = tenant {
+                set_current_tenant(tenant.to_string());
+            }
+            if let Some(principal) = principal {
+                set_current_auth_principal(principal, Role::Read);
+            }
+            keys.insert(result_cache_key("SELECT 1"));
+        }
+        // The user and role named by `WITHIN` only change what functions return.
+        use crate::runtime::execution_context::ScopeOverrideGuard;
+        let named = [
+            "USER 'ann'",
+            "USER 'ben'",
+            "USER 'ann' AS ROLE 'x'",
+            "USER 'ann' AS ROLE 'y'",
+            "USER 'ann\"), Some(\"x'",
+        ];
+        for within in named {
+            reset_thread_locals();
+            set_current_tenant("a".to_string());
+            set_current_auth_principal(UserId::platform("b"), Role::Read);
+            let text = format!("WITHIN TENANT 'a' {within} SELECT 1");
+            let (scope, inner) = crate::runtime::within_clause::try_strip_within_prefix(&text)
+                .expect("valid prefix")
+                .expect("a prefix");
+            let _scope = ScopeOverrideGuard::install(scope);
+            keys.insert(result_cache_key(inner));
+        }
+        reset_thread_locals();
+        assert_eq!(keys.len(), callers.len() + named.len(), "{keys:?}");
+    }
+
     #[test]
     fn result_cache_populates_blob_path() {
         reset_thread_locals();
@@ -2218,6 +2316,105 @@ mod tests {
             "blob backend should stamp the Blob Cache path"
         );
         assert!(rt.inner.result_blob_entries.read().0.contains_key(&key));
+    }
+
+    #[test]
+    fn b172_time_conditions_are_not_outlived_by_a_cached_result() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::{AuthStore, PrincipalRef};
+        use crate::auth::{AuthConfig, Role, UserId};
+
+        reset_thread_locals();
+        let rt = fresh_runtime();
+        for sql in [
+            "CREATE TABLE b172_timed (id INT)",
+            "INSERT INTO b172_timed (id) VALUES (1)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        // Password hashing is slow: create every user before the clock starts.
+        for user in ["plain", "expiring", "future_deny", "windowed", "grouped"] {
+            store.create_user(user, "pw", Role::Write).expect(user);
+        }
+        let expires = crate::utils::now_unix_millis() + 3_000;
+        let allow = |condition: String| {
+            format!(r#"{{"effect":"allow","actions":["*"],"resources":["*"]{condition}}}"#)
+        };
+        let always = allow(String::new());
+        for (user, statements) in [
+            ("plain", always.clone()),
+            (
+                "expiring",
+                allow(format!(r#","condition":{{"expires_at":{expires}}}"#)),
+            ),
+            (
+                "future_deny",
+                format!(
+                    r#"{always},{{"effect":"deny","actions":["*"],"resources":["*"],"condition":{{"valid_from":{expires}}}}}"#
+                ),
+            ),
+            (
+                "windowed",
+                allow(
+                    r#","condition":{"time_window":{"from":"00:00","to":"23:59","tz":"UTC"}}"#
+                        .to_string(),
+                ),
+            ),
+        ] {
+            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
+            store
+                .put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            store
+                .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+        }
+        store
+            .attach_policy(PrincipalRef::User(UserId::platform("grouped")), "plain")
+            .unwrap();
+        rt.set_auth_store(Arc::clone(&store));
+
+        let sql = "SELECT id FROM b172_timed";
+        let read = |user: &str| {
+            set_current_auth_identity(user.to_string(), Role::Write);
+            let result = rt.execute_query(sql);
+            let safe = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
+                .expect("frame")
+                .can_read_result_cache();
+            clear_current_auth_identity();
+            (result.map(|result| result.result.records.len()), safe)
+        };
+        for (user, cached) in [
+            ("plain", true),
+            ("grouped", true),
+            ("expiring", false),
+            ("future_deny", false),
+        ] {
+            let (rows, safe) = read(user);
+            assert_eq!(rows.expect(user), 1, "{user}");
+            assert_eq!(safe, cached, "{user}");
+        }
+        assert!(!read("windowed").1);
+
+        let wait = expires.saturating_sub(crate::utils::now_unix_millis());
+        std::thread::sleep(std::time::Duration::from_millis(wait + 20));
+        assert!(read("expiring").0.is_err(), "the permission has expired");
+        assert!(read("future_deny").0.is_err(), "the denial has started");
+        assert_eq!(read("plain").0.expect("plain"), 1);
+
+        store
+            .attach_policy(
+                PrincipalRef::Group(crate::auth::store::PUBLIC_IAM_GROUP.to_string()),
+                "expiring",
+            )
+            .unwrap();
+        assert!(!read("grouped").1, "a group policy with a time condition");
+        reset_thread_locals();
     }
 
     #[test]
@@ -2758,8 +2955,27 @@ fn scope_visible_collections(
 ) -> std::collections::HashSet<String> {
     let collections = db.store().list_collections();
     let mut visible = store.visible_collections_for_scope(tenant, role, principal, &collections);
-    if !role.can_admin() {
+    if !role.can_admin() || !super::authz::privilege::caller_is_platform_admin() {
         visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
+    }
+    // After the cache as well: the owner of a materialized view can change.
+    if store.is_enabled() {
+        match super::authz::privilege::refused_views(db.store().as_ref(), None) {
+            Ok(refused) => {
+                for (name, _) in refused {
+                    visible.remove(&name);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot read who owns the materialized views");
+                visible.clear();
+            }
+        }
+    }
+    if let Some(runtime) = db.runtime.get().and_then(super::WeakRuntime::upgrade) {
+        for name in runtime.masked_views(None) {
+            visible.remove(&name);
+        }
     }
     visible
 }

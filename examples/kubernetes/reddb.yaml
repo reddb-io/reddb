@@ -57,16 +57,11 @@ metadata:
 data:
   RED_BACKEND: "none"
   RED_AUTO_RESTORE: "true"
-  RED_BACKUP_ON_SHUTDOWN: "true"
-  RED_BACKUP_INTERVAL_SECS: "300"
+  # This setup makes no online backups. See docs/legacy/operations/backup.md
   RED_MAX_DB_SIZE_BYTES: "10737418240"
   RED_MAX_BATCH_SIZE: "10000"
   RED_MAX_QUERY_DURATION_MS: "30000"
   RED_MAX_RESULT_BYTES: "10485760"
-  RED_SHUTDOWN_TIMEOUT_SECS: "60"
-  RED_DRAIN_TIMEOUT_SECS: "30"
-  RED_LOG_FORMAT: "json"
-  RED_LOG_LEVEL: "info"
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -148,6 +143,7 @@ spec:
           args:
             - server
             - --vault
+            - --require-auth
             - --path
             - /data/data.rdb
             - --wire-bind

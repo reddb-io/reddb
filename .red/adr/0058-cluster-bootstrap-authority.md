@@ -21,7 +21,7 @@ future cluster auth/vault implementation must follow.
 reserves one global system range as the single authority domain for global auth,
 vault, config, policy, and bootstrap completion. The current reserved global
 system range owner is the only node allowed to create the initial vault, create
-initial admins, install bootstrap policies, apply the first operator/cloud
+initial admins, install bootstrap policies, apply the first operator
 manifest, or mark bootstrap complete.
 
 **Global state lives in the reserved global system range.** The reserved range
@@ -68,11 +68,11 @@ that skips auth/vault bootstrap. It is not the production cluster bootstrap
 path, and it must not implicitly create global auth, vault, config, policy, or a
 bootstrap-complete marker.
 
-**RedDB Cloud keeps policy-first bootstrap.** RedDB Cloud keeps policy-first
-bootstrap through an operator/cloud manifest. In clustered deployments the
-reserved global system range owner applies that manifest as the initial global
-policy source; Cloud does not get a second bootstrap authority, a system-owned
-user bypass, or per-node admin creation.
+**An operator manifest keeps policy-first bootstrap.** An operator can start the
+server with a policy manifest. In clustered deployments the reserved global
+system range owner applies that manifest as the initial global policy source;
+the operator does not get a second bootstrap authority, a system-owned user
+bypass, or per-node admin creation.
 
 ## Considered Options
 
@@ -103,5 +103,5 @@ user bypass, or per-node admin creation.
   bootstrap attempts instead of running presets locally.
 - The durable marker and all bootstrap-created global records must share the
   same reserved-range commit/recovery path so restarts cannot diverge auth state.
-- RedDB Cloud manifests remain ordinary policy-first bootstrap input applied by
+- Operator manifests remain ordinary policy-first bootstrap input applied by
   the reserved-range owner.

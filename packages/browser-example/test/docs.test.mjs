@@ -88,7 +88,12 @@ test('every indexed result resolves to a published documentation section', async
   const page = await browser.newPage()
   try {
     await page.goto(url)
-    const { paths, failures } = await page.evaluate(async root => {
+    const { paths, failures, locations } = await page.evaluate(async root => {
+      const origin = 'https://docs.reddb.io/'
+      const robots = await (await fetch(new URL('robots.txt', root))).text()
+      const xml = await (await fetch(new URL('sitemap.xml', root))).text()
+      const sitemap = new DOMParser().parseFromString(xml, 'application/xml')
+      const locations = [...sitemap.querySelectorAll('urlset > url > loc')].map(loc => loc.textContent)
       const api = await import(new URL('pagefind/pagefind.js', root))
       await api.options({ baseUrl: new URL(root).pathname })
       const { results } = await api.search(null)
@@ -104,14 +109,17 @@ test('every indexed result resolves to a published documentation section', async
         if (!paths.has(path)) paths.set(path, [])
         paths.get(path).push(decodeURIComponent(target.hash.slice(1)))
       }
+      if (!robots.includes('Sitemap: ' + origin + 'sitemap.xml')) failures.push('robots.txt')
       for (const [path, anchors] of paths) {
         if (!/^(types|algorithms|guide|reference|engine|deployment)\//.test(path)) { failures.push(path); continue }
         const response = await fetch(new URL(path, root))
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html')
+        const canonical = doc.querySelectorAll('link[rel=canonical]')
+        if (canonical.length !== 1 || canonical[0].href !== origin + path) failures.push('Canonical for ' + path)
         const headings = [...doc.querySelectorAll('article :is(h1,h2,h3,h4,h5,h6)')].map(h => h.id)
         if (!response.ok || JSON.stringify(anchors.sort()) !== JSON.stringify(headings.sort())) failures.push(path)
       }
-      return { paths: [...paths.keys()].sort(), failures }
+      return { paths: [...paths.keys()].sort(), failures, locations }
     }, url)
     const expected = [...collectionArticles, 'reference/transactions/', 'engine/', 'deployment/', 'reference/', 'types/', 'types/flight-fares/', 'algorithms/', 'reference/directed-path-edges/', 'guide/getting-started/',
       ...['collection-models', 'queues', 'drivers', 'postgresql', 'embedded', 'nano-esp32', 'server', 'cluster', 'serverless'].map(slug => 'guide/' + slug + '/')]
@@ -119,6 +127,8 @@ test('every indexed result resolves to a published documentation section', async
       expected.push(...names.map(name => (family === 'types' ? '' : 'algorithms/') + family + '/' + name + '/'))
     }
     assert.deepEqual(paths, expected.sort())
+    const routes = ['', 'lab/', 'lab/rest/', 'lab/route-selection/', ...expected]
+    assert.deepEqual(locations.sort(), routes.map(path => 'https://docs.reddb.io/' + path).sort())
     assert.deepEqual(failures, [])
   } finally { await page.close() }
 })
@@ -215,6 +225,48 @@ test('fare transactions expose the staged and final table reads and each timed S
     await panel.getByRole('tab', { name: 'Timing', exact: true }).click()
     await panel.getByText('Wasm query', { exact: true }).waitFor()
   } finally { await page.close() }
+})
+
+test('the explorer fills the open drawer, announces the graph once and clears a failed editor', async () => {
+  const page = await browser.newPage({ viewport: { width: 360, height: 740 }, reducedMotion: 'reduce' })
+  const worker = Promise.withResolvers(), graph = Promise.withResolvers(), editor = Promise.withResolvers()
+  try {
+    await page.route('**/GraphExplorer-*.js', async route => { await graph.promise; await route.continue() })
+    await page.route('**/CodeField-*.js', async route => { await editor.promise; await route.abort() })
+    await page.goto(url + 'lab/route-selection/')
+    await page.context().route('**/worker-*.js', async route => { await worker.promise; await route.continue() })
+    await page.getByRole('button', { name: 'Run path query' }).click()
+    const drawer = page.getByRole('dialog', { name: 'Data explorer' })
+    const initial = drawer.locator('[data-skeleton][aria-hidden=true]')
+    await initial.waitFor()
+    assert.equal(await drawer.getByRole('status').count(), 1)
+    const body = drawer.locator('[data-dialog-body]')
+    assert.ok((await initial.boundingBox()).height > (await body.boundingBox()).height / 2)
+    assert.ok(await body.evaluate(el => el.scrollHeight <= el.clientHeight + 1))
+    worker.resolve()
+
+    const pending = drawer.getByRole('status', { name: 'Loading graph' })
+    await pending.waitFor()
+    assert.equal(await pending.getAttribute('data-shape'), 'graph')
+    assert.equal(await pending.getAttribute('aria-busy'), 'true')
+    assert.equal(await pending.evaluate(el => getComputedStyle(el).animationName), 'none')
+    assert.ok(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth))
+    graph.resolve()
+    await drawer.locator('[data-graph-explorer]').waitFor()
+    assert.equal(await drawer.locator('[data-skeleton]').count(), 0)
+
+    await drawer.getByRole('button', { name: 'Edit SQL', exact: true }).click()
+    const placeholder = page.getByRole('status', { name: 'Loading SQL editor' })
+    await placeholder.waitFor()
+    editor.resolve()
+    await page.getByRole('alert').filter({ hasText: 'Could not load the SQL editor' }).waitFor()
+    assert.equal(await placeholder.count(), 0)
+  } finally {
+    worker.resolve()
+    graph.resolve()
+    editor.resolve()
+    await page.close()
+  }
 })
 
 test('directed path reference opens a shareable private graph experiment', async () => {
@@ -1286,8 +1338,25 @@ test('collection picker opens graph, document, key–value, table, map and time 
     assert.equal(await group('my_pairs'), 'Model · table')
     await picker.selectOption('my_kv')
     await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
+    // Hold a query against the open database after setup progress has ended.
+    const resume = await page.evaluateHandle(() => {
+      const post = Worker.prototype.postMessage
+      let send
+      Worker.prototype.postMessage = function (message, ...args) {
+        if (message.params?.method !== 'query') return post.call(this, message, ...args)
+        Worker.prototype.postMessage = post
+        send = () => post.call(this, message, ...args)
+      }
+      return () => send()
+    })
     await picker.selectOption('stations')
+    const pending = page.locator('dialog [data-skeleton][data-shape=table]')
+    await pending.waitFor()
+    assert.equal(await page.getByText('Running your query…', { exact: true }).count(), 1)
+    assert.equal(await pending.getAttribute('aria-hidden'), 'true')
+    await resume.evaluate(send => send())
     await page.locator('[data-table-explorer]').waitFor()
+    assert.equal(await pending.count(), 0)
     assert.ok((await cells(page)).includes('Harbor'))
   } finally { await page.close() }
 })
@@ -1310,12 +1379,15 @@ test('reading the docs and previewing setup do not install the labs or download 
 })
 
 test('offline installers leave the airport sample for explicit database setup', async () => {
-  for (const path of ['browser/service-worker.js', 'algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js']) {
+  for (const path of ['browser/service-worker.js', 'algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js', 'lab/rest/fare-api-worker.js']) {
     const response = await fetch(new URL(path, url))
     assert.ok(response.ok, path)
     const script = await response.text()
     assert.ok(!script.includes('flight-sample.rdb'), path)
     if (path === 'browser/service-worker.js') assert.ok(!script.includes('flight-directory-'), path)
+    const install = script.split('\n').find(line => line.startsWith('const assets = '))
+    assert.ok(install && !install.includes('/assets/syntax/'), path)
+    assert.match(script, /const syntaxFiles = .*\/assets\/syntax\/javascript-/, path)
   }
 })
 
@@ -1635,6 +1707,25 @@ test('the expanded directory extends an existing flight database while preservin
   } finally { await page.close() }
 })
 
+test('the prerendered SQL block preserves executable text and escapes literal HTML', async () => {
+  const { renderDocsHero } = await import('../scripts/render-docs-hero.mjs')
+  const { editorial } = await renderDocsHero({ getStarted: '/guide/getting-started/', signup: '/signup/' })
+  const sql = "select r.from, 'O''Hare <T1> & Gate', 1.5e-2 -- WHERE\n/* LIMIT 5 */"
+  const page = await browser.newPage({ javaScriptEnabled: false })
+  try {
+    await page.setContent(editorial({ kind: 'code', language: 'sql', html: sql }))
+    const code = page.locator('pre code')
+    assert.equal(await code.textContent(), sql)
+    assert.equal(await code.locator('t1').count(), 0)
+    const tokens = await code.locator('[data-code-token]:not([data-code-token=text])').evaluateAll(spans =>
+      spans.map(el => [el.dataset.codeToken, el.textContent]))
+    assert.deepEqual(tokens, [
+      ['keyword', 'select'], ['string', "'O''Hare <T1> & Gate'"], ['number', '1.5e-2'],
+      ['comment', '-- WHERE'], ['comment', '/* LIMIT 5 */'],
+    ])
+  } finally { await page.close() }
+})
+
 test('SQL is highlighted in the static guides, reference and runnable examples', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
@@ -1642,7 +1733,7 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
     for (const path of [...collectionArticles, 'guide/queues/']) {
       await page.goto(url + path)
       for (const block of await sql.all()) assert.ok(await block.locator('[data-code-token=keyword]').count() > 0, path)
-      assert.equal(await page.locator('article [data-code-block]:not([data-language=sql]) [data-code-token]').count(), 0, path)
+      assert.equal(await page.locator('article [data-code-block]:not([data-language]) [data-code-token]').count(), 0, path)
     }
     await page.goto(url + collectionRoot + 'graphs/')
     const graph = sql.filter({ hasText: 'CREATE GRAPH' })
@@ -1652,6 +1743,10 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
       colors.push(await span.evaluate(el => getComputedStyle(el).color))
     }
     assert.equal(new Set(colors).size, 4)
+    await page.goto(url + 'guide/embedded/')
+    const rust = page.locator('article [data-language=rust] code')
+    assert.ok((await rust.locator('[data-code-token=keyword]').allTextContents()).includes('let'))
+    assert.ok((await rust.locator('[data-code-token=string]').allTextContents()).includes('"memory://"'))
     await page.goto(url + 'reference/')
     assert.ok(await sql.filter({ hasText: 'total >= 20000' }).count())
     await page.goto(url + 'guide/postgresql/')
@@ -1771,7 +1866,7 @@ test('Getting started leads from the hero to the browser example and local setup
     await page.locator('[data-table-explorer] tbody tr').first().waitFor()
     assert.deepEqual(await cells(page), ['LIS'])
     await closeExplorer(page)
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     await rail.getByRole('link', { name: 'Drivers' }).click()
     const drivers = sidebar.getByRole('list', { name: 'Drivers', exact: true })
     await drivers.getByRole('link', { name: 'PostgreSQL connections' }).click()
@@ -1864,6 +1959,10 @@ test('the reCAPTCHA badge moves to an inline disclosure when a widget is present
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
+  assert.equal(await page.locator('link[rel=canonical]').getAttribute('href'), 'https://docs.reddb.io/')
+  assert.equal(await page.locator('script[src$="docs-reader.js"]').count(), 0)
+  assert.equal(await page.locator('.landing-inner > section[data-theme=article] h2[data-heading]').count(), 2)
+  assert.equal(await page.locator('.landing-intro [data-prose] p[data-lead]').count(), 1)
   assert.equal(await page.locator('[data-grid-list] a [data-card]').count(), 8)
   const links = page.locator('main a[href^="./"]:visible')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
@@ -1902,6 +2001,10 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     page.on('request', request => {
       if (/flight-sample\.rdb|flight-directory-/.test(request.url())) downloads.push(request.url())
     })
+    const syntax = []
+    page.on('request', request => {
+      if (request.url().includes('/assets/syntax/')) syntax.push(request.url().split('/').pop())
+    })
     await page.goto(url + 'lab/rest/')
     const publish = page.getByRole('button', { name: 'Publish locally' })
     const response = page.locator('[data-rest-response]')
@@ -1913,7 +2016,10 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     await request.click()
     assert.equal(await request.getAttribute('aria-expanded'), 'false')
     await request.click()
-    await page.locator('[data-callout] pre code').filter({ hasText: 'fetch(' }).waitFor()
+    const snippet = page.locator('[data-callout] pre code').filter({ hasText: 'fetch(' })
+    await snippet.locator('[data-code-token=string]').first().waitFor()
+    assert.equal(syntax.filter(file => file.startsWith('javascript-')).length, 1)
+    assert.ok(syntax.every(file => /^(javascript|code-engine-grammar)-/.test(file)), syntax.join(', '))
     assert.deepEqual(downloads, [])
     const call = (method, path, body) => page.evaluate(async ({ method, path, body }) => {
       const reply = await fetch('/rest/v1/' + path, { method, body, headers: { 'Content-Type': 'application/json' } })
@@ -1935,6 +2041,7 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     assert.equal((await call('GET', 'notes')).status, 404)
     await publish.click()
     await response.filter({ hasText: 'Hello' }).waitFor()
+    await snippet.locator('[data-code-token=string]').first().waitFor()
     assert.equal((await call('PATCH', 'notes/1', '{"id":2}')).status, 422)
     assert.ok([200, 204].includes((await call('PATCH', 'notes/1', '{"body":"offline"}')).status))
     assert.deepEqual(JSON.parse((await call('GET', 'notes?body=eq.offline')).text), [{ id: 1, body: 'offline' }])
@@ -1963,7 +2070,7 @@ test('public controls use Expressive, tools use Tactile and both honor reduced m
     await search.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
     assert.ok((await search.boundingBox()).y < y)
     await page.goto(url + 'guide/collection-models/')
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     const tools = page.locator('#docs-tools [data-motion=tactile]')
     assert.deepEqual(await motion(rail), expressive)
     assert.deepEqual(await motion(search), expressive)
@@ -1997,7 +2104,7 @@ test('documentation preferences survive links and reloads and keep the landing t
     await start.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
     assert.equal(await labelColor(), idle)
     await start.click()
-    await page.locator('[data-sidebar-rail]').waitFor()
+    await page.locator('div.rail [data-sidebar-rail]').waitFor()
     assert.deepEqual(await appearance(), ['dark', 'compact'])
     assert.equal(await page.locator('.rail').evaluate(el => el.shadowRoot.firstElementChild.dataset.density), 'compact')
     await page.locator('.brand').click()
@@ -2112,8 +2219,8 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
     const trail = page.getByRole('navigation', { name: 'Breadcrumbs' })
     assert.equal(await trail.locator('[aria-current="page"]').innerText(), 'Introduction')
     assert.equal(await trail.getByRole('button').count(), 0)
-    const panel = page.locator('[data-sidebar-dock]')
-    const rail = page.locator('[data-sidebar-rail]')
+    const panel = page.locator('#sidebar.native-panel [data-sidebar-dock]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     assert.equal(await page.locator('article').getAttribute('data-theme'), 'article')
     assert.equal(await page.locator('.reader-prose').first().getAttribute('data-prose-measure'), 'prose')
     await page.evaluate(() => document.fonts.ready)
@@ -2134,7 +2241,10 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
       assert.equal(await page.locator('body').getAttribute('data-density'), name.toLowerCase())
       if (name === 'Compact' || name === 'Comfortable') {
         const labels = rail.locator('[data-sidebar-rail-label]:visible')
-        assert.equal(await labels.count(), 8, name)
+        const names = name === 'Compact'
+          ? ['Intro', 'Models', 'Types', 'Queries', 'Engine', 'Drivers', 'Deploy', 'Lab']
+          : ['Introduction', 'Collections', 'Types', 'Queries', 'Engine', 'Drivers', 'Deployment', 'Lab']
+        assert.deepEqual(await labels.allTextContents(), names)
         const broken = await labels.evaluateAll(nodes => nodes.filter(el =>
           el.scrollWidth > el.clientWidth || el.clientHeight > parseFloat(getComputedStyle(el).lineHeight) + 1
         ).map(el => el.textContent))
@@ -2157,13 +2267,13 @@ test('the native rail fills its reader column down to the console and scrolls on
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
   try {
     await page.goto(url + 'guide/collection-models/')
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     await rail.waitFor()
     const header = await page.locator('.topbar').boundingBox()
     for (const height of [900, 360]) {
       await page.setViewportSize({ width: 1280, height })
       // The kit switches to icons in a ResizeObserver after the viewport changes.
-      await page.locator('[data-sidebar-rail-labels]').waitFor({ state: height === 360 ? 'detached' : 'attached' })
+      await page.locator('div.rail [data-sidebar-rail-labels]').waitFor({ state: height === 360 ? 'detached' : 'attached' })
       const host = await page.locator('.rail').boundingBox()
       const nav = await rail.boundingBox()
       assert.deepEqual(nav, host, 'The visible rail and the space reserved for it must match')
@@ -2257,7 +2367,7 @@ test('the reader keeps graph SQL beside its contract and returns it to reading o
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
     await page.goto(url + 'guide/collection-models/graphs/')
-    const rail = page.locator('[data-sidebar-rail]')
+    const rail = page.locator('div.rail [data-sidebar-rail]')
     const sections = ['Introduction', 'Collections', 'Types', 'Queries', 'Engine', 'Drivers', 'Deployment', 'Lab']
     assert.deepEqual(await rail.locator('[data-sidebar-rail-label]').allTextContents(), sections)
     assert.equal(await rail.locator('[data-sidebar-rail-item] svg').count(), sections.length)
@@ -2348,6 +2458,51 @@ test('reader controls, editable results, recovery and independent tabs', async (
   await finished(other)
   assert.ok((await cells(other)).includes('Lisbon'))
   await context.close()
+})
+
+test('the static menu reserves the native rail and panel width before the reader mounts', async () => {
+  for (const density of ['comfortable', 'compact', 'tiny', 'spacious']) {
+    const page = await browser.newPage({ viewport: { width: 1350, height: 940 } })
+    const { promise, resolve: resume } = Promise.withResolvers()
+    try {
+      await page.addInitScript(value => localStorage.setItem('reddb-docs-density', value), density)
+      await page.route('**/browser/docs-reader.js', async route => { await promise; await route.continue() })
+      await page.goto(url + 'engine/', { waitUntil: 'commit' })
+      await page.locator('nav.rail [data-sidebar-rail-labels]').waitFor()
+      await page.locator('#sidebar [data-sidebar-dock]').waitFor()
+      const widths = () => page.evaluate(() => ({
+        rail: document.querySelector('.rail').getBoundingClientRect().width,
+        panel: document.querySelector('#sidebar').getBoundingClientRect().width,
+        articleStart: document.querySelector('main').getBoundingClientRect().x,
+      }))
+      const before = await widths()
+      const captions = await page.locator('nav.rail [data-sidebar-rail-label]:visible').allInnerTexts()
+      resume()
+      await page.locator('div.rail [data-sidebar-rail]').waitFor()
+      await page.locator('#sidebar [data-sidebar-toggle]').waitFor()
+      await page.waitForLoadState('load')
+      const after = await widths()
+      assert.deepEqual(await page.locator('div.rail [data-sidebar-rail-label]:visible').allInnerTexts(), captions, density)
+      for (const key of Object.keys(before)) {
+        assert.ok(before[key] > 0 && Math.abs(before[key] - after[key]) <= 1,
+          density + ' ' + key + ': ' + before[key] + ' → ' + after[key])
+      }
+    } finally { resume(); await page.close() }
+  }
+})
+
+test('the static bottom dock spans the viewport at every density', async () => {
+  for (const density of ['tiny', 'compact', 'comfortable', 'spacious']) {
+    const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
+    try {
+      await page.addInitScript(value => localStorage.setItem('reddb-docs-density', value), density)
+      await page.route('**/browser/docs-reader.js', route => route.abort())
+      await page.goto(url + 'engine/')
+      const dock = await page.locator('nav.rail').boundingBox()
+      assert.equal(dock.width, page.viewportSize().width, density)
+      assert.equal(Math.round(dock.y + dock.height), page.viewportSize().height, density)
+    } finally { await page.close() }
+  }
 })
 
 test('mobile menu starts closed even before the navigation module loads', async () => {

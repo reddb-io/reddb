@@ -49,7 +49,13 @@ impl EcWorker {
                     }
 
                     for config in &configs {
-                        let _ = consolidation::consolidate(&store, config, None);
+                        let error = match consolidation::consolidate(&store, config, None) {
+                            Ok(result) => result.error,
+                            Err(error) => Some(error),
+                        };
+                        if let Some(error) = error {
+                            tracing::warn!(error, "counter amounts are still pending");
+                        }
                     }
                 }
             })

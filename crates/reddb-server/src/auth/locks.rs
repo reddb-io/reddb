@@ -12,6 +12,7 @@
 
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 pub type ConnId = u64;
@@ -20,6 +21,9 @@ pub type ConnId = u64;
 /// a shared namespace across connections by PG semantics.
 pub struct AdvisoryLocks {
     state: Mutex<HashMap<i64, ConnId>>,
+    /// `state.len()`, written under its mutex. Lets `release_all`, which runs
+    /// after every HTTP request, skip the mutex while nobody holds a lock.
+    held: AtomicUsize,
     cv: Condvar,
 }
 
@@ -27,6 +31,7 @@ impl AdvisoryLocks {
     fn new() -> Self {
         Self {
             state: Mutex::new(HashMap::new()),
+            held: AtomicUsize::new(0),
             cv: Condvar::new(),
         }
     }
@@ -42,6 +47,7 @@ impl AdvisoryLocks {
             Some(_) => false,
             None => {
                 map.insert(key, conn);
+                self.held.store(map.len(), Ordering::Release);
                 true
             }
         }
@@ -57,6 +63,7 @@ impl AdvisoryLocks {
                 Some(_) => self.cv.wait(&mut map),
                 None => {
                     map.insert(key, conn);
+                    self.held.store(map.len(), Ordering::Release);
                     return;
                 }
             }
@@ -72,6 +79,7 @@ impl AdvisoryLocks {
         match map.get(&key).copied() {
             Some(owner) if owner == conn => {
                 map.remove(&key);
+                self.held.store(map.len(), Ordering::Release);
                 self.cv.notify_all();
                 true
             }
@@ -82,11 +90,15 @@ impl AdvisoryLocks {
     /// Release every lock held by `conn`. Returns the number of
     /// locks dropped. Call this on connection close.
     pub fn release_all(&self, conn: ConnId) -> usize {
+        if self.held.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let mut map = self.state.lock();
         let before = map.len();
         map.retain(|_, owner| *owner != conn);
         let dropped = before - map.len();
         if dropped > 0 {
+            self.held.store(map.len(), Ordering::Release);
             self.cv.notify_all();
         }
         dropped

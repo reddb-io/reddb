@@ -50,10 +50,12 @@ For production, use bulk insert:
 ```bash
 curl -X POST http://127.0.0.1:5000/collections/articles/bulk/vectors \
   -H 'content-type: application/json' \
-  -d '[
-    {"dense": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], "content": "Doc 1", "metadata": {"cat": "a"}},
-    {"dense": [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], "content": "Doc 2", "metadata": {"cat": "b"}}
-  ]'
+  -d '{
+    "items": [
+      {"dense": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], "content": "Doc 1", "metadata": {"cat": "a"}},
+      {"dense": [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], "content": "Doc 2", "metadata": {"cat": "b"}}
+    ]
+  }'
 ```
 
 ## 4. Search
@@ -151,9 +153,11 @@ WHERE category = 'tutorial' LIMIT 5;
 ```
 
 `VECTOR SEARCH` defaults to `MODE EXACT`, including collections created with
-`CREATE VECTOR`. Exact search evaluates every eligible vector at full precision,
-applying visibility, row policies, and metadata filters before selecting the best
-`k` results. Equal scores prefer the smaller entity id.
+`CREATE VECTOR`. Exact search returns the same rows as comparing every eligible
+vector at full precision, after visibility, row policies, and metadata filters.
+Equal scores prefer the smaller entity id. When a compact copy of the vectors is
+in memory, exact search uses it to skip vectors that cannot be in the result and
+compares the others at full precision.
 
 Use `MODE APPROXIMATE` to opt into TurboQuant candidate selection followed by
 full-precision reranking:
@@ -163,15 +167,20 @@ VECTOR SEARCH articles SIMILAR TO [0.15,0.42,0.75,0.20,0.58,0.85,0.30,0.65]
 MODE APPROXIMATE LIMIT 5;
 ```
 
+On a replica, use `MODE EXACT`. The approximate search can
+[miss new vectors there](../reference/limitations.md#known-issues). After a hard stop, call
+`POST /checkpoint` once, because it can miss new vectors then too.
+
 Approximate candidate selection can miss a true nearest neighbor. Its packed
 scorer still visits the entire index; a small reranking candidate count does not
 prove sublinear search. Without an operational TurboQuant route, execution falls
 back to exact search and reports why. Registered HNSW/IVF indexes do not change
 this runtime route.
 
-Exact selection retains at most `k` results. It gathers visible entity ids and
-fetches vector payloads in batches of 256 before evaluating policies, so the
-working set includes O(N) ids, one payload batch, and O(k) retained results.
+The memory an exact search needs for its candidates does not grow with the
+collection. It scores the compact copy 4,096 vectors at a time, or reads stored
+vectors in batches when there is no copy, and retains at most `k` results. The
+compact copy itself counts toward index memory.
 
 ANALYZE returns one measured row with `metrics_scope = vector_pipeline`:
 
@@ -184,7 +193,7 @@ ANALYZE returns one measured row with `metrics_scope = vector_pipeline`:
 | `approximate_distance_evaluations` | Vectors scored by the packed index |
 | `metadata_rejected`, `rls_rejected` | Candidates rejected by predicates or row policies |
 | `visibility_rejected` | Candidates missing or invisible in the statement snapshot |
-| `exact_distance_evaluations` | Exact distance calls, including reranking |
+| `exact_distance_evaluations` | Exact distance calls, including reranking. Exact search can need fewer than there are eligible vectors |
 | `peak_topk_entries` | Maximum retained selection entries, bounded by k |
 | `actual_rows` | Rows returned after filtering and top-k |
 | `actual_ms` | Vector pipeline time, excluding surrounding authorization/frame overhead |
@@ -202,6 +211,7 @@ caller transaction.
 - **Dimension consistency**: All vectors in a collection should have the same dimension
 - **Normalization**: Cosine similarity works best with normalized vectors
 - **Metadata filtering**: Use metadata to filter results by category, date, or author
+- **Searching during inserts**: Exact search is much slower while the same collection receives writes, because after a write it has to read every vector again. In our test with 10,000 vectors, 8 clients and 10 inserts per second, a typical search took 72 to 97 ms instead of about 2 ms (server limited to 2 CPUs on a 15 W laptop). With steady inserts it can also be slower than in versions before v1.62.13: under the same load, v1.62.23 answered 98 searches per second and v1.62.12 answered 184, although v1.62.12 finished only about 57% of the inserts. Without inserts, v1.62.23 was 9.6 times faster
 - **Hybrid search**: Combines the semantic understanding of vectors with the precision of keyword matching
 
 

@@ -4,8 +4,9 @@ use super::config::{EcFieldConfig, EcReducer};
 use super::transactions::{
     mark_transactions_applied, query_pending_transactions, EcOperation, EcTransaction,
 };
-use crate::storage::unified::entity::{EntityData, EntityId};
+use crate::storage::unified::entity::{EntityData, EntityId, UnifiedEntity};
 use crate::storage::unified::store::UnifiedStore;
+use reddb_engine::query::records::runtime_row_entity_type;
 use reddb_types::Value;
 
 #[derive(Debug, Clone, Default)]
@@ -13,15 +14,21 @@ pub struct ConsolidationResult {
     pub records_consolidated: u64,
     pub transactions_applied: u64,
     pub errors: u64,
+    /// Why a row couldn't take its amounts. They stay pending.
+    pub error: Option<String>,
 }
+
+/// Two consolidations at the same time would apply an amount twice or lose it.
+static CONSOLIDATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub fn consolidate(
     store: &UnifiedStore,
     config: &EcFieldConfig,
     target_id: Option<u64>,
 ) -> Result<ConsolidationResult, String> {
+    let _one_at_a_time = CONSOLIDATION.lock();
     let tx_collection = config.tx_collection_name();
-    let pending = query_pending_transactions(store, &tx_collection, target_id);
+    let pending = query_pending_transactions(store, &tx_collection, target_id)?;
 
     if pending.is_empty() {
         return Ok(ConsolidationResult::default());
@@ -36,24 +43,68 @@ pub fn consolidate(
     let mut result = ConsolidationResult::default();
 
     for (tid, transactions) in groups {
-        // Mark applied FIRST — if crash occurs after this but before write,
-        // transactions won't be re-processed (no double-counting).
-        // The value update is idempotent and will be recomputed on next consolidation.
-        let applied_ids: Vec<EntityId> = transactions.iter().map(|(eid, _)| *eid).collect();
-        mark_transactions_applied(store, &tx_collection, &applied_ids);
-
-        match consolidate_record(store, config, tid, &transactions) {
+        let ids: Vec<EntityId> = transactions.iter().map(|(eid, _)| *eid).collect();
+        let outcome = counter_row(store, config, tid).and_then(|_| {
+            // Mark applied FIRST — if crash occurs after this but before write,
+            // transactions won't be re-processed (no double-counting).
+            mark_transactions_applied(store, &tx_collection, &ids, true)
+                .and_then(|()| consolidate_record(store, config, tid, &transactions))
+                .inspect_err(|_| {
+                    // The row didn't change, so its amounts have to stay pending.
+                    let _ = mark_transactions_applied(store, &tx_collection, &ids, false);
+                })
+        });
+        match outcome {
             Ok(applied_count) => {
                 result.records_consolidated += 1;
                 result.transactions_applied += applied_count;
             }
-            Err(_) => {
+            Err(error) => {
                 result.errors += 1;
+                result.error.get_or_insert(error);
             }
         }
     }
 
     Ok(result)
+}
+
+/// The row a counter can change: a table row in memory that keeps its fields by
+/// name and has a number, or nothing, in the field.
+///
+/// In every other row the new value would be lost without an error (B-359).
+/// Rows created with SQL or over HTTP are among them, until B-360.
+pub(crate) fn counter_row(
+    store: &UnifiedStore,
+    config: &EcFieldConfig,
+    target_id: u64,
+) -> Result<UnifiedEntity, String> {
+    let (collection, field) = (&config.collection, &config.field);
+    let entity = store
+        .get_collection(collection)
+        .and_then(|manager| manager.get(EntityId::new(target_id)))
+        .filter(|entity| {
+            let live = entity.xmax == 0;
+            live && entity.data.as_row().is_some_and(|row| {
+                row.named.is_some()
+                    && runtime_row_entity_type(row) == "table"
+                    && matches!(
+                        row.get_field(field),
+                        None | Some(
+                            Value::Null
+                                | Value::Integer(_)
+                                | Value::UnsignedInteger(_)
+                                | Value::Float(_)
+                        )
+                    )
+            })
+        });
+    entity.ok_or_else(|| {
+        format!(
+            "counters can't change '{field}' of row {target_id} in '{collection}'; \
+             use UPDATE {collection} SET {field} = {field} + 1 WHERE ... instead"
+        )
+    })
 }
 
 fn consolidate_record(
@@ -108,13 +159,7 @@ fn consolidate_record(
     }
 
     // Write the consolidated value back to the target entity
-    write_field_value(
-        store,
-        &config.collection,
-        target_id,
-        &config.field,
-        new_value,
-    )?;
+    write_field_value(store, config, target_id, new_value)?;
 
     Ok(transactions.len() as u64)
 }
@@ -126,7 +171,9 @@ fn read_field_value(
     field: &str,
 ) -> Option<f64> {
     let manager = store.get_collection(collection)?;
-    let entity = manager.get(EntityId::new(entity_id))?;
+    let entity = manager
+        .try_get(EntityId::new(entity_id), usize::MAX)
+        .ok()??;
     let row = entity.data.as_row()?;
     let value = row.get_field(field)?;
     match value {
@@ -139,22 +186,18 @@ fn read_field_value(
 
 fn write_field_value(
     store: &UnifiedStore,
-    collection: &str,
+    config: &EcFieldConfig,
     entity_id: u64,
-    field: &str,
     value: f64,
 ) -> Result<(), String> {
+    let mut entity = counter_row(store, config, entity_id)?;
     let manager = store
-        .get_collection(collection)
-        .ok_or_else(|| format!("collection '{}' not found", collection))?;
-
-    let mut entity = manager
-        .get(EntityId::new(entity_id))
-        .ok_or_else(|| format!("entity {} not found in '{}'", entity_id, collection))?;
+        .get_collection(&config.collection)
+        .ok_or_else(|| format!("collection '{}' not found", config.collection))?;
 
     if let EntityData::Row(ref mut row) = entity.data {
         if let Some(ref mut named) = row.named {
-            named.insert(field.to_string(), Value::Float(value));
+            named.insert(config.field.clone(), Value::Float(value));
         }
     }
 
@@ -165,12 +208,24 @@ fn write_field_value(
     Ok(())
 }
 
+/// A status has no place for an error, so an unreadable log only shows here.
+pub(crate) fn pending_for_status(
+    store: &UnifiedStore,
+    tx_collection: &str,
+    target_id: Option<u64>,
+) -> Vec<(EntityId, EcTransaction)> {
+    query_pending_transactions(store, tx_collection, target_id).unwrap_or_else(|error| {
+        tracing::error!(error, "counter status is incomplete");
+        Vec::new()
+    })
+}
+
 pub fn get_ec_status(store: &UnifiedStore, config: &EcFieldConfig, target_id: u64) -> EcStatus {
     let consolidated = read_field_value(store, &config.collection, target_id, &config.field)
         .unwrap_or(config.initial_value);
 
     let tx_collection = config.tx_collection_name();
-    let pending = query_pending_transactions(store, &tx_collection, Some(target_id));
+    let pending = pending_for_status(store, &tx_collection, Some(target_id));
 
     let pending_value: f64 = pending
         .iter()

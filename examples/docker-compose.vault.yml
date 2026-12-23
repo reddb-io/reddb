@@ -66,6 +66,7 @@ services:
       REDDB_TOPOLOGY: standalone
       REDDB_NODE_ROLE: standalone
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       # The binary honours these *_FILE vars during boot.
       # The cert never gets baked into the image — only the path is configured.
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate

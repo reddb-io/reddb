@@ -446,9 +446,7 @@ async fn live_queue_wait_times_out_on_schedule_beside_a_ticketed_sql_wait() {
             "live_worker",
             1,
             LIVE_WAIT_MS,
-            None,
-            None,
-            None,
+            crate::runtime::QueueCaller::default(),
         )
         .await
         .expect("live wait");

@@ -57,8 +57,8 @@ red server \
 
 ```bash
 # First boot from a mounted manifest, with no secrets on argv
-red server \
-  --path /data/reddb.rdb \
+REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
+red server --path /data/reddb.rdb --vault \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
@@ -82,7 +82,7 @@ hand.
 |------|---------|---------|
 | `--log-dir <path>` | parent dir of `--path` + `/logs` | Directory for rotating daily log files |
 | `--log-level <level>` | `info` | trace / debug / info / warn / error (or RUST_LOG expression) |
-| `--log-format <fmt>` | `pretty` on TTY, `json` otherwise | `pretty` (coloured) or `json` (NDJSON) |
+| `--log-format <fmt>` | `pretty` | `pretty` (coloured) or `json` (NDJSON) |
 | `--log-keep-days <N>` | `14` | How many rotated files to keep — janitor purges older |
 | `--no-log-file` | off | Disables file output, stderr-only |
 
@@ -172,7 +172,7 @@ support directory next to the data file (`<data>.red/`):
 
 | Path | Contents |
 |---|---|
-| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives |
+| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives. On a primary or a replica, it is `.audit.log` in the folder of the data file |
 | `<data>.red/tmp/` | Scratch: aggregation spill batches, backup and WAL-archive staging, lease and snapshot staging, credential and control-record transfers |
 
 Both directories are created with mode `0700`. At startup the server locks the
@@ -228,6 +228,9 @@ curl http://127.0.0.1:5000/deployment/profiles?profile=server
 
 ### Primary Mode
 
+Use an empty folder, or one that a primary created. The database of a single server can't be
+started with `--role primary`. See [how to move it](../reference/limitations.md#known-issues).
+
 ```bash
 red server \
   --path ./data/primary.rdb \
@@ -237,6 +240,10 @@ red server \
 ```
 
 ### Replica Mode
+
+If the primary already has several MB of rows, both servers need a setting and enough free
+memory. First read
+[Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 
 ```bash
 red replica \
@@ -249,7 +256,7 @@ red replica \
 Check replication status:
 
 ```bash
-red status --bind primary-host:55055
+curl http://primary-host:5000/replication/status
 ```
 
 ## Global CLI Flags
@@ -283,7 +290,7 @@ curl -X POST http://127.0.0.1:5000/config \
   -d '{"ai":{"inference":{"provider":"ollama"},"embeddings":{"provider":"ollama"},"providers":{"ollama":{"models":{"inference":"llama3","embeddings":"nomic-embed-text"}}}}}'
 ```
 
-See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a complete example with all defaults.
+See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a longer example.
 
 ### SQL Commands
 
@@ -291,8 +298,8 @@ You can read and write configuration directly from the query engine:
 
 ```sql
 -- Set a config value
-SET CONFIG ai.inference.provider = 'groq'
-SET CONFIG storage.hnsw.ef_search = 100
+SET CONFIG ai.inference.provider = 'groq';
+SET CONFIG storage.hnsw.ef_search = 100;
 
 -- Show all config
 SHOW CONFIG
@@ -326,34 +333,51 @@ routes, `POST /config`, `/v1/config/red.config/…`, the MCP config tools,
 `POST /ai/credentials` and the local AI model registry) applies the same
 permissions, key by key: under IAM the `config:write` capability, otherwise
 a write role, and an **admin** for the `auth`, `ai`, `backup`, `wal`,
-`secret`, `iam`, `acl` and `replication` namespaces (the namespace key and
-everything under it, in any case). Keys must be dot-separated segments
+`secret`, `iam`, `acl`, `policy`, `replication`, `routing`, `grpc`, `redwire`,
+`logging` and `durability` namespaces (the namespace key and everything under
+it, in any case) and for `storage.time_series.max_series_per_collection`. These
+apply to every tenant, so a user of a tenant can never write them, not even as
+its admin. To choose the durability of one table, use its own option,
+`WITH (durability = '...')`. Keys must be dot-separated segments
 without spaces or `/`. HTTP writes are recorded in the control-event ledger
 with the actor, one `config.write` event per key.
 
 Reads (`SHOW CONFIG`, `GET /config`, `GET /config/{key}`, `GET`/`LIST
 CONFIG red.config`) need `config:read` under IAM, and show `<redacted>` in
-place of the values in those sensitive namespaces to anyone but an admin.
+place of the values in the sensitive namespaces `auth`, `ai`, `backup`, `wal`,
+`secret`, `iam`, `acl` and `replication` to anyone but an admin.
 The inline SQL resolvers (`CONFIG('key')`, `$config.key`,
 `KV('red.config', 'key')`) follow the same rule: for a non-admin a key in a
 sensitive namespace resolves to `NULL`.
+
+Next to the settings, `red.config` holds state the engine keeps for itself,
+such as which tables have row security or tenancy, partitions, sequences, the
+ranking and analytics registries, the first-boot record, and how far
+replication and backups have progressed. No config write path changes those
+keys, not even for an admin: use the statement that owns them, for example
+`ALTER TABLE`. Settings such as `replication.replica_id` and `timeline.id` stay
+yours to change. The keys that name collections and the first-boot record are
+visible only to an admin outside any tenant; every other caller gets a listing
+without them. The same admin is needed to set `rest.resources`.
 
 `red.config` is a system collection, not a KV or row collection. The generic
 collection surfaces (`/collections/red.config/…` rows, entities, scan, kvs,
 bulk and watch, `/v1/kv/red.config/…`, `KV PUT/GET/LIST/DELETE`) and SQL
 (`SELECT … FROM red.config`, joins and subqueries included) never write it,
-and serve it only to an admin. Search (`/search`, `/text/search`,
+and serve it only to an admin outside any tenant. An admin of a tenant uses
+`SHOW CONFIG` or `GET /config`. Search (`/search`, `/text/search`,
 `/multimodal/search`, `/hybrid/search`, `/context`, similarity and IVF
 search, `SEARCH` commands, ASK retrieval and `SELECT … FROM any`) never reads
-or scores `red.config` or any other system collection (`red`, `red.*`) for a
-non-admin.
+or scores `red.config` or any other system collection (`red`, `red.*`) for
+anyone else.
 
 On a server with auth enabled but login not required (`--auth` without
-`--require-auth`), a request without credentials gets no more than an
-authenticated non-admin: sensitive values resolve to `NULL` or show
-`<redacted>`, system collections are not readable or searchable, and it writes
-no config at all. Only embedded/library use and a server with auth entirely
-off skip these checks; such a server has no access protection at all.
+`--require-auth`), sensitive values resolve to `NULL` or show `<redacted>` for
+a request without a login, system collections are not readable or searchable,
+and it writes no config at all. What else it can do is in
+[Login on, but not required](../security/overview.md#login-on-but-not-required).
+Only embedded/library use and a server with auth entirely off skip these
+checks; such a server has no access protection at all.
 
 The retired `red_config` name is reserved: every API refuses it
 and no collection can be created with it (in any case). Stores still holding
@@ -366,6 +390,12 @@ For any setting, RedDB checks in order:
 1. **Environment variable** (e.g., `REDDB_AI_PROVIDER`)
 2. **`red.config` Config collection** (e.g., `ai.inference.provider`)
 3. **Hardcoded default**
+
+**When the server starts, a setting stored in the database wins over the config file**
+(`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file only fills in settings
+that are not stored yet, and a new database stores its own default for most settings at its
+first start. **So don't use the file for backups, the log or the durability.**
+[See what to use instead](../reference/limitations.md#known-issues).
 
 ### AI & LLM (`ai.*` inside `red.config`)
 
@@ -456,11 +486,13 @@ For a container environment override, set
 
 ### Auth (`auth.*`)
 
+To require a login, [create the first user](../deployment/first-boot.md) and start the server with
+`--vault --require-auth`. Start an existing database with the same
+login options every time: `--vault --require-auth`.
+
 | Key | Default | Description |
 |:----|:--------|:------------|
-| `auth.enabled` | `false` | Enable authentication |
 | `auth.session_ttl_secs` | `3600` | Session token lifetime, 60 s to 30 days (`REDDB_AUTH_SESSION_TTL_SECS`) |
-| `auth.require_auth` | `false` | Require auth for all operations |
 | `auth.login.*` | see below | Login rate limit, source bans and account delay |
 
 Every `auth.*` key is admin-only. The login-protection keys and
@@ -527,15 +559,20 @@ the way to change it.
 
 ### Backup & Recovery (`backup.*`, `wal.*`, `cdc.*`)
 
+Scheduled backups are [online backups](../operations/backup.md#online-backup).
+They only work for a database in a single file without a vault. Set `backup.enabled` and
+`backup.interval_secs` with `PUT /config`, then restart the server. See
+[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
+
 | Key | Default | Description |
 |:----|:--------|:------------|
 | `backup.enabled` | `false` | Enable scheduled backups |
 | `backup.interval_secs` | `3600` | Backup interval (1 hour) |
-| `backup.retention_count` | `24` | Snapshots to keep |
-| `backup.upload` | `false` | Auto-upload to remote backend |
-| `backup.backend` | `local` | Backend: `local`, `s3`, `r2`, `turso`, `d1` |
-| `wal.archive.enabled` | `false` | Archive WAL segments before truncation |
-| `wal.archive.retention_hours` | `168` | WAL archive retention (7 days) |
+| `backup.retention_count` | `24` | Not used yet. Old backups are never removed |
+| `backup.upload` | `false` | Not used. A backup is uploaded when a store is set |
+| `backup.backend` | `local` | Not used to choose the store. Set `RED_BACKEND` instead |
+| `wal.archive.enabled` | `false` | Not used |
+| `wal.archive.retention_hours` | `168` | Not used yet |
 | `wal.archive.prefix` | `wal/` | Remote key prefix for WAL segments |
 | `cdc.enabled` | `true` | Enable change data capture |
 | `cdc.buffer_size` | `100000` | CDC event buffer capacity |

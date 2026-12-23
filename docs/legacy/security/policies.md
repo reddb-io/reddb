@@ -19,8 +19,8 @@ and only the explicit allow / deny statements you write are honored.
 
 Compared with what you already know:
 
-- **Postgres GRANT** is action-on-resource, but is global, has no expiry, no
-  IP gating, and no MFA gating. RedDB policies cover all of those.
+- **Postgres GRANT** is action-on-resource, but is global, has no expiry and
+  no IP gating. RedDB policies cover both.
 - **AWS IAM** has all the gates but takes 80 lines of JSON for "give Alice
   read-only on this table". RedDB drops the unused IAM ceremony (`Sid` is
   optional, no `Principal` block — the principal is whoever attached the
@@ -28,17 +28,38 @@ Compared with what you already know:
 
 ## 5-minute quickstart
 
-Bootstrap an admin, write a policy that lets `alice` read `public.orders`,
+Create an admin, write a policy that lets `alice` read `public.orders`,
 attach it, then simulate both the table allow and a PII column deny.
 
+Start a new, empty server with the preset `production`. It creates the admin and
+gives it a policy that allows everything:
+
 ```bash
-# 1. bootstrap
-curl -sX POST http://127.0.0.1:5000/auth/bootstrap \
+REDDB_USERNAME=admin REDDB_PASSWORD=changeme \
+  red server --bootstrap-preset production --path ./policy-demo/data.rdb \
+  --http-bind 127.0.0.1:5000 --bootstrap-cert-out ./policy-demo-certificate
+```
+
+Keep the file `policy-demo-certificate` private, and don't lose it. The preset uses
+a vault, and the vault can't be opened without this certificate.
+
+> [!WARNING]
+> Don't create the first access policy before the admin has one. The first access
+> policy ends the rights that users have from their role, and this locks the admin
+> out. An admin has no policy if you created it with `POST /auth/bootstrap`, or with
+> `REDDB_USERNAME` and `REDDB_PASSWORD` but without the preset `production`.
+> We saw this in v1.62.23.
+
+Then run these commands in a second terminal:
+
+```bash
+# 1. log in
+curl -sX POST http://127.0.0.1:5000/auth/login \
   -H 'content-type: application/json' \
   -d '{"username":"admin","password":"changeme"}'
-# => {"user":"admin","api_key":"red_ak_..."}
+# => {"ok":true,"token":"...",...}
 
-export ADMIN_TOKEN=red_ak_...
+export ADMIN_TOKEN='<the token>'
 
 # 2. create alice (no role flags needed — policies will gate her)
 curl -sX POST http://127.0.0.1:5000/auth/users \
@@ -82,7 +103,7 @@ curl -sX POST http://127.0.0.1:5000/admin/policies/simulate \
   -H 'content-type: application/json' \
   -d '{"principal":"alice","action":"select","resource":"column:users.email"}'
 # => {"decision":"deny","matched_policy_id":"analyst","matched_sid":"block-pii",
-#     "reason":"explicit deny"}
+#     "reason":"deny at analyst.statement[1] (sid=block-pii)",...}
 ```
 
 Runtime note: table-level `select`/`insert`/`update`/`delete` policy checks
@@ -126,7 +147,6 @@ reference; the cookbook is the implementation playbook.
       "condition": {                // supported keys optional; AND-combined
         "expires_at": "2026-12-31T23:59:59Z",
         "source_ip": ["10.0.0.0/8"],
-        "mfa": true,
         "time_window": { "from": "09:00", "to": "17:00", "tz": "UTC" }
       }
     }
@@ -170,7 +190,7 @@ Field rules:
 | `user:create` | User | Create an auth user. |
 | `user:update` | User | Update non-credential user metadata. |
 | `user:disable` | User | Disable an auth user. |
-| `user:delete` | User | Delete an auth user and revoke sessions/API keys. |
+| `user:delete` | User | Delete an auth user with its grants, attached policies and groups, and revoke sessions/API keys. |
 | `user:password:change` | User | Change another auth user's password. |
 | `user:role:update` | User | Change an auth user's role. |
 | `user:*` | Wildcard | Every user lifecycle verb. |
@@ -178,7 +198,7 @@ Field rules:
 | `admin:audit-read` | Admin | Read the audit log. |
 | `admin:reload` | Admin | Force or request a `SIGHUP`-equivalent reload of runtime secrets where supported. |
 | `admin:lease-promote` | Admin | Promote a follower lease in a replicated cluster. |
-| `config:read` | Config | Read a key from `red.config`. |
+| `config:read` | Config | Read a key from `red.config` or another CONFIG collection. A deny on one entry also refuses reading that collection as a table. |
 | `config:write` | Config | Create or update a key in `red.config`. |
 | `config:delete` | Config | Delete a key from `red.config`. |
 | `config:*` | Wildcard | Every config verb. |
@@ -286,10 +306,23 @@ principal flag.
 - **Type**: array of CIDR strings or single IP strings (IPv4 or IPv6).
 - **Semantics**: OR-of-allow. The statement matches if the client's source IP
   is in *any* CIDR. An empty array matches nothing.
-- **Edge cases**: behind a reverse proxy, RedDB honours `X-Forwarded-For`
-  only when the immediate peer is in the configured trusted-proxy list (see
-  [Transport TLS](transport-tls.md#reverse-proxy-patterns)). Otherwise the
-  raw socket peer address is used.
+- **Address used**: the peer of the socket that reached RedDB, on HTTP, gRPC,
+  RedWire, WebSocket and the PostgreSQL protocol. IPv4 clients of a dual-stack
+  listener are compared as IPv4.
+- **Behind a proxy, load balancer or ingress**: RedDB sees the address of that
+  proxy, not the client's. `X-Forwarded-For` and similar headers are ignored,
+  because any client can send them. To restrict real clients, preserve the
+  source address at the network layer or filter at the proxy.
+- **Unknown address**: Unix sockets and internal calls have no client address.
+  A `deny` with `source_ip` then applies and an `allow` with `source_ip` does
+  not.
+- **Clusters**: the node that receives the request sends the client address to
+  the node that owns the data. During a rolling upgrade, a node on an older
+  version does not send it, so the rule for unknown addresses applies to the
+  requests it forwards. Finish the upgrade before relying on `source_ip`.
+- **Self-lock**: a `deny` on policy administration that also covers loopback
+  (`127.0.0.1`), such as `0.0.0.0/0`, is rejected so that the platform owner
+  can still recover from the server's own host.
 
 ### `mfa`
 
@@ -298,11 +331,11 @@ principal flag.
 ```
 
 - **Type**: boolean.
-- **Semantics**: when `true`, the statement only matches if the session was
-  authenticated with a second factor (TOTP / WebAuthn / mTLS client cert with
-  the `mfa=1` OID extension).
-- **Edge cases**: `mfa: false` is a no-op (does not *forbid* MFA — it just
-  doesn't require it). To deny MFA-elevated calls, write an explicit `deny`.
+- **Not available on live requests yet**: RedDB does not verify a second
+  factor, so no session counts as MFA-authenticated. A statement with
+  `mfa: true` never matches outside the simulator. An `allow` that requires it
+  grants nothing. Do not use it in a `deny`: that `deny` would never apply.
+- **Edge cases**: `mfa: false` is a no-op.
 
 ### `time_window`
 
@@ -401,18 +434,16 @@ Notes:
 
 ```sql
 -- create or replace
-CREATE POLICY 'analyst' AS $$
+CREATE POLICY 'analyst' AS '
 {
+  "id": "analyst",
   "version": 1,
   "statements": [
     { "effect":"allow", "actions":["select"], "resources":["table:public.*"] },
     { "effect":"deny",  "actions":["select"], "resources":["column:users.email"] }
   ]
 }
-$$;
-
--- drop
-DROP POLICY 'analyst';
+';
 
 -- attach / detach
 ATTACH POLICY 'analyst' TO USER alice;
@@ -428,11 +459,14 @@ ALTER USER alice DROP GROUP analysts;
 SHOW POLICIES;
 SHOW POLICIES FOR USER alice;
 SHOW EFFECTIVE PERMISSIONS FOR alice;
-SHOW EFFECTIVE PERMISSIONS FOR alice ON TABLE public.orders;
+SHOW EFFECTIVE PERMISSIONS FOR alice ON table:public.orders;
 
 -- simulate (no side effects)
 SIMULATE alice ACTION select ON table:public.orders;
 SIMULATE alice ACTION delete ON table:audit_logs;
+
+-- drop
+DROP POLICY 'analyst';
 ```
 
 ### Back-compat sugars (still fully supported)
@@ -535,9 +569,12 @@ curl -sX POST http://localhost:5000/admin/policies/simulate \
     "principal": "alice",
     "action":    "select",
     "resource":  "column:users.email",
-    "ctx":       { "source_ip": "10.0.4.7", "mfa": true }
+    "ctx":       { "source_ip": "10.0.4.7" }
   }'
 ```
+
+The simulator uses only the address in `ctx.source_ip`, never the address of
+the administrator who runs it. Without one, the address counts as unknown.
 
 ```json
 {
@@ -636,7 +673,7 @@ For write paths, deny the target column on the matching write action:
 |---|---|
 | **Postgres** | Not built in — needs an external app gate. |
 | **AWS IAM** | `Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }` |
-| **RedDB** | `"condition": { "mfa": true }` on the write statement. |
+| **RedDB** | Not available yet. See [`mfa`](#mfa). |
 
 ### 5. VPN CIDR allowlist
 
@@ -676,7 +713,7 @@ For write paths, deny the target column on the matching write action:
 |---|---|
 | **Postgres** | `ALTER USER ops SUPERUSER;` |
 | **AWS IAM** | `AdministratorAccess` managed policy. |
-| **RedDB** | `{"effect":"allow","actions":["*"],"resources":["*"]}` (recommend pairing with `mfa: true`). |
+| **RedDB** | `{"effect":"allow","actions":["*"],"resources":["*"]}` (recommend pairing with `source_ip` and `expires_at`). |
 
 ### 10. Delegate (WITH GRANT OPTION)
 
@@ -749,7 +786,7 @@ SIMULATE ext.bob ACTION select ON table:billing.invoices;
 -- allowed only inside the window.
 ```
 
-### Recipe 4 — On-call SRE (admin during business hours, MFA)
+### Recipe 4 — On-call SRE (admin during business hours)
 
 ```json
 {
@@ -757,14 +794,13 @@ SIMULATE ext.bob ACTION select ON table:billing.invoices;
   "statements": [
     { "sid":"daytime-admin","effect":"allow","actions":["admin:*"],"resources":["*"],
       "condition": {
-        "time_window": { "from":"08:00","to":"20:00","tz":"UTC" },
-        "mfa": true
+        "time_window": { "from":"08:00","to":"20:00","tz":"UTC" }
       } }
   ]
 }
 ```
 
-### Recipe 5 — Service account (no MFA, IP allowlisted, no admin)
+### Recipe 5 — Service account (IP allowlisted, no admin)
 
 ```json
 {
@@ -838,8 +874,7 @@ SIMULATE ci_runner ACTION select ON table:ci.events;
     { "effect":"allow","actions":["*"],"resources":["*"],
       "condition": {
         "valid_from":  "2026-04-26T14:31:00Z",
-        "expires_at":  "2026-04-26T15:01:00Z",
-        "mfa": true
+        "expires_at":  "2026-04-26T15:01:00Z"
       } }
   ]
 }
@@ -934,9 +969,9 @@ evaluation costs predictable.
 - **Explicit deny supersedes** — useful for blanket "no PII anywhere" rules
   that you can attach via a group and never have to remember when writing a
   per-team policy.
-- **Conditions evaluated server-side** — `mfa`, `source_ip`, `time_window`,
-  and `expires_at` are read from server-side context, never from the
-  request body. The client cannot lie about MFA.
+- **Conditions evaluated server-side** — `source_ip`, `time_window` and
+  `expires_at` are read from server-side context, never from the request body
+  or its headers. `mfa` is not available on live requests yet.
 - **Audit log carries `matched_sid`** — postmortems can pinpoint *which
   statement* allowed or denied something, not just *which policy*.
 - **Tenant scoping** — engine refuses cross-tenant resources unless the
@@ -1075,9 +1110,8 @@ For application-level versioning, embed the version in the id:
 `analyst-v3`.
 
 **Q. Can I export to AWS IAM?**
-A. Not exactly — RedDB resources don't have ARNs and condition keys differ.
-But the structure maps well; we ship `red admin export-policies --format=iam`
-that emits a best-effort translation suitable for human review.
+A. No, there is no export command. RedDB resources don't have ARNs, and the condition
+keys differ. The structure is similar, so you can translate a policy by hand.
 
 **Q. How does this play with RLS?**
 A. RLS evaluates *after* policy authorization. Policy says "can alice run

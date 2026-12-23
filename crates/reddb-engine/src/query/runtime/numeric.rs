@@ -18,6 +18,11 @@ pub fn arith_binop(op: &str, a: Value, b: Value) -> Value {
             return result.unwrap_or(Value::Null);
         }
     }
+    if let Some(exact) = super::expression::lowered_arithmetic(op)
+        .and_then(|op| super::expression::exact_integer_arith(op, &a, &b))
+    {
+        return Value::Integer(exact);
+    }
 
     let (lhs, rhs) = match (value_as_number(&a), value_as_number(&b)) {
         (Some(l), Some(r)) => (l, r),
@@ -145,6 +150,8 @@ pub fn cast_value_to(src: &Value, target: reddb_types::DataType) -> Value {
         (Value::Text(text), DT::Json) => {
             reddb_types::coerce::cast_text_to_sql_json(text).unwrap_or(Value::Null)
         }
+        // The display form of a text has quotes.
+        (Value::Text(_), DT::Text) => src.clone(),
         (v, DT::Text) => Value::text(
             reddb_types::coerce::sql_timestamp_text(v).unwrap_or_else(|| v.display_string()),
         ),

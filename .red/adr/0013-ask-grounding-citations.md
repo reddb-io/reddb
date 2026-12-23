@@ -98,7 +98,7 @@ Same question + same data → same answer. This is what makes caching, testing, 
 Configurable settings, defaults conservative:
 
 - `ask.max_prompt_tokens` (default 8192)
-- `ask.max_completion_tokens` (default 1024)
+- `ask.max_completion_tokens` (default 2048)
 - `ask.max_sources_bytes` (default 262144)
 - `ask.timeout_ms` (default 30000)
 - `ask.daily_cost_cap_usd` (default unlimited, per tenant)

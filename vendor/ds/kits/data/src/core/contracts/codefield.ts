@@ -1,16 +1,28 @@
 import type { CodeFieldGrammar, CodeFieldSuggestion, VariableResolution } from "../../code-field";
 /** Portable CodeField properties shared by native adapters. */
 export interface CodeFieldContract {
-    /** Visible name for the code control. */
+    /** Name of the code control, shown above it and announced with it. */
     label: string;
+    /**
+         * Keeps the label for assistive technology and takes it out of the layout, for a field whose
+         * name already shows beside it. Defaults to `false`.
+         */
+    labelHidden?: boolean;
     /**
          * The field's text. Bindable: every edit and accepted completion writes the new text back;
          * empty when omitted.
          */
     value?: string;
-    /** Caller-supplied syntax and completion behavior. */
+    /**
+         * Highlights the text as this language: `sql` (with RedDB's own commands), `json`,
+         * `typescript`, `bash` or any other name CodeBlock takes. With `resolved`, `{{variables}}`
+         * are marked over it. Completion of `{{names}}` works either way. SQL and JSON are built in; the
+         * browser downloads the others once, when a field needs one.
+         */
+    language?: string;
+    /** Caller-supplied syntax and completion behavior; it wins over `language`. */
     grammar?: CodeFieldGrammar;
-    /** Names resolved by the reference grammar when no custom grammar is supplied. */
+    /** Names the built-in `{{variable}}` grammar marks as resolved; any other name is marked unresolved. */
     resolved?: VariableResolution;
     /**
          * Completion candidates for the listbox under the field, as plain strings or objects with

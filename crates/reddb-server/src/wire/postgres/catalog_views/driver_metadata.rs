@@ -200,10 +200,7 @@ impl MetadataQuery {
             ));
         }
         if matches!(self, Self::Tables | Self::HasConstraint) {
-            let rows = runtime
-                .execute_query("SELECT * FROM red.collections")?
-                .result
-                .records;
+            let rows = runtime.collections_for_caller()?;
             let table = text(0).filter(|name| {
                 rows.iter().any(|row| {
                     !bool_value(row, "internal")
@@ -225,10 +222,7 @@ impl MetadataQuery {
             return Ok(count_result(usize::from(exists)));
         }
         if matches!(self, Self::HasIndex) {
-            let rows = runtime
-                .execute_query("SELECT * FROM red.indices")?
-                .result
-                .records;
+            let rows = runtime.indexes_for_caller()?;
             return Ok(count_result(
                 rows.iter()
                     .filter(|row| {
@@ -266,10 +260,7 @@ impl MetadataQuery {
             self,
             Self::HasColumn | Self::Comment | Self::PrimaryKeyColumn
         ) {
-            let columns = runtime
-                .execute_query("SELECT * FROM red.columns")?
-                .result
-                .records;
+            let columns = runtime.columns_for_caller()?;
             let column = columns.iter().find(|row| {
                 text_value_opt(row, "collection").as_deref() == text(0)
                     && text_value_opt(row, "name").as_deref() == text(1)
@@ -335,11 +326,7 @@ impl MetadataQuery {
         };
         let contract = runtime.db().collection_contract_arc(table);
         let def = contract.as_ref().and_then(|c| c.table_def.as_ref());
-        for row in runtime
-            .execute_query("SELECT * FROM red.columns")?
-            .result
-            .records
-        {
+        for row in runtime.columns_for_caller()? {
             if text_value_opt(&row, "collection").as_deref() != Some(table) {
                 continue;
             }
@@ -475,7 +462,7 @@ impl MetadataQuery {
             };
             let mut record = UnifiedRecord::new();
             for (name, value) in fields.iter().zip(values) {
-                record.set(*name, value);
+                record.set(name, value);
             }
             output.push(record);
         }

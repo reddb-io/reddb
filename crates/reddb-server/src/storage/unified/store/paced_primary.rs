@@ -2083,6 +2083,113 @@ mod tests {
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 
+    /// The check ahead of a checkpoint may find a row published as it is and
+    /// leave its table to a delta (B-538). A row that changes after the check
+    /// must still be written.
+    #[test]
+    fn a_row_that_changes_after_the_check_is_published_with_its_change() {
+        run_with_server_stack(|| {
+            use crate::runtime::mvcc::set_current_connection_id;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("late.rdb");
+            let rt = open_disk_runtime(&path);
+            let run = |connection: u64, sql: &str| {
+                set_current_connection_id(connection);
+                rt.execute_query(sql).expect(sql);
+            };
+            run(1, "CREATE TABLE late (id INTEGER, grp INTEGER, val TEXT)");
+            insert_rows(&rt, "late", 0..2_048);
+            rt.checkpoint().expect("publish the table");
+            insert_rows(&rt, "late", 2_048..3_072);
+
+            // Rows 0 and 1: loaded from disk by a removal that a walk of the
+            // table keeps out. Row 2: replaced by an open transaction.
+            let store = rt.db().store();
+            let manager = store.get_collection("late").expect("collection");
+            let mut ids = Vec::new();
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    ids.push(entity.id);
+                    true
+                })
+                .expect("row ids");
+            ids.sort_unstable();
+            let loaded = [ids[0], ids[1]];
+            manager
+                .try_for_each_entity(usize::MAX, |_| {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            for id in loaded {
+                                let removed = manager
+                                    .delete_batch_between_walks(&[id], Duration::from_millis(5))
+                                    .expect("removal");
+                                assert!(removed.is_empty(), "nothing was walking");
+                            }
+                        });
+                    });
+                    false
+                })
+                .expect("walk");
+            for id in loaded {
+                assert!(manager.get_with(id, |_| ()).is_some(), "not loaded");
+            }
+            run(2, "BEGIN");
+            run(2, "UPDATE late SET val = 'committed late' WHERE id = 2");
+
+            let prepared = store
+                .prepare_paced_primary(16 * 1024 * 1024)
+                .expect("prepare")
+                .expect("a prepared delta");
+            assert!(prepared.get("late").is_none(), "the table was copied");
+
+            run(1, "UPDATE late SET val = 'updated late' WHERE id = 0");
+            run(1, "DELETE FROM late WHERE id = 1");
+            run(2, "COMMIT");
+            store
+                .persist_checkpoint(
+                    false,
+                    Some(&prepared),
+                    super::super::checkpoint_delta::ReaderDeferral::Never,
+                    None,
+                    &HashMap::new(),
+                )
+                .expect("publication");
+
+            // What this checkpoint left on disk, not what closing would add.
+            let copy = tempfile::tempdir().expect("copy directory");
+            for file in std::fs::read_dir(dir.path()).expect("list files") {
+                let file = file.expect("file");
+                if file.file_type().expect("file type").is_file() {
+                    std::fs::copy(file.path(), copy.path().join(file.file_name())).expect("copy");
+                }
+            }
+            let reopened = open_disk_runtime(&copy.path().join("late.rdb"));
+            for runtime in [&rt, &reopened] {
+                set_current_connection_id(1);
+                let read = |sql: &str| {
+                    runtime
+                        .execute_query(sql)
+                        .expect(sql)
+                        .result
+                        .records
+                        .iter()
+                        .map(|row| row.get("v").expect("value").display_string())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(read("SELECT COUNT(*) AS v FROM late"), ["3071"]);
+                assert_eq!(
+                    read("SELECT val AS v FROM late WHERE id = 0"),
+                    ["'updated late'"]
+                );
+                assert!(read("SELECT val AS v FROM late WHERE id = 1").is_empty());
+                assert_eq!(
+                    read("SELECT val AS v FROM late WHERE id = 2"),
+                    ["'committed late'"]
+                );
+            }
+        });
+    }
+
     #[test]
     fn paced_primary_stages_multiple_dirty_collections_off_lock_and_catches_up() {
         run_with_server_stack(|| {

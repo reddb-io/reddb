@@ -13,8 +13,7 @@ Fontes a varrer:
 - `reddb/docs/data-models/*.md` (queues, documents, timeseries, kv, vectors, graph)
 - `reddb/docs/query/*.md` (select, insert, update, delete, joins, transactions)
 - `reddb/docs/guides/*.md` (vector clustering, eventual consistency, ask-your-database, etc)
-- `rdb-lair/apps/landing/src/routes/+page.svelte`
-- `rdb-lair/apps/landing/src/lib/data/data-types.ts`
+- the examples on the landing page
 
 Estimativa: ~40 cases positivos novos (alguns podem ser variantes do mesmo form, mantém todos).
 

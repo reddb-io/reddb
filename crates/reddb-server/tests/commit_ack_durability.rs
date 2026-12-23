@@ -54,7 +54,7 @@ fn ack_timeout_is_uncertain_even_without_the_old_opt_in_flag() {
             .enforce_commit_policy_for_request(lsn, Some(CommitPolicy::AckN(1)))
             .expect_err("policy must reject this operation");
         assert!(matches!(error, RedDBError::CommitUncertain { lsn: actual, .. } if actual == lsn));
-        assert!(error.to_string().contains("local commit is durable"));
+        assert!(error.to_string().contains("is stored on this server"));
         assert_eq!(
             runtime
                 .execute_query("SELECT id FROM commits")
@@ -109,6 +109,8 @@ fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let _timeout = EnvGuard::set("RED_REPLICATION_ACK_TIMEOUT_MS", Some("1"));
     let runtime = primary();
+    // Creating the table is replicated too.
+    let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
     set_current_connection_id(9101);
@@ -122,11 +124,11 @@ fn explicit_transaction_defers_ack_and_retains_its_strongest_policy_until_commit
         )
         .expect("valid primary setup or SQL statement");
     assert!(staged.bookmark.is_none());
-    assert_eq!(runtime.primary_logical_head_lsn(), 0);
+    assert_eq!(runtime.primary_logical_head_lsn(), start);
     let error = executor
         .execute(QueryRequest::sql("COMMIT", vec![]))
         .expect_err("policy must reject this operation");
-    assert!(matches!(error, RedDBError::CommitUncertain { lsn: 1, .. }));
+    assert!(matches!(error, RedDBError::CommitUncertain { lsn, .. } if lsn == start + 1));
     assert!(!runtime.connection_in_transaction(9101));
     assert_eq!(
         runtime
@@ -151,6 +153,8 @@ fn rollback_discards_the_transaction_ack_requirement() {
     let _lock = ENV.lock().expect("environment lock");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
+    // Creating the table is replicated too.
+    let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
     set_current_connection_id(9102);
@@ -172,7 +176,7 @@ fn rollback_discards_the_transaction_ack_requirement() {
             vec![],
         ))
         .expect("valid primary setup or SQL statement");
-    assert_eq!(runtime.primary_logical_head_lsn(), 1);
+    assert_eq!(runtime.primary_logical_head_lsn(), start + 1);
 }
 
 #[test]
@@ -180,6 +184,8 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
     let _lock = ENV.lock().expect("environment lock");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
+    // Creating the table is replicated too.
+    let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
     for policy in [
@@ -207,7 +213,7 @@ fn unsupported_or_invalid_durability_is_rejected_before_mutation() {
         .result
         .records
         .is_empty());
-    assert_eq!(runtime.primary_logical_head_lsn(), 0);
+    assert_eq!(runtime.primary_logical_head_lsn(), start);
 }
 
 #[test]
@@ -265,6 +271,8 @@ fn commit_cannot_downgrade_the_transaction_policy() {
     let _lock = ENV.lock().expect("environment lock");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
+    // Creating the table is replicated too.
+    let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
     set_current_connection_id(9103);
@@ -284,7 +292,7 @@ fn commit_cannot_downgrade_the_transaction_policy() {
         .execute(QueryRequest::sql("COMMIT", vec![]).with_commit_policy(CommitPolicy::Local))
         .is_err());
     assert!(runtime.connection_in_transaction(9103));
-    assert_eq!(runtime.primary_logical_head_lsn(), 0);
+    assert_eq!(runtime.primary_logical_head_lsn(), start);
     executor
         .execute(QueryRequest::sql("ROLLBACK", vec![]))
         .expect("valid primary setup or SQL statement");
@@ -302,6 +310,8 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
     runtime
         .execute_query("CREATE TABLE commits (id INT)")
         .expect("valid primary setup or SQL statement");
+    // Creating the table is replicated too.
+    let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
     set_current_connection_id(9104);
@@ -320,17 +330,17 @@ fn transaction_cannot_replace_ack_count_with_a_smaller_quorum() {
             .expect_err("policy must reject this operation");
         assert!(error.to_string().contains("cannot mix"), "{error}");
         assert!(runtime.connection_in_transaction(9104));
-        assert_eq!(runtime.primary_logical_head_lsn(), 0);
+        assert_eq!(runtime.primary_logical_head_lsn(), start);
     }
     // One durable replica cannot satisfy the retained AckN(2) requirement.
     runtime
-        .ack_primary_replica_lsn_and_prune("replica-a", 1, 1, 0, 0)
+        .ack_primary_replica_lsn_and_prune("replica-a", start + 1, start + 1, 0, 0)
         .expect("valid primary setup or SQL statement");
     let error = executor
         .execute(QueryRequest::sql("WITHIN TENANT 'acme' COMMIT", vec![]))
         .expect_err("policy must reject this operation");
     assert!(
-        matches!(error, RedDBError::CommitUncertain { lsn: 1, .. }),
+        matches!(error, RedDBError::CommitUncertain { lsn, .. } if lsn == start + 1),
         "{error}"
     );
     assert_eq!(
@@ -349,6 +359,8 @@ fn cte_reads_do_not_acquire_a_write_commit_policy() {
     let _lock = ENV.lock().expect("environment lock");
     let _policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", None);
     let runtime = primary();
+    // Creating the table is replicated too.
+    let start = runtime.primary_logical_head_lsn();
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
     let _strict = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", Some("ack_n=1"));
@@ -362,5 +374,5 @@ fn cte_reads_do_not_acquire_a_write_commit_policy() {
         )
         .expect("valid primary setup or SQL statement");
     assert!(result.result.records.is_empty());
-    assert_eq!(runtime.primary_logical_head_lsn(), 0);
+    assert_eq!(runtime.primary_logical_head_lsn(), start);
 }

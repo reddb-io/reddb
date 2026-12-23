@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
-use super::metadata::{Metadata, MetadataFilter, MetadataStorage};
+use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataStorage};
 use super::segment_graph_index::SegmentGraphIndex;
 use super::segment_key_lookup::SegmentKeyLookup;
 use super::segment_unique_key::SegmentUniqueKey;
@@ -755,6 +755,10 @@ impl GrowingSegment {
             bounds.1 = bounds.1.max(self.row_count.max_xid);
         }
         self.published_count = (self.row_count.rows, blocked);
+    }
+
+    pub(crate) fn metadata_fields(&self, id: EntityId) -> Option<&MetadataFields> {
+        self.metadata.fields(id)
     }
 
     pub(crate) fn has_entity_metadata(&self) -> bool {
@@ -1618,6 +1622,43 @@ impl GrowingSegment {
         self.release_memory(removed);
         self.add_memory(added);
         compacted
+    }
+
+    /// Rows stored by position only, and the most values one of them holds.
+    pub(crate) fn positional_rows(&self) -> (usize, usize) {
+        self.flat_entities
+            .iter()
+            .chain(self.entities.values())
+            .filter_map(|entity| entity.data.as_row())
+            .filter(|row| row.is_positional())
+            .fold((0, 0), |(rows, widest), row| {
+                (rows + 1, widest.max(row.columns.len()))
+            })
+    }
+
+    /// Give every positional row the names in `schema`. The summaries were
+    /// built without these columns, so add the rows to them.
+    pub(crate) fn name_positional_rows(&mut self, schema: &std::sync::Arc<Vec<String>>) {
+        let mut flat = std::mem::take(&mut self.flat_entities);
+        let mut hashed = std::mem::take(&mut self.entities);
+        for entity in flat.iter_mut().chain(hashed.values_mut()) {
+            match &mut entity.data {
+                EntityData::Row(row) if row.is_positional() => {
+                    row.schema = Some(std::sync::Arc::clone(schema));
+                }
+                _ => continue,
+            }
+            self.update_col_zones_from_entity(entity);
+            if let Some(index) = self.key_lookup.as_mut() {
+                index.insert(entity);
+            }
+        }
+        self.flat_entities = flat;
+        self.entities = hashed;
+        self.invalidate_unique_key_lookup();
+        if !self.sealed_col_zones.is_empty() {
+            self.rebuild_sealed_col_zones();
+        }
     }
 
     /// This segment's approximate resident bytes. One relaxed load — the

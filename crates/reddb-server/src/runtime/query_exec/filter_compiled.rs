@@ -34,7 +34,7 @@ use super::helpers::{evaluate_entity_filter, native_filter_value};
 use super::*;
 use crate::storage::unified::entity::{field_name_bloom, EntityData, EntityKind, UnifiedEntity};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
-use reddb_types::Value;
+use reddb_types::{DataType, Value};
 
 /// Pre-classified field reference. The classifier in
 /// [`classify_field`] turns every `FieldRef` into one of these
@@ -64,8 +64,6 @@ pub enum EntityFieldKind {
     /// (named path). Replaces `RowField` when the collection schema is
     /// available at filter compile time.
     RowFieldFast { name: String, idx: u16 },
-    /// Positional row column `c0`, `c1`, ... — bypasses field-name lookup.
-    RowFieldPosition(usize),
     /// Document path traversal (`column.nested.field`). Falls back
     /// to the slow `resolve_entity_document_path` only on rows
     /// that have a matching root field.
@@ -141,14 +139,6 @@ fn classify_field_inner(
     // Document path? Detected by the dot-separator in the column.
     if column.contains('.') {
         return EntityFieldKind::DocumentPath(column.to_string());
-    }
-
-    // Positional column shortcut: `c0`, `c1`, ...
-    if let Some(idx) = column
-        .strip_prefix('c')
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        return EntityFieldKind::RowFieldPosition(idx);
     }
 
     // Schema-resolved fast path: when the collection schema is known at
@@ -276,149 +266,39 @@ pub(crate) fn resolve_kind<'a>(
                 None
             }
         }
-        EntityFieldKind::RowField(name) => {
-            // Hot path: SQL column on a TableRow.
-            if let Some(row) = entity.data.as_row() {
-                // Single-source document: bare fields offset-read from the body.
-                if let Some(v) = document_body_field(row, name) {
-                    return Some(Cow::Owned(v));
-                }
-                if let Some(v) = row.get_field(name) {
-                    return Some(Cow::Borrowed(v));
-                }
-                // Document without a body-promoted `id` falls back to the
-                // entity logical id — keeps `WHERE id = <v>` matching the
-                // stable row identity (#1363) without overriding a real
-                // `id` column or a body-promoted `id` field above.
-                if name == "id" && row_has_document_body(row) {
-                    return Some(Cow::Owned(Value::UnsignedInteger(
-                        entity.logical_id().raw(),
-                    )));
-                }
+        EntityFieldKind::RowField(name) => resolve_named_field(name, entity),
+        EntityFieldKind::RowFieldFast { name, idx } => {
+            // Only rows keep their values in schema order. A graph node with a
+            // declared column holds the value under its name.
+            let Some(row) = entity.data.as_row() else {
+                return resolve_named_field(name, entity);
+            };
+            // Single-source document: offset-read the promoted field
+            // straight from the body when it is no longer materialised.
+            if let Some(v) = document_body_field(row, name) {
+                return Some(Cow::Owned(v));
             }
-            // Graph node / edge property fallback for queries that
-            // run against graph data with column-style references.
-            if let EntityData::Node(ref node) = entity.data {
-                if let Some(v) = node.properties.get(name) {
-                    return Some(Cow::Borrowed(v));
-                }
+            // Fast path (bulk-insert entities): columns[] in schema order, O(1).
+            if row.named.is_none()
+                && row.schema.as_ref().is_none_or(|schema| {
+                    schema
+                        .get(*idx as usize)
+                        .is_some_and(|column| column == name)
+                })
+            {
+                return row.columns.get(*idx as usize).map(Cow::Borrowed);
             }
-            if let EntityData::Edge(ref edge) = entity.data {
-                if let Some(v) = edge.properties.get(name) {
-                    return Some(Cow::Borrowed(v));
-                }
+            // Fallback (single-insert entities): named HashMap, also O(1).
+            if let Some(v) = row.get_field(name) {
+                return Some(Cow::Borrowed(v));
             }
-            // EntityKind top-level fields (`label`, `node_type` on
-            // GraphNode; `label`, `from_node`, `to_node` on GraphEdge).
-            // Mirrors `resolve_entity_field` in helpers.rs so a SQL
-            // predicate like `WHERE label = 'X'` matches a node whose
-            // `label` lives on the kind, not in `properties`.
-            match &entity.kind {
-                EntityKind::GraphNode(ref gn) => match name.as_str() {
-                    "label" => {
-                        return Some(Cow::Owned(Value::text(gn.label.to_string())));
-                    }
-                    "node_type" => {
-                        return Some(Cow::Owned(Value::text(gn.node_type.to_string())));
-                    }
-                    _ => {}
-                },
-                EntityKind::GraphEdge(ref ge) => match name.as_str() {
-                    "label" => {
-                        return Some(Cow::Owned(Value::text(ge.label.to_string())));
-                    }
-                    "from_rid" => {
-                        if let Ok(id) = ge.from_node.parse::<u64>() {
-                            return Some(Cow::Owned(Value::UnsignedInteger(id)));
-                        }
-                    }
-                    "to_rid" => {
-                        if let Ok(id) = ge.to_node.parse::<u64>() {
-                            return Some(Cow::Owned(Value::UnsignedInteger(id)));
-                        }
-                    }
-                    "from_node" => {
-                        return Some(Cow::Owned(Value::text(ge.from_node.to_string())));
-                    }
-                    "to_node" => {
-                        return Some(Cow::Owned(Value::text(ge.to_node.to_string())));
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-            if let EntityData::TimeSeries(ref ts) = entity.data {
-                return match name.as_str() {
-                    "metric" => Some(Cow::Owned(Value::text(ts.metric.as_str()))),
-                    "timestamp_ns" | "timestamp" | "time" => {
-                        Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)))
-                    }
-                    "value" => Some(Cow::Owned(Value::Float(ts.value))),
-                    "tags" => Some(Cow::Owned(json_writers::timeseries_tags_json_value(
-                        &ts.tags,
-                    ))),
-                    _ => ts.fields.get(name).map(Cow::Borrowed),
-                };
-            }
-            if let Some(value) = native_filter_value(&entity.data, name) {
-                return Some(Cow::Owned(value));
-            }
-            // `id` aliases the entity logical id when no real column or
-            // property named `id` exists — mirrors `resolve_entity_field`
-            // so documents/KV match `WHERE id = <v>` by logical id.
-            if name == "id" {
+            if name == "id" && row_has_document_body(row) {
                 return Some(Cow::Owned(Value::UnsignedInteger(
                     entity.logical_id().raw(),
                 )));
             }
             None
         }
-        EntityFieldKind::RowFieldFast { name, idx } => {
-            if let Some(row) = entity.data.as_row() {
-                // Single-source document: offset-read the promoted field
-                // straight from the body when it is no longer materialised.
-                if let Some(v) = document_body_field(row, name) {
-                    return Some(Cow::Owned(v));
-                }
-                // Fast path (bulk-insert entities): columns[] in schema order, O(1).
-                if row.named.is_none()
-                    && row.schema.as_ref().is_none_or(|schema| {
-                        schema
-                            .get(*idx as usize)
-                            .is_some_and(|column| column == name)
-                    })
-                {
-                    return row.columns.get(*idx as usize).map(Cow::Borrowed);
-                }
-                // Fallback (single-insert entities): named HashMap, also O(1).
-                if let Some(v) = row.get_field(name) {
-                    return Some(Cow::Borrowed(v));
-                }
-                if name == "id" && row_has_document_body(row) {
-                    return Some(Cow::Owned(Value::UnsignedInteger(
-                        entity.logical_id().raw(),
-                    )));
-                }
-            }
-            if let EntityData::TimeSeries(ref ts) = entity.data {
-                return match name.as_str() {
-                    "metric" => Some(Cow::Owned(Value::text(ts.metric.as_str()))),
-                    "timestamp_ns" | "timestamp" | "time" => {
-                        Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)))
-                    }
-                    "value" => Some(Cow::Owned(Value::Float(ts.value))),
-                    "tags" => Some(Cow::Owned(json_writers::timeseries_tags_json_value(
-                        &ts.tags,
-                    ))),
-                    _ => ts.fields.get(name).map(Cow::Borrowed),
-                };
-            }
-            native_filter_value(&entity.data, name).map(Cow::Owned)
-        }
-        EntityFieldKind::RowFieldPosition(idx) => entity
-            .data
-            .as_row()
-            .and_then(|row| row.columns.get(*idx).map(Cow::Borrowed)),
         EntityFieldKind::DocumentPath(_path) => {
             // Document path needs the slow walker because the path
             // segments are dynamic. Compile-time we can't resolve
@@ -427,6 +307,130 @@ pub(crate) fn resolve_kind<'a>(
         }
         EntityFieldKind::Unknown => None,
     }
+}
+
+/// Read a user column by its name from any kind of entity.
+fn resolve_named_field<'a>(name: &'a str, entity: &'a UnifiedEntity) -> Option<Cow<'a, Value>> {
+    // Hot path: SQL column on a TableRow.
+    if let Some(row) = entity.data.as_row() {
+        // Single-source document: bare fields offset-read from the body.
+        if let Some(v) = document_body_field(row, name) {
+            return Some(Cow::Owned(v));
+        }
+        if let Some(v) = row.get_field(name) {
+            return Some(Cow::Borrowed(v));
+        }
+        // Document without a body-promoted `id` falls back to the
+        // entity logical id — keeps `WHERE id = <v>` matching the
+        // stable row identity (#1363) without overriding a real
+        // `id` column or a body-promoted `id` field above.
+        if name == "id" && row_has_document_body(row) {
+            return Some(Cow::Owned(Value::UnsignedInteger(
+                entity.logical_id().raw(),
+            )));
+        }
+    }
+    // Graph node / edge property fallback for queries that
+    // run against graph data with column-style references.
+    if let EntityData::Node(ref node) = entity.data {
+        if let Some(v) = node.properties.get(name) {
+            return Some(Cow::Borrowed(v));
+        }
+    }
+    if let EntityData::Edge(ref edge) = entity.data {
+        if let Some(v) = edge.properties.get(name) {
+            return Some(Cow::Borrowed(v));
+        }
+    }
+    // EntityKind top-level fields (`label`, `node_type` on
+    // GraphNode; `label`, `from_node`, `to_node` on GraphEdge).
+    // Mirrors `resolve_entity_field` in helpers.rs so a SQL
+    // predicate like `WHERE label = 'X'` matches a node whose
+    // `label` lives on the kind, not in `properties`.
+    match &entity.kind {
+        EntityKind::GraphNode(ref gn) => match name {
+            "label" => {
+                return Some(Cow::Owned(Value::text(gn.label.to_string())));
+            }
+            "node_type" => {
+                return Some(Cow::Owned(Value::text(gn.node_type.to_string())));
+            }
+            _ => {}
+        },
+        EntityKind::GraphEdge(ref ge) => match name {
+            "label" => {
+                return Some(Cow::Owned(Value::text(ge.label.to_string())));
+            }
+            "from_rid" => {
+                if let Ok(id) = ge.from_node.parse::<u64>() {
+                    return Some(Cow::Owned(Value::UnsignedInteger(id)));
+                }
+            }
+            "to_rid" => {
+                if let Ok(id) = ge.to_node.parse::<u64>() {
+                    return Some(Cow::Owned(Value::UnsignedInteger(id)));
+                }
+            }
+            "from_node" => {
+                return Some(Cow::Owned(Value::text(ge.from_node.to_string())));
+            }
+            "to_node" => {
+                return Some(Cow::Owned(Value::text(ge.to_node.to_string())));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    if let EntityData::TimeSeries(ref ts) = entity.data {
+        return match name {
+            "metric" => Some(Cow::Owned(Value::text(ts.metric.as_str()))),
+            "timestamp_ns" | "timestamp" | "time" => {
+                Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)))
+            }
+            "value" => Some(Cow::Owned(Value::Float(ts.value))),
+            "tags" => Some(Cow::Owned(json_writers::timeseries_tags_json_value(
+                &ts.tags,
+            ))),
+            _ => ts.fields.get(name).map(Cow::Borrowed),
+        };
+    }
+    if let Some(value) = native_filter_value(&entity.data, name) {
+        return Some(Cow::Owned(value));
+    }
+    // `id` aliases the entity logical id when no real column or
+    // property named `id` exists — mirrors `resolve_entity_field`
+    // so documents/KV match `WHERE id = <v>` by logical id.
+    if name == "id" {
+        return Some(Cow::Owned(Value::UnsignedInteger(
+            entity.logical_id().raw(),
+        )));
+    }
+    None
+}
+
+/// The type for which a hash lookup in this list is the whole answer: every
+/// value has it, and two values of it are equal only when they are the same.
+fn hashed_type(values: &[Value]) -> Option<DataType> {
+    let mut types = values
+        .iter()
+        .filter(|value| !value.is_null())
+        .map(Value::data_type);
+    let first = types.next()?;
+    // `7` and `7.0` are one number in two spellings.
+    let one_spelling = !matches!(first, DataType::DecimalText | DataType::Money);
+    (one_spelling && types.all(|other| other == first)).then_some(first)
+}
+
+/// A long `IN` list finds what a short one finds: `7` in a column of another
+/// number type, a moment in seconds next to milliseconds.
+fn equals_unhashed(candidate: &Value, set: &HashSet<Value>, hashed: Option<DataType>) -> bool {
+    !matches!(
+        candidate,
+        Value::Null | Value::Secret(_) | Value::Password(_)
+    ) && hashed != Some(candidate.data_type())
+        && set
+            .iter()
+            .any(|value| crate::runtime::join_filter::runtime_values_equal(candidate, value))
 }
 
 fn row_has_document_body(row: &crate::storage::unified::entity::RowData) -> bool {
@@ -477,6 +481,7 @@ pub enum CompiledEntityOp {
     InSet {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
+        hashed: Option<DataType>,
     },
     /// IN-list with > IN_BLOOM_THRESHOLD values: SplitBlockBloom pre-filter + HashSet fallback.
     /// Bloom eliminates ~99% of non-matching rows before touching the HashSet.
@@ -484,6 +489,7 @@ pub enum CompiledEntityOp {
     InBloom {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
+        hashed: Option<DataType>,
         bloom: Arc<crate::storage::primitives::split_block_bloom::SplitBlockBloom>,
     },
     Like {
@@ -838,15 +844,23 @@ impl CompiledEntityFilter {
                         .unwrap_or(false);
                     push!(result);
                 }
-                CompiledEntityOp::InSet { kind, set } => {
+                CompiledEntityOp::InSet { kind, set, hashed } => {
                     // O(1) HashSet::contains — built once at compile time
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()
-                        .map(|candidate| set.contains(candidate.as_ref()))
+                        .map(|candidate| {
+                            set.contains(candidate.as_ref())
+                                || equals_unhashed(candidate.as_ref(), set, *hashed)
+                        })
                         .unwrap_or(false);
                     push!(result);
                 }
-                CompiledEntityOp::InBloom { kind, set, bloom } => {
+                CompiledEntityOp::InBloom {
+                    kind,
+                    set,
+                    hashed,
+                    bloom,
+                } => {
                     // Two-stage: bloom pre-filter eliminates ~99% of misses before HashSet probe.
                     let result = resolve_filter_kind(kind, entity)?
                         .as_ref()
@@ -854,7 +868,8 @@ impl CompiledEntityFilter {
                             let h = crate::storage::primitives::split_block_bloom::hash_value_u32(
                                 candidate.as_ref(),
                             );
-                            bloom.probe(h) && set.contains(candidate.as_ref())
+                            (bloom.probe(h) && set.contains(candidate.as_ref()))
+                                || equals_unhashed(candidate.as_ref(), set, *hashed)
                         })
                         .unwrap_or(false);
                     push!(result);
@@ -1121,6 +1136,7 @@ fn compile_into(
                 ops.push(CompiledEntityOp::InSet {
                     kind,
                     set: Arc::new(set),
+                    hashed: hashed_type(values),
                 });
             } else {
                 // Build HashSet for exact membership + SplitBlockBloom for pre-filter.
@@ -1135,6 +1151,7 @@ fn compile_into(
                 ops.push(CompiledEntityOp::InBloom {
                     kind,
                     set: Arc::new(set),
+                    hashed: hashed_type(values),
                     bloom: Arc::new(bloom),
                 });
             }
@@ -1247,14 +1264,14 @@ mod tests {
     }
 
     #[test]
-    fn classify_positional_column() {
+    fn classify_column_named_like_a_position() {
         let f = FieldRef::TableColumn {
             table: String::new(),
             column: "c3".to_string(),
         };
         match classify_field(&f, "users", "u") {
-            EntityFieldKind::RowFieldPosition(3) => {}
-            other => panic!("expected RowFieldPosition(3), got {other:?}"),
+            EntityFieldKind::RowField(name) => assert_eq!(name, "c3"),
+            other => panic!("expected RowField(c3), got {other:?}"),
         }
     }
 

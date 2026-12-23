@@ -1,6 +1,33 @@
 # Eventual Consistency
 
-RedDB implements an eventual consistency model inspired by the transaction-log-and-consolidation pattern. This guide covers the theory behind it, how RedDB implements it, and how to use it across all deployment modes.
+RedDB implements an eventual consistency model inspired by the transaction-log-and-consolidation pattern. This guide covers the theory behind it, how RedDB implements it, and what works today.
+
+> [!WARNING]
+> **For counters on a server, use `UPDATE`:**
+>
+> ```sql
+> UPDATE urls SET clicks = clicks + 1 WHERE slug = 'home'
+> ```
+>
+> It is atomic, so increments from several clients at the same time all count.
+>
+> The counters on this page can only change rows that the embedded Rust API
+> created with `db.row(...)`, and only until a checkpoint moves the row to disk.
+> All other rows are refused with an error, and nothing changes: rows created
+> with SQL or over HTTP, documents, keys, graphs and vectors. A row that was
+> last changed with an HTTP `PATCH` may be accepted until the next checkpoint.
+>
+> **Up to v1.62.23 there was no error.** The answer was `ok: true`, and
+> `consolidate` reported the amounts as applied, but they never reached the row.
+> The amounts are still in the log. If you used counters on one of these
+> versions, compare them with the field, here for `clicks` in `urls`:
+>
+> ```sql
+> SELECT target_id, operation, SUM(value) AS total
+> FROM red_ec_tx_urls_clicks GROUP BY target_id, operation
+> ```
+>
+> `target_id` is the `rid` of the row.
 
 ---
 
@@ -38,7 +65,7 @@ Read path:    read consolidated value (may be stale)
 Background:   periodically consolidate pending transactions into the target field
 ```
 
-This is similar to how event sourcing works. The transaction log is the source of truth. The consolidated field value is a materialized view that gets rebuilt from the log. Consolidation is idempotent: running it twice produces the same result.
+Each amount is applied once. Running the consolidation twice produces the same result, because the second run skips the amounts that are already applied.
 
 ---
 
@@ -97,8 +124,10 @@ Transactions are never modified after creation (except the `applied` flag). This
 3. For each group, sort by `timestamp`
 4. Find the last `Set` operation (if any) — this becomes the base value
 5. Apply all `Add`/`Sub` operations after the last `Set` using the configured reducer
-6. Write the consolidated value to the target entity's field
-7. Mark all processed transactions as `applied = true`
+6. Mark the transactions as `applied = true`
+7. Write the consolidated value to the target entity's field
+
+If the row can't take the value, its transactions stay pending, and the answer says why.
 
 ### Reducers
 
@@ -122,7 +151,7 @@ The `Sum` reducer is the default and the most common. It's mathematically equiva
 | **Sync** | Consolidates immediately after each mutation | Higher (write + consolidate) | Strong (read-after-write) |
 | **Async** | Queues transaction, background worker consolidates later | Lower (write only) | Eventual (stale reads possible) |
 
-Sync mode is appropriate for financial operations where you need to read the updated balance immediately. Async mode is appropriate for analytics, counters, and high-throughput scenarios where eventual convergence is acceptable.
+Don't use counters for money: they calculate with floating-point numbers. Use an `UPDATE` in a transaction.
 
 ---
 
@@ -132,15 +161,15 @@ Sync mode is appropriate for financial operations where you need to read the upd
 
 ```sql
 -- Register fields for eventual consistency
-SET CONFIG 'ec.wallets.fields' = '["balance", "points"]'
-SET CONFIG 'ec.wallets.balance.reducer' = 'sum'
-SET CONFIG 'ec.wallets.balance.mode' = 'async'
-SET CONFIG 'ec.wallets.balance.interval_secs' = '60'
-SET CONFIG 'ec.wallets.points.reducer' = 'sum'
-SET CONFIG 'ec.wallets.points.mode' = 'sync'
+SET CONFIG ec.wallets.fields = '["balance", "points"]';
+SET CONFIG ec.wallets.balance.reducer = 'sum';
+SET CONFIG ec.wallets.balance.mode = 'async';
+SET CONFIG ec.wallets.balance.interval_secs = '60';
+SET CONFIG ec.wallets.points.reducer = 'sum';
+SET CONFIG ec.wallets.points.mode = 'sync';
 ```
 
-The EC registry loads automatically from `red.config` at startup.
+The settings are read once, when the server starts. After a checkpoint has moved them to disk, a restart doesn't find them, and the field counts with the defaults again: `sum` and `async`, without a background worker.
 
 ### Via Rust API (embedded)
 
@@ -161,6 +190,8 @@ db.ec_register(config);
 ## Usage
 
 ### HTTP API
+
+For the rows that counters can't change, `add`, `sub` and `set` answer with status 400. `id` is the row's `rid`; `id` and `value` are required.
 
 ```bash
 # Add 100 to wallet balance
@@ -228,22 +259,13 @@ let status = db.ec_status("wallets", "balance", id.raw());
 assert_eq!(status.consolidated, 130.0);
 assert_eq!(status.pending_transactions, 0);
 
-// flush() auto-consolidates all EC fields before persisting
+// flush() first consolidates the fields registered with ec_register()
 db.flush()?;
 ```
 
 ### Serverless
 
-In serverless mode, the EC background worker runs during the warm phase. On reclaim, include `"ec_consolidate"` in the operations list to ensure all pending transactions are consolidated before shutdown:
-
-```bash
-# Serverless reclaim with EC consolidation
-grpcurl -plaintext -d '{
-  "payload_json": "{\"operations\":[\"ec_consolidate\",\"checkpoint\"]}"
-}' localhost:55055 reddb.v1.RedDb/ServerlessReclaim
-```
-
-The `flush()` method also auto-consolidates, so any path that calls `flush()` before shutdown is safe.
+The background worker runs during the warm phase. The reclaim operation `"ec_consolidate"` doesn't see fields that are configured in `red.config`. Consolidate them with `POST /ec/{collection}/{field}/consolidate` before the reclaim.
 
 ---
 
@@ -253,60 +275,20 @@ The `flush()` method also auto-consolidates, so any path that calls `flush()` be
 |:--------|:-------|:---------|:-----------|
 | Async consolidation | Background worker thread | Manual (`ec_consolidate`) or on `flush()` | Background worker during warm phase |
 | Sync consolidation | Immediate on every mutation | Immediate on every mutation | Immediate on every mutation |
-| Auto-consolidate on flush | Yes | Yes | Yes |
-| HTTP/gRPC API | Full API | Not available | Full API |
-| Reclaim hook | N/A | N/A | `ec_consolidate` operation |
+| Auto-consolidate on flush | No | Registered fields | No |
+| HTTP API | Refuses rows created with SQL or over HTTP | Not available | Refuses rows created with SQL or over HTTP |
 | Persistence | Automatic with WAL | Explicit `flush()` | Explicit reclaim |
 
 ---
 
 ## Example: Click Counter
 
-A high-throughput click counter that handles thousands of concurrent increments:
+```sql
+CREATE TABLE urls (slug TEXT PRIMARY KEY, url TEXT, clicks INTEGER)
+INSERT INTO urls (slug, url, clicks) VALUES ('home', 'https://example.com', 0)
 
-```bash
-# Configure via red.config
-curl localhost:5000/config -d '{
-  "ec.urls.fields": "[\"clicks\"]",
-  "ec.urls.clicks.reducer": "sum",
-  "ec.urls.clicks.mode": "async",
-  "ec.urls.clicks.interval_secs": "10"
-}'
-
-# Create a URL
-curl localhost:5000/query -d '{
-  "query": "INSERT INTO urls (slug, url, clicks) VALUES (\"home\", \"https://example.com\", 0)"
-}'
-
-# High-frequency click tracking (each returns immediately)
-curl -X POST localhost:5000/ec/urls/clicks/add -d '{"id": 1, "value": 1}'
-curl -X POST localhost:5000/ec/urls/clicks/add -d '{"id": 1, "value": 1}'
-curl -X POST localhost:5000/ec/urls/clicks/add -d '{"id": 1, "value": 1}'
-
-# After ~10 seconds, the worker consolidates automatically
-curl localhost:5000/ec/urls/clicks/status?id=1
-# → { "consolidated": 3.0, "pending_transactions": 0, ... }
-```
-
----
-
-## Example: Financial Ledger (Sync Mode)
-
-For financial operations where read-after-write consistency is required:
-
-```rust
-let mut config = EcFieldConfig::new("accounts", "balance");
-config.mode = EcMode::Sync; // consolidate immediately
-config.reducer = EcReducer::Sum;
-db.ec_register(config);
-
-// Each operation consolidates before returning
-db.ec_add("accounts", "balance", account_id, 1000.0)?; // deposit
-db.ec_sub("accounts", "balance", account_id, 250.0)?;   // withdrawal
-
-// Balance is immediately correct
-let status = db.ec_status("accounts", "balance", account_id.raw());
-assert_eq!(status.consolidated, 750.0);
+-- Every visit
+UPDATE urls SET clicks = clicks + 1 WHERE slug = 'home'
 ```
 
 ---
@@ -325,7 +307,7 @@ EC transactions are stored as regular RedDB entities in internal collections. Th
 
 ### Cohort bucketing
 
-Each transaction is assigned a `cohort_hour` string (e.g., `"2025-04-11T14"`) based on its creation timestamp. This enables efficient time-windowed queries during consolidation without scanning the entire transaction log.
+Each transaction is assigned a `cohort_hour` string (e.g., `"2025-04-11T14"`) based on its creation timestamp. A consolidation still reads the whole log of the field.
 
 ### The SET operation
 

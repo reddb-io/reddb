@@ -84,15 +84,9 @@ pub(crate) fn runtime_query_json(
     }
     object.insert(
         "result".to_string(),
-        if result.statement == "ask" {
-            unified_result_json_with_rendered_records(
-                &result.result,
-                super::query_result::ask_json(&records)
-                    .into_iter()
-                    .collect(),
-            )
-        } else {
-            unified_result_json_with_records(&result.result, &records)
+        match rendered_ask(result, &records) {
+            Some(ask) => unified_result_json_with_rendered_records(&result.result, vec![ask]),
+            None => unified_result_json_with_records(&result.result, &records),
         },
     );
     object.insert(
@@ -104,6 +98,14 @@ pub(crate) fn runtime_query_json(
         crate::presentation::query_view::search_selection_json(entity_types, capabilities),
     );
     JsonValue::Object(object)
+}
+
+/// The shared ASK envelope, or `None` for other statements and for
+/// `ASK ... PLAN`, which has no answer and renders as an ordinary record.
+fn rendered_ask(result: &RuntimeQueryResult, records: &[UnifiedRecord]) -> Option<JsonValue> {
+    (result.statement == "ask")
+        .then(|| super::query_result::ask_json(records))
+        .flatten()
 }
 
 /// Stream the canonical query response envelope directly to `out` without
@@ -172,14 +174,10 @@ pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
     write_u64(out, records.len() as u64)?;
 
     out.write_str(",\"result\":")?;
-    if result.statement == "ask" {
-        let rendered: Vec<JsonValue> = super::query_result::ask_json(&records)
-            .into_iter()
-            .collect();
-        unified_result_json_with_rendered_records(&result.result, rendered)
-            .write_compact_to(out)?;
-    } else {
-        write_unified_result_json(&result.result, &records, out)?;
+    match rendered_ask(result, &records) {
+        Some(ask) => unified_result_json_with_rendered_records(&result.result, vec![ask])
+            .write_compact_to(out)?,
+        None => write_unified_result_json(&result.result, &records, out)?,
     }
 
     out.write_str(",\"selection\":")?;
@@ -363,19 +361,19 @@ fn write_query_stats_json<W: std::fmt::Write + ?Sized>(
     // Alphabetical keys: edges_scanned, exec_time_us, nodes_scanned,
     // rows_scanned, segments_pruned, segments_scanned, segments_total
     out.write_str("{\"edges_scanned\":")?;
-    write_u64(out, stats.edges_scanned as u64)?;
+    write_u64(out, stats.edges_scanned)?;
     out.write_str(",\"exec_time_us\":")?;
     write_u64(out, stats.exec_time_us)?;
     out.write_str(",\"nodes_scanned\":")?;
-    write_u64(out, stats.nodes_scanned as u64)?;
+    write_u64(out, stats.nodes_scanned)?;
     out.write_str(",\"rows_scanned\":")?;
-    write_u64(out, stats.rows_scanned as u64)?;
+    write_u64(out, stats.rows_scanned)?;
     out.write_str(",\"segments_pruned\":")?;
-    write_u64(out, stats.segments_pruned as u64)?;
+    write_u64(out, stats.segments_pruned)?;
     out.write_str(",\"segments_scanned\":")?;
-    write_u64(out, stats.segments_scanned as u64)?;
+    write_u64(out, stats.segments_scanned)?;
     out.write_str(",\"segments_total\":")?;
-    write_u64(out, stats.segments_total as u64)?;
+    write_u64(out, stats.segments_total)?;
     out.write_str("}")
 }
 

@@ -44,6 +44,37 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(())
     }
 
+    /// Remove the segments and the quarantined files of an offline copy.
+    ///
+    /// Up to v1.28.25, each checkpoint wrote new append-only rows and queue
+    /// messages a second time, into a compressed segment. No later version
+    /// reads these segments, but they keep the rows as they were then.
+    pub fn remove_old_row_copies(&self) -> io::Result<()> {
+        let Some(mut manifest) = self.load_current()? else {
+            return Ok(());
+        };
+        let segments = std::mem::take(&mut manifest.append_only_segments);
+        if !segments.is_empty() {
+            for segment in &segments {
+                record_retired_append_only_segment(&mut manifest, segment);
+            }
+            manifest.generation += 1;
+            self.publish(&manifest)?;
+        }
+        for dir in [self.append_only_segments_dir(), self.quarantine_dir()] {
+            if !self.vfs.exists(&dir) {
+                continue;
+            }
+            for entry in self.vfs.read_dir(&dir)? {
+                if entry.is_file {
+                    self.vfs.remove_file(&entry.path)?;
+                }
+            }
+            self.vfs.sync_dir(&dir)?;
+        }
+        Ok(())
+    }
+
     /// Qualify the marker-only layout for a read-only recovery copy. Segment,
     /// shared-fork and pending-operation recovery require separate handling.
     pub fn verify_marker_only_for_recovery(&self) -> io::Result<()> {

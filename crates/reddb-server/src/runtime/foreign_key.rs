@@ -58,9 +58,8 @@ impl RedDBRuntime {
                 )));
             }
             for (local, remote) in key.columns.iter().zip(parent_columns) {
-                let column_type = |table: &TableDef, col: &str| {
-                    table.get_column(col).map(|c| c.data_type.clone())
-                };
+                let column_type =
+                    |table: &TableDef, col: &str| table.get_column(col).map(|c| c.data_type);
                 let local_type = column_type(child, local);
                 if local_type.is_none() || local_type != column_type(parent, remote) {
                     return Err(RedDBError::Query(format!(

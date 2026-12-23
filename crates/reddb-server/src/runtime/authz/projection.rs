@@ -24,7 +24,7 @@ impl RedDBRuntime {
         &self,
         mut table: TableQuery,
         frame: &dyn super::super::statement_frame::ReadFrame,
-        columns: BTreeSet<String>,
+        mut columns: BTreeSet<String>,
     ) -> RedDBResult<Option<TableQuery>> {
         if let Some(TableSource::Subquery(inner)) = &mut table.source {
             let authorized_inner =
@@ -33,10 +33,14 @@ impl RedDBRuntime {
             return Ok(Some(table));
         }
 
+        // Before the row policies are added: their columns aren't the caller's.
+        if frame.identity().is_some() {
+            collect_clause_columns(&table, &mut columns);
+        }
         self.check_table_column_projection_authz_with_columns(&table, frame, columns)?;
 
         if self.inner.rls_enabled_tables.read().contains(&table.table) {
-            return Ok(inject_rls_filters(self, frame, table));
+            return inject_rls_filters(self, frame, table);
         }
 
         Ok(Some(table))
@@ -55,7 +59,7 @@ impl RedDBRuntime {
             return Ok(Some(join));
         }
         join.right = Box::new(self.authorize_relational_join_child(*join.right, frame)?);
-        Ok(inject_rls_into_join(self, frame, join))
+        inject_rls_into_join(self, frame, join)
     }
 
     pub(crate) fn authorize_relational_join_child(
@@ -146,7 +150,17 @@ impl RedDBRuntime {
         // read the table at all: resolving first turned "no such table" into
         // an existence oracle for principals with no grant on it.
         match self.resolved_table_projection_columns(table) {
-            Ok(projected) => columns.extend(projected),
+            Ok(projected) => {
+                columns.extend(projected);
+                let projections = reddb_rql::sql_lowering::effective_table_projections(table);
+                self.check_denied_columns(
+                    &table.table,
+                    table.alias.as_deref(),
+                    &columns,
+                    projections.contains(&Projection::All),
+                    &[],
+                )?;
+            }
             Err(resolve_err) => {
                 let probe = ColumnAccessRequest::select(table.table.clone(), Vec::<String>::new());
                 let principal = UserId::from_parts(frame.effective_scope(), username);
@@ -182,6 +196,7 @@ impl RedDBRuntime {
         let Some(auth_store) = self.inner.auth_store.read().clone() else {
             return Ok(());
         };
+        self.check_columns_read(table, &columns)?;
         let tenant = super::super::impl_core::current_tenant();
         check_select_columns(
             &auth_store,
@@ -193,12 +208,136 @@ impl RedDBRuntime {
         )
     }
 
+    /// Refuse a write that reads a column of its own table that the caller is
+    /// explicitly denied. A write needs no SELECT otherwise, so nothing
+    /// changes for a caller who may not read the table at all.
+    pub(in crate::runtime) fn check_write_read_columns(&self, expr: &QueryExpr) -> RedDBResult<()> {
+        use reddb_rql::ast::ReturningItem;
+
+        let Some((table, mut columns, returning)) = write_read_columns(expr) else {
+            return Ok(());
+        };
+        let mut whole = false;
+        for item in returning {
+            match item {
+                ReturningItem::Column(column) => {
+                    columns.insert(column.clone());
+                }
+                ReturningItem::All => whole = true,
+            }
+        }
+        self.check_denied_columns(table, None, &columns, whole, &[])
+    }
+
+    /// Refuse a statement that reads a column that a policy denies the caller.
+    /// `whole` stands for `*`. A name can start with the table or its alias, in
+    /// any case, because the executor finds the column under each of them. It
+    /// can also start with one of `sources`, the relations of a join.
+    pub(super) fn check_denied_columns(
+        &self,
+        table: &str,
+        alias: Option<&str>,
+        columns: &BTreeSet<String>,
+        whole: bool,
+        sources: &[&TableQuery],
+    ) -> RedDBResult<()> {
+        let mut read = Vec::new();
+        let mut exact = Vec::new();
+        for name in columns {
+            let own = |own: &str| {
+                let (first, column) = name.split_once('.')?;
+                first.eq_ignore_ascii_case(own).then_some(column)
+            };
+            if let Some(column) = own(table).or_else(|| alias.and_then(own)) {
+                exact.push(name.as_str());
+                read.push(column);
+            } else if sources.iter().any(|source| self.has_column(source, name)) {
+                exact.push(name.as_str());
+            } else {
+                read.push(name.as_str());
+            }
+        }
+        read.extend(whole.then_some("*"));
+        self.check_names_read(table, &read, &exact)
+    }
+
+    /// Whether `name` is a column of `source`, a relation of the same join,
+    /// with that relation in front. Such a name reads no other relation, see
+    /// [`super::super::join_own_columns`]. A path inside a column can.
+    fn has_column(&self, source: &TableQuery, name: &str) -> bool {
+        let Some((first, column)) = name.split_once('.') else {
+            return false;
+        };
+        (first == source.table || source.alias.as_deref() == Some(first))
+            && !super::denied_columns::is_path(column)
+            && (!is_stored_table(source)
+                || !source.select_items.is_empty()
+                || !source.columns.is_empty()
+                || self.declares_column(&source.table, column))
+    }
+
+    /// Whether `column` is a declared column of `table`, so that each row has
+    /// it. A document has only its `body` for certain.
+    pub(in crate::runtime) fn declares_column(&self, table: &str, column: &str) -> bool {
+        let contract = self.inner.db.snapshot().collection_contract_arc(table);
+        contract.is_some_and(|contract| {
+            let mut columns = contract.declared_columns.iter();
+            columns.any(|declared| declared.name.eq_ignore_ascii_case(column))
+        })
+    }
+
+    /// Refuse a join in which one name stands for two relations, if a column
+    /// of one of its tables is denied or masked for the caller. The joined row
+    /// can't tell from which of them the value of that name comes.
+    fn check_relation_names(&self, join: &JoinQuery) -> RedDBResult<()> {
+        let mut sources = Vec::new();
+        join_sources(join, &mut sources);
+        let table = |source: &TableQuery| {
+            let table = source.table.rsplit('.').next().unwrap_or_default();
+            table.to_ascii_lowercase()
+        };
+        let name = |source: &TableQuery| match &source.alias {
+            Some(alias) => alias.to_ascii_lowercase(),
+            None => table(source),
+        };
+        let shared = sources.iter().enumerate().find_map(|(index, source)| {
+            let own = name(source);
+            let mut others = sources.iter().enumerate();
+            others
+                .any(|(other_index, other)| {
+                    other_index != index
+                        && (name(other) == own || (table(other) == own && table(source) != own))
+                })
+                .then_some(own)
+        });
+        let Some(shared) = shared else {
+            return Ok(());
+        };
+        let hides = |source: &&TableQuery| {
+            is_stored_table(source)
+                && (self.denied_columns(&source.table).is_some()
+                    || self.masking_plan_for_caller(&source.table).is_some())
+        };
+        if !sources.iter().any(hides) {
+            return Ok(());
+        }
+        Err(RedDBError::Query(format!(
+            "two tables of the join have the name `{shared}`; give each its own alias"
+        )))
+    }
+
     pub(crate) fn check_join_column_projection_authz(
         &self,
         join: &JoinQuery,
         frame: &dyn super::super::statement_frame::ReadFrame,
     ) -> RedDBResult<()> {
-        let mut by_table: HashMap<String, BTreeSet<String>> = HashMap::new();
+        self.check_relation_names(join)?;
+        let Some((username, role)) = frame.identity() else {
+            return Ok(());
+        };
+        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+            return Ok(());
+        };
         let mut projections = reddb_rql::sql_lowering::effective_join_projections(join);
         if !join.using_columns.is_empty() {
             for input in [join.left.as_ref(), join.right.as_ref()] {
@@ -211,22 +350,6 @@ impl RedDBRuntime {
                     );
                 }
             }
-        }
-        projections.extend(
-            join.group_by
-                .iter()
-                .cloned()
-                .map(|field| Projection::Field(field, None)),
-        );
-        if let Some(having) = &join.having {
-            reddb_engine::query::parameters::visit_expr(having, &mut |expr| {
-                if let Expr::Column { field, .. } = expr {
-                    if !matches!(field, FieldRef::TableColumn { table, column } if table.is_empty() && column == "*")
-                    {
-                        projections.push(Projection::Field(field.clone(), None));
-                    }
-                }
-            });
         }
         if join.lateral {
             use super::super::query_exec::lateral::{inputs, outer_column};
@@ -252,70 +375,41 @@ impl RedDBRuntime {
                 }
             }
         }
-        self.collect_join_projection_columns(join, &projections, &mut by_table)?;
 
-        for (table, columns) in by_table {
-            let query = TableQuery {
-                table,
-                source: None,
-                alias: None,
-                select_items: Vec::new(),
-                columns: columns.into_iter().map(Projection::Column).collect(),
-                where_expr: None,
-                filter: None,
-                group_by_exprs: Vec::new(),
-                group_by: Vec::new(),
-                having_expr: None,
-                having: None,
-                order_by: Vec::new(),
-                limit: None,
-                limit_param: None,
-                offset: None,
-                offset_param: None,
-                expand: None,
-                as_of: None,
-                sessionize: None,
-                distinct: false,
-                distinct_on: Vec::new(),
-                grouping_sets: Vec::new(),
-            };
-            self.check_table_column_projection_authz(&query, frame)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn collect_join_projection_columns(
-        &self,
-        join: &JoinQuery,
-        projections: &[Projection],
-        out: &mut HashMap<String, BTreeSet<String>>,
-    ) -> RedDBResult<()> {
-        let left = table_side_context(join.left.as_ref());
-        let right = if join.lateral {
-            None
-        } else {
-            table_side_context(join.right.as_ref())
-        };
-
-        if projections
-            .iter()
-            .any(|projection| matches!(projection, Projection::All))
-        {
-            for side in [left.as_ref(), right.as_ref()].into_iter().flatten() {
-                out.entry(side.table.clone())
-                    .or_default()
-                    .extend(self.table_all_projection_columns(&side.table)?);
+        let mut tables = Vec::new();
+        join_tables(join, &mut tables);
+        let mut sources = Vec::new();
+        join_sources(join, &mut sources);
+        for table in tables {
+            let (name, alias) = (table.table.as_str(), table.alias.as_deref());
+            let mut columns = BTreeSet::new();
+            let mut whole = false;
+            for projection in &projections {
+                if matches!(projection, Projection::All) {
+                    whole = true;
+                    columns.extend(self.table_all_projection_columns(name)?);
+                }
+                collect_projection_columns_for_table(projection, name, alias, &mut columns);
             }
-            return Ok(());
-        }
-
-        for projection in projections {
-            collect_projection_columns_for_join_side(
-                projection,
-                left.as_ref(),
-                right.as_ref(),
-                out,
-            )?;
+            collect_join_clause_columns(join, name, alias, &mut columns);
+            // A view or CTE joined by name brings its own projection and clauses.
+            if !table.select_items.is_empty() || !table.columns.is_empty() {
+                columns.extend(self.resolved_table_projection_columns(table)?);
+                whole |= reddb_rql::sql_lowering::effective_table_projections(table)
+                    .contains(&Projection::All);
+            }
+            collect_clause_columns(table, &mut columns);
+            self.check_denied_columns(name, alias, &columns, whole, &sources)?;
+            if !columns.is_empty() {
+                check_select_columns(
+                    &auth_store,
+                    username,
+                    role,
+                    frame.effective_scope(),
+                    name,
+                    columns.into_iter().collect(),
+                )?;
+            }
         }
         Ok(())
     }

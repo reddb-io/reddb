@@ -4,8 +4,8 @@ description: |
   RedDB — unified multi-model database (tables, documents, graphs, vectors, key-value, queues, time-series).
   Production Helm chart supporting standalone, serverless, primary/read-replica (1P+NR), and 3N+ RF=3 cluster topologies.
 type: application
-version: 0.4.3
-appVersion: "1.62.22"
+version: 0.4.4
+appVersion: "1.62.24"
 kubeVersion: ">=1.23.0-0"
 home: https://reddb.io
 icon: https://raw.githubusercontent.com/reddb-io/reddb/main/vendor/ds/kits/base/src/marks/reddb-icon-color.svg
@@ -46,13 +46,7 @@ annotations:
     - name: reddb
       image: ghcr.io/reddb-io/reddb:1.62.20
   artifacthub.io/changes: |
-    - kind: security
-      description: auth.enabled now defaults to true. Set auth.vaultPassphrase.existingSecret, or auth.enabled=false for anonymous access. Clusters need auth.enabled=false.
     - kind: fixed
-      description: Primary-replica mode now replicates. Pods get an explicit --role, and authenticated replicas get the vault passphrase and a replication API key. Delete old replica volumes when you upgrade.
-    - kind: fixed
-      description: Start cluster and router pods on official release images, which bake REDDB_BOOTSTRAP_PRESET=production and required auth. The runtime rejected both.
-    - kind: fixed
-      description: replication.commitPolicy=quorum now sets the synchronous quorum it needs. Before, the primary rejected writes.
+      description: replication.commitAckN and replication.commitDeadlineMs now work. Before, they set variables that the server does not read, and commitPolicy=ack_n kept the pods from starting.
     - kind: changed
-      description: auth.enabled=false now sets REDDB_NO_AUTH=true for anonymous access. The image's required auth is kept when auth or vault settings are supplied another way, or when config.extraEnvFrom is used.
+      description: The chart refuses commitAckN without commitPolicy=ack_n, and a commitPolicy that the server does not support, such as remote_wal.

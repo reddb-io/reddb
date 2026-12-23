@@ -21,6 +21,9 @@ mod cli_ui_deeplink;
 #[path = "cli_transport/acp_stdio_contract.rs"]
 mod acp_stdio_contract;
 
+#[path = "cli_transport/cli_dump_restore.rs"]
+mod cli_dump_restore;
+
 #[path = "cli_transport/cli_migrate_from_redis.rs"]
 mod cli_migrate_from_redis;
 
@@ -53,6 +56,9 @@ mod e2e_issue_762_redwire_output_stream;
 
 #[path = "redwire_protocol/e2e_issue_764_redwire_input_stream.rs"]
 mod e2e_issue_764_redwire_input_stream;
+
+#[path = "cli_transport/online_backup_place.rs"]
+mod online_backup_place;
 
 #[path = "cli_transport/http_batch_insert.rs"]
 mod http_batch_insert;

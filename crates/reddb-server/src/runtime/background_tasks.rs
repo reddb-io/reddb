@@ -29,6 +29,14 @@ pub(super) struct RuntimeBackgroundTasks {
 }
 
 impl RuntimeBackgroundTasks {
+    /// Without `enabled` the handle is stopped from the start, so no worker
+    /// ever runs.
+    pub(super) fn new(enabled: bool) -> Self {
+        let tasks = Self::default();
+        tasks.stopped.store(!enabled, Ordering::Release);
+        tasks
+    }
+
     pub(super) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }

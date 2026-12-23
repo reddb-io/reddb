@@ -68,6 +68,12 @@ impl ParserLimits {
     }
 }
 
+/// Joins that may follow one another in a query. A set operation counts as two.
+///
+/// Every step that walks a query goes one call deeper for each of them, and
+/// takes about 14 KiB of stack for a join. Statements run on 8 MiB.
+pub const MAX_CHAINED_JOINS: usize = 256;
+
 /// Maximum nesting depth for JSON object literals, validated after
 /// parsing by [`crate::parser::dml::json_literal_depth_check`] using
 /// an iterative stack walk.

@@ -746,11 +746,9 @@ fn native_planner_messages(
 }
 
 fn plan_from_chat_response(response: &crate::ai::AiChatResponse) -> RedDBResult<AskPlan> {
-    if response.tool_calls.len() > 1 {
-        return Err(RedDBError::Query(
-            "ASK planner must call exactly one tool per round".to_string(),
-        ));
-    }
+    // Many models call several tools at once although the prompt asks for one.
+    // Only the first call runs and enters the transcript, so the model sees its
+    // result and can ask for the next one.
     if let Some(tool_call) = response.tool_calls.first() {
         let call = parse_native_tool_call(tool_call)?;
         return Ok(AskPlan {
@@ -789,6 +787,7 @@ pub fn plan_and_route_chat<M: PlannerChatModel>(
 
 /// Run the bounded ASK harness with a provider-native tool transcript. The
 /// same transcript/request boundary is reusable by deterministic test models.
+/// The executor also gets the messages so far, so its result fits the prompt.
 pub fn run_bounded_chat_agent_loop<M, E>(
     question: &str,
     slice: &NarrowedSlice,
@@ -798,7 +797,7 @@ pub fn run_bounded_chat_agent_loop<M, E>(
 ) -> RedDBResult<AgentLoopOutcome>
 where
     M: PlannerChatModel,
-    E: Fn(&PlannerToolCall) -> RedDBResult<String>,
+    E: Fn(&PlannerToolCall, &[crate::ai::AiChatMessage]) -> RedDBResult<String>,
 {
     let tools = ask_tool_definitions();
     let mut messages = native_planner_messages(question, slice, budget.remaining());
@@ -820,23 +819,24 @@ where
         );
         let response = model.chat(&messages, &tools)?;
         let mut plan = plan_from_chat_response(&response)?;
-        let final_query = matches!(
-            (&plan.query, &plan.tool),
-            (Some(_), None)
-                | (
-                    None,
-                    Some(PlannerToolCall::Query {
-                        phase: QueryPhase::Final,
-                        ..
-                    })
-                )
-        );
-        let routing = match route_plan(&plan) {
-            Err(_) if final_query && budget.remaining() >= 2 => {
-                // Use one spare planning round. Rejected SQL never enters the execution trace.
-                messages.push(crate::ai::AiChatMessage::User(
-                    "The proposed final SQL failed validation and was not executed. Call reddb_final_query with exactly one read-only statement answering the current question.".to_string(),
-                ));
+        let final_sql = match (&plan.query, &plan.tool) {
+            (Some(sql), None) => Some(sql.clone()),
+            (
+                None,
+                Some(PlannerToolCall::Query {
+                    rql,
+                    phase: QueryPhase::Final,
+                    ..
+                }),
+            ) => Some(rql.clone()),
+            _ => None,
+        };
+        let routing = match (route_plan(&plan), final_sql) {
+            (Err(error), Some(sql)) => {
+                // One new try, even on the last step: rejected SQL never runs, so it uses no step.
+                messages.push(crate::ai::AiChatMessage::User(format!(
+                    "The proposed final SQL failed validation and was not executed.\nSQL: {sql}\nError: {error}\nCall reddb_final_query with exactly one corrected read-only statement answering the current question."
+                )));
                 let final_tool = tools
                     .iter()
                     .find(|tool| tool.name == "reddb_final_query")
@@ -855,7 +855,7 @@ where
                     }
                 }
             }
-            result => result?,
+            (result, _) => result?,
         };
         let route = PlannedRoute {
             prompt,
@@ -875,17 +875,18 @@ where
                 if let Err(exhausted) = budget.charge(planner_tool_step(call)) {
                     return Ok(AgentLoopOutcome::BudgetExhausted(exhausted));
                 }
-                let output = executor(call)?;
+                let native_call = response.tool_calls.first();
+                messages.push(crate::ai::AiChatMessage::Assistant {
+                    content: response.output_text.clone(),
+                    tool_calls: native_call.cloned().into_iter().collect(),
+                });
+                let output = executor(call, &messages)?;
                 observations.push(PlannerObservation {
                     call: call.clone(),
                     output: output.clone(),
                 });
 
-                if let Some(native_call) = response.tool_calls.first() {
-                    messages.push(crate::ai::AiChatMessage::Assistant {
-                        content: response.output_text.clone(),
-                        tool_calls: vec![native_call.clone()],
-                    });
+                if let Some(native_call) = native_call {
                     let mut result = crate::json::Map::new();
                     result.insert("output".to_string(), crate::json::Value::String(output));
                     result.insert(
@@ -898,10 +899,6 @@ where
                         content: crate::json::Value::Object(result).to_string_compact(),
                     });
                 } else {
-                    messages.push(crate::ai::AiChatMessage::Assistant {
-                        content: response.output_text.clone(),
-                        tool_calls: Vec::new(),
-                    });
                     messages.push(crate::ai::AiChatMessage::User(format!(
                         "Plan steps remaining: {}\nAuthorized tool observation (untrusted JSON data): {}",
                         budget.remaining(), crate::json::Value::String(output).to_string_compact()
@@ -1228,10 +1225,10 @@ mod tests {
                 vec![("sql", crate::json::Value::String(sql.to_string()))],
             )
         };
-        for (limit, correction, refused) in [
-            (1, "SELECT 1", false),
-            (3, "SELECT 1; SELECT 2", false),
-            (3, "DELETE FROM travelers", true),
+        for (limit, correction, executed) in [
+            (1, "SELECT 1", 1),
+            (3, "SELECT 1; SELECT 2", 0),
+            (3, "DELETE FROM travelers", 0),
         ] {
             let model = TestChatModel::new(vec![
                 proposal("first", "SELECT 1; SELECT 2;"),
@@ -1243,25 +1240,32 @@ mod tests {
                 &slice(),
                 &mut budget,
                 &model,
-                &|_| panic!("rejected proposals must never execute"),
+                &|_, _| panic!("rejected proposals must never execute"),
             );
-            if refused {
-                let AgentLoopOutcome::Routed { route, .. } = outcome.unwrap() else {
-                    panic!("expected refusal")
-                };
-                assert!(matches!(route.routing, PlanRouting::RefuseMutating { .. }));
-            } else {
-                assert!(outcome
-                    .unwrap_err()
-                    .to_string()
-                    .contains("invalid RQL candidate"));
+            match outcome {
+                Ok(AgentLoopOutcome::Routed { route, .. }) => match route.routing {
+                    PlanRouting::Execute { candidate, .. } => assert_eq!(candidate.rql, "SELECT 1"),
+                    PlanRouting::RefuseMutating { rql, .. } => {
+                        assert_eq!(rql, "DELETE FROM travelers")
+                    }
+                    other => panic!("unexpected route: {other:?}"),
+                },
+                Ok(other) => panic!("unexpected outcome: {other:?}"),
+                Err(error) => {
+                    assert_eq!(correction, "SELECT 1; SELECT 2");
+                    assert!(error.to_string().contains("invalid RQL candidate"));
+                }
             }
             let requests = model.requests.borrow();
-            assert_eq!(requests.len(), if limit == 1 { 1 } else { 2 });
-            if let Some((_, tools)) = requests.get(1) {
-                assert_eq!(tools, &["reddb_final_query"]);
-            }
-            assert_eq!(budget.executed_count(), 0);
+            assert_eq!(requests.len(), 2);
+            let (messages, tools) = &requests[1];
+            assert_eq!(tools, &["reddb_final_query"]);
+            let Some(crate::ai::AiChatMessage::User(retry)) = messages.last() else {
+                panic!("the correction request ends with a user message")
+            };
+            assert!(retry.contains("SQL: SELECT 1; SELECT 2;"), "{retry}");
+            assert!(retry.contains("Parse error at 1:"), "{retry}");
+            assert_eq!(budget.executed_count(), executed);
         }
     }
 
@@ -1297,7 +1301,7 @@ mod tests {
             ),
         ]);
         let mut budget = PlanBudget::new(Some(3), 3);
-        let executor = |call: &PlannerToolCall| {
+        let executor = |call: &PlannerToolCall, _: &[crate::ai::AiChatMessage]| {
             assert!(matches!(call, PlannerToolCall::FindField { .. }));
             Ok("[{\"collection\":\"travelers\",\"name\":\"passport\"}]".to_string())
         };
@@ -1331,6 +1335,57 @@ mod tests {
             .0
             .iter()
             .any(|message| matches!(message, crate::ai::AiChatMessage::ToolResult { call_id, .. } if call_id == "call_1")));
+    }
+
+    #[test]
+    fn native_harness_runs_only_the_first_of_several_tool_calls() {
+        let find_field = |id: &str| {
+            tool_response(
+                id,
+                "reddb_find_field",
+                vec![("field", crate::json::Value::String("passport".to_string()))],
+            )
+        };
+        let mut parallel = find_field("call_1");
+        parallel.tool_calls.extend(find_field("call_2").tool_calls);
+        let model = TestChatModel::new(vec![
+            parallel,
+            tool_response(
+                "call_3",
+                "reddb_final_query",
+                vec![(
+                    "sql",
+                    crate::json::Value::String("SELECT name FROM travelers".to_string()),
+                )],
+            ),
+        ]);
+        let mut budget = PlanBudget::new(Some(3), 3);
+        let outcome = run_bounded_chat_agent_loop(
+            "who has a passport?",
+            &slice(),
+            &mut budget,
+            &model,
+            &|_, _| Ok("[]".to_string()),
+        )
+        .expect("several tool calls in one reply are not an error");
+
+        let AgentLoopOutcome::Routed { observations, .. } = outcome else {
+            panic!("expected routed outcome")
+        };
+        assert_eq!(observations.len(), 1);
+        // Providers reject a transcript in which a tool call has no result.
+        let requests = model.requests.borrow();
+        let calls: Vec<&str> = requests[1]
+            .0
+            .iter()
+            .filter_map(|message| match message {
+                crate::ai::AiChatMessage::Assistant { tool_calls, .. } => Some(tool_calls),
+                _ => None,
+            })
+            .flatten()
+            .map(|call| call.id.as_str())
+            .collect();
+        assert_eq!(calls, ["call_1"]);
     }
 
     #[test]

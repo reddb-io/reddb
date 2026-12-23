@@ -14,7 +14,7 @@ FROM red.collections
 WHERE internal = false ORDER BY name;</code></pre>
 
 <h2 id="expiration">Expiration and audit history</h2>
-<p>A default time to live (TTL) sets a lifetime for each record. A write can override it. In a cluster, the range owner runs expiration sweeps. Expiring a graph node removes its incident edges. Time series can drop whole expired chunks.</p>
+<p>A default time to live (TTL) sets a lifetime for each record. A write can override it. In a cluster, the range owner runs expiration sweeps. Expiring a graph node removes its incident edges. A time series with a retention period deletes each point once it has been stored for that long.</p>
 <p>For a hash-chained audit history, use the <strong>ledger</strong> profile. It rejects updates, deletes, TTL and retention to preserve the chain.</p>
 <aside data-note="neutral" title="Different lifetimes"><p>The tokens table defaults to one hour. A single token expires after 15 minutes. The separate ledger preserves its audit history.</p></aside>
 <pre><code class="language-sql">CREATE TABLE tokens (token_id TEXT) WITH TTL 60m;

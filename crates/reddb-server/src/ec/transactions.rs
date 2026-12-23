@@ -111,19 +111,20 @@ pub fn create_transaction(
         .map_err(|e| format!("ec transaction insert failed: {:?}", e))
 }
 
+/// Transactions that are not applied yet, in memory and on disk.
 pub fn query_pending_transactions(
     store: &UnifiedStore,
     tx_collection: &str,
     target_id: Option<u64>,
-) -> Vec<(EntityId, EcTransaction)> {
+) -> Result<Vec<(EntityId, EcTransaction)>, String> {
     let manager = match store.get_collection(tx_collection) {
         Some(m) => m,
-        None => return Vec::new(),
+        None => return Ok(Vec::new()),
     };
 
     let mut results = Vec::new();
 
-    manager.for_each_entity(|entity| {
+    let read = manager.try_for_each_entity(usize::MAX, |entity| {
         let row = match entity.data.as_row() {
             Some(r) => r,
             None => return true,
@@ -220,29 +221,43 @@ pub fn query_pending_transactions(
 
         true
     });
+    read.map_err(|e| format!("can't read '{tx_collection}': {e}"))?;
 
     results.sort_by_key(|(_, tx)| tx.timestamp);
-    results
+    Ok(results)
 }
 
+/// Set the `applied` flag of transactions.
 pub fn mark_transactions_applied(
     store: &UnifiedStore,
     tx_collection: &str,
     entity_ids: &[EntityId],
-) {
-    let manager = match store.get_collection(tx_collection) {
-        Some(m) => m,
-        None => return,
-    };
+    applied: bool,
+) -> Result<(), String> {
+    let failed = |error: String| format!("can't change '{tx_collection}': {error}");
+    let manager = store
+        .get_collection(tx_collection)
+        .ok_or_else(|| failed("not found".to_string()))?;
 
     for &eid in entity_ids {
-        if let Some(mut entity) = manager.get(eid) {
-            if let EntityData::Row(ref mut row) = entity.data {
-                if let Some(ref mut named) = row.named {
-                    named.insert("applied".to_string(), Value::Boolean(true));
-                }
-            }
-            let _ = manager.update(entity);
+        let mut entity = manager
+            .try_get(eid, usize::MAX)
+            .map_err(|e| failed(e.to_string()))?
+            .ok_or_else(|| failed(format!("transaction {eid} not found")))?;
+        if let EntityData::Row(ref mut row) = entity.data {
+            // A row read from disk can keep its fields by position.
+            let mut named: std::collections::HashMap<String, Value> = row
+                .iter_fields()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect();
+            named.insert("applied".to_string(), Value::Boolean(applied));
+            *row = RowData {
+                columns: Vec::new(),
+                named: Some(Box::new(named)),
+                schema: None,
+            };
         }
+        manager.update(entity).map_err(|e| failed(e.to_string()))?;
     }
+    Ok(())
 }

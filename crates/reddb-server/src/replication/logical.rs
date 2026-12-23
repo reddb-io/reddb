@@ -10,6 +10,7 @@ use crate::replication::cdc::{
     RangeAdmitError, RangeAuthority,
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
+use crate::runtime::continuous_materialized_view as materialized_view;
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
@@ -165,6 +166,9 @@ pub(crate) fn validate_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedD
 }
 
 pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
+    if record.operation == ChangeOperation::AccessRules {
+        return crate::runtime::access_rules::apply(db, record);
+    }
     if record.operation == ChangeOperation::CreateIndex {
         let spec = decode_replicated_index(db, record)?;
         if let Some(runtime) = db
@@ -217,6 +221,9 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
         if !exists {
             // Install ownership and the model before exposing the collection.
             // After a crash, either metadata write may already be durable.
+            if let Some(runtime) = &runtime {
+                runtime.sync_table_masking_from_contract(&contract);
+            }
             if let Some(owner) = options.owner {
                 store.try_set_config_tree(
                     &format!("collection_tenants.{name}"),
@@ -237,7 +244,7 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
                 .iter()
                 .map(|column| column.name.clone())
                 .collect();
-            db.save_collection_contract(contract)
+            db.save_received_contract(contract)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
             store
                 .create_collection(name)
@@ -280,6 +287,17 @@ fn catalog_already_installed(
     let name = &contract.name;
     let exists = db.store().get_collection(name).is_some();
     let saved = db.collection_contract(name);
+    // After a restart a replica can receive CREATE again when it already has a
+    // later ALTER of the same table, or a later table with the same name. That
+    // ALTER, or the DROP in between, is on its way too.
+    if exists
+        && saved.as_ref().is_some_and(|saved| {
+            (saved.created_at_unix_ms, saved.version)
+                > (contract.created_at_unix_ms, contract.version)
+        })
+    {
+        return Ok(true);
+    }
     let owner = db
         .store()
         .try_get_config(&format!("collection_tenants.{name}"))?;
@@ -1519,6 +1537,7 @@ impl LogicalChangeApplier {
             | ChangeOperation::CreateTenantTable
             | ChangeOperation::CreateTable
             | ChangeOperation::CreateIndex
+            | ChangeOperation::AccessRules
             | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
@@ -1784,9 +1803,27 @@ impl LogicalChangeApplier {
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
                     replayed_xid = replayed_xid.max(entity.max_transaction_id());
                 }
+                let view = materialized_view::of_refresh(record)?;
+                // Older versions sent only the tenant of the owner.
+                let owner = match &view {
+                    Some(view) => view.owner.as_ref().map(|owner| owner.tenant()),
+                    None => record
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.get("owner_tenant"))
+                        .map(|tenant| tenant.as_str()),
+                };
+                if let Some(Some(tenant)) = owner {
+                    materialized_view::record_owner_tenant(&store, &record.collection, tenant)?;
+                }
                 store
                     .refresh_collection_from_records(&record.collection, records)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                if let Some(view) = &view {
+                    materialized_view::follow_descriptor(&store, view)?;
+                } else if let Some(tenant) = owner {
+                    materialized_view::forget_other_owners(&store, &record.collection, tenant)?;
+                }
             }
             ChangeOperation::Insert | ChangeOperation::Update => {
                 let mut entity = if has_indexes {
@@ -1949,6 +1986,7 @@ impl LogicalChangeApplier {
             | ChangeOperation::CreateTenantTable
             | ChangeOperation::CreateTable
             | ChangeOperation::CreateIndex
+            | ChangeOperation::AccessRules
             | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
@@ -1992,6 +2030,7 @@ impl LogicalChangeApplier {
                         | ChangeOperation::CreateTenantTable
                         | ChangeOperation::CreateTable
                         | ChangeOperation::CreateIndex
+                        | ChangeOperation::AccessRules
                         | ChangeOperation::Transaction => {
                             unreachable!("transaction members are validated")
                         }
@@ -2068,7 +2107,7 @@ impl LogicalChangeApplier {
             .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
         if encoded.is_empty()
             || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > 16 * 1024 * 1024
+            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
         {
             return Err(RedDBError::InvalidOperation(
                 "invalid replication transaction size".into(),
@@ -2125,7 +2164,7 @@ impl LogicalChangeApplier {
             .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
         if encoded.is_empty()
             || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > 16 * 1024 * 1024
+            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
         {
             return Err(RedDBError::InvalidOperation(
                 "invalid replication transaction size".into(),
@@ -2254,6 +2293,12 @@ pub(crate) fn range_position_hash(record: &ChangeRecord) -> [u8; 32] {
     *blake3::hash(&bytes).as_bytes()
 }
 
+/// A replacement of one large row travels as a transaction, so a transaction
+/// may be as large as the message that brought it.
+fn max_transaction_bytes() -> usize {
+    crate::transport::grpc_max_message_bytes().max(16 * 1024 * 1024)
+}
+
 fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
     let mut hasher = crate::crypto::sha256::Sha256::new();
     hasher.update(&record.term.to_le_bytes());
@@ -2295,6 +2340,47 @@ mod tests {
     use crate::storage::{EntityData, EntityId, EntityKind, RedDB, RowData, UnifiedEntity};
     use reddb_types::Value;
     use std::sync::Arc;
+
+    /// An older version sent no definition with the rows of a view, only
+    /// the tenant that they belong to.
+    #[test]
+    fn b196_a_refresh_tells_the_replica_whose_rows_it_holds() {
+        use crate::runtime::continuous_materialized_view::view_ownership;
+
+        let db = RedDB::new();
+        let applier = LogicalChangeApplier::new(0);
+        let apply = |lsn: u64, metadata: Option<serde_json::Value>| {
+            let mut refresh = ChangeRecord::for_refresh(lsn, 1, "b196_mv", Vec::new());
+            refresh.metadata = metadata;
+            let refresh = ChangeRecord::decode(&refresh.encode()).expect("round trip");
+            applier
+                .apply(&db, &refresh, ApplyMode::Replica)
+                .expect("apply");
+        };
+        let store = db.store();
+        let owners = || {
+            view_ownership(&store, Some(&["b196_mv"]))
+                .expect("owners")
+                .into_iter()
+                .map(|view| view.tenant)
+                .collect::<Vec<_>>()
+        };
+        let acme = vec![Some("acme".to_string())];
+        let owned_by = |tenant: Option<&str>| Some(serde_json::json!({ "owner_tenant": tenant }));
+        // An older primary says nothing, and changes nothing.
+        apply(1, None);
+        assert!(owners().is_empty());
+        apply(2, owned_by(Some("acme")));
+        assert_eq!(owners(), acme);
+        apply(3, None);
+        assert_eq!(owners(), acme);
+        apply(4, owned_by(Some("acme")));
+        assert_eq!(owners(), acme);
+        apply(5, owned_by(Some("victim")));
+        assert_eq!(owners(), [Some("victim".to_string())]);
+        apply(6, owned_by(None));
+        assert!(owners().is_empty());
+    }
 
     #[test]
     fn transaction_members_become_visible_together() {
@@ -2344,6 +2430,36 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn a_large_row_can_be_replaced_in_one_transaction() {
+        let replica =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
+        let applier = LogicalChangeApplier::new(0);
+        let large = vec![7; 17 * 1024 * 1024];
+        let replace = |lsn: u64| {
+            let mut deletion = record(lsn, b"");
+            deletion.operation = ChangeOperation::Delete;
+            deletion.entity_id = lsn - 1;
+            deletion.entity_bytes = None;
+            ChangeRecord::for_transaction(lsn, 1, vec![deletion, record(lsn, &large)])
+        };
+        let db = replica.db();
+        applier
+            .apply(db.as_ref(), &record(1, b"small"), ApplyMode::Replica)
+            .expect("row");
+        applier
+            .apply(db.as_ref(), &replace(2), ApplyMode::Replica)
+            .expect("replacement alone");
+        applier
+            .apply_replica_batch(db.as_ref(), &[replace(3), record(4, b"small")], None)
+            .expect("replacement in a batch");
+        let rows = db.store().get_collection("users").expect("rows");
+        let live = rows.query_all(|row| row.xmax == 0);
+        let mut ids: Vec<_> = live.iter().map(|row| row.id.raw()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [3, 4]);
     }
 
     #[test]

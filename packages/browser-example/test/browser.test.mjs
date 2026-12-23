@@ -90,7 +90,14 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
     const instance = await browser.launch()
     try {
       const page = await instance.newPage()
+      const syntax = []
+      page.on('request', request => {
+        if (request.url().includes('/assets/syntax/')) syntax.push(request.url())
+      })
       await ready(page)
+      await page.locator('[data-code-field] [data-token-kind=keyword]').first().waitFor()
+      await page.locator('#query-result [data-code-token=string]').first().waitFor()
+      assert.deepEqual(syntax, [], 'SQL and JSON must use the built-in grammars')
       const tab = label => page.getByRole('tab', { name: label, exact: true }).click()
       const publish = page.getByRole('button', { name: 'Publicar localmente', exact: true })
       await transaction(page, 'BEGIN')
@@ -103,6 +110,9 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       await tab('REST')
       await publish.click()
       await page.locator('[data-rest-response]').filter({ hasText: 'Minha nota offline' }).waitFor()
+      await page.locator('[data-callout] pre code [data-code-token=string]').first().waitFor()
+      assert.equal(syntax.filter(url => url.includes('/javascript-')).length, 1)
+      assert.ok(syntax.every(url => /\/syntax\/(javascript|code-engine-grammar)-/.test(url)), syntax.join(', '))
       await page.getByText('PATCH', { exact: true }).click()
       await page.locator('#rest-body').fill('{"body":"REST edit"}')
       await page.getByRole('button', { name: 'Enviar PATCH' }).click()
@@ -385,6 +395,10 @@ test('official DS marks/fonts remain byte-identical and light/dark layouts pass 
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
     const page = await context.newPage()
     await ready(page)
+    const editor = page.getByRole('textbox', { name: 'Consulta RQL', exact: true })
+    assert.equal(await editor.getAttribute('id'), 'sql')
+    const label = await page.locator('label[for="sql"]').boundingBox()
+    assert.ok(label && label.width <= 1 && label.height <= 1, 'The native label stays available without repeating the heading')
     const backgrounds = []
     for (const scheme of ['light', 'dark']) {
       await page.evaluate(value => { document.documentElement.dataset.colorScheme = value }, scheme)

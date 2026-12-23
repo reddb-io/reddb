@@ -50,6 +50,10 @@ use crate::RedDBResult;
 use crate::{PhysicalAnalyticsJob, PhysicalGraphProjection, PhysicalIndexState};
 
 pub trait RuntimeEntityPort {
+    /// Whether a client may write here without SQL. Not in a cluster (B-635).
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        Ok(())
+    }
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput>;
     fn create_rows_batch(
         &self,
@@ -139,6 +143,10 @@ pub trait RuntimeSchemaPort {
 }
 
 pub trait RuntimeTreePort {
+    /// Whether a client may write here without SQL. Not in a cluster (B-635).
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        Ok(())
+    }
     fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult>;
     fn drop_tree(&self, input: DropTreeInput) -> RedDBResult<RuntimeQueryResult>;
     fn insert_tree_node(&self, input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;
@@ -803,6 +811,9 @@ pub enum MigrationKind {
 #[path = "ports_impls.rs"]
 mod ports_impls;
 pub(crate) use ports_impls::build_row_update_contract_plan;
-pub(crate) use ports_impls::entity_row_fields_snapshot;
 pub(crate) use ports_impls::normalize_row_update_assignment_with_plan;
 pub(crate) use ports_impls::normalize_row_update_value_for_rule;
+pub(crate) use ports_impls::{
+    ensure_insert_edge_rls, ensure_insert_entity_rls, ensure_insert_node_rls,
+    entity_row_fields_snapshot,
+};

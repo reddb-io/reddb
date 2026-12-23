@@ -23,6 +23,10 @@ all four RedDB topologies. Every example enforces:
 
 Install directly from the OCI registry (`oci://ghcr.io/reddb-io/charts/reddb`) or from a local checkout (`./charts/reddb`):
 
+> **These commands pin chart `0.4.0`.** From `0.4.3`, auth is on by default: set
+> `auth.vaultPassphrase.existingSecret`, or `auth.enabled=false` for a cluster. See the
+> [chart README](../../charts/reddb/README.md) for the `0.4.3` commands.
+
 ### 1. Standalone
 
 ```bash
@@ -51,8 +55,8 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.0 \
 
 ### 3. Primary + `N` Read Replicas (`1P+NR`)
 
-> **Do not use this mode yet.** The chart starts these pods as separate standalone
-> databases, so nothing is replicated. Use the
+> **Do not use this mode with chart `0.4.2` or earlier.** It starts these pods as separate
+> standalone databases, so nothing is replicated. Use chart `0.4.3` or later, or the
 > [`primary-replica/`](./primary-replica/README.md) manifest instead.
 
 ```bash

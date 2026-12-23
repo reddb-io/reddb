@@ -87,7 +87,7 @@ impl UnifiedStore {
             }
             let generation = self.counter_generation(collection, key);
             let before = generation.load(Ordering::Acquire);
-            if before % 2 == 0 {
+            if before.is_multiple_of(2) {
                 let result = read();
                 std::sync::atomic::fence(Ordering::Acquire);
                 if before == generation.load(Ordering::Acquire) {
@@ -121,7 +121,7 @@ impl UnifiedStore {
 
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
-        Self::validate_row_publication(&rows)?;
+        self.validate_row_publication(&rows)?;
         if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
             || self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || self.vault_publication_lock.is_owned_by_current_thread()
@@ -194,9 +194,23 @@ impl UnifiedStore {
         Ok(bytes)
     }
 
-    fn validate_row_publication(rows: &RowPublication) -> Result<(), StoreError> {
+    fn validate_row_publication(&self, rows: &RowPublication) -> Result<(), StoreError> {
         for (collection, entity, _) in rows.inserts.iter().chain(&rows.replacements) {
             super::config_keys::validate_config_entity(collection, entity)?;
+            self.ensure_entity_replicable(entity)?;
+        }
+        for (collection, entity, _) in &rows.inserts {
+            super::secret_guard::ensure_protected(collection, entity)?;
+        }
+        for (collection, entity, _) in &rows.replacements {
+            self.ensure_stored_update_protected(collection, entity)?;
+        }
+        if let Some(update) = &rows.versioned_update {
+            super::secret_guard::ensure_update_protected(
+                &update.collection,
+                &update.previous,
+                &update.replacement,
+            )?;
         }
         Ok(())
     }
@@ -343,7 +357,12 @@ impl UnifiedStore {
             published
         };
         for request in requests {
-            match (request.prepare)(self, &rows) {
+            // Reject a bad request alone, before it joins the group.
+            let prepared = (request.prepare)(self, &rows).and_then(|prepared| {
+                self.validate_row_publication(&prepared)?;
+                Ok(prepared)
+            });
+            match prepared {
                 Ok(prepared) => {
                     let prepared_bytes = if request.bytes == 0 {
                         match self.row_publication_bytes(&prepared) {
@@ -380,7 +399,7 @@ impl UnifiedStore {
     }
 
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(rows, &[], None)
+        self.publish_row_group_with_transients(rows, &[], None, None)
     }
 
     pub(super) fn publish_control_rows(
@@ -388,7 +407,7 @@ impl UnifiedStore {
         rows: RowPublication,
         replay_wal: DeferredStoreWalActions,
     ) -> Result<(), StoreError> {
-        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal))
+        self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None)
     }
 
     /// The caller holds the RMW lock and allocated every RID in this chain.
@@ -432,8 +451,20 @@ impl UnifiedStore {
         }
         generation.fetch_add(1, Ordering::AcqRel);
         let _chain = EndChain(generation);
-        self.publish_row_group_with_transients(rows, &ids, None)?;
+        self.publish_row_group_with_transients(rows, &ids, None, None)?;
         Ok(true)
+    }
+
+    /// Stage rows under the usual publication fence and rollback guard. The
+    /// caller commits the captured WAL together with its replication outbox.
+    /// Returning an error must mean that neither side became durable.
+    pub(crate) fn publish_rows_with_outbox(
+        &self,
+        rows: RowPublication,
+        commit: impl FnOnce(DeferredStoreWalActions) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        assert!(!Self::deferred_store_wal_capture_active());
+        self.publish_row_group_with_transients(vec![rows], &[], None, Some(Box::new(commit)))
     }
 
     fn publish_row_group_with_transients(
@@ -441,10 +472,13 @@ impl UnifiedStore {
         rows: Vec<RowPublication>,
         transients: &[EntityId],
         control_wal: Option<DeferredStoreWalActions>,
+        outbox_commit: Option<
+            Box<dyn FnOnce(DeferredStoreWalActions) -> Result<(), StoreError> + '_>,
+        >,
     ) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         for request in &rows {
-            Self::validate_row_publication(request)?;
+            self.validate_row_publication(request)?;
         }
         if control_wal
             .as_ref()
@@ -603,6 +637,9 @@ impl UnifiedStore {
                 return Err(StoreError::Io(std::io::Error::other(
                     "injected row publication failure",
                 )));
+            }
+            if let Some(commit) = outbox_commit {
+                return commit(actions);
             }
             if let Some(commit) = self
                 .commit

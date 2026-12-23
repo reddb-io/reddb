@@ -13,6 +13,7 @@ use crate::storage::engine::distance::DistanceMetric;
 use crate::storage::query::unified::{QueryStats, VectorQueryStats};
 use reddb_rql::ast::VectorSearchMode;
 use reddb_rql::sql_lowering::effective_vector_filter;
+use reddb_types::vector_metadata::MetadataValueRef;
 
 pub(crate) fn execute_runtime_vector_query(
     runtime: &RedDBRuntime,
@@ -58,7 +59,11 @@ pub(crate) fn execute_runtime_canonical_vector_node(
             input_rows = stats.candidates_examined - before;
             Ok(matches
                 .into_iter()
-                .map(runtime_vector_record_from_match)
+                .map(|found| {
+                    let mut record = runtime_vector_record_from_match(found);
+                    crate::runtime::masking::mask_record_in_place(&query.collection, &mut record);
+                    record
+                })
                 .collect())
         }
         "metadata_filter" => {
@@ -142,6 +147,8 @@ pub(crate) fn runtime_vector_matches(
     validate_vector_query_shape(db, query, vector)?;
     let metric = runtime_vector_metric(db, query);
     let rls_enabled = runtime.is_rls_enabled(&query.collection);
+    let _row_policies =
+        runtime.prepare_row_policies(&query.collection, &[reddb_rql::ast::PolicyAction::Select])?;
     let mut rls_cache = HashMap::new();
     let manager = db
         .store()
@@ -340,8 +347,8 @@ pub(crate) fn runtime_vector_matches(
     // - EXACT mode: mathematically provable Cauchy-Schwarz lower-bound pruning
     //   (strict `lower_bound > worst_distance` so recall & tie-breaking stay
     //   100% identical to full FP32 exact scan)
-    // - APPROXIMATE mode: top `k * overfetch` selection + exact FP32 rerank
-    //   (widened to full collection when RLS or metadata filter is active)
+    // - APPROXIMATE mode: exact FP32 rerank of the `k * overfetch` nearest
+    //   visible rows (the full collection when RLS or metadata filter is active)
     let snapshot_blocks_sq8 = snapshot.as_ref().is_some_and(|ctx| {
         ctx.branch.is_some()
             || ctx.requires_index_fallback
@@ -363,6 +370,7 @@ pub(crate) fn runtime_vector_matches(
             None
         };
         crate::storage::engine::vector_sq8::VectorCollectionGeneration {
+            source: std::sync::Arc::downgrade(&manager),
             dim: vector.len(),
             count: manager.count(),
             backing,
@@ -375,7 +383,7 @@ pub(crate) fn runtime_vector_matches(
             .vector_sq8_cache()
             .get_if_fresh(&query.collection, generation)
         {
-            if let Some(mut candidates) = sq8_index.score_all(vector, metric) {
+            if let Some(sq8_query) = sq8_index.prepare(vector, metric) {
                 let score_of = |distance: f32| match metric {
                     DistanceMetric::Cosine => 1.0 - distance,
                     DistanceMetric::InnerProduct | DistanceMetric::L2 => -distance,
@@ -386,29 +394,22 @@ pub(crate) fn runtime_vector_matches(
                     DistanceMetric::InnerProduct => (-t) + 1e-6,
                 });
 
-                let mut pruned = 0u64;
+                let rows = sq8_index.len();
+                let mut examined = 0u64;
                 let mut reranked = 0u64;
                 let is_approx = query.mode == VectorSearchMode::Approximate;
+                // An approximate search compares only this many of the nearest
+                // rows at full precision. Rows hidden from this statement do not
+                // count: they must not take the place of rows it can return.
+                let mut rerank_left = (is_approx && !rls_enabled && filter.is_none()).then(|| {
+                    k.saturating_mul(crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH)
+                });
                 if is_approx {
                     stats.access_path = "vector_sq8_approx_rerank".to_string();
                     stats.mode_executed = "approximate".to_string();
                     stats.index_used = true;
                     stats.fallback_reason = None;
-                    stats.approximate_distance_evaluations = sq8_index.len() as u64;
-                    let fetch_k = if rls_enabled || filter.is_some() {
-                        candidates.len()
-                    } else {
-                        k.saturating_mul(crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH)
-                            .min(candidates.len())
-                    };
-                    if fetch_k > 0 && fetch_k < candidates.len() {
-                        candidates.select_nth_unstable_by(
-                            fetch_k - 1,
-                            crate::storage::engine::vector_sq8::cmp_sq8_candidate,
-                        );
-                        pruned += (candidates.len() - fetch_k) as u64;
-                        candidates.truncate(fetch_k);
-                    }
+                    stats.approximate_distance_evaluations = rows as u64;
                 } else {
                     stats.access_path = "vector_exact_scan".to_string();
                     stats.mode_executed = "exact".to_string();
@@ -417,9 +418,39 @@ pub(crate) fn runtime_vector_matches(
                 // Visit the nearest candidates first, in batches, instead of
                 // sorting all of them. Results do not depend on the visit order:
                 // `VectorTopK` ranks by exact score, then entity ID.
-                let mut batch_len = k.saturating_mul(4).max(64);
+                let first_batch = rerank_left.unwrap_or(k.saturating_mul(4).max(64));
+                let mut batch_len = first_batch;
                 let mut sort_batch = true;
-                while !candidates.is_empty() {
+                // Hold one block of candidates, or one batch of the nearest ones,
+                // at a time: a full list would grow with the collection.
+                let mut candidates = Vec::new();
+                let mut next_row = 0usize;
+                let mut last_visited = None;
+                loop {
+                    if candidates.is_empty() {
+                        if rerank_left.is_some() {
+                            candidates = sq8_index.nearest_after(
+                                &sq8_query,
+                                last_visited.as_ref(),
+                                batch_len,
+                            );
+                            last_visited = candidates
+                                .iter()
+                                .copied()
+                                .max_by(crate::storage::engine::vector_sq8::cmp_sq8_candidate);
+                        } else {
+                            let end = next_row
+                                .saturating_add(crate::storage::engine::vector_sq8::SQ8_SCORE_BLOCK)
+                                .min(rows);
+                            sq8_index.score_rows(&sq8_query, next_row..end, &mut candidates);
+                            next_row = end;
+                            batch_len = first_batch;
+                            sort_batch = true;
+                        }
+                        if candidates.is_empty() {
+                            break;
+                        }
+                    }
                     if !is_approx {
                         if let Some(worst) = top.worst_distance() {
                             // The worst retained score never drops, so candidates
@@ -433,7 +464,6 @@ pub(crate) fn runtime_vector_matches(
                             });
                             let dropped = (before - candidates.len()) as u64;
                             crate::runtime::function_budget::charge(dropped)?;
-                            pruned += dropped;
                         }
                     }
                     let batch = batch_len.min(candidates.len());
@@ -448,7 +478,7 @@ pub(crate) fn runtime_vector_matches(
                             crate::storage::engine::vector_sq8::cmp_sq8_candidate,
                         );
                     }
-                    if is_approx {
+                    if is_approx && rerank_left.is_none() {
                         // Every remaining candidate is visited, so ordering the
                         // rest would not save any work.
                         batch_len = usize::MAX;
@@ -457,6 +487,9 @@ pub(crate) fn runtime_vector_matches(
                         batch_len = batch_len.saturating_mul(2);
                     }
                     for cand in candidates.drain(..batch) {
+                        if rerank_left == Some(0) {
+                            break;
+                        }
                         crate::runtime::function_budget::charge(1)?;
                         if threshold_max_dist.is_some_and(|max_d| cand.lower_bound > max_d)
                             || (!is_approx
@@ -464,9 +497,10 @@ pub(crate) fn runtime_vector_matches(
                                     .worst_distance()
                                     .is_some_and(|worst_d| cand.lower_bound > worst_d))
                         {
-                            pruned += 1;
+                            rerank_left = rerank_left.map(|left| left - 1);
                             continue;
                         }
+                        examined += 1;
                         stats.candidates_examined += 1;
                         let visible = |entity: &UnifiedEntity| {
                             (snapshot.is_some() || entity.xmax == 0)
@@ -504,7 +538,9 @@ pub(crate) fn runtime_vector_matches(
                                 visible,
                                 &mut rank,
                             )? {
-                                VectorCandidate::Visited => {}
+                                VectorCandidate::Visited => {
+                                    rerank_left = rerank_left.map(|left| left - 1);
+                                }
                                 VectorCandidate::NotVisible => stats.visibility_rejected += 1,
                                 VectorCandidate::Filtered => stats.metadata_rejected += 1,
                             }
@@ -542,8 +578,14 @@ pub(crate) fn runtime_vector_matches(
                         }
                         rank(&entity);
                     }
+                    if rerank_left == Some(0) {
+                        break;
+                    }
                 }
-                crate::storage::engine::vector_sq8::record_sq8_search_stats(pruned, reranked);
+                crate::storage::engine::vector_sq8::record_sq8_search_stats(
+                    rows as u64 - examined,
+                    reranked,
+                );
                 stats.peak_topk_entries = top.len() as u64;
                 return Ok(top.finish());
             }
@@ -585,25 +627,29 @@ pub(crate) fn runtime_vector_matches(
         })
     });
 
+    // Read hidden versions only when they have a cache to go to.
+    let physical = sq8_builder.is_some();
     let mut consider = |entity: &UnifiedEntity,
                         preloaded_metadata: Option<Option<&Metadata>>|
      -> RedDBResult<()> {
         stats.candidates_examined += 1;
-        if (snapshot.is_none() && entity.xmax != 0)
-            || !crate::runtime::impl_core::entity_visible_with_context(snapshot.as_ref(), entity)
-        {
-            stats.visibility_rejected += 1;
-            return Ok(());
-        }
-        // Piggyback SQ8 quantization on all visible matching-dim vectors before
-        // query-specific RLS/metadata filtering so the cached SQ8 index stays
-        // collection-wide and complete for future queries.
+        let visible = (snapshot.is_some() || entity.xmax == 0)
+            && crate::runtime::impl_core::entity_visible_with_context(snapshot.as_ref(), entity);
+        // Piggyback SQ8 quantization on every stored matching-dim vector before
+        // visibility and query-specific RLS/metadata filtering. The cache key
+        // counts stored rows and does not change on commit, so a row left out
+        // because only this snapshot cannot see it would stay lost to later
+        // searches. They check visibility again when they rerank.
         if let EntityData::Vector(data) = &entity.data {
             if data.dense.len() == vector.len() {
                 if let Some(builder) = sq8_builder.as_mut() {
                     builder.push(entity.id, &data.dense);
                 }
             }
+        }
+        if !visible {
+            stats.visibility_rejected += 1;
+            return Ok(());
         }
         if rls_enabled
             && !runtime.search_entity_rls_allowed_with_metadata(
@@ -655,7 +701,11 @@ pub(crate) fn runtime_vector_matches(
     let cold_cursor = {
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
-        manager.try_paged_entity_cursor(snapshot.clone())?
+        if physical {
+            manager.try_paged_physical_cursor()?
+        } else {
+            manager.try_paged_entity_cursor(snapshot.clone())?
+        }
     };
     if let Some(cursor) = cold_cursor {
         for record in cursor {
@@ -665,31 +715,32 @@ pub(crate) fn runtime_vector_matches(
         }
     } else {
         let mut scan_error: Option<RedDBError> = None;
-        manager.scan_batches(
-            snapshot.as_ref(),
-            || crate::runtime::function_budget::charge(1).is_ok(),
-            |batch| {
-                if crate::runtime::function_budget::charge(0).is_err() {
+        let before_work = || crate::runtime::function_budget::charge(1).is_ok();
+        let consume = |batch: &[UnifiedEntity]| {
+            if crate::runtime::function_budget::charge(0).is_err() {
+                return false;
+            }
+            for entity in batch {
+                if crate::runtime::function_budget::charge(1).is_err() {
                     return false;
                 }
-                for entity in batch {
-                    if crate::runtime::function_budget::charge(1).is_err() {
-                        return false;
-                    }
-                    if let Err(err) = consider(entity, None) {
-                        scan_error = Some(err);
-                        return false;
-                    }
+                if let Err(err) = consider(entity, None) {
+                    scan_error = Some(err);
+                    return false;
                 }
-                true
-            },
-        );
+            }
+            true
+        };
+        if physical {
+            manager.scan_physical_batches(before_work, consume);
+        } else {
+            manager.scan_batches(snapshot.as_ref(), before_work, consume);
+        }
         if let Some(err) = scan_error {
             return Err(err);
         }
     }
     crate::runtime::function_budget::charge(0)?;
-    drop(consider);
     if let (Some(generation), Some(builder)) = (sq8_generation, sq8_builder) {
         if let Some(index) = builder.finish(generation) {
             db.vector_sq8_cache()
@@ -718,34 +769,21 @@ fn visit_vector_candidate(
     visible: impl Fn(&UnifiedEntity) -> bool,
     mut visit: impl FnMut(&UnifiedEntity),
 ) -> RedDBResult<VectorCandidate> {
-    if let Some(filter) = filter {
-        match manager.get_with(id, &visible) {
-            Some(false) => return Ok(VectorCandidate::NotVisible),
-            Some(true) => {
-                let metadata = match manager.get_metadata(id) {
-                    Some(metadata) => Some(metadata),
-                    None => manager.try_get_metadata(id, usize::MAX)?,
-                };
-                if !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter) {
-                    return Ok(VectorCandidate::Filtered);
-                }
+    let resident = manager.get_with_metadata(id, |entity, fields| {
+        if !visible(entity) {
+            return VectorCandidate::NotVisible;
+        }
+        if let Some(filter) = filter {
+            let fields = fields();
+            if !runtime_metadata_matches_vector_filter(&|key| fields?.get(key), filter) {
+                return VectorCandidate::Filtered;
             }
-            None => {}
         }
-    }
-    let resident = manager.get_with(id, |entity| {
-        let visible = visible(entity);
-        if visible {
-            visit(entity);
-        }
-        visible
+        visit(entity);
+        VectorCandidate::Visited
     });
-    if let Some(visible) = resident {
-        return Ok(if visible {
-            VectorCandidate::Visited
-        } else {
-            VectorCandidate::NotVisible
-        });
+    if let Some(candidate) = resident {
+        return Ok(candidate);
     }
     // Cold records decode the entity and its metadata together.
     let Some((entity, metadata, _)) = manager.try_get_cold_with_metadata(id, usize::MAX)? else {
@@ -810,17 +848,12 @@ fn runtime_vector_metadata_matches_filter(
     metadata: Option<&Metadata>,
     filter: &VectorMetadataFilter,
 ) -> bool {
-    match metadata {
-        Some(metadata) => runtime_metadata_matches_vector_filter(metadata, filter),
-        None => {
-            let empty = Metadata::default();
-            runtime_metadata_matches_vector_filter(&empty, filter)
-        }
-    }
+    runtime_metadata_matches_vector_filter(&|key| metadata?.get(key), filter)
 }
 
-fn runtime_metadata_matches_vector_filter(
-    metadata: &Metadata,
+/// `field` returns the stored value of a metadata field.
+fn runtime_metadata_matches_vector_filter<'m>(
+    field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
     filter: &VectorMetadataFilter,
 ) -> bool {
     match filter {
@@ -829,21 +862,18 @@ fn runtime_metadata_matches_vector_filter(
             center_lat,
             center_lon,
             radius_km,
-        } => metadata
-            .get(key)
+        } => field(key)
             .and_then(runtime_metadata_geo_point)
             .is_some_and(|(lat, lon)| {
                 crate::geo::haversine_km(*center_lat, *center_lon, lat, lon) <= *radius_km
             }),
         VectorMetadataFilter::And(filters) => filters
             .iter()
-            .all(|filter| runtime_metadata_matches_vector_filter(metadata, filter)),
+            .all(|filter| runtime_metadata_matches_vector_filter(field, filter)),
         VectorMetadataFilter::Or(filters) => filters
             .iter()
-            .any(|filter| runtime_metadata_matches_vector_filter(metadata, filter)),
-        VectorMetadataFilter::Not(inner) => {
-            !runtime_metadata_matches_vector_filter(metadata, inner)
-        }
+            .any(|filter| runtime_metadata_matches_vector_filter(field, filter)),
+        VectorMetadataFilter::Not(inner) => !runtime_metadata_matches_vector_filter(field, inner),
         VectorMetadataFilter::Eq(key, _)
         | VectorMetadataFilter::Ne(key, _)
         | VectorMetadataFilter::Gt(key, _)
@@ -857,12 +887,21 @@ fn runtime_metadata_matches_vector_filter(
         | VectorMetadataFilter::EndsWith(key, _)
         | VectorMetadataFilter::Exists(key)
         | VectorMetadataFilter::NotExists(key) => {
-            // Each of these reads one key, so convert only that one.
-            let mut entry = MetadataEntry::new();
-            if let Some(value) = metadata.get(key).and_then(runtime_vector_metadata_value) {
-                entry.insert(key.as_str(), value);
-            }
-            filter.matches(&entry)
+            // Each of these reads one key. Lists and references are compared
+            // as text, so only they need a converted copy.
+            let converted;
+            let value = match field(key) {
+                None | Some(UnifiedMetadataValue::Null) => None,
+                Some(UnifiedMetadataValue::Bool(value)) => Some(MetadataValueRef::Bool(*value)),
+                Some(UnifiedMetadataValue::Int(value)) => Some(MetadataValueRef::Integer(*value)),
+                Some(UnifiedMetadataValue::Float(value)) => Some(MetadataValueRef::Float(*value)),
+                Some(UnifiedMetadataValue::String(value)) => Some(MetadataValueRef::String(value)),
+                Some(value) => {
+                    converted = runtime_vector_metadata_value(value);
+                    converted.as_ref().and_then(VectorMetadataValue::borrowed)
+                }
+            };
+            filter.matches_with(&|_| value)
         }
     }
 }
@@ -1266,14 +1305,18 @@ mod b144_vector_topk_tests {
     const DIM: usize = 8;
 
     /// Every fifth vector repeats, so equal scores must fall back to entity ID.
-    fn vector(row: usize) -> String {
+    fn values(row: usize) -> Vec<f32> {
         let seed = if row % 5 == 0 { 0 } else { row };
-        let values: Vec<String> = (0..DIM)
+        (0..DIM)
             .map(|dim| {
                 let mixed = (seed * 31 + dim * 17 + 7).wrapping_mul(2_654_435_761) >> 7;
-                format!("{:.4}", (mixed % 2000) as f32 / 1000.0 - 1.0)
+                (mixed % 2000) as f32 / 1000.0 - 1.0
             })
-            .collect();
+            .collect()
+    }
+
+    fn vector(row: usize) -> String {
+        let values: Vec<String> = values(row).iter().map(|x| format!("{x:.4}")).collect();
         format!("[{}]", values.join(", "))
     }
 
@@ -1465,6 +1508,66 @@ mod b144_vector_topk_tests {
     }
 
     #[test]
+    fn b228_search_over_several_blocks_matches_the_full_scan() {
+        use crate::storage::engine::vector_sq8::{SQ8_APPROX_OVERFETCH, SQ8_SCORE_BLOCK};
+        const MANY: usize = SQ8_SCORE_BLOCK * 2 + 777;
+
+        let _lock = vector_sq8_override_lock();
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        // Without `CREATE VECTOR`, approximate searches use the SQ8 cache too.
+        rt.execute_query(&format!(
+            "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'first')",
+            vector(0)
+        ))
+        .expect("insert");
+        let store = rt.db().store();
+        let entities = (1..MANY)
+            .map(|row| UnifiedEntity::vector(store.next_entity_id(), "v", values(row)))
+            .collect();
+        store.bulk_insert("v", entities).expect("bulk insert");
+
+        // The nearest rows are in the first, the second or the last block.
+        for row in [42, SQ8_SCORE_BLOCK + 1, MANY - 1] {
+            // The largest limits keep more candidates than one block holds.
+            for limit in [1, 10, 100, 300, SQ8_SCORE_BLOCK + 10] {
+                let sql = |mode: &str| {
+                    format!(
+                        "VECTOR SEARCH v SIMILAR TO {} MODE {mode} LIMIT {limit}",
+                        vector(row)
+                    )
+                };
+                let full = {
+                    let _off = ScopedVectorSq8Override::force(false);
+                    search(&rt, &sql("EXACT")).0
+                };
+                let _on = ScopedVectorSq8Override::force(true);
+                // The first search builds the cache when it is missing.
+                search(&rt, &sql("EXACT"));
+                let (hits, stats) = search(&rt, &sql("EXACT"));
+                assert_eq!(hits, full, "row {row}, limit {limit}");
+                if limit <= 10 {
+                    assert!(
+                        stats.candidates_examined < (MANY / 2) as u64,
+                        "row {row}, limit {limit}: examined {}",
+                        stats.candidates_examined
+                    );
+                }
+                let (hits, stats) = search(&rt, &sql("APPROXIMATE"));
+                assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
+                assert_eq!(hits.len(), limit, "approximate, row {row}");
+                let window = (limit * SQ8_APPROX_OVERFETCH).min(MANY);
+                assert_eq!(
+                    stats.candidates_examined, window as u64,
+                    "approximate, row {row}, limit {limit}"
+                );
+                if window == MANY {
+                    assert_eq!(hits, full, "approximate, row {row}, limit {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn b144_filter_reads_match_the_full_metadata_entry() {
         use UnifiedMetadataValue as M;
         use VectorMetadataFilter as F;
@@ -1529,12 +1632,354 @@ mod b144_vector_topk_tests {
                     ),
                 ] {
                     assert_eq!(
-                        runtime_metadata_matches_vector_filter(&metadata, &filter),
+                        runtime_metadata_matches_vector_filter(&|key| metadata.get(key), &filter),
                         expected,
                         "{filter:?} on {value:?}"
                     );
                 }
             }
+        }
+    }
+}
+
+/// B-234: the SQ8 cache is shared by every later search, so a statement must not
+/// store it without a vector that only its own snapshot cannot see. A statement
+/// frame fixes the snapshot first; running the search inside it later puts the
+/// write exactly between the snapshot and the cache, without any timing.
+#[cfg(test)]
+mod b234_vector_cache_snapshot_tests {
+    use super::*;
+    use crate::application::entity::{
+        PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
+    };
+    use crate::application::ports::RuntimeEntityPort;
+    use crate::runtime::execution_context::{current_connection_id, set_current_connection_id};
+    use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
+    use crate::storage::engine::vector_sq8::{vector_sq8_override_lock, ScopedVectorSq8Override};
+    use crate::RedDBOptions;
+
+    const ROWS: usize = 200;
+    const READER: u64 = 20;
+    const WRITER: u64 = 10;
+    const EXACT: &str = "VECTOR SEARCH v SIMILAR TO [1.0, 0.0, 0.0, 0.0] MODE EXACT LIMIT 5";
+    const APPROXIMATE: &str =
+        "VECTOR SEARCH v SIMILAR TO [1.0, 0.0, 0.0, 0.0] MODE APPROXIMATE LIMIT 5";
+    const INSERT_BEST: &str =
+        "INSERT INTO v VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0, 0.0], 'best')";
+
+    struct Connection(u64);
+
+    impl Connection {
+        fn enter(id: u64) -> Self {
+            let previous = current_connection_id();
+            set_current_connection_id(id);
+            Self(previous)
+        }
+    }
+
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            set_current_connection_id(self.0);
+        }
+    }
+
+    /// `c0` is the closest row and each following one is a little farther.
+    fn seed(rt: &RedDBRuntime) {
+        // No `CREATE VECTOR`: without a turbo index, approximate searches also
+        // use the SQ8 cache.
+        for row in 0..ROWS {
+            let angle = 0.2 + row as f32 * 0.005;
+            rt.execute_query(&format!(
+                "INSERT INTO v VECTOR (dense, content) VALUES ([{}, {}, 0.0, 0.0], 'c{row}')",
+                angle.cos(),
+                angle.sin()
+            ))
+            .expect("insert");
+        }
+    }
+
+    fn frame(rt: &RedDBRuntime) -> StatementExecutionFrame {
+        StatementExecutionFrame::build(rt, StatementIdentity::Text(EXACT)).expect("frame")
+    }
+
+    fn search(
+        rt: &RedDBRuntime,
+        frame: &StatementExecutionFrame,
+        sql: &str,
+        sq8: bool,
+    ) -> (Vec<(u64, u32, String)>, VectorQueryStats) {
+        let _switch = ScopedVectorSq8Override::force(sq8);
+        let _guards = frame.install(rt);
+        let QueryExpr::Vector(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
+            panic!("expected a vector query");
+        };
+        let mut stats = VectorQueryStats::default();
+        let hits = runtime_vector_matches(rt, &query, &[1.0, 0.0, 0.0, 0.0], &mut stats)
+            .expect("search")
+            .into_iter()
+            .map(|hit| {
+                let EntityData::Vector(data) = &hit.entity.data else {
+                    panic!("expected a vector");
+                };
+                (
+                    hit.entity_id.raw(),
+                    hit.distance.to_bits(),
+                    data.content.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        (hits, stats)
+    }
+
+    fn database(paged: bool) -> (tempfile::TempDir, RedDBRuntime) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rt = if paged {
+            let options = RedDBOptions::persistent(dir.path().join("vectors.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0);
+            {
+                let first = RedDBRuntime::with_options(options.clone()).expect("runtime");
+                seed(&first);
+                first.checkpoint().expect("checkpoint");
+            }
+            RedDBRuntime::with_options(options).expect("reopen")
+        } else {
+            let rt = RedDBRuntime::in_memory().expect("runtime");
+            seed(&rt);
+            rt
+        };
+        rt.stop_background_tasks_for_test();
+        let manager = rt.db().store().get_collection("v").expect("collection");
+        assert_eq!(manager.has_backing(), paged);
+        drop(manager);
+        (dir, rt)
+    }
+
+    /// Run `write` between the snapshot of a search and the cache it stores,
+    /// then `settle`. Returns what the earlier statement and a new one find.
+    fn write_in_the_gap(
+        paged: bool,
+        write: impl Fn(&RedDBRuntime),
+        settle: impl Fn(&RedDBRuntime),
+    ) -> (Vec<String>, Vec<String>) {
+        let (_dir, rt) = database(paged);
+        let _reader = Connection::enter(READER);
+        let early = frame(&rt);
+        {
+            let _writer = Connection::enter(WRITER);
+            write(&rt);
+        }
+        let stored = search(&rt, &early, EXACT, true).0;
+        let early_hits = search(&rt, &early, EXACT, false).0;
+        assert_eq!(stored, early_hits, "the search that stores the cache");
+
+        {
+            let _writer = Connection::enter(WRITER);
+            settle(&rt);
+        }
+        let late = frame(&rt);
+        let late_hits = search(&rt, &late, EXACT, false).0;
+        assert_eq!(
+            search(&rt, &late, EXACT, true).0,
+            late_hits,
+            "first search after the write"
+        );
+        let (hits, stats) = search(&rt, &late, EXACT, true);
+        assert_eq!(hits, late_hits, "cached search after the write");
+        assert!(
+            stats.candidates_examined < ROWS as u64,
+            "this search must use the cache, examined {}",
+            stats.candidates_examined
+        );
+        let (hits, stats) = search(&rt, &late, APPROXIMATE, true);
+        assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
+        assert_eq!(hits, late_hits, "approximate search after the write");
+
+        // The cache now comes from a later statement than this one.
+        assert_eq!(
+            search(&rt, &early, EXACT, true).0,
+            early_hits,
+            "an earlier statement on a newer cache"
+        );
+        let contents = |hits: Vec<(u64, u32, String)>| hits.into_iter().map(|hit| hit.2).collect();
+        (contents(early_hits), contents(late_hits))
+    }
+
+    fn sql(statement: &'static str) -> impl Fn(&RedDBRuntime) {
+        move |rt| {
+            rt.execute_query(statement).expect(statement);
+        }
+    }
+
+    fn nothing(_: &RedDBRuntime) {}
+
+    const SEEDED: [&str; 5] = ["c0", "c1", "c2", "c3", "c4"];
+    const WITH_BEST: [&str; 5] = ["best", "c0", "c1", "c2", "c3"];
+    const WITHOUT_C0: [&str; 5] = ["c1", "c2", "c3", "c4", "c5"];
+
+    /// B-306: a collection that is dropped and created again with the same name
+    /// and number of rows has the same counters. A search of the new one must not
+    /// use the copy of the dropped one.
+    #[test]
+    fn b306_recreated_collection_does_not_reuse_the_dropped_copy() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            for sql in [EXACT, APPROXIMATE] {
+                let (_dir, rt) = database(paged);
+                let recreate = || {
+                    rt.execute_query("DROP VECTOR v").expect("drop");
+                    seed(&rt);
+                    if paged {
+                        rt.checkpoint().expect("checkpoint");
+                    }
+                    let manager = rt.db().store().get_collection("v").expect("collection");
+                    (
+                        manager.count(),
+                        manager.backing_revision(),
+                        manager.checkpoint_revisions(),
+                    )
+                };
+                let dropped = recreate();
+                search(&rt, &frame(&rt), sql, true);
+                assert_eq!(recreate(), dropped, "this case needs equal counters");
+                let found = search(&rt, &frame(&rt), sql, true).0;
+                let full_scan = search(&rt, &frame(&rt), sql, false).0;
+                assert_eq!(found, full_scan, "paged {paged}: {sql}");
+                let contents: Vec<&str> = found.iter().map(|hit| hit.2.as_str()).collect();
+                assert_eq!(contents, SEEDED, "paged {paged}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn b234_transaction_committed_in_the_gap_is_found_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let commit = |rt: &RedDBRuntime| {
+                for statement in ["BEGIN", INSERT_BEST, "COMMIT"] {
+                    rt.execute_query(statement).expect(statement);
+                }
+            };
+            let (early, late) = write_in_the_gap(paged, commit, nothing);
+            assert_eq!(early, SEEDED, "paged={paged}");
+            assert_eq!(late, WITH_BEST, "paged={paged}");
+        }
+    }
+
+    // Vector writes outside a transaction are not versioned, so the earlier
+    // statement can already see them. `write_in_the_gap` checks that it sees
+    // the same rows with and without the cache.
+    #[test]
+    fn b234_autocommit_insert_in_the_gap_is_found_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let (_, late) = write_in_the_gap(paged, sql(INSERT_BEST), nothing);
+            assert_eq!(late, WITH_BEST, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_transaction_open_in_the_gap_is_found_after_commit() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let begin = |rt: &RedDBRuntime| {
+                rt.execute_query("BEGIN").expect("begin");
+                rt.execute_query(INSERT_BEST).expect("insert");
+            };
+            let (early, late) = write_in_the_gap(paged, begin, sql("COMMIT"));
+            assert_eq!(early, SEEDED, "paged={paged}");
+            assert_eq!(late, WITH_BEST, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_rolled_back_insert_in_the_gap_is_never_found() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let begin = |rt: &RedDBRuntime| {
+                rt.execute_query("BEGIN").expect("begin");
+                rt.execute_query(INSERT_BEST).expect("insert");
+            };
+            let (early, late) = write_in_the_gap(paged, begin, sql("ROLLBACK"));
+            assert_eq!(early, SEEDED, "paged={paged}");
+            assert_eq!(late, SEEDED, "paged={paged}");
+        }
+    }
+
+    /// Rows that only newer statements see must not use up the rerank window of
+    /// an approximate search, whichever statement built the cache.
+    #[test]
+    fn b234_newer_rows_do_not_crowd_out_an_earlier_approximate_search() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let (_dir, rt) = database(paged);
+            let _reader = Connection::enter(READER);
+            let early = frame(&rt);
+            {
+                let _writer = Connection::enter(WRITER);
+                rt.execute_query("BEGIN").expect("begin");
+                // More than twice the window of 80, all nearer than `c0`.
+                for _ in 0..200 {
+                    rt.execute_query(INSERT_BEST).expect("insert");
+                }
+                rt.execute_query("COMMIT").expect("commit");
+            }
+            // Every row is visible to the statement that builds the cache.
+            let late = frame(&rt);
+            search(&rt, &late, EXACT, true);
+
+            let (hits, stats) = search(&rt, &early, APPROXIMATE, true);
+            assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
+            let exact = search(&rt, &early, EXACT, false).0;
+            assert_eq!(hits, exact, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_delete_in_the_gap_hides_the_row_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            let (_, late) =
+                write_in_the_gap(paged, sql("DELETE FROM v WHERE content = 'c0'"), nothing);
+            assert_eq!(late, WITHOUT_C0, "paged={paged}");
+        }
+    }
+
+    #[test]
+    fn b234_update_in_the_gap_is_found_later() {
+        let _lock = vector_sq8_override_lock();
+        for paged in [false, true] {
+            // The farthest row becomes the closest one.
+            let last = format!("c{}", ROWS - 1);
+            let move_last = |rt: &RedDBRuntime| {
+                let manager = rt.db().store().get_collection("v").expect("collection");
+                let mut id = None;
+                manager
+                    .try_for_each_entity(usize::MAX, |entity| {
+                        if let EntityData::Vector(data) = &entity.data {
+                            if data.content.as_deref() == Some(last.as_str()) {
+                                id = Some(entity.id);
+                            }
+                        }
+                        true
+                    })
+                    .expect("find the last row");
+                rt.patch_entity(PatchEntityInput {
+                    collection: "v".to_string(),
+                    id: id.expect("last row"),
+                    payload: crate::json::Value::Null,
+                    operations: vec![PatchEntityOperation {
+                        op: PatchEntityOperationType::Set,
+                        path: vec!["fields".to_string(), "dense".to_string()],
+                        value: Some(crate::json::from_str("[1.0, 0.0, 0.0, 0.0]").expect("vector")),
+                    }],
+                })
+                .expect("patch");
+            };
+            let (_, late) = write_in_the_gap(paged, move_last, nothing);
+            assert_eq!(late[0], last, "paged={paged}");
+            assert_eq!(late[1..], SEEDED[..4], "paged={paged}");
         }
     }
 }

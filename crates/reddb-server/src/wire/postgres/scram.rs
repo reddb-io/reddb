@@ -223,6 +223,6 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         username: id.username,
         role,
         tenant: id.tenant,
-        _lease: lease,
+        lease,
     }))
 }

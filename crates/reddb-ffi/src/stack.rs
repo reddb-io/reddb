@@ -32,6 +32,27 @@ pub(crate) const MIN_LIFECYCLE_INLINE_STACK_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(all(not(target_family = "wasm"), not(debug_assertions)))]
 pub(crate) const MIN_LIFECYCLE_INLINE_STACK_BYTES: usize = 1536 * 1024;
 
+/// Remaining stack that is enough for any statement the engine accepts. Its
+/// limits on joins and nesting keep a statement below this in a release build.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const MAX_STATEMENT_STACK_BYTES: usize = 5 * 1024 * 1024;
+
+/// Stack that a statement of this text may need when it reads no view.
+///
+/// Every join, set operation and nested SELECT makes the calls that run the
+/// statement deeper, by about 14, 27 and 21 KiB in a release build.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn statement_stack_bytes(text: &str) -> usize {
+    let count = |word: &[u8]| {
+        text.as_bytes()
+            .windows(word.len())
+            .filter(|part| part.eq_ignore_ascii_case(word))
+            .count()
+    };
+    let steps = count(b"join").saturating_add(count(b"select").saturating_mul(2));
+    MIN_QUERY_INLINE_STACK_BYTES.saturating_add(steps.saturating_mul(16 * 1024))
+}
+
 #[cfg(not(target_family = "wasm"))]
 type BoxedJob = Box<dyn FnOnce() + Send + 'static>;
 

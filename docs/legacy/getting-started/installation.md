@@ -115,8 +115,8 @@ For 32-bit ARM, build from source and set `REDDB_BIN` to that binary.
 
 ### macOS
 
-`red-macos-aarch64` targets Apple Silicon and depends only on system libraries
-present on supported macOS versions. Intel Macs require a source build.
+Current releases have no file for macOS. [Build `red` yourself](#building-red-yourself),
+also on Apple Silicon. To use it with the npm packages, set `REDDB_BIN` to that binary.
 
 ### Windows
 
@@ -185,7 +185,7 @@ If `connect()` says the binary was not found, the platform package was not insta
 
 - **Optional dependencies were skipped** (`npm install --omit=optional`, `pnpm install --no-optional`, or a
   config that sets `optional=false`). Reinstall with optional dependencies enabled.
-- **Your platform has no prebuilt package.** Supported: Linux x64/arm64 (glibc and musl), macOS arm64, and Windows x64.
+- **Your platform has no prebuilt package.** Supported: Linux x64/arm64 (glibc and musl) and Windows x64.
 - **An old package manager** that ignores the `libc` field installs both Linux variants; that is harmless, the
   resolver tries the matching one first.
 
@@ -266,23 +266,19 @@ Build the image locally:
 docker build -t reddb .
 ```
 
-Run HTTP:
+Run it without a login, reachable only from your computer:
 
 ```bash
-docker run --rm -it \
-  -p 5000:5000 \
-  -v $(pwd)/data:/data \
-  reddb red server --http --path /data/reddb.rdb --bind 0.0.0.0:5000
+docker run --rm \
+  -e REDDB_NO_AUTH=true \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
+  reddb
 ```
 
-Run gRPC:
-
-```bash
-docker run --rm -it \
-  -p 55055:55055 \
-  -v $(pwd)/data:/data \
-  reddb red server --grpc --path /data/reddb.rdb --bind 0.0.0.0:55055
-```
+This serves RedWire on `5050`, gRPC on `55055` and HTTP on `5000`. To keep the data and use a
+login, see [Docker](docker.md).
 
 ## Linux service install
 

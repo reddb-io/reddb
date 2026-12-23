@@ -2,14 +2,19 @@
 
 Pure-Go client for RedDB — speaks the RedWire binary TCP protocol and the HTTP REST surface from a single facade. No cgo.
 
-- **Module:** `github.com/reddb-io/reddb-go`
+- **Module:** `github.com/reddb-io/reddb-go`, not published yet
 - **Source:** [`drivers/go/`](https://github.com/reddb-io/reddb/tree/main/drivers/go)
 - **Status:** Preview
 
 ## Install
 
+This module is not published yet. Use the source. Clone the repository next to your module, then run in
+your module:
+
 ```bash
-go get github.com/reddb-io/reddb-go@latest
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+go mod edit -replace github.com/reddb-io/reddb-go=../reddb/drivers/go
+go get github.com/reddb-io/reddb-go
 ```
 
 ## Quickstart
@@ -75,14 +80,14 @@ cross-driver contract is tracked in
 [ADR #352](https://github.com/reddb-io/reddb/issues/352):
 
 ```go
-// Scalar params: int / text / null
+// Scalar params: int / text
 rows, err := c.Query(ctx,
-    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
-    int64(42), "acme", nil)
+    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
+    int64(42), "acme")
 
 // Vector param (HNSW / IVF similarity search):
 rows, err = c.Query(ctx,
-    "SEARCH SIMILAR $1 IN embeddings K 5",
+    "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5",
     []float32{0.1, 0.2, 0.3})
 ```
 

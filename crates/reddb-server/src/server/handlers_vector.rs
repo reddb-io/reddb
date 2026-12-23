@@ -4,7 +4,7 @@ use crate::runtime::execution_context::{
     entity_visible_under_current_snapshot, CurrentSnapshotGuard,
 };
 use crate::runtime::masking::{mask_entity_owned, ActiveMaskingGuard};
-use crate::runtime::rls_injection::entity_passes_rls_action;
+use crate::runtime::rls_injection::{admitted, entity_passes_rls_action};
 use crate::runtime::RedDBRuntime;
 use crate::storage::engine::clustering;
 use crate::storage::unified::{MetadataValue, RefType};
@@ -35,12 +35,22 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
     if let Err(error) = runtime.check_collection_privilege(PolicyAction::Select, &collection) {
         return json_response(403, err(&error.to_string()));
     }
+    let denied = match runtime.check_whole_rows(&collection) {
+        Ok(denied) => denied,
+        Err(error) => return json_response(403, err(&error.to_string())),
+    };
+    let mut refused = None;
     let _masking = ActiveMaskingGuard::enter(runtime);
     let (snapshot, _retention) = match runtime.native_read_snapshot() {
         Ok(read) => read,
         Err(error) => return json_response(500, err(&error.to_string())),
     };
     let _snapshot = CurrentSnapshotGuard::install(snapshot.clone());
+    let _row_policies = match runtime.prepare_entity_policies(&collection, &[PolicyAction::Select])
+    {
+        Ok(scope) => scope,
+        Err(error) => return json_response(403, err(&error.to_string())),
+    };
 
     let store = runtime.db().store();
     let manager = match store.get_collection(&collection) {
@@ -55,9 +65,18 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
         |entity: &crate::storage::UnifiedEntity,
          preloaded_metadata: Option<Option<&crate::storage::Metadata>>| {
             if !entity_visible_under_current_snapshot(entity)
-                || !entity_passes_rls_action(runtime, &collection, PolicyAction::Select, entity)
+                || !admitted(entity_passes_rls_action(
+                    runtime,
+                    &collection,
+                    PolicyAction::Select,
+                    entity,
+                ))
             {
                 return;
+            }
+            if let Some(denied) = &denied {
+                let schema = schema.as_deref().map(Vec::as_slice);
+                refused = refused.take().or(denied.check_entity(entity, schema).err());
             }
             let masked_entity = masked.then(|| {
                 mask_entity_owned(
@@ -179,6 +198,9 @@ pub(crate) fn handle_vector_cluster(runtime: &RedDBRuntime, body: Vec<u8>) -> Ht
                 err(&format!("failed to open paged vector cursor: {error}")),
             );
         }
+    }
+    if let Some(error) = refused {
+        return json_response(403, err(&error.to_string()));
     }
 
     if vectors.is_empty() {

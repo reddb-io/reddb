@@ -697,17 +697,18 @@ jobs:
             shasum -a 256 "${ASSET}" > "${ASSET}.sha256"
           done
 
-      - name: Verify static client linkage for distroless
+      - name: Verify static linkage for distroless
         shell: bash
         run: |
-          asset="red_client-${{ matrix.asset_name }}"
-          headers=$(readelf --program-headers --dynamic "$asset")
-          if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then
-            echo "$asset requires a dynamic loader or shared libraries" >&2
-            exit 1
-          fi
+          for asset in "red-${{ matrix.asset_name }}" "red_client-${{ matrix.asset_name }}"; do
+            headers=$(readelf --program-headers --dynamic "$asset")
+            if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then
+              echo "$asset requires a dynamic loader or shared libraries" >&2
+              exit 1
+            fi
+          done
           if [[ "${{ matrix.target }}" == x86_64-* ]]; then
-            "./$asset" --help
+            "./red_client-${{ matrix.asset_name }}" --help
           fi
 
       - name: Verify portability (musl x86_64 — static, runs anywhere)
@@ -1157,6 +1158,10 @@ jobs:
           MINOR_TAG="${VERSION%.*}"
           MAJOR_TAG="${VERSION%%.*}"
           CHANGELOG="$(cat release-changelog.md)"
+          MACOS_ROW=""
+          if [[ "$ENABLE_MACOS_ARM64" == true ]]; then
+            MACOS_ROW=$'| macOS Apple Silicon | `red-macos-aarch64` | `red_client-macos-aarch64` |\n'
+          fi
           UPGRADE_NOTES="Review the changelog above before upgrading. Storage-format, wire-protocol, or API breaking changes must appear in the changelog as breaking changes; if none are listed, this release is intended to be a standard same-major upgrade."
           if [[ -f "docs/release/${TAG}.md" ]]; then
             UPGRADE_NOTES="$(cat "docs/release/${TAG}.md")"
@@ -1198,8 +1203,7 @@ jobs:
           | Linux x86_64 (static musl) | \`red-linux-x86_64-static\` | \`red_client-linux-x86_64-static\` |
           | Linux aarch64 (glibc) | \`red-linux-aarch64\` | \`red_client-linux-aarch64\` |
           | Linux aarch64 (static musl) | \`red-linux-aarch64-static\` | \`red_client-linux-aarch64-static\` |
-          | macOS Apple Silicon | \`red-macos-aarch64\` | \`red_client-macos-aarch64\` |
-          | Windows x86_64 | \`red-windows-x86_64.exe\` | \`red_client-windows-x86_64.exe\` |
+          ${MACOS_ROW}| Windows x86_64 | \`red-windows-x86_64.exe\` | \`red_client-windows-x86_64.exe\` |
 
           Example for Linux x86_64:
           \`\`\`bash
@@ -1778,31 +1782,31 @@ jobs:
           TAG=$([[ "${{ needs.plan.outputs.release_channel }}" == "next" ]] && echo "next" || echo "latest")
           pnpm publish --tag "${TAG}" --access public --no-git-checks
 
-  publish-docker:
-    name: Docker image (GHCR)
+  build-server-image:
+    name: Build server image candidate
     needs:
       - plan
       - platforms
       - publish-github
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write
       packages: write
-    if: ${{ !inputs.build_only && !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true') && (needs.platforms.outputs.docker_platforms != '')) }}
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.docker_platforms != '')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-x86_64
-          path: release/linux-x86_64
+          name: linux-x86_64-static
+          path: release/linux-x86_64-static
         if: env.ENABLE_LINUX_X64 == 'true'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-aarch64
-          path: release/linux-aarch64
+          name: linux-aarch64-static
+          path: release/linux-aarch64-static
         if: env.ENABLE_LINUX_ARM64 == 'true'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -1819,12 +1823,12 @@ jobs:
           set -euo pipefail
           mkdir -p docker-bin/amd64 docker-bin/arm64
           if [[ "$ENABLE_LINUX_X64" == true ]]; then
-            cp release/linux-x86_64/red-linux-x86_64 docker-bin/amd64/red
-            chmod 755 docker-bin/amd64/red
+            cp release/linux-x86_64-static/red-linux-x86_64-static docker-bin/amd64/red-static
+            chmod 755 docker-bin/amd64/red-static
           fi
           if [[ "$ENABLE_LINUX_ARM64" == true ]]; then
-            cp release/linux-aarch64/red-linux-aarch64 docker-bin/arm64/red
-            chmod 755 docker-bin/arm64/red
+            cp release/linux-aarch64-static/red-linux-aarch64-static docker-bin/arm64/red-static
+            chmod 755 docker-bin/arm64/red-static
           fi
 
       - name: Set up QEMU
@@ -1833,9 +1837,6 @@ jobs:
         if: env.ENABLE_LINUX_ARM64 == 'true'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       - name: Log in to GHCR
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
@@ -1862,45 +1863,97 @@ jobs:
             org.opencontainers.image.description=AI-first multi-model database
             org.opencontainers.image.version=${{ needs.plan.outputs.package_version }}
 
-      - name: Build and push
+      - name: Build and push the candidate
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          file: docker/Dockerfile.release
+          file: docker/Dockerfile.musl
           push: true
           platforms: ${{ needs.platforms.outputs.docker_platforms }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ghcr.io/${{ github.repository }}:candidate-${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Sign published image
+  check-server-image:
+    needs: build-server-image
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Boot the candidate and check that data survives a restart
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          IMAGE: ghcr.io/${{ github.repository }}
+          IMAGE: ghcr.io/${{ github.repository }}@${{ needs.build-server-image.outputs.digest }}
+        run: python3 scripts/test-container-data-path.py "$IMAGE"
+      - uses: ./.github/actions/check-images
+        with:
+          image: ghcr.io/${{ github.repository }}@${{ needs.build-server-image.outputs.digest }}
+
+  publish-docker:
+    name: Docker image (GHCR)
+    # A failed or skipped image check leaves every release tag where it was.
+    needs: [plan, publish-github, build-server-image, check-server-image]
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' && needs['check-server-image'].result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      DIGEST: ${{ needs.build-server-image.outputs.digest }}
+      TAGS: ${{ needs.build-server-image.outputs.tags }}
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Log in to GHCR
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - &promote-image
+        name: Sign the checked digest and move the release tags to it
         run: |
           set -euo pipefail
+          # Sign first so a release tag never points to an unsigned image.
           cosign sign --yes "${IMAGE}@${DIGEST}"
+          mapfile -t tags <<< "$TAGS"
+          args=()
+          for tag in "${tags[@]}"; do args+=(--tag "$tag"); done
+          docker buildx imagetools create "${args[@]}" "${IMAGE}@${DIGEST}"
+          for tag in "${tags[@]}"; do
+            published=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+            if [[ "$published" != "$DIGEST" ]]; then
+              echo "::error::$tag points to $published instead of $DIGEST" >&2
+              exit 1
+            fi
+          done
 
-  publish-client-image:
-    # ADR 0004 — thin red_client container, parallel to publish-docker.
+  build-client-image:
+    # ADR 0004 — thin red_client container, parallel to the server image.
     # Built from the release matrix artifact so Docker publishing does not
     # recompile Rust inside the container.
     # Pushed to GHCR under reddb-io; Docker Hub mirroring is intentionally off.
-    name: Docker image — red_client (GHCR)
+    name: Build red_client image candidate
     needs:
       - plan
       - platforms
       - publish-github
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write
       packages: write
     if: ${{ !inputs.build_only && !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true') && (needs.platforms.outputs.docker_platforms != '')) }}
     steps:
@@ -1945,9 +1998,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-
       - name: Log in to GHCR
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
         with:
@@ -1973,7 +2023,7 @@ jobs:
             org.opencontainers.image.description=Static red_client on distroless/static
             org.opencontainers.image.version=${{ needs.plan.outputs.package_version }}
 
-      - name: Build and push
+      - name: Build and push the candidate
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -1981,44 +2031,111 @@ jobs:
           file: docker/Dockerfile.client.release
           push: true
           platforms: ${{ needs.platforms.outputs.docker_platforms }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ghcr.io/${{ github.repository }}-client:candidate-${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
 
-      - name: Sign published image
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          IMAGE: ghcr.io/${{ github.repository }}-client
+  check-client-image:
+    needs: build-client-image
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-images
+        with:
+          image: ghcr.io/${{ github.repository }}-client@${{ needs.build-client-image.outputs.digest }}
+
+  publish-client-image:
+    name: Docker image — red_client (GHCR)
+    # A failed or skipped image check leaves every release tag where it was.
+    needs: [plan, publish-github, build-client-image, check-client-image]
+    if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs['check-client-image'].result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}-client
+      DIGEST: ${{ needs.build-client-image.outputs.digest }}
+      TAGS: ${{ needs.build-client-image.outputs.tags }}
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Log in to GHCR
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - *promote-image
+
+  check-unpublished-images:
+    # build_only leaves no candidate in GHCR. Build the images on the runner so a
+    # new CVE or a server that does not boot shows up before the release is tagged.
+    name: Check server and client images without publishing
+    needs: [platforms, build-static]
+    if: ${{ inputs.build_only && !inputs.preview_platforms && needs.platforms.outputs.docker_platforms != '' }}
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PLATFORMS: ${{ needs.platforms.outputs.docker_platforms }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: linux-*-static
+          merge-multiple: true
+          path: release
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        if: env.ENABLE_LINUX_ARM64 == 'true'
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build the images to local files
         run: |
           set -euo pipefail
-          cosign sign --yes "${IMAGE}@${DIGEST}"
-
-  check-server-image:
-    needs: publish-docker
-    permissions: {contents: read}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/check-images
-        with:
-          image: ghcr.io/${{ github.repository }}@${{ needs.publish-docker.outputs.digest }}
-
-  check-client-image:
-    needs: publish-client-image
-    permissions: {contents: read}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/check-images
-        with:
-          image: ghcr.io/${{ github.repository }}-client@${{ needs.publish-client-image.outputs.digest }}
+          mkdir -p "$RUNNER_TEMP/images"
+          for platform in ${PLATFORMS//,/ }; do
+            arch=${platform#linux/}
+            case "$arch" in
+              amd64) cpu=x86_64 ;;
+              arm64) cpu=aarch64 ;;
+              *) echo "No static binary for $platform" >&2; exit 1 ;;
+            esac
+            mkdir -p "docker-bin/$arch"
+            cp "release/red-linux-$cpu-static" "docker-bin/$arch/red-static"
+            cp "release/red_client-linux-$cpu-static" "docker-bin/$arch/red_client"
+            for image in server:Dockerfile.musl client:Dockerfile.client.release; do
+              docker buildx build --platform "$platform" --provenance=false \
+                --file "docker/${image#*:}" --tag "reddb-${image%%:*}:$arch" \
+                --output "type=docker,dest=$RUNNER_TEMP/images/${image%%:*}-$arch.tar" .
+            done
+          done
+      - name: Scan every image with the release rule
+        run: |
+          set -euo pipefail
+          images=()
+          for platform in ${PLATFORMS//,/ }; do
+            for image in server client; do
+              images+=("$platform=$RUNNER_TEMP/images/$image-${platform#linux/}.tar")
+            done
+          done
+          python3 scripts/check_images.py "${images[@]}"
+      - name: Boot the server and check that data survives a restart
+        if: env.ENABLE_LINUX_X64 == 'true'
+        run: |
+          docker load --input "$RUNNER_TEMP/images/server-amd64.tar"
+          python3 scripts/test-container-data-path.py reddb-server:amd64
 
   # ===========================================================================
   # publish-python — Build and upload reddb wheels to PyPI.
@@ -2359,7 +2476,8 @@ jobs:
       id-token: write
     env:
       CARGO_BUILD_JOBS: 4
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      # Same pinned toolchain image as the static release build.
+      MUSL_IMAGE: messense/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051
       IMAGE: ghcr.io/${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2367,20 +2485,30 @@ jobs:
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: stg-candidate-linux-x86_64
+          shared-key: stg-candidate-linux-x86_64-static
           cache-on-failure: 'true'
       - name: Build and identify candidate binary
         run: |
           set -euo pipefail
-          cargo build --locked --profile release-fast --bin red
-          strip target/release-fast/red
-          mkdir -p docker-bin/amd64 staging-candidate
-          cp target/release-fast/red docker-bin/amd64/red
-          target/release-fast/red --version
-          sha256sum docker-bin/amd64/red > staging-candidate/binary.sha256
+          CARGO_CACHE_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git" docker-bin/amd64 staging-candidate
+          # The toolchain image has its own Rust with the musl target.
+          rm -f rust-toolchain.toml
+          docker run --rm \
+            -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            -v "$CARGO_CACHE_DIR/registry:/root/.cargo/registry" \
+            -v "$CARGO_CACHE_DIR/git:/root/.cargo/git" \
+            -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
+            -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
+            bash -lc 'cargo build --locked --profile release-fast --target x86_64-unknown-linux-musl --bin red'
+          sudo chown -R "$(id -u):$(id -g)" target "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
+          cp target/x86_64-unknown-linux-musl/release-fast/red docker-bin/amd64/red-static
+          strip docker-bin/amd64/red-static
+          docker-bin/amd64/red-static --version
+          sha256sum docker-bin/amd64/red-static > staging-candidate/binary.sha256
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
         with:
@@ -2391,7 +2519,7 @@ jobs:
         id: image
         with:
           context: .
-          file: docker/Dockerfile.release
+          file: docker/Dockerfile.musl
           platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE }}:stg-${{ github.sha }}

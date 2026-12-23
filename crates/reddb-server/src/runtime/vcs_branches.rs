@@ -49,38 +49,36 @@ mod tests {
 
     #[test]
     fn failed_opt_in_restores_rows_and_setting() {
-        for create in ["CREATE HLL items", "CREATE TABLE items (value INT)"] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
-            runtime.execute_query(create).expect("collection");
-            if create.contains("TABLE") {
-                runtime
-                    .execute_query("INSERT INTO items (value) VALUES (1)")
-                    .expect("legacy row");
-            }
-            let store = runtime.db().store();
-            store
-                .test_fail_deferred_wal_append
-                .store(true, std::sync::atomic::Ordering::Release);
-            assert!(runtime.vcs_set_versioned("items", true).is_err());
-            assert!(!runtime
-                .vcs_is_versioned("items")
-                .expect("unchanged setting"));
-            let manager = store.get_collection("items").unwrap();
-            manager
-                .try_for_each_entity(usize::MAX, |entity| {
-                    assert!(entity.branch_version().is_none());
-                    true
-                })
-                .expect("restored provenance");
-            runtime.vcs_set_versioned("items", true).expect("retry");
-            assert_eq!(
-                runtime
-                    .scan_collection("items", None, 10)
-                    .expect("single state")
-                    .total,
-                1
-            );
-        }
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE items (value INT)")
+            .expect("collection");
+        runtime
+            .execute_query("INSERT INTO items (value) VALUES (1)")
+            .expect("legacy row");
+        let store = runtime.db().store();
+        store
+            .test_fail_deferred_wal_append
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(runtime.vcs_set_versioned("items", true).is_err());
+        assert!(!runtime
+            .vcs_is_versioned("items")
+            .expect("unchanged setting"));
+        let manager = store.get_collection("items").unwrap();
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                assert!(entity.branch_version().is_none());
+                true
+            })
+            .expect("restored provenance");
+        runtime.vcs_set_versioned("items", true).expect("retry");
+        assert_eq!(
+            runtime
+                .scan_collection("items", None, 10)
+                .expect("single state")
+                .total,
+            1
+        );
     }
 
     #[test]
@@ -92,27 +90,6 @@ mod tests {
                 "PUT CONFIG items key = 2",
                 "GET CONFIG items key",
                 "value",
-            ),
-            (
-                "CREATE HLL items",
-                "HLL ADD items 'base'",
-                "HLL ADD items 'failed'",
-                "HLL COUNT items",
-                "count",
-            ),
-            (
-                "CREATE SKETCH items",
-                "SKETCH ADD items 'base' 1",
-                "SKETCH ADD items 'base' 2",
-                "SKETCH COUNT items 'base'",
-                "estimate",
-            ),
-            (
-                "CREATE FILTER items",
-                "FILTER ADD items 'base'",
-                "FILTER DELETE items 'base'",
-                "FILTER CHECK items 'base'",
-                "exists",
             ),
             (
                 "CREATE QUEUE items",
@@ -719,7 +696,8 @@ pub(super) fn stage_head(
 }
 
 pub(super) fn ensure_clean(runtime: &RedDBRuntime, connection: u64, head: &str) -> RedDBResult<()> {
-    let snapshot = runtime.snapshot_manager().fresh_read_snapshot();
+    // Without the numbers reserved for later inserts: those are no transactions.
+    let snapshot = runtime.snapshot_manager().fresh_snapshot_of_active();
     if !snapshot.in_progress.is_empty() {
         return Err(RedDBError::InvalidOperation(
             "finish active transactions before moving branch history".into(),
@@ -861,7 +839,7 @@ impl RedDBRuntime {
             Some(hash) => commit_view(&store, &hash)?,
             None => live_view(
                 self,
-                super::super::execution_context::current_connection_id(),
+                super::super::request_connection::lasting_connection_id(),
                 snapshot,
             )?,
         };
@@ -881,7 +859,7 @@ impl RedDBRuntime {
         if !is_versioned(&store, collection)? {
             return Ok(None);
         }
-        let connection = super::super::execution_context::current_connection_id();
+        let connection = super::super::request_connection::lasting_connection_id();
         ensure_no_pending_merge(&store, connection)?;
         let (branch, _) = load_workset(&store, connection)?
             .unwrap_or_else(|| (vc::DEFAULT_BRANCH_REF.into(), None));

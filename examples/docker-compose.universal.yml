@@ -13,7 +13,7 @@
 #     docker compose -f examples/docker-compose.universal.yml up -d
 #
 # Tail audit log + metrics:
-#     docker exec -it reddb cat /data/.audit.log
+#     docker exec -it reddb cat /data/data.rdb.red/logs/audit.log
 #     curl http://localhost:5000/metrics
 #     curl http://localhost:5000/admin/status | jq
 
@@ -32,15 +32,19 @@ services:
       REDDB_REPLICA_COUNT: "0"
       RED_BACKEND: "fs"
       RED_FS_PATH: "/backups"
+      # Without this, the snapshots go to /data/backups instead of /backups.
+      REDDB_LOCAL_BACKEND_ROOT: "/"
       RED_AUTO_RESTORE: "true"
       RED_BACKUP_ON_SHUTDOWN: "true"
-      RED_BACKUP_INTERVAL_SECS: "300"
+      # No environment variable turns on regular backups. For one a day, run this
+      # once and restart the container:
+      #   curl -X PUT http://localhost:5000/config/backup.enabled -d '{"value": true}'
+      #   curl -X PUT http://localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
+      # The server never removes old backups, and each one is a full copy. Delete
+      # old ones with your own job: docs/legacy/operations/backup.md
       RED_MAX_DB_SIZE_BYTES: "10737418240"
       RED_MAX_BATCH_SIZE: "10000"
       RED_MAX_QUERY_DURATION_MS: "30000"
-      RED_LOG_FORMAT: "json"
-      RED_LOG_LEVEL: "info"
-      RED_SHUTDOWN_TIMEOUT_SECS: "60"
       REDDB_TOPOLOGY: standalone
       REDDB_NODE_ROLE: standalone
       REDDB_VAULT: "false"

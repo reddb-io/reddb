@@ -8,7 +8,6 @@ the [overview](./overview.md) first if you haven't.
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │ Presentation                                                 │
-│   REST handlers  (src/server/handlers_vcs.rs)                │
 │   CLI subcmds    (src/bin/red.rs::run_vcs_command)           │
 │   SQL AS OF      (src/storage/query/parser/table.rs)         │
 └──────────────────────────────────────────────────────────────┘
@@ -17,7 +16,6 @@ the [overview](./overview.md) first if you haven't.
 ┌──────────────────────────────────────────────────────────────┐
 │ Application                                                  │
 │   VcsUseCases      (src/application/vcs.rs)                  │
-│   JSON parsers     (src/application/vcs_payload.rs)          │
 │   3-way merger     (src/application/merge_json.rs)           │
 │   Collection names (src/application/vcs_collections.rs)      │
 │   RuntimeVcsPort   (src/application/ports.rs)                │
@@ -115,7 +113,6 @@ red.vcs.settings
        │  set_versioned(name, false) ──▶ delete
        │
        ├── ALTER TABLE name SET VERSIONED = true  (SQL DDL)
-       ├── PUT /collections/{name}/vcs {"versioned": …}  (REST)
        ├── red vcs versioned on name  (CLI)
        └── vcs.set_versioned(name, true)  (library)
 ```
@@ -309,8 +306,8 @@ Reset modes:
 | Mode | Semantics |
 |------|-----------|
 | `Soft` | move HEAD + workset.base_commit. Data untouched. |
-| `Mixed` | same as Soft (working-set materialisation lives in Phase 6.2). |
-| `Hard` | returns `Phase 6.2` error — MVCC rewind of user data is not yet implemented. |
+| `Mixed` | same as Soft. This is the default. |
+| `Hard` | also restores the data of the chosen commit. Later writes start a fresh writer epoch. |
 
 ## Closure index
 

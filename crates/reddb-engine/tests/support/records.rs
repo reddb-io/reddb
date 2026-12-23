@@ -221,6 +221,17 @@ fn projection() {
         .expect("persisted positional row");
     assert_eq!(indexed.get("answer"), Some(&Value::Integer(42)));
     assert!(runtime_table_record_with_col_indices(&unhydrated, &columns, &[]).is_none());
+    // The map comes from the first columns of the table. A row that has a later
+    // column needs a lookup by name, and a name that no row has doesn't.
+    let mut widened = schema_row.clone();
+    if let EntityData::Row(row) = &mut widened.data {
+        Arc::make_mut(row.schema.as_mut().expect("columnar schema")).push("added".into());
+        row.columns.push(Value::Integer(7));
+    }
+    let columns = vec!["answer".into(), "added".into()];
+    assert!(runtime_table_record_with_col_indices(&widened, &columns, &[(0, 0)]).is_none());
+    let columns = vec!["answer".into(), "rid".into()];
+    assert!(runtime_table_record_with_col_indices(&widened, &columns, &[(0, 0)]).is_some());
     let numeric_edge = runtime_any_record_from_entity_ref(&entities[13]).expect("edge");
     assert_eq!(
         numeric_edge.get("from_rid"),

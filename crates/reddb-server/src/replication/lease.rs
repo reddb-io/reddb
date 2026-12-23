@@ -36,6 +36,7 @@
 //! closed before the instance is allowed to write. This keeps
 //! serverless fencing out of "last writer wins" territory.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::storage::backend::{
@@ -170,8 +171,40 @@ impl LeaseStore {
         self
     }
 
+    /// The store that every part of the server uses: below `RED_LEASE_PREFIX`,
+    /// or `leases/`.
+    pub fn from_env(backend: Arc<dyn AtomicRemoteBackend>) -> Self {
+        let store = Self::new(backend);
+        match std::env::var("RED_LEASE_PREFIX") {
+            Ok(prefix) if !prefix.trim().is_empty() => store.with_prefix(prefix),
+            _ => store,
+        }
+    }
+
     fn key_for(&self, database_key: &str) -> String {
+        // Where keys are paths, `leases/` in front of an absolute one makes a
+        // relative path, so each server would look below its own start folder
+        // and find no other holder. The lease belongs next to the database.
+        if Path::new(database_key).has_root()
+            && !Path::new(&self.prefix).has_root()
+            && self.backend.local_path(database_key).is_some()
+        {
+            let folder = reddb_file::remote_key_folder(database_key, true);
+            return reddb_file::serverless_writer_lease_key(
+                &format!("{folder}{}", self.prefix),
+                &database_key[folder.len()..],
+            );
+        }
         reddb_file::serverless_writer_lease_key(&self.prefix, database_key)
+    }
+
+    /// The object next to the lease that the self-test at the start uses.
+    pub(crate) fn probe_key(&self, database_key: &str) -> String {
+        let key = self.key_for(database_key);
+        format!(
+            "{}.cas-probe",
+            key.strip_suffix(".lease.json").unwrap_or(&key)
+        )
     }
 
     /// Read whatever lease object is currently published. `None` means
@@ -491,18 +524,54 @@ fn decode_writer_lease(bytes: &[u8]) -> Result<WriterLease, LeaseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::backend::LocalBackend;
-    use std::path::Path;
+    use crate::storage::backend::{AtomicHttpBackend, HttpBackendConfig, LocalBackend, NfsBackend};
 
+    /// The clock alone gave two tests that started together the same folder.
     fn store() -> LeaseStore {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         LeaseStore::new(Arc::new(LocalBackend)).with_prefix(format!(
-            "{}/leases-test-{}",
+            "{}/leases-test-{}-{}-{}",
             std::env::temp_dir().to_string_lossy(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crate::utils::now_unix_nanos()
         ))
+    }
+
+    #[test]
+    fn the_lease_of_a_file_store_does_not_depend_on_the_start_folder() {
+        let shared = "/mnt/b/clusters/dev/data.rdb";
+        let stores: [Arc<dyn AtomicRemoteBackend>; 2] =
+            [Arc::new(LocalBackend), Arc::new(NfsBackend)];
+        for backend in stores {
+            let store = LeaseStore::new(backend);
+            assert_eq!(
+                store.key_for(shared),
+                "/mnt/b/clusters/dev/leases/data.rdb.lease.json"
+            );
+            assert_eq!(
+                store.probe_key(shared),
+                "/mnt/b/clusters/dev/leases/data.rdb.cas-probe"
+            );
+            // A relative path keeps its meaning, and so does an absolute prefix.
+            assert_eq!(
+                store.key_for("red/data.rdb"),
+                "leases/red/data.rdb.lease.json"
+            );
+            assert_eq!(
+                store.with_prefix("/mnt/l").key_for(shared),
+                format!("/mnt/l/{shared}.lease.json")
+            );
+        }
+    }
+
+    #[test]
+    fn the_lease_of_an_object_store_keeps_its_place() {
+        let config = HttpBackendConfig::new("https://store.example/").with_conditional_writes(true);
+        let store = LeaseStore::new(Arc::new(AtomicHttpBackend::try_new(config).unwrap()));
+        for key in ["/clusters/dev/data.rdb", "clusters/dev/data.rdb"] {
+            assert_eq!(store.key_for(key), format!("leases/{key}.lease.json"));
+        }
     }
 
     #[test]

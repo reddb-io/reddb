@@ -517,6 +517,9 @@ pub struct UnifiedStore {
     /// ordered under the exclusive barrier.
     pub(super) result_cache_epoch_active: std::sync::atomic::AtomicBool,
     row_publications: row_publication::RowPublicationQueue,
+    /// Largest serialized entity a primary may accept, because its record must
+    /// fit in one gRPC message. Zero when this server is not a primary.
+    replicated_entity_limit: std::sync::atomic::AtomicUsize,
     /// Live-only vault rows excluded from a reentrant WAL-full compaction.
     pub(crate) pending_vault_versions: RwLock<std::collections::HashSet<EntityId>>,
     /// Retain transaction outcomes through embedded snapshot-on-drop. Without
@@ -648,6 +651,7 @@ pub(crate) use range_cursor::RangeCursor;
 mod result_cache_epoch;
 pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;
+pub(crate) mod secret_guard;
 mod wal_archive_tap;
 pub(crate) use row_publication::{RowPublication, VersionedRowPublication};
 pub(crate) use wal_archive_tap::{

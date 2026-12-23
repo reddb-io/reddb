@@ -21,7 +21,7 @@ CREATE TABLE audit_log (
 CREATE TABLE events (
   id     BIGINT,
   kind   TEXT,
-  data   JSONB
+  "data" JSONB
 ) WITH (append_only = true);
 ```
 

@@ -473,6 +473,13 @@ pub fn list_physical_metadata_journal_paths(data_path: &Path) -> RdbFileResult<V
     let Some(parent) = data_path.parent() else {
         return Ok(Vec::new());
     };
+    // A bare file name is in the current folder, but its parent is empty and
+    // an empty path cannot be listed.
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let prefix = crate::layout::physical_metadata_journal_prefix(data_path);
 
     let mut paths = Vec::new();

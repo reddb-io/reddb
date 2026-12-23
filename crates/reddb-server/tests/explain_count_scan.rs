@@ -187,6 +187,8 @@ fn pager_attributes_one_file_read_and_one_cache_hit_to_separate_scopes() {
         pager.flush().expect("flush new page");
         id
     };
+    // The list of recently used pages, which would be loaded on open.
+    std::fs::remove_file(directory.path().join("pages.rdb.warmup")).expect("remove warmup list");
     let pager = Pager::open_default(&file).expect("reopen pager with a new cache");
     let (warm, cold) = capture(|| {
         pager.read_page(id).expect("cold leaf");

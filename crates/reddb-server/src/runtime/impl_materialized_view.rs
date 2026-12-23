@@ -11,6 +11,13 @@
 //! - `sweep_retention_tick` — one tick of the retention sweeper.
 //! - `refresh_due_materialized_views` — claim and refresh views due for
 //!   a scheduled refresh.
+use super::continuous_materialized_view::MaterializedViewOwner;
+use super::execution_context::{
+    anonymous_request_active, capture_current_snapshot, current_auth_identity,
+    current_auth_principal, current_tenant, with_snapshot_bundle, ScopeOverrideGuard,
+    SnapshotBundle, UncachedResults,
+};
+use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
 
 impl RedDBRuntime {
@@ -414,18 +421,16 @@ impl RedDBRuntime {
             // ADR 0087: TimeSeries / Hypertable collections drop expired sealed
             // chunks in O(1) instead of issuing row-by-row WAL deletes. In
             // cluster mode, only the range owner executes chunk drops.
-            if db.hypertables().get(name).is_some() {
-                if self.owns_collection_range_for_sweep(name) {
-                    let cutoff_ns = u64::try_from(cutoff.max(0))
-                        .unwrap_or(0)
-                        .saturating_mul(1_000_000);
-                    let dropped = db.hypertables().drop_chunks_before(name, cutoff_ns).len() as u64;
-                    if dropped > 0 {
-                        self.inner
-                            .retention_sweeper
-                            .write()
-                            .record_segments_retired(name, dropped, now_ms);
-                    }
+            if db.hypertables().get(name).is_some() && self.owns_collection_range_for_sweep(name) {
+                let cutoff_ns = u64::try_from(cutoff.max(0))
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000);
+                let dropped = db.hypertables().drop_chunks_before(name, cutoff_ns).len() as u64;
+                if dropped > 0 {
+                    self.inner
+                        .retention_sweeper
+                        .write()
+                        .record_segments_retired(name, dropped, now_ms);
                 }
             }
 
@@ -512,6 +517,7 @@ impl RedDBRuntime {
             // ledger of a store kept every event.
             let submitted = candidates.len();
             let first = candidates.first().copied();
+            let mutations_before = store.mutations_since_checkpoint(name);
             #[cfg(not(target_family = "wasm"))]
             let result = self.execute_replicated_retention_deletes(
                 &store,
@@ -576,7 +582,11 @@ impl RedDBRuntime {
                 Ok(affected_rows) => (affected_rows, u64::from(scanned > 0)),
                 Err(_) => (0, 1),
             };
-            store.charge_maintenance(name, usize::try_from(deleted).unwrap_or(usize::MAX));
+            store.charge_maintenance(
+                name,
+                usize::try_from(deleted).unwrap_or(usize::MAX),
+                mutations_before,
+            );
             // What the sweeper costs and achieves was only visible through a
             // view that scans. One line every ten minutes while it works.
             let activity = self.inner.retention_sweeper.write().note_activity(
@@ -783,7 +793,246 @@ impl RedDBRuntime {
         swept_total
     }
 
+    pub(in crate::runtime) fn authentication_enabled(
+        &self,
+    ) -> Option<Arc<crate::auth::store::AuthStore>> {
+        self.inner
+            .auth_store
+            .read()
+            .clone()
+            .filter(|store| store.is_enabled())
+    }
+
+    /// The owner to record for a materialized view the current caller creates.
+    pub(super) fn materialized_view_owner(&self) -> RedDBResult<Option<MaterializedViewOwner>> {
+        let Some(auth_store) = self.authentication_enabled() else {
+            return Ok(None);
+        };
+        let Some((username, role)) = current_auth_identity() else {
+            return Ok(Some(if anonymous_request_active() {
+                MaterializedViewOwner::Anonymous
+            } else {
+                MaterializedViewOwner::System
+            }));
+        };
+        let owner = current_auth_principal().unwrap_or_else(|| {
+            crate::auth::UserId::from_parts(current_tenant().as_deref(), &username)
+        });
+        // Its refreshes look the user up again: an identity this server does
+        // not store could never be refreshed.
+        if !auth_store
+            .get_user(owner.tenant.as_deref(), &owner.username)
+            .is_some_and(|user| user.enabled)
+        {
+            return Err(RedDBError::Query(format!(
+                "permission denied: a materialized view needs an owner among this server's users, and `{owner}` is not one"
+            )));
+        }
+        Ok(Some(MaterializedViewOwner::User(owner, role)))
+    }
+
+    /// A view and a collection cannot share a name: `name` would mean one when
+    /// it is read and the other when it is written or dropped.
+    pub(super) fn refuse_taken_view_name(&self, name: &str) -> RedDBResult<()> {
+        if self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(name)
+            .is_some()
+        {
+            return Err(RedDBError::Query(format!(
+                "collection {name} already exists; a view needs a name of its own"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The other direction, for a collection that is about to be created.
+    pub(crate) fn refuse_name_of_a_view(&self, name: &str) -> RedDBResult<()> {
+        if self.inner.views.read().contains_key(name) {
+            return Err(RedDBError::Query(format!(
+                "view {name} already exists; a collection needs a name of its own"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the collection `name` was made for a materialized view, so that
+    /// a refresh may replace its rows and `DROP` may delete it.
+    ///
+    /// The definition of a view can name a collection that was not made for
+    /// it. That one keeps the contract it had, while one made for a view
+    /// has the contract of `ensure_materialized_view_backing`. A collection
+    /// without a contract got that one too, but it has rows from before the
+    /// contract. In doubt it is a table: a view that is not refreshed is
+    /// better than lost rows.
+    pub(super) fn holds_rows_of_a_view(&self, name: &str) -> RedDBResult<bool> {
+        use crate::catalog::CollectionModel;
+        use crate::runtime::continuous_materialized_view::view_ownership;
+
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        if view_ownership(store.as_ref(), Some(&[name]))?.is_empty() {
+            return Ok(false);
+        }
+        let contract = db.collection_contract_arc(name);
+        if contract.as_ref().is_some_and(|contract| {
+            contract.origin != crate::physical::ContractOrigin::Implicit
+                || contract.declared_model != CollectionModel::TABLE
+                || contract.table_def.is_some()
+        }) {
+            return Ok(false);
+        }
+        let Some(manager) = store.get_collection(name) else {
+            return Ok(true);
+        };
+        // Rows record the second they were created in.
+        let made_at = contract.map_or(u64::MAX, |contract| {
+            u64::try_from(contract.created_at_unix_ms / 1_000).unwrap_or(u64::MAX)
+        });
+        let mut older_row = false;
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                older_row |= entity.created_at < made_at;
+                !older_row
+            })
+            .map_err(|err| RedDBError::Internal(format!("read the rows of view {name}: {err}")))?;
+        Ok(!older_row)
+    }
+
+    /// Called under the view lock, before a definition is stored. The rows a
+    /// view holds are those one definition gave one owner, so they go when
+    /// either changes.
+    pub(super) fn prepare_materialized_view_backing(
+        &self,
+        name: &str,
+        source_sql: &str,
+        owner: Option<&MaterializedViewOwner>,
+    ) -> RedDBResult<()> {
+        use crate::runtime::continuous_materialized_view::load_all;
+
+        let store = self.inner.db.snapshot().store();
+        if store.get_collection(name).is_none() {
+            return Ok(());
+        }
+        if !self.holds_rows_of_a_view(name)? {
+            return self.refuse_taken_view_name(name);
+        }
+        let unchanged = load_all(store.as_ref())?.into_iter().any(|previous| {
+            previous.name == name
+                && previous.source_sql == source_sql
+                && previous.owner.as_ref() == owner
+        });
+        if !unchanged {
+            store
+                .refresh_collection(name, Vec::new())
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// The definition a refresh runs and its owner, read together: a body
+    /// must never run with the rights of the owner of another one.
+    pub(super) fn materialized_view_to_refresh(
+        &self,
+        name: &str,
+    ) -> RedDBResult<(
+        Option<Arc<reddb_rql::ast::CreateViewQuery>>,
+        Option<MaterializedViewOwner>,
+    )> {
+        // `CREATE MATERIALIZED VIEW` writes both under this lock.
+        let views = self.inner.views.read();
+        let view = views.get(name).cloned();
+        let owner = if view.as_ref().is_some_and(|view| view.materialized)
+            && self.authentication_enabled().is_some()
+        {
+            let store = self.inner.db.snapshot().store();
+            crate::runtime::continuous_materialized_view::load_all(store.as_ref())?
+                .into_iter()
+                .find(|descriptor| descriptor.name == name)
+                .and_then(|descriptor| descriptor.owner)
+        } else {
+            None
+        };
+        Ok((view, owner))
+    }
+
+    /// Run the body of a materialized view for a refresh. Its rows are stored
+    /// for every reader, so they are the ones its owner may read now, whoever
+    /// asks for the refresh. The scheduler has no caller at all.
+    pub(super) fn run_materialized_view_body(
+        &self,
+        name: &str,
+        body: &QueryExpr,
+        owner: Option<MaterializedViewOwner>,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let Some(auth_store) = self.authentication_enabled() else {
+            return self.execute_query_expr(body.clone());
+        };
+        let mut bundle = SnapshotBundle {
+            snapshot: capture_current_snapshot(),
+            auth: None,
+            auth_principal: None,
+            tenant: None,
+            anonymous: false,
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
+        };
+        match owner {
+            Some(MaterializedViewOwner::User(owner, role)) => {
+                let user = auth_store
+                    .get_user(owner.tenant.as_deref(), &owner.username)
+                    .filter(|user| user.enabled)
+                    .ok_or_else(|| {
+                        RedDBError::Query(format!(
+                            "permission denied: the owner of materialized view {name}, `{owner}`, is no longer an enabled user; recreate it with CREATE OR REPLACE MATERIALIZED VIEW"
+                        ))
+                    })?;
+                bundle.auth = Some((owner.username.clone(), user.role.min(role)));
+                bundle.tenant = owner.tenant.clone();
+                bundle.auth_principal = Some(owner);
+            }
+            Some(MaterializedViewOwner::System) => {}
+            Some(MaterializedViewOwner::Anonymous) => bundle.anonymous = true,
+            None => {
+                return Err(RedDBError::Query(format!(
+                    "permission denied: materialized view {name} has no recorded owner, so it is not refreshed while authentication is enabled; recreate it with CREATE OR REPLACE MATERIALIZED VIEW"
+                )))
+            }
+        }
+        // The refreshing session's `WITHIN` and `SET LOCAL TENANT` are not
+        // the owner's.
+        let scope = ScopeOverride {
+            tenant: bundle
+                .tenant
+                .clone()
+                .map_or(FieldOverride::Clear, FieldOverride::Set),
+            ..ScopeOverride::default()
+        };
+        with_snapshot_bundle(&bundle, || {
+            let _scope = ScopeOverrideGuard::install(scope);
+            // A cached result would not see a grant revoked since.
+            let _live = UncachedResults::enter();
+            self.execute_query_expr(body.clone())
+        })
+    }
+
+    fn materialized_view_last_error(&self, name: &str) -> Option<String> {
+        self.inner
+            .materialized_views
+            .read()
+            .metadata()
+            .into_iter()
+            .find(|view| view.name == name)
+            .and_then(|view| view.last_error)
+    }
+
     pub fn refresh_due_materialized_views(&self) {
+        // A replica gets the rows of each refresh from its primary.
+        if self.is_replica() {
+            return;
+        }
         let due = {
             let mut cache = self.inner.materialized_views.write();
             cache.claim_due_at(std::time::Instant::now())
@@ -796,9 +1045,23 @@ impl RedDBRuntime {
             // via `record_refresh_failure`; the scheduler ignores the
             // Result so one bad view doesn't halt the loop.
             let stmt = format!("REFRESH MATERIALIZED VIEW {}", name);
-            let _ = self.execute_query(&stmt);
+            let previous = self.materialized_view_last_error(&name);
+            if let Err(error) = self.execute_query(&stmt) {
+                // Once per cause, not once per tick.
+                let error = error.to_string();
+                if previous.as_deref() != Some(error.as_str()) {
+                    tracing::warn!(view = %name, %error, "scheduled materialized view refresh failed");
+                }
+            }
         }
     }
+}
+
+/// Why a view over a table that existed first is not refreshed.
+pub(super) fn rows_of_a_table(name: &str) -> String {
+    format!(
+        "materialized view {name} has the name of a collection that existed first, and a refresh would replace its rows; DROP MATERIALIZED VIEW {name} removes the view and keeps the collection"
+    )
 }
 
 fn quote_maintenance_identifier(identifier: &str) -> String {

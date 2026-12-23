@@ -345,7 +345,8 @@ fn change_touches_embed_fields(
         | ChangeOperation::CreateKv
         | ChangeOperation::CreateTenantTable
         | ChangeOperation::CreateTable
-        | ChangeOperation::CreateIndex => false,
+        | ChangeOperation::CreateIndex
+        | ChangeOperation::AccessRules => false,
     }
 }
 
@@ -372,7 +373,8 @@ fn change_touches_vision_field(
         | ChangeOperation::CreateKv
         | ChangeOperation::CreateTenantTable
         | ChangeOperation::CreateTable
-        | ChangeOperation::CreateIndex => false,
+        | ChangeOperation::CreateIndex
+        | ChangeOperation::AccessRules => false,
     }
 }
 
@@ -402,7 +404,8 @@ fn change_touches_moderate_fields(
         | ChangeOperation::CreateKv
         | ChangeOperation::CreateTenantTable
         | ChangeOperation::CreateTable
-        | ChangeOperation::CreateIndex => false,
+        | ChangeOperation::CreateIndex
+        | ChangeOperation::AccessRules => false,
     }
 }
 

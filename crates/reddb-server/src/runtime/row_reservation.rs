@@ -100,6 +100,19 @@ impl RowReservations {
 }
 
 impl RedDBRuntime {
+    /// Whether this connection's open transaction has rows reserved. Other
+    /// statements can be waiting for them until it ends.
+    pub(super) fn transaction_has_reserved_rows(&self) -> bool {
+        if self.current_xid().is_none() {
+            return false;
+        }
+        let conn = super::execution_context::current_connection_id();
+        let state = self.inner.row_reservations.state.lock();
+        state.owners.values().flatten().any(
+            |(owner, _)| matches!(owner, Owner::Transaction { connection, .. } if *connection == conn),
+        )
+    }
+
     /// Table-level non-locking writer reservation for bulk autocommit deletes
     /// (`> 256` rows): avoids 20,000 per-row `HashMap` + `Vec` allocations while
     /// preserving full mutual exclusion with `SELECT FOR UPDATE` / `NOWAIT`.
@@ -274,7 +287,8 @@ impl RedDBRuntime {
         let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let table = quote(&query.table);
         let key = quote(&column.name);
-        let privilege = reddb_rql::modes::parse_multi(&format!("UPDATE {table} SET {key} = {key}"))
+        // It must not read the column, which can be masked or denied.
+        let privilege = reddb_rql::modes::parse_multi(&format!("UPDATE {table} SET {key} = NULL"))
             .map_err(|err| RedDBError::Query(err.to_string()))?;
         self.check_query_privilege(&privilege)
             .map_err(|err| RedDBError::Query(format!("permission denied: {err}")))?;

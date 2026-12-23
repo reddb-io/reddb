@@ -413,6 +413,50 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
 }
 
 #[test]
+fn a_large_exploratory_result_leaves_room_for_the_final_query() {
+    let _env = env_lock().lock().expect("env lock");
+
+    let stub = ScriptedStub::start(vec![
+        r#"{"intent":"factual","tool":{"name":"reddb_query","arguments":{"sql":"SELECT * FROM notes","params":[],"purpose":"look at the notes","phase":"explore"}}}"#.to_string(),
+        r#"{"intent":"factual","query":"SELECT COUNT(*) AS total FROM notes"}"#.to_string(),
+        "There are 40 notes [^1]".to_string(),
+    ]);
+    let _p = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
+    let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+    let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
+    let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
+
+    let rt = open_rt();
+    exec(
+        &rt,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    for id in 0..40 {
+        exec(
+            &rt,
+            &format!(
+                "INSERT INTO notes (id, body) VALUES ({id}, '{}')",
+                "x".repeat(1024)
+            ),
+        );
+    }
+    configure_planner(&rt);
+
+    let result = rt
+        .execute_query("ASK 'how many notes are there?' STRICT OFF")
+        .expect("40 KB of explored rows must not fail the question");
+    let record = result.result.records.first().expect("one ASK result");
+    assert_eq!(
+        text(record, "answer").as_deref(),
+        Some("There are 40 notes [^1]")
+    );
+    let bodies = stub.chat_bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].contains(&"x".repeat(1024)));
+    assert!(bodies[1].contains("truncated"));
+}
+
+#[test]
 fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     let _env = env_lock().lock().expect("env lock");
 

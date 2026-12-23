@@ -2249,8 +2249,7 @@ fn projection_single_text_arg(function: &str, args: &[Projection]) -> RedDBResul
         )));
     }
     match &args[0] {
-        Projection::Column(column) => column
-            .strip_prefix("LIT:")
+        Projection::Column(column) => reddb_rql::projection_literal::literal_text(column)
             .map(ToString::to_string)
             .ok_or_else(|| {
                 RedDBError::Query(format!("{function}(...) expects a string literal argument"))

@@ -266,7 +266,7 @@ spatial searches — no stale hit survives.
 ## Searching
 
 Three verbs read the index — plus `WITHIN POLYGON`, documented in the
-[reference](/query/spatial-search.md#polygon-search). All latitudes and
+[reference](/query/spatial-search.md#polygon-search-geofencing). All latitudes and
 longitudes are degrees; all distances are **kilometres**.
 
 ### Syntax
@@ -299,10 +299,13 @@ skipped — with the row/node fallback and the document no-fallback rule from
 
 | Verb | Columns | Ordering |
 |:-----|:--------|:---------|
-| `RADIUS` | `entity_id`, `distance_km` | distance ascending |
-| `NEAREST` | `entity_id`, `distance_km` | distance ascending |
-| `BBOX` | `entity_id` | scan order |
-| `WITHIN POLYGON` | `entity_id` | scan order |
+| `RADIUS` | `entity_id`, `distance_km` | distance ascending, then `entity_id` |
+| `NEAREST` | `entity_id`, `distance_km` | distance ascending, then `entity_id` |
+| `BBOX` | `entity_id` | `entity_id` ascending |
+| `WITHIN POLYGON` | `entity_id` | `entity_id` ascending |
+
+`LIMIT` and `K` apply in that order, so rows at equal distances are cut the same
+way with and without an index.
 
 `entity_id` is the RedDB entity id; `distance_km` is the haversine great-circle
 distance in kilometres. `BBOX` and `WITHIN POLYGON` return no distance — neither
@@ -339,7 +342,7 @@ SEARCH SPATIAL NEAREST 48.8566 2.3522 K 2 COLLECTION stores COLUMN location;
 ```
 
 A bounding box over the Right Bank. No distance column, and the rows come back
-in scan order rather than sorted:
+in `entity_id` order:
 
 ```sql
 SEARCH SPATIAL BBOX 48.85 2.30 48.89 2.40 COLLECTION stores COLUMN location LIMIT 10;

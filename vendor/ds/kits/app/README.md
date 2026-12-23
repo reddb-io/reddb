@@ -556,6 +556,8 @@ for labelled groups and native Buttons or DropdownMenu for panel actions.
 
 `backHref` and `ondismiss` are opt-in. Supplying `toolbar` replaces the complete
 contextual row, so custom actions never duplicate built-in Back or Close controls.
+In a SidebarPanel, SidebarNavigation takes the panel's ground; on its own it draws
+the sunken one. It never casts a shadow.
 SidebarNavigation also accepts a toolbar for a simpler destination-only panel.
 The `/kit/sidebar-panel` specimen exercises both forms and a rich grouped list.
 
@@ -745,6 +747,27 @@ editable draft and Data EventLog. The recorded sample preserves canceled drafts,
 shows explicit partial apply results, supports recovery and masks sample values
 after five seconds. Its console can collapse, filter, clear and copy safe events.
 Both native flavors share the example's transition functions and visual recipe.
+
+## Sidebar space before mount
+
+A page that writes its navigation as static HTML and mounts the sidebar later
+needs the same widths, or its content jumps. `sidebarRailFrame` and
+`sidebarPanelFrame` return the attributes of the components' own outer boxes, so
+the DS stylesheet sizes both alike at every Density. They take the props that
+change the width and run anywhere, with no framework:
+
+```ts
+import { sidebarPanelFrame, sidebarRailFrame } from "@reddb-io/design-system/app/recipes";
+
+const attributes = (frame: Record<string, string>) =>
+  Object.entries(frame).map(([name, value]) => `${name}="${value}"`).join(" ");
+
+`<nav ${attributes(sidebarRailFrame({ showLabels: true }))}>…</nav>
+ <div ${attributes(sidebarPanelFrame({ theme: "application" }))}>…</div>`;
+```
+
+Rendering the components on the server needs neither: their HTML already has the
+final width.
 
 ## SidebarRail local sizing
 

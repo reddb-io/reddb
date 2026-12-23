@@ -967,7 +967,7 @@ impl ReadStreamExecutor {
             if self.uring.is_some() {
                 return ReadStreamBackendKind::IoUring;
             }
-            return ReadStreamBackendKind::PosixPreadvFadvise;
+            ReadStreamBackendKind::PosixPreadvFadvise
         }
         #[cfg(all(
             unix,
@@ -1036,7 +1036,7 @@ impl ReadStreamExecutor {
                 }
             }
             self.counters.record_runs(runs, false, false);
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(target_os = "macos")]
@@ -1051,7 +1051,7 @@ impl ReadStreamExecutor {
                 let _ = unsafe { libc::fcntl(fd, libc::F_RDADVISE, &radvisory) };
             }
             self.counters.record_runs(runs, false, false);
-            return Ok(());
+            Ok(())
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1142,7 +1142,7 @@ impl ReadStreamExecutor {
                 }
             }
             self.counters.record_runs(runs, true, false);
-            return Ok(buffers);
+            Ok(buffers)
         }
 
         #[cfg(not(unix))]

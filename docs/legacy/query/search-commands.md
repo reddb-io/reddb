@@ -62,7 +62,7 @@ SEARCH SIMILAR TEXT $1 COLLECTION logs LIMIT $2
 SEARCH SIMILAR TEXT $1 COLLECTION cves LIMIT $2 USING openai
 
 -- Specify provider
-SEARCH SIMILAR TEXT $1 COLLECTION events USING groq
+SEARCH SIMILAR TEXT $1 COLLECTION events USING openrouter
 SEARCH SIMILAR TEXT $1 COLLECTION logs USING ollama
 ```
 
@@ -78,7 +78,7 @@ VECTOR SEARCH cves SIMILAR TO 'remote code execution' LIMIT 5
 | `TEXT 'query'` | Yes | Natural-language query to embed |
 | `COLLECTION col` | Yes | Collection to search |
 | `LIMIT n` | No | Number of results (default 10) |
-| `USING provider` | No | Embedding provider (`openai`, `groq`, `ollama`, `anthropic`) |
+| `USING provider` | No | A provider with embeddings, such as `openai`, `ollama`, `openrouter`, `together` or `huggingface`. `groq` and `anthropic` have none |
 
 > [!TIP]
 > `VECTOR SEARCH ... SIMILAR TO 'text'` uses the runtime's configured default embedding provider
@@ -93,10 +93,14 @@ Full-text search across collections:
 SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 ```
 
+It searches the text columns of tables, the text of vectors, and the labels and
+text properties of graphs. It doesn't look inside the JSON of documents yet. It
+reads every row of the collections in `IN`, so it takes longer on large ones.
+
 ### With Fuzzy Matching
 
 ```sql
-SEARCH TEXT 'machne lerning' IN docs FUZZY LIMIT $1
+SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY
 ```
 
 ## SEARCH HYBRID
@@ -137,7 +141,7 @@ SEARCH INDEX passport VALUE 'AB1234567' COLLECTION people LIMIT $1
 Exact match by default. Use `FUZZY` for approximate lookups:
 
 ```sql
-SEARCH INDEX passport VALUE 'AB1234567' FUZZY LIMIT $1
+SEARCH INDEX passport VALUE 'AB1234567' LIMIT $1 FUZZY
 ```
 
 ## SEARCH CONTEXT
@@ -157,6 +161,11 @@ SEARCH CONTEXT '<query>' [FIELD <field>] [COLLECTION <col>] [DEPTH <n>] [LIMIT $
 | `COLLECTION col` | No | Scope the search to a specific collection |
 | `DEPTH n` | No | Graph traversal depth (default 1, max 3) |
 | `LIMIT n` | No | Maximum results per structure type (default 25) |
+
+> [!WARNING]
+> After a checkpoint or a restart, `DEPTH` can leave out connected nodes. To read the
+> neighbours of a node, use `GRAPH NEIGHBORHOOD`. See the
+> [known issue](../reference/limitations.md#known-issues).
 
 ### Examples
 
@@ -327,7 +336,9 @@ bounded tool loop. It can inspect the visible catalog, describe a collection,
 find an exact field name, or execute a bounded parameterized exploratory query
 with `reddb_query` before producing one final read-only RQL query with
 `reddb_final_query`. Every tool call consumes one
-`STEPS` unit, and the loop reserves its last unit for the final query. SQL uses
+`STEPS` unit, and the loop reserves its last unit for the final query. If the
+parser rejects the final query, the planner gets the parser's error and one new
+try, which consumes no `STEPS` unit. SQL uses
 `$N` placeholders with typed `params`; observations are bounded and treated as
 untrusted data. Every call is re-validated through the production parser and
 executes with the tenant, structured principal, role, visible collections,
@@ -372,17 +383,17 @@ curl -X POST http://127.0.0.1:5000/ai/credentials \
 
 ## SET CONFIG / SHOW CONFIG
 
-Manage runtime configuration directly from the query engine. Changes take effect immediately without restart.
+Manage runtime configuration directly from the query engine. Most changes take effect without a restart. Scheduled backups need one: see
+[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
 ### SET CONFIG
 
 ```sql
 -- Set a config value
-SET CONFIG ai.default.provider = 'groq'
-SET CONFIG ai.default.model = 'llama-3.3-70b-versatile'
-SET CONFIG storage.hnsw.ef_search = 100
-SET CONFIG search.rag.graph_depth = 3
-SET CONFIG backup.enabled = true
+SET CONFIG ai.default.provider = 'groq';
+SET CONFIG ai.default.model = 'llama-3.3-70b-versatile';
+SET CONFIG storage.hnsw.ef_search = 100;
+SET CONFIG search.rag.graph_depth = 3;
 ```
 
 ### SHOW CONFIG

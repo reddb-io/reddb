@@ -75,9 +75,11 @@ kubectl -n reddb-ha scale statefulset/reddb-replica --replicas=3
 
 ## Deploy with Helm
 
-> **Do not use this mode yet.** The chart does not pass `--role` to the server, so the
-> primary and the replicas each run as separate standalone databases and nothing is
-> replicated. Use the manifest above until the chart is fixed.
+Use this instead of `kubectl apply`, and create the two Secrets from step 1 first.
+Then give each replica its replication user as above.
+
+> **Requires chart 0.4.3 or later.** Earlier charts start the primary and the replicas
+> as separate standalone databases, so nothing is replicated.
 
 ```bash
 helm install reddb ./charts/reddb \
@@ -85,7 +87,7 @@ helm install reddb ./charts/reddb \
   --set mode=primary-replica \
   --set replica.replicaCount=2 \
   --set replication.commitPolicy=quorum \
-  --set auth.enabled=true \
   --set auth.existingSecret=reddb-auth \
+  --set auth.vaultPassphrase.existingSecret=reddb-auth \
   --set supervisor.sharedSecret.existingSecret=reddb-supervisor
 ```

@@ -566,12 +566,22 @@ where
             }
         };
     let bundle = crate::runtime::execution_context::snapshot_bundle();
+    let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _connection = crate::runtime::request_connection::RequestConnection::enter(&runtime);
         crate::runtime::execution_context::with_snapshot_bundle(&bundle, f)
     })
     .await
     .map_err(|error| Status::internal(format!("engine execution task failed: {error}")))
+}
+
+/// Call this after the last statement of a gRPC call, inside
+/// [`grpc_spawn_blocking`].
+fn refuse_open_transaction(runtime: &RedDBRuntime) -> Result<(), Status> {
+    runtime
+        .refuse_open_transaction()
+        .map_err(|error| Status::failed_precondition(error.to_string()))
 }
 
 fn execute_grpc_query_request(
@@ -632,10 +642,6 @@ fn grpc_json_bind_to_param_value(value: &str) -> Result<ParamValue, Status> {
 }
 
 fn grpc_query_request_error(error: crate::api::RedDBError) -> Status {
-    let message = error.to_string();
-    if message.contains("commit policy timed out") {
-        return Status::deadline_exceeded(message);
-    }
     match error {
         crate::api::RedDBError::Query(message) if message.contains("not found or expired") => {
             Status::not_found(message)
@@ -873,8 +879,8 @@ mod grpc_query_value_tests {
 
         assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
         assert!(
-            err.message().contains("commit policy timed out")
-                && err.message().contains("local commit is durable"),
+            err.message().starts_with("commit_uncertain: ")
+                && err.message().contains("is stored on this server"),
             "error should identify commit policy timeout, got {err:?}"
         );
         assert!(
@@ -913,6 +919,87 @@ mod grpc_query_value_tests {
         assert_eq!(reply.record_count, 1);
         assert!(reply.result_json.contains("Alice"), "{}", reply.result_json);
         assert!(!reply.result_json.contains("Bob"), "{}", reply.result_json);
+    }
+
+    /// Linux and Windows answer on all of 127.0.0.0/8, so a client can pick
+    /// its source address.
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b172_grpc_policies_use_the_socket_address() {
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE b172 (id INT, note TEXT)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO b172 (id, note) VALUES (1, 'canary')")
+            .expect("row");
+        auth.create_user("alice", "secret", crate::auth::Role::Write)
+            .expect("user");
+        auth.put_policy(
+            crate::auth::policies::Policy::from_json_str(
+                r#"{"id":"net","version":1,"statements":[
+                {"effect":"allow","actions":["*"],"resources":["*"]},
+                {"effect":"deny","actions":["select"],"resources":["table:b172","command:*"],
+                 "condition":{"source_ip":["127.0.0.2"]}}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("alice")),
+            "net",
+        )
+        .expect("attach policy");
+        runtime.set_auth_store(Arc::clone(&auth));
+        let token = auth.authenticate("alice", "secret").expect("login").token;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let server = RedDBGrpcServer::with_options(
+            runtime,
+            GrpcServerOptions {
+                bind_addr: addr.to_string(),
+                tls: None,
+            },
+            auth,
+        );
+        let server = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        for (peer, allowed) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", false),
+            ("127.0.0.1", true),
+        ] {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .expect("endpoint")
+                .local_address(Some(peer.parse().expect("ip")))
+                .connect()
+                .await
+                .expect("connect");
+            let mut client = proto::red_db_client::RedDbClient::new(channel);
+            let authorized = |message| {
+                let mut request = Request::new(message);
+                let bearer = format!("Bearer {token}").parse().expect("metadata");
+                request.metadata_mut().insert("authorization", bearer);
+                let forged = "127.0.0.1".parse().expect("metadata");
+                request.metadata_mut().insert("x-forwarded-for", forged);
+                request
+            };
+            let query = client
+                .query(authorized(QueryRequest {
+                    query: "SELECT note FROM b172".to_string(),
+                    ..Default::default()
+                }))
+                .await;
+            let seen = query.is_ok_and(|reply| reply.into_inner().result_json.contains("canary"));
+            assert_eq!(seen, allowed, "{peer}");
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -1050,7 +1137,7 @@ mod grpc_query_value_tests {
     }
 
     #[tokio::test]
-    async fn grpc_execute_prepared_rejects_a_stale_ddl_epoch() {
+    async fn grpc_execute_prepared_runs_after_a_definition_changed() {
         let runtime =
             RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
         let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
@@ -1068,7 +1155,7 @@ mod grpc_query_value_tests {
             .execute_query("CREATE TABLE grpc_prepared_epoch (id INTEGER)")
             .expect("execute DDL");
 
-        let error = RedDb::execute_prepared(
+        RedDb::execute_prepared(
             &service,
             Request::new(ExecutePreparedRequest {
                 prepared_id: prepared.prepared_id,
@@ -1076,9 +1163,7 @@ mod grpc_query_value_tests {
             }),
         )
         .await
-        .expect_err("DDL must invalidate the gRPC prepared shape");
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(error.message(), "prepared_needs_replan");
+        .expect("the server plans the statement again");
     }
 
     #[tokio::test]
@@ -1120,6 +1205,55 @@ mod grpc_query_value_tests {
         .expect_err("kill switch must reject execute");
         assert_eq!(execute_error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(execute_error.message(), "prepared statements disabled");
+    }
+
+    #[tokio::test]
+    async fn a_grpc_transaction_must_end_in_its_call() {
+        let runtime =
+            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE orders (id INTEGER)")
+            .expect("create table");
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let query = |sql: &str| {
+            Request::new(QueryRequest {
+                query: sql.to_string(),
+                entity_types: Vec::new(),
+                capabilities: Vec::new(),
+                params: Vec::new(),
+            })
+        };
+        let batch = |queries: &[&str]| {
+            Request::new(BatchQueryRequest {
+                queries: queries.iter().map(|sql| sql.to_string()).collect(),
+            })
+        };
+        let rows = || {
+            let result = runtime.execute_query("SELECT id FROM orders");
+            result.expect("orders").result.records.len()
+        };
+
+        let error = RedDb::query(&service, query("BEGIN"))
+            .await
+            .expect_err("BEGIN alone");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("BatchQuery"), "{error}");
+        let insert = "INSERT INTO orders (id) VALUES (1)";
+        RedDb::query(&service, query(insert)).await.expect("insert");
+        // There is no transaction to end, whatever this answers.
+        let _ = RedDb::query(&service, query("ROLLBACK")).await;
+        assert_eq!(rows(), 1, "saved outside the refused transaction");
+
+        let error = RedDb::batch_query(&service, batch(&["BEGIN", insert]))
+            .await
+            .expect_err("batch without COMMIT");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(rows(), 1, "rolled back");
+
+        RedDb::batch_query(&service, batch(&["BEGIN", insert, "COMMIT"]))
+            .await
+            .expect("complete batch");
+        assert_eq!(rows(), 2);
     }
 
     #[tokio::test]

@@ -3,13 +3,16 @@
 <h2 id="ownership">How a write finds its owner</h2>
 <p>The shard key maps a record to a range. The ownership catalog names that range’s writer and records an ownership epoch. A client or router can have an old placement cached after a move. Checking the epoch at the owner prevents a stale route from authorizing a write. Replicas of a range can provide read or recovery capacity.</p>
 <p>For example, two airport records may map to different owners. An operation confined to one range has one write owner. A query spanning ranges also needs routing, coordination and a plan for combining results. Check the operation and driver you intend to use before relying on cross-range transactions or transparent retries. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/architecture/cluster-sharding.md">Range ownership and cross-range contracts</a>.</p>
+<aside data-note="warning" title="No login yet"><p>A cluster with several writing servers has no login yet. <strong>Run it only in a private network.</strong> With <code>--require-auth</code>, <code>--vault</code> or a first user, a member doesn’t start: <code>refusing to run auth bootstrap on a cluster-shaped boot</code> or <code>REDDB_BOOTSTRAP_PRESET is not supported in cluster-shaped boots yet</code>. A primary with replicas can have a login.</p></aside>
+<aside data-note="warning" title="Write with SQL"><p>Create each table first with <code>CREATE TABLE</code>, then write with SQL over <code>POST /query</code> or with <code>query()</code> of a client. Other writes can be lost in a cluster, although the server answers with success. That includes <code>psql</code>, <code>COPY</code>, the insert methods of the clients and the <code>/collections/</code> addresses.</p></aside>
+<aside data-note="warning" title="Read one table at a time"><p>If a table has fewer copies than the cluster has servers, <code>JOIN</code>, <code>UNION</code>, <code>WITH</code>, views, some subqueries and vector searches can leave out rows without an error. A <code>DELETE</code> with a subquery can delete a wrong row. Read each table with its own <code>SELECT</code> over <code>POST /query</code> and combine the rows in your application. Window functions such as <code>ROW_NUMBER()</code> are wrong in every cluster. <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues">See the Known Issues</a>.</p></aside>
 <h2 id="members">Configure the members</h2>
 <p>The three-member Compose example uses the same server image on every node. Each member sets <code>REDDB_TOPOLOGY=cluster</code>, <code>REDDB_NODE_ROLE=cluster-member</code> and <code>REDDB_STORAGE_PRESET=cluster</code>. Give each a unique, stable <code>REDDB_CLUSTER_NODE_ID</code>, a hostname reachable from its peers and its own volume at <code>/data</code>. All members receive the same discovery list.</p>
-<pre><code>REDDB_CLUSTER_NODE_ID=cluster-0
+<pre><code class="language-bash">REDDB_CLUSTER_NODE_ID=cluster-0
 REDDB_CLUSTER_PEERS=cluster-0:55055,cluster-1:55055,cluster-2:55055</code></pre>
 <h2 id="collection-replication">Choose the number of copies for a collection</h2>
 <p>Upgrade every member before using collection replication settings. Before creating the collection, send its policy to <code>POST /cluster/tiering/policy</code>. For example, on a cluster with a default of three copies, this request gives <code>events</code> two copies per range. A new <code>orders</code> collection with no override still gets three.</p>
-<pre><code>{
+<pre><code class="language-json">{
   "collection": "events",
   "replication_factor": 2
 }</code></pre>
@@ -18,7 +21,7 @@ REDDB_CLUSTER_PEERS=cluster-0:55055,cluster-1:55055,cluster-2:55055</code></pre>
 <p>Automatic splits keep both children on the same owner and mirrors as their parent. Use <code>POST /cluster/rebalance</code> during a quiet period to redistribute ownership, or request rebalancing when adding a member.</p>
 <h3 id="compressed-third-replica">Compress the third active copy</h3>
 <p>For a hash-partitioned collection with three copies, send this policy to <code>POST /cluster/tiering/policy</code>. Include any existing split or archive settings you want to keep.</p>
-<pre><code>{
+<pre><code class="language-json">{
   "collection": "logs",
   "replication_factor": 3,
   "compress_third_replica": true
@@ -33,14 +36,14 @@ REDDB_CLUSTER_PEERS=cluster-0:55055,cluster-1:55055,cluster-2:55055</code></pre>
 <p>Check both <code>owner_id</code> and <code>hot_mirror_replicas</code> in <code>GET /cluster/topology</code>. Each mirror transfer keeps the owner and epoch, copies from the owner and advances the catalog version. If writes overtake the snapshot, the existing mirror stays assigned. An older owner can also defer a transfer. Retry <code>POST /cluster/rebalance</code> with <code>{}</code> after the cluster settles. The response includes committed mirror changes in <code>moved_ranges</code>. During a pending change, synchronous writes can require one more remote acknowledgment.</p>
 <p>After expanding a disk, grow the filesystem if needed. Read <code>GET /cluster/status</code> on each member. The storage object reports <code>volume_total_bytes</code> and <code>volume_available_bytes</code> for the local data volume on each request. An unavailable measurement has a reason. The filesystem can be shared, so count each volume once and account for other workloads. Expanding a volume alone does not move ranges.</p>
 <p>From the source checkout, model independent data members in decimal GB or supply one saved status response per dedicated volume. The reserve percentage applies to each total volume. It defaults to zero. The following examples use 20% for illustration.</p>
-<pre><code>node scripts/cluster_capacity.mjs --rf 3 --reserve 20 50 50 50 100
+<pre><code class="language-bash">node scripts/cluster_capacity.mjs --rf 3 --reserve 20 50 50 50 100
 node scripts/cluster_capacity.mjs --rf 3 --reserve 20 --status-files a.json b.json c.json d.json
 node scripts/cluster_capacity.mjs --topology topology.json a=50 b=50 c=50 d=50</code></pre>
 <p>The output gives theoretical byte ceilings for a new dataset, rebuilding after losing the largest member, and additional data using today's free space. A null ceiling means too few nodes remain for the requested copies. These bounds assume divisible ranges and independent storage. They do not guarantee placement or quorum.</p>
 <p>For a read-only mirror preview, save the full topology and name the data members as in the last example. You can also pair <code>--status-files</code> with <code>--topology</code> and use <code>a=a.json</code> for each member. The preview assumes equal-sized ranges, excludes witnesses, and keeps owners fixed. Verify range sizes, available space, failure domains and replica catch-up before any transfer.</p>
 <h2 id="sandbox">Start a local cluster profile</h2>
 <p>In a POSIX shell with Docker, create an internal network for three development members. Docker supplies DNS for their names. Each member stores its files on its own volume. This exercise publishes no host ports.</p>
-<pre><code>docker pull ghcr.io/reddb-io/reddb:latest
+<pre><code class="language-bash">docker pull ghcr.io/reddb-io/reddb:latest
 docker network create --internal reddb-guide-net
 for member in cluster-0 cluster-1 cluster-2; do
   docker run -d --name "$member" --network reddb-guide-net \
@@ -58,3 +61,8 @@ docker exec cluster-0 /usr/local/bin/red health --http --bind 127.0.0.1:5000</co
 <p>Probe <code>GET /health/ready</code> on each member's HTTP listener. An incomplete local snapshot install or a missing quorum lease returns HTTP 503. Check <code>cluster.incomplete_snapshot_installs</code> and <code>cluster.has_quorum_lease</code> to distinguish the two. The startup probe allows peers to bootstrap before a lease exists.</p>
 <p>When a member rejoins, compare <code>catalog_version</code>, <code>owned_ranges</code> and <code>mirror_ranges</code> in each response's <code>cluster</code> object. The cluster can rebalance returning members and catch up changes written during backfill. Wait for readiness, then read a known row and test a new write through a different member.</p>
 <p>Owners can overlap local WAL sync with mirror requests. Members pipeline updates for multiple ranges over one bidirectional stream per peer and can fall back to unary replication during upgrades. The collection's acknowledgement policy still determines when a write succeeds.</p>
+<h3 id="restart">Restart members safely</h3>
+<p>Restart one member at a time. Wait for its readiness check to pass and verify a read and write through a different member before continuing. During a leader change, a member can answer its local probe while a routed request still reports <code>waiting for cluster admission and a valid lease</code>. Retry that specific refusal with backoff once a leader is available.</p>
+<p>If every member restarts together, allow time for election and replica repair. In a managed cluster with <code>REDDB_CLUSTER_VOTERS</code> and the default Balanced profile, the election timeout starts at about 30 seconds. The leader waits until 50 seconds after its own startup before it can begin repairing copies. The two timers overlap. A member with an incomplete snapshot returns HTTP 503 from <code>GET /health/ready</code> with <code>cluster_snapshot_install_in_progress</code>.</p>
+<p>Allow more than 50 seconds in deployment checks. Start with 90 seconds and allow longer for large snapshots. Keep recovering members out of rotation and let the installation finish. Lowering <code>REDDB_CLUSTER_FAILOVER_MS</code> can shorten the repair delay, but it also makes the cluster act sooner when a peer is temporarily unreachable.</p>
+<aside data-note="warning" title="Check a timed-out write before retrying"><p>Reads may resume before enough copies are ready to acknowledge a quorum write. HTTP 504 with <code>commit_uncertain</code> or <code>forward_uncertain</code> means the write might already have taken effect. Once the cluster recovers, look up the original operation by a stable key and verify its value. Retry only if needed, using the same key and an idempotent operation. Repeating an increment can apply it twice.</p></aside>

@@ -127,10 +127,18 @@ impl RedDBServer {
                 policies::Policy::from_json_str(&rule.to_string()).map_err(|_| config_error())?;
             auth.ensure_rest_insert_policy(policy)
                 .map_err(|e| json_error(409, e.to_string()))?;
-            return Ok(self.handle_iam_attach_group(request.headers, VISITOR_GROUP, &id));
+            return Ok(self.warn_unsaved_accounts(self.handle_iam_attach_group(
+                request.headers,
+                VISITOR_GROUP,
+                &id,
+            )));
         }
         self.update_publication(name, None)?;
-        Ok(self.handle_iam_detach_group(request.headers, VISITOR_GROUP, &id))
+        Ok(self.warn_unsaved_accounts(self.handle_iam_detach_group(
+            request.headers,
+            VISITOR_GROUP,
+            &id,
+        )))
     }
 
     fn update_publication(&self, name: &str, replacement: Option<&Json>) -> Result<()> {
@@ -192,8 +200,7 @@ impl RedDBServer {
             if config(rt, CATALOG_KEY)? != before {
                 continue;
             }
-            store
-                .try_set_config_tree(CATALOG_KEY, &JsonValue::String(encoded))
+            rt.change_setting(CATALOG_KEY, &JsonValue::String(encoded))
                 .map_err(|_| config_error())?;
             drop(guard);
             rt.invalidate_result_cache();

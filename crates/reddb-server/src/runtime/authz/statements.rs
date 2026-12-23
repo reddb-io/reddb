@@ -30,7 +30,11 @@ impl RedDBRuntime {
         let (gname, grole) = current_auth_identity().ok_or_else(|| {
             RedDBError::Query("GRANT requires an authenticated principal".to_string())
         })?;
-        let granter = UserId::from_parts(current_tenant().as_deref(), &gname);
+        // The credential decides who is bound to a tenant: a platform
+        // administrator working inside `SET TENANT` stays one.
+        let tenant = current_tenant();
+        let granter = current_auth_principal()
+            .unwrap_or_else(|| UserId::from_parts(tenant.as_deref(), &gname));
         let granter_role = grole;
 
         // Build the action set.
@@ -44,6 +48,14 @@ impl RedDBRuntime {
                 })?;
                 actions.push(a);
             }
+        }
+
+        // Only `UNMASK` is decided per column. Any other privilege would be
+        // granted for the whole table, more than the statement asks for.
+        if stmt.columns.is_some() && actions.iter().any(|action| *action != Action::Unmask) {
+            return Err(RedDBError::Query(
+                "GRANT with a column list is only supported for UNMASK; grant the table and deny columns with a policy on `column:<table>.<column>`".to_string(),
+            ));
         }
 
         // Audit emit (printed; structured emission is Agent #4's lane).
@@ -69,9 +81,8 @@ impl RedDBRuntime {
                         GrantPrincipal::User(UserId::from_parts(tenant.as_deref(), name))
                     }
                 };
-                // Tenant of the grant follows the granter's tenant
-                // (cross-tenant guard inside `AuthStore::grant`).
-                let tenant = granter.tenant.clone();
+                // The grant lives in the session's tenant. `AuthStore::grant`
+                // checks the recipient and what the granter may pass on.
                 auth_store
                     .grant_with_columns(
                         &granter,
@@ -204,8 +215,12 @@ impl RedDBRuntime {
                     .filter(|a| *a != Action::Unmask)
                     .collect();
                 if !iam_actions.is_empty() {
-                    let _removed_policies =
-                        auth_store.delete_synthetic_grant_policies(&p, &resource, &iam_actions);
+                    let _removed_policies = auth_store.delete_synthetic_grant_policies(
+                        &p,
+                        &resource,
+                        &iam_actions,
+                        granter.tenant.as_deref(),
+                    );
                 }
                 total_removed += removed;
             }
@@ -1107,10 +1122,12 @@ impl RedDBRuntime {
         }
 
         // Mutate the live enforcement mode only on the non-dry-run
-        // path with an empty delta. `set_enforcement_mode` also
-        // persists to vault_kv so the new mode survives restart.
+        // path with an empty delta. It is also saved, so the new mode
+        // survives restart.
         if !dry_run {
-            auth_store.set_enforcement_mode(parsed);
+            auth_store
+                .try_set_enforcement_mode(parsed)
+                .map_err(|error| RedDBError::Query(error.to_string()))?;
         }
 
         const COLUMNS: [&str; 5] = [
@@ -1274,4 +1291,426 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + d as u64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe as i64 - 719468
+}
+
+#[cfg(test)]
+mod b178_tests {
+    use super::super::super::execution_context::{with_snapshot_bundle, SnapshotBundle};
+    use super::*;
+    use crate::auth::enforcement_mode::PolicyEnforcementMode;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::{AuthStore, PrincipalRef};
+    use crate::auth::{AuthConfig, Role, UserId};
+
+    /// (credential, session tenant)
+    type Caller = (UserId, Option<&'static str>);
+
+    fn user(raw: &str) -> UserId {
+        match raw.split_once('.') {
+            Some((tenant, name)) => UserId::scoped(tenant, name),
+            None => UserId::platform(raw),
+        }
+    }
+
+    fn tenant_admin() -> Caller {
+        (user("acme.boss"), Some("acme"))
+    }
+
+    fn run(
+        rt: &RedDBRuntime,
+        (id, tenant): Caller,
+        role: Role,
+        sql: &str,
+    ) -> Result<usize, String> {
+        let bundle = SnapshotBundle {
+            anonymous: false,
+            snapshot: None,
+            auth: Some((id.username.clone(), role)),
+            auth_principal: Some(id),
+            tenant: tenant.map(str::to_string),
+            peer: crate::runtime::execution_context::RequestPeer::Unknown,
+        };
+        with_snapshot_bundle(&bundle, || rt.execute_query(sql))
+            .map(|result| result.result.records.len())
+            .map_err(|error| error.to_string())
+    }
+
+    fn put(store: &AuthStore, id: &str, statements: &str) {
+        let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statements}]}}"#);
+        store
+            .put_policy(Policy::from_json_str(&policy).expect("policy"))
+            .expect("install policy");
+    }
+
+    fn attach(store: &AuthStore, id: &str, to: &str, statements: &str) {
+        put(store, id, statements);
+        store
+            .attach_policy(PrincipalRef::User(user(to)), id)
+            .expect("attach policy");
+    }
+
+    fn setup(boss_policy: &str) -> (RedDBRuntime, Arc<AuthStore>) {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE TABLE b178_own (id INTEGER)",
+            "INSERT INTO b178_own (id) VALUES (1)",
+            "CREATE TABLE b178_other (id INTEGER)",
+            "INSERT INTO b178_other (id) VALUES (1)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        for (raw, role) in [
+            ("root", Role::Admin),
+            ("plat", Role::Write),
+            ("acme.boss", Role::Admin),
+            ("acme.ann", Role::Write),
+            ("globex.gus", Role::Write),
+        ] {
+            let id = user(raw);
+            store
+                .create_user_in_tenant(id.tenant.as_deref(), &id.username, "pw", role)
+                .expect("user");
+        }
+        attach(
+            &store,
+            "root_all",
+            "root",
+            r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#,
+        );
+        if !boss_policy.is_empty() {
+            attach(&store, "boss", "acme.boss", boss_policy);
+        }
+        store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        rt.set_auth_store(Arc::clone(&store));
+        (rt, store)
+    }
+
+    fn reads(rt: &RedDBRuntime, raw: &'static str, table: &str) -> bool {
+        let tenant = raw.split_once('.').map(|(tenant, _)| tenant);
+        let role = if raw.ends_with("boss") {
+            Role::Admin
+        } else {
+            Role::Write
+        };
+        run(
+            rt,
+            (user(raw), tenant),
+            role,
+            &format!("SELECT id FROM {table}"),
+        )
+        .is_ok()
+    }
+
+    /// The first `GRANT UNMASK` used to end the role's rights of every user
+    /// who had no grant of their own.
+    #[test]
+    fn b393_a_first_unmask_grant_changes_nobody_elses_rights() {
+        use crate::storage::engine::pager::{Pager, PagerConfig};
+
+        const USERS: [(&str, Role); 3] = [
+            ("ann", Role::Write),
+            ("ben", Role::Write),
+            ("cat", Role::Read),
+        ];
+
+        let directory = tempfile::tempdir().expect("directory");
+        let pager = Arc::new(
+            Pager::open(directory.path().join("users.rdb"), PagerConfig::default()).expect("pager"),
+        );
+        let open = || {
+            let config = AuthConfig {
+                enabled: true,
+                require_auth: true,
+                ..AuthConfig::default()
+            };
+            AuthStore::with_vault_passphrase(config, Arc::clone(&pager), "phrase").expect("vault")
+        };
+
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE TABLE b393_people (id INTEGER, email TEXT MASKED WITH EMAIL)",
+            "INSERT INTO b393_people (id, email) VALUES (1, 'one@example.com')",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = Arc::new(open());
+        for (name, role) in USERS {
+            store.create_user(name, "pw", role).expect("user");
+        }
+        rt.set_auth_store(Arc::clone(&store));
+
+        let check = |when: &str| {
+            for (name, role) in USERS {
+                let run = |sql: &str| run(&rt, (user(name), None), role, sql);
+                let seen = run("SELECT id, email FROM b393_people");
+                assert_eq!(seen, Ok(1), "{when}: {name}");
+                for sql in [
+                    "INSERT INTO b393_people (id, email) VALUES (2, 'two@example.com')",
+                    "UPDATE b393_people SET email = 'new@example.com' WHERE id = 2",
+                    "DELETE FROM b393_people WHERE id = 2",
+                ] {
+                    let done = run(sql);
+                    assert_eq!(
+                        done.is_ok(),
+                        role == Role::Write,
+                        "{when}: {name}: {sql}: {done:?}"
+                    );
+                }
+            }
+        };
+        check("before");
+        for sql in [
+            "GRANT UNMASK (email) ON TABLE b393_people TO ann",
+            "GRANT UNMASK ON TABLE b393_people TO ann",
+        ] {
+            run(&rt, (user("root"), None), Role::Admin, sql).expect(sql);
+            check(sql);
+        }
+
+        let reopened = Arc::new(open());
+        rt.set_auth_store(Arc::clone(&reopened));
+        check("after a restart");
+        let unmasks = |name: &str, role| {
+            reopened.can_unmask_column(&user(name), role, "b393_people", "email")
+        };
+        assert!(unmasks("ann", Role::Write));
+        assert!(!unmasks("ben", Role::Write) && !unmasks("cat", Role::Read));
+    }
+
+    /// A column list used to be stored and then ignored: the grant opened the
+    /// whole table.
+    #[test]
+    fn b180_a_grant_with_a_column_list_never_opens_the_whole_table() {
+        let (rt, store) = setup("");
+        let root = || (user("root"), None);
+        for sql in [
+            "GRANT SELECT (id) ON TABLE b178_other TO acme.ann",
+            "GRANT INSERT (id) ON TABLE b178_other TO acme.ann",
+            "GRANT UPDATE (id) ON TABLE b178_other TO acme.ann",
+            "GRANT SELECT (id), UNMASK (id) ON TABLE b178_other TO acme.ann",
+            "GRANT UNMASK (id), SELECT (id) ON TABLE b178_other TO acme.ann",
+            "GRANT SELECT (id) ON TABLE b178_other TO PUBLIC",
+        ] {
+            let error = run(&rt, root(), Role::Admin, sql).expect_err(sql);
+            assert!(
+                error.contains("column") || error.contains("Parse error"),
+                "{sql}: {error}"
+            );
+            assert!(!reads(&rt, "acme.ann", "b178_other"), "{sql}");
+        }
+        run(
+            &rt,
+            root(),
+            Role::Admin,
+            "GRANT UNMASK (id) ON TABLE b178_other TO plat",
+        )
+        .expect("UNMASK is per column");
+        assert!(store.can_unmask_column(&user("plat"), Role::Write, "b178_other", "id"));
+        assert!(!store.can_unmask_column(&user("plat"), Role::Write, "b178_other", "note"));
+        assert!(!reads(&rt, "plat", "b178_other"));
+    }
+
+    #[test]
+    fn b178_tenant_admin_cannot_grant_what_it_does_not_hold() {
+        let (rt, _) = setup("");
+        for sql in [
+            "GRANT SELECT ON TABLE b178_other TO acme.boss",
+            "GRANT ALL ON TABLE b178_other TO acme.boss",
+            "GRANT ALL ON SCHEMA public TO acme.boss",
+            "GRANT ALL ON DATABASE main TO acme.boss",
+            "GRANT SELECT ON DATABASE main TO acme.ann",
+            "GRANT SELECT ON TABLE b178_other TO PUBLIC",
+            "GRANT UNMASK ON TABLE b178_other TO acme.ann",
+        ] {
+            let error = run(&rt, tenant_admin(), Role::Admin, sql).expect_err(sql);
+            assert!(error.contains("GRANT denied"), "{sql}: {error}");
+        }
+        assert!(!reads(&rt, "acme.boss", "b178_other"));
+        assert!(!reads(&rt, "acme.ann", "b178_other"));
+    }
+
+    #[test]
+    fn b178_tenant_admin_passes_on_what_it_holds_inside_its_tenant() {
+        let own = r#"{"effect":"allow","actions":["select","insert"],"resources":["table:b178_own"],"condition":{"tenant_match":true}}"#;
+        let (rt, _) = setup(own);
+        for (sql, allowed) in [
+            ("GRANT SELECT ON TABLE b178_own TO plat", false),
+            ("GRANT SELECT ON TABLE b178_own TO globex.gus", false),
+            ("GRANT DELETE ON TABLE b178_own TO acme.ann", false),
+            ("GRANT SELECT, DELETE ON TABLE b178_own TO acme.ann", false),
+            ("GRANT ALL ON TABLE b178_own TO acme.ann", false),
+            ("GRANT SELECT ON TABLE b178_other TO acme.ann", false),
+            ("GRANT SELECT ON DATABASE main TO acme.ann", false),
+        ] {
+            let outcome = run(&rt, tenant_admin(), Role::Admin, sql);
+            assert_eq!(outcome.is_ok(), allowed, "{sql}: {outcome:?}");
+            assert!(!reads(&rt, "acme.ann", "b178_own"), "{sql}");
+        }
+        run(
+            &rt,
+            tenant_admin(),
+            Role::Admin,
+            "GRANT SELECT ON TABLE b178_own TO acme.ann",
+        )
+        .expect("a held privilege");
+        assert!(reads(&rt, "acme.ann", "b178_own"));
+        for other in ["plat", "globex.gus"] {
+            assert!(!reads(&rt, other, "b178_own"), "{other}");
+        }
+    }
+
+    #[test]
+    fn b178_grants_do_not_outlive_or_bypass_the_granters_policies() {
+        let all = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        let (rt, store) = setup(all);
+        let grant = |rt: &RedDBRuntime, what: &str| {
+            let sql = format!("GRANT {what} TO acme.ann");
+            run(rt, tenant_admin(), Role::Admin, &sql).is_ok()
+        };
+        for condition in [
+            r#""expires_at":"2099-01-01T00:00:00Z""#,
+            r#""valid_from":"2001-01-01T00:00:00Z""#,
+            r#""source_ip":["127.0.0.0/8"]"#,
+            r#""mfa":true"#,
+            r#""time_window":{"from":"00:00","to":"23:59","tz":"UTC"}"#,
+        ] {
+            put(
+                &store,
+                "boss",
+                &format!(
+                    r#"{{"effect":"allow","actions":["*"],"resources":["*"],"condition":{{{condition}}}}}"#
+                ),
+            );
+            assert!(!grant(&rt, "SELECT ON TABLE b178_own"), "{condition}");
+        }
+        for (resource, own, other, database) in [
+            ("table:b178_other", true, false, false),
+            ("collection:b178_other", true, false, false),
+            ("table:b178_oth*", true, false, false),
+            ("table:tenant/acme/b178_other", true, false, false),
+            ("table:tenant/*/b178_other", false, false, false),
+            ("table:tenant/globex/b178_other", true, true, true),
+            ("column:b178_other.id", true, false, false),
+            ("column:*.email", false, false, false),
+            ("kv:b178_other.k", true, false, false),
+            ("user:*", true, true, true),
+            ("*", false, false, false),
+        ] {
+            put(
+                &store,
+                "boss",
+                &format!(
+                    r#"{all},{{"effect":"deny","actions":["select"],"resources":["{resource}"]}}"#
+                ),
+            );
+            assert_eq!(grant(&rt, "SELECT ON TABLE b178_own"), own, "{resource}");
+            assert_eq!(
+                grant(&rt, "SELECT ON TABLE b178_other"),
+                other,
+                "{resource}"
+            );
+            assert_eq!(
+                grant(&rt, "SELECT ON DATABASE main"),
+                database,
+                "{resource}"
+            );
+            // An unrelated verb is still theirs to grant.
+            assert!(grant(&rt, "INSERT ON TABLE b178_other"), "{resource}");
+        }
+        for (resource, table, schema, database) in [
+            ("table:*", true, true, true),
+            ("table:public.*", false, true, false),
+            ("table:public.b*", false, false, false),
+            ("table:b178_*", true, false, false),
+            ("collection:*", false, false, false),
+            ("table:tenant/acme/*", true, true, true),
+            ("table:tenant/globex/*", false, false, false),
+        ] {
+            put(
+                &store,
+                "boss",
+                &format!(r#"{{"effect":"allow","actions":["select"],"resources":["{resource}"]}}"#),
+            );
+            assert_eq!(grant(&rt, "SELECT ON TABLE b178_own"), table, "{resource}");
+            assert_eq!(grant(&rt, "SELECT ON SCHEMA public"), schema, "{resource}");
+            assert_eq!(
+                grant(&rt, "SELECT ON DATABASE main"),
+                database,
+                "{resource}"
+            );
+        }
+    }
+
+    #[test]
+    fn b178_public_grants_are_revoked_by_their_own_tenant() {
+        let (rt, _) = setup(r#"{"effect":"allow","actions":["select"],"resources":["table:*"]}"#);
+        let root = || (user("root"), None);
+        run(
+            &rt,
+            root(),
+            Role::Admin,
+            "GRANT SELECT ON TABLE b178_own TO PUBLIC",
+        )
+        .expect("platform grant");
+        assert!(reads(&rt, "plat", "b178_own"));
+        run(
+            &rt,
+            tenant_admin(),
+            Role::Admin,
+            "REVOKE SELECT ON TABLE b178_own FROM PUBLIC",
+        )
+        .expect("nothing of theirs to revoke");
+        assert!(reads(&rt, "plat", "b178_own"), "the platform grant stays");
+
+        run(
+            &rt,
+            tenant_admin(),
+            Role::Admin,
+            "GRANT SELECT ON TABLE b178_other TO PUBLIC",
+        )
+        .expect("tenant grant");
+        assert!(reads(&rt, "acme.ann", "b178_other"));
+        for other in ["plat", "globex.gus"] {
+            assert!(!reads(&rt, other, "b178_other"), "{other}");
+        }
+        run(
+            &rt,
+            tenant_admin(),
+            Role::Admin,
+            "REVOKE SELECT ON TABLE b178_other FROM PUBLIC",
+        )
+        .expect("revoke their own");
+        assert!(!reads(&rt, "acme.ann", "b178_other"));
+
+        run(
+            &rt,
+            root(),
+            Role::Admin,
+            "REVOKE SELECT ON TABLE b178_own FROM PUBLIC",
+        )
+        .expect("platform revoke");
+        assert!(!reads(&rt, "plat", "b178_own"));
+    }
+
+    #[test]
+    fn b178_platform_admins_keep_granting_anywhere() {
+        let (rt, _) = setup("");
+        for (session, sql, reader) in [
+            (None, "GRANT SELECT ON TABLE b178_own TO plat", "plat"),
+            (
+                Some("acme"),
+                "GRANT SELECT ON TABLE b178_own TO acme.ann",
+                "acme.ann",
+            ),
+        ] {
+            assert!(!reads(&rt, reader, "b178_own"), "{reader}");
+            run(&rt, (user("root"), session), Role::Admin, sql).expect(sql);
+            assert!(reads(&rt, reader, "b178_own"), "{reader}");
+        }
+    }
 }

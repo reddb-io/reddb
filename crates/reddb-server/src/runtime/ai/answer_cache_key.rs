@@ -26,12 +26,12 @@
 //!
 //! ## Key canonical form
 //!
-//! Fields are concatenated in fixed order with the ASCII Unit Separator
-//! (0x1f) as delimiter:
+//! Fields are concatenated in fixed order, each after its length in bytes
+//! (`u64`, little-endian):
 //!
 //! ```text
-//! tenant | 0x1f | user | 0x1f | question | 0x1f | provider | 0x1f
-//!     | model | 0x1f | temperature | 0x1f | seed | 0x1f | fingerprint
+//! tenant | user | question | provider | model | temperature | seed
+//!     | fingerprint
 //! ```
 //!
 //! - `temperature` serializes as `"none"` when absent, otherwise as the
@@ -40,10 +40,8 @@
 //! - `seed` serializes as `"none"` when absent, otherwise as the decimal
 //!   `u64`. `0` and `none` are distinct (guards against the same kind
 //!   of `unwrap_or(0)` regression `DeterminismDecider` already pins).
-//! - `0x1f` cannot appear in any of the inputs (SQL parser rejects it
-//!   in strings; the fingerprint, provider, model, decimals, and hex
-//!   are all ASCII printable), so the concatenation is injective without
-//!   escaping. Same trick as [`super::determinism_decider::derive_seed`].
+//! - A question, tenant or user name can hold any character, also through
+//!   HTTP and MCP. The lengths keep the concatenation injective.
 
 use std::time::Duration;
 
@@ -144,23 +142,21 @@ pub fn decide(mode: Mode, settings: Settings) -> Decision {
 /// shape collide on the same entry regardless of how long that entry
 /// will live, which is the correct hit/miss semantic.
 pub fn derive_key(scope: Scope<'_>, inputs: Inputs<'_>) -> String {
-    const SEP: u8 = 0x1f;
     let mut hasher = Sha256::new();
-    hasher.update(scope.tenant.as_bytes());
-    hasher.update([SEP]);
-    hasher.update(scope.user.as_bytes());
-    hasher.update([SEP]);
-    hasher.update(inputs.question.as_bytes());
-    hasher.update([SEP]);
-    hasher.update(inputs.provider.as_bytes());
-    hasher.update([SEP]);
-    hasher.update(inputs.model.as_bytes());
-    hasher.update([SEP]);
-    hasher.update(format_temperature(inputs.temperature).as_bytes());
-    hasher.update([SEP]);
-    hasher.update(format_seed(inputs.seed).as_bytes());
-    hasher.update([SEP]);
-    hasher.update(inputs.sources_fingerprint.as_bytes());
+    for part in [
+        scope.tenant,
+        scope.user,
+        inputs.question,
+        inputs.provider,
+        inputs.model,
+        &format_temperature(inputs.temperature),
+        &format_seed(inputs.seed),
+        inputs.sources_fingerprint,
+    ] {
+        // With its length, no part can imitate the next one.
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -264,6 +260,28 @@ mod tests {
         assert!(k1
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+    }
+
+    #[test]
+    fn no_part_of_a_key_imitates_the_next_one() {
+        let key = |tenant, user, question| {
+            derive_key(
+                Scope { tenant, user },
+                Inputs {
+                    question,
+                    ..inputs()
+                },
+            )
+        };
+        let keys = [
+            key("a\u{1f}b", "c", "d"),
+            key("a", "b\u{1f}c", "d"),
+            key("a", "b", "c\u{1f}d"),
+            key("a", "bc", "d"),
+            key("ab", "c", "d"),
+        ];
+        let different: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(different.len(), keys.len(), "{keys:?}");
     }
 
     #[test]
@@ -422,10 +440,11 @@ mod tests {
             sources_fingerprint: "f",
         };
         let key = derive_key(scope, i);
-        // Computed by `printf 't\x1fu\x1fq\x1fp\x1fm\x1f0\x1f1\x1ff' | sha256sum`.
+        // SHA-256 of t, u, q, p, m, 0, 1 and f, each after its length in
+        // eight bytes, lowest first.
         assert_eq!(
             key,
-            "ca47974209a1e07b9890aa73b5bdbcc2fda1bae0ba1d77f186c9dc168b54f903"
+            "9b61ded362370ab61427cf8ec441f4c13f38f3b45508ae10f577fa563528cd0e"
         );
     }
 

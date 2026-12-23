@@ -154,6 +154,12 @@ pub trait RemoteBackend: Send + Sync {
 
     /// List remote objects matching a prefix.
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError>;
+
+    /// The full path of the file that `key` names, for a store that uses its
+    /// keys as file paths. `None` for every other store.
+    fn local_path(&self, _key: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Backends that can enforce compare-and-swap atomically.

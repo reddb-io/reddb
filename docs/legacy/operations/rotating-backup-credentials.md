@@ -1,12 +1,11 @@
 # Rotating scoped backup credentials
 
 Build the engine with `backend-s3` and provide `curl` in its runtime image.
-Online backup of `operational-directory` stores is currently refused: the
-single-file archive path omits required `.ops` files and cannot restore that
-layout. Until a checkpoint-consistent physical bundle is implemented, stop and
-fence every writer, flush the store, and back up its complete physical layout.
-Validate a restore into an independent path before treating that offline backup
-as usable. Rotating credentials do not remove this storage-format restriction.
+The official builds don't include `backend-s3`.
+
+An online backup only works for a database in a single file without a vault. All
+other setups are refused, also with rotating credentials. Stop the server and
+copy its whole data folder there. See [Back up and restore](backup.md).
 
 Set `REDDB_BACKUP_S3_ENDPOINT`, `REDDB_BACKUP_S3_BUCKET`,
 `REDDB_BACKUP_S3_PREFIX` and `REDDB_BACKUP_S3_CREDENTIALS_FILE` (absolute path).

@@ -29,12 +29,13 @@ Companion docs:
 | Document INSERT with quoted JSON literal (`'{...}'`) | [docs/data-models/documents.md](../data-models/documents.md) | Proven — `tests/e2e_documents_first_class_crud.rs` |
 | `KV PUT 'key' = 'val'` and `PUT CONFIG ns key = val` | [docs/data-models/key-value.md](../data-models/key-value.md) | Proven — `tests/e2e_kv_namespaced_keys.rs`, `tests/e2e_config_crud.rs` |
 | `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d' [TTL '7d']` | [docs/data-models/hypertables.md](../data-models/hypertables.md) | Proven — `tests/e2e_create_hypertable.rs`, `tests/e2e_hypertable_retention.rs`, `tests/e2e_hypertable_prune.rs` |
-| `CREATE HYPERTABLE name (col list...) WITH (ttl=...)` column-list form | [docs/data-models/timeseries.md](../data-models/timeseries.md) | Unsupported / planned — flagged in `docs/guides/logs-quickstart.md`, refs [#465](https://github.com/reddb-io/reddb/issues/465) |
+| Hypertable sample fields | [Hypertables](../data-models/hypertables.md#sample-fields) | Set `TIME_COLUMN` at creation and supply fields on insert. |
 | `UPDATE` / `DELETE` row-target conformance pack | [docs/query/update.md](../query/update.md), [docs/query/delete.md](../query/delete.md) | Proven — `tests/e2e_update_conformance_pack.rs`, `tests/e2e_explicit_update_targets.rs` |
 | `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` | [docs/query/transactions.md](../query/transactions.md) | Proven — `tests/e2e_savepoints.rs`, `tests/e2e_savepoint_update_reversal.rs` |
 | MVCC isolation (first-committer-wins on conflicting writes) | [docs/architecture/mvcc-read-resolver.md](../architecture/mvcc-read-resolver.md) | Proven — `tests/e2e_isolation_levels.rs`, `tests/e2e_mvcc_first_committer_wins.rs` |
 | `EXPLAIN` plan output | [docs/query/select.md](../query/select.md) | Proven — `tests/e2e_explain.rs` |
-| `CREATE VIEW` / `CREATE CONTINUOUS AGGREGATE` | [docs/query/views.md](../query/views.md) | Proven — `tests/e2e_views.rs`, `tests/e2e_continuous_aggregate.rs` |
+| `CREATE VIEW` / `CREATE MATERIALIZED VIEW ... AS SELECT ... REFRESH EVERY 1 h` | [Views](../query/views.md) | Manual or scheduled refresh |
+| `CA_REGISTER` / `CA_REFRESH` / `CA_QUERY` / `CA_DROP` | [Continuous aggregates](../data-models/continuous-aggregates.md) | Scalar functions over registered buckets |
 | `WITHIN` clause for spatial filters | [docs/query/spatial-search.md](../query/spatial-search.md) | Proven — `tests/e2e_within_clause.rs`, `tests/e2e_within_multi_model.rs` |
 
 ## Graph commands
@@ -55,7 +56,7 @@ Companion docs:
 | `POST /ai/*` transport surface | [docs/api/http.md](../api/http.md) | Proven — `crates/reddb-server/tests/ai_transport.rs` |
 | `GET /backup/status`, `POST /backup/start`, `POST /backup/restore` | [docs/api/http.md](../api/http.md) | Proven — handlers in `crates/reddb-server/src/server/handlers_backup.rs`; recovery covered by `tests/e2e_backup_restore.rs`. Endpoint-level smoke tracked in [#517](https://github.com/reddb-io/reddb/issues/517). |
 | Prometheus `/metrics` exposition format | [docs/reference/metrics.md](metrics.md) | Proven — `tests/e2e_metrics_prometheus_*.rs` (histogram, counter, query, query_range, aggregation), `tests/e2e_metrics_grafana_compat_smoke.rs` |
-| Prometheus remote-write ingest | [docs/api/ingest.md](../api/ingest.md) | Proven — `tests/e2e_metrics_remote_write.rs` |
+| Prometheus remote-write ingest | [docs/operations/metrics-compatibility.md](../operations/metrics-compatibility.md) | Proven — `tests/e2e_metrics_remote_write.rs` |
 | Tenant-isolated metrics | [docs/reference/metrics.md](metrics.md) | Proven — `tests/e2e_metrics_tenant_isolation.rs` |
 | Readiness / bind-collision behavior | [docs/reference/health.md](health.md) | Unsupported / planned — PSC-007, FB-NEW-30. No automated bind-collision test yet. |
 

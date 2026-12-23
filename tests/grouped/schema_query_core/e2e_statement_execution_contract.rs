@@ -43,12 +43,21 @@ fn warm_scalar(rt: &RedDBRuntime, sql: &str, expected: &str) {
     assert_eq!(rt.result_blob_cache().stats().insertions(), before + 1);
 }
 
-fn wait_for_result_blob_insertions(rt: &RedDBRuntime, before: u64, added: u64, message: &str) {
+// A read whose result was not cached leaves nothing to publish, so the query
+// runs again while waiting.
+fn wait_for_result_blob_insertions(
+    rt: &RedDBRuntime,
+    sql: &str,
+    before: u64,
+    added: u64,
+    message: &str,
+) {
     let expected = before + added;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while rt.result_blob_cache().stats().insertions() < expected
         && std::time::Instant::now() < deadline
     {
+        exec(rt, sql);
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     assert_eq!(
@@ -548,6 +557,7 @@ fn blob_result_cache_write_after_restart_invalidates_unrehydrated_l2_entries() {
         );
         wait_for_result_blob_insertions(
             &rt,
+            "SELECT id FROM items ORDER BY id",
             before,
             1,
             "the table result should reach durable L2 before restart",
@@ -588,6 +598,7 @@ fn blob_result_cache_recovers_table_result_after_restart() {
             .collect::<std::collections::BTreeMap<_, _>>();
         wait_for_result_blob_insertions(
             &rt,
+            query,
             before,
             1,
             "the table result should reach durable L2 before restart",
@@ -620,15 +631,16 @@ fn blob_result_cache_recovers_join_result_after_restart() {
         exec(&rt, "INSERT INTO items (id) VALUES (1)");
         let insertions = rt.result_blob_cache().stats().insertions();
         assert_eq!(selected_ids(&rt, query), vec![1]);
-        let before = rt.result_cache_metrics();
-        assert_eq!(selected_ids(&rt, query), vec![1]);
-        assert_eq!(rt.result_cache_metrics().0 - before.0, 1);
         wait_for_result_blob_insertions(
             &rt,
+            query,
             insertions,
             1,
             "the join result should reach durable L2 before restart",
         );
+        let before = rt.result_cache_metrics();
+        assert_eq!(selected_ids(&rt, query), vec![1]);
+        assert_eq!(rt.result_cache_metrics().0 - before.0, 1);
         rt.checkpoint().expect("checkpoint join result");
     }
     {
@@ -727,7 +739,7 @@ fn range_cache_survives_disjoint_updates_and_reloads_on_row_entry() {
     }
     runtime.checkpoint().expect("checkpoint setup");
     let low = "SELECT id, amount FROM range_orders WHERE store_id < 15 ORDER BY id";
-    let empty = "SELECT id FROM range_orders WHERE store_id = 30";
+    let empty = "SELECT id FROM range_orders WHERE store_id > 25";
     let read = |sql| runtime.execute_query(sql).expect("cached or uncached read");
     assert_eq!(read(low).result.records.len(), 1);
     assert!(read(empty).result.records.is_empty());
@@ -778,6 +790,7 @@ fn blob_result_cache_keeps_unrelated_entries_after_table_write() {
     assert_eq!(selected_ids(&rt, query), vec![1]);
     wait_for_result_blob_insertions(
         &rt,
+        query,
         insertions,
         1,
         "the items result should reach L2 before the unrelated write",
@@ -856,6 +869,7 @@ fn blob_result_cache_promotes_volatile_result_after_writes_stop() {
         let before = rt.result_blob_cache().stats().insertions();
         wait_for_result_blob_insertions(
             &rt,
+            query,
             before,
             1,
             "the background worker should publish the result after the quiet period",

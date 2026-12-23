@@ -79,10 +79,13 @@ jobs:
           python -m pip install --disable-pip-version-check PyYAML==6.0.3
           python .github/scripts/quick-check.py
           python -m unittest discover -s .github/scripts -p test_runner_policy.py -v
+          python -m unittest discover -s .github/scripts -p test_test_suite_report.py -v
       - name: Dead-code ratchet
         run: |
           python -m unittest discover -s .github/scripts -p test_dead_code_ratchet.py -v
           python .github/scripts/dead-code-ratchet.py
+      - name: Check that no-auth demos publish only loopback ports
+        run: python -B -m unittest discover -s scripts -p test_no_auth_ports.py -v
       - name: Verify performance gate contract
         run: python -m unittest discover -s scripts -p test_perf_gate.py -v
       - name: Check benchmark comparisons and pod cleanup offline
@@ -91,3 +94,38 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check tree-sitter==0.26.1 tree-sitter-rust==0.24.2
           python -m unittest discover -s scripts -p test_production_rust.py -v
+
+  compile-tests:
+    # Tests that do not compile never run, and the quick checks cannot see it.
+    name: Compile all tests
+    needs: quick-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Skip when only documentation or workflows changed
+        id: changes
+        run: |
+          if git diff --name-only HEAD^ HEAD | grep -qvE '^(docs|bench|reports|\.changeset|\.github/workflows|\.red)/|\.md$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./.github/actions/install-protoc
+        if: steps.changes.outputs.code == 'true'
+        with:
+          version: '28.3'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.changes.outputs.code == 'true'
+        with:
+          shared-key: ubuntu-check-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compile the tests of every crate
+        if: steps.changes.outputs.code == 'true'
+        run: cargo check --locked --workspace --tests

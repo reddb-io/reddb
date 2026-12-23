@@ -83,6 +83,7 @@ fn dedup_expiry_backlog_is_bounded_and_does_not_extend_the_window() {
             &format!("key-{id}"),
             EntityId::new(id),
             100,
+            None,
         )
         .expect("dedup row");
     }
@@ -144,6 +145,7 @@ fn cold_dedup_and_capacity_do_not_scan_payloads_and_propagate_read_errors() {
             &format!("expired-{id}"),
             EntityId::new(id),
             100,
+            None,
         )
         .expect("expired row");
         crate::runtime::impl_queue::record_queue_dedup(
@@ -152,6 +154,7 @@ fn cold_dedup_and_capacity_do_not_scan_payloads_and_propagate_read_errors() {
             &format!("expired-{id}"),
             EntityId::new(id),
             100,
+            None,
         )
         .expect("other queue");
     }
@@ -161,6 +164,7 @@ fn cold_dedup_and_capacity_do_not_scan_payloads_and_propagate_read_errors() {
         "live",
         EntityId::new(999),
         u64::MAX,
+        None,
     )
     .expect("live dedup");
     runtime.flush().expect("checkpoint");

@@ -6,10 +6,10 @@
 //! stores descriptor state only — burn-rate / error-budget evaluation
 //! is deferred to later slices.
 
+use super::definition_list;
 use crate::api::{RedDBError, RedDBResult};
-use crate::storage::unified::{EntityData, UnifiedStore};
-use crate::utils::json::{parse_json, JsonValue};
-use reddb_types::Value;
+use crate::storage::unified::UnifiedStore;
+use crate::utils::json::JsonValue;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,7 +65,7 @@ pub fn create(
         )));
     }
 
-    let mut entries = load(store);
+    let mut entries = load(store)?;
     if entries.iter().any(|entry| entry.path == path) {
         return Err(RedDBError::Query(format!(
             "SLO descriptor '{path}' already exists"
@@ -80,12 +80,12 @@ pub fn create(
         created_at_ms: now_ms(),
     };
     entries.push(descriptor.clone());
-    save(store, &entries);
+    save(store, &entries)?;
     Ok(descriptor)
 }
 
 pub fn list(store: &UnifiedStore) -> Vec<SloDescriptor> {
-    load(store)
+    load(store).unwrap_or_default()
 }
 
 fn validate_path(path: &str) -> RedDBResult<()> {
@@ -124,42 +124,10 @@ fn validate_window_ms(window_ms: u64) -> RedDBResult<()> {
     Ok(())
 }
 
-fn read_latest_registry_json(store: &UnifiedStore) -> Option<String> {
-    let manager = store.get_collection("red.config")?;
-    let mut all = manager.query_all(|_| true);
-    all.sort_by_key(|entity| std::cmp::Reverse(entity.id.raw()));
-    for entity in all {
-        let EntityData::Row(row) = &entity.data else {
-            continue;
-        };
-        let Some(named) = &row.named else { continue };
-        let matches = matches!(
-            named.get("key"),
-            Some(Value::Text(value)) if value.as_ref() == REGISTRY_KEY
-        );
-        if matches {
-            if let Some(Value::Text(value)) = named.get("value") {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn load(store: &UnifiedStore) -> Vec<SloDescriptor> {
-    let raw = match read_latest_registry_json(store) {
-        Some(raw) => raw,
-        None => return Vec::new(),
-    };
-    let Ok(parsed) = parse_json(&raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = parsed.as_array() else {
-        return Vec::new();
-    };
-
+fn load(store: &UnifiedStore) -> RedDBResult<Vec<SloDescriptor>> {
+    let arr = definition_list::read(store, REGISTRY_KEY)?;
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    for item in &arr {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -187,15 +155,15 @@ fn load(store: &UnifiedStore) -> Vec<SloDescriptor> {
             created_at_ms: created_at_ms as u128,
         });
     }
-    out
+    Ok(out)
 }
 
-fn save(store: &UnifiedStore, entries: &[SloDescriptor]) {
-    let arr = crate::serde_json::Value::Array(entries.iter().map(entry_to_json).collect());
-    store.set_config_tree(
+fn save(store: &UnifiedStore, entries: &[SloDescriptor]) -> RedDBResult<()> {
+    definition_list::write(
+        store,
         REGISTRY_KEY,
-        &crate::serde_json::Value::String(arr.to_string()),
-    );
+        entries.iter().map(entry_to_json).collect(),
+    )
 }
 
 fn entry_to_json(entry: &SloDescriptor) -> crate::serde_json::Value {

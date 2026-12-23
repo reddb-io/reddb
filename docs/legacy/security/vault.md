@@ -15,9 +15,9 @@ and [Risk ranking](#11-risk-ranking) first.
 > [!IMPORTANT]
 > The vault is sealed by a **certificate** that you receive once, on first
 > bootstrap. There is no key escrow, no recovery code, and no backdoor.
-> If you lose the certificate, the database is unrecoverable except via
-> a logical backup taken before the loss. Operators who skip the offline
-> backup of this certificate will, eventually, lose data.
+> If you lose the certificate, nothing can open the database or its backups.
+> Operators who skip the offline backup of this certificate will, eventually,
+> lose data.
 
 ---
 
@@ -216,8 +216,7 @@ Same rules apply: capture the certificate once, never again.
 > proxy, gets `403` until a token is configured. Never expose
 > `/auth/bootstrap` to the public internet during the bootstrap window.
 
-After bootstrap, both endpoints refuse to run again until the vault is
-re-initialized from scratch.
+Always start this server with its certificate and with `--require-auth`.
 
 ---
 
@@ -257,9 +256,7 @@ current.
 | `RED_ADMIN_TOKEN`     | `RED_ADMIN_TOKEN_FILE`      | Token used by `/admin/*` endpoints                 |
 | `RED_S3_ACCESS_KEY`   | `RED_S3_ACCESS_KEY_FILE`    | S3 backend creds                                   |
 | `RED_S3_SECRET_KEY`   | `RED_S3_SECRET_KEY_FILE`    | S3 backend creds                                   |
-| `RED_TURSO_TOKEN`     | `RED_TURSO_TOKEN_FILE`      | Turso backend token                                |
-| `RED_D1_TOKEN`        | `RED_D1_TOKEN_FILE`         | Cloudflare D1 backend token                        |
-| `RED_BACKEND_HTTP_AUTH` | `RED_BACKEND_HTTP_AUTH_FILE` | Generic HTTP backend bearer                     |
+| `RED_HTTP_BACKEND_AUTH_HEADER` | `RED_HTTP_BACKEND_AUTH_HEADER_FILE` | `Authorization` header for the generic HTTP backend |
 
 Setting an inline variable and its `*_FILE` companion at the same time is
 invalid. Pick one form per secret. The boot sequence reads the file once, places the
@@ -271,18 +268,23 @@ For first boot, select presets with `REDDB_BOOTSTRAP_PRESET` (`simple`,
 `production`, `regulated`, or `cloud`). The legacy `REDDB_PRESET` name is
 still accepted when `REDDB_BOOTSTRAP_PRESET` is unset. `production` and
 `cloud` enable auth, require-auth, and vault unless `REDDB_NO_AUTH=true`
-or `--no-auth` is present.
+or `--no-auth` is present. `regulated` doesn't turn on the login.
 
-### Rotation without restart (`SIGHUP`)
+Start an existing database with the same login options every time:
+`--vault --require-auth`.
 
-Sending `SIGHUP` to the running process re-reads every `*_FILE`
-companion in place. Used for token rotation without a pod roll:
+### Rotation without restart
+
+With `RED_ADMIN_TOKEN_FILE`, a new admin token works as soon as the file has it.
+Replace the file in one step:
 
 ```bash
 # Rotate the admin token
-echo "$NEW_TOKEN" > /run/secrets/admin-token
-kill -HUP $(pgrep red)
+printf '%s' "$NEW_TOKEN" > /run/secrets/admin-token.new
+mv /run/secrets/admin-token.new /run/secrets/admin-token
 ```
+
+The other secrets need a restart. `SIGHUP` doesn't load them.
 
 The certificate itself is **not** hot-reloadable — it sealed the vault
 when the process opened it, and changing it after the fact would
@@ -292,38 +294,25 @@ new cert with the same salt cannot exist by construction).
 
 ---
 
-## 6. Secret KV (`red.secret.*`)
+## 6. Secrets
 
-The vault exposes a key-value store for arbitrary application secrets.
-Keys must use the `red.secret.*` prefix; the parser routes them to the
-encrypted store rather than the plaintext `red.config` collection.
-
-```bash
-# Set a secret (over HTTP — same auth rules as any admin call)
-curl -X POST http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx' \
-  -H 'content-type: application/json' \
-  -d '{"value": "sk_live_..."}'
-
-# Read it back
-curl http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx'
-
-# Delete it
-curl -X DELETE http://127.0.0.1:5000/secrets/red.secret.stripe.api_key \
-  -H 'Authorization: Bearer rdb_k_xxxx'
-```
+The vault stores secrets under a path. Choose your own path for the secrets of your
+application:
 
 ```sql
--- Or from SQL
-SET SECRET red.secret.stripe.api_key = 'sk_live_...';
-SHOW SECRETS red.secret.stripe;
+SET SECRET stripe.api_key = 'sk_live_...';
+SHOW SECRETS stripe;               -- shows the path, and *** as the value
+DELETE SECRET stripe.api_key;
 ```
+
+Paths that start with `red.secret.` belong to RedDB, for example the keys of AI providers.
+`SHOW SECRETS` doesn't list them.
 
 | Key prefix              | Purpose                                              | Access in sealed mode |
 |:------------------------|:-----------------------------------------------------|:----------------------|
 | `red.secret.aes_key`    | 32-byte AES-256 key used by `Value::Secret` columns; auto-generated on first boot | unreadable |
-| `red.secret.<your.app>.*` | Application-defined secrets (Stripe keys, OAuth client secrets, third-party tokens) | unreadable |
+| `red.secret.ai.providers.*` | Keys of AI providers | unreadable |
+| your own path, such as `stripe.api_key` | Secrets of your application (Stripe keys, OAuth client secrets, third-party tokens) | unreadable |
 | `red.config` collection with bare content keys such as `ai.*` | Plaintext, non-sensitive configuration | always readable |
 
 ### Locking down secrets by path with policies
@@ -396,21 +385,22 @@ CREATE TABLE accounts (
   password   Password           -- argon2id hash, never decrypted
 );
 
-INSERT INTO accounts VALUES (1, 'a@b.com', 'sk_live_xxx', 'hunter2');
+INSERT INTO accounts (id, email, api_token, password)
+VALUES (1, 'a@b.com', SECRET('sk_live_xxx'), PASSWORD('hunter2'));
 
--- Sealed vault: column rendered as ***
+-- Both columns are always masked
 SELECT api_token, password FROM accounts;
 -- => ('***', '***')
 
--- Unsealed vault: api_token decrypts on the fly; password stays masked
-SELECT api_token, VERIFY_PASSWORD(password, 'hunter2') AS ok
+-- Check a password
+SELECT VERIFY_PASSWORD(password, 'hunter2') AS ok
 FROM accounts WHERE id = 1;
--- => ('sk_live_xxx', true)
+-- => true
 ```
 
 | Column type | At-rest representation       | SELECT (sealed) | SELECT (unsealed) |
 |:------------|:-----------------------------|:----------------|:------------------|
-| `Secret`    | AES-256-GCM(plaintext, vault key) | `***`           | plaintext         |
+| `Secret`    | AES-256-GCM(plaintext, vault key) | `***`           | `***`             |
 | `Password`  | Argon2id(plaintext) hash     | `***`           | `***` — use `VERIFY_PASSWORD()` to compare |
 
 ### Behaviour when the vault is sealed
@@ -504,7 +494,7 @@ history, and is unmounted on container stop.
 |:----------------------------------------------------------|:--------------------------------------------------|
 | Docker secret + tmpfs + `*_FILE` env var                  | Cert never hits disk in the container, never appears in `docker inspect`. |
 | K8s Secret + `secretKeyRef` env var                       | Cert injected by the kubelet at pod start; etcd-encrypted at rest if cluster is configured. |
-| K8s Secret + projected volume + `*_FILE`                  | Same as above, plus rotation via SIGHUP without a pod roll. |
+| K8s Secret + projected volume + `*_FILE`                  | Same as above, plus a new admin token without a pod roll. |
 | Cloud-provider secret manager + workload identity         | Cert never touches your manifests; the SDK fetches it at runtime over an authenticated channel. |
 | Vault Agent Injector (HashiCorp Vault)                    | Same as above; PKI rotation handled by Vault itself. |
 
@@ -611,7 +601,7 @@ spec:
         resources: { requests: { storage: 10Gi } }
 ```
 
-### Projected volume + `*_FILE` (preferred — supports SIGHUP rotation)
+### Projected volume + `*_FILE` (preferred)
 
 ```yaml
 spec:
@@ -640,8 +630,8 @@ spec:
 ```
 
 When the Secret is updated, the kubelet rewrites the projected files
-within ~60 seconds. A `SIGHUP` to the process picks up the new admin
-token without a pod restart. The certificate cannot rotate this way —
+within ~60 seconds. The server then uses the new admin token, without a
+pod restart. The certificate cannot rotate this way —
 it requires a full restart (see [section 12](#12-operational-hygiene)).
 
 ### Helm chart knobs
@@ -708,8 +698,7 @@ you get rotation in minutes without code changes.
 
 The pattern is consistent across providers: store the cert in the
 managed secret service, wire it into the workload through whatever
-mechanism the platform offers, and use `*_FILE` whenever possible to
-support SIGHUP rotation.
+mechanism the platform offers, and use `*_FILE` whenever possible.
 
 ### AWS Secrets Manager
 
@@ -741,7 +730,7 @@ support SIGHUP rotation.
       }
     ],
     "command": [
-      "server", "--path=/data/data.rdb", "--vault",
+      "server", "--path=/data/data.rdb", "--vault", "--require-auth",
       "--http-bind=0.0.0.0:5000"
     ]
   }]
@@ -762,7 +751,7 @@ build:
   build: []
   post-build: []
 run:
-  command: server --path /data/data.rdb --vault --http-bind 0.0.0.0:5000
+  command: server --path /data/data.rdb --vault --require-auth --http-bind 0.0.0.0:5000
   network:
     port: 5000
   env:
@@ -806,13 +795,13 @@ gcloud run deploy reddb \
   --service-account=reddb-runtime@PROJECT.iam.gserviceaccount.com \
   --update-secrets=REDDB_CERTIFICATE=reddb-certificate:latest \
   --command=server \
-  --args=--path=/data/data.rdb,--vault,--http-bind=0.0.0.0:5000
+  --args=--path=/data/data.rdb,--vault,--require-auth,--http-bind=0.0.0.0:5000
 ```
 
 The runtime service account needs `roles/secretmanager.secretAccessor`.
 Cloud Run mounts secrets as env vars by default; mount them as files
 with `--update-secrets=/etc/reddb/cert=reddb-certificate:latest` and
-set `REDDB_CERTIFICATE_FILE=/etc/reddb/cert` to enable SIGHUP rotation.
+set `REDDB_CERTIFICATE_FILE=/etc/reddb/cert`.
 
 #### GKE (Workload Identity + Secret Manager CSI driver)
 
@@ -926,8 +915,8 @@ spec:
 ```
 
 The Vault Agent sidecar renders the secret to `/vault/secrets/certificate`
-and re-renders on rotation, which combined with SIGHUP gives you fully
-automatic short-lived secrets.
+and writes it again on rotation. The server reads the certificate only at the
+start.
 
 #### Nomad
 
@@ -938,14 +927,13 @@ job "reddb" {
       driver = "docker"
       config {
         image = "ghcr.io/reddb-io/reddb:latest"
-        args  = ["server", "--path", "/data/data.rdb", "--vault",
+        args  = ["server", "--path", "/data/data.rdb", "--vault", "--require-auth",
                  "--http-bind", "0.0.0.0:5000"]
       }
       template {
         data        = "{{ with secret \"secret/data/reddb/certificate\" }}{{ .Data.data.value }}{{ end }}"
         destination = "secrets/certificate"
-        change_mode = "signal"
-        change_signal = "SIGHUP"
+        change_mode = "noop"
       }
       env {
         REDDB_CERTIFICATE_FILE = "${NOMAD_SECRETS_DIR}/certificate"
@@ -963,7 +951,7 @@ fly secrets set REDDB_CERTIFICATE=4b7d1e2c... -a my-reddb
 
 # fly.toml
 [env]
-  RED_HTTP_BIND_ADDR = "0.0.0.0:5000"
+  REDDB_HTTP_BIND_ADDR = "0.0.0.0:5000"
 
 [[mounts]]
   source = "reddb_data"
@@ -980,7 +968,7 @@ doppler secrets set REDDB_CERTIFICATE="4b7d1e2c..." \
   --project reddb --config prd
 
 # In your container's entrypoint:
-doppler run -- red server --path /data/data.rdb --vault \
+doppler run -- red server --path /data/data.rdb --vault --require-auth \
                           --http-bind 0.0.0.0:5000
 ```
 
@@ -1001,8 +989,8 @@ allows; do not drop below tier 4 in production.
 | Rank | Pattern                                                            | Leak vectors                          | Rotation cost |
 |:-----|:-------------------------------------------------------------------|:--------------------------------------|:--------------|
 | 1    | Cloud KMS / Secret Manager fetched at runtime via workload identity, no env var ever set | Cloud audit log + IAM only; cert never touches your manifests, CI, or container image | Minutes (rotate in cloud, app re-fetches) |
-| 2    | Docker / K8s secret on tmpfs read via `*_FILE`                     | Pod spec, kubelet, etcd (encrypt-at-rest)     | Minutes (Secret update + SIGHUP) |
-| 3    | Env var injected by orchestrator (`docker compose env_file`, K8s `secretKeyRef`) | `docker inspect`, kubelet logs, no SIGHUP rotation | Hours (pod restart) |
+| 2    | Docker / K8s secret on tmpfs read via `*_FILE`                     | Pod spec, kubelet, etcd (encrypt-at-rest)     | Minutes (Secret update + restart) |
+| 3    | Env var injected by orchestrator (`docker compose env_file`, K8s `secretKeyRef`) | `docker inspect`, kubelet logs | Hours (pod restart) |
 | 4    | Env var on operator shell (`docker run -e CERT=...`)               | `ps aux`, daemon log, shell history       | Hours (manual restart) |
 | 5    | ❌ Anything baked into the image (`ENV`, `ARG`, `COPY cert`)        | Image registry, image layer history, anyone with `docker pull` | Image rebuild + redeploy |
 
@@ -1030,35 +1018,42 @@ generated:
 
 ### Rotation procedure
 
-The certificate is a **bootstrap-time** secret. Rotating it is a
-re-bootstrap from a logical backup, not an in-place key rotation.
+A database keeps its certificate for life. To get a new one, create a new
+database and move the rows. Table definitions, indexes, tenancy, masks, policies,
+settings, users, API keys and secrets don't move with them. Neither do graph properties and
+connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](../operations/cli-logical-export.md#what-the-export-leaves-out).
+
+Use v1.62.24 or newer to export the rows. Exports from v1.61.0 to v1.62.23 can
+miss rows.
 
 ```bash
-# 1. Take a logical backup of the running primary
-curl -X POST http://primary:5000/admin/backup \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN"
+# 1. Stop the server and copy its whole data folder.
+#    See docs/legacy/operations/backup.md. Work on the copy.
 
-# 2. Bring up a fresh staging instance with a NEW certificate
-docker run --rm -v staging-data:/data ghcr.io/reddb-io/reddb:latest \
-  bootstrap --path /data/data.rdb \
-            --vault \
-            --username admin \
-            --password "$STAGING_ADMIN_PW" \
-            --print-certificate
-# capture the new cert
+# 2. Export the rows with the old certificate
+REDDB_CERTIFICATE_FILE=old-cert.txt \
+  red dump --path ./copy/data.rdb -o all.jsonl
 
-# 3. Restore the logical backup into staging
-curl -X POST http://staging:5000/admin/restore \
-  -H "Authorization: Bearer $STAGING_ADMIN_TOKEN" \
-  -d '{"snapshot_id":"<from step 1>"}'
+# 3. Keep only your own tables, for example customers and orders. The other
+#    lines are the old settings and the old vault.
+jq -c 'select(.collection == "customers" or .collection == "orders")' \
+  all.jsonl > rows.jsonl
 
-# 4. Verify staging works against your test workload
+# 4. Create the new database, and save its certificate
+red bootstrap --path ./new/data.rdb --vault --username admin \
+  --password-stdin --print-certificate < admin-password.txt > new-cert.txt
 
-# 5. Cut over: stop primary, swap volumes, point traffic at the
-#    new instance with the new cert in your secret manager.
+# 5. Start a server on it. Create the tables and indexes again, and then
+#    tenancy, masks and row policies. Then stop it.
 
-# 6. Decommission the old volume and rotate every API key minted
-#    under the old vault — they're invalid in the new vault anyway.
+# 6. Import the rows
+REDDB_CERTIFICATE_FILE=new-cert.txt \
+  red restore --path ./new/data.rdb -i rows.jsonl
+
+# 7. Start the new database, and set your changed settings again.
+#    Compare the row counts with the old one, and create the users, their rights,
+#    API keys and secrets again. Check with one ordinary user, and only then
+#    switch your applications over.
 ```
 
 | Cadence guidance | Driver                                      |
@@ -1114,31 +1109,16 @@ Cross-reference with your secret-manager access log. A
 fail, and the vault refuses to open. The auth state, SCRAM verifiers,
 API key hashes, and `red.secret.*` payloads are **gone**.
 
-You have one option: restore the **user data** from a logical backup
-(`/admin/backup` snapshots include user collections; they do not
-include vault state) into a freshly bootstrapped database. This loses:
+**Backups don't help here**, because they need the same certificate. Without it,
+neither the server nor `red dump` opens the database.
 
-- All user accounts (re-create them from your IdP).
-- All API keys (re-issue them).
-- All session tokens (users re-authenticate).
-- All `red.secret.*` values (re-set them from your secret manager).
-- All `Value::Secret` columns (re-encrypted with the new vault key —
-  the old ciphertexts in the backup are unrecoverable).
+If the server is still running, don't stop it. It can still read everything:
 
-Practical steps:
-
-```bash
-# 1. Bootstrap a new instance with a NEW cert
-docker run --rm -v reddb-new:/data ghcr.io/reddb-io/reddb:latest \
-  bootstrap --path /data/data.rdb --vault --print-certificate
-
-# 2. Restore user collections only (skip auth state)
-curl -X POST http://new:5000/admin/restore \
-  -d '{"snapshot_id":"...","skip_vault":true}' \
-  -H "Authorization: Bearer $NEW_ADMIN_TOKEN"
-
-# 3. Re-issue user accounts, API keys, secrets
-```
+1. Read your rows out with `SELECT`, table by table, and save them.
+2. Create a new database with a new certificate, and store the certificate in
+   two places.
+3. Create the tables, indexes, policies, users, API keys and secrets again, and
+   insert the rows.
 
 ### Leaked cert (still have control)
 
@@ -1148,11 +1128,11 @@ the moment you fully cut over.
 1. **Isolate.** Lock down network access to the affected database. If
    the cert is also the entry point to your prod cluster, rotate
    workload identities first.
-2. **Verify backups.** Ensure you have a recent logical backup. If you
-   don't, take one immediately — the leaked cert still works.
+2. **Make a backup.** Stop the server and
+   [copy its whole data folder](../operations/backup.md#make-a-backup).
 3. **Plan the cutover window.** This is the rotation procedure from
    [section 12](#rotation-procedure), executed under incident response.
-4. **Bootstrap fresh.** New cert, fresh vault, restored user data.
+4. **Create the new database.** New cert, new vault, and the rows you moved.
 5. **Decommission old volume.** Wipe the old disk; do not retain it
    for forensics unless legally required (the leaked cert can decrypt
    it forever).
@@ -1177,9 +1157,9 @@ next one to be issued.
 ## 14. Cross-references
 
 - [Encryption at Rest](./encryption.md) — pager-level encryption status, infrastructure-level recommendations (LUKS, KMS, bucket encryption).
-- [Transport TLS](./transport-tls.md) — in-flight encryption posture across HTTP / gRPC / RedWire: cert flags, mTLS, OAuth/JWT.
+- [Transport TLS](./transport-tls.md) — in-flight encryption posture across HTTP / gRPC / RedWire: cert flags and client certificates.
 - [Auth & Security Overview](./overview.md) — RBAC, RLS, multi-tenancy.
-- [Auth Methods, Tokens & Keys](./tokens.md) — API keys, session tokens, SCRAM, OAuth, HMAC, mTLS.
+- [Auth Methods, Tokens & Keys](./tokens.md) — API keys, session tokens, SCRAM.
 - [Multi-Tenancy](./multi-tenancy.md) — `SET TENANT`, `TENANT BY (col)`, auto-RLS.
 - [Secret Inventory & Operations](../operations/secrets.md) — every secret in the stack, rotation matrix, incident response.
 - [Docker Quickstart & Production](../getting-started/docker.md) — copy-pasteable Docker patterns.

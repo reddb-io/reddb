@@ -6,11 +6,8 @@ gives you the engine in-process, no server, no subprocess, no extra deps.
 
 ## Install
 
-```bash
-pip install reddb
-```
-
-(After the first PyPI release. For now: see "Building from source" below.)
+This package is not published yet. Install it from the source: see
+[Building from source](#building-from-source).
 
 ## Quickstart
 
@@ -413,10 +410,11 @@ The high-level API raises `ValueError` with a message of the form
 You need a Rust toolchain and [maturin](https://www.maturin.rs).
 
 ```bash
+git clone --depth 1 https://github.com/reddb-io/reddb.git
+cd reddb/drivers/python
 python3 -m venv .venv
 source .venv/bin/activate
 pip install maturin
-cd drivers/python
 maturin develop --release
 python -c "import reddb; print(reddb.connect('memory://').version())"
 ```

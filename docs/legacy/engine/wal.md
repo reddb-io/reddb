@@ -41,12 +41,15 @@ This ensures no committed writes are lost, even after a crash.
 
 Checkpoints flush WAL entries to the main database file. They happen:
 
-- Automatically when the WAL reaches a size threshold
+- Automatically when a large table has many changes, or when memory runs short. With
+  automatic backups, also at a fixed interval, every hour by default. Outside a cluster,
+  the size of the WAL alone doesn't start one
 - On graceful shutdown
 - On demand via the API
 
 ```bash
 # Force a checkpoint
+# On a server with --auth, add -H "Authorization: Bearer $TOKEN"
 curl -X POST http://127.0.0.1:5000/checkpoint
 
 # Via gRPC

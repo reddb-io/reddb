@@ -232,6 +232,13 @@ impl RedDBRuntime {
         self.append_runtime_index_descriptor(&index)?;
         let store = self.inner.db.snapshot().store();
         if store.config().resident_memory_bytes_max.is_some() {
+            #[cfg(test)]
+            {
+                let hook = self.index_store_ref().before_build.lock().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             match index.method {
                 super::index_store::IndexMethodKind::BTree if !index.columns.is_empty() => {
                     self.prepare_paged_btree(&index, self.index_store_ref())?;

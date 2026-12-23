@@ -92,7 +92,7 @@ pub(super) fn update_patch_path_for_entity(entity: &UnifiedEntity, column: &str)
 }
 
 /// Rewrite `DELETE FROM <table> [WHERE …] [RETURNING …]` as
-/// `SELECT * FROM <table> [WHERE …]` so the delete executor can
+/// `SELECT <columns> FROM <table> [WHERE …]` so the delete executor can
 /// capture the pre-image before actually removing the rows. Returns
 /// `None` when the input does not start with `DELETE`.
 ///
@@ -100,7 +100,7 @@ pub(super) fn update_patch_path_for_entity(entity: &UnifiedEntity, column: &str)
 /// the table name and the RETURNING clause, so WHERE / ORDER BY /
 /// LIMIT survive untouched. The RETURNING tail — if present — is
 /// truncated at the first top-level `RETURNING` token.
-pub(super) fn delete_to_select_sql(sql: &str) -> Option<String> {
+pub(super) fn delete_to_select_sql(sql: &str, columns: &str) -> Option<String> {
     let trimmed = sql.trim_start();
     let lowered = trimmed.to_ascii_lowercase();
     if !lowered.starts_with("delete ") && !lowered.starts_with("delete\t") {
@@ -119,7 +119,7 @@ pub(super) fn delete_to_select_sql(sql: &str) -> Option<String> {
     if let Some(pos) = find_top_level_keyword(after_from_lc, "returning") {
         body.truncate(pos);
     }
-    Some(format!("SELECT * FROM {}", body.trim_end()))
+    Some(format!("SELECT {columns} FROM {}", body.trim_end()))
 }
 
 /// Find the byte offset of a whitespace-bounded keyword in a

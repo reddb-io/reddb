@@ -17,11 +17,11 @@ kubectl create secret generic reddb-vault \
   --from-literal=vault-passphrase="$(openssl rand -base64 32)"
 
 # 1. Standalone single-writer (dev/edge)
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set auth.vaultPassphrase.existingSecret=reddb-vault
 
 # 2. Serverless writer with bounded memory, remote backend, and lease
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set mode=serverless \
   --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set storage.memoryBudget=256MiB \
@@ -33,7 +33,7 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
 
 # 3. Primary + configurable N read replicas (1P+NR).
 #    Then follow "Replica credentials": replica pods wait for them.
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set mode=primary-replica \
   --set auth.vaultPassphrase.existingSecret=reddb-vault \
   --set replica.replicaCount=3 \
@@ -41,7 +41,7 @@ helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
 
 # 4. 3N+ RF=3 HA cluster (required anti-affinity, PDB, NetworkPolicy, supervisor secret).
 #    Clusters do not support auth yet: anyone who can reach the client Service has full access.
-helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3 \
+helm install reddb oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4 \
   --set mode=cluster \
   --set auth.enabled=false \
   --set cluster.replicaCount=3 \
@@ -54,7 +54,7 @@ The chart generates the admin password. With the release name `reddb`, read it w
 kubectl get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d
 ```
 
-*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.3` with `./charts/reddb` when installing from a local checkout.)*
+*(Replace `oci://ghcr.io/reddb-io/charts/reddb --version 0.4.4` with `./charts/reddb` when installing from a local checkout.)*
 
 ## Replica credentials
 
@@ -105,6 +105,15 @@ key to the Secret. Use `replication.credentials.existingSecret` for another Secr
 | `serverless` | 1 writer StatefulSet + bounded memory + fast drain/shutdown + remote backend | `serverless` | — | — | Optional |
 | `primary-replica` | 1 primary StatefulSet + `N` replica StatefulSet (`replica.replicaCount`) | `primary-replica-production-ha` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
 | `cluster` | `3N+` symmetric StatefulSet (`RF=3`) with stable pod DNS & private headless gRPC | `cluster` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
+
+**Automatic failover:** in `cluster` mode the chart sets `REDDB_SUPERVISOR_PEERS`.
+For a primary with replicas, that variable
+[can lose confirmed rows](../../docs/legacy/reference/limitations.md#known-issues) in
+a failover. We tested `cluster` mode only briefly: one run on v1.62.23 and one on a
+test build of v1.62.24, each with one member cut off and later restarted. No confirmed
+row was lost. We ran the servers directly, not on Kubernetes. We didn't test a member
+that starts while it is cut off, or several failures at once. The chart doesn't set the
+variable in `primary-replica` mode, so don't add it there.
 
 ## Stateless cluster router
 

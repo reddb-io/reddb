@@ -6,6 +6,12 @@ mod e2e_issue_547_cross_transport_envelope;
 #[path = "grouped/http_grpc_auth/grpc_batch_insert.rs"]
 mod grpc_batch_insert;
 
+#[path = "grouped/http_grpc_auth/grpc_bulk_insert_permissions.rs"]
+mod grpc_bulk_insert_permissions;
+
+#[path = "grouped/http_grpc_auth/grpc_kv_watch_rights.rs"]
+mod grpc_kv_watch_rights;
+
 #[path = "grouped/http_grpc_auth/grpc_oauth_smoke.rs"]
 mod grpc_oauth_smoke;
 

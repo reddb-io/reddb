@@ -56,6 +56,9 @@ pub mod operational_bootstrap;
 pub mod pager_zone_migration;
 pub mod physical;
 pub(crate) mod presentation;
+// Tests of the engine compare what a client gets.
+#[cfg(test)]
+pub(crate) use presentation::entity_json::entity_json;
 pub(crate) mod query_payload_render;
 #[cfg(not(target_family = "wasm"))]
 pub mod regress;

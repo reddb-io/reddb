@@ -27,6 +27,7 @@
   --reddb-theme-ink-subtle-light: var(--reddb-color-neutral-500);
   --reddb-theme-measure: var(--reddb-container-prose);
   --reddb-theme-muted-dark: color-mix(in srgb, var(--reddb-color-graphite-50) 8%, transparent);
+  --reddb-theme-name: application;
   --reddb-theme-navigation-surface-dark: var(--reddb-color-graphite-950);
   --reddb-theme-navigation-surface-light: color-mix(in srgb, var(--reddb-color-ink) 3%, var(--reddb-color-neutral-0));
   --reddb-theme-surface-dark: var(--reddb-color-graphite-900);

@@ -7,7 +7,7 @@
 <h2 id="lifetime">Choose a lifetime</h2>
 <p>Set the optional expiry to the longest time the caller can tolerate a stale response. On a miss, query the source again and replace the cached bytes.</p>
 <aside data-note="info" title="Reuse a response for 30 seconds"><p>Request the same quote twice in the <a href="{{page:flight-fares}}">fare lab</a>. The second request can read the cached response while the full history stays in the time series.</p></aside>
-<pre><code>// JavaScript, using the lab’s open browser database
+<pre><code class="language-javascript">// JavaScript, using the lab’s open browser database
 const cache = db.cache('flight-fares')
 await cache.put('LIS-FCO', JSON.stringify({ fare_cents: 16000 }), { ttl_ms: 30000 })
 const bytes = await cache.get('LIS-FCO')</code></pre>

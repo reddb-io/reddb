@@ -1,14 +1,30 @@
 use super::graph_tvf::is_graph_tvf_name;
 use super::*;
 
+/// Stands for the universal source while collecting. No collection can have
+/// this name, and it never leaves this module.
+const UNIVERSAL_SOURCE_MARK: &str = "\0universal";
+
+/// Stands for every collection in a result cache scope, for statements that do
+/// not name all they read, such as `MATCH`. No collection can have this name.
+pub(super) const ANY_COLLECTION: &str = "\0any";
+
 fn cache_scope_insert(scopes: &mut HashSet<String>, name: &str) {
-    if name.is_empty() || name.starts_with("__subq_") || is_universal_query_source(name) {
+    if name.is_empty() || name.starts_with("__subq_") {
+        return;
+    }
+    if is_universal_query_source(name) {
+        scopes.insert(UNIVERSAL_SOURCE_MARK.to_string());
         return;
     }
     scopes.insert(name.to_string());
 }
 
 fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery) {
+    // The rows come with graph neighbors and cross-references.
+    if query.expand.is_some() {
+        scopes.insert(ANY_COLLECTION.to_string());
+    }
     match query.source.as_ref() {
         Some(reddb_rql::ast::TableSource::Name(name)) => cache_scope_insert(scopes, name),
         Some(reddb_rql::ast::TableSource::Subquery(subquery)) => {
@@ -19,12 +35,12 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
             collect_query_expr_result_cache_scopes(scopes, right);
         }
         // Graph-collection TVFs (e.g. `louvain(g)`) read the graph store
-        // read-only. The result is now cached (issue #802) and scoped to the
-        // graph collection named in the first argument, so any mutation on
-        // that collection (`INSERT INTO g NODE/EDGE …`) invalidates the
-        // entry via `invalidate_result_cache_for_table`. Non-graph or
-        // zero-arg functions contribute no scope.
+        // read-only. The result is cached (issue #802), and any write
+        // invalidates it: the active graph spans every collection, not only
+        // the one named in the first argument, and what other functions read
+        // is not known here.
         Some(reddb_rql::ast::TableSource::Function { name, args, .. }) => {
+            scopes.insert(ANY_COLLECTION.to_string());
             if is_graph_tvf_name(name) || name.eq_ignore_ascii_case("directed_path_edges") {
                 if let Some(graph) = args.first() {
                     cache_scope_insert(scopes, graph);
@@ -46,6 +62,8 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         Some(
             reddb_rql::ast::TableSource::Values { .. } | reddb_rql::ast::TableSource::Unnest { .. },
         ) => {}
+        // `SELECT 1` parses to the universal source but reads nothing.
+        None if super::query_exec::table_query_is_storage_free(query) => {}
         None => cache_scope_insert(scopes, &query.table),
     }
 }
@@ -96,6 +114,7 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
             collect_query_expr_result_cache_scopes(scopes, &query.right);
         }
         QueryExpr::Path(query) => {
+            scopes.insert(ANY_COLLECTION.to_string());
             collect_path_selector_scopes(scopes, &query.from);
             collect_path_selector_scopes(scopes, &query.to);
         }
@@ -185,8 +204,12 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
             }
             SearchCommand::Text { collection, .. }
             | SearchCommand::Multimodal { collection, .. }
-            | SearchCommand::Index { collection, .. }
-            | SearchCommand::Context { collection, .. } => {
+            | SearchCommand::Index { collection, .. } => {
+                cache_scope_insert(scopes, collection.as_deref().unwrap_or(ANY_COLLECTION));
+            }
+            // Follows references out of the collection it names.
+            SearchCommand::Context { collection, .. } => {
+                scopes.insert(ANY_COLLECTION.to_string());
                 if let Some(collection) = collection.as_deref() {
                     cache_scope_insert(scopes, collection);
                 }
@@ -219,9 +242,10 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
         QueryExpr::CreateServer(_) | QueryExpr::DropServer(_) => {}
         QueryExpr::CreateForeignTable(cmd) => cache_scope_insert(scopes, &cmd.name),
         QueryExpr::DropForeignTable(cmd) => cache_scope_insert(scopes, &cmd.name),
-        QueryExpr::Graph(_)
-        | QueryExpr::GraphCommand(_)
-        | QueryExpr::ProbabilisticCommand(_)
+        QueryExpr::Graph(_) | QueryExpr::GraphCommand(_) => {
+            scopes.insert(ANY_COLLECTION.to_string());
+        }
+        QueryExpr::ProbabilisticCommand(_)
         | QueryExpr::SetConfig { .. }
         | QueryExpr::ShowConfig { .. }
         | QueryExpr::SetSecret { .. }
@@ -301,13 +325,43 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
 /// tables a query pulls from. Does not descend into projections/filters;
 /// only the `FROM` side.
 pub(crate) fn collect_table_refs(expr: &QueryExpr) -> Vec<String> {
-    let mut scopes: HashSet<String> = HashSet::new();
+    let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
+    scopes.remove(UNIVERSAL_SOURCE_MARK);
+    scopes.remove(ANY_COLLECTION);
     scopes.into_iter().collect()
 }
 
+/// Whether the statement reads the universal source (`FROM any`), directly,
+/// in a join or in a subquery.
+pub(super) fn reads_universal_source(expr: &QueryExpr) -> bool {
+    let mut scopes = HashSet::new();
+    collect_query_expr_result_cache_scopes(&mut scopes, expr);
+    if scopes.contains(UNIVERSAL_SOURCE_MARK) {
+        return true;
+    }
+    // Predicates and projections are not cache scopes.
+    let mut nested = Vec::new();
+    super::authz::privilege::collect_nested_reads(expr, &mut nested);
+    nested.iter().any(|table| is_universal_query_source(table))
+}
+
+/// Every collection whose writes can change the statement's result.
 pub(super) fn query_expr_result_cache_scopes(expr: &QueryExpr) -> HashSet<String> {
     let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
+    // Subqueries in WHERE, HAVING, GROUP BY and ORDER BY.
+    let mut nested = Vec::new();
+    super::authz::privilege::collect_nested_reads(expr, &mut nested);
+    for table in &nested {
+        cache_scope_insert(&mut scopes, table);
+    }
+    // What a statement without a scope reads is not known here, unless it is
+    // one such as `SELECT 1`.
+    let reads_nothing = matches!(expr, QueryExpr::Table(query)
+        if super::query_exec::table_query_is_storage_free(query));
+    if scopes.remove(UNIVERSAL_SOURCE_MARK) || (scopes.is_empty() && !reads_nothing) {
+        scopes.insert(ANY_COLLECTION.to_string());
+    }
     scopes
 }

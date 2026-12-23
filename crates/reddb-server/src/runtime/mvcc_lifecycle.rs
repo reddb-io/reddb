@@ -1213,6 +1213,14 @@ impl RedDBRuntime {
         };
 
         for (queue, dedup_key, metadata_id) in pending {
+            // With row policies, tenants don't share keys, see
+            // `find_queue_duplicate`.
+            let tenant = |row: &crate::storage::unified::entity::RowData| {
+                crate::runtime::impl_queue::row_text(row, "tenant")
+            };
+            let own_tenant = manager
+                .get(metadata_id)
+                .and_then(|entity| entity.data.as_row().and_then(tenant));
             for candidate in manager.query_all(|entity| {
                 entity.data.as_row().is_some_and(|row| {
                     crate::runtime::impl_queue::row_text(row, "kind").as_deref()
@@ -1221,6 +1229,7 @@ impl RedDBRuntime {
                             == Some(&queue)
                         && crate::runtime::impl_queue::row_text(row, "dedup_key").as_deref()
                             == Some(&dedup_key)
+                        && tenant(row) == own_tenant
                 })
             }) {
                 if candidate.id == metadata_id
@@ -1656,9 +1665,7 @@ impl RedDBRuntime {
     /// `true` when the given connection id has an open `BEGIN`. Issue
     /// #760 — `OpenStream` consults this to refuse output streams that
     /// would otherwise collide with an interactive transaction (see
-    /// ADR 0029 "Transaction interaction"). HTTP requests pre-dating the
-    /// connection-id plumbing run with id `0`, which never carries a
-    /// transaction context, so this returns `false` on those paths.
+    /// ADR 0029 "Transaction interaction").
     pub fn connection_in_transaction(&self, conn_id: u64) -> bool {
         self.inner.transaction_state.in_transaction(conn_id)
     }

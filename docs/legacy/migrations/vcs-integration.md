@@ -3,7 +3,7 @@
 Every applied migration creates a VCS commit. This is not a log entry or
 an audit row — it is a full commit in RedDB's version-control layer,
 carrying the same semantics as any other VCS commit: it is immutable,
-content-addressed, and can be reverted, diffed against, or used as a
+content-addressed, and can be compared or used as a
 time-travel target.
 
 See [Git for Data — Overview](/vcs/overview.md) for background on RedDB's
@@ -54,49 +54,16 @@ ORDER BY applied_at;
 
 ---
 
-## Rollback via VCS revert
+## Undo a migration
 
-`ROLLBACK MIGRATION <name>` calls `vcs_revert` on the commit stored in
-`vcs_commit_hash`. This restores the exact data state that existed at the
-snapshot immediately before that commit.
+Write a new migration that reverses the change.
+[`ROLLBACK MIGRATION`](./commands.md#rollback-migration) is always refused.
 
-There is no compensating SQL. There is no "down migration" file to maintain.
-The VCS layer handles it entirely.
-
-```sql
-ROLLBACK MIGRATION backfill_verified_at;
-```
-
-What happens:
-
-1. The engine reads `vcs_commit_hash` from `red_migrations`.
-2. `vcs_revert` is called, which creates a revert commit that undoes the
-   original commit's changes.
-3. `status` is reset to `'pending'`, `applied_at` and `vcs_commit_hash` are
-   cleared.
-
-If `vcs_commit_hash` is missing or `vcs_revert` fails, rollback returns an
-error and leaves the migration status as `applied`.
-
-The revert commit is itself recorded in the VCS log, so you have full
-history: the original apply commit, then the revert commit.
-
-### Viewing the revert in VCS history
-
-```sql
-SELECT hash, message, committed_at
-FROM red_vcs_commits
-ORDER BY committed_at DESC
-LIMIT 6;
-```
-
-```
- hash         | message                                      | committed_at
---------------+----------------------------------------------+---------------------
- e5c2881f...  | revert: migration: apply backfill_verified_at | 2026-05-01 10:03:00
- b72e4401...  | migration: apply backfill_verified_at         | 2026-05-01 10:01:03
- a3f91c2d...  | migration: apply add_verified_at              | 2026-05-01 10:01:03
-```
+> [!WARNING]
+> Don't revert the commit of a migration by hand. It also holds every other
+> change to versioned tables since the commit before it, so `REVERT` and `RESET`
+> also remove rows that others wrote in that time. Compare each table with
+> versions first, [as shown below](#inspecting-migration-history-via-vcs-log).
 
 ---
 
@@ -227,18 +194,15 @@ commit c90d5512... migration: apply add_verified_at
 commit d481aa73... migration: apply backfill_verified_at
 ```
 
-You can also diff between two migration states:
+You can also compare a table between two commits. Stop the server first, because the
+command opens the file itself:
 
 ```bash
-red vcs diff a3f91c2d b72e4401
+red vcs impact a3f91c2d b72e4401 \
+  "SELECT id, verified_at FROM users ORDER BY id" --path data.rdb
 ```
 
-```
-collection: users
-  row 1: verified_at null → 2026-04-01 09:00:00
-  row 2: verified_at null → 2026-04-01 09:00:01
-  row 3: verified_at null → 2026-04-01 09:00:02
-```
+It prints the rows that differ: `-` for the first commit, `+` for the second one.
 
 ---
 
@@ -262,22 +226,3 @@ returns:
 ERROR: AS OF requires a versioned collection — 'users' has not opted in.
 Call ALTER TABLE users SET VERSIONED = true first.
 ```
-
----
-
-## VCS integration and `NO ROLLBACK`
-
-When a migration is marked `NO ROLLBACK`, the VCS commit is still created
-normally. The commit exists in history and is accessible for time-travel
-queries. The engine only blocks the `vcs_revert` call that `ROLLBACK MIGRATION`
-would trigger.
-
-This means you can always query:
-
-```sql
-SELECT count(*) FROM users
-AS OF COMMIT '<hash-of-purge-migration>';
-```
-
-to see the state immediately after the migration ran — even if you cannot
-roll it back.

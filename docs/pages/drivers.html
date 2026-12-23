@@ -2,12 +2,12 @@
 <p data-lead>A driver is the library your application calls to open a database, submit a query and read the result. Choose the language first, then decide whether the engine lives inside your application or behind a network address.</p>
 <h2 id="packages">Choose a package</h2>
 <p>For JavaScript and TypeScript, use <code>@reddb-io/browser</code> for WebAssembly in a browser worker, <code>@reddb-io/sdk</code> for a local database, or <code>@reddb-io/client</code> for a remote server. The local SDK uses the native Node addon when available and can fall back to a local binary over standard input/output. Bun also has a <a href="https://github.com/reddb-io/reddb/tree/main/drivers/bun">native TCP client</a>.</p>
-<p>In Python, <code>reddb</code> includes the native binding, while <a href="https://github.com/reddb-io/reddb/tree/main/drivers/python-asyncio"><code>reddb-asyncio</code></a> is a separate asynchronous remote client. Rust uses <code>reddb-io-client</code> with Cargo features for the chosen transport. Go, .NET (including C# and F#), Java, Kotlin, PHP, Dart/Flutter, C++ and Zig also have driver implementations. Native integrations that need a C interface can use the <a href="https://github.com/reddb-io/reddb/blob/main/crates/reddb-ffi/include/reddb.h">shared C ABI</a>.</p>
+<p>In Python, <code>reddb</code> includes the native binding, while <a href="https://github.com/reddb-io/reddb/tree/main/drivers/python-asyncio"><code>reddb-asyncio</code></a> is a separate asynchronous remote client. Rust uses <code>reddb-io-client</code> with Cargo features for the chosen transport. Go, .NET (including C# and F#), Java, Kotlin, PHP, Dart/Flutter, C++ and Zig also have driver implementations. The Rust crate and the JavaScript packages are published; the drivers for the other languages are not published yet, so <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/clients/drivers.md">install them from source</a>. Native integrations that need a C interface can use the <a href="https://github.com/reddb-io/reddb/blob/main/crates/reddb-ffi/include/reddb.h">shared C ABI</a>.</p>
 <p>A protocol is the language spoken over a connection. A <code>red://</code> URI selects RedWire in a driver that implements it. An <code>https://</code> endpoint uses HTTP over TLS. To use an existing PostgreSQL client, configure the server’s PostgreSQL listener and follow the <a href="{{page:postgresql}}">psql and pgx examples</a>.</p>
 <p><a href="{{page:rest-lab}}">Try the local REST API</a> with fetch and an editable table in the browser.</p>
 <h2 id="browser-version">Run a query in the browser</h2>
 <p>Install <code>@reddb-io/browser</code> with npm. Open an in-memory database, query a literal airport code and close the database when the query finishes.</p>
-<pre><code>import { openEmbedded } from '@reddb-io/browser'
+<pre><code class="language-javascript">import { openEmbedded } from '@reddb-io/browser'
 
 const db = await openEmbedded()
 try {
@@ -22,7 +22,7 @@ try {
 <p>For each <strong data-emphasis="underline">partial or missing</strong> entry, the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/conformance/deployment-mode-matrix.json">deployment conformance matrix</a> names the tested behavior and the remaining gap. Browser Wasm and the remote-only packages above have separate contracts.</p>
 <h2 id="toon">Request TOON or TOONL from HTTP and MCP</h2>
 <p>Keep the JSON request body and choose a tabular response on <code>POST /query</code> or <code>POST /v1/query</code>. Try this against the <a href="{{page:deploy-server}}#primary">local primary</a> after inserting the airport row.</p>
-<pre><code>curl -i http://127.0.0.1:5000/v1/query \
+<pre><code class="language-bash">curl -i http://127.0.0.1:5000/v1/query \
   -H 'Content-Type: application/json' -H 'Accept: text/toon' \
   -d '{"query":"SELECT code FROM airports ORDER BY code"}'</code></pre>
 <p>For a single row, expect a counted header and one value. With <code>Accept: application/toonl</code> the header becomes <code>[]{code}:</code> and omits the count. The encoder writes rows directly from columnar results.</p>
@@ -31,5 +31,5 @@ try {
 <p>JSON remains the default. Clients can also select <code>X-RedDB-Format: toon</code> or <code>?format=toonl</code>. When caching negotiated responses, respect <code>Vary: Accept</code>.</p>
 <h3 id="mcp">Choose a format per tool call</h3>
 <p>Pass these parameters to MCP <code>tools/call</code>. The result carries formatted text inside the JSON-RPC envelope.</p>
-<pre><code>{"name":"reddb_query","arguments":{"sql":"SELECT code FROM airports","format":"toonl"}}</code></pre>
+<pre><code class="language-json">{"name":"reddb_query","arguments":{"sql":"SELECT code FROM airports","format":"toonl"}}</code></pre>
 <p>Set <code>capabilities.experimental.toon</code> to <code>"toon"</code> or <code>"toonl"</code> during initialization for a session default. HTTP clients can negotiate on <code>/mcp</code> and <code>/v1/mcp</code>. A per-call <code>format</code> of <code>json</code>, <code>toon</code> or <code>toonl</code> overrides the session choice.</p>
