@@ -45,11 +45,19 @@ impl RedDBRuntime {
         let tenant_column = self.tenant_column(table).filter(|_| protections);
         let durability = setting("durability.collection")?;
 
-        // Documents and key-value collections get their columns with ALTER TABLE.
-        let is_table = !matches!(
-            contract.declared_model,
-            CollectionModel::Document | CollectionModel::KV
-        );
+        let hypertable = self
+            .db()
+            .hypertables()
+            .get(table)
+            .filter(|_| contract.declared_model == CollectionModel::TABLE);
+
+        // Documents, key-value collections and hypertables get their columns
+        // with ALTER TABLE.
+        let is_table = hypertable.is_none()
+            && !matches!(
+                contract.declared_model,
+                CollectionModel::Document | CollectionModel::KV
+            );
         let declared = is_table && !contract.declared_columns.is_empty();
         let mut definition = TableDefinition::default();
         let statements = &mut definition.statements;
@@ -77,10 +85,14 @@ impl RedDBRuntime {
             match contract.declared_model {
                 CollectionModel::Document => statements.push(format!("CREATE DOCUMENT {name}")),
                 CollectionModel::KV => statements.push(format!("CREATE KV {name}")),
-                _ if contract.schema_mode == SchemaMode::Strict => {
-                    statements.push(format!("ALTER TABLE {name} SET STRICT = true"));
+                _ => {
+                    if let Some(spec) = &hypertable {
+                        statements.push(create_hypertable(&name, spec, contract));
+                    }
+                    if contract.schema_mode == SchemaMode::Strict {
+                        statements.push(format!("ALTER TABLE {name} SET STRICT = true"));
+                    }
                 }
-                _ => {}
             }
             if !is_table {
                 statements.extend(
@@ -89,8 +101,12 @@ impl RedDBRuntime {
                         .map(|column| format!("ALTER TABLE {name} ADD COLUMN {column}")),
                 );
             }
-            if contract.append_only {
-                statements.push(format!("ALTER TABLE {name} SET APPEND_ONLY = true"));
+            // A hypertable is append-only from the start.
+            if contract.append_only != hypertable.is_some() {
+                statements.push(format!(
+                    "ALTER TABLE {name} SET APPEND_ONLY = {}",
+                    contract.append_only
+                ));
             }
             if let Some(column) = &tenant_column {
                 let path: Vec<_> = column.split('.').map(render_identifier).collect();
@@ -130,7 +146,7 @@ impl RedDBRuntime {
 
         let left_out = &mut definition.left_out;
         if !declared
-            && (contract.default_ttl_ms.is_some()
+            && ((contract.default_ttl_ms.is_some() && hypertable.is_none())
                 || contract.context_index_enabled
                 || contract.description.is_some())
         {
@@ -206,6 +222,32 @@ impl TableDefinition {
         script.push(';');
         script
     }
+}
+
+/// `TTL` is the lifetime of a block of rows, `RETENTION` that of one row.
+fn create_hypertable(
+    name: &str,
+    spec: &crate::storage::timeseries::HypertableSpec,
+    contract: &CollectionContract,
+) -> String {
+    // No unit of a duration is shorter than a millisecond.
+    let ms = |ns: u64| ns / 1_000_000;
+    let mut create = format!(
+        "CREATE HYPERTABLE {name} TIME_COLUMN {} CHUNK_INTERVAL '{}ms'",
+        render_identifier(&spec.time_column),
+        ms(spec.chunk_interval_ns)
+    );
+    if contract.analytical_storage.is_none() {
+        create.push_str(" NO COLUMNAR");
+    }
+    if let Some(ttl_ns) = spec.default_ttl_ns {
+        create.push_str(&format!(" TTL '{}ms'", ms(ttl_ns)));
+    }
+    // 0 would let every restored row expire at once.
+    if let Some(retention_ms) = contract.default_ttl_ms.filter(|ms| *ms > 0) {
+        create.push_str(&format!(" RETENTION {retention_ms} ms"));
+    }
+    create
 }
 
 /// A string literal. The lexer reads a backslash as an escape.
