@@ -979,7 +979,7 @@ fn visit_index_candidates(
     let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
     let mut cancelled = Ok(());
     let next = |position: usize, entity: &UnifiedEntity| {
-        if position % 1024 == 0 && cancel.is_active() {
+        if position.is_multiple_of(1024) && cancel.is_active() {
             cancelled = cancel.check();
             if cancelled.is_err() {
                 return false;
