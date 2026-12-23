@@ -1432,12 +1432,13 @@ fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
         .unwrap_or_else(|| panic!("graph node '{label}' not found in collection '{collection}'"))
 }
 
+/// Without deleted rows and old values: background cleanup may remove those at any time.
 fn collection_entities(rt: &RedDBRuntime, collection: &str) -> Vec<reddb::storage::UnifiedEntity> {
     rt.db()
         .store()
         .get_collection(collection)
         .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
-        .query_all(|_| true)
+        .query_all(|entity| entity.xmax == 0)
 }
 
 fn row_fields(entity: &reddb::storage::UnifiedEntity) -> BTreeMap<String, Value> {
