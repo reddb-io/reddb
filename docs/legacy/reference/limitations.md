@@ -500,6 +500,37 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   To repair a slow table, stop the updates and call `POST /checkpoint` once a second until
   the two numbers match. The file itself doesn't get smaller. A restart doesn't help.
+
+  On a primary, `POST /checkpoint` doesn't remove old versions. See the next entry.
+- **On a primary, old versions of updated rows are never removed** (measured in v1.62.23;
+  a fix is planned). The same is true for its replicas. This affects tables of any size,
+  also when no replica is connected. Every `UPDATE` leaves one stored row behind, so the
+  database folder, the memory use and the time to read a whole table keep growing. In our
+  test, 900,000 updates in 30 minutes turned 100,000 stored rows into 1,000,000. Memory
+  grew from 200 to 788 MB.
+
+  `POST /checkpoint` doesn't remove the old versions while the server runs as a primary. To
+  remove them, plan a short stop in which the server runs once without replication.
+
+  **Nothing may write while replication is off (steps 2 and 3).** Existing replicas never
+  get such a write, and there is no error or warning. If it happened, build the replicas
+  again in empty folders.
+
+  1. Stop all writes, and wait until the replicas have the same rows as the primary.
+  2. Stop the primary. Start it on the same folder with the same options, but without
+     `--role primary`.
+  3. Call `POST /checkpoint` about once a second, until `entities` in `SHOW COLLECTIONS` is
+     the same as `SELECT COUNT(*)` for each of your tables.
+  4. Stop the server, and start it as a primary again. The replicas continue where they
+     were. You don't have to build them again.
+
+  This cleans up the primary only. The replicas keep their own old versions.
+- **The write-ahead log can grow past 1 GB** (measured in v1.62.23). Outside a cluster, the
+  size of the log alone doesn't start a checkpoint. In our test with 20,000 rows and 500
+  updates a second, `data.rdb-uwal` grew to 1 GB in 30 minutes. `POST /checkpoint` makes it
+  small again: in one measurement on a single server, one call took it from 227 MB to under
+  1 MB. It also works on a primary. There, a second log, `data.rdb.logical.wal`, stays as
+  large as it was.
 - **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
   the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
   error, and `ON CONFLICT` then stores a second row or document. This affects document
