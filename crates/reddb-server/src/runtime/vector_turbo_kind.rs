@@ -202,16 +202,14 @@ impl TurboCollectionState {
     }
 
     /// Lazily populate the in-memory index from any vector entities
-    /// already persisted in the collection, then drain any WAL-replayed
-    /// `VectorInsert` records captured at store-open time (issue #694).
+    /// already persisted in the collection.
     ///
-    /// Boot-time recovery: the WAL `VectorInsert` records are the
-    /// authoritative source for vectors that may not have made it into
-    /// the entity manager's persisted state (e.g. a crash between WAL
-    /// fsync and the next paged flush). Replaying them in WAL order
-    /// under a fixed codec seed reconstructs the in-memory
-    /// `TurboQuantIndex` deterministically — including the
-    /// partial-block tail introduced by ADR 0024.
+    /// Boot-time recovery: the stored entities are the authoritative
+    /// source; the WAL holds each of them with its vector. Versions up to
+    /// v1.62.24 also wrote a `VectorInsert` record for each vector, so a
+    /// log of theirs can still hold some. They are not used: they were
+    /// written before the `COMMIT`, and the id of a vector that was never
+    /// committed can belong to another vector now.
     ///
     /// Non-vector traffic does not block on this rebuild: the runtime
     /// only takes this path on the first turbo INSERT/SEARCH after
@@ -255,7 +253,7 @@ impl TurboCollectionState {
                             collection,
                             path = %path.display(),
                             error = %err,
-                            "vector.turbo snapshot unusable; falling back to extent/WAL rebuild",
+                            "vector.turbo snapshot unusable; falling back to a rebuild from the stored vectors",
                         );
                     }
                 }
@@ -263,7 +261,7 @@ impl TurboCollectionState {
         }
 
         // A snapshot can lag a successfully checkpointed entity. Complete the
-        // projection from the durable base before discarding its WAL records.
+        // projection from the durable base.
         if let Some(manager) = store.get_collection(collection) {
             manager.try_for_each_entity(usize::MAX, |entity| {
                 if let EntityData::Vector(data) = &entity.data {
@@ -274,19 +272,8 @@ impl TurboCollectionState {
                 true
             })?;
         }
-        // Drain WAL-replayed VectorInsert records (#694). Apply in WAL
-        // order so the resulting block/lane placement matches the
-        // pre-restart state byte-for-byte. Duplicate ids (same vector
-        // also present in the entity manager) overwrite via
-        // `TurboQuantIndex::insert`'s id-replace branch, which is safe
-        // and idempotent because the codec seed is constant.
-        if let Some(records) = store.take_replayed_turbo_inserts(collection) {
-            for (raw_id, vector) in records {
-                if vector.len() == self.dim {
-                    index.insert(EntityId::new(raw_id), vector);
-                }
-            }
-        }
+        // Free the records that the log of an older version still had.
+        store.take_replayed_turbo_inserts(collection);
         self.populated.store(true, Ordering::Release);
         self.mark_ready();
         Ok(())
