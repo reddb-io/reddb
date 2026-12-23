@@ -254,6 +254,25 @@ other columns with a policy on `column:<table>.<column>`.
 Versions that accepted the list for other privileges ignored it and granted the
 whole table. Review those grants and revoke the ones that open too much.
 
+### The first GRANT on a server
+
+Until a server has its first grant or access policy, most rights come from the
+role of each user. The first grant or policy ends that: from then on, users can
+only do what a grant or a policy allows. `UNMASK` is the exception, because it
+opens no object. It never changes the rights of others.
+
+Before you give the first grant for anything else, list what every user needs
+and grant all of it in one go:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON DATABASE main TO app, worker;
+GRANT SELECT ON DATABASE main TO reports;
+```
+
+These grants cover the rows of all collections. They don't cover commands such
+as `CREATE TABLE`, `SET CONFIG` or `KV PUT`. A user that runs those needs a
+policy.
+
 ## Resource naming
 
 Resources use the shape:
