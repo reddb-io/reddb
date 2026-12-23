@@ -54,6 +54,11 @@ impl ExactSumBound {
     }
 
     fn include(&mut self, value: &Value) -> bool {
+        self.include_type(value);
+        field_as_f64(value).is_some_and(|value| self.include_number(value))
+    }
+
+    fn include_type(&mut self, value: &Value) {
         let types = match value {
             Value::Float(_) => SealedValueTypes::Floats,
             _ => SealedValueTypes::Integers,
@@ -62,7 +67,6 @@ impl ExactSumBound {
             Some(seen) if seen != types => Some(SealedValueTypes::Mixed),
             _ => Some(types),
         };
-        field_as_f64(value).is_some_and(|value| self.include_number(value))
     }
 
     fn types(&self) -> SealedValueTypes {
@@ -546,10 +550,7 @@ impl RedDBRuntime {
     /// A checkpoint can replace the resident segments with an immutable
     /// backing. At boot the WAL can have changed rows since the block was
     /// written. Neither page locations nor row counts alone prove equivalence.
-    ///
-    /// Only a checkpoint sets `find_types`: it reads the rows of a table once
-    /// when an older version sealed it, because that seal has no value types.
-    pub(super) fn revalidate_sealed_projections(&self, find_types: bool) -> bool {
+    pub(super) fn revalidate_sealed_projections(&self) -> bool {
         #[cfg(test)]
         REVALIDATE_SEALED_PROJECTIONS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         let mut changed = false;
@@ -577,7 +578,6 @@ impl RedDBRuntime {
                 p.source.ptr_eq(&Arc::downgrade(&manager))
                     && p.backing_revision == backing
                     && p.revisions == manager.checkpoint_revisions()
-                    && (p.value_types.is_some() || !find_types)
             }) {
                 hypertable_block_cache::note_projection_hit();
                 continue;
@@ -594,9 +594,9 @@ impl RedDBRuntime {
             {
                 continue;
             }
-            if let Some((proof, seal)) = verified_projection(
-                self, registry, &spec, &chunks, &manager, &contract, find_types,
-            ) {
+            if let Some((proof, seal)) =
+                verified_projection(self, registry, &spec, &chunks, &manager, &contract)
+            {
                 if let Some(seal) = seal {
                     registry.remember_projection_seal(name, seal);
                     changed = true;
@@ -605,6 +605,70 @@ impl RedDBRuntime {
             }
         }
         changed
+    }
+
+    /// The seal of an older version has no value types, so a SUM over whole
+    /// numbers reads the rows. The first one asks for this: read them once in
+    /// the background, with no lock held, and save the types with the seal.
+    pub(super) fn find_wanted_value_types(&self, stopped: &std::sync::atomic::AtomicBool) {
+        let db = self.db();
+        let registry = db.hypertables();
+        let mut found = false;
+        for name in registry.take_wanted_value_types() {
+            let Some(projection) = registry.sql_projection(&name) else {
+                continue;
+            };
+            if projection.value_types.is_some() {
+                continue;
+            }
+            if let Some(types) = self.sealed_value_types(&name, &projection, stopped) {
+                found |= registry.remember_value_types(&name, &projection, types);
+            }
+        }
+        // A server that may not write finds them again after a restart.
+        if found
+            && self
+                .check_write(super::write_gate::WriteKind::Maintenance)
+                .is_ok()
+        {
+            if let Err(error) = db.persist_metadata() {
+                tracing::warn!(%error, "saving the value types of a hypertable failed");
+            }
+        }
+    }
+
+    /// The value types of exactly the rows that `projection` describes. They
+    /// are read from its immutable base, so a change of the table meanwhile
+    /// can't make the answer wrong: it needs another projection anyway.
+    fn sealed_value_types(
+        &self,
+        name: &str,
+        projection: &SqlProjection,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) -> Option<SealedValueTypes> {
+        let store = self.db().store();
+        let manager = store.get_collection(name)?;
+        let rows = {
+            let _publication = store.vault_publication_lock.lock();
+            if !projection.source.ptr_eq(&Arc::downgrade(&manager))
+                || projection.backing_revision != Some(manager.backing_revision())
+                || manager.clean_backing_cut().is_none()
+            {
+                return None;
+            }
+            manager.try_paged_physical_cursor().ok()??
+        };
+        let mut sum = ExactSumBound::new();
+        let mut read = 0u64;
+        for row in rows {
+            if read % 1024 == 0 && stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let (entity, _) = row.ok()?;
+            sum.include_type(entity.data.as_row()?.get_field("value")?);
+            read += 1;
+        }
+        (read == projection.rows).then(|| sum.types())
     }
 
     /// Read-only snapshot of hypertable zone-map block pruning and projection
@@ -1912,7 +1976,6 @@ fn verified_projection(
     chunks: &[crate::storage::timeseries::ChunkMeta],
     manager: &Arc<crate::storage::unified::SegmentManager>,
     contract: &crate::physical::CollectionContract,
-    find_types: bool,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let backing_revision = manager.has_backing().then(|| manager.backing_revision());
     let pin = if backing_revision.is_some() {
@@ -1963,10 +2026,7 @@ fn verified_projection(
         manager.checkpoint_revisions() == p.revisions
             && manager.has_backing().then(|| manager.backing_revision()) == backing_revision
     };
-    let saved = registry
-        .projection_seal(&spec.name)
-        .filter(|seal| seal.value_types.is_some() || !find_types);
-    if let (Some(image), Some(saved)) = (image, saved) {
+    if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
         proof.writer_range = saved.writer_range;
         proof.sum_exact = saved.sum_exact;
         proof.value_types = saved.value_types;
@@ -3849,11 +3909,11 @@ mod hydration_tests {
         }
     }
 
-    /// B-588: a seal of an older version has no value types. The start trusts
-    /// its blocks and compares no rows, the next checkpoint finds the types
-    /// once, and a SUM has the right type all the time.
+    /// B-588: a seal of an older version has no value types. The start and the
+    /// checkpoints trust its blocks and compare no rows. The first SUM asks
+    /// for the types of its table, and a SUM has the right type all the time.
     #[test]
-    fn a_checkpoint_finds_the_value_types_of_an_older_seal_once() {
+    fn the_first_sum_finds_the_value_types_of_an_older_seal() {
         use reddb_engine::storage::scan_metrics::capture;
         let dir = tempfile::tempdir().expect("tempdir");
         let opts = RedDBOptions::persistent(dir.path().join("older.rdb"));
@@ -3881,6 +3941,18 @@ mod hydration_tests {
                     let result = rt.execute_query(&sql).expect("sum").result;
                     assert_eq!(result.records[0].get("s"), Some(sum), "{types:?}: {sql}");
                 }
+            }
+        };
+        let wait = |rt: &RedDBRuntime, table: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let find = || {
+                let db = rt.db();
+                let projection = db.hypertables().sql_projection(table);
+                projection.expect("projection").value_types
+            };
+            while find().is_none() {
+                assert!(std::time::Instant::now() < deadline, "{table}: not found");
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
         let known = [
@@ -3914,16 +3986,111 @@ mod hydration_tests {
                 boot.projection_rows_checked, 0,
                 "the start compares no rows"
             );
-            check(&rt, [None, None]);
-            for expected_rows in [8, 0] {
-                let (_, checkpoint) = capture(|| rt.checkpoint().expect("checkpoint"));
-                assert_eq!(checkpoint.projection_rows_checked, expected_rows);
-                check(&rt, known);
+            let (_, checkpoint) = capture(|| rt.checkpoint().expect("checkpoint"));
+            assert_eq!(checkpoint.projection_rows_checked, 0);
+            for (table, ..) in &tables {
+                rt.execute_query(&format!("SELECT COUNT(*) AS n FROM {table}"))
+                    .expect("count");
             }
+            assert!(rt.db().hypertables().take_wanted_value_types().is_empty());
+            // Nobody asked before this start, so this one has to find them.
+            check(&rt, [None, None]);
+            wait(&rt, "whole");
+            wait(&rt, "floats");
+            check(&rt, known);
         }
         let (rt, boot) = capture(&open);
         assert_eq!(boot.projection_rows_checked, 0);
         check(&rt, known);
+    }
+
+    /// B-588: the types are read without a lock, so the table can change in
+    /// the meantime. An answer about older rows must not be used for new ones.
+    #[test]
+    fn value_types_read_before_a_change_are_not_used_after_it() {
+        const TABLE: &str = "CREATE HYPERTABLE m TIME_COLUMN ts CHUNK_INTERVAL '1h'";
+        const ROW: &str = "INSERT INTO m (ts, value) VALUES (3, 0.0)";
+        let run = |rt: &RedDBRuntime, sql: &str| {
+            rt.execute_query(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        };
+        // Name, statements, checkpoint, are the old rows still the base?
+        let changes: [(&str, &[&str], bool, bool); 4] = [
+            ("a new row in an old block", &[ROW], false, false),
+            ("a new row and a checkpoint", &[ROW], true, false),
+            (
+                "a removed block",
+                &["SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('m', 3600000000000) AS n"],
+                false,
+                true,
+            ),
+            (
+                "another table with the same name",
+                &[
+                    "DROP TABLE m",
+                    TABLE,
+                    "INSERT INTO m (ts, value) VALUES (1,1.5),(2,2.5),(3,1.0)",
+                ],
+                true,
+                false,
+            ),
+        ];
+        for (name, statements, checkpoint, same_base) in changes {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let opts = RedDBOptions::persistent(dir.path().join("changed.rdb"));
+            let open = || {
+                let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
+                run(&rt, "SET CONFIG runtime.result_cache.enabled = false");
+                rt
+            };
+            {
+                let rt = open();
+                run(&rt, TABLE);
+                run(
+                    &rt,
+                    "INSERT INTO m (ts, value) VALUES (1,10),(2,20),(3600000000001,30)",
+                );
+                assert_eq!(rt.seal_hypertable_chunks("m").expect("seal"), 2, "{name}");
+                rt.checkpoint().expect("checkpoint");
+                let db = rt.db();
+                let mut seal = db.hypertables().projection_seal("m").expect("seal");
+                seal.value_types = None;
+                db.hypertables().remember_projection_seal("m", seal);
+                db.persist_metadata().expect("metadata");
+            }
+            // The second question can't use the blocks, so it reads the rows.
+            let check = |rt: &RedDBRuntime, when: &str| {
+                let [blocks, rows] = ["", " WHERE value >= 0"].map(|filter| {
+                    let answer = run(rt, &format!("SELECT SUM(value) AS s FROM m{filter}"));
+                    answer.result.records[0].get("s").cloned().expect("sum")
+                });
+                assert_eq!(blocks, rows, "{name}, {when}");
+            };
+            {
+                let rt = open();
+                let db = rt.db();
+                let old = db.hypertables().sql_projection("m").expect("projection");
+                assert_eq!(old.value_types, None, "{name}");
+                let running = std::sync::atomic::AtomicBool::new(false);
+                let read = || rt.sealed_value_types("m", &old, &running);
+                let types = read().expect("types");
+                assert_eq!(types, SealedValueTypes::Integers, "{name}");
+                for sql in statements {
+                    run(&rt, sql);
+                }
+                if checkpoint {
+                    rt.seal_hypertable_chunks("m").expect("seal");
+                    rt.checkpoint().expect("checkpoint");
+                }
+                assert_eq!(read().is_some(), same_base, "{name}");
+                db.hypertables().remember_value_types("m", &old, types);
+                db.persist_metadata().expect("metadata");
+                check(&rt, "after the change");
+                rt.checkpoint().expect("checkpoint");
+                check(&rt, "after a checkpoint");
+            }
+            check(&open(), "after a restart");
+        }
     }
 
     fn b78_parse_json_scalar(rt: &RedDBRuntime, sql: &str) -> crate::serde_json::Value {
