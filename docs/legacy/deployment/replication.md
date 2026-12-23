@@ -227,8 +227,11 @@ public write boundary with `lease_not_held`.
 | Generic HTTP | requires `RED_HTTP_CONDITIONAL_WRITES=true` and an ETag-aware service |
 | Turso / D1 | n/a — single-writer by construction |
 
-Set `RED_LEASE_REQUIRED=true` in serverless/multi-replica deployments;
-a misconfigured backend that doesn't support conditional writes
+Set `RED_LEASE_REQUIRED=true` in serverless deployments and on the primary,
+but not on a server that you start with `red replica`: it can refuse to
+start, or take an expired lease from the primary. The lease
+[doesn't stop every former primary](../operations/runbook.md#what-the-writer-lease-protects).
+A misconfigured backend that doesn't support conditional writes
 refuses to acquire the lease and the writer gate stays closed by
 design. Detail: [Operator Runbook §1](../operations/runbook.md#writer-lease-backend-matrix).
 
