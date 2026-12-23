@@ -68,6 +68,10 @@ default, pin `REDDB_DATA_PATH=/data/data.rdb` to keep opening its current data.
 The new default does not discover or migrate an existing database: an absent
 target can initialize a new database.
 
+If the last version that opened the volume was older than v1.48.5, start v1.51.5 with it
+once before the new version. See
+[From a version before v1.48.5](../operations/runbook.md#from-a-version-before-v1485).
+
 To adopt the new path, first make and check a
 [stopped copy](../operations/backup.md) of the whole volume, and record data,
 indexes and authentication checks. Stop every writer, inventory the complete

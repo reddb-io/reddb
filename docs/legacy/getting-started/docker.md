@@ -313,6 +313,9 @@ http: listening on 0.0.0.0:5000
 
 ### Upgrade to a new RedDB version
 
+If your current version is older than v1.48.5, first follow
+[From a version before v1.48.5](../operations/runbook.md#from-a-version-before-v1485).
+
 1. Pull the new image:
 
    ```bash

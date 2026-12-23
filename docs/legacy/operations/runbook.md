@@ -331,6 +331,24 @@ Standard Prometheus scrape; metrics exposition format `text/plain; version=0.0.4
 
 ## 6. Upgrades
 
+### From a version before v1.48.5
+
+If a version before v1.48.5 was the last one to open a database, open it once with
+v1.51.5 before you start a newer version. Otherwise, the settings of the database may not
+be carried over.
+
+1. Stop the server and [copy its whole data folder](backup.md#make-a-backup).
+2. Start v1.51.5 with the original folder, the same path and your usual options. Use the
+   [v1.51.5 release](https://github.com/reddb-io/reddb/releases/tag/v1.51.5) or the image
+   `ghcr.io/reddb-io/reddb:1.51.5`.
+3. Check your settings with `SHOW CONFIG`.
+4. Stop v1.51.5 cleanly, with Ctrl+C, `systemctl stop` or `docker stop -t 60`. Don't end
+   the process by force.
+5. Start the new version.
+
+**Do this before the new version opens the folder for the first time.** After that,
+v1.51.5 can refuse to start with it, and you need the copy from step 1.
+
 ### Patch versions (engine 0.x.y → 0.x.z)
 
 Drop-in. Stop the old pod / restart the systemd unit. WAL format and manifest format are stable across patches.
