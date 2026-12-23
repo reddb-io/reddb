@@ -1464,9 +1464,16 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    /// Whether [`Self::import_dump_row`] is writing to `table` on this thread.
+    pub(crate) fn importing_dump(&self, table: &str) -> bool {
+        DUMP_IMPORT.with(|slot| slot.borrow().as_deref() == Some(table))
+    }
+
     /// Write one row of an offline dump, system collections included. This is
     /// for `red restore`, which owns the database file. No request path may
     /// call it, and it refuses to act for a caller of the server.
+    ///
+    /// The row keeps a vector of another length than its `VECTOR(n)`.
     pub fn import_dump_row(
         &self,
         row: reddb_rql::ast::InsertQuery,
@@ -1667,7 +1674,7 @@ impl RedDBRuntime {
         if statement_write_targets(expr).into_iter().any(|name| {
             crate::runtime::impl_ddl::is_system_schema_name(name)
                 && !crate::runtime::retention_sweeper::is_retention_delete(name)
-                && !DUMP_IMPORT.with(|slot| slot.borrow().as_deref() == Some(name))
+                && !self.importing_dump(name)
         }) {
             return Err(crate::runtime::red_schema::READ_ONLY_ERROR.into());
         }

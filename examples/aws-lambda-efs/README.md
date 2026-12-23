@@ -6,7 +6,7 @@
 - Cold-start penalty per invocation that competes with `RED_AUTO_RESTORE`.
 - No persistent process between invocations — the writer-lease loop and replica fetcher don't fit the Lambda model.
 
-This deploy targets a narrower use case: **read-only query Lambda** that opens a read replica DB from EFS, serves a single read, and exits. Writes go to a separate ECS / Cloud Run / Fly Machines primary.
+This deploy targets a narrower use case: **read-only query Lambda** that opens a copy of the database on EFS, serves a single read, and exits. Writes go to a separate ECS / Cloud Run / Fly Machines primary.
 
 ## Architecture
 
@@ -18,14 +18,14 @@ This deploy targets a narrower use case: **read-only query Lambda** that opens a
        │ archived to S3
        ▼
    S3 bucket
-       │ EFS replication (or scheduled rsync)
+       │ scheduled restore of a backup
        ▼
    EFS volume  ───── mounted at /mnt/reddb on Lambda
                             │
                             ▼
                   ┌──────────────────┐
-                  │  Lambda function │  RED_REPLICATION_MODE=replica
-                  │   (read query)   │  read_only=true
+                  │  Lambda function │  RED_READONLY=true
+                  │   (read query)   │
                   └──────────────────┘
 ```
 
@@ -54,15 +54,14 @@ Resources:
           LocalMountPath: /mnt/reddb
       Environment:
         Variables:
-          RED_REPLICATION_MODE: replica
-          RED_PATH: /mnt/reddb/data.rdb
+          REDDB_DATA_PATH: /mnt/reddb/data.rdb
           RED_READONLY: "true"
-          RED_LOG_FORMAT: json
 ```
 
 ## Limitations
 
-- The replica's WAL apply loop runs only while the Lambda is warm. Reads against this replica may be **arbitrarily stale** — the write side keeps appending to S3 / EFS, but Lambda only catches up when invoked.
+- This isn't a replica. Reads show the state of the last restored backup, until you restore a newer one.
+- Don't copy the files of a running database to EFS: the copy can be incomplete. Restore a backup instead. See `docs/legacy/operations/backup.md`.
 - No `red doctor` integration — Lambda doesn't expose `/admin/status` over HTTP. Use CloudWatch Logs + custom metric filters instead.
 - For a "real" read replica that follows the primary continuously, prefer ECS Fargate or App Runner.
 

@@ -319,6 +319,33 @@ pub fn publish_snapshot_manifest(
     Ok(artifact.key)
 }
 
+/// Like [`publish_snapshot_manifest`], for a backup that the schedule made.
+pub fn publish_scheduled_snapshot_manifest(
+    backend: &dyn RemoteBackend,
+    manifest: &SnapshotManifest,
+) -> Result<(), BackendError> {
+    let artifact = reddb_file::scheduled_snapshot_manifest_artifact(manifest)
+        .map_err(|err| BackendError::Internal(format!("build snapshot manifest failed: {err}")))?;
+    write_json_bytes(backend, &artifact.key, &artifact.body)
+}
+
+/// The manifest of a snapshot that the schedule made, `None` for every other.
+pub fn load_scheduled_snapshot_manifest(
+    backend: &dyn RemoteBackend,
+    snapshot_key: &str,
+) -> Result<Option<SnapshotManifest>, BackendError> {
+    match read_json_bytes(backend, &snapshot_manifest_key(snapshot_key))? {
+        Some(bytes) if reddb_file::is_scheduled_snapshot_manifest_json(&bytes) => {
+            reddb_file::decode_snapshot_manifest_json(&bytes)
+                .map(Some)
+                .map_err(|err| {
+                    BackendError::Internal(format!("decode snapshot manifest failed: {err}"))
+                })
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn load_snapshot_manifest(
     backend: &dyn RemoteBackend,
     snapshot_key: &str,

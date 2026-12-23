@@ -454,6 +454,7 @@ impl RedDBServer {
             storage: StorageSnapshot {
                 db_size_bytes,
                 volume_bytes,
+                disk_used_bytes: self.runtime.disk_used_bytes(),
                 remote_backend,
                 encryption_state: enc_state.to_string(),
                 encryption_error: enc_error,

@@ -434,18 +434,16 @@ Notes:
 
 ```sql
 -- create or replace
-CREATE POLICY 'analyst' AS $$
+CREATE POLICY 'analyst' AS '
 {
+  "id": "analyst",
   "version": 1,
   "statements": [
     { "effect":"allow", "actions":["select"], "resources":["table:public.*"] },
     { "effect":"deny",  "actions":["select"], "resources":["column:users.email"] }
   ]
 }
-$$;
-
--- drop
-DROP POLICY 'analyst';
+';
 
 -- attach / detach
 ATTACH POLICY 'analyst' TO USER alice;
@@ -461,11 +459,14 @@ ALTER USER alice DROP GROUP analysts;
 SHOW POLICIES;
 SHOW POLICIES FOR USER alice;
 SHOW EFFECTIVE PERMISSIONS FOR alice;
-SHOW EFFECTIVE PERMISSIONS FOR alice ON TABLE public.orders;
+SHOW EFFECTIVE PERMISSIONS FOR alice ON table:public.orders;
 
 -- simulate (no side effects)
 SIMULATE alice ACTION select ON table:public.orders;
 SIMULATE alice ACTION delete ON table:audit_logs;
+
+-- drop
+DROP POLICY 'analyst';
 ```
 
 ### Back-compat sugars (still fully supported)
@@ -1109,9 +1110,8 @@ For application-level versioning, embed the version in the id:
 `analyst-v3`.
 
 **Q. Can I export to AWS IAM?**
-A. Not exactly — RedDB resources don't have ARNs and condition keys differ.
-But the structure maps well; we ship `red admin export-policies --format=iam`
-that emits a best-effort translation suitable for human review.
+A. No, there is no export command. RedDB resources don't have ARNs, and the condition
+keys differ. The structure is similar, so you can translate a policy by hand.
 
 **Q. How does this play with RLS?**
 A. RLS evaluates *after* policy authorization. Policy says "can alice run

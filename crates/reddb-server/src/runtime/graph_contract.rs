@@ -17,6 +17,12 @@ impl RedDBRuntime {
         self.has_graph_contract(collection) || self.participates_in_foreign_key(collection)
     }
 
+    /// Whether an UPDATE of a node or an edge writes a new version and keeps
+    /// the old one, so that a ROLLBACK can bring the old one back.
+    pub(crate) fn update_keeps_old_version(&self, collection: &str) -> RedDBResult<bool> {
+        Ok(self.vcs_is_versioned(collection)? || self.needs_constraint_publication(collection))
+    }
+
     pub(crate) fn has_graph_contract(&self, collection: &str) -> bool {
         self.db()
             .collection_contract_arc(collection)

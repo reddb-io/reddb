@@ -20,14 +20,16 @@
 //!   * `RED_LEASE_HOLDER_ID` — explicit holder id. Default
 //!     `<hostname>-<pid>`.
 //!   * `RED_LEASE_PREFIX` — backend prefix for the lease object key.
-//!     Default `leases/`.
+//!     Default `leases/`. In a file store with an absolute path, a relative
+//!     prefix is below the folder of the remote database file.
 
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
 use crate::api::{RedDBError, RedDBResult};
-use crate::replication::lease::LeaseStore;
+use crate::replication::lease::{LeaseStore, WriterLease};
+use crate::replication::ReplicationRole;
 use crate::runtime::lease_lifecycle::{ClaimHook, LeaseLifecycle, MarkDraining};
 use crate::runtime::lease_timer_wheel::LeaseTimerWheel;
 use crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore;
@@ -59,6 +61,12 @@ pub fn prepare_lease_loop_if_required(
     if !lease_required() {
         return Ok(None);
     }
+    // A replica doesn't write. With the lease it would keep its primary from
+    // starting, and it can't start while the primary has it. It takes the
+    // lease when it is promoted.
+    if matches!(options.replication.role, ReplicationRole::Replica { .. }) {
+        return Ok(None);
+    }
     if options.read_only {
         return Err(RedDBError::InvalidOperation(
             "serverless writer leases require a writable local cache".into(),
@@ -81,10 +89,7 @@ pub fn prepare_lease_loop_if_required(
                 "serverless writer leases require a remote backend and database key".into(),
             )
         })?;
-    let prefix = std::env::var("RED_LEASE_PREFIX")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "leases/".to_string());
+    let store = Arc::new(LeaseStore::from_env(backend.clone()));
     // A primary/replica or cluster lease fences ownership of its local store.
     // Only snapshot-backed profiles may replace that store from a remote head.
     let snapshot_publication = match options.storage_profile.deploy_profile {
@@ -99,10 +104,7 @@ pub fn prepare_lease_loop_if_required(
         }
     };
     if snapshot_publication.is_some() {
-        verify_conditional_writes(
-            backend.as_ref(),
-            &format!("{prefix}{database_key}.cas-probe"),
-        )?;
+        verify_conditional_writes(backend.as_ref(), &store.probe_key(&database_key))?;
     }
     options.remote_bootstrap_key = snapshot_publication
         .as_ref()
@@ -169,7 +171,7 @@ pub fn prepare_lease_loop_if_required(
         && options.remote_bootstrap_key.is_none()
         && restored.is_none();
     Ok(Some(LeaseBootPlan {
-        store: Arc::new(LeaseStore::new(backend.clone()).with_prefix(prefix)),
+        store,
         backend,
         snapshot_publication,
         restored,
@@ -381,6 +383,41 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
     archive.spawn(runtime.clone());
     spawn_refresh_thread(runtime.clone(), lifecycle);
     Ok(())
+}
+
+/// Renew the lease that a promotion took, if the operator asked for leases.
+/// Without this it ends after its TTL while the promoted server still writes.
+pub(crate) fn keep_promoted_lease(
+    runtime: &RedDBRuntime,
+    store: Arc<LeaseStore>,
+    lease: &WriterLease,
+    ttl_ms: u64,
+) -> RedDBResult<Option<WriterLease>> {
+    if !lease_required() {
+        return Ok(None);
+    }
+    let runtime_for_drain = Arc::downgrade(&runtime.inner);
+    let mark_draining: MarkDraining = Arc::new(move || {
+        if let Some(inner) = runtime_for_drain.upgrade() {
+            inner.lifecycle.mark_draining();
+        }
+    });
+    let term = lease.term;
+    let lifecycle = Arc::new(LeaseLifecycle::new(
+        store,
+        runtime.write_gate_arc(),
+        runtime.audit_log_arc(),
+        mark_draining,
+        Arc::new(move || term),
+        lease.holder_id.clone(),
+        lease.database_key.clone(),
+        ttl_ms,
+    ));
+    lifecycle.try_acquire()?;
+    let kept = lifecycle.current_lease();
+    let _ = runtime.set_lease_lifecycle(Arc::clone(&lifecycle));
+    spawn_refresh_thread(runtime.clone(), lifecycle);
+    Ok(kept)
 }
 
 fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {

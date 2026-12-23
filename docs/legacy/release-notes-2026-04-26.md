@@ -248,7 +248,7 @@ the same release cycle:
 
 ## See also
 
-- [ADR 0001 — RedWire TCP Protocol](adr/0001-redwire-tcp-protocol.md)
+- [ADR 0001 — RedWire TCP Protocol](../../.red/adr/0001-redwire-tcp-protocol.md)
 - [Auth & Security Overview](security/overview.md)
 - [Auth Methods, Tokens & Keys](security/tokens.md)
 - [Connection Strings](clients/connection-strings.md)

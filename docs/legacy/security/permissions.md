@@ -139,7 +139,7 @@ Evaluation is easier to reason about if you keep the layers distinct.
 
 | Layer | Purpose | Example |
 |---|---|---|
-| Authentication | Prove who the caller is | API key, session token, OAuth JWT, SCRAM, mTLS |
+| Authentication | Prove who the caller is | API key, session token, SCRAM |
 | Principal | The user/service account identity | `alice`, `svc_ingest`, `tenant/acme/alice` |
 | Group | Shared policy attachment target | `analysts`, `tenant_admins`, `ingest_workers` |
 | Legacy role | Coarse compatibility fallback | `read`, `write`, `admin` |
@@ -1142,10 +1142,10 @@ Use the simulator for every policy before attaching it:
 ```sql
 SIMULATE alice ACTION select ON table:orders;
 SIMULATE alice ACTION insert ON table:orders;
-SIMULATE alice ACTION select ON kv:config/max_retries;
-SIMULATE alice ACTION select ON node:social/user;
-SIMULATE alice ACTION select ON vector:docs/123;
-SIMULATE alice ACTION update ON message:jobs/abc;
+SIMULATE alice ACTION select ON 'kv:config/max_retries';
+SIMULATE alice ACTION select ON 'node:social/user';
+SIMULATE alice ACTION select ON 'vector:docs/123';
+SIMULATE alice ACTION update ON 'message:jobs/abc';
 ```
 
 HTTP:

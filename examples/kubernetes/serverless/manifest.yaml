@@ -33,9 +33,6 @@ data:
   REDDB_DATA_PATH: "/data/data.rdb"
   # Explicit bounded-disk-residency budget (parseable MiB/GiB format)
   REDDB_MEMORY_BUDGET: "256MiB"
-  # Fast shutdown / drain for scale-to-zero and rapid rescheduling
-  RED_DRAIN_TIMEOUT_SECS: "10"
-  RED_SHUTDOWN_TIMEOUT_SECS: "15"
   RED_LEASE_REQUIRED: "false"
   RED_LEASE_TTL_SECS: "60"
   RED_LEASE_PREFIX: "leases/"

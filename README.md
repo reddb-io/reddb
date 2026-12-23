@@ -83,7 +83,7 @@ Want to use RedDB as your log store? Start with the
 
 ```sql
 -- Semantic search without managing vectors yourself
-SEARCH SIMILAR TEXT 'suspicious login' COLLECTION logs USING groq
+SEARCH SIMILAR TEXT 'suspicious login' COLLECTION logs USING openai
 
 -- Auto-embed on insert — vectors are created automatically
 INSERT INTO articles (title, body) VALUES ('AI Safety', 'Alignment research...')
@@ -140,7 +140,7 @@ ASK 'summarize alerts' USING anthropic
 Set a default provider so you can drop `USING` from every query:
 
 ```bash
-# Set default provider -- no more USING on every query
+# Set default provider -- no more USING on every query. Needs a vault: red server --vault
 curl -X POST http://127.0.0.1:5000/ai/credentials \
   -d '{"provider":"groq","api_key":"gsk_xxx","default":true}'
 ```
@@ -192,8 +192,8 @@ CREATE INDEX idx_email ON users (email) USING HASH
 -- Bitmap: analytical queries on low-cardinality columns
 CREATE INDEX idx_status ON orders (status) USING BITMAP
 
--- R-Tree: spatial & geographic queries
-CREATE INDEX idx_loc ON sites (location) USING RTREE
+-- H3: spatial & geographic queries
+CREATE INDEX idx_loc ON sites (location) USING H3
 SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT 50
 SEARCH SPATIAL NEAREST 48.8566 2.3522 K 5 COLLECTION sites COLUMN location
 ```
@@ -414,7 +414,7 @@ curl -X POST localhost:5000/query -H 'Content-Type: application/json' \
   -d '{"query": "UPDATE urls SET clicks = clicks + 1 WHERE slug = '"'"'home'"'"'"}'
 ```
 
-The [Eventual Consistency Guide](https://reddb-io.github.io/reddb/#/guides/eventual-consistency) explains what the counters can do today in the embedded Rust API.
+The [Eventual Consistency Guide](./docs/legacy/guides/eventual-consistency.md) explains what the counters can do today in the embedded Rust API.
 
 ---
 
@@ -424,11 +424,11 @@ Built-in geo functions with no external dependencies. Supports both spherical (H
 
 ```sql
 -- Distance from each store to a point (in km)
-SELECT name, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist
 FROM stores ORDER BY dist
 
 -- Vincenty for sub-millimeter accuracy
-SELECT name, GEO_DISTANCE_VINCENTY(location, POINT(40.71, -74.00)) AS dist
+SELECT name, GEO_DISTANCE_VINCENTY(location, 40.71, -74.00) AS dist
 FROM airports
 ```
 
@@ -447,7 +447,7 @@ curl -X POST localhost:5000/geo/distance -d '{
 | `GEO_BEARING` | Compass direction (degrees) |
 | `GEO_MIDPOINT` | Great-circle midpoint |
 
-Also available: destination point, bounding box, polygon area, spatial search (RADIUS, BBOX, NEAREST). See the [Geo Operations Guide](https://reddb-io.github.io/reddb/#/guides/geo-operations).
+Also available: destination point, bounding box, polygon area, spatial search (RADIUS, BBOX, NEAREST). See the [Geo Operations Guide](./docs/legacy/guides/geo-operations.md).
 
 ---
 
@@ -467,7 +467,7 @@ curl -X POST localhost:5000/vectors/cluster -d '{
 }'
 ```
 
-K-Means uses parallel assignment (multi-threaded for datasets > 1K vectors). DBSCAN labels unreachable points as noise (-1), useful for outlier detection. See the [Vector Clustering Guide](https://reddb-io.github.io/reddb/#/guides/vector-clustering).
+K-Means uses parallel assignment (multi-threaded for datasets > 1K vectors). DBSCAN labels unreachable points as noise (-1), useful for outlier detection. See the [Vector Clustering Guide](./docs/legacy/guides/vector-clustering.md).
 
 ---
 
@@ -479,14 +479,14 @@ One connection-string API, multiple languages. Same `connect(uri)` everywhere �
 |-------------------|------------------|--------------------------------|-------------------------------------|
 | Rust              | `reddb-io-client` | `cargo add reddb-io-client`   | embedded ✅ · gRPC ✅ · HTTP ✅      |
 | Node / Bun / Deno | `@reddb-io/sdk` (npm) | `pnpm add @reddb-io/sdk`  | stdio subprocess ✅                 |
-| Python            | `reddb` (PyPI)   | `pip install reddb` *(soon)*   | embedded ✅ · gRPC ✅ · wire ✅      |
+| Python            | `reddb`          | not published yet, [install from source](docs/legacy/clients/drivers/python.md#install) | embedded ✅ · gRPC ✅ · wire ✅      |
 
 All drivers accept the same URIs:
 
 ```
 memory://                   ephemeral in-memory
 file:///absolute/path       embedded engine on disk
-grpc://host:port            remote server (planned — tracked in PLAN_DRIVERS.md)
+grpc://host:port            remote server
 ```
 
 Example — the same app in three languages:
@@ -515,8 +515,7 @@ with reddb.connect("memory://") as db:
 ```
 
 Driver docs live in `crates/reddb-client/README.md`, `drivers/js/README.md`, and
-`drivers/python/README.md`. The full protocol spec and roadmap are in
-[`PLAN_DRIVERS.md`](./PLAN_DRIVERS.md).
+`drivers/python/README.md`. See also [which calls work in which driver](./docs/legacy/clients/drivers.md).
 
 For JavaScript and TypeScript, RedDB ships three packages under the
 `@reddb-io/` scope. Pick the one that matches your scenario — see the
@@ -618,7 +617,7 @@ RedDB ships as a Cargo workspace:
 
 | Resource | Purpose |
 |:---------|:---------|
-| 📖 [Documentation](https://reddb-io.github.io/reddb) | Full guides, API reference, tutorials |
+| 📖 [Documentation](https://docs.reddb.io) | Full guides, API reference, tutorials |
 | 🐙 [GitHub](https://github.com/reddb-io/reddb) | Source code, issues, discussions |
 | 📦 [npm CLI](https://www.npmjs.com/package/@reddb-io/cli) | Install & run via `npx` |
 | 📤 [npm Drivers](https://www.npmjs.com/package/@reddb-io/sdk) | Node/Bun/Deno SDK |

@@ -266,10 +266,17 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
         .execute_query("COMMIT")
         .expect_err("publication fails");
     clear_current_connection_id();
-    assert!(commit_error.to_string().contains("locally durable"));
-    assert!(primary
+    let insert_error = primary
         .execute_query("INSERT INTO durable_rows (id) VALUES (2)")
-        .is_err());
+        .expect_err("publication still fails");
+    // B-571: the client learns that both writes are stored. The cause, which
+    // can name files, stays in the server's log.
+    for (error, lsn) in [(commit_error, schema + 1), (insert_error, schema + 2)] {
+        assert_eq!(
+            reddb_server::api::client_facing_message(&error),
+            format!("commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: the replication log could not be written; see the server log; do not simply repeat it"),
+        );
+    }
     assert_eq!(
         primary
             .execute_query("SELECT * FROM durable_rows")

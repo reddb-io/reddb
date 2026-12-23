@@ -1,11 +1,15 @@
 //! Canonical output column labels shared by execution hosts.
 
 use reddb_rql::ast::{FieldRef, Projection};
+use reddb_rql::projection_literal::{literal_label, literal_text};
 
 pub fn projection_name(projection: &Projection) -> String {
     match projection {
         Projection::All => "*".to_string(),
-        Projection::Column(column) => column.clone(),
+        Projection::Column(column) => match literal_text(column) {
+            Some(text) => format!("LIT:{text}"),
+            None => column.clone(),
+        },
         Projection::Alias(_, alias) => alias.clone(),
         // Scalar function projections encode `FUNC(...) AS alias`
         // as `"FUNC:alias"` in the first tuple field. If an alias
@@ -14,6 +18,8 @@ pub fn projection_name(projection: &Projection) -> String {
         Projection::Function(name, args) => {
             if let Some((_, alias)) = name.split_once(':') {
                 alias.to_string()
+            } else if let Some(text) = literal_label(projection) {
+                format!("LIT:{text}")
             } else if let Some((expression, _)) = (name == "ARRAY_AGG")
                 .then(|| reddb_rql::sql_lowering::projection_to_expr(projection))
                 .flatten()
@@ -46,6 +52,21 @@ fn projection_operator_symbol(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Numbers / bool / null render bare; string literals are re-quoted to match
+/// the source text the user wrote (#1370).
+fn literal_arg_label(text: &str) -> String {
+    let bare = text.is_empty()
+        || text.parse::<f64>().is_ok()
+        || text.eq_ignore_ascii_case("true")
+        || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("null");
+    if bare {
+        text.to_string()
+    } else {
+        format!("'{text}'")
+    }
+}
+
 /// Render one argument of an unaliased function/operator projection back to
 /// its source-text label.
 fn projection_arg_label(projection: &Projection) -> String {
@@ -54,20 +75,12 @@ fn projection_arg_label(projection: &Projection) -> String {
     {
         return reddb_rql::sql_lowering::render_expr_label(input);
     }
+    if let Some(text) = literal_label(projection) {
+        return literal_arg_label(&text);
+    }
     match projection {
-        Projection::Column(column) => match column.strip_prefix("LIT:") {
-            // Numbers / bool / null render bare; string literals are re-quoted
-            // to match the source text the user wrote (#1370).
-            Some(lit)
-                if lit.is_empty()
-                    || lit.parse::<f64>().is_ok()
-                    || lit.eq_ignore_ascii_case("true")
-                    || lit.eq_ignore_ascii_case("false")
-                    || lit.eq_ignore_ascii_case("null") =>
-            {
-                lit.to_string()
-            }
-            Some(lit) => format!("'{lit}'"),
+        Projection::Column(column) => match literal_text(column) {
+            Some(text) => literal_arg_label(text),
             None => column.clone(),
         },
         Projection::Function(name, args) => {

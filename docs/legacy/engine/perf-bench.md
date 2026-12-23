@@ -52,7 +52,7 @@ error line. A trailing summary compares gaps.
 
 The RedDB image ships with "opinionated but safe" defaults. Every
 Tier A config matrix key self-heals on first boot — see
-[`config-matrix.md`](./config-matrix.md) when it lands. Operators
+[`config_matrix.rs`](../../../crates/reddb-server/src/runtime/config_matrix.rs). Operators
 override knobs via:
 
 ### Environment variables
@@ -104,7 +104,8 @@ ignored; boot never fails on a bad overlay file.
 
 The classic path — writes directly into `red.config`, persists across
 restarts, lowest priority vs env but higher than matrix default. `durability.mode` is
-an exception: it lasts only until the next restart.
+an exception: don't change it this way, because
+[confirmed rows can be lost](../reference/limitations.md#known-issues).
 
 ```sql
 SET CONFIG storage.bulk_insert.max_buffered_rows = 2000;

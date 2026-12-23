@@ -770,7 +770,7 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
         Some(&Value::DecimalText("12.5000000000000000".into()))
     );
     assert_eq!(record.get("integer_division"), Some(&Value::Integer(8)));
-    assert_eq!(record.get("float_division"), Some(&Value::Integer(10)));
+    assert_eq!(record.get("float_division"), Some(&Value::Float(10.0)));
 }
 
 #[test]
@@ -938,7 +938,7 @@ fn sum_join_integers_preserves_values_beyond_float_and_signed_integer_ranges() {
     );
     assert_eq!(
         record.get("float_total"),
-        Some(&Value::Integer(36_028_797_018_963_968))
+        Some(&Value::Float(36_028_797_018_963_968.0))
     );
 }
 
@@ -1436,10 +1436,10 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
     );
 }
 
-/// A constant in a select list can change: `'007'` becomes 7 and `2.0` becomes 2
-/// (B-460). An UPDATE that chooses its rows with one must not write.
+/// `'007'` used to become 7 in a select list, and `2.0` became 2 (B-460), so an
+/// UPDATE and an upsert chose the wrong rows.
 #[test]
-fn update_refuses_a_where_subquery_whose_constants_would_change() {
+fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     for sql in [
@@ -1451,85 +1451,231 @@ fn update_refuses_a_where_subquery_whose_constants_would_change() {
     ] {
         run(sql);
     }
+    // The rows that the last statement changed.
     let changed = || {
-        integers(
+        let rows = integers(
             &runtime,
-            "SELECT row_no FROM goal WHERE hits <> 0",
+            "SELECT row_no FROM goal WHERE hits <> 0 ORDER BY row_no",
             "row_no",
-        )
-    };
-    let refused = |sql: &str, params: &[Value]| {
-        let error = runtime.execute_query_with_params(sql, params);
-        let error = error.expect_err(sql).to_string();
-        assert!(error.contains("could change"), "{sql}: {error}");
-        assert_eq!(changed(), [0i64; 0], "{sql}");
+        );
+        run("UPDATE goal SET hits = 0");
+        rows
     };
 
-    for predicate in [
-        "code IN (SELECT '007' FROM src)",
-        "code NOT IN (SELECT '007' FROM src)",
-        "NOT (code = (SELECT '007' FROM src))",
-        "code = (SELECT COALESCE(code, '') FROM src)",
-        "code <> (SELECT CASE WHEN id = 1 THEN '007' ELSE 'x' END FROM src)",
-        "code IN (SELECT code FROM src UNION SELECT '007' FROM src)",
-        "code IN (SELECT x FROM (SELECT '007' AS x FROM src) q)",
-        "row_no IN (SELECT id FROM src WHERE code IN (SELECT '007' FROM src))",
-        "price > (SELECT n / 2.0 FROM src)",
-        "price > (SELECT AVG(n / 2.0) FROM src)",
-        "price > (SELECT x / 2 FROM (SELECT n * 1.0 AS x FROM src) q)",
-        "price / (SELECT n * 1.0 FROM src) > 0",
-        "price > (SELECT n / -2.0 FROM src)",
-        "code IN (SELECT CAST('007' AS TEXT) FROM src)",
-        "code IN (SELECT '007' FROM src JOIN goal ON goal.row_no = src.id)",
-        "row_no IN (SELECT id FROM src WHERE n > (SELECT AVG(n / 2.0) FROM src))",
-        "code NOT IN (SELECT (SELECT code FROM src WHERE id = 1) FROM src)",
-        "row_no IN (SELECT COUNT(*) FROM src GROUP BY ROLLUP (n / 2.0))",
-        "row_no IN (SELECT COUNT(*) FROM src GROUP BY CUBE (n / 2.0))",
-        "row_no IN (SELECT COUNT(*) FROM src GROUP BY GROUPING SETS ((n / 2.0), ()))",
-        "row_no IN (SELECT id FROM src GROUP BY id HAVING AVG(n / 2.0) < 2.2)",
-        "row_no IN (SELECT id FROM src GROUP BY id ORDER BY SUM(n / 2.0) LIMIT 1)",
+    for (predicate, expected) in [
+        ("@code IN (SELECT '007' FROM src)", &[1i64][..]),
+        ("@code NOT IN (SELECT '007' FROM src)", &[2, 3]),
+        ("NOT (@code = (SELECT '007' FROM src))", &[2, 3]),
+        ("@code = (SELECT COALESCE(code, '') FROM src)", &[1]),
+        (
+            "@code <> (SELECT CASE WHEN id = 1 THEN '007' ELSE 'x' END FROM src)",
+            &[2, 3],
+        ),
+        (
+            "@code IN (SELECT code FROM src UNION SELECT '007' FROM src)",
+            &[1],
+        ),
+        (
+            "@code IN (SELECT x FROM (SELECT '007' AS x FROM src) q)",
+            &[1],
+        ),
+        (
+            "@row_no IN (SELECT id FROM src WHERE code IN (SELECT '007' FROM src))",
+            &[1],
+        ),
+        ("@price > (SELECT n / 2.0 FROM src)", &[3]),
+        ("@price > (SELECT AVG(n / 2.0) FROM src)", &[3]),
+        (
+            "@price > (SELECT x / 2 FROM (SELECT n * 1.0 AS x FROM src) q)",
+            &[3],
+        ),
+        ("@price / (SELECT n * 1.0 FROM src) > 0", &[1, 2, 3]),
+        ("@price > (SELECT n / -2.0 FROM src)", &[1, 2, 3]),
+        ("@code IN (SELECT CAST('007' AS TEXT) FROM src)", &[1]),
+        (
+            "@code IN (SELECT '007' FROM src JOIN goal g ON g.row_no = src.id)",
+            &[1],
+        ),
+        (
+            "@row_no IN (SELECT id FROM src WHERE n > (SELECT AVG(n / 2.0) FROM src))",
+            &[1],
+        ),
+        (
+            "@code NOT IN (SELECT (SELECT code FROM src WHERE id = 1) FROM src)",
+            &[2, 3],
+        ),
+        (
+            "@row_no IN (SELECT COUNT(*) FROM src GROUP BY ROLLUP (n / 2.0))",
+            &[1],
+        ),
+        (
+            "@row_no IN (SELECT COUNT(*) FROM src GROUP BY CUBE (n / 2.0))",
+            &[1],
+        ),
+        (
+            "@row_no IN (SELECT COUNT(*) FROM src GROUP BY GROUPING SETS ((n / 2.0), ()))",
+            &[1],
+        ),
+        (
+            "@row_no IN (SELECT id FROM src GROUP BY id HAVING AVG(n / 2.0) < 2.2)",
+            &[],
+        ),
+        (
+            "@row_no IN (SELECT id FROM src GROUP BY id ORDER BY SUM(n / 2.0) LIMIT 1)",
+            &[1],
+        ),
+        ("@code IN (SELECT TRIM('007 ') FROM src)", &[1]),
+        ("@price > (SELECT n / CAST(2 AS FLOAT) FROM src)", &[3]),
+        ("@code IN (SELECT 'abc' FROM src)", &[3]),
     ] {
-        refused(&format!("UPDATE goal SET hits = 1 WHERE {predicate}"), &[]);
-        let upsert = format!(
-            "INSERT INTO goal (row_no, hits) VALUES (1, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE {}",
-            predicate
-                .replace("code IN (SELECT", "goal.code IN (SELECT")
-                .replace("price >", "goal.price >")
-        );
-        refused(&upsert, &[]);
+        run(&format!(
+            "UPDATE goal SET hits = 1 WHERE {}",
+            predicate.replace('@', "")
+        ));
+        assert_eq!(changed(), expected, "UPDATE {predicate}");
+
+        for row in 1..=3 {
+            run(&format!(
+                "INSERT INTO goal (row_no, hits) VALUES ({row}, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE {}",
+                predicate.replace('@', "goal.")
+            ));
+        }
+        assert_eq!(changed(), expected, "ON CONFLICT {predicate}");
     }
 
     // The same statement again, with another value each time.
-    let reused = "UPDATE goal SET hits = 1 WHERE code IN (SELECT $1 FROM src)";
-    refused(reused, &[Value::text("007")]);
-    runtime
-        .execute_query_with_params(reused, &[Value::text("abc")])
-        .expect("text that is no number");
-    assert_eq!(changed(), [3]);
-    run("UPDATE goal SET hits = 0");
-    refused(reused, &[Value::text("007")]);
-    let divided = "UPDATE goal SET hits = 1 WHERE price > (SELECT n / $1 FROM src)";
-    refused(divided, &[Value::Float(2.0)]);
-    refused(divided, &[Value::Float(2.0)]);
-
-    for (predicate, expected) in [
-        ("code IN (SELECT TRIM('007 ') FROM src)", &[1][..]),
-        ("code NOT IN (SELECT code FROM src)", &[2, 3]),
-        ("price > (SELECT CAST(n AS FLOAT) / 2 FROM src)", &[3]),
-        ("price >= (SELECT n * 0.5 FROM src)", &[1, 3]),
-        ("price > (SELECT n / CAST(2 AS FLOAT) FROM src)", &[3]),
-        ("price > (SELECT 5 FROM src)", &[3]),
-        ("code IN (SELECT 'abc' FROM src)", &[3]),
+    for (sql, value, expected) in [
         (
-            "code IN (SELECT code FROM src WHERE code = '007' AND n / 2.0 > 2.4)",
-            &[1],
+            "@code IN (SELECT $1 FROM src)",
+            Value::text("007"),
+            &[1][..],
         ),
-        ("code IN ('007')", &[1]),
-        ("price / 2.0 > 2", &[3]),
+        ("@code IN (SELECT $1 FROM src)", Value::text("abc"), &[3]),
+        ("@code IN (SELECT $1 FROM src)", Value::text("007"), &[1]),
+        ("@price > (SELECT n / $1 FROM src)", Value::Float(2.0), &[3]),
+        (
+            "@price > (SELECT n / $1 FROM src)",
+            Value::Float(4.0),
+            &[1, 2, 3],
+        ),
+        ("@price > (SELECT n / $1 FROM src)", Value::Float(2.0), &[3]),
     ] {
-        run(&format!("UPDATE goal SET hits = 1 WHERE {predicate}"));
-        assert_eq!(changed(), expected, "{predicate}");
-        run("UPDATE goal SET hits = 0");
+        let sql = format!("UPDATE goal SET hits = 1 WHERE {}", sql.replace('@', ""));
+        runtime
+            .execute_query_with_params(&sql, std::slice::from_ref(&value))
+            .expect(&sql);
+        assert_eq!(changed(), expected, "{sql} {value:?}");
+    }
+}
+
+/// What a select list, GROUP BY, HAVING and ORDER BY make of a constant is what
+/// they make of the same value in a column (B-460).
+#[test]
+fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql).result;
+    for sql in [
+        "CREATE TABLE t (id INT, n INT, seven TEXT, blank TEXT, two FLOAT)",
+        "INSERT INTO t (id, n, seven, blank, two) VALUES (1, 1, '007', '', 2.0), (2, 2, '007', '', 2.0), (3, 5, '007', '', 2.0)",
+        "CREATE TABLE copied (id INT, code TEXT)",
+    ] {
+        run(sql);
+    }
+    let values = |sql: &str| -> Vec<Value> {
+        let rows = run(sql).records;
+        rows.iter()
+            .map(|row| {
+                row.get("x")
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no x: {sql}"))
+            })
+            .collect()
+    };
+    for (template, constants) in [
+        (
+            "SELECT # AS x FROM t ORDER BY id",
+            &["seven", "blank", "two"][..],
+        ),
+        (
+            "SELECT COALESCE(NULL, #) AS x FROM t",
+            &["seven", "blank", "two"],
+        ),
+        (
+            "SELECT CASE WHEN id = 1 THEN # END AS x FROM t ORDER BY id",
+            &["seven", "blank", "two"],
+        ),
+        ("SELECT MAX(#) AS x FROM t", &["seven", "blank", "two"]),
+        ("SELECT DISTINCT # AS x FROM t", &["seven", "blank", "two"]),
+        (
+            "WITH q AS (SELECT # AS x FROM t) SELECT x FROM q",
+            &["seven", "blank", "two"],
+        ),
+        (
+            "SELECT # AS x FROM t WHERE id = 1 UNION SELECT # AS x FROM t",
+            &["seven", "blank", "two"],
+        ),
+        (
+            "SELECT (SELECT # FROM t WHERE id = 1) AS x FROM t",
+            &["seven", "blank", "two"],
+        ),
+        (
+            "SELECT # AS x FROM t a JOIN t b ON a.id = b.id",
+            &["seven", "blank", "two"],
+        ),
+        ("SELECT n / # AS x FROM t ORDER BY id", &["two"]),
+        ("SELECT # / n AS x FROM t ORDER BY id", &["two"]),
+        ("SELECT SUM(n / #) AS x FROM t", &["two"]),
+        ("SELECT AVG(n / #) AS x FROM t", &["two"]),
+        (
+            "SELECT n / # AS x, COUNT(*) FROM t GROUP BY n / # ORDER BY x",
+            &["two"],
+        ),
+        (
+            "SELECT n AS x FROM t GROUP BY n HAVING AVG(n / #) > 0.9 ORDER BY x",
+            &["two"],
+        ),
+        ("SELECT n AS x FROM t ORDER BY ABS(n / # - 0.9)", &["two"]),
+    ] {
+        for constant in constants {
+            let (text, side) = match *constant {
+                "seven" => ("'007'", "seven"),
+                "blank" => ("''", "blank"),
+                _ => ("2.0", "two"),
+            };
+            let column = if template.contains("JOIN") {
+                format!("a.{side}")
+            } else {
+                side.to_string()
+            };
+            assert_eq!(
+                values(&template.replace('#', text)),
+                values(&template.replace('#', &column)),
+                "{template} with {text}"
+            );
+        }
+    }
+
+    // A column without a name keeps the one it had.
+    for (sql, name) in [
+        ("SELECT '007' FROM t", "LIT:007"),
+        ("SELECT '' FROM t", "LIT:"),
+        ("SELECT 2.0 FROM t", "LIT:2"),
+        ("SELECT n / 2.0 FROM t", "n / 2"),
+        (
+            "SELECT COALESCE(seven, '007') FROM t",
+            "COALESCE(seven, 007)",
+        ),
+    ] {
+        assert_eq!(run(sql).columns, [name], "{sql}");
+    }
+
+    // A constant without a name in a JOIN was NULL.
+    run("INSERT INTO copied (id, code) SELECT a.id, '007' FROM t a JOIN t b ON a.id = b.id");
+    run("INSERT INTO copied (id, code) SELECT id, '007' FROM t");
+    let codes: Vec<_> = run("SELECT code FROM copied").records;
+    assert_eq!(codes.len(), 6);
+    for row in &codes {
+        assert_eq!(row.get("code"), Some(&Value::text("007")));
     }
 }
 
@@ -2025,6 +2171,57 @@ fn not_in_an_empty_subquery_fails_before_any_row_changes() {
     }
 }
 
+/// `FROM compat_l b` leaves the name `compat_l` to the statement around it.
+#[test]
+fn a_subquery_with_an_alias_for_the_table_of_the_outer_row() {
+    let runtime = runtime_with_rows();
+    let counts = "SELECT row_no, (SELECT COUNT(*) FROM compat_l b
+                                  WHERE b.join_code = compat_l.join_code) AS n
+                  FROM compat_l WHERE join_code IS NOT NULL ORDER BY row_no";
+    assert_eq!(integers(&runtime, counts, "n"), [1, 2, 2]);
+    let twice = "EXISTS (SELECT 1 FROM compat_l b
+                         WHERE b.join_code = compat_l.join_code AND b.row_no < compat_l.row_no)";
+    for (sql, expected) in [
+        (
+            format!("SELECT row_no FROM compat_l WHERE {twice}"),
+            &[4][..],
+        ),
+        (
+            format!("SELECT row_no FROM compat_l WHERE NOT {twice} ORDER BY row_no"),
+            &[1, 2, 3],
+        ),
+    ] {
+        assert_eq!(integers(&runtime, &sql, "row_no"), expected, "{sql}");
+    }
+    runtime
+        .execute_query("CREATE UNIQUE INDEX compat_l_row ON compat_l (row_no)")
+        .expect("index");
+    for condition in [
+        "(SELECT COUNT(*) FROM compat_l b WHERE b.join_code = compat_l.join_code) = 0",
+        "row_no > (SELECT MIN(b.row_no) FROM compat_l b WHERE b.join_code = compat_l.join_code)",
+    ] {
+        for statement in [
+            "SELECT * FROM compat_l",
+            "UPDATE compat_l SET join_code = 1",
+            "DELETE FROM compat_l",
+            "INSERT INTO compat_l (row_no, join_code) VALUES (4, 9)
+             ON CONFLICT (row_no) DO UPDATE SET join_code = 1",
+        ] {
+            let sql = format!("{statement} WHERE {condition}");
+            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("NOT_YET_SUPPORTED"), "{sql}: {error}");
+        }
+    }
+    let rows = "SELECT row_no FROM compat_l
+                WHERE join_code IS NOT NULL AND join_code <> 1 ORDER BY row_no";
+    assert_eq!(integers(&runtime, rows, "row_no"), [1, 2, 4]);
+    runtime
+        .execute_query(&format!("DELETE FROM compat_l WHERE {twice}"))
+        .expect("delete");
+    let rows = "SELECT row_no FROM compat_l ORDER BY row_no";
+    assert_eq!(integers(&runtime, rows, "row_no"), [1, 2, 3]);
+}
+
 #[test]
 fn where_subqueries_refuse_columns_of_the_outer_row() {
     let runtime = runtime_for_where_subqueries();
@@ -2035,6 +2232,9 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
     ] {
         for subquery in [
             "SELECT a_id FROM paid WHERE paid.a_id = acct.id",
+            "SELECT b.id FROM acct b WHERE b.row_no = acct.row_no",
+            "SELECT b.id FROM paid JOIN acct b ON b.id = paid.a_id WHERE b.row_no = acct.row_no",
+            "SELECT p.a_id FROM paid p WHERE p.a_id IN (SELECT b.id FROM acct b WHERE b.id = acct.id)",
             "SELECT a_id FROM paid WHERE plan = 'x'",
             "SELECT a_id FROM paid WHERE plan IS NULL",
             "SELECT id FROM paid",
@@ -2063,6 +2263,8 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
         ),
         ("SELECT a_id FROM paid WHERE created_at > 0", &[1, 3]),
         ("SELECT id FROM acct WHERE plan = 'y'", &[3, 4]),
+        ("SELECT id FROM acct WHERE acct.plan = 'y'", &[3, 4]),
+        ("SELECT b.id FROM acct b WHERE b.plan = 'y'", &[3, 4]),
     ];
     for (subquery, expected) in ALLOWED {
         let sql = format!("SELECT row_no FROM acct WHERE id IN ({subquery})");

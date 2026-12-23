@@ -75,6 +75,77 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Changing `durability.mode` while the server runs can lose confirmed rows** (measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens on a server that was started with
+  `REDDB_DURABILITY=strict`, when you change the mode with `SET CONFIG durability.mode`, for
+  example to `grouped` or `async`. In our tests, the server then lost all 40 rows that it had
+  confirmed after the change when it was killed. `POST /checkpoint` failed with
+  `page ownership WAL is not complete`.
+
+  **Choose the mode only at the start, with `REDDB_DURABILITY`,** and don't change it while the
+  server runs. A server that was started without this variable didn't lose rows in the same
+  test.
+
+  **If you already changed the mode, don't stop the server yet:**
+
+  1. Run `SET CONFIG durability.mode = 'strict'`. Without step 2, this protects only the rows
+     that you write from now on.
+  2. Run `POST /checkpoint` until it answers `200`. In our tests, the first call sometimes
+     answered `500` with `WAL queue offset differs from writer`, and the second one worked.
+     After that, a killed server kept all rows, changes and deletions.
+
+  If no checkpoint works, export the rows that were written in between with `SELECT`, before
+  you stop the server.
+- **With many vector collections, a primary can stop saving. After the next stop, it
+  doesn't start again** (measured in v1.62.23 and v1.62.24; a fix is being written). In our
+  tests this began at 159 to 215 vector collections with one row each, and at 317 graphs with
+  edges. Longer names lower the number. Empty collections don't count.
+
+  We have seen this only on servers started with `--role primary`. A server without that role
+  had no error with 700 vector collections. We haven't tested clusters. Tables, documents and
+  graphs without edges had no error with 700 collections of each kind.
+
+  **How to notice it:** `CREATE` fails with `truncated native string payload`,
+  `POST /checkpoint` answers `500`, and `GET /health` answers `503`. `/health/ready` still
+  answered `200` in our test.
+
+  **How to avoid it:** stay well below 100 vector collections and graphs with edges. Keep the
+  vectors of several groups in one collection, and tell them apart in the metadata:
+
+  ```sql
+  CREATE VECTOR articles DIM 2 METRIC cosine;
+  INSERT INTO articles VECTOR (dense, content, metadata) VALUES
+    ([0.8, 0.2], 'Account recovery', {"team": "support"}),
+    ([0.9, 0.1], 'Billing', {"team": "finance"});
+  VECTOR SEARCH articles SIMILAR TO [1, 0] WHERE team = 'support' LIMIT 5;
+  ```
+
+  **If you see this error, don't stop the server.** Stop writing to it, and copy your data
+  out first. Reads still work. Dropping collections doesn't help any more.
+
+  - Tables and documents: use `SELECT`.
+  - Vectors: use `GET /collections/articles/scan?offset=0&limit=100`, and continue with
+    `next_offset` until it is `null`. `SELECT` doesn't return the numbers of a vector.
+    Neither of them returns the metadata, so take that from your own source.
+
+  **If the server no longer starts,** keep a copy of the whole data folder and don't delete
+  anything. You can still export tables, one at a time. With a vault, set
+  `REDDB_CERTIFICATE` too:
+
+  ```sh
+  red dump --path data.rdb -c orders -o orders.jsonl
+  ```
+
+  In our test, all confirmed rows of the tables were in the export. `red dump` can't export
+  vectors or graphs.
+- **With many tables, `GET /health` can answer `503` permanently, although the server works**
+  (measured in v1.62.24; a fix is being written). In our test this began at about 320 tables
+  with names of 40 letters. Longer names lower the number. Queries, `CREATE` and checkpoints
+  still work, and a restart doesn't change it.
+
+  **If your platform restarts the server when a check fails, let it check `/health/live`.** To
+  decide whether to send requests, use `/health/ready`. Both answered `200` in this state.
+  `GET /ready` answers `503` too.
 - **Don't join a view. A `JOIN` with a view gives wrong rows, and a `DELETE` that uses
   one can delete every row** (not fixed in v1.62.24). There is no error. In v1.62.23, 50
   of the 55 simple joins with a view that we tried were wrong, also with a view like
@@ -169,9 +240,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   In a `JOIN`, `AS OF` is a syntax error. `INSERT INTO ... SELECT ... AS OF` gives an
   error too, and inserts nothing.
-- **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
-  value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
-  (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
+- **Up to v1.62.24, constants in a select list can change. `INSERT ... SELECT` then
+  stores the changed value, and a `DELETE` or `UPDATE` with such a subquery can hit the
+  wrong rows** (measured in v1.62.23). There is no error. It happens to text
   that can be read as a number (also `nan` and `infinity`), to empty text, and to
   numbers with only zeros after the point, like `2.0`:
 
@@ -195,8 +266,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   In a subquery, `DELETE FROM c WHERE phone NOT IN (SELECT '+5511999990000' FROM t)`
   also removes the rows with that phone number. `NOT IN ('+5511999990000')` is right.
 
-  **From v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
+  **In v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
   is an error:** see the next entry.
+
+  The upgrade doesn't repair values that are already stored. A column that got its name
+  from such a constant can have another name after it: the subquery `(SELECT '007')`
+  gave a column `LIT:7`, and now gives `LIT:007`. Use `AS` to choose the name.
 
   On one table, `GROUP BY` and functions in `HAVING` and `ORDER BY` use the changed
   value too: `GROUP BY n / 2.0` puts 2 and 3 in one group, and
@@ -222,15 +297,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   | In the subquery | Write instead |
   |---|---|
-  | text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
-  | a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
-  | another subquery in the select list | run it first and use its value |
+  | only in v1.62.24: text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
+  | only in v1.62.24: a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
+  | only in v1.62.24: another subquery in the select list | run it first and use its value |
   | a window function in `ORDER BY` | `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY n DESC) AS r FROM g) s ORDER BY r LIMIT 1` |
   | a view, except a materialized one | read its tables directly |
 
   The first three rows also apply to `GROUP BY` and to functions in `HAVING` and
-  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` still accept all of these, and
-  can use the wrong rows.
+  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` accept all of these. They can use
+  the wrong rows, up to v1.62.24 also with the first three.
 - **Over HTTP, a parameter like `2.0` counts as an integer, so a division with it can
   lose its fraction** (measured in v1.62.23, not fixed in v1.62.24). There is no error.
   With `n` = 5 in an `INT` column and `"params": [2.0]`, `n / $1` is 2 instead of 2.5,
@@ -243,8 +318,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `SELECT`, `WHERE` and `UPDATE ... SET` all use the wrong result. A `DELETE` with
   `f IN (SELECT n / $1 FROM t)` deletes the rows with 2 and keeps those with 2.5. **From
   v1.62.24, an `UPDATE` with this subquery changes the wrong rows in the same way.** Up
-  to v1.62.23 it changed none. It isn't refused like `n / 2.0`, because the server only
-  receives the integer.
+  to v1.62.23 it changed none. There is no error, because the server only receives the
+  integer.
 
   Write `n / CAST($1 AS FLOAT)`. It was right in the `SELECT`, `WHERE`, `DELETE` and
   `SET` in both versions, and in the `UPDATE` with the subquery from v1.62.24.
@@ -261,7 +336,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
   | Way to set the mode | Result |
   |---|---|
   | `REDDB_DURABILITY` | works at every start |
-  | `SET CONFIG durability.mode` | works at once, but only until the next restart |
+  | `SET CONFIG durability.mode` | don't use it: it lasts only until the next restart, and [can lose rows](#known-issues) |
   | `PUT /config/durability.mode` | no effect, although the answer is `200` |
   | `durability.mode` in the configuration file | no effect |
   | `REDDB_DURABILITY_MODE` | no effect |
@@ -1402,6 +1477,85 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   We didn't test this statement with orders whose `customer_id` is empty.
+- **In a sharded cluster, a server that missed a `CREATE TABLE` accepts rows without the
+  table's rules** (not new: measured in v1.62.23 and v1.62.24; a fix is planned). When the
+  first row reaches that server, it makes the table by itself, without rules such as
+  `DEFAULT` and `UNIQUE`. The rows that this server owns then lack their default values, and
+  it accepts duplicates. There is no error. A queue that the server missed isn't found on it.
+
+  This happens in three cases:
+
+  1. A server is down during the `CREATE`, even if the `CREATE` answers ok.
+  2. A server comes back with an empty disk.
+  3. The `CREATE` is refused with
+     `collection placement not committed by supervisor quorum`.
+
+  **Create tables and queues while all servers of the cluster are up.** If it's too late for
+  that:
+
+  - **A server was down:** when it's back, and before anyone writes a row to the table, connect
+    to that server and run `CREATE TABLE IF NOT EXISTS` with the same definition. We tested
+    this with tables, not with queues.
+  - **The `CREATE` was refused:** on the server that refused it, run `DROP TABLE` or
+    `DROP QUEUE`, then the `CREATE` again. If `DROP` says `not found`, the `CREATE` is enough.
+    `DROP` also deletes the rows that were already written to the table.
+  - **A server came back with an empty disk:** we have no tested way to repair this.
+
+  **Once the table has rows, `CREATE TABLE IF NOT EXISTS` answers ok but repairs nothing.**
+  Missing default values and duplicates stay, and new rows can still break the rules.
+- **In a cluster, some writes can be lost, although the server answers with success** (not new;
+  a fix is planned). Create the table first with `CREATE TABLE`. Then write only with SQL over
+  `POST /query`, or with `query()` of our clients. Other writes can be lost or change only a
+  part of the rows:
+  - `psql` and other PostgreSQL tools, and `COPY`;
+  - `insert`, `bulkInsert` and `inputStream` of the clients;
+  - the `/collections/…` addresses;
+  - the first `INSERT` into a table that was not created before.
+
+  If this happened to you, stop writing to that table and copy the data folders of all servers.
+
+  **`SELECT` through the PostgreSQL port can also return only a part of the rows,** without an
+  error, when the cluster has more servers than copies of each row
+  ([`replication_factor`](https://docs.reddb.io/guide/cluster/#collection-replication)).
+  Backups made with `pg_dump` can be incomplete for the same reason. Read with SQL over
+  `POST /query`, and don't use `pg_dump` there.
+
+  Single servers, and a primary with replicas, are not affected.
+- **`red delete` deletes nothing, although it reports `ok`** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). It answers `delete ok (0 rows affected)`. `DELETE` and `UPDATE`
+  with `WHERE _entity_id = ...` also change nothing, although `SELECT` finds the row with that
+  condition. **If you deleted data with `red delete`, check whether it is still there.** Use SQL
+  with `rid`:
+
+  ```sh
+  red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
+  ```
+
+- **Over gRPC, a document that you read by its `rid` can arrive as invalid JSON** (measured in
+  v1.62.23 and v1.62.24; a fix is planned). It happens with `SELECT * FROM events WHERE rid = 1029`
+  on documents: the text in `result_json` contains the document in a binary form. The stored
+  document is right. Use `WHERE rid IN (1029)`, or HTTP. Tables are not affected.
+- **Don't name a table or collection `any`, `_any`, `entity`, `universal` or `mixed`**
+  (measured in v1.62.24; a fix is planned). `SELECT ... FROM mixed` then also returns rows of
+  other tables, while `COUNT(*)` is right. Use another name.
+- **On a replica, approximate vector search can miss new vectors** (measured in v1.62.24; a fix
+  is planned). `VECTOR SEARCH ... MODE APPROXIMATE` doesn't find vectors that arrive after the
+  first approximate search on that replica. The vectors are stored. Use the default search,
+  `MODE EXACT`: it found every vector in our tests. A restart only helps for the vectors that
+  the replica has at that moment.
+- **`SEARCH CONTEXT ... DEPTH n` can leave out connected nodes of a graph** (measured in v1.62.23
+  and v1.62.24; a fix is planned), without an error, after the first checkpoint or a restart.
+  To read the neighbours of a node, use
+  `GRAPH NEIGHBORHOOD 'alice' DEPTH 2 DIRECTION both`.
+- **Binary answers over RedWire can contain `NULL` instead of a value** (measured in v1.62.23 and
+  v1.62.24; a fix is planned). This affects columns of the types `BIGINT`, `DECIMAL`, `DATE`,
+  `UUID`, `BLOB` and `EMAIL`, without an error. The stored data is right. Only programs that ask
+  for binary answers are affected, such as those that call `query_binary_with` of the Rust
+  client. The usual query calls of our clients don't. Use those.
+- **Some driver calls are refused** (not new; a fix is planned). Over gRPC and HTTP, `insert`,
+  bulk insert, `get` and `delete` by ID can return an error, depending on the driver. Nothing is
+  stored in that case. Use `query()` with SQL, or RedWire. `get` over RedWire tells only whether
+  the item exists. [See the table](../clients/drivers.md#which-calls-work).
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a
@@ -1442,6 +1596,35 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already happened, change the queue to `DURABLE` again. The messages are delivered once
   their deadline has passed. See
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
+- **`ROLLBACK` doesn't undo every queue command. Messages can be lost** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). With `COMMIT`, everything is right.
+
+  **On a server that isn't a primary,** this affects messages that were stored before the last
+  checkpoint or restart:
+
+  | In a transaction, then `ROLLBACK` | What happens |
+  |---|---|
+  | `QUEUE POP`, `QUEUE ACK`, or a `QUEUE NACK` that uses up the last attempt | These messages are lost |
+  | `QUEUE PURGE` | All messages of the queue are lost |
+  | `QUEUE MOVE` | Refused with `message '…' is no longer available on queue '…'`. Nothing is lost |
+
+  `QUEUE MOVE` is also refused for these messages outside a transaction.
+
+  **After `QUEUE MOVE` and `ROLLBACK`, the messages can be in both queues** and are delivered
+  twice. This happens with newer messages, and on a primary with all of them.
+
+  **While a transaction with `QUEUE POP` is open, another consumer can get the same messages**
+  with `QUEUE POP`, `QUEUE READ` or `QUEUE MOVE`. After the `COMMIT`, they were delivered
+  twice. If both consumers use a transaction and both send `ROLLBACK`, the messages are lost.
+
+  **Run queue commands outside a transaction.** Instead of `QUEUE MOVE`, read the messages,
+  push them to the other queue, and then acknowledge them. If the work stops between the last
+  two steps, a message can be in both queues.
+- **`ROLLBACK` doesn't undo tree commands. Data can be lost** (not new: measured in v1.62.23 and
+  v1.62.24; a fix is planned). After `TREE INSERT`, `TREE DELETE`, `TREE MOVE` or
+  `TREE REBALANCE` and a `ROLLBACK`, the links between the existing nodes are gone.
+  `TREE DELETE` also loses the node. After `DROP TREE`, the tree stays deleted. Run tree
+  commands outside a transaction.
 - **A crash can bring back queue messages that a transaction had already removed** (not new:
   measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
   `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power
@@ -1601,18 +1784,19 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - **In a stream with a retention period, a row without `created_at` doesn't appear in
   `SELECT`** (not new: measured in v1.62.23, not fixed in v1.62.24). The row is stored, and
   `COUNT(*)` includes it. Always write `created_at` in the `INSERT`, with `NOW()`.
-- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart**
-  (not new: measured in v1.62.23, not fixed in v1.62.24). `CA_QUERY` and `ML_CLASSIFY` then
-  return `NULL` without an error. Register both again after every start, and run
-  `CA_REFRESH`.
+- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart
+  in versions up to v1.62.24.** `CA_QUERY` and `ML_CLASSIFY` then return `NULL` without an
+  error. In those versions, register both again after every start. Later versions keep them,
+  except on a read-only server or a replica. The results of an aggregate are not kept in any
+  version, so run `CA_REFRESH` after a start.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as
 pending. See
-[`src/storage/query/executors/window.rs`](../../src/storage/query/executors/window.rs),
-[`src/storage/query/executors/cte.rs`](../../src/storage/query/executors/cte.rs),
+[`window.rs`](../../../crates/reddb-engine/src/query/executors/window.rs),
+[`cte.rs`](../../../crates/reddb-server/src/storage/query/executors/cte.rs),
 and
-[`src/storage/query/executors/aggregation.rs`](../../src/storage/query/executors/aggregation.rs)
+[`aggregation.rs`](../../../crates/reddb-engine/src/query/executors/aggregation.rs)
 for the surface.
 
 ## Planned for Future Releases

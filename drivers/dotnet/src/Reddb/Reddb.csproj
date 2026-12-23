@@ -15,8 +15,8 @@
     <Authors>RedDB Authors</Authors>
     <Description>Official .NET driver for RedDB. Speaks the RedWire binary protocol and the JSON HTTP API.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <RepositoryUrl>https://github.com/reddb/reddb</RepositoryUrl>
-    <PackageProjectUrl>https://github.com/reddb/reddb</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/reddb-io/reddb</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/reddb-io/reddb</PackageProjectUrl>
     <PackageTags>reddb;database;sql;driver;redwire</PackageTags>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>

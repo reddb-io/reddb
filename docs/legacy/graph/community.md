@@ -2,6 +2,9 @@
 
 Community detection algorithms find groups of densely connected nodes within the graph.
 
+**Over HTTP, [declare the analysis](../api/http.md#graph-analytics) once before the first call.** Without it,
+the answer is `409`. The SQL commands don't need this.
+
 ## Louvain
 
 The Louvain algorithm maximizes modularity through iterative optimization:
