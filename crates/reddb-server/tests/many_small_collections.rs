@@ -11,13 +11,19 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const CHILD_PATH: &str = "REDDB_TEST_MANY_SMALL_COLLECTIONS";
-/// The page lists the descriptors of 115 of them.
+/// The page lists the descriptors of fewer than 140 of them.
 const VECTOR_COLLECTIONS: usize = 150;
 
 /// The numbers have no leading zeros, so a new name moves the end of the page to
-/// another part of a descriptor. Only a cut inside a name made the list unreadable.
+/// another part of a descriptor. A cut inside a name made the list unreadable.
 fn vectors(number: usize) -> String {
     format!("vectors_{number}_{}", "x".repeat(28))
+}
+
+/// Here the page always ends inside the numbers of the same descriptor. The list
+/// was cut as well, but nothing reported it.
+fn vectors_of_one_length(number: usize) -> String {
+    format!("vectors_{number:03}_{}", "x".repeat(16))
 }
 
 fn open(path: &Path) -> RedDBRuntime {
@@ -37,8 +43,8 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-fn add_vectors(runtime: &RedDBRuntime, number: usize) {
-    let name = vectors(number);
+fn add_vectors(runtime: &RedDBRuntime, name: fn(usize) -> String, number: usize) {
+    let name = name(number);
     run(
         runtime,
         &format!("CREATE VECTOR {name} DIM 2 METRIC cosine"),
@@ -53,9 +59,9 @@ fn add_vectors(runtime: &RedDBRuntime, number: usize) {
     );
 }
 
-fn verify_vectors(runtime: &RedDBRuntime, count: usize) {
+fn verify_vectors(runtime: &RedDBRuntime, name: fn(usize) -> String, count: usize) {
     for number in 0..count {
-        let name = vectors(number);
+        let name = name(number);
         let found = runtime
             .execute_query(&format!("VECTOR SEARCH {name} SIMILAR TO [1,0] LIMIT 2"))
             .unwrap_or_else(|error| panic!("search {name}: {error}"))
@@ -99,15 +105,30 @@ impl Drop for Killed {
 
 #[test]
 fn more_vector_collections_than_one_page_lists_survive_a_kill_and_a_stop() {
+    survive_a_kill_and_a_stop(
+        "more_vector_collections_than_one_page_lists_survive_a_kill_and_a_stop",
+        vectors,
+    );
+}
+
+#[test]
+fn more_vector_collections_with_names_of_one_length_survive_a_kill_and_a_stop() {
+    survive_a_kill_and_a_stop(
+        "more_vector_collections_with_names_of_one_length_survive_a_kill_and_a_stop",
+        vectors_of_one_length,
+    );
+}
+
+fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let path = Path::new(&path);
         let runtime = open(path);
         for number in 0..VECTOR_COLLECTIONS {
-            add_vectors(&runtime, number);
+            add_vectors(&runtime, name, number);
         }
         runtime.checkpoint().expect("checkpoint");
         verify_healthy(&runtime);
-        add_vectors(&runtime, VECTOR_COLLECTIONS);
+        add_vectors(&runtime, name, VECTOR_COLLECTIONS);
         std::fs::write(path.with_extension("ready"), "").expect("ready");
         std::thread::sleep(Duration::from_secs(600));
         return;
@@ -116,11 +137,7 @@ fn more_vector_collections_than_one_page_lists_survive_a_kill_and_a_stop() {
     let path = directory.path().join("data.rdb");
     let mut child = Killed(
         Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "more_vector_collections_than_one_page_lists_survive_a_kill_and_a_stop",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env(CHILD_PATH, &path)
             .spawn()
             .expect("spawn"),
@@ -137,7 +154,7 @@ fn more_vector_collections_than_one_page_lists_survive_a_kill_and_a_stop() {
     drop(child);
 
     let runtime = open(&path);
-    verify_vectors(&runtime, VECTOR_COLLECTIONS + 1);
+    verify_vectors(&runtime, name, VECTOR_COLLECTIONS + 1);
     let store = runtime.db().store();
     let header = store.physical_file_header().expect("header");
     let listed = store
@@ -159,15 +176,15 @@ fn more_vector_collections_than_one_page_lists_survive_a_kill_and_a_stop() {
     assert_eq!(published, named);
     run(
         &runtime,
-        &format!("DROP VECTOR {}", vectors(VECTOR_COLLECTIONS)),
+        &format!("DROP VECTOR {}", name(VECTOR_COLLECTIONS)),
     );
-    add_vectors(&runtime, VECTOR_COLLECTIONS);
+    add_vectors(&runtime, name, VECTOR_COLLECTIONS);
     drop(store);
     close_and_scrub(runtime, &path);
 
     let runtime = open(&path);
     verify_healthy(&runtime);
-    verify_vectors(&runtime, VECTOR_COLLECTIONS + 1);
+    verify_vectors(&runtime, name, VECTOR_COLLECTIONS + 1);
 }
 
 #[test]
@@ -176,7 +193,7 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
     let path = directory.path().join("data.rdb");
     let runtime = open(&path);
     for number in 0..3 {
-        add_vectors(&runtime, number);
+        add_vectors(&runtime, vectors, number);
     }
     close_and_scrub(runtime, &path);
 
@@ -212,8 +229,8 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
     }
 
     let runtime = open(&path);
-    verify_vectors(&runtime, 3);
-    add_vectors(&runtime, 3);
+    verify_vectors(&runtime, vectors, 3);
+    add_vectors(&runtime, vectors, 3);
     runtime.checkpoint().expect("checkpoint");
     verify_healthy(&runtime);
     let store = runtime.db().store();
@@ -235,7 +252,7 @@ fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
     drop(store);
     close_and_scrub(runtime, &path);
     let runtime = open(&path);
-    verify_vectors(&runtime, 4);
+    verify_vectors(&runtime, vectors, 4);
     verify_healthy(&runtime);
 }
 
