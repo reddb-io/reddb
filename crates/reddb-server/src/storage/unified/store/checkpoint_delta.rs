@@ -1913,6 +1913,33 @@ impl UnifiedStore {
         self.volume_deltas.is_in_flight(collection)
     }
 
+    /// The lease for a checkpoint that maintenance of `collection` waits for;
+    /// `None` while it would copy the collection or repeat costly work.
+    pub(crate) fn claim_delta_for_maintenance(
+        self: &Arc<Self>,
+        collection: &str,
+    ) -> Option<VolumeDeltaHandoff> {
+        let manager = self.get_collection(collection)?;
+        let deferred = self
+            .checkpoint_versions
+            .read()
+            .get(collection)
+            .and_then(|version| version.publication_deferral.as_ref())
+            .is_some_and(|deferral| deferral.last.elapsed() < VOLUME_CHECKPOINT_DEFERRAL_BACKOFF);
+        if deferred
+            || !manager.backing_is_free()
+            || self.volume_deltas.heavy_sorted_cooldown_active()
+            || !self.volume_deltas.try_claim(collection)
+        {
+            return None;
+        }
+        Some(VolumeDeltaHandoff {
+            store: Arc::clone(self),
+            collection: collection.to_owned(),
+            completed: false,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn claim_volume_delta_handoff_for_test(
         self: &Arc<Self>,
