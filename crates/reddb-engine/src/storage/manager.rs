@@ -2907,6 +2907,11 @@ impl SegmentManager {
         }
         let mut deleted = Vec::new();
         for &id in ids {
+            // Look for a walk before loading the row. A row that is loaded and
+            // then left there slows down every read until a later pass (B-728).
+            if self.backing.try_write_for(wait).is_none() {
+                break;
+            }
             self.materialize_backing_entity(id)?;
             let Some(mut backing) = self.backing.try_write_for(wait) else {
                 break;

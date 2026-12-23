@@ -6877,6 +6877,10 @@ mod tests {
                 .expect("maintenance removal");
             assert!(removed.is_empty(), "the walk still excludes the removal");
             assert!(
+                manager.get_with(victim, |_| ()).is_none(),
+                "the row was loaded and stays in memory"
+            );
+            assert!(
                 began.elapsed() < Duration::from_secs(2),
                 "maintenance waited for the walk"
             );
