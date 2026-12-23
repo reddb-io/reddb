@@ -217,9 +217,10 @@ production rather than `:latest`.
       - "55055:55055"     # gRPC API / replica control plane
 ```
 
-Three standard container transports. PG wire (`--pg-bind`) and a separate
+Three standard container transports. PG wire (`--pg-bind`) and an additional
 admin port (via `RED_ADMIN_BIND`) are off by default; turn them on if you need
-them.
+them. `/admin/*` and `/metrics` also stay reachable on port 5000, so block them
+in your proxy.
 
 ```yaml
     volumes:
