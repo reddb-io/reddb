@@ -15,12 +15,13 @@ CREATE VIEW active_users AS
 
 -- use as any table
 SELECT count(*) FROM active_users;
-SELECT * FROM active_users WHERE last_seen > '2026-01-01';
+-- last_seen is a TIMESTAMP: 1767225600 is 2026-01-01 00:00 UTC, in seconds
+SELECT * FROM active_users WHERE last_seen > 1767225600;
 ```
 
 Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
-body — a `SELECT * FROM active_users WHERE last_seen > '2026-01-01'`
-evaluates `status = 'active' AND last_seen > '2026-01-01'` against
+body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
+evaluates `status = 'active' AND last_seen > 1767225600` against
 the base table, not a two-pass scan.
 
 `CREATE OR REPLACE VIEW` updates an existing definition and flushes
