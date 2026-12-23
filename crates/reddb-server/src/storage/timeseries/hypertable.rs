@@ -417,6 +417,8 @@ pub(crate) struct SqlProjection {
     pub time_column: String,
     pub rows: u64,
     pub sum_exact: bool,
+    /// `None`: the seal is from an older version. A checkpoint finds out.
+    pub value_types: Option<reddb_file::physical_metadata::SealedValueTypes>,
     pub blocks: Vec<std::sync::Weak<SealedColumnBlock>>,
     /// Half-open `[start_ns, end_ns_exclusive)` windows of chunks that are NOT
     /// covered by `blocks` (such as an active open tail chunk left unsealed by

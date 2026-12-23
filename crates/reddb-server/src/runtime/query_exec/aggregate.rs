@@ -6523,7 +6523,23 @@ fn columnar_range_state(
     record_ts_clock_count_batch(clock_resolved, clock_fallback);
     crate::runtime::query_budget::charge(0)?;
     if need_sum {
-        state.fill_sum_float(sum, state.count);
+        use reddb_file::physical_metadata::SealedValueTypes;
+        // The answer has the type that the rows give: a whole number, unless
+        // one of the summed values is a FLOAT.
+        let has_float = match proof.value_types {
+            Some(SealedValueTypes::Integers) => false,
+            Some(SealedValueTypes::Floats) => true,
+            // The whole table has a FLOAT.
+            Some(SealedValueTypes::Mixed) if filter.is_none() => true,
+            // Only the rows can tell 1 + 2 from 0.5 + 2.5.
+            _ if state.count > 0 && sum.fract() == 0.0 => return Ok(None),
+            _ => true,
+        };
+        if has_float {
+            state.fill_sum_float(sum, state.count);
+        } else {
+            state.fill_sum_int(sum as i128, state.count);
+        }
     }
     Ok(Some(state))
 }

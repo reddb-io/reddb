@@ -389,7 +389,7 @@ impl RedDBRuntime {
         // never during open, on a cache hit, or on a hot-path volume delta
         // (where `SqlProjection` already fails closed on `backing_revision`
         // drift, avoiding O(N^2) whole-table scans under streaming writes).
-        if !is_volume_delta && self.revalidate_sealed_projections() {
+        if !is_volume_delta && self.revalidate_sealed_projections(true) {
             if self.inner.db.snapshot().is_paged()
                 && store.checkpoint_deferred_collections().is_empty()
             {
