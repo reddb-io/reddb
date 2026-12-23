@@ -1,7 +1,7 @@
 # Git for Data — Walkthrough
 
-Hands-on tour of the VCS layer. Uses the `red` CLI against an
-in-memory database — every command runs in milliseconds.
+Hands-on tour of the VCS layer with the `red` CLI. For the same steps in SQL, see the
+[tutorial](../guides/git-for-data.md).
 
 ## Setup
 
@@ -10,27 +10,23 @@ cargo build --release --bin red
 alias red=./target/release/red
 ```
 
-All commands below use an in-memory database (no `--path` flag).
-To persist state between commands, pass `--path /tmp/demo.rdb` on
-every invocation.
+**Add `--path /tmp/demo.rdb` to every command below.** Without it, each command
+starts with an empty database and keeps nothing. The CLI opens the file itself,
+so don't run a server on it at the same time.
 
 ## 0. Opt a user collection into VCS (required before AS OF)
 
 User collections are non-versioned by default — VCS only touches
-what you explicitly opt in. Three equivalent interfaces:
+what you explicitly opt in. In SQL:
 
 ```sql
 ALTER TABLE users SET VERSIONED = true;   -- SQL DDL
 ```
 
-```bash
-red vcs versioned on users                -- CLI
-```
+Or with the CLI:
 
 ```bash
-curl -X PUT http://localhost:5000/collections/users/vcs \
-  -H 'content-type: application/json' \
-  -d '{"versioned": true}'
+red vcs versioned on users
 ```
 
 Works *retroactively*: you can opt in after creating the table,
@@ -145,103 +141,60 @@ $ red vcs checkout main
 $ red vcs merge feature-x
 merged (non-ff)
 commit <merge-hash>
-merge_state ms:<16-hex>
 ```
 
-A merge commit with two parents (`main`'s previous tip and
-`feature-x`'s tip) was created. `red.vcs.merge_state` holds the
-metadata for any conflicts that arose.
+The new commit has two parents: `main`'s previous tip and the tip of `feature-x`.
 
-On an empty database there are no user-data conflicts, so
-`outcome.conflicts == []`. When user rows diverge on both sides,
-`red.vcs.conflicts` gets populated — see §10.
+If both branches changed the same field of a row to different values, the merge
+finds a conflict. It then changes no data, and the branch takes no further commits
+until the conflict is resolved. Compare the branches before you merge, see step 10.
 
-## 7. Cherry-pick a single commit
+## 7. Apply a single commit
 
-Apply the effect of one commit onto the current HEAD:
+The CLI has no command for this. Start the server and use SQL. This takes one
+commit from another branch into `main`:
 
-```bash
-$ red vcs commit "on-main-a"
-$ red vcs commit "on-main-b"
-$ red vcs branch pick-src
-$ red vcs checkout pick-src
-$ red vcs commit "bugfix on pick-src"   # this is the one we want on main
-
-$ red vcs checkout main
-$ red vcs resolve pick-src              # show the head of pick-src
-<pick-src-head-hash>
-
-# (Currently the CLI doesn't expose cherry-pick directly — use
-# the REST surface or the library API.)
+```sql
+CHECKOUT main;
+CHERRY PICK '<hash>';
 ```
 
-HTTP equivalent (session-scoped):
+The message of the new commit starts with `cherry-pick: `. The first commit of a
+database can't be picked, and a merge commit can't either.
 
-```bash
-curl -X POST http://localhost:5000/repo/sessions/1/cherry-pick \
-  -H 'content-type: application/json' \
-  -d '{"commit":"<pick-src-head-hash>",
-       "author":{"name":"alice","email":"alice@example.com"}}'
+## 8. Undo a commit
+
+This is SQL too:
+
+```sql
+REVERT '<hash>';
 ```
 
-The new commit on `main` has a message starting with
-`"cherry-pick: "` and records a `cp:<16hex>` merge_state with the
-metadata needed to later apply the picked delta to user data
-(Phase 6.2 work).
-
-## 8. Revert
-
-Create a commit that inverses the effect of an earlier commit:
-
-```bash
-# library / REST call
-vcs.revert(connection_id, "<target-hash>", author)
-```
-
-The new commit's message is `"Revert \"<original message>\""`;
-`rv:<16hex>` merge_state holds the inverted diff.
+The new commit has the message `Revert "<original message>"`. It undoes everything
+in that commit, for every table with versions.
 
 ## 9. Reset
 
 ```bash
-$ red vcs reset <older-hash> --soft
+$ red vcs reset <older-hash> --mode soft
 ```
 
-`main` now points at `<older-hash>`. Working-set base_commit moves
-with it. Data isn't touched — `SELECT * FROM users` still returns
-the tip data (this is Phase 6.2 territory).
+`main` now points at `<older-hash>`, and the data stays as it is. With
+`--mode hard`, the data goes back to that commit too.
 
-`--hard` currently returns `not yet implemented`; use `--soft`
-or `--mixed` until the MVCC rewind lands.
+## 10. Compare two branches
 
-## 10. Inspect conflicts
-
-After a non-fast-forward merge that did mutate the same user
-entities on both sides:
+`red vcs impact` runs the same query on both and prints the rows that differ:
 
 ```bash
-$ red vcs log --limit 1 --json | jq '.data[0]'
-{"hash":"<merge-hash>", ...}
-
-$ curl -s http://localhost:5000/repo/merges/ms:<id>/conflicts | jq
-[
-  {
-    "id": "ms:<id>:users/42",
-    "collection": "users",
-    "entity_id": "42",
-    "base":   { "name": "Alice", "role": "viewer" },
-    "ours":   { "name": "Alice", "role": "admin" },
-    "theirs": { "name": "Alice", "role": "editor" },
-    "conflicting_paths": ["role"],
-    "merge_state_id": "ms:<id>"
-  }
-]
+$ red vcs impact main feature-x "SELECT id, role FROM users ORDER BY id"
+1 → 1 rows
+- {"id":1,"role":"owner"}
++ {"id":1,"role":"editor"}
 ```
 
-Each conflict row embeds the full JSON bodies at `base`, `ours`,
-and `theirs` snapshots so tooling can render a 3-way merge UI
-without re-fetching anything. `conflicting_paths` comes straight
-from the recursive `merge_json` crate.
+The first line of the output has the two commit hashes; it is left out here. In
+SQL, read each branch with `AS OF BRANCH`, see the next step.
 
 ## 11. SQL time-travel
 
@@ -286,7 +239,7 @@ red vcs commit "refactor: module B"
 
 # review what moved
 red vcs log --branch refactor --limit 10
-curl "http://localhost:5000/repo/commits/main/diff/refactor" | jq
+red vcs impact main refactor "SELECT id, name, role FROM users ORDER BY id"
 
 # merge back
 red vcs checkout main
@@ -302,17 +255,10 @@ red vcs tag v1.0 main
 
 ## 13. What's still manual
 
-Conflict resolution persists the selected base, ours, theirs or deletion choice.
-After every conflict is resolved, committing applies the merged data and moves
-HEAD atomically. Hard reset restores the chosen historical data view and starts
-a fresh writer epoch.
-
 - **Remote push/pull** — Phase 7. Today the VCS is single-node;
   replication of commits/refs rides on the existing WAL + CDC
   pipeline, but there's no high-level `vcs push`/`vcs pull` yet.
-- **Cherry-pick/revert CLI** — currently runtime + REST only.
-  `red vcs cherry-pick` / `red vcs revert` are a small wiring
-  exercise away.
+- **`CHERRY PICK` and `REVERT`** work in SQL only, not in the CLI.
 
 See the [architecture doc](./architecture.md) for how each piece
 fits together, and the [command reference](./commands.md) for

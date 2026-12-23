@@ -329,8 +329,10 @@ backup.
 
 > [!WARNING]
 > `REVERT`, `RESET` and the `red vcs` commands do the same if you use them on the
-> commit of a migration. They also remove the other rows in that commit. Check
-> with `red vcs diff` what a commit holds before you revert it.
+> commit of a migration. They also remove the other rows in that commit. Compare
+> each table with versions first: stop the server and run
+> [`red vcs impact`](../vcs/commands.md#red-vcs-impact-base-head-select---path-file)
+> with the commit before, the commit, and a `SELECT`.
 
 ---
 

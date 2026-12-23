@@ -1,6 +1,6 @@
 # Git for Data — Command Reference
 
-Exhaustive reference for every VCS entry point: CLI, REST, SQL.
+Reference for the version control commands: the CLI and the SQL statements.
 See [overview](./overview.md) for concepts and [walkthrough](./walkthrough.md)
 for a tour.
 
@@ -8,19 +8,22 @@ for a tour.
 
 ## CLI: `red vcs <subcommand>`
 
+**Stop the server first.** These commands open the database file themselves. While the
+server runs, use the [SQL statements](#sql-statements).
+
 Global flags accepted by every subcommand:
 
 | Flag | Meaning |
 |------|---------|
-| `--path`, `-d` | Persistent database file. Omit for in-memory. |
+| `--path`, `-d` | Database file. Without it, each command starts with an empty database and keeps nothing. |
 | `--connection`, `-c` | Connection id for workset scoping (default `1`). |
 | `--json`, `-j` / `--output json` | Machine-readable output. |
 | `--author`, `--email` | Author identity (commit / merge / cherry-pick / revert). Default `reddb@localhost`. |
 
 ### `red vcs commit <message>`
 
-Create a commit from the current HEAD / workset. No data yet
-required — empty commits are accepted (`allow_empty: true`).
+Create a commit on the current branch. It can be empty. With `-m`, the text after
+`-m` is the message.
 
 ```bash
 red vcs commit "initial" --author alice --email alice@example.com
@@ -87,13 +90,12 @@ Merge `branch` into the current HEAD.
 - `--ff-only`: fail if not fast-forward.
 - `--no-ff`: always create a merge commit.
 
-### `red vcs reset <target> [--soft|--mixed|--hard]`
+### `red vcs reset <target> [--mode soft|mixed|hard]`
 
 Move the branch ref + workset base to `target`.
 
-- `--soft` / `--mixed`: move only the ref + workset. Data
-  untouched.
-- `--hard`: returns `not yet implemented` — Phase 6.2 work.
+- `--mode soft` and `--mode mixed` (the default) move the branch and leave the data as it is.
+- `--mode hard` also restores the data of that commit.
 
 ### `red vcs impact <base> <head> <select> --path <file>`
 
@@ -188,102 +190,77 @@ red vcs resolve refs/tags/v1.0
 
 ---
 
-## REST API
+## SQL statements
 
-RESTful, collection-centric. Resources live under `/repo/*`
-(repository-global state: refs, commits, sessions, merges) and
-`/collections/{name}/*` (per-collection aspects). Every response
-uses the standard `{ ok, result }` / `{ ok, error }` envelope.
+They work over HTTP (`POST /query`), RedWire and the drivers. There are no
+separate HTTP endpoints for branches and commits.
 
-### Cheat sheet
+| Statement | What it does |
+|-----------|--------------|
+| `ALTER TABLE users SET VERSIONED = true` | Turn on versions for a table |
+| `SELECT collection, versioned FROM red.versioned` | List the collections with versions |
+| `CHECKPOINT 'message' [AUTHOR 'Name <email>']` | Make a commit on the current branch |
+| `SELECT hash, height, author_name, message FROM red.commits ORDER BY height DESC` | List the commits of the current branch |
+| `CREATE BRANCH feature [FROM main]` | Create a branch |
+| `SELECT name, target FROM red.branches` | List the branches |
+| `DROP BRANCH feature` | Remove a branch |
+| `CREATE TAG 'v1.0'` | Mark the current commit |
+| `SELECT name, target FROM red.tags` | List the tags |
+| `DROP TAG 'v1.0'` | Remove a tag |
+| `CHECKOUT feature` | Switch to a branch, a tag or a commit |
+| `SELECT head_ref, head_commit FROM red.status` | Show the current branch and commit |
+| `MERGE feature` | Merge a branch into the current one |
+| `CHERRY PICK '<hash>'` | Apply one commit to the current branch |
+| `REVERT '<hash>'` | Undo one commit with a new commit |
+| `RESET [SOFT \| MIXED \| HARD] TO main` | Move the current branch. The default is `MIXED`; `HARD` also restores the data |
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET    | `/repo` | Repo summary: branch count, tag count, versioned collections, default branch |
-| GET    | `/repo/refs[?prefix=...]` | List all refs (branches + tags) |
-| GET    | `/repo/refs/heads` | List branches |
-| POST   | `/repo/refs/heads` | Create branch (`{name, from?, connection_id?}`) |
-| GET    | `/repo/refs/heads/{name}` | Show one branch |
-| PUT    | `/repo/refs/heads/{name}` | Move branch to commit (`{commit}` — soft-reset semantics) |
-| DELETE | `/repo/refs/heads/{name}` | Delete branch |
-| GET    | `/repo/refs/tags` | List tags |
-| POST   | `/repo/refs/tags` | Create tag (`{name, target, annotation?}`) |
-| GET    | `/repo/refs/tags/{name}` | Show one tag |
-| DELETE | `/repo/refs/tags/{name}` | Delete tag |
-| GET    | `/repo/commits?branch=&limit=&skip=&from=&to=&no_merges=` | List commits (topo walk) |
-| POST   | `/repo/commits` | Create commit from session's workset (`{message, author, connection_id, committer?, allow_empty?}`) |
-| GET    | `/repo/commits/{hash}` | Show single commit |
-| GET    | `/repo/commits/{a}/diff/{b}[?collection=&summary=true]` | Diff between two commit-ish specs |
-| GET    | `/repo/commits/{a}/lca/{b}` | Lowest common ancestor |
-| GET    | `/repo/sessions/{conn}` | Working-set status for that connection |
-| POST   | `/repo/sessions/{conn}/checkout` | Switch HEAD (`{kind: branch\|tag\|commit, target, force?}`) |
-| POST   | `/repo/sessions/{conn}/merge` | Merge into current HEAD (`{from, author, strategy?, message?}`) |
-| POST   | `/repo/sessions/{conn}/reset` | Reset HEAD (`{target, mode: soft\|mixed\|hard}`) |
-| POST   | `/repo/sessions/{conn}/cherry-pick` | (`{commit, author}`) |
-| POST   | `/repo/sessions/{conn}/revert` | (`{commit, author}`) |
-| GET    | `/repo/merges/{msid}` | Merge-state summary |
-| GET    | `/repo/merges/{msid}/conflicts` | List unresolved conflicts for that merge |
-| POST   | `/repo/merges/{msid}/conflicts/{cid}/resolve` | Resolve one conflict (`{value}`) |
-| GET    | `/collections/{name}/vcs` | Is this collection versioned? |
-| PUT    | `/collections/{name}/vcs` | Opt in or out (`{versioned: true \| false}`) |
+Put names with characters such as `-` or `.` in quotes: `CREATE BRANCH 'feature-x'`.
 
-### Example: fast-forward merge end-to-end
+> [!WARNING]
+> `CHECKOUT` over HTTP or gRPC changes the branch for all HTTP and gRPC clients.
+> Run branch commands only on the primary, never on a replica.
+>
+> Other users of the server can read checkpoint messages, branch names and tag names.
+> Don't write secrets into them.
 
-```bash
-# 1. Opt the users collection into VCS (collection-centric)
-curl -X PUT http://localhost:5000/collections/users/vcs \
-  -H 'content-type: application/json' \
-  -d '{"versioned": true}'
+### Example: change data on a branch and merge it
 
-# 2. Create a commit from connection 1's workset
-curl -X POST http://localhost:5000/repo/commits \
-  -H 'content-type: application/json' \
-  -d '{
-    "connection_id": 1,
-    "message": "seed users",
-    "author": {"name":"alice","email":"alice@example.com"},
-    "allow_empty": true
-  }'
-# 201 { ok, result: { hash, parents, height, ... } }
+```sql
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
+ALTER TABLE users SET VERSIONED = true;
+INSERT INTO users (id, name, age) VALUES (1, 'Alice', 33);
+CHECKPOINT 'seed users' AUTHOR 'Alice <alice@example.com>';
 
-# 3. Branch, switch, make more commits
-curl -X POST http://localhost:5000/repo/refs/heads \
-  -d '{"name":"feature","connection_id":1}'
-curl -X POST http://localhost:5000/repo/sessions/1/checkout \
-  -d '{"kind":"branch","target":"feature"}'
-curl -X POST http://localhost:5000/repo/commits \
-  -d '{"connection_id":1,"message":"feat 1","author":{...},"allow_empty":true}'
+CREATE BRANCH feature FROM main;
+CHECKOUT feature;
+UPDATE users SET age = 34 WHERE id = 1;
+CHECKPOINT 'correct the age of alice';
 
-# 4. Merge back into main
-curl -X POST http://localhost:5000/repo/sessions/1/checkout \
-  -d '{"kind":"branch","target":"main"}'
-curl -X POST http://localhost:5000/repo/sessions/1/merge \
-  -d '{"from":"feature","author":{"name":"alice","email":"alice@example.com"}}'
-# 200 { ok, result: { fast_forward: true, conflicts: [], merge_commit: {...} } }
-
-# 5. Inspect history
-curl 'http://localhost:5000/repo/commits?branch=main&limit=5'
-curl http://localhost:5000/repo/commits/<hash>/diff/<other-hash>
-curl 'http://localhost:5000/repo/commits/<hash>/lca/<other-hash>'
+CHECKOUT main;
+SELECT age FROM users AS OF BRANCH 'feature' WHERE id = 1;
+MERGE feature;
+SELECT age FROM users WHERE id = 1;
 ```
 
-### Status codes
+Commit your changes on both branches before you merge. If both branches changed
+the same field to different values, `MERGE` answers `conflicts=1`, changes no
+data, and the branch takes no further commits until the conflict is resolved. So
+[compare the branches first](../guides/git-for-data.md#5-compare-the-two-branches).
 
-| Code | Meaning |
-|------|---------|
-| 200  | OK (existing resource or read) |
-| 201  | Created (commit, branch, tag) |
-| 204  | No content (successful DELETE, successful conflict resolve) |
-| 400  | Invalid body / bad request (malformed JSON, missing field, invalid config) |
-| 404  | Resource not found (commit hash, branch, tag, collection) |
-| 405  | Method not allowed on this path |
-| 409  | Conflict (e.g., delete of a protected branch) |
-| 500  | Internal (unexpected storage or engine error) |
+`MERGE` can be refused with `finish active transactions before moving branch history`
+although no transaction is open. Run `CHECKPOINT '…'` right before the `MERGE`. If the
+`CHECKPOINT` is refused with the same text, run it again.
 
-Every error body:
+**Don't use events to keep a copy of a table if you work on branches.** A change on a
+branch sends its event right away, not when the branch is merged, and `MERGE` sends no
+events for the changes it brings in. So the copy can miss merged changes and contain
+changes that were never merged.
+
+A failed statement answers with status 400, or 404 if the branch, tag or commit
+doesn't exist:
 
 ```json
-{ "ok": false, "error": "branch `refs/heads/main` is protected" }
+{ "ok": false, "error": "not found: tag `refs/tags/v9` does not exist" }
 ```
 
 ---

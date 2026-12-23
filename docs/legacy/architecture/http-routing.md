@@ -89,7 +89,6 @@ Native RedDB APIs should converge under `/v1/*` by product domain:
 /v1/ops/*
 /v1/ai/*
 /v1/graph/*
-/v1/repo/*
 /v1/config/*
 /v1/vault/*
 /v1/kv/*

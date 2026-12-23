@@ -57,8 +57,6 @@ properties:
             value: "true"
           - name: RED_AUTO_RESTORE
             value: "true"
-          - name: RED_BACKUP_ON_SHUTDOWN
-            value: "true"
           # This setup makes no online backups. See docs/legacy/operations/backup.md
           - name: RED_LOG_FORMAT
             value: "json"

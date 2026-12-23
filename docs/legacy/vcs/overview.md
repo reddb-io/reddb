@@ -3,52 +3,46 @@
 See [model validation](model-validation.md) for the current test inventory and
 the remaining work across collection models.
 
-> **Current limitation:** checkout changes VCS metadata but does not isolate
-> reads or writes by branch. Non-fast-forward merge records metadata and
-> conflicts, but does not apply merged data. Conflict resolution returns an
-> error and retains the conflict until data application is implemented.
-> Merges, cherry-picks and reverts that require data application return an error.
+> **Current limits:** On tables, `CHECKOUT` shows the data of the branch, and `MERGE`,
+> `CHERRY PICK` and `REVERT` change the data. See the model validation page for the other
+> models. A merge with conflicts changes no data, and the branch takes no further commits
+> until they are resolved. Run branch commands only on the primary.
 > Models with state outside the adopted MVCC entity history reject these
 > operations conservatively, including when their entity diff appears empty.
 > Graph entities inserted before versioning was enabled, or by older builds
 > without an MVCC creation xid, can appear in earlier `AS OF` snapshots.
-> Native entity and collection reads apply the connection's MVCC snapshot;
-> this does not provide branch isolation.
-> Do not rely on these operations for isolated
-> agent changes or reviewed publication of graph data.
+> Do not rely on these operations for reviewed publication of graph data.
 
 RedDB persists commits, branches, tags and `HEAD` in regular collections.
 Commits pin MVCC snapshots for the read and write paths that retain history.
-The operation inventory below includes metadata operations whose data semantics
-are still incomplete; it is not a claim of full Git semantics for collections.
+The list below is not a claim of full Git semantics for all collections.
 
 ## What you get
 
-| Operation | CLI | REST | SQL |
-|-----------|-----|------|-----|
-| Repo summary | — | `GET /repo` | — |
-| Commit | `red vcs commit` | `POST /repo/commits` | — |
-| Log | `red vcs log` | `GET /repo/commits?branch=&limit=` | — |
-| Show commit | — | `GET /repo/commits/{hash}` | — |
-| Branch create | `red vcs branch` | `POST /repo/refs/heads` | — |
-| Branch list | `red vcs branches` | `GET /repo/refs/heads` | — |
-| Branch move | — | `PUT /repo/refs/heads/{name}` | — |
-| Branch delete | — | `DELETE /repo/refs/heads/{name}` | — |
-| Tag create/list/delete | `red vcs tag` / `tags` | `POST/GET/DELETE /repo/refs/tags[/{name}]` | — |
-| Checkout | `red vcs checkout` | `POST /repo/sessions/{conn}/checkout` | — |
-| Merge | `red vcs merge` | `POST /repo/sessions/{conn}/merge` | — |
-| Cherry-pick | — | `POST /repo/sessions/{conn}/cherry-pick` | — |
-| Revert | — | `POST /repo/sessions/{conn}/revert` | — |
-| Reset (soft/mixed) | `red vcs reset` | `POST /repo/sessions/{conn}/reset` | — |
-| Status | `red vcs status` | `GET /repo/sessions/{conn}` | — |
-| Diff | — | `GET /repo/commits/{a}/diff/{b}` | — |
-| LCA | `red vcs lca` | `GET /repo/commits/{a}/lca/{b}` | — |
-| Merge conflicts | — | `GET /repo/merges/{msid}/conflicts` | — |
-| Resolve conflict | — | `POST /repo/merges/{msid}/conflicts/{cid}/resolve` | — |
-| Opt-in collection | `red vcs versioned on X` | `PUT /collections/{name}/vcs` | `ALTER TABLE ... SET VERSIONED = true` |
-| Check opt-in | `red vcs versioned check X` | `GET /collections/{name}/vcs` | — |
-| Resolve ref/hash | `red vcs resolve` | — | — |
-| Time-travel | — | — | `SELECT ... AS OF COMMIT\|BRANCH\|TAG\|TIMESTAMP\|SNAPSHOT ...` |
+| Operation | CLI | SQL |
+|-----------|-----|-----|
+| Commit | `red vcs commit` | `CHECKPOINT 'message'` |
+| Log | `red vcs log` | `SELECT ... FROM red.commits` |
+| Branch create | `red vcs branch` | `CREATE BRANCH x` |
+| Branch list | `red vcs branches` | `SELECT ... FROM red.branches` |
+| Branch delete | — | `DROP BRANCH x` |
+| Tag create | `red vcs tag` | `CREATE TAG 'x'` |
+| Tag list | `red vcs tags` | `SELECT ... FROM red.tags` |
+| Tag delete | — | `DROP TAG 'x'` |
+| Checkout | `red vcs checkout` | `CHECKOUT x` |
+| Merge | `red vcs merge` | `MERGE x` |
+| Cherry-pick | — | `CHERRY PICK '<hash>'` |
+| Revert | — | `REVERT '<hash>'` |
+| Reset | `red vcs reset` | `RESET [SOFT\|MIXED\|HARD] TO x` |
+| Status | `red vcs status` | `SELECT ... FROM red.status` |
+| Compare the result of a query | `red vcs impact` | — |
+| Common ancestor | `red vcs lca` | — |
+| Turn on versions | `red vcs versioned on X` | `ALTER TABLE ... SET VERSIONED = true` |
+| List collections with versions | `red vcs versioned list` | `SELECT ... FROM red.versioned` |
+| Resolve a name to a hash | `red vcs resolve` | — |
+| Read an older state | — | `SELECT ... AS OF COMMIT\|BRANCH\|TAG\|TIMESTAMP\|SNAPSHOT ...` |
+
+The CLI opens the database file itself, so stop the server first.
 
 SQL time-travel (`SELECT ... AS OF COMMIT '<hash>'`) reads retained entity
 versions through the commit's captured snapshot. Support depends on the
@@ -71,8 +65,7 @@ RedDB uses MVCC snapshots and internal collections:
 
 Explicit commits can retain historical data for the adopted MVCC paths, and
 diffs expose changes between those snapshots. Writes do not automatically create
-VCS commits. Branch-isolated agent edits, reviewed merge publication and schema
-versioning remain implementation work. Historical data also does not guarantee
+VCS commits. Schema versioning remains implementation work. Historical data also does not guarantee
 identical results from volatile functions or changing query definitions.
 
 ## Guarantees
@@ -114,15 +107,9 @@ ALTER TABLE users SET VERSIONED = true;
 ALTER TABLE sessions SET VERSIONED = false;
 ```
 
-```bash
-# REST — collection-centric PUT on the collection's /vcs aspect
-curl -X PUT http://localhost:5000/collections/users/vcs \
-  -H 'content-type: application/json' \
-  -d '{"versioned": true}'
-
-# Read current state
-curl http://localhost:5000/collections/users/vcs
-# → { "ok": true, "result": { "collection": "users", "versioned": true } }
+```sql
+-- Which collections have versions?
+SELECT collection, versioned FROM red.versioned;
 ```
 
 ### Retroactive opt-in
@@ -203,7 +190,7 @@ the same bare dot-notation pattern used by `ai.*`, `storage.*`, and friends.
 
 - [Architecture](./architecture.md) — MVCC integration, hashing,
   commit lifecycle
-- [Commands](./commands.md) — full reference for CLI, REST, SQL
+- [Commands](./commands.md) — full reference for the CLI and SQL
 - [Walkthrough](./walkthrough.md) — hands-on tutorial
 - [Guides: Git for Data](../guides/git-for-data.md) — end-to-end
   scenario with real data

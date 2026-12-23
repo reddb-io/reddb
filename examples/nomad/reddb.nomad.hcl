@@ -63,7 +63,6 @@ job "reddb" {
         RED_S3_BUCKET            = "reddb-prod"
         RED_S3_REGION            = "auto"
         RED_AUTO_RESTORE         = "true"
-        RED_BACKUP_ON_SHUTDOWN   = "true"
         # This setup makes no online backups. See docs/legacy/operations/backup.md
         RED_LOG_FORMAT           = "json"
         RED_LOG_LEVEL            = "info"

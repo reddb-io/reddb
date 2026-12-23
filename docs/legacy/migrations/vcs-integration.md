@@ -3,7 +3,7 @@
 Every applied migration creates a VCS commit. This is not a log entry or
 an audit row — it is a full commit in RedDB's version-control layer,
 carrying the same semantics as any other VCS commit: it is immutable,
-content-addressed, and can be reverted, diffed against, or used as a
+content-addressed, and can be compared or used as a
 time-travel target.
 
 See [Git for Data — Overview](/vcs/overview.md) for background on RedDB's
@@ -62,8 +62,8 @@ Write a new migration that reverses the change.
 > [!WARNING]
 > Don't revert the commit of a migration by hand. It also holds every other
 > change to versioned tables since the commit before it, so `REVERT` and `RESET`
-> also remove rows that others wrote in that time. Check with `red vcs diff` what
-> a commit holds before you revert it.
+> also remove rows that others wrote in that time. Compare each table with
+> versions first, [as shown below](#inspecting-migration-history-via-vcs-log).
 
 ---
 
@@ -194,18 +194,15 @@ commit c90d5512... migration: apply add_verified_at
 commit d481aa73... migration: apply backfill_verified_at
 ```
 
-You can also diff between two migration states:
+You can also compare a table between two commits. Stop the server first, because the
+command opens the file itself:
 
 ```bash
-red vcs diff a3f91c2d b72e4401
+red vcs impact a3f91c2d b72e4401 \
+  "SELECT id, verified_at FROM users ORDER BY id" --path data.rdb
 ```
 
-```
-collection: users
-  row 1: verified_at null → 2026-04-01 09:00:00
-  row 2: verified_at null → 2026-04-01 09:00:01
-  row 3: verified_at null → 2026-04-01 09:00:02
-```
+It prints the rows that differ: `-` for the first commit, `+` for the second one.
 
 ---
 
