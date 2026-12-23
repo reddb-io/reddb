@@ -659,8 +659,11 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
         let text = stderr(&output);
         assert!(output.status.success(), "{text}");
         assert_eq!(rows(&target, "SELECT id FROM notes").len(), 1);
+        // The last line, so that nobody misses it.
+        let last = text.lines().last().unwrap_or_default();
         assert_eq!(
-            text.contains("has no table definitions"),
+            last.contains("has no table definitions")
+                && last.contains("policies: notes. Add them before you give users access"),
             flags.is_empty(),
             "{text}"
         );

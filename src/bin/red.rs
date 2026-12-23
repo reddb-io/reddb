@@ -2718,9 +2718,12 @@ fn run_cli() {
                     eprintln!("restore error: {err}");
                     std::process::exit(1);
                 });
-            for note in &notes {
-                eprintln!("note: {note}");
-            }
+            // At the end, where nobody misses them.
+            let print_notes = || {
+                for note in &notes {
+                    eprintln!("note: {note}");
+                }
+            };
 
             let mut identities = std::collections::HashMap::<String, Vec<(String, i64)>>::new();
             let mut restored = 0usize;
@@ -3055,6 +3058,7 @@ fn run_cli() {
             let to_set = secrets.to_set();
             if (errors > 0 || to_set.is_some()) && json_mode {
                 let to_set = to_set.map(|text| format!(". {text}")).unwrap_or_default();
+                print_notes();
                 json_error(
                     "restore",
                     &format!(
@@ -3079,6 +3083,7 @@ fn run_cli() {
             if let Some(text) = &to_set {
                 eprintln!("incomplete: {text}.");
             }
+            print_notes();
             if errors > 0 || to_set.is_some() {
                 std::process::exit(1);
             }

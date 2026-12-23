@@ -48,7 +48,7 @@ another line than this one is reported, that row wasn't imported.
 | Line | Meaning |
 |---|---|
 | `note: not in this dump: ...` | Create these again, for example users and views. |
-| `note: this dump has no table definitions ...` | The dump is from an earlier version, or its first line is missing. The rows are in the database, but the new tables have no column types, keys, indexes, masks, tenancy and row policies. Create the tables first, and import into another new database. |
+| `note: this dump has no table definitions ...` | The dump is from an earlier version, or its first line is missing. The rows are in the database, but the new tables have no column types, keys, indexes, masks, tenancy and row policies. **Add them before you give users access:** create the tables first, and import into another new database. |
 | `incomplete: ...` | Something is missing until you set it again, such as a secret. The exit code is 1, but **the rows are in the database. Don't import the file a second time.** |
 | `line 12: ...` | This row wasn't imported. The exit code is 1. |
 | `restore error: ... No row was restored.` | Correct the cause and start again. |
