@@ -1,10 +1,16 @@
-# Remote Backends (S3, R2, NFS, Turso, D1, FS, HTTP)
+# Remote Backends (S3, R2, NFS, FS, HTTP)
 
 RedDB supports remote storage backends for serverless / replicated
 deployments. The backend stores snapshots, WAL segments, the unified
 `MANIFEST.json`, and (when enabled) the writer lease.
 
+A backend is no backup by itself. To see which setups support an online backup,
+read [Back up and restore](../operations/backup.md#online-backup).
+
 ## Available Backends
+
+**The official builds and images include `fs`, `nfs` and `http`.** S3 needs your
+own build with the Cargo feature `backend-s3`.
 
 | Backend | Feature flag | `RED_BACKEND=` | Conditional writes (CAS) |
 |---------|--------------|----------------|--------------------------|
@@ -12,11 +18,12 @@ deployments. The backend stores snapshots, WAL segments, the unified
 | Local filesystem | (always on) | `fs` | Content-hash + exclusive `flock` |
 | S3 / R2 / Floci / DO Spaces | `backend-s3` | `s3` | ETag + `If-Match` on PUT/DELETE |
 | Generic HTTP | `backend-http` | `http` | Opt-in via `RED_HTTP_CONDITIONAL_WRITES=true` |
-| Turso (libSQL) | `backend-turso` | `turso` | n/a — single-writer by construction |
-| Cloudflare D1 | `backend-d1` | `d1` | n/a — single-writer by construction |
 
 Pick the backend at runtime via `RED_BACKEND=...`; per-backend
 credentials and tuning use the `RED_<BACKEND>_*` family.
+
+The code also has backends for Turso (`backend-turso`) and Cloudflare D1
+(`backend-d1`), but `RED_BACKEND` doesn't accept them.
 
 ## Conditional-write contract
 
@@ -47,7 +54,7 @@ export RED_BACKEND=s3
 export RED_S3_BUCKET=reddb-prod
 export RED_S3_PREFIX=us-east-1/cluster-a
 export RED_S3_REGION=us-east-1
-export RED_S3_ACCESS_KEY_ID=AKIA...
+export RED_S3_ACCESS_KEY=AKIA...
 export RED_S3_SECRET_KEY_FILE=/run/secrets/s3-secret
 # Floci / R2: set the endpoint
 export RED_S3_ENDPOINT=https://abc.r2.cloudflarestorage.com
@@ -103,8 +110,8 @@ For appliances with a custom object-store API:
 
 ```bash
 export RED_BACKEND=http
-export RED_BACKEND_HTTP_URL=https://internal-store.example.com/reddb
-export RED_BACKEND_HTTP_AUTH_FILE=/run/secrets/http-auth
+export RED_HTTP_BACKEND_URL=https://internal-store.example.com/reddb
+export RED_HTTP_BACKEND_AUTH_HEADER_FILE=/run/secrets/http-auth
 export RED_HTTP_CONDITIONAL_WRITES=true        # opt-in; required for lease
 ```
 
@@ -117,30 +124,6 @@ The endpoint must implement:
 Without `RED_HTTP_CONDITIONAL_WRITES=true` the backend runs in
 plain-PUT mode (backup/restore only, no writer lease).
 
-## Turso
-
-```bash
-export RED_BACKEND=turso
-export RED_TURSO_URL=libsql://my-db.turso.io
-export RED_TURSO_TOKEN_FILE=/run/secrets/turso-token
-```
-
-Single-writer by construction; the writer lease is a no-op because
-Turso enforces single-writer at the libSQL layer.
-
-## Cloudflare D1
-
-```bash
-export RED_BACKEND=d1
-export RED_D1_ACCOUNT_ID=…
-export RED_D1_DATABASE_ID=…
-export RED_D1_TOKEN_FILE=/run/secrets/d1-token
-```
-
-Same single-writer property as Turso. Best for very small datasets
-behind Cloudflare Workers — D1 is not the right choice for
-multi-GB WAL traffic.
-
 ## Use Cases
 
 | Backend | Best For |
@@ -148,15 +131,11 @@ multi-GB WAL traffic.
 | Local file | Development, single-server production with fast NVMe |
 | S3 / R2 | Serverless writers, multi-region DR, the default for `RED_LEASE_REQUIRED=true` |
 | Generic HTTP | On-prem appliances, custom object stores |
-| Turso | Edge SQL, very small global datasets |
-| D1 | Cloudflare Workers integration |
 
 > [!WARNING]
 > Remote backends add network latency to manifest writes and segment
 > uploads, **not** to query reads (those serve from the local data
-> file). Tune `RED_BACKUP_INTERVAL_SECS` so per-segment uploads
-> happen often enough that a cold-start restore replays a small WAL
-> tail.
+> file).
 
 ## See also
 

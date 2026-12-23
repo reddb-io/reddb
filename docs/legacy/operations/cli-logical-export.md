@@ -2,7 +2,7 @@
 
 `red dump` writes the current rows of tables, documents and key-value
 collections as JSON lines. It is not a full copy: for recovery or moving a
-database, use a [physical backup or a snapshot and archived WAL](https://docs.reddb.io/guide/server/#backup).
+database, use a [stopped copy of the whole data folder](backup.md).
 
 > [!WARNING]
 > **Check dumps made with v1.61.0 to v1.62.23.** They can be empty or miss rows,

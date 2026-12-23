@@ -527,15 +527,18 @@ the way to change it.
 
 ### Backup & Recovery (`backup.*`, `wal.*`, `cdc.*`)
 
+Scheduled backups are [online backups](../operations/backup.md#online-backup).
+They only work for a database in a single file without a vault.
+
 | Key | Default | Description |
 |:----|:--------|:------------|
 | `backup.enabled` | `false` | Enable scheduled backups |
 | `backup.interval_secs` | `3600` | Backup interval (1 hour) |
-| `backup.retention_count` | `24` | Snapshots to keep |
-| `backup.upload` | `false` | Auto-upload to remote backend |
-| `backup.backend` | `local` | Backend: `local`, `s3`, `r2`, `turso`, `d1` |
-| `wal.archive.enabled` | `false` | Archive WAL segments before truncation |
-| `wal.archive.retention_hours` | `168` | WAL archive retention (7 days) |
+| `backup.retention_count` | `24` | Not used yet. Old backups are never removed |
+| `backup.upload` | `false` | Not used. A backup is uploaded when a store is set |
+| `backup.backend` | `local` | Not used to choose the store. Set `RED_BACKEND` instead |
+| `wal.archive.enabled` | `false` | Not used |
+| `wal.archive.retention_hours` | `168` | Not used yet |
 | `wal.archive.prefix` | `wal/` | Remote key prefix for WAL segments |
 | `cdc.enabled` | `true` | Enable change data capture |
 | `cdc.buffer_size` | `100000` | CDC event buffer capacity |

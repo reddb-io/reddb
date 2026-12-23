@@ -105,7 +105,7 @@ RedDB v0.1 (Beta) has the following known limitations:
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
-- Remote backends (S3, Turso, D1) add significant latency.
+- Remote backends add significant latency.
 - When several clients insert or update the same document at once with
   `INSERT INTO c DOCUMENT ... ON CONFLICT`, some statements fail with
   `serialization conflict` and change nothing. Run a failed statement again.
@@ -120,6 +120,10 @@ RedDB v0.1 (Beta) has the following known limitations:
 - A unique index on a graph does not reject a second node with the same value.
   `INSERT INTO g NODE ... ON CONFLICT` adds another node instead of using the
   existing one.
+- Use a [stopped copy of the whole data folder](../operations/backup.md) as your
+  backup, never only the `.rdb` file: such a copy can open without an error and
+  have fewer rows. Online backup works only for a single file without a vault,
+  and restores only to the moment of a backup. Official builds have no S3.
 - A row policy written for one kind of data, such as `ON DOCUMENTS OF c` or
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no

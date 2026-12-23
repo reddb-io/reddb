@@ -57,7 +57,8 @@ original. With Docker, unpack the backup into a new volume:
 docker volume create reddb-check
 docker run --rm -v reddb-check:/data -v "$PWD:/backup:ro" alpine \
   tar -C /data -xzf /backup/reddb-2026-12-22.tar.gz
-docker run -d --name reddb-check --user 10001:10001 \
+docker run -d --name reddb-check \
+  --user "$(docker inspect -f '{{.Config.User}}' reddb-vault)" \
   -p 127.0.0.1:5999:5000 -v reddb-check:/data \
   -e REDDB_CERTIFICATE="$(cat reddb_certificate.txt)" \
   ghcr.io/reddb-io/reddb:latest
@@ -67,6 +68,7 @@ Then log in and count the rows of a table:
 
 ```bash
 TOKEN=$(curl -s -X POST http://127.0.0.1:5999/auth/login \
+  -H 'Content-Type: application/json' \
   -d '{"username": "admin", "password": "..."}' | jq -r .token)
 curl -s -X POST http://127.0.0.1:5999/query \
   -H "Authorization: Bearer $TOKEN" \

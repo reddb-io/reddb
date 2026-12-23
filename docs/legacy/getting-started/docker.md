@@ -227,7 +227,7 @@ them.
 ```
 
 Named volume — the `.rdb` file lives at `/data/red/database.rdb`. Loss of this
-volume = total data loss unless you have backups configured.
+volume = total data loss unless you have a [backup](../operations/backup.md).
 
 ```yaml
     environment:
@@ -286,8 +286,8 @@ volumes:
   reddb-data:
 ```
 
-A named volume. For backups, mount a host path or a cloud-volume CSI
-driver instead.
+A named volume. To back it up, stop the server and copy the whole volume. See
+[Back up and restore](../operations/backup.md#with-docker).
 
 ---
 
@@ -320,12 +320,17 @@ http: listening on 0.0.0.0:5000
    docker compose -f examples/docker-compose.vault.yml pull
    ```
 
-2. (Optional) take a backup first:
+2. Make a backup. Stop the server and copy the whole volume:
 
    ```bash
-   curl -X POST http://127.0.0.1:5000/admin/backup \
-     -H "Authorization: Bearer $RED_ADMIN_TOKEN"
+   docker stop -t 60 reddb-vault
+   docker run --rm --volumes-from reddb-vault:ro -v "$PWD:/backup" alpine \
+     tar -C /data -czf /backup/reddb-before-upgrade.tar.gz .
    ```
+
+   `POST /admin/backup` doesn't work here, because this database has a vault.
+   [Check the backup](../operations/backup.md#check-the-backup) before you
+   continue.
 
 3. Recreate the container:
 

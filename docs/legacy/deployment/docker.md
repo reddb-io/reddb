@@ -68,7 +68,8 @@ default, pin `REDDB_DATA_PATH=/data/data.rdb` to keep opening its current data.
 The new default does not discover or migrate an existing database: an absent
 target can initialize a new database.
 
-To adopt the new path, first verify a complete native backup and record data,
+To adopt the new path, first make and check a
+[stopped copy](../operations/backup.md) of the whole volume, and record data,
 indexes and authentication checks. Stop every writer, inventory the complete
 native file family (including WAL, metadata and support directories), then
 relocate it on the same volume using the engine's filename/layout contract.
@@ -431,8 +432,7 @@ The repository ships several compose topologies under `examples/`:
 - `examples/docker-compose.replica.yml`: primary + one read replica
 - `examples/docker-compose.full.yml`: primary + two read replicas
 - `examples/docker-compose.remote.yml`: primary + replica + Floci for remote snapshot/WAL archive testing
-- `examples/docker-compose.backup.yml`: single server + Floci for remote backup flows
-- `examples/docker-compose.pitr.yml`: single primary + Floci for PITR and restore-point flows
+- `examples/docker-compose.backup.yml`: single server + Floci for [online backups](../operations/backup.md#online-backup)
 - `examples/docker-compose.serverless.yml`: single remote-backed serverless-style node + Floci
 - `examples/docker-compose.cluster.yml`: three symmetric cluster-shape members
 

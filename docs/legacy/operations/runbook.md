@@ -28,10 +28,10 @@ Required env minimum:
 | Variable | Purpose |
 |----------|---------|
 | `RED_HTTP_BIND_ADDR` | data-plane bind, e.g. `0.0.0.0:5000` |
-| `RED_BACKEND` | `s3`, `fs`, `http`, or `none` |
+| `RED_BACKEND` | `fs`, `nfs`, `http` or `none`; `s3` only in your own build with `backend-s3` |
 | `RED_BACKEND` keys | `RED_S3_*` / `RED_FS_PATH` / `RED_HTTP_BACKEND_URL` per backend |
-| `RED_AUTO_RESTORE` | `true` to rebuild from remote on empty volume |
-| `RED_BACKUP_ON_SHUTDOWN` | `true` to take a final backup on SIGTERM |
+| `RED_AUTO_RESTORE` | `true` to fetch the newest [online backup](backup.md#online-backup) into an empty volume |
+| `RED_BACKUP_ON_SHUTDOWN` | `true` to take a final online backup on SIGTERM, where the setup supports it |
 
 Sensitive values use the `_FILE` companion convention (Kubernetes Secret, Docker secrets, systemd `LoadCredential`):
 
@@ -113,48 +113,29 @@ curl -s http://<host>:<port>/metrics -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 
 ## 2. Backup and Restore
 
-Use a [complete physical backup](https://docs.reddb.io/guide/server/#backup)
-for paged stores and operational directories. Stop all writers before copying
-the store, including its companion files. A [logical JSONL export](cli-logical-export.md)
-omits schema and data needed for recovery.
+**Stop the server and copy its whole data folder.** See
+[Back up and restore](backup.md) for the commands, how to check a backup, and
+which setups support an online backup.
 
-### Trigger a backup
+### Trigger an online backup
 
-The online procedure below requires a supported single-file layout with a
-configured remote backend. Verify that `uploaded` is true and test recovery in
-isolation before relying on the archive.
+This only works for a database in a single file, without a vault, and with a
+remote store. The official builds have no S3.
 
 ```bash
 curl -X POST http://<host>:<port>/admin/backup \
   -H "Authorization: Bearer $RED_ADMIN_TOKEN"
 ```
 
-Returns `{ok, snapshot_id, uploaded, duration_ms}`. The unified `MANIFEST.json` at the configured `<prefix>/` is refreshed atomically; per-segment sidecars are published before the catalog updates.
+Check that the answer has `"uploaded": true`.
 
-### Restore from remote (cold start)
+### Restore an online backup
 
-Empty `/data` + `RED_AUTO_RESTORE=true` triggers an automatic restore on boot. To force a restore manually:
+Start the server with an empty data folder, `RED_AUTO_RESTORE=true` and the same
+store settings. It fetches the newest backup.
 
-```bash
-# Put the runtime in read-only first so writes can't race the swap
-curl -X POST http://<host>:<port>/admin/readonly \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-  -d '{"enabled": true}'
-
-curl -X POST http://<host>:<port>/admin/restore \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" \
-  -d '{"to_timestamp_ms": 1730000000000}'  # 0 = latest
-```
-
-Restore validates the snapshot SHA-256 and the WAL hash chain end-to-end. **A break aborts restore** with a typed error — the destination file is left in place for forensics.
-
-### Verify a restore drill in CI
-
-```bash
-cargo test --test drill_backup_restore_round_trip
-cargo test --test drill_pitr_target_time
-cargo test --test drill_pitr_chain_break_within_window
-```
+Don't use `POST /admin/restore` on a server that is in use. It writes to the
+database file that this server has open.
 
 ---
 
@@ -330,11 +311,11 @@ Do not wrap engine write paths in broad `catch_unwind` as an availability shortc
 Run quarterly:
 
 1. Pick a non-prod cluster.
-2. Snapshot current state (record current_lsn, last backup timestamp).
-3. Stop the primary (`docker stop`, `kubectl delete pod`, or `systemctl stop`).
-4. Wipe `/data`.
-5. Bring the pod back up with `RED_AUTO_RESTORE=true`.
-6. Verify post-restore: `red doctor` exits 0, `current_lsn` matches what was archived, sample row reads return expected payloads.
+2. Count the rows of a few tables.
+3. Stop the server and [copy its data folder](backup.md#make-a-backup).
+4. Restore the copy on another machine or volume, with the same certificate.
+5. Start a server on it.
+6. Check that `red doctor` exits 0, the counts are the same, and sample rows have the expected values.
 7. Document the drill outcome (duration, any warns, any data loss).
 
 The chaos test suite (`tests/chaos_*` and `tests/drill_*`) covers the unhappy paths automatically; the manual drill covers the operator workflow + integration with your environment.

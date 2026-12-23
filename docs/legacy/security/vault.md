@@ -15,9 +15,9 @@ and [Risk ranking](#11-risk-ranking) first.
 > [!IMPORTANT]
 > The vault is sealed by a **certificate** that you receive once, on first
 > bootstrap. There is no key escrow, no recovery code, and no backdoor.
-> If you lose the certificate, the database is unrecoverable except via
-> a logical backup taken before the loss. Operators who skip the offline
-> backup of this certificate will, eventually, lose data.
+> If you lose the certificate, nothing can open the database or its backups.
+> Operators who skip the offline backup of this certificate will, eventually,
+> lose data.
 
 ---
 
@@ -1030,35 +1030,40 @@ generated:
 
 ### Rotation procedure
 
-The certificate is a **bootstrap-time** secret. Rotating it is a
-re-bootstrap from a logical backup, not an in-place key rotation.
+A database keeps its certificate for life. To get a new one, create a new
+database and move the rows. Table definitions, indexes, policies, users, API
+keys and secrets don't move with them. Neither do graph properties and
+connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](../operations/cli-logical-export.md#what-the-export-leaves-out).
+
+Use v1.62.24 or newer to export the rows. Exports from v1.61.0 to v1.62.23 can
+miss rows.
 
 ```bash
-# 1. Take a logical backup of the running primary
-curl -X POST http://primary:5000/admin/backup \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN"
+# 1. Stop the server and copy its whole data folder.
+#    See docs/legacy/operations/backup.md. Work on the copy.
 
-# 2. Bring up a fresh staging instance with a NEW certificate
-docker run --rm -v staging-data:/data ghcr.io/reddb-io/reddb:latest \
-  bootstrap --path /data/data.rdb \
-            --vault \
-            --username admin \
-            --password "$STAGING_ADMIN_PW" \
-            --print-certificate
-# capture the new cert
+# 2. Export the rows with the old certificate
+REDDB_CERTIFICATE_FILE=old-cert.txt \
+  red dump --path ./copy/data.rdb -o all.jsonl
 
-# 3. Restore the logical backup into staging
-curl -X POST http://staging:5000/admin/restore \
-  -H "Authorization: Bearer $STAGING_ADMIN_TOKEN" \
-  -d '{"snapshot_id":"<from step 1>"}'
+# 3. Keep only your own tables, for example customers and orders. The other
+#    lines are the old settings and the old vault.
+jq -c 'select(.collection == "customers" or .collection == "orders")' \
+  all.jsonl > rows.jsonl
 
-# 4. Verify staging works against your test workload
+# 4. Create the new database, and save its certificate
+red bootstrap --path ./new/data.rdb --vault --username admin \
+  --password-stdin --print-certificate < admin-password.txt > new-cert.txt
 
-# 5. Cut over: stop primary, swap volumes, point traffic at the
-#    new instance with the new cert in your secret manager.
+# 5. Start a server on it, and create the tables, indexes and policies again.
+#    Then stop it.
 
-# 6. Decommission the old volume and rotate every API key minted
-#    under the old vault — they're invalid in the new vault anyway.
+# 6. Import the rows
+REDDB_CERTIFICATE_FILE=new-cert.txt \
+  red restore --path ./new/data.rdb -i rows.jsonl
+
+# 7. Start the new database. Compare the row counts with the old one, create the
+#    users, API keys and secrets again, and switch your applications over.
 ```
 
 | Cadence guidance | Driver                                      |
@@ -1114,31 +1119,16 @@ Cross-reference with your secret-manager access log. A
 fail, and the vault refuses to open. The auth state, SCRAM verifiers,
 API key hashes, and `red.secret.*` payloads are **gone**.
 
-You have one option: restore the **user data** from a logical backup
-(`/admin/backup` snapshots include user collections; they do not
-include vault state) into a freshly bootstrapped database. This loses:
+**Backups don't help here**, because they need the same certificate. Without it,
+neither the server nor `red dump` opens the database.
 
-- All user accounts (re-create them from your IdP).
-- All API keys (re-issue them).
-- All session tokens (users re-authenticate).
-- All `red.secret.*` values (re-set them from your secret manager).
-- All `Value::Secret` columns (re-encrypted with the new vault key —
-  the old ciphertexts in the backup are unrecoverable).
+If the server is still running, don't stop it. It can still read everything:
 
-Practical steps:
-
-```bash
-# 1. Bootstrap a new instance with a NEW cert
-docker run --rm -v reddb-new:/data ghcr.io/reddb-io/reddb:latest \
-  bootstrap --path /data/data.rdb --vault --print-certificate
-
-# 2. Restore user collections only (skip auth state)
-curl -X POST http://new:5000/admin/restore \
-  -d '{"snapshot_id":"...","skip_vault":true}' \
-  -H "Authorization: Bearer $NEW_ADMIN_TOKEN"
-
-# 3. Re-issue user accounts, API keys, secrets
-```
+1. Read your rows out with `SELECT`, table by table, and save them.
+2. Create a new database with a new certificate, and store the certificate in
+   two places.
+3. Create the tables, indexes, policies, users, API keys and secrets again, and
+   insert the rows.
 
 ### Leaked cert (still have control)
 
@@ -1148,11 +1138,11 @@ the moment you fully cut over.
 1. **Isolate.** Lock down network access to the affected database. If
    the cert is also the entry point to your prod cluster, rotate
    workload identities first.
-2. **Verify backups.** Ensure you have a recent logical backup. If you
-   don't, take one immediately — the leaked cert still works.
+2. **Make a backup.** Stop the server and
+   [copy its whole data folder](../operations/backup.md#make-a-backup).
 3. **Plan the cutover window.** This is the rotation procedure from
    [section 12](#rotation-procedure), executed under incident response.
-4. **Bootstrap fresh.** New cert, fresh vault, restored user data.
+4. **Create the new database.** New cert, new vault, and the rows you moved.
 5. **Decommission old volume.** Wipe the old disk; do not retain it
    for forensics unless legally required (the leaked cert can decrypt
    it forever).

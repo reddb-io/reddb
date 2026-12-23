@@ -70,7 +70,7 @@ type from [section 1](#1-inventory).
 
 | Secret                      | Recommended cadence | Procedure                                                             | Rollback                                              |
 |:----------------------------|:--------------------|:----------------------------------------------------------------------|:------------------------------------------------------|
-| `REDDB_CERTIFICATE`         | Quarterly + on suspected leak | See [vault.md §12](../security/vault.md#rotation-procedure): bootstrap fresh DB, restore from logical backup, cut over | Restore old volume; the old cert still works on it    |
+| `REDDB_CERTIFICATE`         | Quarterly + on suspected leak | See [vault.md §12](../security/vault.md#rotation-procedure): create a new database, move the rows, switch over | Restore old volume; the old cert still works on it    |
 | Administrator password | On personnel change or suspected exposure | [Change the account password](#change-a-password), then update the secret manager | Use an authorized administrator to reset the password if needed |
 | `RED_ADMIN_TOKEN` | Per operator policy | Replace the credential in the secret manager and verify the operator identity | Keep the previous credential only while valid and uncompromised |
 | API keys | Before expiry | [Issue a replacement](../security/tokens.md#create-an-api-key), switch the application and check its identity | A replacement does not invalidate an existing key. [Check expiration and revocation](../security/tokens.md#revoking-an-api-key). |
@@ -156,32 +156,18 @@ as a P1 incident.
    replica.
 2. **Notify.** Alert on-call security + the data owner. Document the
    leak vector and time of detection.
-3. **Verify backups.** Confirm a logical backup exists less than 24h
-   old:
-
-   ```bash
-   curl http://primary:5000/admin/backups \
-     -H "Authorization: Bearer $RED_ADMIN_TOKEN" | jq '.[] | {id, taken_at}'
-   ```
-
-   If none exists, **take one now** — the leaked cert is still valid
-   on the running instance, so a backup is recoverable.
+3. **Make a backup.** Stop the server and
+   [copy its whole data folder](backup.md#make-a-backup). This copy opens
+   with the leaked certificate, so store it as carefully as the original.
 
 ### Plan and execute the rotation (T+30 min to T+4 hours)
 
 4. **Bootstrap a fresh DB** with a new certificate
    ([vault.md §4](../security/vault.md#4-bootstrap-cli--http)). Ship
    the new cert to the secret manager.
-5. **Restore user data** from the logical backup:
-
-   ```bash
-   curl -X POST http://new:5000/admin/restore \
-     -H "Authorization: Bearer $NEW_ADMIN_TOKEN" \
-     -d '{"snapshot_id":"<latest>","skip_vault":true}'
-   ```
-
-   `skip_vault: true` is critical — restoring vault state would bring
-   back the leaked credentials.
+5. **Move the rows** into the new database. See
+   [vault.md §12](../security/vault.md#rotation-procedure). Don't restore
+   the backup itself: it brings back the old vault and its certificate.
 6. **Re-issue admin and API keys.** None of the old keys carry over.
 7. **Re-set every `red.secret.*` value** from your application's
    secret store.
@@ -218,8 +204,7 @@ for a clean restore.
 
 | Artifact                       | Recommended cadence                          | Storage                                              |
 |:-------------------------------|:---------------------------------------------|:-----------------------------------------------------|
-| `.rdb` logical backup (`/admin/backup`) | Every 6h for prod, every 24h for staging | S3 + cross-region replica + lifecycle to Glacier  |
-| WAL archive                    | Continuous (configured by `RED_WAL_ARCHIVE_*`) | Same                                              |
+| [Stopped copy of the whole data folder](backup.md) | As often as the data you can afford to lose | Another machine and another region |
 | `REDDB_CERTIFICATE` (offline)  | Once + on every rotation                     | Tamper-evident envelope in physical safe + cloud SM   |
 | `REDDB_CERTIFICATE` (cloud SM) | Always live                                  | AWS SM / GCP SM / Azure Key Vault, multi-region replicated |
 | TLS cert + key                 | Per-rotation                                 | cert-manager + KMS                                   |
@@ -231,13 +216,10 @@ Test restore in staging every quarter. The drill validates:
 
 1. The cert backup is readable (you can decode the hex).
 2. The data backup is restorable into a fresh instance.
-3. The application reconnects with a new admin token.
-4. CDC consumers resume from the correct LSN after restore.
+3. The row counts are the same as in the original.
+4. The application can log in and work with the restored database.
 
-```bash
-# Simplified drill script — full version in scripts/dr-drill.sh
-make dr-drill PROFILE=staging
-```
+[Back up and restore](backup.md) has the commands.
 
 If the drill fails, that's a P2 finding — fix the gap, re-run the
 drill, document the result.
@@ -246,9 +228,9 @@ drill, document the result.
 
 | Scenario                          | Outcome                                                         |
 |:----------------------------------|:----------------------------------------------------------------|
-| Live primary lost, cert in cloud SM | Restore data backup into fresh instance + apply old cert → full recovery |
-| Live primary lost, cert lost       | Restore data backup into fresh instance with NEW cert + `skip_vault: true` → user data only, lose every credential and `red.secret.*` value |
-| Live primary running, cert lost    | DB still works (running process holds derived `vault_key`); next restart fails. Take a logical backup, bootstrap fresh, swap.  |
+| Live primary lost, cert in cloud SM | Restore the data folder and start the server with the same cert → full recovery up to the backup |
+| Live primary lost, cert lost       | **No recovery.** Neither the server nor `red dump` opens the database or its backups without the cert |
+| Live primary running, cert lost    | DB still works (running process holds derived `vault_key`); next restart fails. Don't stop it. [Read your rows out first](../security/vault.md#lost-cert-no-offline-backup) |
 
 ---
 

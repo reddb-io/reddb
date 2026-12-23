@@ -169,6 +169,7 @@
   - [Control Evidence Matrix](/compliance/control-evidence-matrix.md)
 
 - **Backup & Recovery**
+  - [Back Up and Restore](/operations/backup.md)
   - [CDC (Change Data Capture)](/api/http.md#cdc--change-data-capture)
   - [Scheduled Backups](/api/http.md#backups)
   - [WAL Archiving](/getting-started/configuration.md#backup--recovery-redbackup)
@@ -216,7 +217,7 @@
   - [Docker](/deployment/docker.md)
   - [Kubernetes and Helm](/deployment/kubernetes.md)
   - [Replication](/deployment/replication.md)
-  - [Remote Backends (S3, R2, Turso, D1)](/deployment/backends.md)
+  - [Remote Backends](/deployment/backends.md)
 
 - **Guides**
   - [Monorepo Structure](/dev/monorepo-structure.md)
