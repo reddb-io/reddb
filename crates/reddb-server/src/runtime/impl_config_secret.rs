@@ -378,11 +378,12 @@ pub(crate) fn show_config_json_result(
 }
 
 impl RedDBRuntime {
+    /// Returns whether something changed: deleting a missing secret stores nothing.
     pub(crate) fn set_internal_provider_secret(
         &self,
         key: &str,
         value: Option<String>,
-    ) -> RedDBResult<()> {
+    ) -> RedDBResult<bool> {
         self.reject_vault_transaction()?;
         if super::execution_context::current_tenant().is_some() {
             return Err(RedDBError::Query(
@@ -394,13 +395,13 @@ impl RedDBRuntime {
                 RedDBError::Query("secret storage requires an enabled vault".into())
             })?;
         self.check_secret_write_privilege(&auth, key)?;
-        match value {
-            Some(value) => auth.vault_kv_try_set(key.into(), value),
-            None => auth.vault_kv_try_delete(key).map(|_| ()),
+        let changed = match value {
+            Some(value) => auth.vault_kv_try_set(key.into(), value).map(|()| true),
+            None => auth.vault_kv_try_delete(key),
         }
         .map_err(|err| RedDBError::Query(err.to_string()))?;
         self.invalidate_result_cache();
-        Ok(())
+        Ok(changed)
     }
 
     /// Read a vault KV secret from the configured AuthStore, if present.

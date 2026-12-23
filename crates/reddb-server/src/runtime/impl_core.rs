@@ -1761,19 +1761,20 @@ impl RedDBRuntime {
             // DELETE SECRET key
             QueryExpr::DeleteSecret { ref key } => {
                 reject_engine_internal_vault_key(key)?;
-                if key.starts_with("red.secret.") {
-                    self.set_internal_provider_secret(key, None)?;
-                    return Ok(RuntimeQueryResult::ok_message(
-                        query.to_string(),
-                        &format!("secret deleted: {key}"),
-                        "delete_secret",
-                    ));
-                }
-                self.set_user_secret(key, None)?;
-                update_current_secret_value(key, None);
+                let deleted = if key.starts_with("red.secret.") {
+                    self.set_internal_provider_secret(key, None)?
+                } else {
+                    let deleted = self.set_user_secret(key, None)?;
+                    update_current_secret_value(key, None);
+                    deleted
+                };
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
-                    &format!("secret deleted: {key}"),
+                    &if deleted {
+                        format!("secret deleted: {key}")
+                    } else {
+                        format!("no secret with this name: {key}")
+                    },
                     "delete_secret",
                 ))
             }

@@ -1134,3 +1134,82 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
         .is_err());
     destination.checkpoint().expect("checkpoint");
 }
+
+/// B-699: a mistyped name was reported as deleted, and a new entry was stored.
+#[test]
+fn changing_a_missing_entry_stores_nothing_and_says_so() {
+    let _scope = scope(None, None, Role::Admin);
+    let directory = tempfile::tempdir().expect("directory");
+    let (runtime, _) = open(&directory.path().join("missing.rdb"));
+    let run = |sql: &str| {
+        runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let entries = |sql: &str| run(sql).result.records.len();
+    run("CREATE VAULT app WITH OWN MASTER KEY");
+    run("VAULT PUT app.token = 'first'");
+
+    for sql in ["DELETE VAULT app.tokne", "PURGE VAULT app.tokne"] {
+        let answer = run(sql);
+        assert_eq!(answer.affected_rows, 0, "{sql}");
+        assert!(
+            answer
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("no entry 'tokne'")),
+            "{sql}: {:?}",
+            answer.notice
+        );
+    }
+    let error = runtime
+        .execute_query("ROTATE VAULT app.tokne = 'second'")
+        .expect_err("rotate of a missing entry");
+    assert!(error.to_string().contains("no entry 'tokne'"), "{error}");
+    assert_eq!(entries("HISTORY VAULT app.tokne"), 0);
+    assert_eq!(entries("LIST VAULT app"), 1);
+
+    let deleted = run("DELETE VAULT app.token");
+    assert_eq!((deleted.affected_rows, deleted.notice), (1, None));
+    assert_eq!(run("DELETE VAULT app.token").affected_rows, 0);
+    assert!(runtime
+        .execute_query("ROTATE VAULT app.token = 'second'")
+        .is_err());
+    assert_eq!(entries("HISTORY VAULT app.token"), 2);
+
+    run("VAULT PUT app.token = 'again'");
+    run("ROTATE VAULT app.token = 'rotated'");
+    let purged = run("PURGE VAULT app.token");
+    assert_eq!((purged.affected_rows, purged.notice), (4, None));
+
+    run("SET SECRET acme.token = 'x'");
+    let message = |sql: &str| value(&runtime, sql, "message").display_string();
+    assert!(message("DELETE SECRET acme.tokne").contains("no secret with this name"));
+    assert!(message("DELETE SECRET acme.token").contains("secret deleted"));
+    assert!(message("DELETE SECRET acme.token").contains("no secret with this name"));
+}
+
+/// A transaction finds its own entries, and another connection does not.
+#[test]
+fn a_transaction_deletes_the_entry_it_has_just_made() {
+    let _scope = scope(None, None, Role::Admin);
+    let directory = tempfile::tempdir().expect("directory");
+    let (runtime, _) = open(&directory.path().join("own.rdb"));
+    let affected = |sql: &str| {
+        runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            .affected_rows
+    };
+    affected("CREATE VAULT app WITH OWN MASTER KEY");
+    set_current_connection_id(6991);
+    affected("BEGIN");
+    affected("VAULT PUT app.token = 'first'");
+    assert_eq!(affected("ROTATE VAULT app.token = 'second'"), 1);
+    set_current_connection_id(6992);
+    assert_eq!(affected("DELETE VAULT app.token"), 0);
+    set_current_connection_id(6991);
+    assert_eq!(affected("DELETE VAULT app.token"), 1);
+    assert_eq!(affected("DELETE VAULT app.token"), 0);
+    affected("COMMIT");
+}
