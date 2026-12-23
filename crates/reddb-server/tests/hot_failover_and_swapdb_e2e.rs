@@ -288,13 +288,25 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
 
     // 6) After a restart it stays on that timeline.
     let node_a = tokio::task::spawn_blocking(move || {
-        RedDBRuntime::with_options(
-            RedDBOptions::persistent(&path_a)
-                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("profile a")
-                .with_replication(ReplicationConfig::primary()),
-        )
-        .expect("restart A as primary")
+        // Background work of the dropped runtime may hold the file a little longer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let opened = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path_a)
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("profile a")
+                    .with_replication(ReplicationConfig::primary()),
+            );
+            match opened {
+                Err(error)
+                    if error.to_string().contains("Database is locked")
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                opened => break opened.expect("restart A as primary"),
+            }
+        }
     })
     .await
     .expect("join restart of A");
