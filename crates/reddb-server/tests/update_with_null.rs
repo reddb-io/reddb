@@ -47,7 +47,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<(Value, Value)> {
 
 /// Without quotes: the table keeps every result in a `TEXT` column.
 fn text(rows: &[(Value, Value)]) -> Vec<String> {
-    let line = |(id, v): &(Value, Value)| format!("{id} {v}").replace(''', "");
+    let line = |(id, v): &(Value, Value)| format!("{id} {v}").replace("'", "");
     rows.iter().map(line).collect()
 }
 
