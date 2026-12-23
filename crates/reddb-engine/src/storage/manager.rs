@@ -192,12 +192,6 @@ struct SourceProgress {
     tombstones_at_open: Option<usize>,
 }
 
-struct PhysicalRootCacheEntry {
-    segments: Vec<(u64, u64)>,
-    seed: u64,
-    root: u64,
-}
-
 /// Resumable physical maintenance positions. Weak sources let consolidation
 /// release retired payloads; a later sweep revisits any replacement segments.
 #[doc(hidden)]
@@ -838,7 +832,8 @@ pub struct SegmentManager {
     /// Used by index-only scan decisions.
     visibility_map: VisibilityMap,
     uuid_check: parking_lot::Mutex<Option<UuidCheck>>,
-    physical_root_cache: parking_lot::Mutex<Option<PhysicalRootCacheEntry>>,
+    /// Another number each time the collection is opened.
+    opening: u64,
     /// Disk-backed published collection view (reader-sharded to eliminate
     /// cross-core MESI cache-line bouncing on concurrent published point reads,
     /// `M-14`).
@@ -863,7 +858,7 @@ impl SegmentManager {
             row_constraint_stripes: Arc::new(std::array::from_fn(|_| CachePaddedMutex::new())),
             row_update_gate: Arc::new(RwLock::new(())),
             uuid_check: parking_lot::Mutex::new(None),
-            physical_root_cache: parking_lot::Mutex::new(None),
+            opening: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
             backing: ShardedRwLock::new(None),
             backing_revision: AtomicU64::new(0),
             unconfirmed_removals: parking_lot::Mutex::new(Vec::new()),
@@ -3537,23 +3532,12 @@ impl SegmentManager {
         (check.segments == self.checkpoint_revisions()).then_some(check.signature)
     }
 
-    /// Reuse the derived metadata fingerprint only while its rows and stats match.
+    /// Changes with every change of the rows in memory, without reading them.
+    /// The revisions start again when the collection is opened, so the number
+    /// of the opening is part of it.
     #[doc(hidden)]
-    pub fn cached_physical_root(&self, seed: u64, compute: impl FnOnce() -> u64) -> u64 {
-        let segments = self.checkpoint_revisions();
-        let mut cache = self.physical_root_cache.lock();
-        if let Some(previous) = cache.as_ref() {
-            if previous.seed == seed && previous.segments == segments {
-                return previous.root;
-            }
-        }
-        let root = compute();
-        *cache = Some(PhysicalRootCacheEntry {
-            segments,
-            seed,
-            root,
-        });
-        root
+    pub fn content_revision(&self) -> (u64, Vec<(u64, u64)>) {
+        (self.opening, self.checkpoint_revisions())
     }
 
     /// Visit rows in the same stable ID order as sorting `query_all`, without
