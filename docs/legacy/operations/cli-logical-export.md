@@ -174,8 +174,9 @@ If a table has no column that refuses text, let your application write the `id` 
   those values, and a table that declares such a column rejects the row. Ordinary text can still contain sensitive data.
 - Graphs, vectors, time series, queues and `CONFIG` collections can't be
   exported.
-- Expiry times, tags and other metadata are absent. Expired rows are left out,
-  and imported rows don't expire.
+- Expiry times, tags and other metadata are absent, and expired rows are left out.
+  **A row that had its own expiry time doesn't expire after the import.** In a table with
+  a default `TTL`, the time of every row starts again at the import.
 
 Virtual `red`, `red.*` and `__red_schema_*` collections are excluded because
 they are rebuilt by the runtime and cannot be inserted into. The exporter also selects
