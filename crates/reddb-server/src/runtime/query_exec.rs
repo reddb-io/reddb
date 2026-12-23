@@ -884,7 +884,10 @@ pub(super) fn execute_runtime_canonical_expr_node(
             {
                 // HYBRID's structured lane and vector-source subqueries must
                 // not bypass the relational authorization entry point.
-                return Ok(runtime.execute_query_expr(expr.clone())?.result.records);
+                let mut side = table.clone();
+                super::view_select::name_columns(&mut side, true);
+                let side = QueryExpr::Table(side);
+                return Ok(runtime.execute_query_expr(side)?.result.records);
             }
             let table_name = table.table.as_str();
             let table_alias = table.alias.as_deref().unwrap_or(table_name);
