@@ -585,11 +585,9 @@ impl<'a> KvAtomicOps<'a> {
             self.runtime
                 .check_vault_capability("vault:write", collection, key)
                 .map_err(RedDBError::Query)?;
-            let existed = self
-                .get_vault_entry(collection, key)?
-                .is_some_and(|entry| !entry.tombstone);
-            self.append_vault_version(collection, key, Value::Null, "delete", true, &[])?;
-            return Ok(existed);
+            return Ok(self
+                .append_vault_version(collection, key, Value::Null, "delete", true, &[])?
+                .is_some());
         }
 
         // Versioned KV — and ANY explicit transaction (`B-83`) — tombstones the
@@ -1972,6 +1970,8 @@ impl<'a> KvAtomicOps<'a> {
         }))
     }
 
+    /// Add a version to an entry. `None` means that there is no entry with this
+    /// name, or that it is deleted already; nothing is stored then (B-699).
     fn append_vault_version(
         &self,
         collection: &str,
@@ -1980,7 +1980,7 @@ impl<'a> KvAtomicOps<'a> {
         op: &str,
         tombstone: bool,
         tags: &[String],
-    ) -> RedDBResult<VaultEntry> {
+    ) -> RedDBResult<Option<VaultEntry>> {
         let lock_key = format!("vault/{}/{}", self.tenant.as_deref().unwrap_or(""), key);
         let lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _guard = lock.lock();
@@ -1989,7 +1989,14 @@ impl<'a> KvAtomicOps<'a> {
         let _snapshot_guard = super::execution_context::CurrentSnapshotGuard::install(
             self.runtime.vault_write_snapshot()?,
         );
+        if self
+            .get_vault_entry(collection, key)?
+            .is_none_or(|entry| entry.tombstone)
+        {
+            return Ok(None);
+        }
         self.append_vault_version_unlocked(collection, key, value, op, tombstone, tags)
+            .map(Some)
     }
 
     fn append_vault_version_unlocked(
@@ -2300,7 +2307,8 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub(crate) fn set_user_secret(&self, key: &str, value: Option<String>) -> RedDBResult<()> {
+    /// Returns whether something changed: deleting a missing secret stores nothing.
+    pub(crate) fn set_user_secret(&self, key: &str, value: Option<String>) -> RedDBResult<bool> {
         self.check_vault_capability("vault:write", "red.vault", key)
             .map_err(RedDBError::Query)?;
         self.ensure_default_vault()?;
@@ -2320,9 +2328,9 @@ impl RedDBRuntime {
                 key: key.into(),
             },
         };
-        self.execute_kv_command("", &command)?;
+        let changed = self.execute_kv_command("", &command)?.affected_rows > 0;
         self.invalidate_result_cache();
-        Ok(())
+        Ok(changed)
     }
 
     /// SQL references and Vault commands resolve the same entries. Legacy root
@@ -3509,6 +3517,11 @@ impl RedDBRuntime {
                     false,
                     tags,
                 )?;
+                let Some(entry) = entry else {
+                    return Err(RedDBError::NotFound(format!(
+                        "vault '{collection}' has no entry '{key}'; VAULT PUT creates it"
+                    )));
+                };
                 self.record_kv_watch_event(
                     crate::replication::cdc::ChangeOperation::Update,
                     collection,
@@ -3820,7 +3833,7 @@ impl RedDBRuntime {
                     affected_rows: purged as u64,
                     statement_type: "delete",
                     bookmark: None,
-                    notice: None,
+                    notice: (purged == 0).then(|| no_vault_entry(collection, key)),
                 })
             }
 
@@ -4235,6 +4248,17 @@ impl RedDBRuntime {
                         true,
                         &[],
                     )?;
+                    let Some(entry) = entry else {
+                        self.audit_vault_lifecycle(
+                            "delete",
+                            collection,
+                            key,
+                            crate::runtime::audit_log::Outcome::Success,
+                            "no entry with this name",
+                            None,
+                        );
+                        return Ok(vault_nothing_deleted(raw_query, collection, key));
+                    };
                     self.record_kv_watch_event(
                         crate::replication::cdc::ChangeOperation::Delete,
                         collection,
@@ -4451,6 +4475,43 @@ fn vault_write_result(
         statement_type,
         bookmark: None,
         notice: None,
+    }
+}
+
+fn no_vault_entry(collection: &str, key: &str) -> String {
+    format!("vault '{collection}' has no entry '{key}'; nothing was deleted")
+}
+
+/// The answer of `DELETE VAULT` without an entry: the columns of
+/// `vault_write_result`, but no version.
+fn vault_nothing_deleted(raw_query: &str, collection: &str, key: &str) -> RuntimeQueryResult {
+    let columns = [
+        ("ok", Value::Boolean(true)),
+        ("collection", Value::text(collection.to_string())),
+        ("key", Value::text(key.to_string())),
+        ("version", Value::Null),
+        ("fingerprint", Value::Null),
+        ("tombstone", Value::Null),
+        ("op", Value::text("delete")),
+        ("id", Value::Null),
+    ];
+    let mut result =
+        UnifiedResult::with_columns(columns.iter().map(|(name, _)| (*name).into()).collect());
+    let mut record = UnifiedRecord::new();
+    for (name, value) in columns {
+        record.set(name, value);
+    }
+    result.push(record);
+    RuntimeQueryResult {
+        query: raw_query.to_string(),
+        mode: reddb_rql::modes::QueryMode::Sql,
+        statement: "vault_delete",
+        engine: "vault",
+        result,
+        affected_rows: 0,
+        statement_type: "delete",
+        bookmark: None,
+        notice: Some(no_vault_entry(collection, key)),
     }
 }
 
