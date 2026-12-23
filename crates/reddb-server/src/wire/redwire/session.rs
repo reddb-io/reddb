@@ -3500,26 +3500,14 @@ fn param_to_request_value(value: RedWireParamValue) -> Result<ParamValue, String
     })
 }
 
-/// Run a write command and reply when the configured commit policy is met. A
-/// transaction does that at COMMIT. In a cluster the coordinator does it for the
-/// statements that it takes; other binary writes do not wait there yet.
+/// Run a write command and reply when the configured commit policy is met.
 pub(super) fn reply_after_commit_policy(
     runtime: &RedDBRuntime,
     frame: &Frame,
     write: impl FnOnce() -> Frame,
 ) -> Frame {
-    if runtime.cluster_coordinator().is_some() || runtime.current_xid().is_some() {
-        return write();
-    }
-    let confirmed = runtime
-        .validated_request_commit_policy(None)
-        .and_then(|policy| {
-            let (reply, lsn) = runtime.with_commit_lsn(write);
-            if reply.kind != MessageKind::Error {
-                runtime.enforce_commit_policy_for_policy(lsn, policy)?;
-            }
-            Ok(reply)
-        });
+    let confirmed =
+        runtime.write_under_commit_policy(write, |reply| reply.kind != MessageKind::Error);
     confirmed.unwrap_or_else(|error| {
         build_error_frame_lossy(
             frame.correlation_id,

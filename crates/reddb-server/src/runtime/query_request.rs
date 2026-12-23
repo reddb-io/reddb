@@ -1,4 +1,4 @@
-use super::{OwnedQueryResult, RedDBRuntime};
+use super::{OwnedQueryResult, RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::planner::reuse::mixes_up_values;
 use crate::storage::query::planner::shape::{bind_parameterized_query, parameterize_query_expr};
 use crate::storage::query::user_params;
@@ -658,6 +658,11 @@ impl<'a> QueryRequestExecutor<'a> {
     /// data is immutable: result clones share the complete allocation and keep
     /// materialized-read admission alive until their last owner drops.
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
+        self.run_bound(bound)
+            .and_then(|result| self.runtime.own_query_result(result))
+    }
+
+    fn run_bound(&self, bound: BoundRequest) -> RedDBResult<RuntimeQueryResult> {
         match &bound.statement {
             BoundStatement::Sql { sql, params, .. } => {
                 check_session_read_only_sql_with_params(sql, None, params.len())?
@@ -729,7 +734,7 @@ impl<'a> QueryRequestExecutor<'a> {
                 0,
                 false,
             )? {
-                return self.runtime.own_query_result(cluster_result);
+                return Ok(cluster_result);
             }
         }
         let result = match bound.statement {
@@ -784,7 +789,7 @@ impl<'a> QueryRequestExecutor<'a> {
             };
             self.runtime.enforce_commit_policy_for_policy(lsn, policy)?;
         }
-        self.runtime.own_query_result(result)
+        Ok(result)
     }
 
     pub fn execute(&self, request: QueryRequest) -> RedDBResult<OwnedQueryResult> {
@@ -809,6 +814,22 @@ impl<'a> QueryRequestExecutor<'a> {
         self.runtime
             .validated_request_commit_policy(commit_policy)
             .map(|_| ())
+    }
+}
+
+impl RedDBRuntime {
+    /// `execute_query` for a transport that sends plain SQL text. A write answers
+    /// only when the configured commit policy is met.
+    pub(crate) fn execute_query_under_commit_policy(
+        &self,
+        sql: &str,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        if self.policy_to_wait_for().is_none() {
+            return self.execute_query(sql);
+        }
+        let prepared = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(self, &prepared);
+        executor.run_bound(executor.bind(QueryRequest::sql(sql, Vec::new()))?)
     }
 }
 

@@ -254,6 +254,43 @@ impl RedDBRuntime {
         }
     }
 
+    /// The commit policy, if writes on this server wait for replicas. With the
+    /// default policy this is one look at the environment. A policy that the server
+    /// can't use is no reason to wait: `check_write` refuses the write. In a cluster
+    /// the coordinator applies the policy to the statements that it takes; other
+    /// writes do not wait there yet.
+    pub(crate) fn policy_to_wait_for(&self) -> Option<crate::replication::CommitPolicy> {
+        use crate::replication::CommitPolicy;
+        let policy = match self.validated_request_commit_policy(None) {
+            Ok(CommitPolicy::Local | CommitPolicy::AckN(0)) | Err(_) => return None,
+            Ok(policy) => policy,
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return None;
+        }
+        Some(policy)
+    }
+
+    /// Run a write that is not one SQL statement, and return its answer when the
+    /// configured commit policy is met. A write that was not `stored` does not
+    /// wait. A transaction waits at COMMIT.
+    pub(crate) fn write_under_commit_policy<T>(
+        &self,
+        write: impl FnOnce() -> T,
+        stored: impl FnOnce(&T) -> bool,
+    ) -> RedDBResult<T> {
+        let policy = match self.policy_to_wait_for() {
+            Some(policy) if self.current_xid().is_none() => policy,
+            _ => return Ok(write()),
+        };
+        let (answer, lsn) = self.with_commit_lsn(write);
+        if stored(&answer) {
+            self.enforce_commit_policy_for_policy(lsn, policy)?;
+        }
+        Ok(answer)
+    }
+
     /// Enforce the requested durability. A missed synchronous threshold is
     /// an uncertain replica outcome after local commit, never success and
     /// never a claim that the source transaction rolled back.
