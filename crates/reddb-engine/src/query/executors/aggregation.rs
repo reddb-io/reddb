@@ -189,10 +189,11 @@ impl Aggregator for SumAggregator {
 
     fn finalize(&self) -> Value {
         if self.has_value {
-            if self.all_integers {
-                super::super::runtime::aggregation::sum_f64_to_value(self.sum)
-            } else {
-                Value::Float(self.sum)
+            match reddb_types::types::f64_to_i64(self.sum) {
+                Some(whole) if self.all_integers && self.sum.fract() == 0.0 => {
+                    Value::Integer(whole)
+                }
+                _ => Value::Float(self.sum),
             }
         } else {
             Value::Null
