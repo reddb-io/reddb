@@ -375,8 +375,13 @@ Three layers can carry a tenant binding, in order of precedence
 2. **`SET LOCAL TENANT '<id>'`** — transaction-local override. Only
    valid inside an active transaction; auto-evicted on `COMMIT` or
    `ROLLBACK`. Useful when several statements in a transaction must
-   share a tenant binding without repeating `WITHIN` on each. It works
-   over RedWire, but has no effect over the PostgreSQL port yet:
+   share a tenant binding without repeating `WITHIN` on each.
+
+   > [!WARNING]
+   > **`SET LOCAL TENANT` has no effect over the PostgreSQL port.** The server
+   > answers `SET`, but the following statements run **without** a tenant. Put
+   > `WITHIN TENANT 'acme'` in front of each statement, or use a
+   > [login with its own tenant](#users-of-a-tenant).
 
    ```sql
    BEGIN;

@@ -1431,6 +1431,7 @@ impl RedDBRuntime {
         // data is not backfilled before readiness. Queries scan until the next
         // checkpoint publishes the projection.
         runtime.prepare_paged_counts()?;
+        runtime.list_chunks_of_recovered_rows();
         runtime.revalidate_sealed_projections();
 
         // Anonymous access is the most consequential posture an operator can
@@ -1775,6 +1776,7 @@ impl RedDBRuntime {
         // retention sweeps without requiring a process restart.
         {
             let weak_inner = Arc::downgrade(&runtime.inner);
+            let mut unlisted = runtime.tables_with_unlisted_chunks();
             runtime
                 .background_tasks
                 .as_ref()
@@ -1795,6 +1797,18 @@ impl RedDBRuntime {
                             background_tasks: None,
                             inner,
                         };
+                        // Once after an upgrade, one table per tick. After an
+                        // error, the next start tries again.
+                        if let Some(table) = unlisted.pop() {
+                            let stop = || stopped.load(AtomicOrdering::Acquire);
+                            if let Err(error) = rt.list_all_chunks(&table, stop) {
+                                tracing::warn!(
+                                    collection = %table,
+                                    error = %error,
+                                    "the chunk list stays incomplete, so queries read more rows"
+                                );
+                            }
+                        }
                         if rt.write_gate().is_read_only() {
                             continue;
                         }
