@@ -1043,6 +1043,9 @@ the resource"; RLS answers "which entities inside it".
 | Queue messages | `ON MESSAGES OF queue` | `payload.tenant`, `payload.owner_id` |
 | Time-series points | `ON series` | `tags.tenant`, `tags.host` |
 
+A predicate with `<>`, `NOT` or `NOT IN` can also show entities whose field is
+`NULL` or missing. See [Hide some values](rls.md#hide-some-values).
+
 ### Tenant isolation everywhere
 
 ```sql

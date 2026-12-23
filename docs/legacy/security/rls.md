@@ -60,17 +60,34 @@ CREATE POLICY own_rows
 ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 ```
 
+### Hide some values
+
+A policy with `<>`, `!=`, `NOT` or `NOT IN` can also show rows whose column is
+`NULL` or missing, and let users change them. Add `AND <column> IS NOT NULL` to
+hide those rows:
+
+```sql
+CREATE POLICY no_secrets
+  ON articles
+  USING (status NOT IN ('secret', 'draft') AND status IS NOT NULL);
+
+ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
+```
+
+This is the same rule as in `WHERE`; see
+[Known Issues](../reference/limitations.md#known-issues).
+
 ### Role-scoped policies
 
 Different policies for different roles:
 
 ```sql
--- analysts see everything non-draft
+-- analysts see every row with a status, except drafts
 CREATE POLICY analyst_read
   ON "documents"
   FOR SELECT
   TO analyst
-  USING (status != 'draft');
+  USING (status != 'draft' AND status IS NOT NULL);
 
 -- editors see their drafts + published
 CREATE POLICY editor_read

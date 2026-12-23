@@ -606,10 +606,14 @@ CREATE POLICY rag_visible_vectors ON docs
   USING (
     metadata.tenant = CURRENT_TENANT()
     AND metadata.classification != 'restricted'
+    AND metadata.classification IS NOT NULL
   );
 
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ```
+
+Without the last condition, vectors whose `classification` is `NULL` are visible
+too. See [Hide some values](../security/rls.md#hide-some-values).
 
 Prove it:
 
