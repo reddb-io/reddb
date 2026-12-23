@@ -608,7 +608,11 @@ impl RedDBServer {
         let execution_ticket =
             (!is_health_request).then(|| self.runtime.execution_watchdog().start());
         if let Some(ticket) = &execution_ticket {
-            ticket.set_origin(format!("HTTP {} {}", request.method, request.path));
+            ticket.set_origin(format!(
+                "HTTP {} {}",
+                request.method,
+                loggable_path(&request.path)
+            ));
         }
         let worker_ticket = execution_ticket.clone();
         // Also settle the ticket when the queued closure is discarded before
@@ -1084,6 +1088,16 @@ fn build_response(status: u16, headers: Vec<(String, String)>, body: Body) -> Re
         .unwrap_or_else(|_| internal_error_response())
 }
 
+/// The request path as it may appear in logs: an API key being revoked is
+/// part of its path.
+fn loggable_path(path: &str) -> std::borrow::Cow<'_, str> {
+    const API_KEYS: &str = "/auth/api-keys/";
+    match path.find(API_KEYS) {
+        Some(start) => format!("{}:key", &path[..start + API_KEYS.len()]).into(),
+        None => path.into(),
+    }
+}
+
 fn internal_error_response() -> Response {
     Response::builder()
         .status(500)
@@ -1524,6 +1538,18 @@ pub(crate) fn tls_acceptor(config: Arc<rustls::ServerConfig>) -> tokio_rustls::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logged_paths_hide_the_api_key_being_revoked() {
+        for prefix in ["/auth/api-keys", "/v1/auth/api-keys"] {
+            assert_eq!(
+                loggable_path(&format!("{prefix}/rk_secret")),
+                format!("{prefix}/:key")
+            );
+            assert_eq!(loggable_path(prefix), prefix);
+        }
+        assert_eq!(loggable_path("/query"), "/query");
+    }
 
     #[test]
     fn buffered_reply_is_polled_before_the_local_backlog_drains() {
