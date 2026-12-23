@@ -13,11 +13,16 @@ CREATE VIEW active_users AS
   FROM users
   WHERE status = 'active';
 
--- use as any table
-SELECT count(*) FROM active_users;
+SELECT * FROM active_users;
 -- last_seen is a TIMESTAMP: 1767225600 is 2026-01-01 00:00 UTC, in seconds
 SELECT * FROM active_users WHERE last_seen > 1767225600;
 ```
+
+> [!WARNING]
+> **Don't use `COUNT(*)`, `GROUP BY`, `ORDER BY`, `DISTINCT` or a shorter column list
+> on a view yet.** The answer can be the rows of the view instead, without an error.
+> Run such a statement on the tables. See the
+> [known issues](../reference/limitations.md#known-issues).
 
 Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
 body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
@@ -65,8 +70,8 @@ that reference other views work:
 CREATE VIEW acme_users AS
   SELECT * FROM active_users WHERE tenant_id = 'acme';
 
-SELECT count(*) FROM acme_users;
--- rewrites to: SELECT count(*) FROM (SELECT ... FROM (SELECT ... FROM users ...))
+SELECT * FROM acme_users;
+-- rewrites to: SELECT * FROM (SELECT ... FROM (SELECT ... FROM users ...))
 ```
 
 ## Materialized views
