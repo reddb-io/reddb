@@ -153,6 +153,14 @@ red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 127.
 | `--http` | | | Enable HTTP API in the service |
 | `--grpc-bind` | | | Explicit gRPC bind address |
 | `--http-bind` | | | Explicit HTTP bind address |
+| `--vault` | | | Keep users in the encrypted vault |
+| `--require-auth` | | | Require a login |
+| `--certificate-file` | | | Full path of the file with the vault certificate. The unit contains only the path |
+
+A service with a login needs `--vault`, `--require-auth` and `--certificate-file` together. If the
+certificate file is missing or empty, the service is installed but not started, and the command prints
+how to create the first administrator and the file. The service can't read a file below `/home`,
+`/root`, `/run/user`, `/tmp` or `/var/tmp`.
 
 Examples:
 
