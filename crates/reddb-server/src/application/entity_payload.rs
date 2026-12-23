@@ -58,6 +58,36 @@ pub(crate) fn parse_client_row_input(
     }
 }
 
+/// `value` of `{"key": ..., "value": ..., "tags": [...]}`. HTTP and gRPC both
+/// read it here, so they store the same.
+pub(crate) fn parse_kv_value(payload: &JsonValue) -> RedDBResult<Value> {
+    match payload.get("value") {
+        None => Ok(Value::Null),
+        // More digits than a whole number or a float can hold.
+        Some(JsonValue::Decimal(digits)) => Ok(Value::Json(digits.clone().into_bytes())),
+        Some(value) => json_to_storage_value(value),
+    }
+}
+
+pub(crate) fn json_string_array_field(
+    payload: &JsonValue,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    match payload.get(field) {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| format!("field '{field}' must be an array of strings"))
+            })
+            .collect(),
+        _ => Err(format!("field '{field}' must be an array of strings")),
+    }
+}
+
 fn row_values(row: &Map<String, JsonValue>) -> RedDBResult<Vec<(String, Value)>> {
     row.iter()
         .map(|(key, value)| Ok((key.clone(), row_value(value)?)))
