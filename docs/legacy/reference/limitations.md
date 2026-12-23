@@ -1285,6 +1285,13 @@ when `id` has a `BTREE` or `UNIQUE` index.
   folder to a safe place and set `REDDB_LOCAL_BACKEND_ROOT=/`. Windows paths with a drive
   letter aren't affected. See
   [Check where your online backups are](../operations/backup.md#check-where-your-online-backups-are).
+- **With `RED_LEASE_REQUIRED=true`, a restart after a crash can drop the newest rows** (not
+  new: measured in v1.62.23 and v1.62.24, with a folder as the store). The server can load
+  the older copy from the remote store over newer rows on its own disk. There is no error.
+  A normal stop is safe: it updates the copy first.
+
+  **After a crash, copy the data folder before you start the server again.** The newer rows
+  are in that copy. To read them, start a server on it without `RED_LEASE_REQUIRED`.
 - **You have no regular backups if you relied on `RED_BACKUP_INTERVAL_SECS`** (not new:
   measured in v1.62.23 and v1.62.24). This variable has no effect, although several of our
   examples used it. Check the date of your newest `.snapshot` file. Where an online backup
