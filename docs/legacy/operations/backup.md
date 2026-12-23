@@ -22,6 +22,10 @@ sudo systemctl start reddb
 
 Copy the folder that holds the database file, with everything in it.
 
+**Don't start a replica from this copy.** Rows that were deleted can come back on it,
+without an error. See
+[Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
 ### With Docker
 
 The container name is the one in `examples/docker-compose.vault.yml`:

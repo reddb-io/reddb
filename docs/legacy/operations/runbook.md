@@ -200,7 +200,7 @@ comparison in step 1 only twice: with an open connection and with a cut one.
 
    ```bash
    RED_REPLICATION_TERM=2 \
-   REDDB_GRPC_MAX_MESSAGE_BYTES=1073741824 \
+   REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000 \
    RED_LEASE_REQUIRED=true \
    RED_LEASE_HOLDER_ID=promoter-runbook \
    red server --role primary --path /data/reddb.rdb
@@ -214,11 +214,18 @@ comparison in step 1 only twice: with an open connection and with a cut one.
 7. **Start every other server with an empty folder and the new term.** This means
    the old primary and all other replicas. Stop the server, move its old folder
    away, and start it without `RED_LEASE_REQUIRED`. Keep your other options, such as
-   the bind addresses:
+   the bind addresses.
+
+   **Start one server at a time, and only with up to 700 MB of rows.** For each one, the
+   new primary needs free memory of about 11 times the size of the rows. See
+   [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
+   **With more than 700 MB of rows,** the promoted server runs alone until this is fixed.
+   We have no tested way to add a replica.
 
    ```bash
    RED_REPLICATION_TERM=2 \
-   REDDB_GRPC_MAX_MESSAGE_BYTES=1073741824 \
+   REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000 \
    red replica --primary-addr http://<new-primary>:<grpc-port> --path /data/reddb.rdb
    ```
 
@@ -362,8 +369,8 @@ Do not wrap engine write paths in broad `catch_unwind` as an availability shortc
 | `restore failed: chain` | A WAL segment was deleted, replaced, or reordered. | Inspect bucket history; restore to a target_time before the break. |
 | `restore failed: integrity` | sha256 mismatch on a snapshot or segment. | Check object-store-side replication / versioning; pick a different snapshot_id. |
 | `lease not held — DML rejected` | Heartbeat lost contact with backend (S3 down, lease prefix wrong). | Check `RED_LEASE_PREFIX`, confirm backend reachable, restart. The instance correctly stopped writing — no data loss. |
-| Replica `apply_health == divergence` | Same LSN with different payload — corruption or split-brain. | **Stop applying immediately**. Re-bootstrap the replica from the freshest snapshot, with [the setting for a new replica](../deployment/replication.md#before-you-start-a-new-replica). Investigate primary integrity. |
-| Replica `apply_health == stalled_gap` | Replica is behind the primary's oldest available WAL. | Re-bootstrap from a snapshot covering the gap, with [the setting for a new replica](../deployment/replication.md#before-you-start-a-new-replica). |
+| Replica `apply_health == divergence` | Same LSN with different payload — corruption or split-brain. | **Stop applying immediately**. Start the replica again with an empty folder, and with [the setting, limit and memory for a new replica](../deployment/replication.md#before-you-start-a-new-replica). Investigate primary integrity. |
+| Replica `apply_health == stalled_gap` | Replica is behind the primary's oldest available WAL. | Start the replica again with an empty folder, and with [the setting, limit and memory for a new replica](../deployment/replication.md#before-you-start-a-new-replica). |
 | `429 rate limited` from `/admin/*` | Per-caller quota exhausted. | Inspect `reddb_quota_rejected_total{principal=…}`; raise `RED_MAX_QPS_PER_CALLER` or shed load. |
 | Cold start `>10s` | Volume is empty + restore pulling many WAL segments. | Increase `RED_BACKUP_INTERVAL_SECS` so snapshots are fresher → fewer WAL segments to replay. |
 

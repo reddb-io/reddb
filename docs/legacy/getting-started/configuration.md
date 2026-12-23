@@ -238,8 +238,8 @@ red server \
 
 ### Replica Mode
 
-If the primary already has several MB of rows, first set `REDDB_GRPC_MAX_MESSAGE_BYTES`
-on both servers. See
+If the primary already has several MB of rows, both servers need a setting and enough free
+memory. First read
 [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 
 ```bash
