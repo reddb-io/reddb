@@ -205,13 +205,10 @@ impl TurboCollectionState {
     /// already persisted in the collection, then drain any WAL-replayed
     /// `VectorInsert` records captured at store-open time (issue #694).
     ///
-    /// Boot-time recovery: the WAL `VectorInsert` records are the
-    /// authoritative source for vectors that may not have made it into
-    /// the entity manager's persisted state (e.g. a crash between WAL
-    /// fsync and the next paged flush). Replaying them in WAL order
-    /// under a fixed codec seed reconstructs the in-memory
-    /// `TurboQuantIndex` deterministically — including the
-    /// partial-block tail introduced by ADR 0024.
+    /// Boot-time recovery: the stored entities are the authoritative
+    /// source; the WAL holds each of them with its vector. Versions up to
+    /// v1.62.24 also wrote a `VectorInsert` record for each vector, so a
+    /// log of theirs can still hold some.
     ///
     /// Non-vector traffic does not block on this rebuild: the runtime
     /// only takes this path on the first turbo INSERT/SEARCH after

@@ -1,8 +1,7 @@
 //! Crash-injection harness for `vector.turbo` (issue #673).
 //!
-//! Drives the four named boundaries established by #694
-//! (`BeforeWalFsync`, `BeforeIndexCommit`, `BeforeExtentFsync`,
-//! `MidCheckpoint`) by installing a panicking [`TurboCrashInjector`]
+//! Drives the three named boundaries established by #694
+//! (`BeforeIndexCommit`, `BeforeExtentFsync`, `MidCheckpoint`) by installing a panicking [`TurboCrashInjector`]
 //! and using `std::panic::catch_unwind` to simulate a process kill
 //! at each point. After the simulated crash the runtime is dropped
 //! and the persistent database is reopened against the same files,
@@ -10,16 +9,14 @@
 //!
 //! Contract (per issue #673 acceptance criteria):
 //!
-//! - A kill at `BeforeWalFsync` may leave the authoritative entity
-//!   committed; recovery must expose either a complete vector or no vector.
 //! - A kill at `BeforeIndexCommit` or `BeforeExtentFsync` is recovered
 //!   on boot: the INSERT is fully present (WAL had fsync'd) and the
 //!   deterministic codec seed reproduces an identical extent layout.
 //! - A kill at `MidCheckpoint` does not corrupt the WAL — recovery
 //!   replays from the prior checkpoint LSN and converges on the same
 //!   logical state.
-//! - Injected WAL and extent I/O failures are returned to the caller;
-//!   the authoritative entity remains available for deterministic rebuild.
+//! - Injected extent I/O failures are returned to the caller; the
+//!   authoritative entity remains available for deterministic rebuild.
 //!
 //! Gated behind the `turbo-crash-inject` Cargo feature so the
 //! panicking installable injector pathway is available outside the
@@ -259,55 +256,9 @@ fn assert_failed_insert_recovers(point: InjectionPoint, content: &str) {
 }
 
 #[test]
-fn wal_io_failure_is_reported_and_recovers_from_authoritative_entity() {
-    let _serial = injector_test_lock().lock();
-    assert_failed_insert_recovers(InjectionPoint::BeforeWalFsync, "wal-io-failure");
-}
-
-#[test]
 fn extent_io_failure_is_reported_and_recovers_from_authoritative_entity() {
     let _serial = injector_test_lock().lock();
     assert_failed_insert_recovers(InjectionPoint::BeforeExtentFsync, "extent-io-failure");
-}
-
-/// `BeforeWalFsync` fires after the entity record has already
-/// been committed to the entity manager (the normal vector save
-/// path runs first), so a crash here leaves the vector durably
-/// persisted as an entity; recovery scans entities and re-inserts
-/// into the turbo index. The acceptance contract is therefore
-/// "fully present post-restart" (not "fully absent") — what must
-/// never happen is a half-visible / partial state. We assert
-/// both the survivor and the killed vector are searchable as
-/// complete entities, with no panic.
-#[test]
-fn crash_before_wal_fsync_leaves_no_partial_state() {
-    let _serial = injector_test_lock().lock();
-    let path = db_path("before-wal-fsync");
-
-    {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("boot persistent");
-        rt.execute_query("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create");
-        insert_vector(&rt, "cx", "survivor", &synth_vector(0));
-
-        let _injector = install_panic_injector(InjectionPoint::BeforeWalFsync);
-        let _ = try_insert_vector(&rt, "cx", "casualty", &synth_vector(1));
-        install(None);
-    }
-
-    let rt =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen persistent");
-    let hits = search_contents(&rt, "cx", &synth_vector(1), 5);
-    assert!(
-        hits.iter().any(|c| c == "survivor"),
-        "pre-crash INSERT must survive: {hits:?}"
-    );
-    // Post-condition: every searchable hit is a complete entity
-    // (search returned without panicking, every result has a
-    // `content` field). The "no half-visible lane" contract is
-    // enforced by construction — partial-block tail recovery is
-    // proven by `crash_in_partial_tail_recovers_to_clean_boundary`.
 }
 
 /// After a kill at `BeforeIndexCommit`, recovery via WAL replay must
