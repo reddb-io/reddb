@@ -316,6 +316,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     5,000;
   - a `SELECT` can return a row by a value that it no longer has.
 
+  In our tests on v1.62.23, a primary and folders from v1.60.4 didn't have this problem.
+  The query in the next entry shows whether your database can have it.
+
   The stored rows are right. So are `v = 10`, `HASH` indexes, primary keys and
   indexes on two columns, and `UNIQUE` still refuses duplicates. Creating the index
   after the rows doesn't help, because later rows are still missed. Until the fix,
@@ -328,6 +331,16 @@ when `id` has a `BTREE` or `UNIQUE` index.
   whole table. With about 39,000 rows, an `INSERT` of 500 rows took more than 20 seconds.
   In a table with a million rows, an `INSERT` of one row takes about 1.5 seconds, so
   smaller `INSERT`s don't solve it. A `PRIMARY KEY` isn't affected.
+
+  **Only standalone databases that v1.60.6 or later created are affected,** and older ones
+  that were opened with `--bounded-disk-residency`. Folders from v1.52.0 and v1.60.4 stayed
+  fast after an upgrade to v1.62.23, and so did a primary. This query returns `1` for
+  an affected database and `0` for the others:
+
+  ```sql
+  SELECT value FROM red.stats
+  WHERE collection = 'red.memory_budget' AND metric = 'bounded_disk_residency';
+  ```
 
   After 30 seconds, an HTTP client gets `request deadline expired during engine execution`.
   **The server continues, and all rows can still be saved.** Check whether they are there
