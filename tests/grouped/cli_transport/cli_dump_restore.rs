@@ -666,3 +666,76 @@ fn b510_restore_can_rename_the_table_and_read_a_dump_without_rows() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(rows(&target, "SELECT id FROM notes").len(), 0);
 }
+
+fn settings(database: &Path, output: &Path) -> std::collections::HashMap<String, Value> {
+    let dumped = dump(database, output, &[]);
+    assert!(dumped.status.success(), "{}", stderr(&dumped));
+    fs::read_to_string(output)
+        .expect("dump")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .filter(|line| line["collection"] == "red.config")
+        .map(|line| {
+            let key = line["fields"]["key"].as_str().expect("key").to_string();
+            (key, line["fields"]["value"].clone())
+        })
+        .collect()
+}
+
+#[test]
+fn b510_restore_leaves_secrets_empty_and_names_them() {
+    let fixture = Fixture::new();
+    let new_dump = [
+        r#"{"collection":"red.config","fields":{"key":"app.key","value":{"$secret":null}}}"#,
+        r#"{"collection":"api","model":"kv","fields":{"key":"token","value":{"$secret":null}},"definitions":{"collections":[],"not_included":[]}}"#,
+        r#"{"collection":"api","model":"kv","fields":{"key":"url","value":"***"}}"#,
+        r#"{"collection":"people","fields":{"id":1,"pin":{"$secret":null},"login":{"$secret":null},"note":"***","tags":{"$array":["a",{"$secret":null}]}}}"#,
+        r#"{"collection":"people","fields":{"id":2,"pin":null,"login":{"$secret":null},"note":"b","tags":null}}"#,
+        r#"{"collection":"strict","fields":{"id":1,"pin":{"$secret":null}}}"#,
+    ];
+    let old_dump = new_dump
+        .join("\n")
+        .replace(r#"{"$secret":null}"#, r#""***""#)
+        .replace(r#","definitions":{"collections":[],"not_included":[]}"#, "");
+    let file = fixture.path("dump.jsonl");
+    for (name, text) in [("new", new_dump.join("\n")), ("old", old_dump)] {
+        fs::write(&file, text).expect("dump");
+        let restored = fixture.path(&format!("{name}.rdb"));
+        run(
+            &restored,
+            &[
+                "CREATE TABLE people (id INT, pin SECRET, login PASSWORD, note TEXT, tags ARRAY)",
+                "CREATE TABLE strict (id INT, pin SECRET NOT NULL)",
+                "CREATE KV api",
+            ],
+        );
+        let output = restore(&restored, &file, &[]);
+        assert_eq!(output.status.code(), Some(1));
+        let message = stderr(&output);
+        for part in [
+            "people.login (empty in 2 row(s))",
+            "people.pin (empty in 1 row(s))",
+            "setting app.key (not created)",
+            "without its secret in strict.pin",
+            "don't import this file a second time",
+        ] {
+            assert!(message.contains(part), "{name}: {part}: {message}");
+        }
+        let empty = "SELECT id, note FROM people WHERE pin IS NULL AND login IS NULL";
+        assert_eq!(rows(&restored, empty).len(), 2, "{name}");
+        assert!(rows(&restored, "SELECT id FROM strict").is_empty());
+        let keys = rows(&restored, "SELECT key, value FROM api ORDER BY key");
+        let again = fixture.path("again.jsonl");
+        assert!(!settings(&restored, &again).contains_key("app.key"));
+        if name == "new" {
+            assert!(message.contains("people.tags (empty in 1 row(s))"));
+            assert!(message.contains("api.token (not created)"), "{message}");
+            assert!(!message.contains("are `***`"), "{message}");
+            assert_eq!(keys.len(), 1);
+        } else {
+            // Nothing tells an old secret in these places from a text.
+            assert!(message.contains("4 value(s) in this dump are `***`"));
+            assert_eq!(keys.len(), 2);
+        }
+    }
+}

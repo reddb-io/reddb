@@ -181,6 +181,11 @@ impl Contents {
         }
     }
 
+    /// `false`: the dump comes from a version before v1.62.25.
+    pub(crate) fn has_definitions(&self) -> bool {
+        self.definitions.is_some()
+    }
+
     /// Make the collections that are missing in `rt`. Returns what the user has
     /// to know. After an error, no row may be written.
     pub(crate) fn prepare(
