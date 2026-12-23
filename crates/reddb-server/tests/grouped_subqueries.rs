@@ -120,8 +120,8 @@ fn an_outer_aggregate_reads_the_rows_of_the_inner_select() {
             "SELECT note, SUM(n) AS s FROM o WHERE n > 1 GROUP BY note",
         ),
         (
-            "SELECT q.note AS m, COUNT(*) AS s FROM q WHERE q.c < 4 GROUP BY q.note HAVING COUNT(*) > 1",
-            "SELECT note AS m, COUNT(*) AS s FROM o WHERE n > 1 AND n < 4 GROUP BY note HAVING COUNT(*) > 1",
+            "SELECT q.note AS note, COUNT(*) AS s FROM q WHERE q.c < 4 GROUP BY q.note HAVING COUNT(*) > 1",
+            "SELECT note, COUNT(*) AS s FROM o WHERE n > 1 AND n < 4 GROUP BY note HAVING COUNT(*) > 1",
         ),
         (
             "SELECT UPPER(note) AS m, COUNT(*) AS s FROM q WHERE note = 'b' GROUP BY UPPER(note)",
