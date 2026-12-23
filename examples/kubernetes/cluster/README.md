@@ -16,7 +16,10 @@ Symmetric 3-node (or `3N+`, e.g. 5-node) HA cluster with replication factor `3`:
 > **Failover is not fully tested.** This manifest sets `REDDB_SUPERVISOR_PEERS`. For a
 > primary with replicas, that variable
 > [can lose confirmed rows](../../../docs/legacy/reference/limitations.md#known-issues)
-> in a failover. We have not tested a cluster for this problem.
+> in a failover. We tested a cluster only briefly: one run on v1.62.23 and one on a test
+> build of v1.62.24, each with one member cut off and later restarted. No confirmed row
+> was lost. We ran the servers directly, not on Kubernetes. We didn't test a member that
+> starts while it is cut off, or several failures at once.
 
 ## Deploy with `kubectl`
 
