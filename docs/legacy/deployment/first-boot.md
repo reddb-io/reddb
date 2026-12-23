@@ -14,7 +14,7 @@ Every `red server` boot follows this order:
 3. Build the auth store. If `--vault` is active, open the encrypted vault from
    `REDDB_CERTIFICATE` or `REDDB_VAULT_PASSPHRASE` and their `_FILE` companions.
 4. If `--no-auth` or `--dev` is active, skip every auth bootstrap path.
-5. Otherwise apply `REDDB_BOOTSTRAP_MANIFEST` when set, or the configured
+5. Otherwise apply the manifest from `--bootstrap-manifest`, or the configured
    bootstrap preset.
 
 The bootstrap preset is selected by `--bootstrap-preset` /
@@ -83,7 +83,8 @@ red server \
   --bootstrap-manifest /run/secrets/reddb-bootstrap-manifest.json
 ```
 
-With a manifest, set the path of the certificate with the variable, as shown here.
+**Give the manifest with the option, and the path of the certificate with the variable,** as
+shown here.
 
 The manifest path is read only while applying the first boot. After the
 completion marker is durable, a restart can run with the same manifest still
