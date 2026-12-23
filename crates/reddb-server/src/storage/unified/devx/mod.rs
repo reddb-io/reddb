@@ -109,8 +109,7 @@ pub use query::{
     ExpandedEntity, MetadataFilter, PropertyFilter, QueryBuilder, QueryResult, QueryResultItem,
 };
 pub use reddb::{
-    NativeHeaderRepairPolicy, NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection,
-    PhysicalAuthorityStatus, RedDB,
+    NativeHeaderRepairPolicy, NativeVectorArtifactInspection, PhysicalAuthorityStatus, RedDB,
 };
 pub use refs::{AnyRef, NodeRef, TableRef, VectorRef};
 pub use types::{LinkedEntity, SimilarResult};

@@ -1324,95 +1324,6 @@ fn reopened_catalog_ddl_does_not_rewrite_unrelated_collection_pages() {
 }
 
 #[test]
-fn native_artifact_budget_deferral_is_visible_recoverable_and_reversible() {
-    let directory = tempfile::tempdir().expect("directory");
-    let options = RedDBOptions::persistent(directory.path().join("artifact-budget.rdb"))
-        .with_capability(crate::api::Capability::FullText)
-        .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-        .expect("paged profile")
-        .with_memory_budget(32 * 1024 * 1024);
-    let payload = "alpha beta ".repeat(1024);
-    let state = |runtime: &RedDBRuntime| {
-        let metadata = runtime
-            .db()
-            .physical_metadata()
-            .expect("published metadata");
-        let index = metadata
-            .indexes
-            .iter()
-            .find(|index| {
-                index.collection.as_deref() == Some("artifact_budget")
-                    && index.artifact_kind.as_deref() == Some("text.fulltext")
-            })
-            .expect("fulltext index state");
-        index.build_state.clone()
-    };
-    {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
-        runtime
-            .execute_query("CREATE DOCUMENT artifact_budget")
-            .expect("document collection");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("artifact_budget")
-            .expect("manager");
-        for id in 0..32 {
-            // A legacy document can retain promoted named fields alongside
-            // its canonical JSON body. This exercises both native artifacts.
-            let mut entity = crate::storage::UnifiedEntity::table_row(
-                crate::storage::EntityId::new(1000 + id),
-                "artifact_budget",
-                id,
-                vec![],
-            );
-            entity.data = crate::storage::EntityData::Row(
-                crate::storage::unified::entity::RowData::with_names(
-                    vec![
-                        reddb_types::Value::Integer(id as i64),
-                        reddb_types::Value::text(payload.as_str()),
-                        reddb_types::Value::Json(br#"{"legacy":true}"#.to_vec()),
-                    ],
-                    vec!["id".into(), "payload".into(), "body".into()],
-                ),
-            );
-            manager.insert(entity).expect("legacy source row");
-        }
-        runtime.checkpoint().expect("bounded publication");
-        assert_eq!(state(&runtime), "deferred-memory-budget");
-    }
-    let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
-    assert_eq!(state(&runtime), "deferred-memory-budget");
-    let records = runtime
-        .execute_query("SELECT id,payload FROM artifact_budget ORDER BY id")
-        .expect("canonical query after deferral")
-        .result
-        .records;
-    assert_eq!(records.len(), 32);
-    assert!(records
-        .iter()
-        .all(|row| row.get("payload") == Some(&reddb_types::Value::text(payload.as_str()))));
-    runtime
-        .execute_query("DELETE FROM artifact_budget WHERE id >= 1")
-        .expect("delete");
-    runtime
-        .execute_query("VACUUM artifact_budget")
-        .expect("reclaim");
-    runtime.checkpoint().expect("publish smaller artifact");
-    assert_ne!(state(&runtime), "deferred-memory-budget");
-    let store = runtime.db().store();
-    let header = store.physical_file_header().expect("header");
-    assert!(store
-        .read_native_vector_artifact_blob(
-            header.vector_artifact_page,
-            "artifact_budget",
-            Some("text.fulltext")
-        )
-        .expect("artifact read")
-        .is_some());
-}
-
-#[test]
 fn document_fulltext_index_is_listed_and_managed_by_name() {
     let directory = tempfile::tempdir().expect("directory");
     for bounded in [false, true] {
@@ -1438,13 +1349,20 @@ fn document_fulltext_index_is_listed_and_managed_by_name() {
                     matches!(index.collection.as_deref(), Some("docs" | "plain"))
                         && index.kind != crate::index::IndexKind::BTree
                 })
-                .map(|index| (index.name, index.enabled, index.build_state))
+                .map(|index| {
+                    assert_eq!(index.artifact_kind, None);
+                    let state = crate::physical::ArtifactState::from_build_state(
+                        &index.build_state,
+                        index.enabled,
+                    );
+                    (index.name, index.enabled, index.entries, state.to_string())
+                })
                 .collect();
             listed.sort();
             listed
         };
         let name = "docs::text-fulltext";
-        let published = [(name.to_string(), true, "artifact-published".to_string())];
+        let published = [(name.to_string(), true, 1, "ready".to_string())];
         {
             let runtime = open();
             for sql in [
@@ -1460,6 +1378,24 @@ fn document_fulltext_index_is_listed_and_managed_by_name() {
         }
         let runtime = open();
         assert_eq!(listed(&runtime), published);
+        // Nothing is stored for these, so they have nothing to build or to read.
+        for state in [
+            runtime.warmup_index(name).expect("warm up").build_state,
+            runtime
+                .rebuild_indexes(Some("docs"))
+                .expect("rebuild")
+                .into_iter()
+                .find(|index| index.name == name)
+                .expect("the rebuilt index")
+                .build_state,
+        ] {
+            assert_eq!(state, "ready");
+        }
+        assert_eq!(listed(&runtime), published);
+        assert!(runtime.inspect_native_vector_artifact("docs", None).is_ok());
+        assert!(runtime
+            .inspect_native_vector_artifact("missing", None)
+            .is_err());
         let disabled = runtime.set_index_enabled(name, false).expect("disable");
         assert!(!disabled.enabled);
         runtime.checkpoint().expect("publish the disabled index");

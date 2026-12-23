@@ -64,10 +64,10 @@ pub use column_block::{
 pub use context_index::{ContextIndex, ContextIndexStats, ContextPosting, ContextSearchHit};
 pub use devx::{
     BatchBuilder, BatchResult, DevXError, EdgeBuilder, IndexConfig, LinkedEntity,
-    MetadataFilter as DevXMetadataFilter, NativeHeaderRepairPolicy,
-    NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection, NodeBuilder, NodeRef,
-    PhysicalAuthorityStatus, Preprocessor, PropertyFilter, QueryBuilder, QueryResult,
-    QueryResultItem, RedDB, RowBuilder, SimilarResult, TableRef, VectorBuilder, VectorRef,
+    MetadataFilter as DevXMetadataFilter, NativeHeaderRepairPolicy, NativeVectorArtifactInspection,
+    NodeBuilder, NodeRef, PhysicalAuthorityStatus, Preprocessor, PropertyFilter, QueryBuilder,
+    QueryResult, QueryResultItem, RedDB, RowBuilder, SimilarResult, TableRef, VectorBuilder,
+    VectorRef,
 };
 pub use entity::{
     CrossRef, EdgeData, EmbeddingSlot, EntityData, EntityId, EntityKind, GraphEdgeKind,

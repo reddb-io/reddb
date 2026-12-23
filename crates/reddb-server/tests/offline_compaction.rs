@@ -4037,18 +4037,6 @@ fn compact_relocates_internal_vector_metadata_without_sidecars() {
             .execute_query("VECTOR SEARCH embeddings SIMILAR TO [1,0] LIMIT 1")
             .expect("build index");
         runtime.checkpoint().expect("checkpoint");
-        runtime
-            .db()
-            .rebuild_index_registry(Some("embeddings"))
-            .expect("publish artifact references");
-        let metadata = runtime.db().physical_metadata().expect("internal metadata");
-        assert!(
-            metadata
-                .indexes
-                .iter()
-                .any(|index| index.artifact_root_page.is_some()),
-            "fixture must exercise native artifact addresses"
-        );
         runtime.graceful_shutdown(false).expect("shutdown");
     }
     assert!(!reddb_file::physical_metadata_binary_path(&source).exists());

@@ -735,10 +735,18 @@ impl RedDB {
             return;
         }
         for contract in contracts {
+            if contract.declared_model != CollectionModel::Document {
+                continue;
+            }
             let name = format!("{}::text-fulltext", contract.name);
-            if contract.declared_model != CollectionModel::Document
-                || indexes.iter().any(|index| index.name == name)
-            {
+            let entries = self
+                .store
+                .get_collection(&contract.name)
+                .map_or(0, |manager| manager.count());
+            let estimated_memory_bytes = estimate_index_memory(entries, IndexKind::FullText);
+            if let Some(index) = indexes.iter_mut().find(|index| index.name == name) {
+                index.entries = entries;
+                index.estimated_memory_bytes = estimated_memory_bytes;
                 continue;
             }
             indexes.push(PhysicalIndexState {
@@ -746,8 +754,8 @@ impl RedDB {
                 kind: IndexKind::FullText,
                 collection: Some(contract.name.clone()),
                 enabled: true,
-                entries: 0,
-                estimated_memory_bytes: 0,
+                entries,
+                estimated_memory_bytes,
                 last_refresh_ms: None,
                 backend: index_backend_name(IndexKind::FullText).to_string(),
                 artifact_kind: None,
@@ -1203,100 +1211,22 @@ impl RedDB {
         }
     }
 
-    pub(crate) fn reconcile_index_states_with_native_artifacts(
-        &self,
-        mut indexes: Vec<PhysicalIndexState>,
-    ) -> Vec<PhysicalIndexState> {
-        let native_state = self.native_physical_state();
-        let native_artifacts = native_state
-            .as_ref()
-            .and_then(|state| state.registry.as_ref())
-            .map(|registry| registry.vector_artifacts.as_slice())
-            .unwrap_or_default();
-        let artifact_pages = native_state
-            .as_ref()
-            .and_then(|state| state.vector_artifact_pages.as_ref());
-        for index in &mut indexes {
-            let Some(collection) = index.collection.as_deref() else {
-                continue;
-            };
-            let Some(artifact_kind) = Self::native_artifact_kind_for_index(index.kind) else {
-                continue;
-            };
-            let Some(artifact) = native_artifacts.iter().find(|artifact| {
-                artifact.collection == collection && artifact.artifact_kind == artifact_kind
-            }) else {
-                index.build_state = if index.backend == "memory-budget-deferred" {
-                    "deferred-memory-budget"
-                } else {
-                    "metadata-only"
-                }
-                .to_string();
-                continue;
-            };
-            index.entries = artifact.vector_count as usize;
-            index.estimated_memory_bytes = artifact.serialized_bytes;
-            index.backend = format!("{}+native-artifact", index_backend_name(index.kind));
-            index.artifact_kind = Some(artifact.artifact_kind.clone());
-            index.artifact_checksum = Some(artifact.checksum);
-            index.build_state = "artifact-published".to_string();
-            if let Some(pages) = artifact_pages {
-                index.artifact_root_page = pages
-                    .iter()
-                    .find(|page| {
-                        page.collection == artifact.collection
-                            && page.artifact_kind == artifact.artifact_kind
-                    })
-                    .map(|page| page.root_page);
-            }
+    /// Older versions stored prebuilt search data and described it in the index.
+    /// Searches read the records, so these indexes are ready without it.
+    pub(crate) fn forget_stored_search_data(index: &mut PhysicalIndexState) {
+        if !Self::is_search_index(index.kind) {
+            return;
         }
-        indexes
-    }
-
-    pub(crate) fn warmup_native_vector_artifact_for_index(
-        &self,
-        index: &PhysicalIndexState,
-    ) -> Result<(), String> {
-        let Some(collection) = index.collection.as_deref() else {
-            return Ok(());
-        };
-        let Some(artifact_kind) = Self::native_artifact_kind_for_index(index.kind) else {
-            return Ok(());
-        };
-        self.warmup_native_vector_artifact(collection, Some(artifact_kind))?;
-        Ok(())
-    }
-
-    pub(crate) fn apply_runtime_native_artifact_to_index_state(
-        &self,
-        index: &mut PhysicalIndexState,
-    ) -> Result<(), String> {
-        let Some(collection) = index.collection.as_deref() else {
-            return Ok(());
-        };
-        let Some(artifact_kind) = Self::native_artifact_kind_for_index(index.kind) else {
-            return Ok(());
-        };
-        let artifact = self.inspect_native_vector_artifact(collection, Some(artifact_kind))?;
-        index.entries = artifact
-            .graph_edge_count
-            .or(artifact.text_posting_count)
-            .unwrap_or(artifact.node_count) as usize;
-        index.estimated_memory_bytes = artifact.byte_len;
-        index.backend = format!("{}+native-artifact", index_backend_name(index.kind));
-        index.artifact_kind = Some(artifact.artifact_kind.clone());
-        index.artifact_checksum = Some(artifact.checksum);
-        index.build_state = "ready".to_string();
-        index.artifact_root_page = self
-            .native_vector_artifact_pages()
-            .and_then(|pages| {
-                pages.into_iter().find(|page| {
-                    page.collection == artifact.collection
-                        && page.artifact_kind == artifact.artifact_kind
-                })
-            })
-            .map(|page| page.root_page);
-        Ok(())
+        index.backend = index_backend_name(index.kind).to_string();
+        index.artifact_kind = None;
+        index.artifact_root_page = None;
+        index.artifact_checksum = None;
+        if matches!(
+            index.build_state.as_str(),
+            "artifact-published" | "deferred-memory-budget" | "metadata-only"
+        ) {
+            index.build_state = "catalog-derived".to_string();
+        }
     }
 
     pub(crate) fn physical_index_state_from_native_state(
@@ -1327,25 +1257,9 @@ impl RedDB {
                 index.backend = native.backend.clone();
                 index.entries = native.entries as usize;
                 index.estimated_memory_bytes = native.estimated_memory_bytes;
-                if index.artifact_kind.is_none() {
-                    index.artifact_kind = Self::native_artifact_kind_for_index(index.kind)
-                        .map(|value| value.to_string());
-                }
                 if index.build_state == "catalog-derived" {
                     index.build_state = "registry-loaded".to_string();
                 }
-            }
-            if index.backend == "memory-budget-deferred"
-                || previous.is_some_and(|metadata| {
-                    metadata.indexes.iter().any(|previous| {
-                        previous.name == index.name && previous.backend == "memory-budget-deferred"
-                    })
-                })
-            {
-                index.backend = "memory-budget-deferred".to_string();
-                index.build_state = "deferred-memory-budget".to_string();
-                index.artifact_root_page = None;
-                index.artifact_checksum = None;
             }
         }
 
@@ -1365,8 +1279,7 @@ impl RedDB {
                 estimated_memory_bytes: native.estimated_memory_bytes,
                 last_refresh_ms: native.last_refresh_ms,
                 backend: native.backend.clone(),
-                artifact_kind: Self::native_artifact_kind_for_index(kind)
-                    .map(|value| value.to_string()),
+                artifact_kind: None,
                 artifact_root_page: None,
                 artifact_checksum: None,
                 build_state: "registry-loaded".to_string(),
@@ -1555,16 +1468,16 @@ impl RedDB {
         }
     }
 
-    pub(crate) fn native_artifact_kind_for_index(kind: IndexKind) -> Option<&'static str> {
-        match kind {
-            IndexKind::VectorHnsw => Some("hnsw"),
-            IndexKind::VectorInverted => Some("ivf"),
-            IndexKind::VectorTurbo => Some("turboquant"),
-            IndexKind::GraphAdjacency => Some("graph.adjacency"),
-            IndexKind::FullText => Some("text.fulltext"),
-            IndexKind::DocumentPathValue => Some("document.pathvalue"),
-            _ => None,
-        }
+    pub(crate) fn is_search_index(kind: IndexKind) -> bool {
+        matches!(
+            kind,
+            IndexKind::VectorHnsw
+                | IndexKind::VectorInverted
+                | IndexKind::VectorTurbo
+                | IndexKind::GraphAdjacency
+                | IndexKind::FullText
+                | IndexKind::DocumentPathValue
+        )
     }
 
     fn index_is_declared(&self, name: &str) -> bool {
@@ -1696,45 +1609,12 @@ impl RedDB {
         let (collection_roots_page, collection_roots_checksum) = self
             .store
             .write_native_collection_roots(&metadata.superblock.collection_roots, existing_page)?;
-        // Build payload artifacts once, on the publication path. Observers use
-        // the persisted summaries instead of rebuilding search indexes.
-        let build = self.native_vector_artifact_records()?;
-        let vector_artifact_records = build.records;
         let mut metadata = metadata.clone();
         for index in &mut metadata.indexes {
-            let Some(kind) = Self::native_artifact_kind_for_index(index.kind) else {
-                continue;
-            };
-            let Some(collection) = &index.collection else {
-                continue;
-            };
-            if build.deferred_collections.contains(collection) {
-                index.backend = "memory-budget-deferred".to_string();
-                index.build_state = "deferred-memory-budget".to_string();
-                index.artifact_kind = Some(kind.to_string());
-                index.artifact_root_page = None;
-                index.artifact_checksum = None;
-            } else if let Some((summary, _)) =
-                vector_artifact_records.iter().find(|(summary, _)| {
-                    &summary.collection == collection && summary.artifact_kind == kind
-                })
-            {
-                index.backend = format!("{}+native-artifact", index_backend_name(index.kind));
-                index.build_state = "artifact-published".to_string();
-                index.artifact_kind = Some(kind.to_string());
-                index.artifact_checksum = Some(summary.checksum);
-            }
+            Self::forget_stored_search_data(index);
         }
         let metadata = &metadata;
-        let artifact_summaries = vector_artifact_records
-            .iter()
-            .map(|(summary, _)| summary.clone())
-            .collect::<Vec<_>>();
-        let registry_summary = self.native_registry_summary_from_metadata(
-            metadata,
-            &artifact_summaries,
-            artifact_summaries.len(),
-        );
+        let registry_summary = self.native_registry_summary_from_metadata(metadata, &[], 0);
         let (registry_page, registry_checksum) = self
             .store
             .write_native_registry_summary(&registry_summary, existing_registry_page)?;
@@ -1752,21 +1632,11 @@ impl RedDB {
                 &metadata_state_summary,
                 existing_metadata_state_page,
             )?;
-        let vector_artifact_payloads = vector_artifact_records
-            .iter()
-            .map(|(summary, bytes)| {
-                (
-                    summary.collection.clone(),
-                    summary.artifact_kind.clone(),
-                    bytes.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let (vector_artifact_page, vector_artifact_checksum, _vector_artifact_pages) =
-            self.store.write_native_vector_artifact_store(
-                &vector_artifact_payloads,
-                existing_vector_artifact_page,
-            )?;
+        // An empty list, as every version writes for an empty database. This also
+        // gives back the pages of the search data that an older version stored.
+        let (vector_artifact_page, vector_artifact_checksum, _) = self
+            .store
+            .write_native_vector_artifact_store(&[], existing_vector_artifact_page)?;
         let mut header = Self::native_header_from_metadata(metadata);
         header.manifest_page = manifest_page;
         header.manifest_checksum = manifest_checksum;
@@ -2185,105 +2055,5 @@ mod catalog_observation_tests {
             .indexes
             .iter()
             .any(|index| index.name == "global_descriptor"));
-    }
-
-    #[test]
-    fn index_reconciliation_reads_one_native_observation() {
-        let directory = tempfile::tempdir().expect("temporary database");
-        let runtime = crate::RedDBRuntime::with_options(
-            RedDBOptions::persistent(directory.path().join("catalog.rdb"))
-                .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-                .expect("paged profile")
-                .with_capability(Capability::FullText),
-        )
-        .expect("runtime");
-        for number in 0..4 {
-            runtime
-                .execute_query(&format!("CREATE TABLE source_{number} (payload TEXT)"))
-                .expect("table");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO source_{number} (payload) VALUES ('searchable payload')"
-                ))
-                .expect("row");
-        }
-        runtime.checkpoint().expect("published artifacts");
-        let db = runtime.db();
-        let pager = db.store.pager().expect("paged store");
-        let reads = || {
-            let stats = pager.cache_stats();
-            stats.hits + stats.misses
-        };
-        let before = reads();
-        let native = db.native_physical_state().expect("native state");
-        let observation_reads = reads() - before;
-        let artifacts = native.registry.expect("registry").vector_artifacts;
-        let pages = native.vector_artifact_pages.expect("artifact pages");
-        let indexes: Vec<_> = artifacts
-            .iter()
-            .filter(|artifact| artifact.artifact_kind == "text.fulltext")
-            .map(|artifact| PhysicalIndexState {
-                name: format!("{}::fulltext", artifact.collection),
-                kind: IndexKind::FullText,
-                collection: Some(artifact.collection.clone()),
-                enabled: true,
-                entries: 0,
-                estimated_memory_bytes: 0,
-                last_refresh_ms: None,
-                backend: "catalog-derived".into(),
-                artifact_kind: None,
-                artifact_root_page: None,
-                artifact_checksum: None,
-                build_state: "catalog-derived".into(),
-            })
-            .collect();
-        assert!(indexes.len() >= 4, "fixture must publish all four indexes");
-        let declarations = indexes.clone();
-        let before = reads();
-        let indexes = db.reconcile_index_states_with_native_artifacts(indexes);
-        let reconciliation_reads = reads() - before;
-        for index in indexes {
-            let artifact = artifacts
-                .iter()
-                .find(|artifact| {
-                    Some(&artifact.collection) == index.collection.as_ref()
-                        && artifact.artifact_kind == "text.fulltext"
-                })
-                .expect("published artifact");
-            let page = pages
-                .iter()
-                .find(|page| {
-                    page.collection == artifact.collection
-                        && page.artifact_kind == artifact.artifact_kind
-                })
-                .expect("artifact root");
-            assert_eq!(index.artifact_root_page, Some(page.root_page));
-            assert_eq!(index.artifact_checksum, Some(artifact.checksum));
-            assert_eq!(index.entries, artifact.vector_count as usize);
-            assert_eq!(index.build_state, "artifact-published");
-        }
-        assert_eq!(
-            reconciliation_reads, observation_reads,
-            "catalog reconciliation must not reread artifact pages per index"
-        );
-
-        // An undecodable artifact directory must retain the existing fallback,
-        // not reuse the successful observation from the preceding call.
-        let page_id = native.header.vector_artifact_page;
-        let mut page = pager.read_page(page_id).expect("artifact directory");
-        page.as_bytes_mut()[crate::storage::engine::HEADER_SIZE..].fill(0);
-        pager
-            .write_page(page_id, page)
-            .expect("corrupt artifact directory");
-        assert!(db.native_vector_artifact_pages().is_none());
-        let indexes = db.reconcile_index_states_with_native_artifacts(declarations);
-        for index in indexes {
-            assert_eq!(index.artifact_root_page, None);
-            assert!(
-                index.artifact_checksum.is_some(),
-                "registry remains available"
-            );
-            assert_eq!(index.build_state, "artifact-published");
-        }
     }
 }

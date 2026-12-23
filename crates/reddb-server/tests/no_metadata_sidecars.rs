@@ -430,9 +430,8 @@ fn metadata_stays_inside_database_across_checkpoints_and_cold_boot() {
                     .db()
                     .native_vector_artifact_pages()
                     .unwrap_or_default()
-                    .iter()
-                    .all(|artifact| artifact.collection != "red.storage.metadata"),
-                "physical control documents must not become their own derived search artifacts"
+                    .is_empty(),
+                "no prebuilt search data is stored"
             );
             assert_database_state_files_only(directory.path());
         }

@@ -469,13 +469,10 @@ fn physical_native_vector_artifacts_inspect(
     if let Some(deny) = physical_layout_deny(server) {
         return Some(deny);
     }
-    Some(match server.native_use_cases().inspect_vector_artifacts() {
-        Ok(batch) => json_response(
-            200,
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        ),
-        Err(err) => json_error(404, err.to_string()),
-    })
+    Some(json_response(
+        200,
+        crate::presentation::native_state_json::native_vector_artifact_batch_json(),
+    ))
 }
 
 fn physical_native_header_repair_policy(
@@ -728,16 +725,13 @@ fn physical_native_state_repair(
 }
 
 fn physical_native_vector_artifacts_warmup(
-    server: &RedDBServer,
+    _server: &RedDBServer,
     _req: &RouteRequest<'_>,
 ) -> Option<HttpResponse> {
-    Some(match server.native_use_cases().warmup_vector_artifacts() {
-        Ok(batch) => json_response(
-            200,
-            crate::presentation::native_state_json::native_vector_artifact_batch_json(&batch),
-        ),
-        Err(err) => json_error(500, err.to_string()),
-    })
+    Some(json_response(
+        200,
+        crate::presentation::native_state_json::native_vector_artifact_batch_json(),
+    ))
 }
 
 fn physical_collections_vector_artifacts_inspect(
@@ -787,7 +781,7 @@ fn physical_collections_vector_artifacts_warmup(
     Some(
         match server
             .native_use_cases()
-            .warmup_vector_artifact(InspectNativeArtifactInput {
+            .inspect_vector_artifact(InspectNativeArtifactInput {
                 collection: collection.to_string(),
                 artifact_kind: req.query.get("kind").cloned(),
             }) {

@@ -39,9 +39,7 @@ use crate::runtime::{
 };
 use crate::storage::engine::PhysicalFileHeader;
 use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
-use crate::storage::unified::devx::{
-    NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection, PhysicalAuthorityStatus,
-};
+use crate::storage::unified::devx::{NativeVectorArtifactInspection, PhysicalAuthorityStatus};
 use crate::storage::unified::store::{
     NativeCatalogSummary, NativeManifestSummary, NativeMetadataStateSummary, NativePhysicalState,
     NativeRecoverySummary, NativeRegistrySummary, NativeVectorArtifactPageSummary,
@@ -269,13 +267,6 @@ pub trait RuntimeNativePort {
         collection: &str,
         artifact_kind: Option<&str>,
     ) -> RedDBResult<NativeVectorArtifactInspection>;
-    fn warmup_native_vector_artifact(
-        &self,
-        collection: &str,
-        artifact_kind: Option<&str>,
-    ) -> RedDBResult<NativeVectorArtifactInspection>;
-    fn inspect_native_vector_artifacts(&self) -> RedDBResult<NativeVectorArtifactBatchInspection>;
-    fn warmup_native_vector_artifacts(&self) -> RedDBResult<NativeVectorArtifactBatchInspection>;
     fn native_header_repair_policy(&self) -> RedDBResult<String>;
     fn repair_native_header_from_metadata(&self) -> RedDBResult<String>;
     fn rebuild_physical_metadata_from_native_state(&self) -> RedDBResult<bool>;

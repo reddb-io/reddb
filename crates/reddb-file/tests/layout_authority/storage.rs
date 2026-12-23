@@ -1616,31 +1616,12 @@ fn native_artifact_payload_codecs_live_only_in_reddb_file() {
         }
     }
 
-    let native = read(file_src.join("native_index_artifact.rs"));
-    for required in [
-        "NATIVE_GRAPH_ADJACENCY_MAGIC: [u8; 4] = *b\"RDGA\"",
-        "NATIVE_FULLTEXT_MAGIC: [u8; 4] = *b\"RDFT\"",
-        "NATIVE_DOC_PATHVALUE_MAGIC: [u8; 4] = *b\"RDDP\"",
-        "pub fn encode_native_graph_adjacency_frame",
-        "pub fn decode_native_graph_adjacency_frame",
-        "pub fn encode_native_fulltext_frame",
-        "pub fn decode_native_fulltext_frame",
-        "pub fn encode_native_doc_pathvalue_frame",
-        "pub fn decode_native_doc_pathvalue_frame",
-    ] {
-        assert!(
-            native.contains(required),
-            "reddb-file native_index_artifact.rs must own {required:?}"
-        );
-    }
-
     // Runtime adapters consume the codecs and never define their byte formats.
     let server = root.join("crates/reddb-server/src");
     let hnsw = read(server.join("storage/engine/hnsw.rs"));
     let ivf = read(server.join("storage/engine/ivf.rs"));
     let engine = root.join("crates/reddb-engine/src");
     let catalog = read(engine.join("catalog/codec.rs"));
-    let access = read(server.join("storage/unified/devx/reddb/impl_access.rs"));
 
     for (label, text, calls) in [
         (
@@ -1667,18 +1648,6 @@ fn native_artifact_payload_codecs_live_only_in_reddb_file() {
                 "reddb_file::decode_table_def",
             ][..],
         ),
-        (
-            "impl_access.rs",
-            &access,
-            &[
-                "reddb_file::encode_native_graph_adjacency_frame",
-                "reddb_file::decode_native_graph_adjacency_frame",
-                "reddb_file::encode_native_fulltext_frame",
-                "reddb_file::decode_native_fulltext_frame",
-                "reddb_file::encode_native_doc_pathvalue_frame",
-                "reddb_file::decode_native_doc_pathvalue_frame",
-            ][..],
-        ),
     ] {
         for call in calls {
             assert!(text.contains(call), "runtime {label} must consume {call:?}");
@@ -1692,14 +1661,7 @@ fn native_artifact_payload_codecs_live_only_in_reddb_file() {
     {
         let text = read(&path);
         let shipped = non_test_source(&text);
-        for magic in [
-            "b\"HNSW\"",
-            "b\"IVF1\"",
-            "b\"RDGA\"",
-            "b\"RDFT\"",
-            "b\"RDDP\"",
-            "b\"RTBL\"",
-        ] {
+        for magic in ["b\"HNSW\"", "b\"IVF1\"", "b\"RTBL\""] {
             assert!(
                 !shipped.contains(magic),
                 "{} must not redefine relocated payload magic {magic} (codec lives in reddb-file)",

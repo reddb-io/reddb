@@ -119,22 +119,6 @@ impl RuntimeNativePort for RedDBRuntime {
         RedDBRuntime::inspect_native_vector_artifact(self, collection, artifact_kind)
     }
 
-    fn warmup_native_vector_artifact(
-        &self,
-        collection: &str,
-        artifact_kind: Option<&str>,
-    ) -> RedDBResult<NativeVectorArtifactInspection> {
-        RedDBRuntime::warmup_native_vector_artifact(self, collection, artifact_kind)
-    }
-
-    fn inspect_native_vector_artifacts(&self) -> RedDBResult<NativeVectorArtifactBatchInspection> {
-        RedDBRuntime::inspect_native_vector_artifacts(self)
-    }
-
-    fn warmup_native_vector_artifacts(&self) -> RedDBResult<NativeVectorArtifactBatchInspection> {
-        RedDBRuntime::warmup_native_vector_artifacts(self)
-    }
-
     fn native_header_repair_policy(&self) -> RedDBResult<String> {
         RedDBRuntime::native_header_repair_policy(self)
     }

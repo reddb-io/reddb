@@ -1,7 +1,5 @@
 use crate::json::{Map, Value as JsonValue};
-use crate::storage::unified::devx::{
-    NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection,
-};
+use crate::storage::unified::devx::NativeVectorArtifactInspection;
 use crate::storage::unified::store::{
     NativeCatalogSummary, NativeMetadataStateSummary, NativePhysicalState, NativeRecoverySummary,
     NativeVectorArtifactPageSummary,
@@ -45,6 +43,8 @@ pub(crate) fn native_vector_artifact_pages_json(
     )
 }
 
+const NO_STORED_SEARCH_DATA: &str = "no prebuilt search data is stored: searches read the records";
+
 pub(crate) fn native_vector_artifact_inspection_json(
     artifact: &NativeVectorArtifactInspection,
 ) -> JsonValue {
@@ -57,190 +57,25 @@ pub(crate) fn native_vector_artifact_inspection_json(
         "artifact_kind".to_string(),
         JsonValue::String(artifact.artifact_kind.clone()),
     );
+    object.insert("stored".to_string(), JsonValue::Bool(false));
     object.insert(
-        "root_page".to_string(),
-        JsonValue::Number(artifact.root_page as f64),
-    );
-    object.insert(
-        "page_count".to_string(),
-        JsonValue::Number(artifact.page_count as f64),
-    );
-    object.insert(
-        "byte_len".to_string(),
-        JsonValue::String(artifact.byte_len.to_string()),
-    );
-    object.insert(
-        "checksum".to_string(),
-        JsonValue::String(artifact.checksum.to_string()),
-    );
-    object.insert(
-        "node_count".to_string(),
-        JsonValue::String(artifact.node_count.to_string()),
-    );
-    object.insert(
-        "dimension".to_string(),
-        JsonValue::Number(artifact.dimension as f64),
-    );
-    object.insert(
-        "max_layer".to_string(),
-        JsonValue::Number(artifact.max_layer as f64),
-    );
-    object.insert(
-        "total_connections".to_string(),
-        JsonValue::String(artifact.total_connections.to_string()),
-    );
-    object.insert(
-        "avg_connections".to_string(),
-        JsonValue::Number(artifact.avg_connections),
-    );
-    object.insert(
-        "entry_point".to_string(),
-        match artifact.entry_point {
-            Some(value) => JsonValue::String(value.to_string()),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "ivf_n_lists".to_string(),
-        match artifact.ivf_n_lists {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "ivf_non_empty_lists".to_string(),
-        match artifact.ivf_non_empty_lists {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "ivf_trained".to_string(),
-        match artifact.ivf_trained {
-            Some(value) => JsonValue::Bool(value),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "graph_edge_count".to_string(),
-        match artifact.graph_edge_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "graph_node_count".to_string(),
-        match artifact.graph_node_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "graph_label_count".to_string(),
-        match artifact.graph_label_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "text_doc_count".to_string(),
-        match artifact.text_doc_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "text_term_count".to_string(),
-        match artifact.text_term_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "text_posting_count".to_string(),
-        match artifact.text_posting_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_doc_count".to_string(),
-        match artifact.document_doc_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_path_count".to_string(),
-        match artifact.document_path_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_value_count".to_string(),
-        match artifact.document_value_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
-    );
-    object.insert(
-        "document_unique_value_count".to_string(),
-        match artifact.document_unique_value_count {
-            Some(value) => JsonValue::Number(value as f64),
-            None => JsonValue::Null,
-        },
+        "message".to_string(),
+        JsonValue::String(NO_STORED_SEARCH_DATA.to_string()),
     );
     JsonValue::Object(object)
 }
 
-pub(crate) fn native_vector_artifact_batch_json(
-    batch: &NativeVectorArtifactBatchInspection,
-) -> JsonValue {
+pub(crate) fn native_vector_artifact_batch_json() -> JsonValue {
     let mut object = Map::new();
+    for count in ["inspected_count", "valid_count", "failure_count"] {
+        object.insert(count.to_string(), JsonValue::Number(0.0));
+    }
+    for list in ["artifacts", "failures"] {
+        object.insert(list.to_string(), JsonValue::Array(Vec::new()));
+    }
     object.insert(
-        "inspected_count".to_string(),
-        JsonValue::Number(batch.inspected_count as f64),
-    );
-    object.insert(
-        "valid_count".to_string(),
-        JsonValue::Number(batch.valid_count as f64),
-    );
-    object.insert(
-        "failure_count".to_string(),
-        JsonValue::Number(batch.failures.len() as f64),
-    );
-    object.insert(
-        "artifacts".to_string(),
-        JsonValue::Array(
-            batch
-                .artifacts
-                .iter()
-                .map(native_vector_artifact_inspection_json)
-                .collect(),
-        ),
-    );
-    object.insert(
-        "failures".to_string(),
-        JsonValue::Array(
-            batch
-                .failures
-                .iter()
-                .map(|(collection, artifact_kind, error)| {
-                    let mut item = Map::new();
-                    item.insert(
-                        "collection".to_string(),
-                        JsonValue::String(collection.clone()),
-                    );
-                    item.insert(
-                        "artifact_kind".to_string(),
-                        JsonValue::String(artifact_kind.clone()),
-                    );
-                    item.insert("error".to_string(), JsonValue::String(error.clone()));
-                    JsonValue::Object(item)
-                })
-                .collect(),
-        ),
+        "message".to_string(),
+        JsonValue::String(NO_STORED_SEARCH_DATA.to_string()),
     );
     JsonValue::Object(object)
 }

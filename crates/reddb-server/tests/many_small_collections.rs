@@ -1,6 +1,8 @@
-//! One page lists the native search artifacts, another one the roots of the
-//! collections. More collections than they hold must not stop the store.
+//! Older versions stored prebuilt search data and listed it in one page. Another
+//! page holds the roots of the collections. More collections than they hold must
+//! not stop the store.
 use reddb_server::api::DurabilityMode;
+use reddb_server::physical::ArtifactState;
 use reddb_server::storage::compact::scrub_paged;
 use reddb_server::storage::engine::{Page, PageType, HEADER_SIZE};
 use reddb_server::storage::{UnifiedStore, UnifiedStoreConfig};
@@ -28,7 +30,7 @@ fn vectors_of_one_length(number: usize) -> String {
 
 fn open(path: &Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
-        // The rows stay in memory: only those get stored search artifacts.
+        // The rows stay in memory: older versions stored search data only for those.
         RedDBOptions::persistent(path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
             .expect("paged profile")
@@ -79,6 +81,58 @@ fn verify_vectors(runtime: &RedDBRuntime, name: fn(usize) -> String, count: usiz
 fn verify_healthy(runtime: &RedDBRuntime) {
     let health = runtime.db().health();
     assert!(health.issues.is_empty(), "{:?}", health.issues);
+}
+
+/// Every vector index is ready and points to no stored data.
+fn verify_index_list(runtime: &RedDBRuntime, count: usize) {
+    let indexes: Vec<_> = runtime
+        .indexes()
+        .into_iter()
+        .filter(|index| index.kind == reddb_server::index::IndexKind::VectorHnsw)
+        .collect();
+    assert_eq!(indexes.len(), count);
+    for index in indexes {
+        assert_eq!(
+            (index.artifact_kind, index.artifact_root_page),
+            (None, None)
+        );
+        let state = ArtifactState::from_build_state(&index.build_state, index.enabled);
+        assert_eq!(state, ArtifactState::Ready, "{}", index.name);
+    }
+}
+
+/// Stores search data and its list, as older versions did. `entries` is the
+/// length of the list. Returns the first page of each stored part.
+fn store_search_data(path: &Path, collections: usize, entries: usize) -> Vec<u32> {
+    let store = UnifiedStore::open_with_config(path, UnifiedStoreConfig::default())
+        .expect("open the store alone");
+    let mut header = store.physical_file_header().expect("header");
+    let data: Vec<_> = (0..collections)
+        .flat_map(|number| {
+            ["hnsw", "ivf"].map(|kind| (vectors(number), kind.to_string(), vec![7u8; 40_000]))
+        })
+        .collect();
+    let (page_id, _, real) = store
+        .write_native_vector_artifact_store(&data, Some(header.vector_artifact_page))
+        .expect("search data");
+    assert!(real.iter().all(|entry| entry.page_count > 1));
+    let many: Vec<_> = (0..entries)
+        .map(|number| real[number % real.len()].clone())
+        .collect();
+    let data = reddb_file::encode_native_vector_artifact_store_page(&many);
+    let mut page = Page::new(PageType::NativeMeta, page_id);
+    let room = (page.as_bytes().len() - HEADER_SIZE).min(data.len());
+    page.as_bytes_mut()[HEADER_SIZE..HEADER_SIZE + room].copy_from_slice(&data[..room]);
+    store
+        .pager()
+        .expect("pager")
+        .write_page(page_id, page)
+        .expect("list");
+    header.vector_artifact_page = page_id;
+    header.vector_artifact_checksum = reddb_file::native_store_page_checksum(&data);
+    store.update_physical_file_header(header).expect("header");
+    store.persist().expect("persist");
+    real.iter().map(|entry| entry.root_page).collect()
 }
 
 fn close_and_scrub(runtime: RedDBRuntime, path: &Path) {
@@ -163,20 +217,7 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
     let listed = store
         .read_native_vector_artifact_store(header.vector_artifact_page)
         .expect("readable list");
-    assert!(!listed.is_empty() && listed.len() < 2 * VECTOR_COLLECTIONS);
-    // Only what the page lists is called published.
-    let published: std::collections::BTreeSet<_> = runtime
-        .db()
-        .physical_metadata()
-        .expect("metadata")
-        .indexes
-        .into_iter()
-        .filter(|index| index.build_state == "artifact-published")
-        .filter_map(|index| index.collection)
-        .collect();
-    let named: std::collections::BTreeSet<_> =
-        listed.into_iter().map(|entry| entry.collection).collect();
-    assert_eq!(published, named);
+    assert!(listed.is_empty());
     run(
         &runtime,
         &format!("DROP VECTOR {}", name(VECTOR_COLLECTIONS)),
@@ -191,72 +232,53 @@ fn survive_a_kill_and_a_stop(test: &str, name: fn(usize) -> String) {
 }
 
 #[test]
-fn a_list_cut_by_an_older_version_does_not_stop_the_store() {
+fn search_data_of_an_older_version_is_given_back() {
     let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("data.rdb");
-    let runtime = open(&path);
-    for number in 0..3 {
-        add_vectors(&runtime, vectors, number);
-    }
-    close_and_scrub(runtime, &path);
+    for entries in [6, 400] {
+        let path = directory.path().join(format!("data-{entries}.rdb"));
+        let runtime = open(&path);
+        for number in 0..3 {
+            add_vectors(&runtime, vectors, number);
+        }
+        close_and_scrub(runtime, &path);
+        // v1.62.24 cut a list of 400 entries at the end of its page.
+        let old_pages = store_search_data(&path, 3, entries);
 
-    // As v1.62.24 leaves it: 400 entries announced, the page full of them.
-    let old_pages: Vec<u32>;
-    {
-        let store = UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default())
-            .expect("open the store alone");
-        let mut header = store.physical_file_header().expect("header");
-        let page_id = header.vector_artifact_page;
-        let real = store
-            .read_native_vector_artifact_store(page_id)
-            .expect("list");
-        assert_eq!(real.len(), 6);
-        old_pages = real.iter().map(|entry| entry.root_page).collect();
-        let many: Vec<_> = (0..400)
-            .map(|number| real[number % real.len()].clone())
-            .collect();
-        let data = reddb_file::encode_native_vector_artifact_store_page(&many);
-        let mut page = Page::new(PageType::NativeMeta, page_id);
-        let room = page.as_bytes().len() - HEADER_SIZE;
-        assert!(data.len() > room);
-        page.as_bytes_mut()[HEADER_SIZE..].copy_from_slice(&data[..room]);
-        store
+        let runtime = open(&path);
+        verify_index_list(&runtime, 3);
+        verify_vectors(&runtime, vectors, 3);
+        add_vectors(&runtime, vectors, 3);
+        runtime.checkpoint().expect("checkpoint");
+        verify_healthy(&runtime);
+        verify_index_list(&runtime, 4);
+        let store = runtime.db().store();
+        let header = store.physical_file_header().expect("header");
+        let listed = store
+            .read_native_vector_artifact_store(header.vector_artifact_page)
+            .expect("readable list");
+        assert!(listed.is_empty());
+        // A readable list proves which pages it owns. A cut one doesn't.
+        let (pending, released) = store
             .pager()
             .expect("pager")
-            .write_page(page_id, page)
-            .expect("cut list");
-        header.vector_artifact_checksum = reddb_file::native_store_page_checksum(&data);
-        store.update_physical_file_header(header).expect("header");
-        store.persist().expect("persist");
-        assert!(store.read_native_vector_artifact_store(page_id).is_err());
+            .deferred_reclamation_pages()
+            .expect("reclamation");
+        for page in old_pages {
+            // A page that was given back can have new data already.
+            let image = store.pager().expect("pager").read_page(page);
+            let used_again = !image.is_ok_and(|image| {
+                reddb_file::decode_native_blob_page(image.content())
+                    .is_ok_and(|(_, data)| data.starts_with(&[7; 64]))
+            });
+            let given_back = pending.contains(&page) || released.contains(&page) || used_again;
+            assert_eq!(given_back, entries == 6, "page {page} of {entries} entries");
+        }
+        drop(store);
+        close_and_scrub(runtime, &path);
+        let runtime = open(&path);
+        verify_vectors(&runtime, vectors, 4);
+        verify_healthy(&runtime);
     }
-
-    let runtime = open(&path);
-    verify_vectors(&runtime, vectors, 3);
-    add_vectors(&runtime, vectors, 3);
-    runtime.checkpoint().expect("checkpoint");
-    verify_healthy(&runtime);
-    let store = runtime.db().store();
-    let header = store.physical_file_header().expect("header");
-    let listed = store
-        .read_native_vector_artifact_store(header.vector_artifact_page)
-        .expect("the list is readable again");
-    assert_eq!(listed.len(), 8);
-    // Nothing of the unreadable list was given back for reuse.
-    let (pending, released) = store
-        .pager()
-        .expect("pager")
-        .deferred_reclamation_pages()
-        .expect("reclamation");
-    for page in old_pages {
-        assert!(!pending.contains(&page) && !released.contains(&page));
-        assert!(listed.iter().all(|entry| entry.root_page != page));
-    }
-    drop(store);
-    close_and_scrub(runtime, &path);
-    let runtime = open(&path);
-    verify_vectors(&runtime, vectors, 4);
-    verify_healthy(&runtime);
 }
 
 #[test]

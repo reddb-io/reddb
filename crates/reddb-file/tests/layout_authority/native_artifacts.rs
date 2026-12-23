@@ -1,6 +1,6 @@
 //! Layout-authority assertions for the native-artifact payload codecs relocated
 //! from `reddb-server` into `reddb-file` under PRD #1050 / ADR 0046:
-//! `HNSW`, `IVF1`, `RDGA`, `RDFT`, `RDDP`, and `RTBL`.
+//! `HNSW`, `IVF1`, and `RTBL`.
 //!
 //! `reddb-file` must own each codec's encode/decode, and the server must no
 //! longer *define* the on-disk framing (magic emission / byte walking) — only
@@ -44,29 +44,6 @@ fn reddb_file_owns_native_artifact_codecs() {
         );
     }
 
-    let native = read(root.join("crates/reddb-file/src/native_index_artifact.rs"));
-    for required in [
-        "pub const NATIVE_GRAPH_ADJACENCY_MAGIC",
-        "pub const NATIVE_FULLTEXT_MAGIC",
-        "pub const NATIVE_DOC_PATHVALUE_MAGIC",
-        "pub fn encode_native_graph_adjacency_frame",
-        "pub fn decode_native_graph_adjacency_frame",
-        "pub fn encode_native_fulltext_frame",
-        "pub fn decode_native_fulltext_frame",
-        "pub fn encode_native_doc_pathvalue_frame",
-        "pub fn decode_native_doc_pathvalue_frame",
-        "b\"RDGA\"",
-        "b\"RDFT\"",
-        "b\"RDDP\"",
-        // RDDP pins entity_id as a fixed little-endian u64.
-        "pub entity_id: u64",
-    ] {
-        assert!(
-            native.contains(required),
-            "reddb-file should own the native artifact codecs: {required}"
-        );
-    }
-
     let table = read(root.join("crates/reddb-file/src/table_def.rs"));
     for required in [
         "pub const TABLE_DEF_MAGIC",
@@ -97,14 +74,11 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
 
     let hnsw = read(root.join("crates/reddb-server/src/storage/engine/hnsw.rs"));
     let ivf = read(root.join("crates/reddb-server/src/storage/engine/ivf.rs"));
-    let impl_access =
-        read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_access.rs"));
     let table = read(root.join("crates/reddb-types/src/table.rs"));
     let catalog = read(root.join("crates/reddb-engine/src/catalog/codec.rs"));
 
     let hnsw_src = non_test_source(&hnsw);
     let ivf_src = non_test_source(&ivf);
-    let impl_access_src = non_test_source(&impl_access);
     let table_src = non_test_source(&table);
 
     for (label, src, forbidden) in [
@@ -112,24 +86,6 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
         ("hnsw.rs", hnsw_src, "&bytes[0..4] != b\"HNSW\""),
         ("ivf.rs", ivf_src, "extend_from_slice(b\"IVF1\")"),
         ("ivf.rs", ivf_src, "&bytes[0..4] != b\"IVF1\""),
-        (
-            "impl_access.rs",
-            impl_access_src,
-            "extend_from_slice(b\"RDGA\")",
-        ),
-        (
-            "impl_access.rs",
-            impl_access_src,
-            "extend_from_slice(b\"RDFT\")",
-        ),
-        (
-            "impl_access.rs",
-            impl_access_src,
-            "extend_from_slice(b\"RDDP\")",
-        ),
-        ("impl_access.rs", impl_access_src, "!= b\"RDGA\""),
-        ("impl_access.rs", impl_access_src, "!= b\"RDFT\""),
-        ("impl_access.rs", impl_access_src, "!= b\"RDDP\""),
         (
             "reddb-types table.rs",
             table_src,
@@ -153,15 +109,6 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
         ivf_src.contains("reddb_file::encode_ivf_index_frame")
             && ivf_src.contains("reddb_file::decode_ivf_index_frame"),
         "ivf.rs must call the reddb-file IVF codec"
-    );
-    assert!(
-        impl_access_src.contains("reddb_file::encode_native_graph_adjacency_frame")
-            && impl_access_src.contains("reddb_file::decode_native_graph_adjacency_frame")
-            && impl_access_src.contains("reddb_file::encode_native_fulltext_frame")
-            && impl_access_src.contains("reddb_file::decode_native_fulltext_frame")
-            && impl_access_src.contains("reddb_file::encode_native_doc_pathvalue_frame")
-            && impl_access_src.contains("reddb_file::decode_native_doc_pathvalue_frame"),
-        "impl_access.rs must call the reddb-file native artifact codecs"
     );
     // The server's `storage/schema/table.rs` shim was retired in #2164; the
     // keystone owns the table vocabulary outright and must not carry the RTBL

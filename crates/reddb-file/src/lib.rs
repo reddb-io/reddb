@@ -61,7 +61,6 @@ pub mod io_uring_wal;
 pub mod layout;
 pub mod local_backend;
 pub mod logical_wal;
-pub mod native_index_artifact;
 pub mod native_key_index;
 pub mod native_resume;
 pub mod native_store;
@@ -286,14 +285,6 @@ pub use logical_wal::{
     LOGICAL_WAL_CRC_LEN, LOGICAL_WAL_SEEK_INDEX_INTERVAL, LOGICAL_WAL_SPOOL_MAGIC,
     LOGICAL_WAL_SPOOL_VERSION_CURRENT, LOGICAL_WAL_SPOOL_VERSION_V1, LOGICAL_WAL_SPOOL_VERSION_V2,
     LOGICAL_WAL_SPOOL_VERSION_V3, LOGICAL_WAL_V3_HEADER_LEN,
-};
-pub use native_index_artifact::{
-    decode_native_doc_pathvalue_frame, decode_native_fulltext_frame,
-    decode_native_graph_adjacency_frame, encode_native_doc_pathvalue_frame,
-    encode_native_fulltext_frame, encode_native_graph_adjacency_frame, NativeArtifactFrameError,
-    NativeDocPathValue, NativeDocPathValueEntry, NativeDocPathValueFrame, NativeFulltextFrame,
-    NativeFulltextPosting, NativeFulltextTerm, NativeGraphAdjacencyFrame, NativeGraphEdge,
-    NATIVE_DOC_PATHVALUE_MAGIC, NATIVE_FULLTEXT_MAGIC, NATIVE_GRAPH_ADJACENCY_MAGIC,
 };
 pub use native_store::{
     append_native_store_crc32_footer, compress_native_store_snapshot_if_smaller,
