@@ -6204,6 +6204,41 @@ mod tests {
     }
 
     #[test]
+    fn b610_a_range_reads_each_row_once() {
+        let (_directory, runtime, options) = numbers(2000);
+        runtime.flush().expect("checkpoint");
+        drop(runtime);
+        let runtime = open(&options);
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("result cache");
+        deny_scan_table(&runtime, "numbers");
+        for (rest, expected, fetches) in [
+            ("v BETWEEN 100 AND 119", (100..120).collect(), 20),
+            ("v BETWEEN 100 AND 299", (100..300).collect::<Vec<_>>(), 200),
+            ("v > 1980", (1981..2000).collect(), 19),
+            ("v IN (7, 3, 900)", vec![3, 7, 900], 3),
+            (
+                "v BETWEEN 100 AND 299 AND id <> 150",
+                (100..300).filter(|id| *id != 150).collect(),
+                200,
+            ),
+            (
+                "v BETWEEN 100 AND 299 ORDER BY id DESC LIMIT 2",
+                vec![298, 299],
+                200,
+            ),
+            // No row after the last one that the answer needs.
+            ("v BETWEEN 100 AND 149 LIMIT 5", (100..105).collect(), 5),
+        ] {
+            let sql = format!("SELECT id FROM numbers WHERE {rest}");
+            POINT_FETCHES.set(0);
+            assert_eq!(sorted_ids(&runtime, &sql), expected, "{sql}");
+            assert_eq!(POINT_FETCHES.get(), fetches, "{sql}");
+        }
+    }
+
+    #[test]
     fn b610_a_long_list_uses_an_index() {
         // One value for 64 rows: at most 200 values.
         let (_directory, runtime, _options) = numbers(12_800);
