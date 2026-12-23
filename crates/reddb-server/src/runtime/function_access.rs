@@ -5,6 +5,7 @@
 use super::execution_context::{
     anonymous_request_active, begin_universal_source_read, current_auth_identity, current_tenant,
 };
+use super::expr_eval::aggregate_from_args;
 use super::RedDBRuntime;
 use crate::auth::{Role, UserId};
 use crate::storage::RedDB;
@@ -55,8 +56,11 @@ pub(super) fn check_function_access(db: &RedDB, name: &str, args: &[Value]) -> R
             caller.may_read(table, [1, 2, 4].into_iter().filter_map(|at| text(args, at)))
         }
         ("CA_REGISTER", Some(aggregate)) => {
-            // It replaces an aggregate that has the same name.
-            if aggregates.spec(aggregate).is_some() {
+            // It replaces an aggregate that has the same name. An application
+            // that registers its own at every start takes nothing away.
+            let same = aggregates.spec(aggregate) == aggregate_from_args(args).flatten()
+                && matches!(aggregates.summary(aggregate), Some((_, 0)));
+            if aggregates.spec(aggregate).is_some() && !same {
                 caller.may_change("drop", aggregate)?;
             }
             match text(args, 1) {
