@@ -168,7 +168,7 @@ fn logical_wal_spool_roundtrip_and_prune() {
     assert_eq!(ChangeRecord::decode(&entries[0].1).unwrap().term, 2);
 
     let framed =
-        reddb_file::read_and_repair_logical_wal_entries(&spool_path).expect("read framed entries");
+        reddb_file::read_logical_wal_entries_from(&spool_path, 0).expect("read framed entries");
     assert_eq!(framed[0].term, 2);
     assert_eq!(framed[0].timestamp_ms, 11);
 
@@ -230,7 +230,7 @@ fn logical_wal_spool_preserves_range_authority() {
     assert_eq!(derived.term, 5);
 
     let framed =
-        reddb_file::read_and_repair_logical_wal_entries(&spool_path).expect("read framed entries");
+        reddb_file::read_logical_wal_entries_from(&spool_path, 0).expect("read framed entries");
     assert_eq!(framed[0].term, 5);
     assert_eq!(framed[0].ownership_epoch, Some(4));
     assert_eq!(framed[0].version, reddb_file::LOGICAL_WAL_SPOOL_VERSION_V3);
@@ -258,8 +258,8 @@ fn logical_wal_spool_reads_v2_without_term() {
     assert_eq!(decoded.term, crate::replication::DEFAULT_REPLICATION_TERM);
     assert_eq!(decoded.lsn, 3);
 
-    let framed = reddb_file::read_and_repair_logical_wal_entries(&spool_path)
-        .expect("read framed v2 entries");
+    let framed =
+        reddb_file::read_logical_wal_entries_from(&spool_path, 0).expect("read framed v2 entries");
     assert_eq!(framed[0].term, 0);
     assert_eq!(framed[0].ownership_epoch, None);
 
