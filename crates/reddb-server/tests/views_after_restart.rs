@@ -163,6 +163,49 @@ fn views_show_the_same_after_a_restart() {
     assert_eq!(max_attempts(&rt), attempts, "queue settings in the catalog");
 }
 
+/// `red.columns` reads only a part of a large collection. A field that came with
+/// the last document must be there, whether it is on disk or in memory.
+#[test]
+fn columns_have_the_fields_of_the_newest_documents() {
+    let folder = tempfile::tempdir().expect("folder");
+    let rt = open(&folder);
+    exec(&rt, "CREATE DOCUMENT notes");
+    // More than are read from the start.
+    for _ in 0..11 {
+        let documents = vec![r#"({"title": "old"})"#; 1_000].join(", ");
+        exec(
+            &rt,
+            &format!("INSERT INTO notes DOCUMENT VALUES {documents}"),
+        );
+    }
+    exec(
+        &rt,
+        r#"INSERT INTO notes DOCUMENT VALUES ({"title": "new", "on_disk": 1})"#,
+    );
+    rt.checkpoint().expect("checkpoint");
+    drop(rt);
+
+    let rt = open(&folder);
+    let fields = |rt: &RedDBRuntime| {
+        rows(
+            rt,
+            "name, nullable",
+            "red.columns WHERE collection = 'notes'",
+        )
+    };
+    let has = |fields: &[String], name: &str| fields.contains(&format!("{name} | true"));
+    let found = fields(&rt);
+    assert!(has(&found, "on_disk"), "{found:?}");
+    assert!(found.contains(&"title | false".to_string()), "{found:?}");
+    exec(
+        &rt,
+        r#"INSERT INTO notes DOCUMENT VALUES ({"title": "new", "in_memory": 1})"#,
+    );
+    let found = fields(&rt);
+    assert!(has(&found, "on_disk"), "{found:?}");
+    assert!(has(&found, "in_memory"), "{found:?}");
+}
+
 fn max_attempts(rt: &RedDBRuntime) -> u32 {
     let catalog = rt.catalog();
     let jobs = catalog.collections.iter().find(|item| item.name == "jobs");

@@ -544,14 +544,18 @@ fn field_is_column(field: &FieldRef, expected: &str) -> bool {
     matches!(field, FieldRef::TableColumn { column, .. } if column == expected)
 }
 
-fn collection_name_candidates_from_filter(filter: &Filter) -> Option<HashSet<String>> {
+/// The collections a filter allows, when `column` holds their name. `None`: any.
+fn collection_name_candidates_from_filter(
+    filter: &Filter,
+    column: &str,
+) -> Option<HashSet<String>> {
     match filter {
         Filter::Compare {
             field,
             op: CompareOp::Eq,
             value: Value::Text(value),
-        } if field_is_column(field, "name") => Some(HashSet::from([value.to_string()])),
-        Filter::In { field, values } if field_is_column(field, "name") => Some(
+        } if field_is_column(field, column) => Some(HashSet::from([value.to_string()])),
+        Filter::In { field, values } if field_is_column(field, column) => Some(
             values
                 .iter()
                 .filter_map(|value| match value {
@@ -561,8 +565,8 @@ fn collection_name_candidates_from_filter(filter: &Filter) -> Option<HashSet<Str
                 .collect(),
         ),
         Filter::And(left, right) => match (
-            collection_name_candidates_from_filter(left),
-            collection_name_candidates_from_filter(right),
+            collection_name_candidates_from_filter(left, column),
+            collection_name_candidates_from_filter(right, column),
         ) {
             (Some(left), Some(right)) => {
                 Some(left.intersection(&right).cloned().collect::<HashSet<_>>())
@@ -571,8 +575,8 @@ fn collection_name_candidates_from_filter(filter: &Filter) -> Option<HashSet<Str
             (None, None) => None,
         },
         Filter::Or(left, right) => match (
-            collection_name_candidates_from_filter(left),
-            collection_name_candidates_from_filter(right),
+            collection_name_candidates_from_filter(left, column),
+            collection_name_candidates_from_filter(right, column),
         ) {
             (Some(mut left), Some(right)) => {
                 left.extend(right);
@@ -691,7 +695,7 @@ pub(super) fn collections_snapshot(
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let candidate_names = effective_table_filter(query)
         .as_ref()
-        .and_then(collection_name_candidates_from_filter);
+        .and_then(|filter| collection_name_candidates_from_filter(filter, "name"));
     let observe_legacy_payloads = collections_query_needs_legacy_payloads(query);
     let snapshot =
         runtime.try_catalog_for_collections(candidate_names.as_ref(), observe_legacy_payloads)?;
@@ -1989,9 +1993,14 @@ pub(super) fn columns_snapshot(
     runtime: &RedDBRuntime,
     frame: &dyn crate::runtime::statement_frame::ReadFrame,
     visible_collections: Option<&std::collections::HashSet<String>>,
+    query: Option<&TableQuery>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db = runtime.db();
     let mut records = Vec::new();
+    // Don't read the documents of collections that the query leaves out anyway.
+    let wanted = query
+        .and_then(effective_table_filter)
+        .and_then(|filter| collection_name_candidates_from_filter(&filter, "collection"));
     let schema = Arc::new(
         COLUMN_COLUMNS
             .iter()
@@ -2006,7 +2015,11 @@ pub(super) fn columns_snapshot(
         .collect();
 
     for collection in snapshot.collections {
-        if visible_collections.is_some_and(|visible| !visible.contains(&collection.name)) {
+        if wanted
+            .as_ref()
+            .is_some_and(|wanted| !wanted.contains(&collection.name))
+            || visible_collections.is_some_and(|visible| !visible.contains(&collection.name))
+        {
             continue;
         }
         if !catalog_collection_visible(runtime, frame.effective_scope(), &collection.name) {
@@ -2098,10 +2111,10 @@ struct InferredColumn {
     saw_null: bool,
 }
 
-/// How many documents tell which fields a collection has, besides those in
-/// memory. Drivers and `ASK` read this view often, so it must stay fast when most
-/// documents are only on disk.
-const DOCUMENTS_FOR_COLUMNS: usize = 20_000;
+/// So many of the first documents, and as many of the newest, tell which fields a
+/// collection has, besides those in memory. Drivers and `ASK` read this view
+/// often, so it must stay fast when most documents are only on disk.
+const DOCUMENTS_FOR_COLUMNS: usize = 10_000;
 
 fn infer_document_columns(
     runtime: &RedDBRuntime,
@@ -2179,6 +2192,7 @@ fn infer_document_columns(
     if read > DOCUMENTS_FOR_COLUMNS {
         // A document that is read twice changes neither a type nor whether a
         // field is always there.
+        manager.try_for_each_newest_base_entity(DOCUMENTS_FOR_COLUMNS, usize::MAX, &mut visit)?;
         manager.for_each_entity(visit);
     }
 
@@ -2375,7 +2389,7 @@ mod scoped_stats_memory_tests {
                     Some(&Value::UnsignedInteger(2))
                 );
                 (
-                    columns_snapshot(&runtime, &runtime.ai_scope(), Some(&visible))
+                    columns_snapshot(&runtime, &runtime.ai_scope(), Some(&visible), None)
                         .expect("column catalog"),
                     stats,
                 )
@@ -2515,6 +2529,62 @@ mod scoped_collection_introspection_io_tests {
         assert!(
             read_bytes <= 64 * 1024,
             "filtered red.collections read {read_bytes} bytes from unrelated collection pages"
+        );
+    }
+
+    #[test]
+    fn red_columns_for_one_collection_does_not_read_the_documents_of_others() {
+        let directory = tempfile::tempdir().expect("folder");
+        let options = crate::RedDBOptions::persistent(directory.path().join("columns.rdb"));
+        {
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+            for (name, count) in [("small", 1_u64), ("large", 2_000)] {
+                runtime
+                    .execute_query(&format!("CREATE DOCUMENT {name}"))
+                    .expect("collection");
+                let documents: Vec<String> = (0..count)
+                    .map(|id| {
+                        let text: String = (1..=16)
+                            .map(|part| {
+                                format!(
+                                    "{:x}",
+                                    ((id + 1) * part).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                )
+                            })
+                            .collect();
+                        format!(r#"({{"note": "{text}"}})"#)
+                    })
+                    .collect();
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO {name} DOCUMENT VALUES {}",
+                        documents.join(", ")
+                    ))
+                    .expect("documents");
+            }
+            runtime.checkpoint().expect("checkpoint");
+        }
+        let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+        let read = |sql: &str| {
+            let (result, bytes) =
+                measure_pager_read_bytes(|| runtime.execute_query(sql).expect(sql));
+            let mut names: Vec<String> = result
+                .result
+                .records
+                .iter()
+                .filter(|row| row.get("name") == Some(&Value::text("note")))
+                .filter_map(|row| row.get("collection").map(Value::display_string))
+                .collect();
+            names.sort();
+            (names, bytes)
+        };
+        let (names, one) = read("SELECT * FROM red.columns WHERE collection = 'small'");
+        assert_eq!(names, ["small"]);
+        let (names, all) = read("SELECT * FROM red.columns");
+        assert_eq!(names, ["large", "small"]);
+        assert!(
+            one * 4 < all,
+            "one collection: {one} bytes, all: {all} bytes"
         );
     }
 
