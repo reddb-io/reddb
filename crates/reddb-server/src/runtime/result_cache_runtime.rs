@@ -5,6 +5,7 @@ thread_local! {
     static DEFERRED_CACHE_INVALIDATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
 use crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version;
 
@@ -595,18 +596,28 @@ impl RedDBRuntime {
         epoch.and_then(|epoch| self.get_blob_result_cache_entry(key, epoch))
     }
 
+    /// Whether rows of these scopes can expire without a write.
+    pub(super) fn result_depends_on_time(&self, scopes: &HashSet<String>) -> bool {
+        let db = self.inner.db.snapshot();
+        if scopes.contains(ANY_COLLECTION) {
+            // The stored answers expire too, but no statement reads them.
+            return db.store().list_collections().iter().any(|name| {
+                name != crate::storage::cache::blob::INTERNAL_L2_COLLECTION
+                    && db.collection_has_timed_visibility(name)
+            });
+        }
+        scopes
+            .iter()
+            .any(|scope| db.collection_has_timed_visibility(scope))
+    }
+
     fn result_cache_entry_reusable(&self, entry: &RuntimeResultCacheEntry) -> bool {
         let store = self.inner.db.snapshot().store();
         let runtime_table_entry = matches!(
             entry.result.engine,
             "runtime-table" | "runtime-table-rls" | "runtime-join" | "runtime-join-rls"
         ) && !entry.scopes.is_empty();
-        if entry.scopes.iter().any(|scope| {
-            self.inner
-                .db
-                .snapshot()
-                .collection_has_timed_visibility(scope)
-        }) {
+        if self.result_depends_on_time(&entry.scopes) {
             return false;
         }
         if runtime_table_entry
@@ -1078,7 +1089,10 @@ impl RedDBRuntime {
                 }
                 if previous_epoch.checked_add(1) == Some(epoch) {
                     for entry in blob_entries.0.values_mut() {
-                        if entry.data_epoch == previous_epoch && !entry.scopes.contains(table) {
+                        if entry.data_epoch == previous_epoch
+                            && !entry.scopes.contains(table)
+                            && !entry.scopes.contains(ANY_COLLECTION)
+                        {
                             entry.data_epoch = epoch;
                         }
                     }

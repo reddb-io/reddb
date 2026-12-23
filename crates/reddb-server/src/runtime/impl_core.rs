@@ -231,6 +231,55 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
     })
 }
 
+/// Whether a function in the query answers from the clock or from state that
+/// can change without a write to a collection the query names, or changes such
+/// state itself. Its plan can be cached, its result cannot.
+pub(super) fn query_reads_changing_state(sql: &str) -> bool {
+    const NAMES: &[&[u8]] = &[
+        b"current_date",
+        b"current_time",
+        b"semantic_cache_",
+        b"hypertable_",
+        b"ts_adaptive_",
+    ];
+    const CALLS: &[&[u8]] = &[
+        b"now",
+        b"random",
+        b"uuidv7",
+        b"uuid_v7",
+        b"gen_random_uuid",
+        b"kv",
+        b"ml_classify",
+        b"ml_predict_proba",
+        b"model_register",
+        b"model_drop",
+        b"list_models",
+        b"show_models",
+        b"list_hypertables",
+        b"show_hypertables",
+    ];
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let mut rest = sql.as_bytes();
+    // One pass over the words, because every cache hit runs this.
+    while let Some(start) = rest.iter().position(is_word) {
+        let from_word = &rest[start..];
+        let end = from_word.iter().position(|byte| !is_word(byte));
+        let (word, after) = from_word.split_at(end.unwrap_or(from_word.len()));
+        rest = after;
+        let begins_with = |name: &&[u8]| {
+            word.len() >= name.len() && word[..name.len()].eq_ignore_ascii_case(name)
+        };
+        // A space or a comment can stand before the parenthesis.
+        if NAMES.iter().any(begins_with)
+            || (CALLS.iter().any(|name| word.eq_ignore_ascii_case(name))
+                && matches!(after.trim_ascii_start().first(), Some(b'(' | b'/' | b'-')))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn query_is_ask_statement(sql: &str) -> bool {
     let trimmed = sql.trim_start();
     let head_end = trimmed
@@ -5250,11 +5299,25 @@ mod inline_graph_tvf_tests {
 
     #[test]
     fn graph_collection_tvf_cache_scope_is_graph_argument() {
-        // The graph-collection form still materializes the active graph, but
-        // result-cache invalidation is scoped to the named graph argument so
-        // INSERT INTO g NODE/EDGE invalidates cached TVF rows.
+        // The graph-collection form materializes the active graph, so a write
+        // to any collection must invalidate cached TVF rows.
         let scopes = scopes_for("SELECT * FROM components(g)");
         assert!(scopes.contains("g"), "collection form scoped: {scopes:?}");
+        assert!(scopes.contains("\0any"), "every graph scoped: {scopes:?}");
+    }
+
+    #[test]
+    fn universal_source_scopes_every_collection() {
+        for sql in [
+            "SELECT * FROM any",
+            "SELECT * FROM any a JOIN t b ON a.id = b.id",
+            "SELECT * FROM t WHERE id IN (SELECT id FROM any)",
+        ] {
+            let scopes = scopes_for(sql);
+            assert!(scopes.contains("\0any"), "{sql}: {scopes:?}");
+        }
+        assert!(scopes_for("SELECT 1").is_empty());
+        assert!(scopes_for("SELECT CURRENT_TENANT()").is_empty());
     }
 
     #[test]

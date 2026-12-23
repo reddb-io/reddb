@@ -7,9 +7,11 @@ use super::execution_context::capture_current_snapshot;
 use super::impl_core::{
     collections_referenced, current_auth_identity, current_connection_id, current_tenant,
     has_with_prefix, intent_lock_modes_for, peek_top_level_as_of_with_table,
-    query_has_volatile_builtin, query_is_ask_statement, ConfigSnapshotGuard, CurrentSnapshotGuard,
-    KvStoreGuard, SecretStoreGuard, SnapshotContext, TxLocalTenantGuard,
+    query_has_volatile_builtin, query_is_ask_statement, query_reads_changing_state,
+    ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext,
+    TxLocalTenantGuard,
 };
+use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
 use crate::api::{RedDBError, RedDBResult};
 use crate::auth::Role;
@@ -547,7 +549,7 @@ impl StatementExecutionFrame {
                     let peer = super::execution_context::current_peer_ip();
                     key.push_str(&format!("\u{001e}{peer:?}"));
                 }
-                (key, has_volatile_plan)
+                (key, has_volatile_plan || query_reads_changing_state(query))
             }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from
@@ -674,6 +676,8 @@ impl StatementExecutionFrame {
             && result.statement_type == "select"
             && result.engine != "vault"
             && result.engine != "runtime-rank"
+            // Adding to a sketch does not change the data epoch.
+            && result.engine != "runtime-probabilistic"
             // `QUEUE READ` is a stateful read: a delayed message
             // (issue #722) becomes deliverable over time without a
             // producer push to invalidate the cache, so a cached empty
@@ -722,14 +726,19 @@ impl StatementExecutionFrame {
         &self,
         runtime: &RedDBRuntime,
         result: &RuntimeQueryResult,
-        scopes: HashSet<String>,
+        mut scopes: HashSet<String>,
         range: Option<crate::storage::unified::store::ResultCacheRange>,
     ) {
-        if self.should_write_result_cache(result)
-            && !scopes
-                .iter()
-                .any(|scope| runtime.db().collection_has_timed_visibility(scope))
-        {
+        if !self.should_write_result_cache(result) {
+            return;
+        }
+        // A name that is not a collection can be a view.
+        let store = self.db_snapshot.store();
+        let is_collection = |name: &String| store.get_collection(name).is_some();
+        if !scopes.iter().all(is_collection) {
+            scopes.insert(ANY_COLLECTION.to_string());
+        }
+        if !runtime.result_depends_on_time(&scopes) {
             let l2_ready = if result.result.retained_memory_bytes()
                 <= super::result_cache_runtime::FIRST_READ_L2_BYTES_MAX
             {
