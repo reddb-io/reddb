@@ -2264,11 +2264,35 @@ impl DurableRows {
     }
 }
 
+/// The row without the deletions of transactions this checkpoint leaves out,
+/// or `None` when it has none of them.
+fn without_excluded_deletions(
+    entity: &UnifiedEntity,
+    excluded: &std::collections::HashSet<u64>,
+) -> Option<UnifiedEntity> {
+    let on_branch = entity.branch_version().is_some_and(|branch| {
+        branch
+            .deletions
+            .iter()
+            .any(|(_, xid)| excluded.contains(xid))
+    });
+    let on_main = excluded.contains(&entity.xmax);
+    (on_main || on_branch).then(|| {
+        let mut normalized = entity.clone();
+        if on_main {
+            normalized.xmax = 0;
+        }
+        normalized.retain_branch_deletions(|xid| !excluded.contains(&xid));
+        normalized
+    })
+}
+
 impl UnifiedStore {
     /// Whether the incremental checkpoint is certain to have what it needs to
     /// apply these changes in place: a published tree to apply them to, a
     /// delta within its bounds, and a retained WAL image for every changed row
-    /// that still exists and is not deferred by its creator's transaction.
+    /// that still exists, is not deferred by its creator's transaction and is
+    /// not already published as it is.
     /// Publication can still decline the delta and rebuild the collection.
     ///
     /// Answers with what is missing, or `None` when nothing is.
@@ -2297,31 +2321,76 @@ impl UnifiedStore {
         // Most deltas have a proof for every resident row. Only consult MVCC
         // after a miss, without nesting its lock under a WAL or segment lock.
         let mut key = (collection.to_owned(), EntityId::new(0));
-        let mut missing_proof = |excluded: &std::collections::HashSet<u64>| {
+        let mut without_proof = |rows: &[EntityId], excluded: &std::collections::HashSet<u64>| {
             let retained = self.checkpoint_durable_rows.read();
-            changed.iter().any(|&id| {
-                key.1 = id;
-                !retained.rows.contains_key(&key)
-                    && retained.references.get(collection, id).is_none()
-                    && manager
-                        .get_with(id, |row| row.xmin == 0 || !excluded.contains(&row.xmin))
-                        .unwrap_or(false)
-            })
+            rows.iter()
+                .copied()
+                .filter(|&id| {
+                    key.1 = id;
+                    !retained.rows.contains_key(&key)
+                        && retained.references.get(collection, id).is_none()
+                        && manager
+                            .get_with(id, |row| row.xmin == 0 || !excluded.contains(&row.xmin))
+                            .unwrap_or(false)
+                })
+                .collect::<Vec<_>>()
         };
-        if !missing_proof(&Default::default()) {
+        let missing = without_proof(changed, &Default::default());
+        if missing.is_empty() {
             return None;
         }
 
         // A commit can retain its WAL image between the first miss and the
-        // visibility snapshot. Recheck under the proof lock. Only an excluded
-        // creator defers the entire row; a pending delete still needs proof.
-        // Publication checks visibility and the exact WAL bytes again.
+        // visibility snapshot. Recheck under the proof lock. An excluded
+        // creator defers the entire row. Publication checks visibility and
+        // the exact WAL bytes again.
         let excluded = self
             .snapshot_manager
             .get()
             .map(|snapshots| snapshots.checkpoint_excluded_state().1)
             .unwrap_or_default();
-        missing_proof(&excluded).then_some("a changed row has no retained WAL record")
+        let missing = without_proof(&missing, &excluded);
+        (!self.published_as_they_are(collection, manager, &missing, &excluded))
+            .then_some("a changed row has no retained WAL record")
+    }
+
+    /// Whether the published tree already has these rows as this checkpoint
+    /// would write them. Such a row counts as changed and has no WAL record:
+    /// one that maintenance loaded from disk and then could not remove, or one
+    /// that only an open transaction deleted or replaced. Publication skips it.
+    fn published_as_they_are(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+        rows: &[EntityId],
+        excluded: &std::collections::HashSet<u64>,
+    ) -> bool {
+        if rows.is_empty() {
+            return true;
+        }
+        let Some(tree) = self.btree_indices.read().get(collection).cloned() else {
+            return false;
+        };
+        let dense_rows = self.dense_checkpoint_rows(collection);
+        let mut published = tree.sorted_probe();
+        rows.iter().all(|&id| {
+            let metadata = manager.get_metadata(id);
+            let image = manager.get_with(id, |entity| {
+                let normalized = without_excluded_deletions(entity, excluded);
+                serialize_paged_entity_record_with_compression(
+                    normalized.as_ref().unwrap_or(entity),
+                    metadata.as_ref(),
+                    self.format_version(),
+                    dense_rows.as_ref().and_then(|select| select(entity)),
+                )
+            });
+            // A row that is gone meanwhile needs no record.
+            image.is_none_or(|image| {
+                published
+                    .get(&id.raw().to_be_bytes(), usize::MAX)
+                    .is_ok_and(|existing| existing.as_ref() == Some(&image))
+            })
+        })
     }
 
     /// Cluster mirrors apply outside foreground statement admission. Count distinct
@@ -2931,23 +3000,12 @@ impl UnifiedStore {
                 } else {
                     Self::serialize_entity_record(entity, metadata.as_ref(), self.format_version())
                 };
-                let normalize_branch = entity.branch_version().is_some_and(|branch| {
-                    branch
-                        .deletions
-                        .iter()
-                        .any(|(_, xid)| current.excluded_xids.contains(xid))
-                });
-                let normalize_xmax = current.excluded_xids.contains(&entity.xmax);
+                let normalized = without_excluded_deletions(entity, &current.excluded_xids);
                 // WAL proofs compare the canonical bytes. Only the published
                 // projection may use the replica's denser encoding.
                 let compression = dense_rows.as_ref().and_then(|select| select(entity));
-                let projected = if normalize_xmax || normalize_branch {
+                let projected = if let Some(normalized) = normalized {
                     defer = true;
-                    let mut normalized = entity.clone();
-                    if normalize_xmax {
-                        normalized.xmax = 0;
-                    }
-                    normalized.retain_branch_deletions(|xid| !current.excluded_xids.contains(&xid));
                     Some(serialize_paged_entity_record_with_compression(
                         &normalized,
                         metadata.as_ref(),
