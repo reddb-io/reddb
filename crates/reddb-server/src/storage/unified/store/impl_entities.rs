@@ -415,6 +415,18 @@ impl UnifiedStore {
         Ok(())
     }
 
+    /// `false` when it exists already, also when another writer has created it
+    /// since the caller looked.
+    pub fn create_collection_if_missing(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<bool, StoreError> {
+        match self.create_collection(name) {
+            Err(StoreError::CollectionExists(_)) => Ok(false),
+            created => created.map(|()| true),
+        }
+    }
+
     /// Get or create a collection
     pub fn get_or_create_collection(&self, name: impl Into<String>) -> Arc<SegmentManager> {
         self.resident.get_or_create_collection(

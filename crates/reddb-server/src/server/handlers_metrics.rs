@@ -2838,7 +2838,7 @@ fn materialize_metrics_rollups(
         let rollup_collection = metrics_rollup_collection(raw_collection, &policy.target);
         if store.get_collection(&rollup_collection).is_none() {
             store
-                .create_collection(&rollup_collection)
+                .create_collection_if_missing(&rollup_collection)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if let Some(manager) = store.get_collection(&rollup_collection) {

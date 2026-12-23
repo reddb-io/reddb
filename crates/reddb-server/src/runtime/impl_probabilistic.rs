@@ -672,7 +672,7 @@ impl RedDBRuntime {
         let store = db.store();
         if store.get_collection(SKETCHES_STATE_COLLECTION).is_none() {
             store
-                .create_collection(SKETCHES_STATE_COLLECTION)
+                .create_collection_if_missing(SKETCHES_STATE_COLLECTION)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if db.collection_contract(SKETCHES_STATE_COLLECTION).is_none() {

@@ -1031,7 +1031,7 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         if store.get_collection(collection).is_none() {
             store
-                .create_collection(collection)
+                .create_collection_if_missing(collection)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {

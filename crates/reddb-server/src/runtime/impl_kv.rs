@@ -1491,9 +1491,12 @@ impl<'a> KvAtomicOps<'a> {
         // A refused write leaves no collection behind.
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
-        store
-            .create_collection(collection)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        if !store
+            .create_collection_if_missing(collection)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?
+        {
+            return self.ensure_declared_model(model, collection);
+        }
         self.runtime
             .inner
             .db

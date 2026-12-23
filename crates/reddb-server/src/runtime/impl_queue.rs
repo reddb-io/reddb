@@ -1266,10 +1266,11 @@ impl RedDBRuntime {
         )?;
 
         if let Some(dlq) = &query.dlq {
-            if store.get_collection(dlq).is_none() {
-                store
-                    .create_collection(dlq)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            if store.get_collection(dlq).is_none()
+                && store
+                    .create_collection_if_missing(dlq)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+            {
                 super::queue_storage_index::prepare_queue(self, dlq)?;
                 self.inner
                     .db
@@ -5719,6 +5720,85 @@ mod presence_integration_tests {
         let kept = queue_len(&rt, "t_events");
         assert!((5..5 + WRITERS).contains(&kept), "{kept}");
         assert_eq!(kept + queue_len(&rt, "t_events_outbox_dlq"), WRITERS * EACH);
+    }
+
+    /// All look for the queue before one of them can create it.
+    #[test]
+    fn an_event_queue_created_by_another_writer_is_used() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let store = rt.db().store();
+        std::thread::scope(|scope| {
+            let publication = store.vault_publication_lock.lock();
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        crate::runtime::impl_ddl::ensure_event_target_queue_pub(&rt, "events")
+                            .map_err(|err| err.to_string())
+                    })
+                })
+                .collect();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(publication);
+            for writer in writers {
+                assert_eq!(writer.join().unwrap(), Ok(()));
+            }
+        });
+    }
+
+    /// The first write to a name creates its collection, also when several
+    /// clients do it at once.
+    #[test]
+    fn first_writes_of_several_clients_all_succeed() {
+        const WRITERS: usize = 8;
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let mut errors = Vec::new();
+        for n in 0..40 {
+            let start = std::sync::Barrier::new(WRITERS);
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..WRITERS)
+                    .map(|id| {
+                        let (rt, start) = (&rt, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            rt.execute_query(&format!("KV PUT first{n}.k{id} = {id}"))
+                                .map(|_| ())
+                        })
+                    })
+                    .collect();
+                for writer in writers {
+                    errors.extend(writer.join().unwrap().err().map(|err| err.to_string()));
+                }
+            });
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn writers_that_fill_an_event_queue_together_all_succeed() {
+        const WRITERS: u64 = 8;
+        const QUEUES: usize = 40;
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        for n in 0..QUEUES {
+            rt.execute_query(&format!("CREATE QUEUE q{n} MAX_SIZE 1"))
+                .unwrap();
+            rt.execute_query(&format!("CREATE TABLE t{n} (id INT) WITH EVENTS TO q{n}"))
+                .unwrap();
+            rt.execute_query(&format!("INSERT INTO t{n} (id) VALUES (0)"))
+                .unwrap();
+            let start = std::sync::Barrier::new(WRITERS as usize);
+            std::thread::scope(|scope| {
+                for id in 1..=WRITERS {
+                    let (rt, start) = (&rt, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        rt.execute_query(&format!("INSERT INTO t{n} (id) VALUES ({id})"))
+                            .unwrap();
+                    });
+                }
+            });
+            assert_eq!(queue_len(&rt, &format!("q{n}")), 1);
+            assert_eq!(queue_len(&rt, &format!("q{n}_outbox_dlq")), WRITERS);
+        }
     }
 
     /// Issue #742 acceptance: `QUEUE READ` must register and refresh
