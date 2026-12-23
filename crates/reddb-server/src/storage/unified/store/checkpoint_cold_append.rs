@@ -302,12 +302,9 @@ impl<'a> PostingPlan<'a> {
                 timing.inserted += bucket.added.len();
             }
             if !bucket.removed.is_empty() {
-                let removed_refs: Vec<&[u8]> = bucket.removed.iter().map(Vec::as_slice).collect();
                 let started = std::time::Instant::now();
-                if !bucket
-                    .tree
-                    .delete_sorted_postings(&removed_refs)
-                    .map_err(failed)?
+                if bucket.tree.delete_sorted(&bucket.removed).map_err(failed)?
+                    != bucket.removed.len()
                 {
                     return Err(StoreError::Serialization(
                         "validated index posting disappeared".into(),
@@ -1516,7 +1513,7 @@ impl UnifiedStore {
                                 }
                             };
                             if deleting && old.is_some() {
-                                data_deletes.push(*id);
+                                data_deletes.push(id.raw().to_be_bytes());
                             }
                             let before_key = old.as_ref().and_then(key_posting);
                             if image == PublishedImage::Deferred {
@@ -1610,14 +1607,14 @@ impl UnifiedStore {
                         if applied.is_some() {
                             // Data and projections share the active page-undo epoch;
                             // their roots publish together in the existing catalog fence.
-                            for id in data_deletes {
-                                if !tree.delete(&id.raw().to_be_bytes()).map_err(|e| {
-                                    StoreError::Io(std::io::Error::other(e.to_string()))
-                                })? {
-                                    return Err(StoreError::Serialization(
-                                        "validated physical row disappeared".into(),
-                                    ));
-                                }
+                            if tree
+                                .delete_sorted(&data_deletes)
+                                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+                                != data_deletes.len()
+                            {
+                                return Err(StoreError::Serialization(
+                                    "validated physical row disappeared".into(),
+                                ));
                             }
                             let updating_indexes = std::time::Instant::now();
                             let posting_changes = postings.len();

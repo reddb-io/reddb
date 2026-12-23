@@ -939,19 +939,19 @@ impl<P: PageStore> BTree<P> {
         Ok(false)
     }
 
-    /// Remove sorted posting keys, writing each modified leaf once until it
-    /// needs rebalancing. Returns false at the first missing key, after having
-    /// removed its predecessors. Nonempty values use ordinary deletion.
-    pub fn delete_sorted_postings(&self, keys: &[&[u8]]) -> BTreeResult<bool> {
+    /// Remove `keys`, given in ascending order, and return how many of them
+    /// existed. A leaf is written once for all its keys, or again when a
+    /// removal leaves it so empty that it takes from a neighbour or joins one.
+    pub fn delete_sorted<K: AsRef<[u8]>>(&self, keys: &[K]) -> BTreeResult<usize> {
         let _writer = self.writer.lock();
-        let inline_empty = reddb_file::encode_btree_inline_raw(&[]);
+        let mut removed = 0;
         let mut next = 0;
-        while let Some(key) = keys.get(next) {
+        while let Some(first) = keys.get(next) {
             let root_id = self.root_page_id();
             if root_id == 0 {
-                return Ok(false);
+                break;
             }
-            let (leaf_id, path) = self.find_leaf(root_id, key)?;
+            let (leaf_id, path) = self.find_leaf(root_id, first.as_ref())?;
             let mut leaf = self.pager.read_page(leaf_id)?;
             let minimum = if leaf_id == root_id {
                 0
@@ -961,32 +961,30 @@ impl<P: PageStore> BTree<P> {
             let mut used = leaf_used_bytes(&leaf)?;
             let start = next;
             for key in &keys[start..] {
-                let SearchResult::Found(index) = search_leaf(&leaf, key)? else {
+                let SearchResult::Found(index) = search_leaf(&leaf, key.as_ref())? else {
                     break;
                 };
                 let (key_bytes, stored) = read_leaf_cell_borrowed(&leaf, index)?;
-                if stored != inline_empty.as_slice() {
-                    break;
-                }
-                // When this delete needs a borrow or merge, revisit the tree
-                // before acting on any subsequent key.
                 used -= 2 + 4 + key_bytes.len() + stored.len();
+                self.free_chain_if_pointer(stored)?;
                 delete_from_leaf(&mut leaf, index)?;
                 next += 1;
+                // When this delete needs a borrow or merge, revisit the tree
+                // before acting on any subsequent key.
                 if used < minimum {
                     break;
                 }
             }
             if next != start {
+                removed += next - start;
                 self.finish_leaf_delete(leaf, root_id, path)?;
             } else {
-                if !self.delete(key)? {
-                    return Ok(false);
-                }
+                // Not in this leaf: a split may have moved it to the right.
+                removed += usize::from(self.delete(first.as_ref())?);
                 next += 1;
             }
         }
-        Ok(true)
+        Ok(removed)
     }
 
     fn finish_leaf_delete(&self, mut page: Page, root_id: u32, path: Vec<u32>) -> BTreeResult<()> {

@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Mutex, Weak};
 
@@ -182,9 +182,7 @@ fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
         .map(|entry| entry.0.as_slice())
         .collect();
     let before = pages.writes.load(AtomicOrdering::Relaxed);
-    assert!(tree
-        .delete_sorted_postings(&doomed)
-        .expect("remove postings"));
+    assert_eq!(tree.delete_sorted(&doomed).expect("remove postings"), 4000);
     let writes = pages.writes.load(AtomicOrdering::Relaxed) - before;
     assert!(writes < 1000, "{writes} page writes for 4000 postings");
     assert_eq!(ordered_keys(&tree), (4000..8000).collect::<Vec<_>>());
@@ -195,15 +193,69 @@ fn sorted_posting_deletes_batch_leaf_writes_and_preserve_the_remaining_tree() {
 
     let repeated = entries[4000].0.as_slice();
     let next = entries[4001].0.as_slice();
-    assert!(!tree
-        .delete_sorted_postings(&[repeated, repeated, next])
-        .expect("missing posting"));
-    let rest: Vec<&[u8]> = entries[4001..]
+    // A key that isn't there is passed over; the one after it is removed.
+    assert_eq!(
+        tree.delete_sorted(&[repeated, repeated, next])
+            .expect("missing posting"),
+        2
+    );
+    let rest: Vec<&[u8]> = entries[4002..]
         .iter()
         .map(|entry| entry.0.as_slice())
         .collect();
-    assert!(tree.delete_sorted_postings(&rest).expect("drain tree"));
+    assert_eq!(tree.delete_sorted(&rest).expect("drain tree"), rest.len());
     assert!(tree.is_empty());
+}
+
+#[test]
+fn sorted_row_deletes_write_each_leaf_once_and_free_their_long_values() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    let mut rng = Rng(7);
+    let mut model = BTreeMap::new();
+    for key in 0..3000_u64 {
+        // Every tenth row is too long for its leaf. Random bytes, so that it
+        // doesn't get shorter when it is compressed.
+        let length = if key % 10 == 0 { 40_000 } else { 200 };
+        let row: Vec<u8> = (0..length).map(|_| rng.below(256) as u8).collect();
+        tree.insert(&key.to_be_bytes(), &row).expect("row");
+        model.insert(key, row);
+    }
+    let long_pages = || {
+        let pages = pages.pages.lock().expect("pages");
+        pages
+            .values()
+            .filter(|page| page.page_type().expect("page type") == PageType::Overflow)
+            .count()
+    };
+    let before = long_pages();
+    assert!(before >= 300, "{before} pages for 300 long rows");
+
+    let doomed: Vec<_> = (0..3000_u64).filter(|key| key % 3 != 0).collect();
+    let keys: Vec<_> = doomed.iter().map(|key| key.to_be_bytes()).collect();
+    let writes = pages.writes.load(AtomicOrdering::Relaxed);
+    assert_eq!(tree.delete_sorted(&keys).expect("remove rows"), keys.len());
+    let writes = pages.writes.load(AtomicOrdering::Relaxed) - writes;
+    assert!(
+        writes < 1000,
+        "{writes} page writes for {} rows",
+        keys.len()
+    );
+    model.retain(|key, _| key % 3 == 0);
+    assert_eq!(long_pages(), before / 3);
+    assert_eq!(
+        ordered_keys(&tree),
+        model.keys().copied().collect::<Vec<_>>()
+    );
+    for (key, row) in &model {
+        let stored = tree.get(&key.to_be_bytes()).expect("read row");
+        assert_eq!(stored.as_ref(), Some(row), "row {key}");
+    }
+
+    let rest: Vec<_> = model.keys().map(|key| key.to_be_bytes()).collect();
+    assert_eq!(tree.delete_sorted(&rest).expect("drain"), rest.len());
+    assert!(tree.is_empty());
+    assert_eq!(long_pages(), 0);
 }
 
 #[test]
@@ -518,9 +570,10 @@ fn oldest_first_posting_removal_keeps_interior_pages_within_a_page() {
                 .filter(|_| rng.below(3) != 0)
                 .map(Vec::as_slice)
                 .collect();
-            assert!(
-                tree.delete_sorted_postings(&chosen)
+            assert_eq!(
+                tree.delete_sorted(&chosen)
                     .unwrap_or_else(|err| panic!("seed {seed}: {err}")),
+                chosen.len(),
                 "seed {seed}: every chosen key exists"
             );
             for key in chosen {
@@ -1096,10 +1149,11 @@ fn model_fuzz(seed: u64, ops: usize, long_percent: u64, check_every: usize, phas
                 .filter(|_| rng.below(3) != 0)
                 .cloned()
                 .collect();
-            let refs: Vec<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
-            assert!(tree
-                .delete_sorted_postings(&refs)
-                .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")));
+            assert_eq!(
+                tree.delete_sorted(&chosen)
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")),
+                chosen.len()
+            );
             for k in chosen {
                 model.remove(&k);
             }
@@ -1588,10 +1642,11 @@ fn legacy_state_fuzz(seed: u64, ops: usize, injections: usize, stale_prev: bool)
                 .filter(|_| rng.below(3) != 0)
                 .cloned()
                 .collect();
-            let refs: Vec<&[u8]> = chosen.iter().map(Vec::as_slice).collect();
-            assert!(tree
-                .delete_sorted_postings(&refs)
-                .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")));
+            assert_eq!(
+                tree.delete_sorted(&chosen)
+                    .unwrap_or_else(|e| panic!("seed {seed} op {op} postings: {e}")),
+                chosen.len()
+            );
             for k in chosen {
                 model.remove(&k);
             }

@@ -124,6 +124,15 @@ struct StagedCandidate {
     _staging_first_pub_guard: Option<super::super::checkpoint_delta::StagingFirstPublicationGuard>,
 }
 
+/// Remove rows from a staged tree. One that never got there is fine.
+fn delete_rows(tree: &BTree, ids: &[EntityId]) -> Result<(), StoreError> {
+    let mut keys: Vec<_> = ids.iter().map(|id| id.raw().to_be_bytes()).collect();
+    keys.sort_unstable();
+    tree.delete_sorted(&keys)
+        .map(drop)
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+}
+
 struct PreparedKeyIndex {
     indexed: bool,
     tree: Arc<BTree>,
@@ -867,12 +876,7 @@ impl PreparedCollection {
                 .upsert_batch_sorted(&batch)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
-        for id in deletes {
-            let _ = self
-                .tree
-                .delete(&id.raw().to_be_bytes())
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        }
+        delete_rows(&self.tree, &deletes)?;
 
         let key_index = if can_reuse_key_index {
             if !postings.is_empty() {
@@ -1999,11 +2003,7 @@ impl UnifiedStore {
             tree.upsert_batch_sorted(upserts)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
-        for id in deletes {
-            let _ = tree
-                .delete(&id.raw().to_be_bytes())
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        }
+        delete_rows(tree, deletes)?;
         if touched_primary {
             self.retire_btree(Arc::clone(tree));
         }
