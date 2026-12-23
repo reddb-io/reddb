@@ -298,10 +298,12 @@ mod tests {
             (
                 "runtime/queue_storage_index.rs",
                 include_str!("../../runtime/queue_storage_index.rs"),
-                1,
+                4,
                 "maintenance: legacy dedup expiry cleanup observes physical rows \
                  until its first index checkpoint; producer-key lookups retain \
-                 captured snapshot visibility",
+                 captured snapshot visibility. The delivery lookups also need \
+                 the deliveries that an open transaction has ended: \
+                 `Deliveries` decides which of them count",
             ),
             (
                 "runtime/primary_queue_store.rs",
