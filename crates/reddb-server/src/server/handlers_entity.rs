@@ -73,7 +73,10 @@ impl RedDBServer {
             Err(err) => return json_error(403, err.to_string()),
         };
         crate::server::transport::run_use_case(
-            move || self.runtime.create_row_ctx(&ctx, input),
+            move || {
+                self.runtime.check_direct_write()?;
+                self.runtime.create_row_ctx(&ctx, input)
+            },
             crate::presentation::entity_json::created_entity_output_json,
         )
     }
@@ -96,7 +99,10 @@ impl RedDBServer {
             Err(err) => return json_error(403, err.to_string()),
         };
         crate::server::transport::run_use_case(
-            move || self.runtime.create_node_ctx(&ctx, input),
+            move || {
+                self.runtime.check_direct_write()?;
+                self.runtime.create_node_ctx(&ctx, input)
+            },
             crate::presentation::entity_json::created_entity_output_json,
         )
     }
@@ -575,7 +581,11 @@ impl RedDBServer {
 
         let new_value = Value::Json(crate::json::to_vec(&json_value).unwrap_or_default());
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        match ops.set_with_tags(collection, key, new_value, None, &[], false) {
+        match self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| ops.set_with_tags(collection, key, new_value, None, &[], false))
+        {
             Ok((_created, id)) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -646,7 +656,11 @@ impl RedDBServer {
         };
 
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        match ops.set_with_tags(collection, key, value, None, &tags, false) {
+        match self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| ops.set_with_tags(collection, key, value, None, &tags, false))
+        {
             Ok((created, id)) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -677,7 +691,11 @@ impl RedDBServer {
             Err(message) => return json_error(400, message),
         };
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
-        match ops.invalidate_tags(collection, &tags) {
+        match self
+            .runtime
+            .check_direct_write()
+            .and_then(|()| ops.invalidate_tags(collection, &tags))
+        {
             Ok(count) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
