@@ -507,13 +507,10 @@ fn json_to_value(jv: &JsonValue) -> Value {
     match jv {
         JsonValue::Null => Value::Null,
         JsonValue::Bool(b) => Value::Boolean(*b),
-        JsonValue::Number(n) => {
-            if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
-                Value::Integer(*n as i64)
-            } else {
-                Value::Float(*n)
-            }
-        }
+        JsonValue::Number(n) => match reddb_types::types::f64_to_i64(*n) {
+            Some(whole) if n.fract() == 0.0 => Value::Integer(whole),
+            _ => Value::Float(*n),
+        },
         JsonValue::String(s) => Value::text(s.clone()),
         JsonValue::Array(arr) => Value::text(format!(
             "[{}]",
