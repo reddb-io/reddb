@@ -282,6 +282,43 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **To notice it, check `/health/ready`, not `/health/live`.** `/health/live` still
   answers `200`. `/health/ready` answers `503`, but only after requests have timed out.
+- **A database created by a single server can't be started as a primary** (measured in
+  v1.62.23, not fixed in v1.62.24). With `--role primary`, the start stops with
+  `Invalid database: prepared disk-resident database requires a disk-resident writer`. This
+  affects databases created with v1.60.6 or later, and with the default storage settings or
+  the preset `embedded`, as in our Docker examples. Databases created with v1.60.4 or
+  earlier still started as a primary in our tests, also after a newer version had opened
+  them.
+
+  **Nothing is lost.** Start the server without `--role primary`, and all rows are there.
+
+  **Will you need a replica later?** Then create the database with `--role primary` from the
+  beginning. To move an existing database to a primary:
+
+  1. Start a server with `--role primary` and an empty folder, but no replica yet. Create
+     the tables and indexes there. `red dump` contains only the rows of tables, documents
+     and keys, so also follow the steps for
+     [everything else](../operations/cli-logical-export.md#move-tables-to-a-new-database),
+     such as users and rights.
+  2. Stop both servers. Export the rows and import your own into the folder of the new
+     primary. **Use `red` v1.62.24 or later for this.** In our test, the export of v1.62.23
+     had no rows, although the command reported success.
+
+     ```sh
+     red dump --path old/data.rdb -o all.jsonl
+     grep -v -e '^{"blob"' -e '^{"collection":"red\.' all.jsonl > rows.jsonl
+     red restore --path primary/data.rdb -i rows.jsonl
+     ```
+
+     Don't let `red restore` create the folder. A database that it creates can't be started
+     as a primary either.
+  3. Start the new server with `--role primary`, and compare the number of rows in each
+     table with the old database. **With tenancy or a row policy, the administrator can see
+     0 rows, although they are all there.** Then compare them as in step 5 of
+     [Move tables to a new database](../operations/cli-logical-export.md#move-tables-to-a-new-database).
+  4. **Only now start the replicas, each with an empty folder.** A replica that was connected
+     before the import doesn't get the imported rows, and there is no error. First read
+     [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 - **With the default settings, a new replica only starts while the primary is small**
   (measured in v1.62.23, not fixed in v1.62.24). With up to 8 MB of rows it started. With
   10 MB or more it stopped with
