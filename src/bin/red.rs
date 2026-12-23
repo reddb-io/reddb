@@ -2071,9 +2071,13 @@ fn run_cli() {
                             ),
                         );
                     } else if let (false, Some(steps)) = (started, first_steps) {
-                        println!("Installed {unit_name}. It isn't started yet, because the certificate file doesn't exist.");
+                        println!("Installed {unit_name}. It isn't started yet, because the certificate file is missing or empty.");
                         println!("Create the database with its first administrator, then start the service:\n\n{steps}\n");
+                        println!(
+                            "The first command waits for the new password and shows what you type."
+                        );
                         println!("Keep a copy of the certificate: without it, nobody can open the vault.");
+                        println!("Then remove it from this shell: unset certificate");
                     } else {
                         println!("Installed and started {}", unit_name);
                         println!("Status: systemctl status {}", unit_name);
@@ -5439,6 +5443,18 @@ fn build_systemd_service_config(
             "--certificate-file needs a full path, such as /etc/reddb/certificate".to_string(),
         );
     }
+    // The unit hides these directories from the service.
+    let hidden = ["/home", "/root", "/run/user", "/tmp", "/var/tmp"];
+    if certificate_file.as_ref().is_some_and(|path| {
+        hidden
+            .iter()
+            .any(|folder| std::path::Path::new(path).starts_with(folder))
+    }) {
+        return Err(format!(
+            "the service can't read a certificate file below {}. Use a path such as /etc/reddb/certificate",
+            hidden.join(", ")
+        ));
+    }
 
     Ok(SystemdServiceConfig {
         service_name: flag_string(flags, "service-name")
@@ -8552,6 +8568,7 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
             (true, false, Some(file), "needs --require-auth"),
             (false, true, Some(file), "needs --vault"),
             (true, true, Some("certificate"), "full path"),
+            (true, true, Some("/root/certificate"), "can't read"),
             (
                 true,
                 true,

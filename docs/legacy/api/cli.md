@@ -158,8 +158,9 @@ red service <install|print-unit> [--binary /usr/local/bin/red] [--grpc-bind 0.0.
 | `--certificate-file` | | | Full path of the file with the vault certificate. The unit contains only the path |
 
 A service with a login needs `--vault`, `--require-auth` and `--certificate-file` together. If the
-certificate file doesn't exist yet, the service is installed but not started, and the command prints
-how to create the first administrator and the file.
+certificate file is missing or empty, the service is installed but not started, and the command prints
+how to create the first administrator and the file. The service can't read a file below `/home`,
+`/root`, `/run/user`, `/tmp` or `/var/tmp`.
 
 Examples:
 

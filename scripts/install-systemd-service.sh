@@ -114,6 +114,11 @@ if [[ -n "${VAULT}${REQUIRE_AUTH}${CERTIFICATE_FILE}" ]]; then
     echo "--certificate-file needs a full path with letters, digits, spaces and . _ - only." >&2
     exit 1
   fi
+  # The unit hides these directories from the service.
+  if [[ "$CERTIFICATE_FILE" =~ ^/+(home|root|run/user|tmp|var/tmp)/ ]]; then
+    echo "The service can't read a certificate file below /home, /root, /run/user, /tmp or /var/tmp. Use a path such as /etc/reddb/certificate." >&2
+    exit 1
+  fi
   LOGIN_OPTIONS=" --vault --require-auth"
   ENVIRONMENT="Environment=\"REDDB_CERTIFICATE_FILE=${CERTIFICATE_FILE}\""
 fi
@@ -179,17 +184,19 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-if [[ -n "$CERTIFICATE_FILE" && ! -e "$CERTIFICATE_FILE" ]]; then
+if [[ -n "$CERTIFICATE_FILE" && ! -s "$CERTIFICATE_FILE" ]]; then
   systemctl enable "${SERVICE_NAME}.service"
   cat <<EOF
-Installed ${SERVICE_NAME}.service. It isn't started yet, because the certificate file doesn't exist.
+Installed ${SERVICE_NAME}.service. It isn't started yet, because the certificate file is missing or empty.
 Create the database with its first administrator, then start the service:
 
-sudo -u ${RUN_USER} '${BINARY_PATH}' bootstrap --path '${DATA_PATH}' --vault --username <name> --password-stdin --print-certificate \\
-  | sudo install -D -m 0400 -o ${RUN_USER} -g ${RUN_GROUP} /dev/stdin '${CERTIFICATE_FILE}'
+certificate=\$(sudo -u ${RUN_USER} '${BINARY_PATH}' bootstrap --path '${DATA_PATH}' --vault --username <name> --password-stdin --print-certificate) &&
+  printf '%s\n' "\$certificate" | sudo install -D -m 0400 -o ${RUN_USER} -g ${RUN_GROUP} /dev/stdin '${CERTIFICATE_FILE}'
 sudo systemctl start ${SERVICE_NAME}.service
 
+The first command waits for the new password and shows what you type.
 Keep a copy of the certificate: without it, nobody can open the vault.
+Then remove it from this shell: unset certificate
 EOF
   exit 0
 fi

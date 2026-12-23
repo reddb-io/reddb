@@ -231,18 +231,19 @@ impl SystemdServiceConfig {
 
     /// The commands that create the database with its first administrator, and
     /// then start the service. `None` without a login, or when the certificate
-    /// file is there.
+    /// file has content.
     pub fn first_start_steps(&self) -> Option<String> {
         let certificate = self.login_certificate_file.as_ref()?;
-        if certificate.exists() {
+        if std::fs::metadata(certificate).is_ok_and(|file| file.len() > 0) {
             return None;
         }
         let quoted = |path: &std::path::Path| {
             format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
         };
         Some(format!(
-            "sudo -u {user} {red} bootstrap --path {data} --vault --username <name> --password-stdin --print-certificate \\\n  \
-             | sudo install -D -m 0400 -o {user} -g {group} /dev/stdin {certificate}\n\
+            // A failed bootstrap must not replace the file.
+            "certificate=$(sudo -u {user} {red} bootstrap --path {data} --vault --username <name> --password-stdin --print-certificate) &&\n  \
+             printf '%s\\n' \"$certificate\" | sudo install -D -m 0400 -o {user} -g {group} /dev/stdin {certificate}\n\
              sudo systemctl start {service}.service",
             user = self.run_user,
             group = self.run_group,
@@ -3422,6 +3423,7 @@ mod tests {
         let steps = config.first_start_steps().expect("no certificate yet");
         for part in [
             "sudo -u reddb '/usr/local/bin/red' bootstrap --path '/srv/reddb/data.rdb' --vault",
+            "--print-certificate) &&\n  printf '%s\\n' \"$certificate\" | sudo install",
             "-m 0400 -o reddb -g staff /dev/stdin",
             &format!("'{}'", certificate.display()),
             "sudo systemctl start reddb-api.service",
@@ -3429,6 +3431,8 @@ mod tests {
             assert!(steps.contains(part), "{part}: {steps}");
         }
 
+        std::fs::write(&certificate, "").expect("empty file");
+        assert_eq!(config.first_start_steps(), Some(steps));
         std::fs::write(&certificate, "certificate").expect("certificate");
         assert_eq!(config.first_start_steps(), None);
         config.login_certificate_file = None;
