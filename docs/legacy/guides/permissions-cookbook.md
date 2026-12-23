@@ -321,72 +321,69 @@ Expected: `decision=allow`, `matched_sid=write-events-from-private-net`.
 
 Expected: `decision=deny`, `matched_sid=no-readback`.
 
-## 5. KV Prefix Writer
+## 5. Key-Value Writer For One Prefix
 
-Intent: a service can manage keys under `feature_flags/app1/*` but cannot read
-or mutate the rest of the KV collection.
+Intent: a service can manage the keys that start with `app1/` in the collection
+`flags`, but cannot read or change the other keys.
 
-Status:
+To limit a whole key/value collection, write the rule for `table:<collection>`. To allow
+access, name `table:<collection>` and `collection:<collection>` in the same rule. To limit
+single keys, use a row policy on the column `key`.
 
-| Surface | Status |
-|---|---|
-| `kv-prefix:*` | Simulator/audit vocabulary. |
-| SQL over KV collection | Runtime-enforced as `table:<collection>` for SQL paths. |
-| Direct KV HTTP path | Role-gated today. |
+Status: runtime-enforced. The rule for the collection is an IAM policy, and the
+row policy limits the keys.
 
 Policy:
 
 ```json
 {
   "version": 1,
-  "id": "kv-app1-flags",
+  "id": "flags-writer",
   "statements": [
     {
-      "sid": "write-app1-flags",
+      "sid": "write-flags",
       "effect": "allow",
       "actions": ["select", "insert", "update", "delete"],
-      "resources": ["kv-prefix:config/feature_flags/app1/*"]
-    },
-    {
-      "sid": "no-all-config",
-      "effect": "deny",
-      "actions": ["select", "insert", "update", "delete"],
-      "resources": ["kv:config/*"]
+      "resources": ["table:flags", "collection:flags"]
     }
   ]
 }
 ```
 
-The explicit deny above is intentionally broad. If you use it, add a narrower
-allow that the evaluator can match before the broad deny only when your
-resource vocabulary distinguishes the prefix at the live hook. Until direct KV
-hooks land, prefer separate collections such as `config_app1`.
+Limit the keys:
+
+```sql
+CREATE POLICY app1_keys ON flags USING (key LIKE 'app1/%');
+ALTER TABLE flags ENABLE ROW LEVEL SECURITY;
+```
+
+The row policy applies to every user of the collection, administrators included. In a
+`LIKE` pattern, `_` stands for any one character, so don't use it in a prefix.
 
 Prove it:
 
 ```sql
-SIMULATE svc_app1 ACTION update ON 'kv-prefix:config/feature_flags/app1/new_checkout';
--- decision=allow, matched_sid=write-app1-flags
+SIMULATE svc_app1 ACTION update ON 'table:flags';
+-- decision=allow, matched_sid=write-flags
 
-SIMULATE svc_app1 ACTION update ON 'kv:config/database/password';
--- decision=deny, matched_sid=no-all-config
+SIMULATE svc_app1 ACTION update ON 'table:sessions';
+-- decision=default_deny
 ```
 
-Safer today:
+`SIMULATE` doesn't check row policies. Log in as `svc_app1` and try both kinds of keys:
 
-```json
-{
-  "version": 1,
-  "id": "kv-app1-flags-table-path",
-  "statements": [
-    {
-      "sid": "write-app1-config-collection",
-      "effect": "allow",
-      "actions": ["select", "insert", "update", "delete"],
-      "resources": ["table:config_app1"]
-    }
-  ]
-}
+```sql
+KV PUT flags.'app1/dark_mode' = 'on';
+-- works
+
+KV PUT flags.'app2/dark_mode' = 'on';
+-- error: denied by row-level security
+
+KV GET flags.'app2/dark_mode';
+-- no value
+
+SELECT key, value FROM flags;
+-- only keys that start with app1/
 ```
 
 ## 6. Document Owner With RLS
@@ -876,7 +873,7 @@ Policy:
       "sid": "no-data",
       "effect": "deny",
       "actions": ["select", "insert", "update", "delete"],
-      "resources": ["table:*", "collection:*", "document:*", "kv:*", "graph:*", "vector:*", "queue:*"]
+      "resources": ["table:*", "collection:*", "document:*", "graph:*", "vector:*", "queue:*"]
     }
   ]
 }

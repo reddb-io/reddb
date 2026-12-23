@@ -97,6 +97,54 @@ fn checkpoint_reuses_only_identical_clean_paged_sources() {
 }
 
 #[test]
+fn the_newest_base_rows_come_first_also_when_ids_have_large_gaps() {
+    use reddb_engine::storage::manager::SegmentManager;
+    let tree = Arc::new(BTree::new(Arc::new(Pages::default())));
+    let manager = SegmentManager::new("sample");
+    let row = |id: u64| UnifiedEntity::table_row(EntityId::new(id), "sample", id, vec![]);
+    // Other collections have taken the IDs in between.
+    let ids: Vec<u64> = (1..=50).chain([5_000, 5_001, 5_002, 5_003]).collect();
+    for id in &ids {
+        tree.insert(
+            &id.to_be_bytes(),
+            &serialize_entity_record(&row(*id), None, 11),
+        )
+        .expect("seed a base row");
+    }
+    let newest = |count: usize| {
+        let mut found = Vec::new();
+        manager
+            .try_for_each_newest_base_entity(count, usize::MAX, |entity| {
+                found.push(entity.id.raw());
+                true
+            })
+            .expect("read the newest rows");
+        found
+    };
+    assert!(newest(4).is_empty(), "no base yet");
+    let root = tree.root_page_id();
+    manager.install_paged_backing(
+        PagedCollection::new(tree),
+        root,
+        11,
+        128 * 1024,
+        ids.len() as u64,
+    );
+    assert!(newest(0).is_empty());
+    assert_eq!(newest(2), [5_002, 5_003]);
+    // One is deleted, and one that is only in memory isn't a base row.
+    assert!(manager.delete(EntityId::new(5_001)).expect("delete"));
+    manager.insert(row(6_000)).expect("insert");
+    let found = newest(10);
+    assert_eq!(found[..3], [5_000, 5_002, 5_003]);
+    assert_eq!(found.len(), 10, "{found:?}");
+    let mut all = newest(1_000);
+    all.sort_unstable();
+    let kept: Vec<u64> = ids.iter().copied().filter(|id| *id != 5_001).collect();
+    assert_eq!(all, kept);
+}
+
+#[test]
 fn publishing_a_new_key_tree_for_the_same_primary_preserves_later_physical_rows() {
     use reddb_engine::storage::manager::SegmentManager;
     let pages = Arc::new(Pages::default());

@@ -2599,7 +2599,7 @@ impl RedDBRuntime {
                     )
                     .map_err(RedDBError::Internal)?
             };
-            if let Some(analyzed) =
+            if let Ok(Some(analyzed)) =
                 crate::storage::query::planner::stats_catalog::analyze_collection(
                     &store,
                     &query.table,
@@ -2727,7 +2727,7 @@ impl RedDBRuntime {
         let total_count = entity_fields.len();
         drop(entity_fields);
 
-        if let Some(analyzed) =
+        if let Ok(Some(analyzed)) =
             crate::storage::query::planner::stats_catalog::analyze_collection(&store, &query.table)
         {
             crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);

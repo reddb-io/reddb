@@ -103,34 +103,26 @@ Paths follow the JSONPath subset documented in the DSL reference:
 
 ## CSV Import / COPY
 
-### COPY FROM
+> [!WARNING]
+> **Don't use `COPY ... FROM '<file>'` for now.** It can store wrong values, and it skips
+> `UNIQUE`, `PRIMARY KEY`, `NOT NULL` and `DEFAULT`. See the [known issue](../reference/limitations.md#known-issues).
 
-Reads a CSV file on the server and inserts its rows in batches. The table must exist, and the
-first line of the file must hold the column names.
+**Load a CSV file with [this script](../api/ingest.md#a-csv-file).** It sends the rows over HTTP,
+so it also works from another computer.
+
+A PostgreSQL client can also send the file. This way uses the rules and the types of the table:
 
 ```sql
-COPY users FROM '/imports/users.csv' WITH (
-  DELIMITER ',',
-  HEADER true
-);
-
-COPY sales FROM '/imports/q1.psv' WITH (
-  DELIMITER '|',
-  HEADER true
-);
+COPY users (id, name, email) FROM STDIN WITH (FORMAT csv, HEADER true);
 ```
 
-`COPY FROM` reads a file of the server's host, so only an admin without a
-tenant can use it. Set `REDDB_COPY_IMPORT_ROOT` to a folder to allow only files
-inside it. We recommend this for every server: without it, `COPY FROM` can read
-any file that the server can read, including files with passwords.
+- Always write the names of the columns, in the order of the file.
+- Send at most 10,000 rows at once.
+- Don't use it in a [cluster](../reference/limitations.md#known-issues).
 
-The columns are matched by the names in the first line, so their order in the file doesn't
-matter. Values can be in double quotes. Always use `HEADER true`: without the names, the
-values don't go to the columns of your table.
-
-To load a file from another computer, send its rows over HTTP. See
-[Ingest over HTTP](../api/ingest.md).
+**Set `REDDB_COPY_IMPORT_ROOT` to an empty folder on every server.** Without it, an admin without
+a tenant can read any file that the server can read with `COPY ... FROM '<file>'`, including
+files with passwords.
 
 ## Session functions (quick reference)
 

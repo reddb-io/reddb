@@ -1,6 +1,7 @@
 # Scaling RedDB: Primary + Read Replicas
 
-PLAN.md Phase 11.1. The first production-grade topology is **single writer + N async read replicas**. Synchronous quorum is opt-in (`ack_n`) once chaos-tested.
+One server accepts the writes, and any number of replicas serve reads. By default, a write
+doesn't wait for the replicas. You can change that with a [commit policy](#commit-policies).
 
 ## Topology
 
@@ -20,25 +21,26 @@ PLAN.md Phase 11.1. The first production-grade topology is **single writer + N a
        └────────── stale reads ──── load balancer ─┘
 ```
 
-Exactly one primary holds the writer lease (PLAN.md Phase 5.2 / 11.2). Replicas pull WAL records via the gRPC `pull_wal_records` RPC and ack via `ack_replica_lsn`.
+Replicas pull WAL records via the gRPC `pull_wal_records` RPC and ack via `ack_replica_lsn`.
 
 ## Read semantics
 
 | Path | Guarantee |
 |------|-----------|
-| Read on primary | Read-your-writes (linearizable). |
-| Read on replica | Stale (eventual consistency). Replicas may serve data that's milliseconds-to-seconds behind primary. |
-| Read on replica with `applied_lsn >= required_lsn` check | Read-your-writes when the client passes `required_lsn` (Phase 11.1 readiness contract; client SDK helper). |
+| Read on the primary | You see your own writes. |
+| Read on a replica | The newest changes can be missing for a moment. In our test, 4 of 40 reads directly after a write didn't find the new row. |
+| gRPC call `QueryCausal` on a replica, with the `bookmark` of the write | You see your own writes. The replica waits until it has this write, or returns `DEADLINE_EXCEEDED`. In the same test, all 40 reads found the row. |
 
-Every response can carry an `observed_lsn` for clients that need to wait for catch-up.
+The answer to a write over HTTP `/query` contains the `bookmark`. See
+[`QueryCausal`](../api/grpc.md) for its parameters. HTTP has no such read.
 
 ## When to add a replica
 
 | Symptom | Diagnosis | Action |
 |---------|-----------|--------|
 | Read CPU saturating primary | Read fan-out exceeds primary capacity | Add a replica behind a read-only DNS / load balancer. |
-| Backup window stretches into peak hours | Primary's I/O competes with reads | Move scheduled exports to a replica. |
-| Need cross-region read latency | Replica close to readers | Deploy replica in target region with `region` field in handshake. |
+| Exports slow down the primary | They compete with reads for the disk | Export outside your busy hours. Don't export from a replica: [a read of a large table can miss rows there](../reference/limitations.md#known-issues). |
+| Need cross-region read latency | Replica close to readers | Run a replica in that region. |
 | Need DR posture | Survive primary loss | At least 2 replicas in distinct failure domains. |
 
 **Do you run a single server now?** Its database can't be started with `--role primary`.
@@ -49,7 +51,7 @@ First [move the rows to a primary](../reference/limitations.md#known-issues), se
 
 - Write-heavy workload — replicas don't help; they increase WAL fanout cost on primary.
 - Sub-second consistency requirement — async replication can drift. Use primary directly or wait on `applied_lsn`.
-- Strong durability required — set `RED_PRIMARY_COMMIT_POLICY=ack_n=N` so commits block until N replicas durable. **Increases write latency**; budget accordingly.
+- A write must be on several servers before you get the answer — set `RED_PRIMARY_COMMIT_POLICY=ack_n=N`. Each write then takes longer. Check [which writes wait](../deployment/replication.md#which-writes-wait).
 
 ## Lag monitoring
 
@@ -104,21 +106,10 @@ Set via `RED_PRIMARY_COMMIT_POLICY` (default: `local`):
 | `ack_n=N` | Waits for N distinct replicas to acknowledge the committed logical LSN. `RED_REPLICATION_ACK_TIMEOUT_MS` defaults to 5000 ms. A missed threshold always returns an error; `RED_COMMIT_FAIL_ON_TIMEOUT` no longer permits success. `N=0` is equivalent to `local`. |
 | `quorum` | Requires a primary with a synchronous quorum configuration and waits for its commit watermark. An asynchronous configuration is rejected before mutation. |
 
-SQL requests through the shared query executor wait for their own commit position. An explicit transaction retains its requested durability and waits at `COMMIT`; staging DML does not wait. A later request cannot weaken that requirement. `AckN` and `Quorum` are not interchangeable and cannot be mixed within a transaction or used to replace one another as the configured floor.
+Not every write waits: see [Which writes wait](../deployment/replication.md#which-writes-wait). SQL requests wait for their own commit position. An explicit transaction retains its requested durability and waits at `COMMIT`; staging DML does not wait. A later request cannot weaken that requirement. `AckN` and `Quorum` are not interchangeable and cannot be mixed within a transaction or used to replace one another as the configured floor.
 
 A timeout returns `commit_uncertain` with the local LSN (HTTP 504, gRPC `DEADLINE_EXCEEDED`, SQLSTATE `08007`). The source commit is already durable; this is not a rollback. Check the committed outcome or use application idempotency before retrying. Rust consumers matching `RedDBError` exhaustively must handle the new `CommitUncertain` variant.
 
-**Don't claim "synchronous replication" in marketing until `ack_n` is wired into every public mutation surface and chaos-tested.**
-
-## Region awareness
-
-Replicas declare their region at handshake (`region` field). Tracked per-replica in `/admin/status`. Future quorum policies can require N-of-M from distinct regions; today this is informational.
-
 ## Failover
 
-See [`runbook.md` §3](runbook.md#3-failover-and-promotion). RedDB v1 ships **manual** promotion only. Automatic promotion needs:
-
-- A consensus layer (or accepted leader-election service like etcd / Consul).
-- Proven safety contracts under partition and clock-skew chaos.
-
-Both planned post-v1.0.
+See [`runbook.md` §3](runbook.md#3-failover-and-promotion). You promote a replica by hand.

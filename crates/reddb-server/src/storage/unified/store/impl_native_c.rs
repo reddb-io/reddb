@@ -186,10 +186,25 @@ impl UnifiedStore {
             return Ok((0, 0, Vec::new()));
         };
 
+        // This data is derived. Older versions cut the list at the end of its
+        // page, and such a list must not stop this publication: its artifacts
+        // are written again to new pages, and the old ones stay as they are.
         let existing = existing_page
-            .map(|page| self.read_native_vector_artifact_store(page))
-            .transpose()?
+            .map(|page| {
+                self.read_native_vector_artifact_store(page)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "writing the unreadable list of native artifacts again");
+                        Vec::new()
+                    })
+            })
             .unwrap_or_default();
+        let mut room = reddb_file::NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY;
+        let artifacts = artifacts.iter().take_while(|(collection, kind, _)| {
+            let bytes = reddb_file::native_vector_artifact_entry_bytes(collection, kind);
+            let left = room.checked_sub(bytes);
+            room = left.unwrap_or(0);
+            left.is_some()
+        });
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
@@ -219,8 +234,9 @@ impl UnifiedStore {
         }
 
         for previous in &existing {
-            if !artifacts.iter().any(|(collection, kind, _)| {
-                previous.collection == *collection && previous.artifact_kind == *kind
+            if !summaries.iter().any(|summary| {
+                previous.collection == summary.collection
+                    && previous.artifact_kind == summary.artifact_kind
             }) {
                 self.detached_native_blob_pages
                     .lock()

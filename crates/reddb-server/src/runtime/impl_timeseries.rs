@@ -4641,6 +4641,32 @@ mod hydration_tests {
             let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
             let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
 
+            let started = std::time::Instant::now();
+            let state = |rt: &RedDBRuntime| {
+                let store = rt.db().store();
+                let manager = store.get_collection("ht_agg").expect("ht_agg");
+                let view = manager
+                    .try_with_pinned_backing(|view| {
+                        Ok(format!(
+                            "resident={:?} total={} root={} rev={} sealed={}",
+                            view.resident_identities(),
+                            view.total_entities(),
+                            view.root_page(),
+                            view.backing_revision(),
+                            view.source().sealed_primary_image().is_some()
+                        ))
+                    })
+                    .expect("view");
+                format!(
+                    "at={:?} count={} view={view:?} retention={:?}",
+                    started.elapsed(),
+                    manager.count(),
+                    rt.db()
+                        .collection_contract("ht_agg")
+                        .and_then(|c| c.retention_duration_ms)
+                )
+            };
+            let before = state(&rt);
             // Read #1: learns block fence inline during canonical scan.
             let t0 = ht_cache::telemetry_snapshot();
             let r1 = rt.execute_query(&narrow_sql).expect("agg read 1");
@@ -4650,6 +4676,21 @@ mod hydration_tests {
                 expected_narrow,
                 "read #1 exact bit-level parity"
             );
+            if t1.agg_fences_learned <= t0.agg_fences_learned {
+                eprintln!("PROBE before={before}");
+                eprintln!("PROBE after={}", state(&rt));
+                for n in 0..5 {
+                    let a = ht_cache::telemetry_snapshot();
+                    rt.execute_query(&narrow_sql).expect("again");
+                    let b = ht_cache::telemetry_snapshot();
+                    eprintln!(
+                        "PROBE again {n}: learned={} admitted={} {}",
+                        b.agg_fences_learned - a.agg_fences_learned,
+                        b.agg_fence_admitted - a.agg_fence_admitted,
+                        state(&rt)
+                    );
+                }
+            }
             assert!(
                 t1.agg_fences_learned > t0.agg_fences_learned,
                 "first eligible windowed GROUP BY must learn block fence inline"

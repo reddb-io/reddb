@@ -174,6 +174,11 @@ top-level fields when RedDB can inspect flattened document fields; fields missin
 from at least one observed document are reported as nullable. Schemaless table
 contracts with no stored schema return no rows.
 
+**The fields of documents come from a sample.** In a large collection, RedDB
+reads the first 10,000 documents, about 10,000 of the newest, and all documents
+in memory. A field that only other documents have can be missing, and `nullable`
+can be `false` although one of them lacks the field.
+
 ## `red.show_indexes`
 
 `red.show_indexes` exposes the operator-facing index summary used by `SHOW
