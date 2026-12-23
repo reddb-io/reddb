@@ -4578,7 +4578,7 @@ mod hydration_tests {
         );
 
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
             rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
                 .expect("disable result cache");
             rt.execute_query("CREATE HYPERTABLE ht_agg TIME_COLUMN ts CHUNK_INTERVAL '10s'")
