@@ -211,6 +211,46 @@ when `id` has a `BTREE` or `UNIQUE` index.
   7, `amount < 50` matches 100 and 200. `<`, `>`, `BETWEEN` and `ORDER BY` are also
   wrong for `MONEY`, `PORT`, `PHONE`, `SEMVER`, `LATITUDE`, `LONGITUDE`, IP
   addresses and networks. Don't use them in a `DELETE` or `UPDATE` there.
+
+  **A `JOIN` finds no match between columns of different types**, such as
+  `DECIMAL` and `INT`, `DATE` and `TIMESTAMP`, or `UUID` and `TEXT`. So
+  `LEFT JOIN b ON a.v = b.v WHERE b.id IS NULL` returns every row of `a`, and
+  `DELETE FROM a WHERE id IN (...)` with that query deletes all of them. Give both
+  columns the same type first. `INT`, `BIGINT` and `FLOAT` are right with each
+  other.
+
+  **Versions after v1.62.23** read the text as a value of the column's type, also
+  in `NOT IN`, for `ENUM` columns and in a join of two columns with different
+  types. Text without a time zone is UTC, and a date alone is its midnight. Text
+  that the type cannot hold, such as `created < 'yesterday'`, is an error. The
+  `CAST` in the table above stays right.
+
+  A plain number next to `TIMESTAMP` is always seconds. Next to `TIMESTAMPTZ` and
+  `TIMESTAMP_MS`, its size tells the unit: below 10,000,000,000 it is seconds, then
+  milliseconds, and from 300,000,000,000,000 on microseconds or nanoseconds. For
+  milliseconds from September 1969 to April 1970, use `CAST` with a date.
+
+  Still open in those versions:
+
+  - On a subquery and in `HAVING`, write a number for an `INT` or `FLOAT` column
+    without quotes, and compare `created_at` with seconds. An `ENUM` column gives
+    an error there. Put its condition into the subquery.
+  - Next to an expression, text that is no number is an error only in a write and
+    only with `<`, `>` and `BETWEEN`. `DELETE FROM t WHERE COALESCE(n, 0) <> 'abc'`
+    and `COALESCE(n, 0) NOT IN ('abc')` still delete every row. Compare the plain
+    column instead: there, such text is refused.
+  - A `TIME` column still accepts text that is no time. `c < 'abc'`, `c <> 'abc'`,
+    `c >= ''` and `c NOT IN ('abc', '10:00:00')` can match every row, and a
+    `DELETE` then removes them. Check the text before you send it.
+  - A join of a `TEXT` column with a number finds only text that is written like
+    the number: `'7'`, but not `'7.0'`.
+  - A join of two `ENUM` columns compares the positions in their lists. Use it
+    only when both lists are the same.
+  - `CASE`, `EXISTS`, `MERGE` and `DELETE ... USING` give an error for many pairs
+    of different types.
+  - `GROUP BY` and `DISTINCT` keep `7` and `7.0` apart in a `DECIMAL_TEXT` column.
+    `DECIMAL`, `NUMERIC` and `MONEY` are right.
+  - A window function with `ORDER BY` on a `MONEY` column doesn't sort it.
 - **Up to v1.62.23, a `DELETE` can delete every row when it chooses its rows with a
   `JOIN` that has a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The
   subquery never runs, and there is no error. This statement deletes every user with

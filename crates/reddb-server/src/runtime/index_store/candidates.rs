@@ -460,6 +460,9 @@ impl IndexStore {
         let Some(index) = guard.get(&key_pair) else {
             return Ok(None);
         };
+        if !keys.iter().all(|key| index.finds_every_equal(key)) {
+            return Ok(None);
+        }
         let ids = keys
             .iter()
             .filter_map(|key| index.entries.get(key))
@@ -487,6 +490,15 @@ impl IndexStore {
         let Some(index) = guard.get(&key_pair) else {
             return Ok(None);
         };
+        let same_types = low.family() == high.family()
+            && prefix
+                .iter()
+                .chain([&low])
+                .enumerate()
+                .all(|(column, key)| index.stores_only_family(column, key.family()));
+        if !same_types {
+            return Ok(None);
+        }
         if limit == 0 || low > high {
             return Ok(Some(Vec::new().into()));
         }

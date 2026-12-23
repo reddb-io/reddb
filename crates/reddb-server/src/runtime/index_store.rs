@@ -120,6 +120,14 @@ impl SortedColumnIndex {
         !self.has_mixed_families && self.range_family == Some(family)
     }
 
+    /// Whether a lookup by this key finds every row that is equal to it. Rows
+    /// with another type can be equal too, such as `7` and `7.0`.
+    fn finds_every_equal(&self, key: &CanonicalKey) -> bool {
+        self.families
+            .iter()
+            .all(|family| *family == key.family() || *family == CanonicalKeyFamily::Null)
+    }
+
     pub fn supports_range_key(&self, key: &CanonicalKey) -> bool {
         self.range_enabled(key.family())
     }
@@ -1210,9 +1218,12 @@ impl SortedCompositeIndex {
     /// Whether column `col_idx` safely supports skip-scan comparisons against
     /// `target_family` (no missing/unindexed rows and homogeneous non-NULL family).
     fn supports_skip_seek_family(&self, col_idx: usize, target_family: CanonicalKeyFamily) -> bool {
-        if self.unindexed_rows > 0 {
-            return false;
-        }
+        self.unindexed_rows == 0 && self.stores_only_family(col_idx, target_family)
+    }
+
+    /// Whether every non-NULL key of the column belongs to `target_family`. The
+    /// index cannot answer for a value of another type.
+    fn stores_only_family(&self, col_idx: usize, target_family: CanonicalKeyFamily) -> bool {
         if self
             .col_mixed_families
             .get(col_idx)

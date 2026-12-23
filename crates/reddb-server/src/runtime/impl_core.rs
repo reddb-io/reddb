@@ -1165,6 +1165,9 @@ impl RedDBRuntime {
                     table,
                     &frame as &dyn super::statement_frame::ReadFrame,
                 )?;
+                if let Some(refusal) = super::text_comparison::refuse_read(&self.db(), &table) {
+                    return Err(refusal);
+                }
                 // Table-valued functions (e.g. components(g)) dispatch to a
                 // read-only executor before any catalog/virtual-table routing
                 // (issue #795).
@@ -1462,6 +1465,12 @@ impl RedDBRuntime {
                 if super::null_comparison::matches_through_null(&expr) =>
             {
                 Err(super::null_comparison::refusal())
+            }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::text_comparison::refuse_write(&self.db(), &expr).is_some() =>
+            {
+                Err(super::text_comparison::refuse_write(&self.db(), &expr)
+                    .expect("invariant: the guard found the refusal"))
             }
             QueryExpr::Insert(ref insert) => self
                 .with_active_write_collection(&insert.table, || self.execute_insert(query, insert)),
@@ -4118,6 +4127,9 @@ impl RedDBRuntime {
                     table,
                     &scope as &dyn super::statement_frame::ReadFrame,
                 )?;
+                if let Some(refusal) = super::text_comparison::refuse_read(&self.db(), &table) {
+                    return Err(refusal);
+                }
                 // Table-valued functions (e.g. components(g)) dispatch to a
                 // read-only executor before any catalog/virtual-table routing
                 // (issue #795).
@@ -4316,6 +4328,12 @@ impl RedDBRuntime {
                 if super::null_comparison::matches_through_null(&expr) =>
             {
                 Err(super::null_comparison::refusal())
+            }
+            QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)
+                if super::text_comparison::refuse_write(&self.db(), &expr).is_some() =>
+            {
+                Err(super::text_comparison::refuse_write(&self.db(), &expr)
+                    .expect("invariant: the guard found the refusal"))
             }
             QueryExpr::Insert(ref insert) => self
                 .with_active_write_collection(&insert.table, || {

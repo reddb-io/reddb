@@ -1,7 +1,7 @@
 //! Canonical WHERE traversal. The host owns expression effects and secret admission.
 use super::field_resolution::*;
 use super::is_universal_entity_source;
-use super::values::{runtime_value_text, table_column_name};
+use super::values::{literal_beside_number, runtime_value_text, table_column_name};
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
 use reddb_types::{json::Value as JsonValue, Value};
@@ -133,7 +133,11 @@ fn evaluate_filter_leaf<H: FilterHost>(
                 host.evaluate_expression(lhs)?,
                 host.evaluate_expression(rhs)?,
             ) {
-                (Some(left), Some(right)) => compare_runtime_values(&left, &right, *op)?,
+                (Some(left), Some(right)) => {
+                    let left = literal_beside_number(lhs, left, (rhs, &right));
+                    let right = literal_beside_number(rhs, right, (lhs, &left));
+                    compare_runtime_values(&left, &right, *op)?
+                }
                 _ => false,
             },
         ),

@@ -304,7 +304,9 @@ pub(super) fn compare_update_order_values(
             }
         }
         (Some(left), Some(right)) => {
-            let ord = crate::storage::query::value_compare::total_compare_values(left, right);
+            let ord = super::join_filter::runtime_sort_cmp(left, right).unwrap_or_else(|| {
+                crate::storage::query::value_compare::total_compare_values(left, right)
+            });
             if ascending {
                 ord
             } else {

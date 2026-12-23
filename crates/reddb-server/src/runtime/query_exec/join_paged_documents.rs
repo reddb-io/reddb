@@ -127,6 +127,17 @@ pub(super) fn try_inputs(
                 probe_table.alias.as_deref(),
             ) {
                 None | Some(Value::Null) => {}
+                // The index of the document has the keys of numbers and text.
+                Some(
+                    Value::Decimal(_)
+                    | Value::DecimalText(_)
+                    | Value::Date(_)
+                    | Value::TimestampMs(_)
+                    | Value::Uuid(_),
+                ) => {
+                    covered = false;
+                    break;
+                }
                 Some(value) => match join_hash_key(&value) {
                     Some(key) => keys.push(key),
                     None => {

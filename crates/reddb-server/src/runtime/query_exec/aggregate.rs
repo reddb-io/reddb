@@ -72,7 +72,7 @@ impl AggregateShapeHost for NativeAggregateShapeHost {
 pub(super) struct NativeAggregateHost;
 impl AggregateHost for NativeAggregateHost {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
-        crate::runtime::join_filter::runtime_partial_cmp(left, right)
+        crate::runtime::join_filter::runtime_sort_cmp(left, right)
     }
     fn evaluate_static_projection(&self, projection: &Projection) -> Option<Value> {
         eval_projection_value_with_db(None, projection, &UnifiedRecord::new())

@@ -1,7 +1,7 @@
 //! Canonical ORDER BY and top-K over already-admitted runtime records.
 use super::{
     field_resolution::resolve_runtime_field,
-    values::{runtime_partial_cmp, text_abbrev_key},
+    values::{runtime_sort_cmp, text_abbrev_key},
 };
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{Expr, FieldRef, OrderByClause};
@@ -478,7 +478,7 @@ pub fn compare_runtime_optional_values_directed(
             }
         }
         (Some(left), Some(right)) => {
-            let ord = runtime_partial_cmp(left, right, secret_input).unwrap_or(Ordering::Equal);
+            let ord = runtime_sort_cmp(left, right, secret_input).unwrap_or(Ordering::Equal);
             if ascending {
                 ord
             } else {
@@ -526,7 +526,7 @@ pub fn compare_runtime_optional_values(
             }
         }
         (Some(left), Some(right)) => {
-            runtime_partial_cmp(left, right, secret_input).unwrap_or(Ordering::Equal)
+            runtime_sort_cmp(left, right, secret_input).unwrap_or(Ordering::Equal)
         }
     }
 }

@@ -138,64 +138,46 @@ pub(crate) fn extract_entity_ids_in_from_filter(
 
 /// Bind literals to the declared column type before selecting an index. Integer
 /// and BigInt compare numerically but need not have the same physical hash key.
+/// Text next to a date or a decimal is read as one here, once per statement.
 pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
+    use crate::runtime::text_comparison::ColumnTypes;
     use reddb_types::DataType;
-    let contract = std::cell::OnceCell::new();
-    let column_type = |field: &FieldRef| {
-        let FieldRef::TableColumn {
-            table: qualifier,
-            column,
-        } = field
-        else {
-            return None;
-        };
-        if !qualifier.is_empty() && qualifier != table && qualifier != alias {
-            return None;
+    let columns = ColumnTypes::new(db, table, alias);
+    fn bind(value: &mut Value, field: &FieldRef, columns: &ColumnTypes<'_>) {
+        if let Some(bound) = columns.literal(field, value) {
+            *value = bound;
         }
-        contract
-            .get_or_init(|| db.collection_contract_arc(table))
-            .as_ref()
-            .and_then(|contract| contract.declared_columns.iter().find(|c| c.name == *column))
-            .and_then(|c| {
-                DataType::from_sql_name(&c.data_type)
-                    .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
-            })
-    };
-    fn bind(value: &mut Value, ty: Option<DataType>) {
-        match (ty, &*value) {
-            (Some(DataType::Uuid), Value::Text(text)) => {
-                if let Ok(uuid) = reddb_types::coerce::coerce(text, DataType::Uuid, None) {
-                    *value = uuid;
+    }
+    // An expression keeps its lists: `NOT IN (SELECT ...)` after its subquery ran.
+    fn visit_lists(expr: &mut Expr, columns: &ColumnTypes<'_>) {
+        match expr {
+            Expr::InList { target, values, .. } => {
+                if let Expr::Column { field, .. } = target.as_ref() {
+                    for value in values {
+                        if let Expr::Literal { value, .. } = value {
+                            bind(value, field, columns);
+                        }
+                    }
                 }
             }
-            (Some(DataType::BigInt), Value::Integer(n)) => *value = Value::BigInt(*n),
-            (Some(DataType::BigInt), Value::UnsignedInteger(n)) => {
-                if let Ok(n) = i64::try_from(*n) {
-                    *value = Value::BigInt(n);
-                }
+            Expr::UnaryOp { operand, .. } => visit_lists(operand, columns),
+            Expr::BinaryOp { lhs, rhs, .. } => {
+                visit_lists(lhs, columns);
+                visit_lists(rhs, columns);
             }
             _ => {}
         }
     }
-    fn visit(filter: &mut Filter, column_type: &impl Fn(&FieldRef) -> Option<DataType>) {
+    fn visit(filter: &mut Filter, columns: &ColumnTypes<'_>) {
         match filter {
-            Filter::Compare { field, value, .. }
-                if matches!(
-                    value,
-                    Value::Text(_) | Value::Integer(_) | Value::UnsignedInteger(_)
-                ) =>
-            {
-                bind(value, column_type(field));
-            }
+            Filter::Compare { field, value, .. } => bind(value, field, columns),
             Filter::Between { field, low, high } => {
-                let ty = column_type(field);
-                bind(low, ty);
-                bind(high, ty);
+                bind(low, field, columns);
+                bind(high, field, columns);
             }
             Filter::In { field, values } => {
-                let ty = column_type(field);
                 for value in values {
-                    bind(value, ty);
+                    bind(value, field, columns);
                 }
             }
             Filter::CompareExpr {
@@ -207,7 +189,7 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                         target: DataType::Uuid,
                         ..
                     },
-            } if column_type(field) == Some(DataType::Uuid) => {
+            } if columns.get(field) == Some(DataType::Uuid) => {
                 if let Expr::Literal {
                     value: Value::Text(text),
                     ..
@@ -222,15 +204,26 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                     }
                 }
             }
+            // The literal may come first: `'2025-06-01' < created`.
+            Filter::CompareExpr { lhs, rhs, .. } => match (lhs, rhs) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. })
+                | (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
+                    bind(value, field, columns);
+                }
+                (lhs, rhs) => {
+                    visit_lists(lhs, columns);
+                    visit_lists(rhs, columns);
+                }
+            },
             Filter::And(left, right) | Filter::Or(left, right) => {
-                visit(left, column_type);
-                visit(right, column_type);
+                visit(left, columns);
+                visit(right, columns);
             }
-            Filter::Not(inner) => visit(inner, column_type),
+            Filter::Not(inner) => visit(inner, columns),
             _ => {}
         }
     }
-    visit(filter, &column_type);
+    visit(filter, &columns);
 }
 
 pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filter> {

@@ -2323,6 +2323,7 @@ pub mod snapshot_reuse;
 mod statement_frame;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
 mod table_row_mvcc_resolver;
+mod text_comparison;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
 mod unique_index_admission;

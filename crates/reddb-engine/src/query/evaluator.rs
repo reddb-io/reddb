@@ -368,6 +368,7 @@ fn eval_binary(
                 });
             }
             let result = super::runtime::values::equal_any(&l, &array, |left, right| {
+                refuse_unnamed_variant(left, right)?;
                 Ok::<_, EvalError>(super::runtime::values::runtime_values_equal(left, right))
             })?;
             return Ok(result.map_or(Value::Null, Value::Boolean));
@@ -696,7 +697,14 @@ fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         // Cross-numeric — operand coercion should have homogenised
         // these but if a caller invokes the evaluator with mixed
         // numerics directly, fall back to f64 ordering.
-        (Value::Integer(_) | Value::Float(_) | Value::BigInt(_), _) => {
+        (
+            Value::Integer(_) | Value::Float(_) | Value::BigInt(_),
+            Value::Integer(_)
+            | Value::Float(_)
+            | Value::BigInt(_)
+            | Value::UnsignedInteger(_)
+            | Value::Decimal(_),
+        ) => {
             let l = as_f64(a);
             let r = as_f64(b);
             l.partial_cmp(&r)
@@ -1463,7 +1471,7 @@ fn eval_in_list(
             saw_null = true;
             continue;
         }
-        if values_equal(&needle, &candidate) {
+        if equals_list_value(&needle, candidate)? {
             return Ok(Value::Boolean(!negated));
         }
     }
@@ -1471,6 +1479,46 @@ fn eval_in_list(
         return Ok(Value::Null);
     }
     Ok(Value::Boolean(negated))
+}
+
+/// The equality of `IN` in a filter: `7` equals `7.0`, and a date equals its
+/// text. With `NOT IN`, a value that is not found selects the row.
+fn equals_list_value(needle: &Value, candidate: Value) -> Result<bool, EvalError> {
+    let is_hidden = |value: &Value| matches!(value, Value::Secret(_) | Value::Password(_));
+    if is_hidden(needle) || is_hidden(&candidate) {
+        return Ok(*needle == candidate);
+    }
+    refuse_unnamed_variant(needle, &candidate)?;
+    let candidate = text_beside_number(needle, candidate);
+    Ok(super::runtime::values::runtime_values_equal(
+        needle, &candidate,
+    ))
+}
+
+/// An ENUM value is a place in the list of its type. Without the names, `NOT IN`
+/// would select every row.
+fn refuse_unnamed_variant(left: &Value, right: &Value) -> Result<(), EvalError> {
+    let is_variant = |value: &Value| matches!(value, Value::EnumValue(_));
+    if is_variant(left) == is_variant(right) {
+        return Ok(());
+    }
+    Err(EvalError::OperatorMismatch {
+        op: BinOp::Eq,
+        lhs: left.data_type(),
+        rhs: right.data_type(),
+    })
+}
+
+/// Text next to a number, as the number that it says.
+fn text_beside_number(number: &Value, value: Value) -> Value {
+    let read = match (number, &value) {
+        (
+            Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) | Value::Float(_),
+            Value::Text(text),
+        ) => reddb_types::value_compare::text_as_type(text, number.data_type()),
+        _ => None,
+    };
+    read.unwrap_or(value)
 }
 
 fn eval_between(
@@ -1487,6 +1535,8 @@ fn eval_between(
     if v.is_null() || lo.is_null() || hi.is_null() {
         return Ok(Value::Null);
     }
+    let lo = text_beside_number(&v, lo);
+    let hi = text_beside_number(&v, hi);
     let lo_ok = compare_values(&v, &lo)
         .ok_or(EvalError::OperatorMismatch {
             op: BinOp::Ge,

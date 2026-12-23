@@ -57,11 +57,7 @@ pub(crate) fn try_sorted_index_lookup(
             field: FieldRef::TableColumn { column, .. },
             values,
         } => {
-            let keys: Vec<_> = values
-                .iter()
-                .filter_map(super::super::index_store::value_to_sorted_key)
-                .collect();
-            if !keys.is_empty() {
+            if let Some(keys) = in_list_keys(values) {
                 if let Some(ids) = idx_store.sorted_in_candidates(
                     table,
                     column,
@@ -112,6 +108,17 @@ pub(crate) fn try_sorted_index_lookup(
         }
         _ => Ok(None),
     }
+}
+
+/// The index keys of an `IN` list. A value without a key can still be equal to
+/// a row, so then the index does not answer. NULL is equal to nothing.
+fn in_list_keys(values: &[Value]) -> Option<Vec<reddb_types::CanonicalKey>> {
+    let keys: Vec<_> = values
+        .iter()
+        .filter(|value| !value.is_null())
+        .map(super::super::index_store::value_to_sorted_key)
+        .collect::<Option<_>>()?;
+    (!keys.is_empty()).then_some(keys)
 }
 
 /// Whether a lookup stopped at `limit` candidates and too few of them `passed`.
@@ -1353,13 +1360,9 @@ pub(crate) fn try_sorted_index_filtered_by_set(
         values,
     } = range_filter
     {
-        let keys: Vec<_> = values
-            .iter()
-            .filter_map(super::super::index_store::value_to_sorted_key)
-            .collect();
-        if keys.is_empty() {
+        let Some(keys) = in_list_keys(values) else {
             return Ok(None);
-        }
+        };
         return idx_store.sorted_in_candidates(table, column, keys, limit, Some(filter_set));
     }
     range_filter_candidates(range_filter, table, idx_store, limit, Some(filter_set))
