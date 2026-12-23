@@ -478,11 +478,12 @@ pub(super) fn subject_rows_store(
             out.push((id, row));
         }
     }
-    manager.scan_for_each(None, |entity| {
+    let deliveries = super::queue_transactions::Deliveries::current(store);
+    manager.for_each_entity(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
-        if row_matches_subject(row, kind, queue, group, message_id) {
+        if row_matches_subject(row, kind, queue, group, message_id) && deliveries.count(entity) {
             out.push((entity.id, row.clone()));
         }
         true
@@ -545,11 +546,13 @@ pub(super) fn delivery_rows_store(
             out.push((id, row));
         }
     }
-    manager.scan_for_each(None, |entity| {
+    let deliveries = super::queue_transactions::Deliveries::current(store);
+    manager.for_each_entity(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
-        if row_text(row, "delivery_id").as_deref() == Some(delivery_id) {
+        if row_text(row, "delivery_id").as_deref() == Some(delivery_id) && deliveries.count(entity)
+        {
             out.push((entity.id, row.clone()));
         }
         true
@@ -619,11 +622,12 @@ pub(super) fn deadline_rows(
             out.push((id, row));
         }
     }
-    manager.scan_for_each(None, |entity| {
+    let deliveries = super::queue_transactions::Deliveries::current(store.as_ref());
+    manager.for_each_entity(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
-        if matches(row) {
+        if matches(row) && deliveries.count(entity) {
             out.push((entity.id, row.clone()));
         }
         true
@@ -820,10 +824,11 @@ pub(super) fn capacity_reached(
     Ok(Some(count >= limit))
 }
 
+/// The visible messages in queue order: id, position and `xmax`.
 pub(super) fn ordered_messages(
     runtime: &RedDBRuntime,
     queue: &str,
-) -> RedDBResult<Option<Vec<(EntityId, u64)>>> {
+) -> RedDBResult<Option<Vec<(EntityId, u64, u64)>>> {
     let store = runtime.db().store();
     let _publication = store.vault_publication_lock.lock();
     let Some(manager) = store.get_collection(queue) else {
@@ -851,7 +856,7 @@ pub(super) fn ordered_messages(
             continue;
         };
         if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
-            out.push((id, position));
+            out.push((id, position, entity.xmax));
         }
     }
     manager.scan_for_each(snapshot.as_ref(), |entity| {
@@ -859,12 +864,12 @@ pub(super) fn ordered_messages(
             return true;
         };
         if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
-            out.push((entity.id, position));
+            out.push((entity.id, position, entity.xmax));
         }
         true
     });
-    out.sort_unstable_by_key(|(id, position)| (*position, id.raw()));
-    out.dedup_by_key(|(id, _)| *id);
+    out.sort_unstable_by_key(|(id, position, _)| (*position, id.raw()));
+    out.dedup_by_key(|(id, _, _)| *id);
     Ok(Some(out))
 }
 

@@ -219,7 +219,7 @@ this lookup with checkpoint/mutation; its latency impact still needs measurement
 Explicit CREATE INDEX still stages its existing resident construction before
 installing the paged provider, so that transient peak is not solved by this slice.
 This integration does not enable the managed factory or establish the global
-server/transport memory ceiling, boot target, or STG qualification.
+server/transport memory ceiling or boot target.
 
 ## Compact exact COUNT projection (2026-11-01)
 
@@ -271,19 +271,19 @@ full-server admission and the acceptance gates below remain required.
 
 ## Required acceptance gates
 
-- Platform total process/container memory <=1 GiB, with a 768 MiB engine budget,
+- Total process/container memory <=1 GiB, with a 768 MiB engine budget,
   including boot, concurrent query/results and maintenance peaks.
 - Hot-query p95 latency and throughput regressions <=10% on identical hardware.
 - Prepared boot p95 <=5 seconds across at least 30 opens, measured from process
   start to the first authenticated query with volume available and conversion
-  already complete. Initial conversion uses one maintenance window per STG DB.
+  already complete. Initial conversion uses one maintenance window per database.
 - Real server tests with 1/4/16 concurrent clients and the 2,000-query workload;
   proposed p95 point lookup <=50 ms and exact COUNT <=2 seconds.
 - Records, history, models, indexes, authentication, transaction outcomes and crash
   recovery remain intact. No retention reduction or weaker durability to pass.
-- Identical immutable artifact tested on isolated OCI Auth/Platform copies, with
+- Identical immutable artifact tested on isolated copies of real databases, with
   datasets 1x/4x/16x the budget, >=100 write/delete/checkpoint/drain cycles and a
-  24-hour workload, before minor publication and all four STG upgrades.
+  24-hour workload, before minor publication.
 - At least 100 constant-live-data churn cycles after warmup, with allocated
   storage growth <=64 MiB, and no skipped/corrupt data or index keys.
 
@@ -413,8 +413,8 @@ set and final-output admission, DML refusal without row changes, shared admissio
 with 1/4/16 owners, dense/sparse/full-width bitmaps and allocation peaks, plus
 sampling outside locks and selection of the current index generation. Canonical
 predicate keys, composite/name metadata, legacy H3/graph raw candidates and covered
-values remain separate workspaces; this slice does not establish full-server or
-STG qualification.
+values remain separate workspaces; this slice does not establish full-server
+qualification.
 
 ## Cold Control Event Ledger reads
 

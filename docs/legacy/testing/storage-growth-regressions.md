@@ -70,7 +70,7 @@ balances and the padded catalog models.
 
 `Popen.kill()` means SIGKILL on Unix and TerminateProcess on Windows, not power
 loss. This is a standalone public-contract fixture; it does not contain the
-private Hunter schema, migration sequence or client application from #2536.
+private schema, migration sequence or client application from #2536.
 Its success must not be described as reproducing or qualifying that private run.
 
 Each reopen records monotonic durations from process launch to HTTP readiness,
@@ -169,7 +169,7 @@ This is coverage of named failure modes, not proof of every possible page state.
 Process exit/kill preserves the kernel page cache. SimVfs and portable pager tests
 supply separate power-loss/torn-write models; they do not imply every native
 checkpoint syscall has been swept under every physical fault combination.
-The KV fixture exercises the contract in #2536, not the private Windows Hunter
+The KV fixture exercises the contract in #2536, not the private Windows
 RedWire workload. A passing Linux run does not qualify that Windows incident.
 
 The structural sparse-checkpoint and acknowledged KV fixtures remain required
@@ -180,12 +180,10 @@ metadata overflow and true ENOSPC recovery need their relevant regression suites
 and workload-specific qualification; the new matrix alone does not certify them.
 
 The operational mission remains separate and incomplete until there is evidence
-for the exact released artifact: repeated Auth/Platform and Free STG workloads,
-all-database version inventory and storage time series, Free idle shutdown/wake
-latency, and source-to-BigQuery CPU/RAM/storage/traffic in/out, requested config
-revision, RedDB version and RedRouter AI token/cost records. Missing samples are
-not zero. OCI downscale requires workload headroom evidence and a validated
-volume migration; these local tests do not authorize an in-place volume shrink.
+for the exact released artifact: repeated workloads on copies of real databases,
+with storage and memory over time. Missing samples are not zero. A smaller
+volume requires workload headroom evidence and a validated volume migration;
+these local tests do not authorize an in-place volume shrink.
 
 ## Structural checkpoints and recovery memory
 
@@ -283,7 +281,7 @@ cargo test -p reddb-io-server --lib collection_stats_do_not_clone_unrelated_data
 cargo test -p reddb-io-server --lib trusted_wire_column_checks_recovered_row_shape_and_keeps_alias
 ```
 
-Resident accounting is not process RSS. STG qualification must also record
+Resident accounting is not process RSS. Qualification must also record
 container RSS/working set and memory limit, engine budget, exact image digest,
 Pod UID, OOM/restart state, original collection models/counts and acknowledged
 payloads through cold open and concurrent observation. A failed constrained-memory
@@ -396,6 +394,6 @@ failed recovery fails the command. Timing is reported without a universal
 pass/fail percentage: compare the full ranges, queue delay, resource limits
 and storage state against the application's latency and throughput budgets.
 At a fixed offered rate, matching throughput proves that rate was sustained,
-not equal maximum capacity. Repeat with higher offered rates and on OCI disk
+not equal maximum capacity. Repeat with higher offered rates and on the target disk
 before extrapolating. This small hot-row workload does not qualify whole-file
-compaction, every index/model, long snapshots, or a large historical STG store.
+compaction, every index/model, long snapshots, or a large historical store.

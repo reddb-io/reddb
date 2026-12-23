@@ -16,6 +16,7 @@
 **Prerequisites**:
 - [ ] RedDB installed ([installation guide](/getting-started/installation.md))
 - [ ] An API key from at least one AI provider (Groq, OpenAI, Anthropic, etc.) &mdash; [Groq is free](https://console.groq.com)
+- [ ] For steps 5 and 7, a provider with embeddings. Groq and Anthropic have none. The examples use OpenAI; Ollama works on your own computer
 - [ ] `curl` available in your terminal
 
 ---
@@ -229,18 +230,20 @@ Expected output (5 rows):
 
 ## Step 5: Auto-Embed Descriptions for Semantic Search
 
+Steps 5 and 7 need a provider with embeddings. For OpenAI, set `REDDB_OPENAI_API_KEY` before you start the server, in addition to the Groq key.
+
 Use `WITH AUTO EMBED` to insert a record and simultaneously generate a vector embedding for the `description` field. RedDB calls your AI provider, stores the embedding, and links it to the row automatically.
 
 ```bash
 curl -X POST http://127.0.0.1:5000/query \
   -H 'content-type: application/json' \
-  -d '{"query": "INSERT INTO incidents (title, severity, host, description) VALUES ('\''Ransomware Encryption'\'', '\''critical'\'', '\''10.0.0.12'\'', '\''BitLocker encryption triggered on all NTFS volumes. Ransom note dropped at C:\\README_DECRYPT.txt. Kill chain matches LockBit 3.0 playbook.'\'') WITH AUTO EMBED (description) USING groq"}'
+  -d '{"query": "INSERT INTO incidents (title, severity, host, description) VALUES ('\''Ransomware Encryption'\'', '\''critical'\'', '\''10.0.0.12'\'', '\''BitLocker encryption triggered on all NTFS volumes. Ransom note dropped at C:\\README_DECRYPT.txt. Kill chain matches LockBit 3.0 playbook.'\'') WITH AUTO EMBED (description) USING openai"}'
 ```
 
 This single command does three things:
 
 1. Inserts the row into the `incidents` table
-2. Calls the Groq embedding API with the `description` text
+2. Calls the OpenAI embedding API with the `description` text
 3. Stores the resulting vector in the `incidents` vector index
 
 > **Tip**: You can use `WITH AUTO EMBED` on every insert. For bulk historical data, the `/ai/embeddings` endpoint with `source_query` mode is more efficient. See the [HTTP API docs](/api/http.md#embeddings).
@@ -336,7 +339,7 @@ Semantic search finds records by meaning, not exact keywords. Search for "unauth
 ```bash
 curl -X POST http://127.0.0.1:5000/query \
   -H 'content-type: application/json' \
-  -d '{"query": "SEARCH SIMILAR TEXT '\''unauthorized access attempt'\'' COLLECTION incidents LIMIT 5 USING groq"}'
+  -d '{"query": "SEARCH SIMILAR TEXT '\''unauthorized access attempt'\'' COLLECTION incidents LIMIT 5 USING openai"}'
 ```
 
 Expected response:
@@ -651,7 +654,7 @@ After matching, it expands results by traversing graph edges and following cross
 
 1. Inserts the row into the table
 2. Extracts the specified field values
-3. Calls the embedding API (Groq, OpenAI, etc.)
+3. Calls the embedding API (OpenAI, Ollama, etc.)
 4. Stores the resulting vector linked to the row
 
 ### CDC = Change Event Stream

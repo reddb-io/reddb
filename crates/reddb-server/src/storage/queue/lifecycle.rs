@@ -38,6 +38,7 @@ pub(crate) use super::deque::QueueSide;
 pub(crate) enum QueueStoreError {
     UnknownDelivery(DeliveryId),
     UnknownQueue(QueueId),
+    Conflict(String),
 }
 
 impl std::fmt::Display for QueueStoreError {
@@ -45,6 +46,7 @@ impl std::fmt::Display for QueueStoreError {
         match self {
             Self::UnknownDelivery(id) => write!(f, "unknown delivery {id}"),
             Self::UnknownQueue(q) => write!(f, "unknown queue {q}"),
+            Self::Conflict(message) => write!(f, "serialization conflict: {message}"),
         }
     }
 }
@@ -81,8 +83,9 @@ pub(crate) trait QueueTxnContext: Send + Sync {
     /// an open transaction this stamps `xmax` and records a pending
     /// tombstone (revived on rollback); under autocommit it falls back to
     /// a hard delete. No new transaction is opened — the call participates
-    /// in the caller's Statement frame.
-    fn retire_message(&self, queue: &str, message_id: MessageId);
+    /// in the caller's Statement frame. A message that can't be retired
+    /// fails the statement: it would be delivered again.
+    fn retire_message(&self, queue: &str, message_id: MessageId) -> Result<()>;
 }
 
 /// Transaction-context handle threaded through every mutating
@@ -138,7 +141,11 @@ impl QueueTxn {
     /// commits; rollback revives it. When a live [`QueueTxnContext`] is
     /// attached, the underlying message is retired through the real MVCC
     /// path here; otherwise this only appends to the observable log.
-    pub(crate) fn record_pending_tombstone(&self, queue: &str, message_id: MessageId) {
+    pub(crate) fn record_pending_tombstone(
+        &self,
+        queue: &str,
+        message_id: MessageId,
+    ) -> Result<()> {
         self.tombstones
             .lock()
             .expect("queue txn poisoned")
@@ -146,8 +153,9 @@ impl QueueTxn {
                 queue: queue.to_string(),
                 message_id,
             });
-        if let Some(context) = &self.context {
-            context.retire_message(queue, message_id);
+        match &self.context {
+            Some(context) => context.retire_message(queue, message_id),
+            None => Ok(()),
         }
     }
 
@@ -695,8 +703,7 @@ impl QueueStore for InMemoryQueueStore {
         // state lock first so a future txn implementation that needs to
         // re-enter the store can.
         drop(state);
-        txn.record_pending_tombstone(&entry.queue, entry.message_id);
-        Ok(())
+        txn.record_pending_tombstone(&entry.queue, entry.message_id)
     }
 
     fn retire_for_group(&self, _txn: &QueueTxn, delivery_id: &str) -> Result<()> {
@@ -950,7 +957,7 @@ impl QueueStore for InMemoryQueueStore {
         // Tombstones recorded after the state mutation, mirroring the
         // ack_pending shape (one tombstone per removed message_id).
         for message_id in &message_ids {
-            txn.record_pending_tombstone(queue, *message_id);
+            txn.record_pending_tombstone(queue, *message_id)?;
         }
         Ok(message_ids.len())
     }
@@ -1024,7 +1031,7 @@ impl QueueStore for InMemoryQueueStore {
             }
         }
         for (mid, _) in &popped {
-            txn.record_pending_tombstone(queue, *mid);
+            txn.record_pending_tombstone(queue, *mid)?;
         }
         Ok(popped)
     }
@@ -1047,7 +1054,7 @@ impl QueueStore for InMemoryQueueStore {
             was_present
         };
         if removed {
-            txn.record_pending_tombstone(queue, message_id);
+            txn.record_pending_tombstone(queue, message_id)?;
         }
         Ok(())
     }

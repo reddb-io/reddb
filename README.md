@@ -83,7 +83,7 @@ Want to use RedDB as your log store? Start with the
 
 ```sql
 -- Semantic search without managing vectors yourself
-SEARCH SIMILAR TEXT 'suspicious login' COLLECTION logs USING groq
+SEARCH SIMILAR TEXT 'suspicious login' COLLECTION logs USING openai
 
 -- Auto-embed on insert — vectors are created automatically
 INSERT INTO articles (title, body) VALUES ('AI Safety', 'Alignment research...')
@@ -192,8 +192,8 @@ CREATE INDEX idx_email ON users (email) USING HASH
 -- Bitmap: analytical queries on low-cardinality columns
 CREATE INDEX idx_status ON orders (status) USING BITMAP
 
--- R-Tree: spatial & geographic queries
-CREATE INDEX idx_loc ON sites (location) USING RTREE
+-- H3: spatial & geographic queries
+CREATE INDEX idx_loc ON sites (location) USING H3
 SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT 50
 SEARCH SPATIAL NEAREST 48.8566 2.3522 K 5 COLLECTION sites COLUMN location
 ```
@@ -424,11 +424,11 @@ Built-in geo functions with no external dependencies. Supports both spherical (H
 
 ```sql
 -- Distance from each store to a point (in km)
-SELECT name, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist
 FROM stores ORDER BY dist
 
 -- Vincenty for sub-millimeter accuracy
-SELECT name, GEO_DISTANCE_VINCENTY(location, POINT(40.71, -74.00)) AS dist
+SELECT name, GEO_DISTANCE_VINCENTY(location, 40.71, -74.00) AS dist
 FROM airports
 ```
 

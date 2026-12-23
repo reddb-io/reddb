@@ -77,6 +77,6 @@ No duplicate issues were created. Non-MVCC gaps are documented as future split c
 - `rtk cargo fmt --all --check`: passed.
 - `rtk cargo check -p reddb-io-server`: passed.
 - `rtk cargo build --bin red`: passed.
-- `rtk proxy pnpm test`: exited 0 but skipped because `target/debug/red` is absent when Cargo uses `/home/cyber/.cache/cargo-target`.
-- `rtk proxy env REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red pnpm test`: failed with two pre-existing smoke failures: builder row count expected 1 got 0, and ASK cost default expected 0 got 0.000014.
+- `rtk proxy pnpm test`: exited 0 but skipped because `target/debug/red` is absent when Cargo uses `/home/user/.cache/cargo-target`.
+- `rtk proxy env REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red pnpm test`: failed with two pre-existing smoke failures: builder row count expected 1 got 0, and ASK cost default expected 0 got 0.000014.
 - `rtk proxy pnpm typecheck`: failed because the root package has no `typecheck` command.

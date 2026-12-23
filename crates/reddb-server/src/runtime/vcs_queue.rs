@@ -105,6 +105,7 @@ pub(super) fn with_operation<T>(
         }
     }
     let Some(collection) = versioned else {
+        let _operation = super::queue_transactions::Operation::begin(runtime);
         return run();
     };
     let store = runtime.db().store();
@@ -166,6 +167,16 @@ pub(super) fn operational(row: &crate::storage::unified::entity::RowData) -> boo
     matches!(row.get_field("kind"), Some(Value::Text(kind)) if !matches!(kind.as_ref(), "queue_config" | "queue_group"))
 }
 
+/// Push keys follow the snapshot of the reader: two transactions with the same
+/// key conflict at COMMIT.
+fn is_delivery(entity: &UnifiedEntity) -> bool {
+    entity.data.as_row().is_some_and(|row| {
+        operational(row)
+            && row.get_field(EPOCH).is_none()
+            && !matches!(row.get_field("kind"), Some(Value::Text(kind)) if kind.as_ref() == super::impl_queue::KIND_QUEUE_PUSH_DEDUP)
+    })
+}
+
 pub(super) fn metadata_visible(entity: &UnifiedEntity) -> bool {
     let snapshot = capture_current_snapshot();
     let epoch = snapshot
@@ -189,9 +200,15 @@ pub(super) fn metadata_rows(
     let Some(manager) = store.get_collection(META) else {
         return Ok(Vec::new());
     };
+    let deliveries = super::queue_transactions::Deliveries::current(store);
     let mut rows = Vec::new();
     manager.try_for_each_entity(usize::MAX, |entity| {
-        if metadata_visible(entity) {
+        let visible = if deliveries.decide(entity) && is_delivery(entity) {
+            deliveries.count(entity)
+        } else {
+            metadata_visible(entity)
+        };
+        if visible {
             if let Some(row) = entity.data.as_row().filter(|row| predicate(row)) {
                 rows.push((entity.id, row.clone()));
             }
@@ -296,7 +313,7 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
 
 pub(super) fn delete_metadata(store: &UnifiedStore, id: EntityId) -> RedDBResult<()> {
     let result = (|| {
-        if !retire(store, META, id)? {
+        if !retire(store, META, id)? && !super::queue_transactions::remove(store, id)? {
             store.delete(META, id)?;
         }
         Ok(())

@@ -63,6 +63,13 @@ there is no error. The new database must also be
 > **The values of `SECRET` and `PASSWORD` aren't in the dump either.**
 > [Set them again](#set-secrets-and-passwords-again) before an application uses the new
 > database.
+>
+> **The dump doesn't contain `TTL` or `RETENTION` either.** Set them again when you create the
+> tables, before the import. Otherwise nothing is deleted any more, and the disk can fill up.
+> With a `TTL`, the period of every row starts again at the import. With
+> `SET RETENTION … ON column`, the time in that column still counts, so old rows can be
+> deleted soon after the import. A `WITH TTL` or `WITH EXPIRES AT` of a single row is lost:
+> that row stays until you delete it.
 
 **Did you already import without the tables?**
 

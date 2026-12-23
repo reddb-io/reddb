@@ -102,11 +102,13 @@ serverless:
 # Primary-replica commit policy
 # -----------------------------------------------------------------------------
 replication:
-  # Leave empty for the binary default (`local`). Common values: local, remote_wal,
-  # ack_n, ack_n=1, quorum. quorum waits for a majority of all nodes, counting
-  # the primary.
+  # When a write is confirmed. Empty or local: when it is on the primary. quorum:
+  # when a majority of all nodes has it, counting the primary. ack_n: when
+  # commitAckN replicas have it. ack_n=2 is short for ack_n with commitAckN=2.
   commitPolicy: ""
   commitAckN: ""
+  # How long a write waits for the replicas. Empty: 5000. After that the client
+  # gets an error, but the write stays on the primary.
   commitDeadlineMs: ""
   # With auth.enabled=true, each replica authenticates to the primary as its own
   # user. This Secret holds one API key per replica pod, stored under the pod

@@ -24,6 +24,6 @@ workflow, transactions, insert/bulkInsert ids, and generic query workflows.
 - `rtk cargo check -p reddb-io-server` passed.
 - `rtk make check` passed.
 - `rtk cargo build --bin red` passed.
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red rtk pnpm test` passed with 23 tests.
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red rtk pnpm test` passed with 23 tests.
 - `rtk cargo clippy -p reddb-io-server --all-targets -- -D warnings` failed on the existing repo-wide clippy backlog.
 - `rtk pnpm typecheck` exited `1` while reporting `TypeScript: No errors found`.

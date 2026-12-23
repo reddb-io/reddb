@@ -9,11 +9,14 @@ familiar `SELECT ... GROUP BY` — the model is the semantic layer; the
 
 ```bash
 docker run --rm \
-  -p 5050:5050 \
-  -p 55055:55055 \
-  -p 5000:5000 \
+  -e REDDB_NO_AUTH=true \
+  -p 127.0.0.1:5050:5050 \
+  -p 127.0.0.1:55055:55055 \
+  -p 127.0.0.1:5000:5000 \
   ghcr.io/reddb-io/reddb:latest
 ```
+
+This server has no login. Keep `127.0.0.1:`, so that only your computer can reach it.
 
 Then open a session with `red connect 127.0.0.1:55055` (or POST each statement
 to `http://127.0.0.1:5000/query`). Every statement below is plain RQL.

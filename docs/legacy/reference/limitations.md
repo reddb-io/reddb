@@ -566,6 +566,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
   This also works for a table that is already slow, without a restart. In our tests,
   `INSERT` was then fast, and duplicates were still refused. Up to v1.62.23, don't leave
   out `USING HASH`, and don't use `BTREE`: such an index can miss rows (see the entry above).
+- **From v1.62.24, range conditions can be slower than in v1.62.23** (a fix is planned). The
+  results are correct. A condition with `BETWEEN`, `<`, `<=`, `>` or `>=` on a column with a
+  `BTREE` index can read the whole table instead of the index:
+  - **Small ranges, up to about 3% of the rows,** are slow until the first checkpoint after
+    `CREATE INDEX`. Call `POST /checkpoint` once after you create the index.
+  - **Larger ranges** stay slow after a checkpoint, and there is no setting for this. In
+    v1.62.23, they were just as slow after a restart.
+
+  Conditions with `=` aren't affected.
 - **Large tables with steady updates get slower, and their file grows** (measured in
   v1.62.23; a fix is planned). This affects tables with more than 32,768 rows, and old
   versions of updated rows count too. The automatic cleanup can't keep up. No data is
@@ -1331,6 +1340,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **After a crash, copy the data folder before you start the server again.** The newer rows
   are in that copy. To read them, start a server on it without `RED_LEASE_REQUIRED`.
 
+  **This also happens with `RED_SERVERLESS_WAL_ARCHIVE=true`.** The server then starts with a
+  copy that can be a few seconds older, and the newest confirmed rows may be missing. In our
+  tests with a vault, the data folder still had them after the restart. If you have already
+  restarted, stop the server, copy the data folder, and start a server without
+  `RED_LEASE_REQUIRED` on the copy to read them.
+
   **After another server has taken over, don't start the old server on its old data folder.**
   Changes that it hadn't published can overwrite rows that the new server has already
   confirmed. Keep the old folder as a backup and start the old server with an empty one.
@@ -1387,6 +1402,36 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   We didn't test this statement with orders whose `customer_id` is empty.
+- **In a sharded cluster, a server that missed a `CREATE TABLE` accepts rows without the
+  table's rules** (not new: measured in v1.62.23 and v1.62.24; a fix is planned). When the
+  first row reaches that server, it makes the table by itself, without rules such as
+  `DEFAULT` and `UNIQUE`. The rows that this server owns then lack their default values, and
+  it accepts duplicates. There is no error. A queue that the server missed isn't found on it.
+
+  This happens in three cases:
+
+  1. A server is down during the `CREATE`, even if the `CREATE` answers ok.
+  2. A server comes back with an empty disk.
+  3. The `CREATE` is refused with
+     `collection placement not committed by supervisor quorum`.
+
+  **Create tables and queues while all servers of the cluster are up.** If it's too late for
+  that:
+
+  - **A server was down:** when it's back, and before anyone writes a row to the table, connect
+    to that server and run `CREATE TABLE IF NOT EXISTS` with the same definition. We tested
+    this with tables, not with queues.
+  - **The `CREATE` was refused:** on the server that refused it, run `DROP TABLE` or
+    `DROP QUEUE`, then the `CREATE` again. If `DROP` says `not found`, the `CREATE` is enough.
+    `DROP` also deletes the rows that were already written to the table.
+  - **A server came back with an empty disk:** we have no tested way to repair this.
+
+  **Once the table has rows, `CREATE TABLE IF NOT EXISTS` answers ok but repairs nothing.**
+  Missing default values and duplicates stay, and new rows can still break the rules.
+- **In a cluster, the first `INSERT` into a table that nobody created can lose rows** (not new:
+  measured in v1.62.23 and v1.62.24; a fix is planned). The server answers ok, but some of the
+  rows can't be found afterwards. Always run `CREATE TABLE` first in a cluster. Single servers
+  and replicas are not affected.
 - **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
   (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
   says `awaiting initial cluster topology`, and every query through it gets a
@@ -1427,6 +1472,35 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already happened, change the queue to `DURABLE` again. The messages are delivered once
   their deadline has passed. See
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
+- **`ROLLBACK` doesn't undo every queue command. Messages can be lost** (not new: measured in
+  v1.62.23 and v1.62.24; a fix is planned). With `COMMIT`, everything is right.
+
+  **On a server that isn't a primary,** this affects messages that were stored before the last
+  checkpoint or restart:
+
+  | In a transaction, then `ROLLBACK` | What happens |
+  |---|---|
+  | `QUEUE POP`, `QUEUE ACK`, or a `QUEUE NACK` that uses up the last attempt | These messages are lost |
+  | `QUEUE PURGE` | All messages of the queue are lost |
+  | `QUEUE MOVE` | Refused with `message '…' is no longer available on queue '…'`. Nothing is lost |
+
+  `QUEUE MOVE` is also refused for these messages outside a transaction.
+
+  **After `QUEUE MOVE` and `ROLLBACK`, the messages can be in both queues** and are delivered
+  twice. This happens with newer messages, and on a primary with all of them.
+
+  **While a transaction with `QUEUE POP` is open, another consumer can get the same messages**
+  with `QUEUE POP`, `QUEUE READ` or `QUEUE MOVE`. After the `COMMIT`, they were delivered
+  twice. If both consumers use a transaction and both send `ROLLBACK`, the messages are lost.
+
+  **Run queue commands outside a transaction.** Instead of `QUEUE MOVE`, read the messages,
+  push them to the other queue, and then acknowledge them. If the work stops between the last
+  two steps, a message can be in both queues.
+- **`ROLLBACK` doesn't undo tree commands. Data can be lost** (not new: measured in v1.62.23 and
+  v1.62.24; a fix is planned). After `TREE INSERT`, `TREE DELETE`, `TREE MOVE` or
+  `TREE REBALANCE` and a `ROLLBACK`, the links between the existing nodes are gone.
+  `TREE DELETE` also loses the node. After `DROP TREE`, the tree stays deleted. Run tree
+  commands outside a transaction.
 - **A crash can bring back queue messages that a transaction had already removed** (not new:
   measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
   `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power
@@ -1543,13 +1617,20 @@ when `id` has a `BTREE` or `UNIQUE` index.
   UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL;
   ```
 
-- **Hypertables never delete old rows by themselves** (not new: measured in v1.62.23, not
+- **The `TTL` of a hypertable never deletes old rows** (not new: measured in v1.62.23, not
   fixed in v1.62.24). `TTL`, `HYPERTABLE_SET_TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE` leave
   all rows stored. `COUNT(*)` and `SUM` still include them, but a `SELECT` with a filter on
   the time column can leave them out. There is no error. The functions `drop_chunks` and
   `add_retention_policy`, which earlier versions of this documentation named, don't exist.
 
-  **Delete the rows yourself:**
+  **For a new hypertable, use `RETENTION` instead.** It deletes each row 90 days after its
+  insertion, not by its time column (tested in v1.62.24):
+
+  ```sql
+  CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' RETENTION 90 d;
+  ```
+
+  **In an existing hypertable, delete the rows yourself:**
 
   ```sql
   ALTER TABLE access_log SET APPEND_ONLY = false;
@@ -1557,7 +1638,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ALTER TABLE access_log SET APPEND_ONLY = true;
   ```
 
-  `CREATE TIMESERIES … RETENTION` does delete rows, counted from their insertion.
+  `CREATE TIMESERIES … RETENTION` also deletes rows, counted from their insertion.
+  **Never use `RETENTION 0` or a negative value:** every new row disappears at once, without an
+  error. To keep all rows, leave `RETENTION` out.
   `CREATE METRICS … RETENTION` deletes samples only when you call `POST /retention/apply`.
   `ALTER COLLECTION … SET RETENTION` on a time series and `POST /logs/{name}/retention`
   succeed without an error, but delete nothing.

@@ -18,7 +18,7 @@ Verification:
 - `node --test test/db-helpers.test.mjs` in `drivers/js-client`
 - `node --test test/ask.test.mjs test/cache.test.mjs test/db-helpers.test.mjs test/embedded-only.test.mjs test/kv.test.mjs test/params.test.mjs test/postinstall.test.mjs test/queue.test.mjs test/redwire.params.test.mjs` in `drivers/js`
 - `node --test test/*.test.mjs` in `drivers/js-client`
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red node --input-type=module <db helpers stdio smoke>`
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red node --input-type=module <db helpers stdio smoke>`
 - `npx -y -p typescript tsc --noEmit --strict --module Node16 --moduleResolution node16 --target ES2022 --allowImportingTsExtensions <temporary typecheck>`
 - `git diff --check`
 

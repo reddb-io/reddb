@@ -108,25 +108,15 @@ When the H3 cover of a polygon would exceed the engine's maximum cell budget (fo
 
 ```sql
 -- Projection: compute distance for each row
-SELECT name, GEO_DISTANCE(location, POINT(48.8566, 2.3522)) AS dist_km
+SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
 FROM sites
 
 -- Filter: keep only rows within a radius
-SELECT name, GEO_DISTANCE(location, POINT(48.8566, 2.3522)) AS dist_km
+SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
 FROM sites
-WHERE GEO_DISTANCE(location, POINT(48.8566, 2.3522)) < 10.0
+WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 10.0
 
 -- Order by distance
-SELECT name, GEO_DISTANCE(location, POINT(48.8566, 2.3522)) AS dist_km
-FROM sites
-WHERE GEO_DISTANCE(location, POINT(48.8566, 2.3522)) < 10.0
-ORDER BY dist_km
-LIMIT 20
-```
-
-You can also pass latitude and longitude as separate numeric literals:
-
-```sql
 SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
 FROM sites
 WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 10.0
@@ -137,9 +127,9 @@ LIMIT 20
 Mix spatial and non-spatial predicates freely:
 
 ```sql
-SELECT name, GEO_DISTANCE(location, POINT(48.8566, 2.3522)) AS dist_km
+SELECT name, GEO_DISTANCE(location, 48.8566, 2.3522) AS dist_km
 FROM stores
-WHERE GEO_DISTANCE(location, POINT(48.8566, 2.3522)) < 5.0
+WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 5.0
   AND category = 'bakery'
 ORDER BY dist_km
 LIMIT 10
@@ -152,7 +142,7 @@ When an H3 index exists on the column used in a `GEO_DISTANCE` WHERE predicate, 
 ```sql
 EXPLAIN SELECT name
 FROM stores
-WHERE GEO_DISTANCE(location, POINT(48.8566, 2.3522)) < 5.0
+WHERE GEO_DISTANCE(location, 48.8566, 2.3522) < 5.0
 ```
 
 An accelerated plan shows `geo_h3_index_seek` in the operator list. A plan without an H3 index shows a plain table scan instead.

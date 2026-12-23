@@ -13,7 +13,7 @@ Companion to [`insert_sequential-2026-05-05.md`](insert_sequential-2026-05-05.md
 
 - **This is a real regression at scale, not a warm-up artefact.** The
   story is the *opposite* of #76. Reproducing on this host
-  (cyber-XPS-13-9300, worktree HEAD `11e438d`) shows reddb_wire
+  (a laptop, worktree HEAD `11e438d`) shows reddb_wire
   *winning* at small N (1.5×–3× over PG at 100 rows; 1.3×–1.5× at 1
   000 rows) but *losing* at 10 000 rows: ~330 ops/s vs PG's ~672 ops/s
   (roughly **0.5×** of PG, p50 = 2.9 ms vs 1.4 ms). The gap *opens*
@@ -48,7 +48,7 @@ has no automatic primary-key index on user-declared columns.
 
 ## Reproducer & raw ops/sec
 
-Bench harness: `/home/cyber/Work/reddb.io/rdb-benchmark`
+Bench harness: `rdb-benchmark`
 (prebuilt `bench-runner` at
 `~/.cache/cargo-target/release/bench-runner` via the global
 `CARGO_TARGET_DIR`).
