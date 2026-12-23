@@ -8,6 +8,9 @@ RUN_GROUP="${RUN_GROUP:-reddb}"
 DATA_PATH="${DATA_PATH:-/var/lib/reddb/data.rdb}"
 BIND_ADDR="${BIND_ADDR:-0.0.0.0:55055}"
 TRANSPORT="${TRANSPORT:-grpc}"
+VAULT=""
+REQUIRE_AUTH=""
+CERTIFICATE_FILE=""
 
 usage() {
   cat <<'EOF'
@@ -25,7 +28,15 @@ Options:
   --bind <addr>           Listen address (default: 0.0.0.0:55055)
   --grpc                  Run the gRPC server (default)
   --http                  Run the HTTP server
+  --vault                 Keep users in the encrypted vault
+  --require-auth          Require a login
+  --certificate-file <path>
+                          Full path of the file with the vault certificate.
+                          The unit contains only the path
   -h, --help              Show this help
+
+A service with a login needs --vault, --require-auth and --certificate-file
+together.
 EOF
 }
 
@@ -63,6 +74,18 @@ while [[ $# -gt 0 ]]; do
       TRANSPORT="http"
       shift
       ;;
+    --vault)
+      VAULT="yes"
+      shift
+      ;;
+    --require-auth)
+      REQUIRE_AUTH="yes"
+      shift
+      ;;
+    --certificate-file)
+      CERTIFICATE_FILE="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -74,6 +97,26 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+LOGIN_OPTIONS=""
+ENVIRONMENT=""
+if [[ -n "${VAULT}${REQUIRE_AUTH}${CERTIFICATE_FILE}" ]]; then
+  MISSING=""
+  [[ -n "$VAULT" ]] || MISSING+=" --vault"
+  [[ -n "$REQUIRE_AUTH" ]] || MISSING+=" --require-auth"
+  [[ -n "$CERTIFICATE_FILE" ]] || MISSING+=" --certificate-file <path>"
+  if [[ -n "$MISSING" ]]; then
+    echo "A service with a login also needs:$MISSING" >&2
+    exit 1
+  fi
+  # Characters with a meaning in a unit are refused instead of escaped.
+  if [[ ! "$CERTIFICATE_FILE" =~ ^/[A-Za-z0-9/._\ -]*$ ]]; then
+    echo "--certificate-file needs a full path with letters, digits, spaces and . _ - only." >&2
+    exit 1
+  fi
+  LOGIN_OPTIONS=" --vault --require-auth"
+  ENVIRONMENT="Environment=\"REDDB_CERTIFICATE_FILE=${CERTIFICATE_FILE}\""
+fi
 
 if [[ $EUID -ne 0 ]]; then
   echo "Run this script as root (sudo)." >&2
@@ -114,7 +157,8 @@ Type=simple
 User=${RUN_USER}
 Group=${RUN_GROUP}
 WorkingDirectory=${DATA_DIR}
-ExecStart=${BINARY_PATH} server --${TRANSPORT} --path ${DATA_PATH} --bind ${BIND_ADDR}
+${ENVIRONMENT}
+ExecStart=${BINARY_PATH} server --${TRANSPORT} --path ${DATA_PATH} --bind ${BIND_ADDR}${LOGIN_OPTIONS}
 Restart=always
 RestartSec=2
 LimitSTACK=16M
@@ -135,6 +179,20 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
+if [[ -n "$CERTIFICATE_FILE" && ! -e "$CERTIFICATE_FILE" ]]; then
+  systemctl enable "${SERVICE_NAME}.service"
+  cat <<EOF
+Installed ${SERVICE_NAME}.service. It isn't started yet, because the certificate file doesn't exist.
+Create the database with its first administrator, then start the service:
+
+sudo -u ${RUN_USER} '${BINARY_PATH}' bootstrap --path '${DATA_PATH}' --vault --username <name> --password-stdin --print-certificate \\
+  | sudo install -D -m 0400 -o ${RUN_USER} -g ${RUN_GROUP} /dev/stdin '${CERTIFICATE_FILE}'
+sudo systemctl start ${SERVICE_NAME}.service
+
+Keep a copy of the certificate: without it, nobody can open the vault.
+EOF
+  exit 0
+fi
 systemctl enable --now "${SERVICE_NAME}.service"
 
 echo "Installed and started ${SERVICE_NAME}.service"
