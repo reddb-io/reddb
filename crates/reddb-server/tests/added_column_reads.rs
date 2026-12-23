@@ -195,12 +195,12 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
     expected.remove(2);
     assert_reads(&runtime, "dropped", &["id", "b", "c"], &expected);
 
-    // A row from before a rename keeps its value under the old name.
-    let sql = "SELECT id, a, c FROM renamed WHERE id > 2";
-    assert_eq!(
-        rows(&runtime, sql, &["id", "a", "c"]),
-        [vec![Some(3), Some(30), Some(300)]]
-    );
+    let expected = vec![
+        vec![Some(1), Some(10), None],
+        vec![Some(2), Some(20), Some(200)],
+        vec![Some(3), Some(30), Some(300)],
+    ];
+    assert_reads(&runtime, "renamed", &["id", "a", "c"], &expected);
 }
 
 #[test]
