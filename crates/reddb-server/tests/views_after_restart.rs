@@ -75,11 +75,12 @@ const VIEWS: [(&str, &str); 9] = [
     ),
     (
         "collection, entity, metric, value",
-        "red.stats WHERE collection IN ('people', 'notes', 'links', 'cpu')",
+        // The position in the change feed starts again with the server.
+        "red.stats WHERE collection IN ('people', 'notes', 'links', 'cpu') AND metric <> 'current_lsn' AND metric <> 'projection_lag'",
     ),
     (
         "collection, entity, metric, value",
-        "red.stats WHERE collection = 'jobs'",
+        "red.stats WHERE collection = 'jobs' AND metric <> 'current_lsn' AND metric <> 'projection_lag'",
     ),
 ];
 
