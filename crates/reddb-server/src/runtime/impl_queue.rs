@@ -1167,6 +1167,23 @@ impl RedDBRuntime {
         sent
     }
 
+    /// Sends stored or removed rows of `red.queue.meta` to the replicas. Those of
+    /// an operation on a versioned queue go out with the rest of it.
+    pub(super) fn send_queue_meta(
+        &self,
+        operation: crate::replication::cdc::ChangeOperation,
+        ids: &[EntityId],
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        if self.primary_replication().is_none()
+            || super::vcs_queue::runtime(store.as_ref()).is_some()
+        {
+            return Ok(());
+        }
+        self.cdc_emit_batch_no_cache_invalidate(operation, QUEUE_META_COLLECTION, ids, "queue_meta")
+            .map(|_| ())
+    }
+
     /// Low-level event message insert — no size checks, no DLQ routing.
     fn enqueue_event_payload_raw(
         &self,
@@ -1850,7 +1867,12 @@ impl RedDBRuntime {
                 self.check_queue_push(queue, [(value, *priority)], config.max_attempts)?;
                 if let Some(dedup_key) = dedup_key.as_deref() {
                     let now = now_ns();
-                    reclaim_expired_queue_dedup(store.as_ref(), queue, now)?;
+                    let expired = reclaim_expired_queue_dedup(store.as_ref(), queue, now)?;
+                    // Replicas check the expiry too, so a key may stay longer there.
+                    let _ = self.send_queue_meta(
+                        crate::replication::cdc::ChangeOperation::Delete,
+                        &expired,
+                    );
                     if let Some(existing_id) =
                         self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)?
                     {
@@ -1921,6 +1943,7 @@ impl RedDBRuntime {
                         .insert_auto(queue, entity)
                         .map_err(|err| RedDBError::Internal(err.to_string()))?
                 };
+                let mut remembered = None;
                 if let Some(dedup_key) = dedup_key.as_deref() {
                     let window_ms = config
                         .dedup_window_ms
@@ -1935,6 +1958,7 @@ impl RedDBRuntime {
                         expires_at_ns,
                         self.queue_dedup_tenant(queue).as_deref(),
                     )?;
+                    remembered = Some(metadata_id);
                     self.stamp_xmin_if_in_txn(QUEUE_META_COLLECTION, metadata_id);
                     if self.current_xid().is_some() {
                         self.record_pending_queue_dedup(
@@ -1975,7 +1999,11 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                self.send_stored_messages(queue, &[id])?;
+                self.send_stored_messages(queue, &[id])
+                    .and(self.send_queue_meta(
+                        crate::replication::cdc::ChangeOperation::Insert,
+                        remembered.as_slice(),
+                    ))?;
                 // Slice C of PRD #718 — wake `QUEUE READ … WAIT` waiters.
                 // Under autocommit this fires immediately; inside a txn
                 // the wake is buffered and replayed on COMMIT (rollback
@@ -5082,14 +5110,15 @@ pub(super) fn reclaim_expired_queue_dedup(
     store: &UnifiedStore,
     queue: &str,
     now_ns: u64,
-) -> RedDBResult<usize> {
+) -> RedDBResult<Vec<EntityId>> {
     // Expiry is authoritative at lookup even while cleanup has a backlog.
     let rows = super::queue_storage_index::dedup_rows(store, queue, None, now_ns, 64)?;
-    let count = rows.len();
+    let mut removed = Vec::with_capacity(rows.len());
     for (id, _) in rows {
         super::vcs_queue::delete_metadata(store, id)?;
+        removed.push(id);
     }
-    Ok(count)
+    Ok(removed)
 }
 
 pub(super) fn find_queue_dedup(

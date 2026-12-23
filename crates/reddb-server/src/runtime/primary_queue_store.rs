@@ -3844,8 +3844,10 @@ impl QueueStore for PrimaryQueueStore {
 
     fn reclaim_expired_dedup(&self, _txn: &QueueTxn, queue: &str, now_ns: u64) -> Result<usize> {
         let store = self.runtime.db().store();
-        super::impl_queue::reclaim_expired_queue_dedup(store.as_ref(), queue, now_ns)
-            .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))
+        let expired = super::impl_queue::reclaim_expired_queue_dedup(store.as_ref(), queue, now_ns)
+            .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))?;
+        let _ = self.emit_meta_delete_ids(&expired);
+        Ok(expired.len())
     }
 
     fn find_dedup(&self, queue: &str, dedup_key: &str, now_ns: u64) -> Result<Option<MessageId>> {
@@ -3884,7 +3886,12 @@ impl QueueStore for PrimaryQueueStore {
                 metadata_id,
             );
         }
-        Ok(())
+        self.runtime
+            .send_queue_meta(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &[metadata_id],
+            )
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))
     }
 }
 
