@@ -28,6 +28,25 @@ pub(crate) fn model_name(model: CollectionModel) -> &'static str {
     }
 }
 
+/// Create a collection that RedDB makes by itself. `false` when it exists, also
+/// when another client has created it since the caller looked. A collection of
+/// another kind is an error.
+pub(crate) fn create_if_missing(
+    db: &crate::storage::RedDB,
+    name: &str,
+    expected: CollectionModel,
+) -> RedDBResult<bool> {
+    match db.store().create_collection(name) {
+        Ok(()) => return Ok(true),
+        Err(crate::storage::StoreError::CollectionExists(_)) => {}
+        Err(err) => return Err(RedDBError::Internal(err.to_string())),
+    }
+    if let Some(contract) = db.collection_contract_arc(name) {
+        ensure_model_match(expected, contract.declared_model)?;
+    }
+    Ok(false)
+}
+
 pub(crate) fn ensure_model_match(
     expected: CollectionModel,
     actual: CollectionModel,
