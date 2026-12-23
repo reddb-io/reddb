@@ -29,7 +29,7 @@ fn query_error(message: impl Into<String>) -> RedDBError {
     RedDBError::Query(message.into())
 }
 
-fn visit_exists(expr: Option<&Expr>, mut visit: impl FnMut(&QueryExpr)) {
+pub(super) fn visit_exists(expr: Option<&Expr>, mut visit: impl FnMut(&QueryExpr)) {
     if let Some(having) = expr {
         visit_expr(having, &mut |expr| {
             if let Expr::FunctionCall { name, args, .. } = expr {
