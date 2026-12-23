@@ -737,7 +737,16 @@ pub(super) fn publish_commit(
             }
         }
     }
+    let vectors: Vec<_> = publication
+        .inserts
+        .iter()
+        .filter(|(_, entity, _)| matches!(entity.data, EntityData::Vector(_)))
+        .map(|(collection, entity, _)| (collection.clone(), entity.clone()))
+        .collect();
     store.publish_rows(publication)?;
+    for (collection, entity) in &vectors {
+        runtime.db().refresh_turbo_vector(collection, entity);
+    }
     runtime.invalidate_result_cache();
     Ok(())
 }
