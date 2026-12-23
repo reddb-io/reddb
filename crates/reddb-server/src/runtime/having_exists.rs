@@ -405,6 +405,8 @@ impl DeletePredicate<'_> {
         table: &str,
         entity: &crate::storage::UnifiedEntity,
     ) -> RedDBResult<bool> {
+        let row = super::record_search::StoredRows::of(&runtime.db(), table).read(entity);
+        let entity = row.as_ref();
         let Some(plan) = self.exists else {
             return super::query_exec::evaluate_entity_filter_result_with_db(
                 Some(runtime.db().as_ref()),

@@ -1965,10 +1965,12 @@ impl crate::RedDBRuntime {
         }
 
         let store = self.db().store();
+        let stored = super::record_search::StoredRows::of(&self.db(), collection);
         for (&id, &lsn) in ids.iter().zip(lsns) {
             let Some(entity) = store.get(collection, id) else {
                 continue;
             };
+            let entity = stored.read_owned(entity);
             let after = table_row_after_json(&entity);
             let item_kind = event_item_kind_for_entity(self, collection, &entity);
             for subscription in &subscriptions {
@@ -2037,12 +2039,14 @@ impl crate::RedDBRuntime {
             return Ok(());
         }
 
+        let stored = super::record_search::StoredRows::of(&self.db(), collection);
         for (mutation, &lsn) in applied.iter().zip(lsns) {
+            let entity = stored.read(&mutation.entity);
             let before = build_update_before_json(mutation);
-            let after = build_update_after_json(mutation);
+            let after = build_update_after_json(&mutation.modified_columns, &entity);
             let item_kind = event_item_kind_for_entity(self, collection, &mutation.entity);
             for subscription in &subscriptions {
-                if !entity_passes_where_filter(subscription, &mutation.entity, collection) {
+                if !entity_passes_where_filter(subscription, &entity, collection) {
                     continue;
                 }
                 let payload = update_event_payload(
@@ -2614,19 +2618,14 @@ fn build_update_before_json(
 
 /// Build the `after` object for an UPDATE event: only changed columns from
 /// the post-mutation entity.
-fn build_update_after_json(
-    mutation: &crate::application::entity::AppliedEntityMutation,
-) -> JsonValue {
-    if mutation.modified_columns.is_empty() {
+fn build_update_after_json(modified_columns: &[String], entity: &UnifiedEntity) -> JsonValue {
+    if modified_columns.is_empty() {
         return JsonValue::Object(JsonMap::new());
     }
-    let changed: std::collections::HashSet<&str> = mutation
-        .modified_columns
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let changed: std::collections::HashSet<&str> =
+        modified_columns.iter().map(String::as_str).collect();
     let mut object = JsonMap::new();
-    if let EntityData::Row(row) = &mutation.entity.data {
+    if let EntityData::Row(row) = &entity.data {
         if let Some(named) = &row.named {
             for (key, value) in named.iter() {
                 if changed.contains(key.as_str()) {

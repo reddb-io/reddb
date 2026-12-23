@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::impl_core_outer_scope::{written_table, OuterScope};
+use super::record_search::StoredRows;
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
 // `impl_dml_support` (issue #1632); import them so existing call sites keep
@@ -193,11 +194,12 @@ impl RedDBRuntime {
         let Some(manager) = self.inner.db.snapshot().store().get_collection(collection) else {
             return Ok(None);
         };
+        let stored = StoredRows::of(&self.db(), collection);
         let check_entity = |entity: UnifiedEntity,
                             columns: &[String],
                             proposed_key: &[Value]|
          -> RedDBResult<Option<EntityId>> {
-            let Some(record) = runtime_any_record_from_entity_ref(&entity) else {
+            let Some(record) = runtime_any_record_from_entity_ref(&stored.read(&entity)) else {
                 return Ok(None);
             };
             let existing_fields = record
@@ -2271,13 +2273,9 @@ impl RedDBRuntime {
                                     .entity
                                     .as_ref()
                                     .map(|entity| {
-                                        let documents =
-                                            crate::runtime::record_search::DocumentProjection::for_table(
-                                                &self.db(),
-                                                &query.table,
-                                            );
-                                        let row = documents.prepare(std::borrow::Cow::Borrowed(entity));
-                                        entity_row_fields_snapshot(&row)
+                                        entity_row_fields_snapshot(
+                                            &StoredRows::of(&self.db(), &query.table).read(entity),
+                                        )
                                     })
                                     .filter(|fields| !fields.is_empty())
                                     .unwrap_or(document_values);
@@ -3620,7 +3618,13 @@ impl RedDBRuntime {
         let ids_to_update = if query.order_by.is_empty() {
             ids_to_update
         } else {
-            ordered_update_target_ids(&manager, &ids_to_update, &query.order_by, order_limit)?
+            ordered_update_target_ids(
+                &manager,
+                &StoredRows::of(&self.db(), &query.table),
+                &ids_to_update,
+                &query.order_by,
+                order_limit,
+            )?
         };
         let mut ids_to_update = if query.claim_limit.is_some() || autocommit_table_update {
             self.filter_claim_locked_target_ids(&query.table, ids_to_update)?
@@ -3887,6 +3891,7 @@ impl RedDBRuntime {
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
 
+        let stored = StoredRows::of(&self.db(), &query.table);
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for (_, logical_id, _) in &lock_entries {
@@ -3904,7 +3909,7 @@ impl RedDBRuntime {
             if let Some(filter) = effective_filter {
                 if !crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
                     Some(self.inner.db.snapshot().as_ref()),
-                    &entity,
+                    &stored.read(&entity),
                     filter,
                     &query.table,
                     &query.table,
@@ -4209,7 +4214,9 @@ impl RedDBRuntime {
                 )));
             }
             if record.is_none() {
-                record = runtime_any_record_from_entity_ref(entity);
+                record = runtime_any_record_from_entity_ref(
+                    &StoredRows::of(&self.db(), &query.table).read(entity),
+                );
             }
             let Some(record) = record.as_ref() else {
                 return Err(RedDBError::Query(format!(
@@ -6859,6 +6866,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Documents kept as JSON text give the answers of the default form: the
+    /// same statements run on both, and all documents are compared after each.
+    #[test]
+    fn b512_writes_hit_the_same_text_and_binary_documents() {
+        const DOCUMENTS: &str = r#"({"code":1,"org":"x","n":5,"deep":{"org":"x"}}),
+            ({"code":2,"org":"y","n":7,"deep":{"org":"y"}}),
+            ({"code":3,"deep":{}}),
+            ({"code":4,"org":null,"n":-3})"#;
+        const CONDITIONS: &[&str] = &[
+            "org = 'x'",
+            "org <> 'x'",
+            "org NOT IN ('x')",
+            "NOT (org = 'x')",
+            "org IS NULL",
+            "org IS NOT NULL",
+            "org LIKE 'x%'",
+            "UPPER(org) = 'X'",
+            "deep.org = 'x'",
+            "deep.org NOT IN ('x')",
+            "deep.org IS NULL",
+            "body.org = 'y'",
+            "n > 4",
+            "n NOT IN (5)",
+            "n + 1 = 6",
+            "code NOT IN (SELECT code FROM docs WHERE org = 'x')",
+        ];
+        let read = |rt: &RedDBRuntime, sql: &str| -> Vec<Vec<Option<Value>>> {
+            rt.execute_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+                .result
+                .records
+                .iter()
+                .map(|row| {
+                    ["code", "org", "n", "hit", "copy"]
+                        .iter()
+                        .map(|column| row.get(column).cloned())
+                        .collect()
+                })
+                .collect()
+        };
+        let all = "SELECT code, org, n, hit, copy FROM docs ORDER BY code";
+        let mut statements = Vec::new();
+        for condition in CONDITIONS {
+            statements.push(format!(
+                "SELECT code FROM docs WHERE {condition} ORDER BY code"
+            ));
+            statements.push(format!("UPDATE docs SET hit = 1 WHERE {condition}"));
+            statements.push(format!(
+                "DELETE FROM docs WHERE {condition} RETURNING code, org, n"
+            ));
+        }
+        for set in ["n = n + 1", "copy = org", "copy = deep.org, n = NULL"] {
+            statements.push(format!(
+                "UPDATE docs SET {set} RETURNING code, org, n, copy"
+            ));
+        }
+        statements.push("UPDATE docs SET hit = 1 ORDER BY n DESC LIMIT 1".into());
+
+        let mut hits = 0;
+        for index in ["", "CREATE INDEX docs_org ON docs (org) USING HASH"] {
+            for statement in &statements {
+                let mut answers = Vec::new();
+                for binary in [false, true] {
+                    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+                    rt.execute_query("CREATE DOCUMENT docs").unwrap();
+                    if !index.is_empty() {
+                        rt.execute_query(index).unwrap();
+                    }
+                    rt.execute_query(&format!(
+                        "SET CONFIG storage.binary_document_body = {binary}"
+                    ))
+                    .unwrap();
+                    rt.execute_query(&format!("INSERT INTO docs DOCUMENT VALUES {DOCUMENTS}"))
+                        .unwrap();
+                    let mut returned = read(&rt, statement);
+                    returned.sort_by_key(|row| format!("{row:?}"));
+                    answers.push((returned, read(&rt, all)));
+                }
+                assert_eq!(answers[0], answers[1], "{index} {statement}");
+                hits += answers[1].0.len() + 4 - answers[1].1.len();
+            }
+        }
+        assert!(hits > 100, "the statements have to find documents: {hits}");
     }
 
     #[test]

@@ -1865,10 +1865,10 @@ fn execute_borrowed_document_select_core(
     // Full-entity fallback for rows with extra envelope fields, plain JSON bodies, etc.
     // Returns `Ok(Some(rec))` on match, `Ok(None)` on filter miss, `Err(None)` to bail,
     // or `Err(Some(err))` on runtime error.
-    let documents = crate::runtime::record_search::DocumentProjection::for_table(db, table_name);
+    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let eval_entity_fallback =
         |entity: &UnifiedEntity| -> Result<Option<UnifiedRecord>, Option<RedDBError>> {
-            let prepared = documents.prepare(std::borrow::Cow::Borrowed(entity));
+            let prepared = stored.read(entity);
             let entity = prepared.as_ref();
             let Some(record) = runtime_table_record_from_entity_ref(entity) else {
                 return Ok(None);
@@ -2836,11 +2836,11 @@ pub(super) fn try_accumulate_paged_document_aggregate(
         Ok(true)
     };
 
-    let documents = crate::runtime::record_search::DocumentProjection::for_table(db, table_name);
+    let stored = crate::runtime::record_search::StoredRows::of(db, table_name);
     let process_entity_fallback = |acc: &mut WorkerDocAggTable<'_>,
                                    entity: &UnifiedEntity|
      -> Result<bool, Option<RedDBError>> {
-        let prepared = documents.prepare(std::borrow::Cow::Borrowed(entity));
+        let prepared = stored.read(entity);
         let entity = prepared.as_ref();
         let Some(record) = runtime_table_record_from_entity_ref(entity) else {
             return Ok(true);
@@ -3445,9 +3445,7 @@ mod tests {
             );
             let manager = db.store().get_collection(table).unwrap();
             let entity = manager.get(EntityId::new(87)).unwrap();
-            let projection =
-                crate::runtime::record_search::DocumentProjection::for_table(&db, table);
-            let prepared = projection.prepare(std::borrow::Cow::Borrowed(&entity));
+            let prepared = crate::runtime::record_search::StoredRows::of(&db, table).read(&entity);
             let record = runtime_table_record_from_entity_ref(&prepared).unwrap();
             if table == "declared_docs" {
                 assert_eq!(record.get("score"), Some(&Value::Integer(42)));

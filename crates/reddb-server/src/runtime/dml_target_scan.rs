@@ -29,6 +29,7 @@ pub(super) struct DmlTargetScan<'a> {
     table_row_resolver: TableRowMvccReadResolver,
     live_table_rows: bool,
     declared_table: bool,
+    stored: super::record_search::StoredRows,
 }
 
 /// Whether the snapshot's index fallback applies to a read of `table`. A
@@ -128,6 +129,7 @@ impl<'a> DmlTargetScan<'a> {
             table_row_resolver: TableRowMvccReadResolver::current_statement(),
             live_table_rows: false,
             declared_table: false,
+            stored: super::record_search::StoredRows::of(&runtime.db(), table),
         }
     }
 
@@ -153,6 +155,7 @@ impl<'a> DmlTargetScan<'a> {
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::TABLE
                 }),
+            stored: super::record_search::StoredRows::of(&runtime.db(), table),
         }
     }
 
@@ -732,7 +735,7 @@ impl<'a> DmlTargetScan<'a> {
             .try_get_many(entity_ids, usize::MAX)?
             .into_iter()
             .flatten()
-            .filter_map(|entity| entity_row_snapshot(&entity))
+            .filter_map(|entity| entity_row_snapshot(&self.stored.read_owned(entity)))
             .collect())
     }
 
@@ -902,6 +905,8 @@ impl<'a> DmlTargetScan<'a> {
         entity: &crate::storage::UnifiedEntity,
         compiled_filter: Option<&query_exec::CompiledEntityFilter>,
     ) -> RedDBResult<bool> {
+        let row = self.stored.read(entity);
+        let entity = row.as_ref();
         if let (Some(filter), Some(plan)) = (self.filter, self.delete_exists) {
             return super::having_exists::DeletePredicate {
                 filter,

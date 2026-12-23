@@ -623,7 +623,9 @@ fn resolve_table_row_by_logical_id(
         crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::current_statement()
             .try_resolve_logical_id(&store, table, logical_id)?
     {
-        return Ok(db.entity_visible_at_read(table, &entity).then_some(entity));
+        return Ok(db
+            .entity_visible_at_read(table, &entity)
+            .then(|| super::record_search::StoredRows::of(db, table).read_owned(entity)));
     }
     // Non-TableRow entities (e.g. TimeSeries points, vectors, graph nodes)
     // carry their physical EntityId as `rid` and are skipped by the
@@ -633,7 +635,7 @@ fn resolve_table_row_by_logical_id(
             && db.entity_visible_at_read(table, &entity)
         {
             return Ok(Some(
-                crate::runtime::impl_timeseries::hydrate_timeseries_entity(store.as_ref(), &entity),
+                super::record_search::StoredRows::of(db, table).read_owned(entity),
             ));
         }
     }

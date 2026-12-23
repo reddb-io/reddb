@@ -190,6 +190,7 @@ fn partial_top_k<T: Clone>(items: &mut Vec<T>, k: usize, cmp: impl Fn(&T, &T) ->
 
 pub(super) fn ordered_update_target_ids(
     manager: &Arc<crate::storage::SegmentManager>,
+    stored: &super::record_search::StoredRows,
     entity_ids: &[EntityId],
     order_by: &[OrderByClause],
     limit: Option<usize>,
@@ -225,6 +226,8 @@ pub(super) fn ordered_update_target_ids(
             }
             _ => entity,
         };
+        let row = stored.read(entity);
+        let entity = row.as_ref();
         targets.push(Target {
             id: entity.id,
             logical_id: entity.logical_id(),
@@ -372,6 +375,8 @@ mod tests {
                 })
                 .expect("raw positional fixture"));
         }
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let stored = crate::runtime::record_search::StoredRows::of(&runtime.db(), "ordered_rows");
         let ids = [EntityId::new(1), EntityId::new(2), EntityId::new(3)];
         for (direction, expected) in [("ASC", [3, 2]), ("DESC", [1, 2])] {
             let sql = format!("UPDATE ordered_rows SET id = id ORDER BY id {direction} LIMIT 2");
@@ -380,9 +385,14 @@ mod tests {
                 panic!("expected UPDATE");
             };
             for limit in [1, 2] {
-                let selected =
-                    ordered_update_target_ids(&manager, &ids, &query.order_by, Some(limit))
-                        .expect("extract positional keys");
+                let selected = ordered_update_target_ids(
+                    &manager,
+                    &stored,
+                    &ids,
+                    &query.order_by,
+                    Some(limit),
+                )
+                .expect("extract positional keys");
                 assert_eq!(
                     selected,
                     expected[..limit]

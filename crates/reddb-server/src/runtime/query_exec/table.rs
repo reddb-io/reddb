@@ -20,7 +20,7 @@ use super::indexed_scan::{
     lookup_stopped_too_early, try_sorted_index_filtered_by_set, try_sorted_index_lookup,
 };
 use super::*;
-use crate::runtime::record_search::DocumentProjection;
+use crate::runtime::record_search::StoredRows;
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::ast::geo_predicate::{geo_within_truth_test, GeoWithinPredicate};
@@ -134,17 +134,14 @@ fn scan_cluster_scatter_owned_records(
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let schema = manager.column_schema();
     let mut remaining_offset = offset;
-    let documents = DocumentProjection::for_table(db, table);
+    let stored = StoredRows::of(db, table);
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
             if !db.entity_visible_at_read(table, entity) {
                 return Ok(true);
             }
-            let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                store.as_ref(),
-                entity,
-            );
+            let hydrated = stored.read(entity);
             if !cluster_scatter_read_accepts(
                 table,
                 hydrated.as_ref(),
@@ -152,7 +149,6 @@ fn scan_cluster_scatter_owned_records(
             ) {
                 return Ok(true);
             }
-            let hydrated = documents.prepare(hydrated);
             if let Some(mut record) =
                 super::super::record_search::runtime_table_record_from_entity_ref_with_schema(
                     &hydrated,
@@ -326,13 +322,10 @@ fn try_scan_hypertable_filtered_top_k_records(
     crate::runtime::materialization_limit::guard(db, "sort", top_k)?;
     let window_opt = residual_filter
         .and_then(|f| ht_cache::necessary_i64_time_window(f, &spec.time_column, table_alias));
-    let hydrate_store = db.store();
+    let stored = StoredRows::of(db, table_name);
 
     let materialize = |entity: &crate::storage::UnifiedEntity| -> Option<UnifiedRecord> {
-        let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-            hydrate_store.as_ref(),
-            entity,
-        );
+        let hydrated = stored.read(entity);
         if !select_cols.is_empty() {
             if let Some(idx_map) = schema_col_indices {
                 super::super::record_search::runtime_table_record_with_col_indices(
@@ -452,10 +445,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                 {
                     return true;
                 }
-                let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                    hydrate_store.as_ref(),
-                    entity,
-                );
+                let hydrated = stored.read(entity);
                 let matched = match optional_compiled_entity_filter_matches(
                     db,
                     compiled,
@@ -563,10 +553,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                             }
                         }
                     }
-                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                        hydrate_store.as_ref(),
-                        &entity,
-                    );
+                    let hydrated = stored.read(&entity);
                     let matched = match optional_compiled_entity_filter_matches(
                         db,
                         compiled,
@@ -706,7 +693,7 @@ fn try_scan_unfiltered_top_k_records(
         return Ok(None);
     }
 
-    let store = db.store();
+    let stored = StoredRows::of(db, table_name);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let ascending = clause.ascending;
     let nulls_first = clause.nulls_first;
@@ -733,10 +720,7 @@ fn try_scan_unfiltered_top_k_records(
                 if !db.entity_visible_at_read(table_name, entity) {
                     return Ok(true);
                 }
-                let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                    store.as_ref(),
-                    entity,
-                );
+                let hydrated = stored.read(entity);
                 if !cluster_scatter_read_accepts(
                     table_name,
                     hydrated.as_ref(),
@@ -1010,7 +994,7 @@ fn indexed_table_records_from_rows(
         return Ok(Some(Vec::new()));
     };
     let schema = manager.column_schema();
-    let documents = DocumentProjection::for_table(db, table);
+    let stored = StoredRows::of(db, table);
     let sorted_doc_cols: Option<Vec<String>> = if !columns.is_empty()
         && !columns
             .iter()
@@ -1033,8 +1017,7 @@ fn indexed_table_records_from_rows(
         if !db.entity_visible_at_read(table, entity) {
             return Ok(true);
         }
-        let hydrated =
-            super::super::impl_timeseries::hydrate_timeseries_entity_ref(store.as_ref(), entity);
+        let hydrated = stored.read(entity);
         if !cluster_scatter_read_accepts(
             table,
             hydrated.as_ref(),
@@ -1042,7 +1025,6 @@ fn indexed_table_records_from_rows(
         ) {
             return Ok(true);
         }
-        let hydrated = documents.prepare(hydrated);
         let masked_entity = crate::runtime::masking::mask_entity_cow(
             table,
             hydrated,
@@ -1426,8 +1408,7 @@ fn execute_geo_candidate_scan(
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let hydrate_store = db.store();
-    let documents = DocumentProjection::for_table(db, table_name);
+    let stored = StoredRows::of(db, table_name);
     let schema = manager.column_schema();
     let mut records = Vec::new();
     crate::runtime::function_budget::try_scan(
@@ -1439,10 +1420,7 @@ fn execute_geo_candidate_scan(
             if !db.entity_visible_at_read(&query.table, entity) {
                 return true;
             }
-            let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                hydrate_store.as_ref(),
-                entity,
-            );
+            let hydrated = stored.read(entity);
             if !cluster_scatter_read_accepts(
                 table_name,
                 hydrated.as_ref(),
@@ -1450,7 +1428,6 @@ fn execute_geo_candidate_scan(
             ) {
                 return true;
             }
-            let hydrated = documents.prepare(hydrated);
             let hydrated = crate::runtime::masking::mask_entity_cow(
                 table_name,
                 hydrated,
@@ -2302,9 +2279,6 @@ fn execute_runtime_canonical_table_query_inner(
                     cluster_scatter_read_mark_enforced(&query.table);
                     return Ok(Vec::new());
                 }
-                let entity = DocumentProjection::for_table(db, &query.table)
-                    .prepare(std::borrow::Cow::Owned(entity))
-                    .into_owned();
                 let entity = crate::runtime::masking::mask_entity_owned(
                     &query.table,
                     entity,
@@ -3373,7 +3347,6 @@ fn execute_runtime_canonical_table_query_inner(
             .store()
             .get_collection(query.table.as_str())
             .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
-        let store = db.store();
 
         let filter = effective_filter.as_ref().ok_or_else(|| {
             RedDBError::Internal("filtered runtime scan selected without a WHERE clause".into())
@@ -3519,9 +3492,9 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(table_alias),
             )
         });
-        let documents = DocumentProjection::for_table(db, table_name);
+        let stored = StoredRows::of(db, table_name);
         let use_parallel = !manager.has_backing()
-            && !documents.is_document()
+            && !stored.are_documents()
             && !scatter_scoped
             && !crate::runtime::function_budget::stored_function_active()
             && !crate::runtime::masking::active_table_has_masking(table_name)
@@ -3535,7 +3508,6 @@ fn execute_runtime_canonical_table_query_inner(
         let lean_select_star = select_cols.is_empty();
 
         let mut records: Vec<UnifiedRecord> = Vec::new();
-        let hydrate_store = store;
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let hypertable = manager
             .has_backing()
@@ -3602,10 +3574,7 @@ fn execute_runtime_canonical_table_query_inner(
                     if !db.entity_visible_at_read(&query.table, entity) {
                         return Ok(None);
                     }
-                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                        hydrate_store.as_ref(),
-                        entity,
-                    );
+                    let hydrated = stored.read(entity);
                     if !optional_compiled_entity_filter_matches(
                         db, compiled.as_ref(), &hydrated, residual_filter.as_ref(), table_name, table_alias,
                     )? {
@@ -3692,11 +3661,7 @@ fn execute_runtime_canonical_table_query_inner(
                             if !db.entity_visible_at_read(&query.table, entity) {
                                 return Ok(true);
                             }
-                            let hydrated =
-                                super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                                    hydrate_store.as_ref(),
-                                    entity,
-                                );
+                            let hydrated = stored.read(entity);
                             if !cluster_scatter_read_accepts(
                                 table_name,
                                 hydrated.as_ref(),
@@ -3704,7 +3669,6 @@ fn execute_runtime_canonical_table_query_inner(
                             ) {
                                 return Ok(true);
                             }
-                            let hydrated = documents.prepare(hydrated);
                             let hydrated = crate::runtime::masking::mask_entity_cow(
                                 table_name,
                                 hydrated,
@@ -3817,10 +3781,7 @@ fn execute_runtime_canonical_table_query_inner(
                             }
                             crate::runtime::observe_timeseries_tag_index_point();
                         }
-                        let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                            hydrate_store.as_ref(),
-                            entity,
-                        );
+                        let hydrated = stored.read(entity);
                         if !cluster_scatter_read_accepts(
                             table_name,
                             hydrated.as_ref(),
@@ -3828,7 +3789,6 @@ fn execute_runtime_canonical_table_query_inner(
                         ) {
                             return Ok(true);
                         }
-                        let hydrated = documents.prepare(hydrated);
                         let hydrated = crate::runtime::masking::mask_entity_cow(
                             table_name,
                             hydrated,
@@ -4417,9 +4377,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         cluster_scatter_read_mark_enforced(&context.query.table);
                         return Ok(Vec::new());
                     }
-                    let entity = DocumentProjection::for_table(db, &context.query.table)
-                        .prepare(std::borrow::Cow::Owned(entity))
-                        .into_owned();
                     let entity = crate::runtime::masking::mask_entity_owned(
                         &context.query.table,
                         entity,
@@ -4517,8 +4474,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 };
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
-                let hydrate_store = db.store();
-                let documents = DocumentProjection::for_table(db, table_name);
+                let stored = StoredRows::of(db, table_name);
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
                 let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
@@ -4565,10 +4521,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     if !db.entity_visible_at_read(&context.query.table, entity) {
                         return Ok(true);
                     }
-                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                        hydrate_store.as_ref(),
-                        entity,
-                    );
+                    let hydrated = stored.read(entity);
                     if !cluster_scatter_read_accepts(
                         table_name,
                         hydrated.as_ref(),
@@ -4576,7 +4529,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     ) {
                         return Ok(true);
                     }
-                    let hydrated = documents.prepare(hydrated);
                     let masked_entity = crate::runtime::masking::mask_entity_cow(
                         table_name,
                         hydrated,
@@ -4683,9 +4635,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         cluster_scatter_read_mark_enforced(&context.query.table);
                         return Ok(Some(Vec::new()));
                     }
-                    let entity = DocumentProjection::for_table(db, &context.query.table)
-                        .prepare(std::borrow::Cow::Owned(entity))
-                        .into_owned();
                     let entity = crate::runtime::masking::mask_entity_owned(
                         &context.query.table,
                         entity,
