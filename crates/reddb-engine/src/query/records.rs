@@ -6,7 +6,6 @@ use reddb_types::Value;
 use std::collections::BTreeSet;
 
 mod document_body {
-    pub use reddb_types::document_body_codec::decode_container_to_json;
     pub fn is_binary_container(bytes: &[u8]) -> bool {
         bytes.starts_with(reddb_types::document_body_codec::MAGIC)
     }
@@ -385,7 +384,9 @@ fn document_row_body_bytes(row: &crate::storage::entity::RowData) -> Option<Vec<
 /// them from the binary `body` (`body` = the row's container bytes).
 ///
 /// `columns = None` expands every top-level body field (SELECT *); `Some(cols)`
-/// offset-reads only the requested fields. A no-op when `body` is `None`.
+/// offset-reads only the requested fields. The whole document as JSON text is
+/// added without a list, for `body` itself, and for a name that can be a path
+/// (`a.b`), which may be read from it. A no-op when `body` is `None`.
 pub fn fill_document_body_fields(
     record: &mut UnifiedRecord,
     columns: Option<&[String]>,
@@ -394,16 +395,28 @@ pub fn fill_document_body_fields(
     let Some(bytes) = body else {
         return;
     };
-    if let Some(body_json) = document_body::decode_container_to_json(bytes) {
-        if let Ok(json_bytes) = crate::json::to_vec(&body_json) {
-            record.set("body", Value::Json(json_bytes));
+    let needs_text = columns.is_none_or(|columns| {
+        columns.iter().any(|name| {
+            name.eq_ignore_ascii_case("body")
+                || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+    });
+    let all = if needs_text {
+        document_body::body_fields(bytes)
+    } else {
+        None
+    };
+    if let Some(fields) = &all {
+        let mut text = String::new();
+        if reddb_types::document_body_codec::fields_to_json(fields)
+            .write_compact_to(&mut text)
+            .is_ok()
+        {
+            record.set("body", Value::Json(text.into_bytes()));
         }
     }
     let fields: Vec<(String, Value)> = match columns {
-        None => match document_body::body_fields(bytes) {
-            Some(fields) => fields,
-            None => return,
-        },
+        None => all.unwrap_or_default(),
         Some(cols) => cols
             .iter()
             .filter_map(|col| {

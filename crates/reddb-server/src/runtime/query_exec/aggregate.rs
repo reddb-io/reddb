@@ -6300,6 +6300,7 @@ fn entity_may_contain_secret(entity: &crate::storage::UnifiedEntity) -> bool {
                 row.get_field("body"),
                 Some(Value::Json(bytes))
                     if bytes.starts_with(reddb_types::document_body_codec::MAGIC)
+                        && reddb_types::document_body_codec::may_hold_secret(bytes)
             )
         }
         crate::storage::EntityData::TimeSeries(_) => false,
@@ -9204,6 +9205,44 @@ mod dense_document_count_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_document_is_built_for_the_secret_check_only_when_it_can_hold_one() {
+        use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
+        let entity = |body: Vec<u8>| {
+            let mut entity = UnifiedEntity::table_row(EntityId::new(1), "docs", 1, vec![]);
+            entity.data = EntityData::Row(RowData::with_names(
+                vec![Value::Json(body)],
+                vec!["body".into()],
+            ));
+            entity
+        };
+        let id = Value::Integer(1);
+        let nested = Value::Json(br#"{"token":["1"]}"#.to_vec());
+        let secret = Value::Secret(vec![1, 2, 3]);
+        for (third, found) in [(&nested, false), (&secret, true), (&Value::Null, false)] {
+            let mut body = Vec::new();
+            reddb_types::document_body_codec::encode(
+                &[("id", &id), ("nested", &nested), ("token", third)],
+                &mut body,
+            )
+            .unwrap();
+            let entity = entity(body);
+            assert_eq!(super::entity_may_contain_secret(&entity), found);
+            // The same answer as from the whole document.
+            let record = super::runtime_table_record_from_entity_ref_with_schema(&entity, None)
+                .expect("record");
+            let holds = record
+                .column_names()
+                .iter()
+                .any(|name| matches!(record.get(name), Some(Value::Secret(_))));
+            assert_eq!(holds, found);
+        }
+        // A document stored as JSON text has no typed values.
+        assert!(!super::entity_may_contain_secret(&entity(
+            br#"{"token":"1"}"#.to_vec()
+        )));
+    }
 
     const SQL: &str = "SELECT COUNT(*) AS n FROM docs WHERE score >= 10";
 

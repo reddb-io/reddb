@@ -35,16 +35,20 @@ pub fn decode_container_to_json(bytes: &[u8]) -> Option<JsonValue> {
     if !bytes.starts_with(MAGIC) {
         return None;
     }
-    let fields = decode(bytes).ok()?;
+    Some(fields_to_json(&decode(bytes).ok()?))
+}
+
+/// The canonical JSON value of decoded top-level fields.
+pub fn fields_to_json(fields: &[(String, Value)]) -> JsonValue {
     let mut map = Map::new();
     for (key, value) in fields {
-        let json = match &value {
+        let json = match value {
             Value::Integer(n) => JsonValue::Integer(*n),
             other => other.to_json(),
         };
-        map.insert(key, json);
+        map.insert(key.clone(), json);
     }
-    Some(JsonValue::Object(map))
+    JsonValue::Object(map)
 }
 
 /// Magic bytes at the start of every document body container.
@@ -266,6 +270,17 @@ pub fn field_names(data: &[u8]) -> Result<Vec<String>, DocBodyError> {
     }
 
     Ok(names)
+}
+
+/// Whether a top-level field can hold a secret, read from the type byte of each
+/// value. `true` also for a container that this function can't read.
+pub fn may_hold_secret(data: &[u8]) -> bool {
+    parse_header_entries(data).map_or(true, |(_, mut entries)| {
+        entries.any(|(_, offset)| {
+            data.get(offset as usize)
+                .is_none_or(|kind| *kind == DataType::Secret.to_byte())
+        })
+    })
 }
 
 /// Read a single field by name without decoding any other value.
@@ -815,6 +830,47 @@ mod tests {
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("encode");
         decode(&buf).expect("decode")
+    }
+
+    #[test]
+    fn a_secret_is_found_by_its_type_byte() {
+        let body = |fields: &[(&str, &Value)]| {
+            let mut out = Vec::new();
+            encode(fields, &mut out).expect("encode");
+            out
+        };
+        let secret = Value::Secret(vec![DataType::Text.to_byte(), 0]);
+        // The byte of a secret inside another value is no secret.
+        let blob = Value::Blob(vec![DataType::Secret.to_byte(); 8]);
+        let nested = Value::Json(br#"{"a":[1,"1"]}"#.to_vec());
+        let plain: [(&str, &Value); 5] = [
+            ("1", &Value::Integer(i64::from(DataType::Secret.to_byte()))),
+            ("text", &Value::text("1111")),
+            ("blob", &blob),
+            ("nested", &nested),
+            ("none", &Value::Null),
+        ];
+        assert!(!may_hold_secret(&body(&[])));
+        assert!(!may_hold_secret(&body(&plain)));
+        for at in 0..=plain.len() {
+            let mut fields = plain.to_vec();
+            fields.insert(at, ("key", &secret));
+            let bytes = body(&fields);
+            assert!(may_hold_secret(&bytes), "field {at}");
+            assert!(decode(&bytes)
+                .expect("decode")
+                .iter()
+                .any(|(_, value)| matches!(value, Value::Secret(_))));
+        }
+        // What can't be read is not called free of secrets.
+        let bytes = body(&plain);
+        for cut in 0..bytes.len() {
+            assert!(may_hold_secret(&bytes[..cut]), "cut at {cut}");
+        }
+        assert!(may_hold_secret(b"{}"));
+        let mut other_version = bytes.clone();
+        other_version[4] = VERSION + 1;
+        assert!(may_hold_secret(&other_version));
     }
 
     #[test]
