@@ -22,7 +22,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::{FdwError, FdwOptions, ForeignDataWrapper, WrapperState};
-use crate::storage::import::csv::{CsvConfig, CsvImporter};
+use crate::storage::import::csv::{guess_value, CsvRecords};
 use crate::storage::query::unified::UnifiedRecord;
 use reddb_types::Value;
 
@@ -146,16 +146,19 @@ impl ForeignDataWrapper for CsvForeignWrapper {
             .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
             .unwrap_or(true);
 
-        // Parse the file directly into memory (CsvImporter's import_reader
-        // normally inserts into a Store; here we parse then wrap records).
         let text = std::fs::read_to_string(&file)
             .map_err(|e| FdwError::Io(format!("read '{}': {e}", path.display())))?;
-        let records = parse_csv_records(&text, delimiter, quote).map_err(FdwError::Io)?;
+        let records = CsvRecords::new(&text, char::from(delimiter), char::from(quote))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(FdwError::Io)?;
 
         let mut iter = records.into_iter();
         let headers: Vec<String> = if has_header {
             match iter.next() {
-                Some(row) => row,
+                Some(row) => row
+                    .into_iter()
+                    .map(|field| field.text.into_owned())
+                    .collect(),
                 None => return Ok(Vec::new()),
             }
         } else {
@@ -170,9 +173,9 @@ impl ForeignDataWrapper for CsvForeignWrapper {
                 headers.clone()
             };
             let mut record = UnifiedRecord::with_capacity(row.len());
-            for (i, field) in row.into_iter().enumerate() {
+            for (i, field) in row.iter().enumerate() {
                 let name = names.get(i).cloned().unwrap_or_else(|| format!("c{i}"));
-                let value = coerce_field(&field, treat_empty_as_null);
+                let value = guess_value(field, treat_empty_as_null);
                 record.set(&name, value);
             }
             out.push(record);
@@ -192,92 +195,6 @@ impl ForeignDataWrapper for CsvForeignWrapper {
             .ok()
             .map(|m| (m.len() / 128).max(1) as usize)
     }
-}
-
-// ────────────────────────────────────────────────────────────────────
-// Local parser + coercion helpers
-//
-// We duplicate minimal scaffolding here (rather than re-export from
-// storage::import::csv) to keep FDW independent of the importer's
-// Store-writing path. Both trees stay consistent via shared expectations
-// in tests.
-// ────────────────────────────────────────────────────────────────────
-
-fn parse_csv_records(input: &str, delimiter: u8, quote: u8) -> Result<Vec<Vec<String>>, String> {
-    let bytes = input.as_bytes();
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_quotes {
-            if b == quote {
-                if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                    field.push(quote as char);
-                    i += 2;
-                } else {
-                    in_quotes = false;
-                    i += 1;
-                }
-            } else {
-                field.push(b as char);
-                i += 1;
-            }
-        } else if b == quote && field.is_empty() {
-            in_quotes = true;
-            i += 1;
-        } else if b == delimiter {
-            current_row.push(std::mem::take(&mut field));
-            i += 1;
-        } else if b == b'\r' {
-            current_row.push(std::mem::take(&mut field));
-            records.push(std::mem::take(&mut current_row));
-            i += 1;
-            if i < bytes.len() && bytes[i] == b'\n' {
-                i += 1;
-            }
-        } else if b == b'\n' {
-            current_row.push(std::mem::take(&mut field));
-            records.push(std::mem::take(&mut current_row));
-            i += 1;
-        } else {
-            field.push(b as char);
-            i += 1;
-        }
-    }
-    if in_quotes {
-        return Err("unterminated quoted field".to_string());
-    }
-    if !field.is_empty() || !current_row.is_empty() {
-        current_row.push(field);
-        records.push(current_row);
-    }
-    Ok(records)
-}
-
-fn coerce_field(raw: &str, treat_empty_as_null: bool) -> Value {
-    if treat_empty_as_null && raw.is_empty() {
-        return Value::Null;
-    }
-    if let Ok(n) = raw.parse::<i64>() {
-        if !raw.contains('.') && !raw.contains('e') && !raw.contains('E') {
-            return Value::Integer(n);
-        }
-    }
-    if let Ok(f) = raw.parse::<f64>() {
-        if raw.contains('.') || raw.contains('e') || raw.contains('E') {
-            return Value::Float(f);
-        }
-    }
-    if raw.eq_ignore_ascii_case("true") {
-        return Value::Boolean(true);
-    }
-    if raw.eq_ignore_ascii_case("false") {
-        return Value::Boolean(false);
-    }
-    Value::text(raw.to_string())
 }
 
 #[cfg(test)]

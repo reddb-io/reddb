@@ -105,8 +105,9 @@ Paths follow the JSONPath subset documented in the DSL reference:
 
 ### COPY FROM
 
-Reads a CSV file on the server and inserts its rows in batches. The table must exist, and the
-first line of the file must hold the column names.
+Reads a CSV file on the server and stores its rows like `INSERT`: with the declared types,
+defaults, constraints, indexes, events and tenancy of the table. The table must exist, and the
+file must be UTF-8.
 
 ```sql
 COPY users FROM '/imports/users.csv' WITH (
@@ -125,9 +126,19 @@ tenant can use it. Set `REDDB_COPY_IMPORT_ROOT` to a folder to allow only files
 inside it. We recommend this for every server: without it, `COPY FROM` can read
 any file that the server can read, including files with passwords.
 
-The columns are matched by the names in the first line, so their order in the file doesn't
-matter. Values can be in double quotes. Always use `HEADER true`: without the names, the
-values don't go to the columns of your table.
+With `HEADER true`, the columns are matched by the names in the first line, so their order in
+the file doesn't matter, and columns that are missing in the file get their default. Without a
+header, the values go to the columns of the table in their declared order. Every row needs the
+same number of values.
+
+Values can be in double quotes. An empty value without quotes is `NULL`. `JSON` columns take JSON
+text; `ARRAY` columns can't be loaded this way.
+
+The whole file is read into memory and checked before the first row is stored, so a file with a
+broken line changes nothing. The rows are then stored in batches of 2,000, and every batch commits
+on its own. If a batch is refused, for example because of a duplicate, the error says how many rows
+of the file are stored; the rest isn't. To store all rows or none, run `COPY` between `BEGIN` and
+`COMMIT`, and send `ROLLBACK` after an error.
 
 #### Large files
 

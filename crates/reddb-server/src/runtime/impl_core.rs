@@ -2890,36 +2890,10 @@ impl RedDBRuntime {
                     "drop_foreign_table",
                 ))
             }
-            // COPY table FROM 'path' (Phase 1.5 PG parity).
-            //
-            // Stream CSV rows through the shared `CsvImporter`. The collection
-            // is auto-created on first insert (via `insert_auto`-style path);
-            // VACUUM/ANALYZE afterwards is up to the caller.
-            QueryExpr::CopyFrom(ref q) => {
-                use crate::storage::import::{CsvConfig, CsvImporter};
-                self.check_copy_from_privilege(&q.table)?;
-                confine_copy_from_path(&q.path)?;
-                let store = self.inner.db.snapshot().store();
-                let cfg = CsvConfig {
-                    collection: q.table.clone(),
-                    has_header: q.has_header,
-                    delimiter: q.delimiter.map(|c| c as u8).unwrap_or(b','),
-                    ..CsvConfig::default()
-                };
-                let importer = CsvImporter::new(cfg);
-                let stats = importer
-                    .import_file(&q.path, store.as_ref())
-                    .map_err(|e| RedDBError::Internal(format!("COPY failed: {e}")))?;
-                // Tables are written → invalidate cached plans / result cache.
-                self.note_table_write(&q.table);
-                Ok(RuntimeQueryResult::ok_message(
-                    query.to_string(),
-                    &format!(
-                        "COPY imported {} rows into {} ({} errors skipped, {}ms)",
-                        stats.records_imported, q.table, stats.errors_skipped, stats.duration_ms
-                    ),
-                    "copy_from",
-                ))
+            QueryExpr::CopyFrom(ref copy) => {
+                self.check_copy_from_privilege(&copy.table)?;
+                confine_copy_from_path(&copy.path)?;
+                self.execute_copy_from(query, copy)
             }
             // Maintenance commands (Phase 1.2 PG parity).
             //
