@@ -24,6 +24,7 @@ use crate::runtime::query_request::{
 };
 use crate::runtime::RedDBRuntime;
 use crate::serde_json::{self, Value as JsonValue};
+use crate::utils::contains_ascii_ci;
 use reddb_wire::query_with_params::{
     decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_BINARY_RESULTS,
     FEATURE_PARAMS,
@@ -862,17 +863,6 @@ fn record_prepared_latency_from_reply(
         ]);
         prepared_latency.insert(stmt_id, redwire_sql_is_latency_sensitive(prepare_sql));
     }
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
-    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
-        return false;
-    }
-    haystack.windows(needle_upper.len()).any(|w| {
-        w.iter()
-            .zip(needle_upper)
-            .all(|(a, b)| a.to_ascii_uppercase() == *b)
-    })
 }
 
 /// Returns true for commands that may intentionally park or run for long spans
