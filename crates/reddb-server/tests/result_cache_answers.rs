@@ -121,6 +121,10 @@ fn a_cached_answer_never_misses_a_write() {
         ("SEARCH CONTEXT 'alpha'", ROW),
         ("SEARCH MULTIMODAL 'alpha'", ROW),
         ("SEARCH INDEX note VALUE 'alpha two'", ROW),
+        (
+            "SELECT id, KV('sess', 'a') AS x FROM t",
+            "KV PUT sess.a = 'two'",
+        ),
         ("HLL COUNT visitors", "HLL ADD visitors 'b' 'c'"),
     ];
     let mut old = Vec::new();
@@ -189,6 +193,21 @@ fn an_answer_read_inside_a_transaction_is_not_cached() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_clock_does_not_stand_still() {
+    let runtime = runtime();
+    for read in [
+        "SELECT NOW() AS n",
+        "SELECT NOW () AS n",
+        "SELECT CURRENT_TIME AS n",
+        "SELECT id, CURRENT_TIMESTAMP AS n FROM t",
+    ] {
+        let first = answer(&runtime, read);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_ne!(answer(&runtime, read), first, "{read}");
     }
 }
 
