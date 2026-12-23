@@ -538,6 +538,37 @@ fn a_joined_view_or_cte_runs_its_own_subqueries() {
     }
 }
 
+/// The scan of a nested SELECT has no EXISTS and would keep no row. NOT IN then
+/// accepted every row of a JOIN (B-425).
+#[test]
+fn exists_in_a_nested_select_is_an_error() {
+    let runtime = runtime();
+    let nested = "SELECT pid FROM pick WHERE EXISTS (SELECT 1 FROM dep)";
+    let own_row = "SELECT pid FROM pick WHERE EXISTS (SELECT 1 FROM ev WHERE ev.eid = pick.pid)";
+    rows(&runtime, &format!("CREATE VIEW v_exists AS {own_row}"));
+    let joined = format!("SELECT e.id FROM {JOINED} WHERE e.id NOT IN");
+    for sql in [
+        format!("DELETE FROM emp WHERE id IN ({joined} ({nested}))"),
+        format!("DELETE FROM emp WHERE id IN ({joined} (SELECT pid FROM v_exists))"),
+        format!("DELETE FROM emp WHERE id NOT IN ({nested})"),
+        format!("INSERT INTO nothing (pid) {joined} ({nested})"),
+        format!("SELECT pid FROM ({own_row}) q"),
+        format!("WITH q AS ({own_row}) SELECT pid FROM q"),
+        "SELECT e.id FROM emp e JOIN v_exists y ON e.id = y.pid".to_string(),
+        "SELECT e.id FROM v_exists y JOIN emp e ON y.pid = e.id".to_string(),
+    ] {
+        let error = answer(&runtime, &sql, &[]).expect_err(&sql);
+        assert!(error.contains("EXISTS in the WHERE"), "{sql}: {error}");
+    }
+    assert_eq!(rows(&runtime, "SELECT id FROM emp").len(), 4);
+    assert!(rows(&runtime, "SELECT pid FROM nothing").is_empty());
+    // Outside a nested SELECT it works.
+    let view = rows(&runtime, "SELECT * FROM v_exists");
+    assert_eq!(sorted(view), ["1", "3"]);
+    let outer = "SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM ev WHERE ev.eid = emp.id)";
+    assert_eq!(sorted(rows(&runtime, outer)), ["1", "2", "3"]);
+}
+
 #[test]
 fn an_update_does_not_store_a_value_without_its_subquery() {
     let runtime = runtime();
