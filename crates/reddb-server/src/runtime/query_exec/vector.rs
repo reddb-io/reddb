@@ -1741,8 +1741,11 @@ mod b234_vector_cache_snapshot_tests {
         let QueryExpr::Vector(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
             panic!("expected a vector query");
         };
+        let reddb_rql::ast::VectorSource::Literal(vector) = &query.query_vector else {
+            panic!("expected a literal vector");
+        };
         let mut stats = VectorQueryStats::default();
-        let hits = runtime_vector_matches(rt, &query, &[1.0, 0.0, 0.0, 0.0], &mut stats)
+        let hits = runtime_vector_matches(rt, &query, vector, &mut stats)
             .expect("search")
             .into_iter()
             .map(|hit| {
@@ -1762,10 +1765,7 @@ mod b234_vector_cache_snapshot_tests {
     fn database(paged: bool) -> (tempfile::TempDir, RedDBRuntime) {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut rt = if paged {
-            let options = RedDBOptions::persistent(dir.path().join("vectors.rdb"))
-                .with_memory_budget(64 * 1024 * 1024)
-                .with_bounded_disk_residency(true)
-                .with_auto_checkpoint(0);
+            let options = options(&dir);
             {
                 let first = RedDBRuntime::with_options(options.clone()).expect("runtime");
                 seed(&first);
@@ -1975,21 +1975,29 @@ mod b234_vector_cache_snapshot_tests {
     }
 
     fn move_row(rt: &RedDBRuntime, content: &str, vector: &str) {
+        assert!(try_move_row(rt, content, vector), "move {content}");
+    }
+
+    /// Whether the row was there and could be changed.
+    fn try_move_row(rt: &RedDBRuntime, content: &str, vector: &str) -> bool {
         let manager = rt.db().store().get_collection("v").expect("collection");
         let mut id = None;
         manager
             .try_for_each_entity(usize::MAX, |entity| {
                 if let EntityData::Vector(data) = &entity.data {
-                    if data.content.as_deref() == Some(content) {
+                    if entity.xmax == 0 && data.content.as_deref() == Some(content) {
                         id = Some(entity.id);
                     }
                 }
                 true
             })
             .expect("find the row");
+        let Some(id) = id else {
+            return false;
+        };
         rt.patch_entity(PatchEntityInput {
             collection: "v".to_string(),
-            id: id.expect("the row"),
+            id,
             payload: crate::json::Value::Null,
             operations: vec![PatchEntityOperation {
                 op: PatchEntityOperationType::Set,
@@ -1997,7 +2005,7 @@ mod b234_vector_cache_snapshot_tests {
                 value: Some(crate::json::from_str(vector).expect("vector")),
             }],
         })
-        .expect("patch");
+        .is_ok()
     }
 
     #[test]
@@ -2124,5 +2132,160 @@ mod b234_vector_cache_snapshot_tests {
             check(&rt, "insert");
         }
         assert_eq!(copied(), ROWS as u64 + 65);
+    }
+
+    fn options(dir: &tempfile::TempDir) -> RedDBOptions {
+        RedDBOptions::persistent(dir.path().join("vectors.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0)
+    }
+
+    /// Deterministic, so that a failing case fails again.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % limit
+        }
+
+        /// One of 64 directions, so that many rows are equally near.
+        fn vector(&mut self) -> String {
+            let angle = self.below(64) as f32 * std::f32::consts::TAU / 64.0;
+            format!("[{:.5}, {:.5}, 0.0, 0.0]", angle.cos(), angle.sin())
+        }
+    }
+
+    /// B-288: whatever is written between two searches, both modes find what a
+    /// full scan finds. So does a statement that started before the writes.
+    #[test]
+    fn b288_random_writes_match_a_full_scan() {
+        let _lock = vector_sq8_override_lock();
+        for case in 0..16u64 {
+            let (paged, policy) = (case % 2 == 0, case % 4 >= 2);
+            let mut random = Random(case * 7919 + 1);
+            let (dir, mut rt) = database(paged);
+            if policy {
+                for statement in [
+                    "CREATE POLICY own ON VECTORS OF v FOR SELECT USING (metadata.bucket = 1)",
+                    "ALTER TABLE v ENABLE ROW LEVEL SECURITY",
+                ] {
+                    rt.execute_query(statement).expect(statement);
+                }
+            }
+            let mut early: Vec<StatementExecutionFrame> = Vec::new();
+            let mut open = false;
+            let mut rows = ROWS as u64;
+            let (mut with_copy, mut found, mut refused) = (0, 0, 0);
+            let mut done: std::collections::BTreeMap<&str, usize> = Default::default();
+            for step in 0..120 {
+                let writer = Connection::enter(WRITER);
+                let ok = |statement: String| rt.execute_query(&statement).is_ok();
+                let (row, vector) = (random.below(rows), random.vector());
+                let insert = |rows: &mut u64, random: &mut Random| {
+                    *rows += 1;
+                    let (vector, bucket) = (random.vector(), random.below(3));
+                    ok(format!(
+                        "INSERT INTO v VECTOR (dense, content) VALUES ({vector}, 'c{}') \
+                         WITH METADATA (bucket={bucket})",
+                        *rows - 1
+                    ))
+                };
+                let delete = || ok(format!("DELETE FROM v WHERE content = 'c{row}'"));
+                let action = match random.below(if open { 20 } else { 26 }) {
+                    0..=5 => ("insert", insert(&mut rows, &mut random)),
+                    6..=8 => ("move", try_move_row(&rt, &format!("c{row}"), &vector)),
+                    9..=10 => ("delete", delete()),
+                    11 => (
+                        "move and delete",
+                        try_move_row(&rt, &format!("c{row}"), &vector) && delete(),
+                    ),
+                    12 => (
+                        "delete and insert",
+                        delete() && insert(&mut rows, &mut random),
+                    ),
+                    13 => (
+                        "many inserts",
+                        (0..70).all(|_| insert(&mut rows, &mut random)),
+                    ),
+                    14..=19 if open => {
+                        open = false;
+                        if random.below(2) == 0 {
+                            ("commit", ok("COMMIT".to_string()))
+                        } else {
+                            ("rollback", ok("ROLLBACK".to_string()))
+                        }
+                    }
+                    14..=19 => {
+                        open = true;
+                        ("begin", ok("BEGIN".to_string()))
+                    }
+                    20..=22 => ("checkpoint", rt.checkpoint().is_ok()),
+                    23..=24 if paged => {
+                        early.clear();
+                        drop(rt);
+                        rt = RedDBRuntime::with_options(options(&dir)).expect("reopen");
+                        rt.stop_background_tasks_for_test();
+                        ("reopen", true)
+                    }
+                    25 if !policy => {
+                        early.clear();
+                        rt.execute_query("DROP VECTOR v").expect("drop");
+                        seed(&rt);
+                        rows = ROWS as u64;
+                        ("drop and create", true)
+                    }
+                    _ => ("nothing", true),
+                };
+                *done.entry(action.0).or_default() += usize::from(action.1);
+                drop(writer);
+
+                let query = random.vector();
+                let filter = ["", "", "WHERE bucket = 2"][random.below(3) as usize];
+                let mut compare = |frame: &StatementExecutionFrame, who: &str| {
+                    let sql = |mode: &str| {
+                        format!("VECTOR SEARCH v SIMILAR TO {query} {filter} MODE {mode} LIMIT 5")
+                    };
+                    let (expected, full) = search(&rt, frame, &sql("EXACT"), false);
+                    for mode in ["EXACT", "EXACT", "APPROXIMATE"] {
+                        let (hits, stats) = search(&rt, frame, &sql(mode), true);
+                        assert_eq!(
+                            hits, expected,
+                            "case {case}, step {step} ({action:?}), {who}, {mode} {filter}"
+                        );
+                        with_copy +=
+                            usize::from(stats.candidates_examined < full.candidates_examined / 2);
+                    }
+                    found += expected.len();
+                    refused += full.rls_rejected;
+                };
+                {
+                    let _writer = Connection::enter(WRITER);
+                    compare(&frame(&rt), "the writer");
+                }
+                let _reader = Connection::enter(READER);
+                compare(&frame(&rt), "a new reader");
+                for frame in &early {
+                    compare(frame, "an earlier reader");
+                }
+                if random.below(4) == 0 {
+                    early.push(frame(&rt));
+                    if early.len() > 3 {
+                        early.remove(0);
+                    }
+                }
+            }
+            // Otherwise this test shows nothing.
+            assert!(found > 500, "case {case}: found {found}");
+            assert!(with_copy > 50, "case {case}: {with_copy} used the copy");
+            assert_eq!(refused > 0, policy, "case {case}: refused {refused}");
+            for action in ["insert", "move", "delete", "commit", "rollback"] {
+                assert!(done.get(action) > Some(&1), "case {case}: {done:?}");
+            }
+        }
     }
 }
