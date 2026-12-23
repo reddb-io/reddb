@@ -426,6 +426,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   can return wrong rows or leave that column out** (measured in v1.62.23, not fixed in
   v1.62.24). There is no error. Join the tables directly instead. We didn't test this
   with materialized views.
+- **A `JOIN` with a view that uses `GROUP BY` can show the same group several times**
+  (measured in v1.62.23, not fixed in v1.62.24). There is no error. The same happens
+  with a `WITH` query that uses `GROUP BY`. The view on its own gives the right rows,
+  so run it separately and combine the rows in your program.
 - **A filter on a view can be ignored** (measured in v1.62.6 to v1.62.23). A query
   on a view can return rows that its `WHERE` should leave out, without an error:
   always when the value is a parameter (`SELECT * FROM v WHERE z = $1`), and when
