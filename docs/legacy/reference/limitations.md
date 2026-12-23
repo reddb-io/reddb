@@ -1262,6 +1262,27 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `INSERT INTO c DOCUMENT ... ON CONFLICT`, some statements fail with
   `serialization conflict` and change nothing. Run a failed statement again.
   With 8 clients writing to one key, about 28% of the statements failed this way.
+- **Trees stop working after a restart** (not new: measured in v1.62.23 and v1.62.24; a fix
+  is planned). With the default or the `embedded` storage preset, the tree calls of a graph
+  (`TREE VALIDATE`, inserting, moving or deleting tree nodes) fail after the server was
+  restarted. The message says that the root node is missing. No nodes or edges are lost, and
+  normal reads of the graph return them. The `serverless` preset isn't affected.
+
+  **After each start, change every node and every edge of the graph once, before you use the
+  tree:**
+
+  ```sql
+  UPDATE forest NODES SET touched = 1;
+  UPDATE forest EDGES SET touched = 1;
+  ```
+
+  Replace `forest` with the name of your graph. `touched` is a new property; any name that
+  you don't use is fine. Run both statements without a `WHERE`. Then check the result with
+  `TREE VALIDATE forest.org`, where `org` is the name of your tree. The property stays in
+  every node and edge. Setting it again after the next start changes nothing else.
+
+  **Don't run `DROP TREE` after a restart before you have run the two `UPDATE` statements.**
+  It reports success, but leaves the nodes in the graph.
 - **Up to v1.62.23, a condition on a column that was added to a graph can read it
   as `NULL`.** After `ALTER TABLE g ADD COLUMN town TEXT`, `WHERE town = 'Rio'`
   finds nothing in `SELECT`, `UPDATE` and `DELETE`.
