@@ -213,8 +213,12 @@ and its event together at the store WAL boundary. See
 [ADR 0015](../../../.red/adr/0015-events-dual-write-window.md) for the historical
 dual-write window that this same-batch path closed.
 
-If the target queue is full or the outbox exceeds configured pressure limits,
-RedDB routes the payload to `<queue>_outbox_dlq`, emits an operator event, and
+A target queue without a `MAX_SIZE` and without a reader grows without a limit
+and can fill the disk. That includes the queue RedDB creates for you. Read the
+events, or create the queue with a `MAX_SIZE` before you subscribe.
+
+If the target queue has a `MAX_SIZE` and is full, RedDB routes the payload to
+`<queue>_outbox_dlq`, emits an operator event, and
 updates Prometheus counters:
 
 ```text

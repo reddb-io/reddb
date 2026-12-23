@@ -388,15 +388,6 @@ pub static EVENTS_DLQ_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Total events successfully enqueued to their target queue.
 pub static EVENTS_ENQUEUED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Warn when total estimated outbox payload bytes exceed this value (1 GiB).
-const OUTBOX_WARN_BYTES: u64 = 1 << 30;
-
-/// Route all new events to DLQ when estimated outbox exceeds this value (10 GiB).
-const OUTBOX_MAX_BYTES: u64 = 10 * (1 << 30);
-
-/// Running estimate of bytes pending in event queues (approximate; not decremented on consume).
-static OUTBOX_APPROX_BYTES: AtomicU64 = AtomicU64::new(0);
-
 pub(super) const QUEUE_META_COLLECTION: &str = "red.queue.meta";
 pub(super) const KIND_QUEUE_PUSH_DEDUP: &str = "queue_push_dedup";
 pub(super) const QUEUE_POSITION_CENTER: u64 = u64::MAX / 2;
@@ -1069,32 +1060,6 @@ impl RedDBRuntime {
             crate::runtime::impl_ddl::ensure_event_target_queue_pub(self, queue)?;
         }
 
-        // Estimate payload bytes for outbox watermark checks.
-        let payload_bytes = estimate_payload_bytes(&payload);
-        let outbox_bytes = OUTBOX_APPROX_BYTES.fetch_add(payload_bytes, Ordering::Relaxed);
-
-        // Hard limit: route directly to DLQ without even trying.
-        if outbox_bytes > OUTBOX_MAX_BYTES {
-            OUTBOX_APPROX_BYTES.fetch_sub(payload_bytes, Ordering::Relaxed);
-            EVENTS_DRAIN_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return self.route_event_to_outbox_dlq(queue, payload, "outbox_max_bytes_exceeded");
-        }
-
-        // Soft limit: warn once per crossing.
-        if outbox_bytes > OUTBOX_WARN_BYTES && outbox_bytes - payload_bytes <= OUTBOX_WARN_BYTES {
-            tracing::warn!(
-                outbox_bytes,
-                warn_threshold = OUTBOX_WARN_BYTES,
-                "event outbox approaching capacity warning threshold"
-            );
-            crate::telemetry::operator_event::OperatorEvent::OutboxDlqActivated {
-                queue: queue.to_string(),
-                dlq: format!("{queue}_outbox_dlq"),
-                reason: "outbox_warn_bytes_exceeded".to_string(),
-            }
-            .emit_global();
-        }
-
         let config = load_queue_config(store.as_ref(), queue);
 
         // If the target queue has a max_size and is full, route to DLQ.
@@ -1103,7 +1068,6 @@ impl RedDBRuntime {
                 .unwrap_or_default()
                 .len();
             if current_len >= max_size {
-                OUTBOX_APPROX_BYTES.fetch_sub(payload_bytes, Ordering::Relaxed);
                 EVENTS_DRAIN_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
                 return self.route_event_to_outbox_dlq(queue, payload, "queue_full");
             }
@@ -5633,20 +5597,33 @@ pub(super) fn read_message_available_at_ns(
     }
 }
 
-/// Rough payload byte estimate for outbox watermark tracking.
-fn estimate_payload_bytes(payload: &Value) -> u64 {
-    match payload {
-        Value::Json(v) => v.len() as u64,
-        Value::Text(s) => s.len() as u64,
-        _ => 64,
-    }
-}
-
 #[cfg(test)]
 mod presence_integration_tests {
     use super::*;
     use crate::storage::queue::presence::{PresenceState, DEFAULT_PRESENCE_TTL_MS};
     use crate::{RedDBOptions, RedDBRuntime};
+
+    /// The consumer keeps up, so no event may leave for the dead-letter queue,
+    /// however many the server has sent since its start (B-575).
+    #[test]
+    fn consumed_events_do_not_count_against_later_ones() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE QUEUE t_events").unwrap();
+        rt.execute_query("CREATE TABLE t (id INT, v TEXT) WITH EVENTS TO t_events")
+            .unwrap();
+        for id in 0..8 {
+            let v = "x".repeat(1024);
+            rt.execute_query(&format!("INSERT INTO t (id, v) VALUES ({id}, '{v}')"))
+                .unwrap();
+            let popped = rt.execute_query("QUEUE POP t_events").unwrap();
+            assert_eq!(popped.result.records.len(), 1, "event {id} is missing");
+        }
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("t_events_outbox_dlq")
+            .is_none());
+    }
 
     /// Issue #742 acceptance: `QUEUE READ` must register and refresh
     /// consumer presence. The snapshot exposes the same `(queue, group,
