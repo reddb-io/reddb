@@ -74,7 +74,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   It was the same in v1.52.0, v1.62.6 and v1.62.23. `INSERT ... SELECT` with this query
   writes all users. Running the query as a `SELECT` first shows the same wrong rows. A
   `JOIN` without `LEFT` often finds nothing, and a column that the view renames or
-  computes can be missing.
+  computes can be missing. From v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with a
+  view in a subquery of its `WHERE` is an error and changes no row.
 
   Use the table itself. This was right in all three versions:
 
@@ -119,18 +120,56 @@ when `id` has a `BTREE` or `UNIQUE` index.
   In a subquery, `DELETE FROM c WHERE phone NOT IN (SELECT '+5511999990000' FROM t)`
   also removes the rows with that phone number. `NOT IN ('+5511999990000')` is right.
 
+  **From v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
+  is an error:** see the next entry.
+
+  On one table, `GROUP BY` and functions in `HAVING` and `ORDER BY` use the changed
+  value too: `GROUP BY n / 2.0` puts 2 and 3 in one group, and
+  `HAVING AVG(n / 2.0) > 1.2` leaves out a group with 3.
+
   **Text:** `CAST('007' AS TEXT)` doesn't help. Add a space at the end and remove it with
   `TRIM`: `TRIM('+5511999990000 ')`, or `TRIM(' ')` for empty text. `INSERT ... VALUES` and
   `UPDATE c SET code = '007' WHERE id = 1` store the text right without this.
 
-  **Numbers:** write `CAST(n AS FLOAT) / 2` or `n * 0.5`. Inside `SUM` and `AVG`, both
-  give `NULL` up to v1.62.23 and are right from v1.62.24. In both versions, a `JOIN` of
-  the table with itself on a unique `id` gives the right sum and average:
-  `SELECT SUM(a.n / 2.0) FROM t a JOIN t b ON a.id = b.id`.
+  **Numbers:** write `n / CAST(2 AS FLOAT)`, `CAST(n AS FLOAT) / 2` or `n * 0.5`.
+  Inside `SUM` and `AVG`, they give `NULL` up to v1.62.23 and are right from v1.62.24.
+  In both versions, a `JOIN` of the table with itself on a unique `id` gives the right
+  sum and average: `SELECT SUM(a.n / 2.0) FROM t a JOIN t b ON a.id = b.id`.
 
   These are right: text from a column, text that can't be read as a number, a `FLOAT`
   column, a number like `2.5`, and `n / 2.0` in `WHERE` (but not in a subquery there),
   `ORDER BY` and `UPDATE ... SET`.
+- **From v1.62.24, `UPDATE` and `ON CONFLICT DO UPDATE` refuse some subqueries in
+  `WHERE`.** They would choose the wrong rows, so the statement fails before it changes
+  a row. Up to v1.62.23, `UPDATE` ignored what a subquery in `WHERE` returned, without
+  an error: with `NOT IN` it changed every row, and with `IN` or a comparison none.
+  Refused, at any depth of the subquery:
+
+  | In the subquery | Write instead |
+  |---|---|
+  | text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
+  | a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
+  | another subquery in the select list | run it first and use its value |
+  | a window function in `ORDER BY` | `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY n DESC) AS r FROM g) s ORDER BY r LIMIT 1` |
+  | a view, except a materialized one | read its tables directly |
+
+  The first three rows also apply to `GROUP BY` and to functions in `HAVING` and
+  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` still accept all of these, and
+  can use the wrong rows.
+- **Over HTTP, a parameter like `2.0` counts as an integer, so a division with it can
+  lose its fraction** (measured in v1.62.23, not fixed in v1.62.24). There is no error.
+  With `n` = 5 in an `INT` column and `"params": [2.0]`, `n / $1` is 2 instead of 2.5,
+  and `$1 / n` is 0 instead of 0.4. JavaScript sends `2.0` as `2`, so the same happens
+  there. A parameter like `2.5` is right.
+
+  `SELECT`, `WHERE` and `UPDATE ... SET` all use the wrong result. A `DELETE` with
+  `f IN (SELECT n / $1 FROM t)` deletes the rows with 2 and keeps those with 2.5. **From
+  v1.62.24, an `UPDATE` with this subquery changes the wrong rows in the same way.** Up
+  to v1.62.23 it changed none. It isn't refused like `n / 2.0`, because the server only
+  receives the integer.
+
+  Write `n / CAST($1 AS FLOAT)`. It was right in the `SELECT`, `WHERE`, `DELETE` and
+  `SET` in both versions, and in the `UPDATE` with the subquery from v1.62.24.
 - **Automatic failover can lose confirmed rows. Don't set `REDDB_SUPERVISOR_PEERS`
   for a primary with replicas** (measured in v1.62.23, with three servers and the
   default times). Two servers can accept writes as primary at the same time.
