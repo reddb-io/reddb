@@ -60,7 +60,7 @@ pub const MATRIX: &[ConfigDefault] = &[
     ConfigDefault {
         key: "ask.max_completion_tokens",
         tier: Tier::Optional,
-        default: || num(1024.0),
+        default: || num(2048.0),
     },
     ConfigDefault {
         key: "ask.max_sources_bytes",

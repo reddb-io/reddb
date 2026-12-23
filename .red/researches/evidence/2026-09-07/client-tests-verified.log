@@ -1,4 +1,4 @@
-   Compiling reddb-io-client v1.23.2 (/home/cyber/Work/reddb.io/reddb-competitive-fixes/crates/reddb-client)
+   Compiling reddb-io-client v1.23.2 (../reddb-competitive-fixes/crates/reddb-client)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 15.64s
      Running unittests src/lib.rs (/tmp/reddb-competitive-audit/cargo-target/debug/deps/reddb_client-db29e0b2539dcd83)
 

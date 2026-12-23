@@ -25,6 +25,19 @@ The implementation lives under `crates/reddb-server/src/cluster/`, especially:
   Cauchy Reed-Solomon `k+m` erasure coding and checksum/watermark-verified
   `ArchivedRangeReplica` disaster recovery.
 
+> [!WARNING]
+> A cluster with several writing servers has no login yet. Run it only in a private network.
+
+If you start a member with `--require-auth`, `--auth` or `--vault`, with `REDDB_REQUIRE_AUTH=true` or with
+a first user, it stops with one of these messages:
+
+```text
+refusing to run auth bootstrap on a cluster-shaped boot (no explicit auth bootstrap input) — no concrete authority owner is available
+REDDB_BOOTSTRAP_PRESET is not supported in cluster-shaped boots yet
+```
+
+A start without any of these options stops with the first message too. Add `--dev` or `--no-auth`.
+
 ## Current Status
 
 | Capability | Status |
@@ -236,6 +249,11 @@ The exact public DDL/config syntax for declaring that intent belongs to the
 runtime integration work. Until then, code and docs should describe the model as
 a catalog contract, not as a finished user-facing cluster DDL surface.
 
+**Create tables and queues while all servers of the cluster are up.** A server that misses
+a `CREATE TABLE` accepts rows without rules such as `DEFAULT` and `UNIQUE`. The
+[known issues](../reference/limitations.md#known-issues) say what to do when a server was
+down or a `CREATE` was refused.
+
 ## Routing
 
 Routing starts by resolving `(collection, key)` to exactly one half-open range in
@@ -372,6 +390,10 @@ export REDDB_SUPERVISOR_LEASE_WINDOW_MS=1100 REDDB_CLUSTER_FAILOVER_MS=2000
 export REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS=1600 REDDB_SUPERVISOR_ELECTION_JITTER_MS=300
 ```
 
+The separate stateless router doesn't work with `REDDB_CLUSTER_VOTERS` yet. Send
+requests directly to the members. See the
+[known issues](../reference/limitations.md#known-issues).
+
 Voters also store data. Use an odd number of at least three, on different
 hosts, sufficient for the initial RF. A worker contributes to range replication
 according to placement and never changes the voting majority. Disk IDs are
@@ -416,12 +438,14 @@ seconds. Managed shard probes expire after five seconds. These samples neither
 acknowledge WAL nor authorize writes. Continue checking the replication link
 and the target's own readiness before use.
 
-For manual promotion in a Primary/Replica deployment, leave
-`REDDB_SUPERVISOR_PEERS` unset on all members. Configuring that variable
-activates the existing HA supervisor, which can elect a new primary. A lost
-connection alone cannot establish that the former primary stopped accepting
-writes. Fence the former primary and verify the intended replica's committed
-position before issuing a manual promotion. Topology polling and changing a
+**Don't use automatic failover in a Primary/Replica deployment yet. Leave
+`REDDB_SUPERVISOR_PEERS` unset on all members.** With that variable, the servers
+can elect a new primary while the old one still accepts writes, and
+[confirmed rows are lost](../reference/limitations.md#known-issues).
+
+For a manual promotion, a lost connection alone cannot establish that the former
+primary stopped accepting writes. Fence the former primary and verify the intended
+replica's committed position before issuing a manual promotion. Topology polling and changing a
 client's entry point never issue a promotion.
 
 In red-ui, **Cluster → Live topology → Entry failover** accepts trusted external

@@ -2,6 +2,11 @@
 
 RedDB includes a first-class graph engine for nodes, edges, traversals, pathfinding, and analytics. The graph model is fully integrated with the query engine and shares the same storage layer as tables and vectors.
 
+> [!WARNING]
+> Don't create hundreds of graphs. With about 300 graphs that have edges, a server started with
+> `--role primary` can stop saving, and **after the next stop it doesn't start again**. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 ## SQL First
 
 Graph usage in RedDB is not an afterthought. The query engine has graph-native commands, so the shortest explanation is with query examples:
@@ -30,7 +35,7 @@ PATH FROM 'web-01' TO 'db-01' ALGORITHM bfs DIRECTION both
 ## RedDB IDs
 
 Every graph node and edge is an item with a unique RedDB ID exposed as `rid`.
-Graph edges use `from_rid` and `to_rid` for their endpoints.
+Queries show the two ends of an edge as `from_rid` and `to_rid`.
 
 > **First user-inserted item gets `rid = 1024`.** Ids `1..1023` in every new
 > database are reserved for internal collection-descriptor and config-default
@@ -99,8 +104,8 @@ curl -X POST http://127.0.0.1:5000/collections/social/edges \
   -H 'content-type: application/json' \
   -d '{
     "label": "REPORTS_TO",
-    "from_rid": 1024,
-    "to_rid": 1025,
+    "from": 1024,
+    "to": 1025,
     "weight": 1.0,
     "properties": {
       "since": "2023-06-01"
@@ -113,11 +118,15 @@ curl -X POST http://127.0.0.1:5000/collections/social/edges \
 | Field | Required | Description |
 |:------|:---------|:------------|
 | `label` | Yes | Relationship type (e.g. `REPORTS_TO`, `FOLLOWS`) |
-| `from_rid` | Yes | Source node RedDB ID |
-| `to_rid` | Yes | Target node RedDB ID |
+| `from` | Yes | RedDB ID of the source node |
+| `to` | Yes | RedDB ID of the target node |
 | `weight` | No | Numeric weight (default `1.0`) |
 | `properties` | No | Arbitrary key-value properties |
 | `metadata` | No | Operational metadata |
+
+The HTTP request calls these fields `from` and `to`. In SQL you can write `from_rid` and `to_rid`,
+and queries return these names. **Take the IDs from the answers of the node requests:** an edge to an
+ID that doesn't exist is stored without an error.
 
 ## Updating Nodes and Edges
 
@@ -197,8 +206,8 @@ curl -X POST http://127.0.0.1:5000/graph/shortest-path \
 Algorithms:
 - `bfs`: shortest path by hop count
 - `dijkstra`: weighted shortest path (non-negative weights)
-- `astar`: caminho mínimo guiado por heurística
-- `bellman_ford`: caminho mínimo com pesos negativos e detecção de ciclo negativo
+- `astar`: shortest path guided by a heuristic
+- `bellman_ford`: shortest path with negative weights, and detection of negative cycles
 
 SQL form:
 
@@ -216,7 +225,10 @@ PATH FROM 'alice' TO 'charlie' ALGORITHM bfs DIRECTION both
 
 ## Graph Analytics
 
-RedDB provides built-in graph analytics:
+RedDB provides built-in graph analytics.
+
+**Over HTTP, [declare the analysis](../api/http.md#graph-analytics) once before the first call.** Without it,
+the answer is `409`. The SQL commands don't need this.
 
 ### Centrality
 
@@ -272,10 +284,10 @@ curl -X POST http://127.0.0.1:5000/graph/analytics/cycles \
   -d '{"max_length": 10, "max_cycles": 50}'
 ```
 
-SQL form:
+In SQL, `MAX_LENGTH` bounds the length of each cycle. Use the HTTP request above to also limit how many cycles are returned.
 
 ```sql
-GRAPH CYCLES MAX_LENGTH 10 MAX_CYCLES 50
+GRAPH CYCLES MAX_LENGTH 10
 ```
 
 ### Additional Analytics
@@ -286,7 +298,7 @@ GRAPH CYCLES MAX_LENGTH 10 MAX_CYCLES 50
 | `POST /graph/analytics/hits` | HITS (hubs and authorities) |
 | `POST /graph/analytics/topological-sort` | Topological ordering |
 | `POST /graph/analytics/properties` | Connectivity, completeness, cyclicity, density |
-| `POST /graph/analytics/pagerank/personalized` | Personalized PageRank from a source node |
+| `POST /graph/analytics/pagerank/personalized` | Personalized PageRank from the nodes in `seeds` |
 
 ### Graph Properties
 
@@ -331,7 +343,7 @@ More examples:
 ```sql
 MATCH (a:person)-[r:COLLABORATES]->(b:person)
 WHERE a.department = 'engineering'
-RETURN a.name, b.name, r.weight
+RETURN a.name, b.name, r."weight"
 ```
 
 ```sql
@@ -354,7 +366,14 @@ FROM ANY WHERE kind = 'edge' AND collection = 'social' LIMIT 20
 Under ADR 0087, `CollectionModel::Graph` supports two typed profiles surfaced in `red.collections` (`model = 'graph'`):
 
 - **`standard`** (`CREATE GRAPH <name>`): general property graph with nodes, directed weighted edges, traversals, pathfinding, and graph analytics.
-- **`tree`** (`CREATE TREE <name>`): hierarchical tree profile over the same graph storage core.
+- **`tree`** (`CREATE TREE <name> IN <graph> ROOT LABEL <label> MAX_CHILDREN <n>`): hierarchical tree profile over the same graph storage core.
+
+> [!WARNING]
+> **Tree commands stop working after a restart** with the default or the `embedded` storage
+> preset. No data is lost. After each start, run two `UPDATE` statements before you use a
+> tree. See the [known issue](../reference/limitations.md#known-issues).
+>
+> **`ROLLBACK` does not undo tree commands.** Run them outside a transaction.
 
 Graph collections participate in Universal TTL (`WITH TTL` / `WITH EXPIRES AT`). When a `GraphNode` expires, the deadline sweeper automatically cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate. In cluster mode, sweeps run strictly on the Range Owner and replicate node + cascaded edge deletes to hot mirrors.
 

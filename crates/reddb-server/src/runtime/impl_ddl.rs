@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::catalog::CollectionModel;
+use crate::replication::cdc::ChangeOperation;
 use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditFieldEscaper, Outcome};
 use crate::runtime::ddl::polymorphic_resolver;
 use reddb_engine::catalog::ddl::declared_column_contract_from_ddl;
@@ -222,6 +223,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
+        self.refuse_name_of_a_view(&query.name)?;
 
         // Build and validate the contract before mutating storage so invalid
         // SQL types / duplicate columns do not leave partial side effects.
@@ -331,6 +333,7 @@ impl RedDBRuntime {
                     &crate::serde_json::Value::String(spec),
                 )?;
                 store.set_collection_async_window_ms(&query.name, Some(effective_ms));
+                self.definition_changed(&query.name);
             }
         }
         drop(publication);
@@ -421,6 +424,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
+        self.refuse_name_of_a_view(&query.name)?;
 
         if query.collection_model == CollectionModel::VAULT {
             self.reject_vault_transaction()?;
@@ -709,6 +713,9 @@ impl RedDBRuntime {
             if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
                 contract.declared_model = crate::catalog::CollectionModel::LEDGER;
                 contract.append_only = true;
+                // A replica that gets the CREATE again after a restart must see
+                // that it already has a later definition.
+                contract.version = contract.version.saturating_add(1);
                 self.inner
                     .db
                     .snapshot()
@@ -735,6 +742,7 @@ impl RedDBRuntime {
                 &query.allowed_signers,
                 &actor,
             )?;
+            self.definition_changed(&query.name);
         }
         Ok(result)
     }
@@ -768,9 +776,10 @@ impl RedDBRuntime {
                 schema: None,
             }),
         );
-        store
+        let genesis = store
             .insert_auto(name, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.publish_rows(ChangeOperation::Insert, name, &[genesis])?;
         // #524: prime the in-memory tip cache so the chain-tip endpoint and
         // subsequent INSERTs don't have to scan the collection to find genesis.
         if let Some(tip) = blockchain_kind::try_chain_tip_full(&store, name)? {
@@ -813,6 +822,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
+        self.refuse_name_of_a_view(&query.name)?;
 
         store
             .create_collection(&query.name)
@@ -905,6 +915,7 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.check_masked_source_stays(&query.name)?;
         // Canonical lock order across DDL and DML: topology_lock -> vault_publication_lock.
         let topology_lock = self.inner.index_store.collection_topology_lock(&query.name);
         let _topology_guard = topology_lock.write();
@@ -953,6 +964,7 @@ impl RedDBRuntime {
             &query.name,
             final_count,
         )?;
+        self.publish_collection_drop(&query.name)?;
 
         let orphaned_indices: Vec<String> = self
             .inner
@@ -1096,6 +1108,7 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.check_masked_source_stays(&query.name)?;
         if query.model.is_none() {
             if let Some(kind) = self.sketch_kind_for(&query.name) {
                 let cmd = match kind {
@@ -1257,8 +1270,24 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
+        self.check_masked_column_stays(query)?;
         let ddl_store = self.db().store();
         let _publication = ddl_store.vault_publication_lock.lock();
+        let altered = self.alter_table_locked(raw_query, query);
+        // Also after an error: an earlier operation may have changed a rule.
+        let published = if ddl_store.get_collection(&query.name).is_some() {
+            self.publish_definition(&query.name)
+        } else {
+            Ok(())
+        };
+        altered.and_then(|result| published.map(|()| result))
+    }
+
+    fn alter_table_locked(
+        &self,
+        raw_query: &str,
+        query: &AlterTableQuery,
+    ) -> RedDBResult<RuntimeQueryResult> {
         if self.participates_in_foreign_key(&query.name) {
             for op in &query.operations {
                 match op {
@@ -1864,11 +1893,13 @@ impl RedDBRuntime {
         contract.version = contract.version.saturating_add(1);
         contract.updated_at_unix_ms = current_unix_ms();
         if let Some(rows) = row_backfill.filter(|rows| !rows.replacements.is_empty()) {
+            let changed: Vec<_> = rows.replacements.iter().map(|(_, row, _)| row.id).collect();
             self.inner
                 .db
                 .snapshot()
                 .save_sql_alter_with_row_backfill(contract, rows)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            self.publish_rows(ChangeOperation::Update, &query.name, &changed)?;
         } else {
             self.inner
                 .db
@@ -2031,7 +2062,7 @@ impl RedDBRuntime {
         query: &CreateVcsRefQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let connection_id = crate::runtime::impl_core::current_connection_id();
+        let connection_id = crate::runtime::request_connection::lasting_connection_id();
         match query.kind {
             VcsRefKind::Branch => {
                 self.vcs_branch_create(crate::application::vcs::CreateBranchInput {
@@ -2447,7 +2478,9 @@ impl RedDBRuntime {
             );
         // Paged secondary providers (`Hash` / `BTree` when `resident_memory_bytes_max`
         // is set) are installed by `persist_runtime_index_descriptor` and read
-        // cold rows on demand without hydrating postings into RAM. Every other
+        // cold rows on demand without hydrating postings into RAM. They get no
+        // keys in memory here: a reader could use those before the provider
+        // takes over, and they would lack every cold row. Every other
         // index kind (`Bitmap`, `H3`, and resident `Hash`/`BTree` on unbounded
         // paged stores) stays strictly in-memory, so post-checkpoint `CREATE INDEX`
         // must walk both paged-disk base rows and the resident overlay.
@@ -2502,12 +2535,16 @@ impl RedDBRuntime {
             let col0 = query.columns[0].as_str();
             let col1 = query.columns.get(1).map(String::as_str);
             let mut total_count = 0usize;
+            let mut keyed_count = 0usize;
             let mut growth_bytes = 0u64;
             manager.for_each_entity(|e| {
                 total_count += 1;
                 let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
                 let v1 = col1.and_then(|c| resolve_entity_col(e, c, &uuid_columns, is_document));
                 let vals = [v0.as_deref(), v1.as_deref()];
+                if vals.into_iter().flatten().count() == query.columns.len() {
+                    keyed_count += 1;
+                }
                 growth_bytes = growth_bytes.saturating_add(
                     crate::runtime::memory_admission::estimate_index_entry_growth_values(
                         vals.into_iter().flatten(),
@@ -2520,27 +2557,32 @@ impl RedDBRuntime {
                 &format!("create index {}", query.name),
                 growth_bytes,
             )?;
-            let indexed_count = self
-                .inner
-                .index_store
-                .create_index_streaming(
-                    &query.name,
-                    &query.table,
-                    &query.columns,
-                    method_kind,
-                    total_count,
-                    |visit| {
-                        manager.for_each_entity(|e| {
-                            let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
-                            let v1 = col1
-                                .and_then(|c| resolve_entity_col(e, c, &uuid_columns, is_document));
-                            visit(e.id, v0.as_deref(), v1.as_deref());
-                            true
-                        });
-                    },
-                )
-                .map_err(RedDBError::Internal)?;
-            if let Some(analyzed) =
+            self.drop_replaced_index(query, method_kind)?;
+            let indexed_count = if uses_paged_provider {
+                keyed_count
+            } else {
+                self.inner
+                    .index_store
+                    .create_index_streaming(
+                        &query.name,
+                        &query.table,
+                        &query.columns,
+                        method_kind,
+                        total_count,
+                        |visit| {
+                            manager.for_each_entity(|e| {
+                                let v0 = resolve_entity_col(e, col0, &uuid_columns, is_document);
+                                let v1 = col1.and_then(|c| {
+                                    resolve_entity_col(e, c, &uuid_columns, is_document)
+                                });
+                                visit(e.id, v0.as_deref(), v1.as_deref());
+                                true
+                            });
+                        },
+                    )
+                    .map_err(RedDBError::Internal)?
+            };
+            if let Ok(Some(analyzed)) =
                 crate::storage::query::planner::stats_catalog::analyze_collection(
                     &store,
                     &query.table,
@@ -2644,28 +2686,75 @@ impl RedDBRuntime {
             ),
         )?;
 
+        super::index_store::check_path_columns(&query.columns).map_err(RedDBError::Internal)?;
+        self.drop_replaced_index(query, method_kind)?;
         // Build the index
-        let indexed_count = self
-            .inner
-            .index_store
-            .create_index(
-                &query.name,
-                &query.table,
-                &query.columns,
-                method_kind,
-                query.unique,
-                &entity_fields,
-            )
-            .map_err(RedDBError::Internal)?;
+        let indexed_count = if uses_paged_provider {
+            entity_fields
+                .iter()
+                .filter(|(_, fields)| fields.len() == query.columns.len())
+                .count()
+        } else {
+            self.inner
+                .index_store
+                .create_index(
+                    &query.name,
+                    &query.table,
+                    &query.columns,
+                    method_kind,
+                    query.unique,
+                    &entity_fields,
+                )
+                .map_err(RedDBError::Internal)?
+        };
         let total_count = entity_fields.len();
         drop(entity_fields);
 
-        if let Some(analyzed) =
+        if let Ok(Some(analyzed)) =
             crate::storage::query::planner::stats_catalog::analyze_collection(&store, &query.table)
         {
             crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);
         }
         self.finish_create_index(raw_query, query, method_kind, indexed_count, total_count)
+    }
+
+    /// Remove an index of the same name with another definition. The keys that
+    /// it leaves in memory would no longer be updated.
+    fn drop_replaced_index(
+        &self,
+        query: &CreateIndexQuery,
+        method: super::index_store::IndexMethodKind,
+    ) -> RedDBResult<()> {
+        let indexes = self.inner.index_store.list_indices(&query.table);
+        if indexes.iter().any(|index| {
+            index.name == query.name
+                && (index.columns != query.columns
+                    || index.method != method
+                    || index.unique != query.unique)
+        }) {
+            self.inner.index_store.drop_index(&query.name, &query.table);
+            self.persist_runtime_index_drop(&query.table, &query.name)?;
+        }
+        Ok(())
+    }
+
+    /// Publish an index only when every row can be found through it.
+    fn persist_and_register_index(
+        &self,
+        index: super::index_store::RegisteredIndex,
+    ) -> RedDBResult<()> {
+        let persisted = self.persist_runtime_index_descriptor(index.clone());
+        self.inner.index_store.register(index.clone());
+        if persisted.is_err() {
+            self.inner
+                .index_store
+                .drop_index(&index.name, &index.collection);
+            // Its description may be on disk already, and a restart would build it.
+            if let Err(error) = self.persist_runtime_index_drop(&index.collection, &index.name) {
+                tracing::warn!(index = %index.name, %error, "a failed index may return after a restart");
+            }
+        }
+        persisted
     }
 
     fn finish_create_index(
@@ -2688,13 +2777,7 @@ impl RedDBRuntime {
         self.inner
             .index_store
             .bind_uuid_columns(&query.table, &self.db());
-        self.inner.index_store.register(descriptor.clone());
-        if let Err(error) = self.persist_runtime_index_descriptor(descriptor) {
-            if method_kind == super::index_store::IndexMethodKind::Cron {
-                self.inner.index_store.drop_index(&query.name, &query.table);
-            }
-            return Err(error);
-        }
+        self.persist_and_register_index(descriptor)?;
         // Issue #120 — surface the index name + indexed columns in
         // the schema-vocabulary so AskPipeline (#121) can resolve
         // "the email index" back to its collection.
@@ -2819,7 +2902,7 @@ impl RedDBRuntime {
                     true
                 })
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        } else {
+        } else if !uses_paged_provider {
             manager.for_each_entity(|e| {
                 entity_fields.push((e.id, project_replicated_fields(e)));
                 true
@@ -2828,17 +2911,19 @@ impl RedDBRuntime {
         self.inner
             .index_store
             .bind_uuid_columns(&spec.table, &self.db());
-        self.inner
-            .index_store
-            .create_index(
-                &spec.name,
-                &spec.table,
-                &spec.columns,
-                method_kind,
-                spec.unique,
-                &entity_fields,
-            )
-            .map_err(RedDBError::Query)?;
+        if !uses_paged_provider {
+            self.inner
+                .index_store
+                .create_index(
+                    &spec.name,
+                    &spec.table,
+                    &spec.columns,
+                    method_kind,
+                    spec.unique,
+                    &entity_fields,
+                )
+                .map_err(RedDBError::Query)?;
+        }
         let descriptor = super::index_store::RegisteredIndex {
             name: spec.name.clone(),
             collection: spec.table.clone(),
@@ -2846,8 +2931,7 @@ impl RedDBRuntime {
             method: method_kind,
             unique: spec.unique,
         };
-        self.inner.index_store.register(descriptor.clone());
-        self.persist_runtime_index_descriptor(descriptor)?;
+        self.persist_and_register_index(descriptor)?;
         self.invalidate_plan_cache();
         self.invalidate_result_cache_process_only();
         Ok(())
@@ -2947,6 +3031,7 @@ impl RedDBRuntime {
         if is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.check_masked_source_stays(name)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
@@ -3027,12 +3112,14 @@ impl RedDBRuntime {
         }
 
         if actual == CollectionModel::Queue {
-            return self.execute_queue_command(
-                raw_query,
-                &QueueCommand::Purge {
-                    queue: query.name.clone(),
-                },
-            );
+            let purge = QueueCommand::Purge {
+                queue: query.name.clone(),
+            };
+            // As for a table, TRUNCATE has a permission of its own and removes
+            // every message, whatever the row policies say.
+            return super::queue_policies::as_server(|| {
+                self.execute_queue_command(raw_query, &purge)
+            });
         }
 
         // Count before wiping so we can emit the aggregated truncate event.
@@ -3056,7 +3143,7 @@ impl RedDBRuntime {
         ))
     }
 
-    fn truncate_collection_entities(&self, name: &str) -> RedDBResult<u64> {
+    pub(super) fn truncate_collection_entities(&self, name: &str) -> RedDBResult<u64> {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
@@ -3066,23 +3153,32 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(name) else {
             return Ok(0);
         };
-        let entities = manager.query_all(|_| true);
-        if entities.is_empty() {
-            return Ok(0);
-        }
-
-        for entity in &entities {
+        let mut ids = Vec::new();
+        let mut remove_from_indexes = |entity: &crate::storage::UnifiedEntity| {
             let fields = entity_index_fields(&entity.data);
             self.inner
                 .index_store
                 .index_entity_delete(name, entity.id, &fields)
                 .map_err(RedDBError::Internal)?;
+            ids.push(entity.id);
+            Ok::<_, RedDBError>(())
+        };
+        // A checkpoint moves rows to disk, where `query_all` doesn't look.
+        // Read those one at a time: the collection may not fit in memory.
+        if let Some(rows) = manager.try_paged_physical_cursor()? {
+            for row in rows {
+                remove_from_indexes(&row?.0)?;
+            }
+        } else {
+            for entity in manager.query_all(|_| true) {
+                remove_from_indexes(&entity)?;
+            }
+        }
+        if ids.is_empty() {
+            return Ok(0);
         }
 
-        let ids = entities.iter().map(|entity| entity.id).collect::<Vec<_>>();
-        let deleted_ids = store
-            .delete_batch(name, &ids)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let deleted_ids = self.delete_all_rows(name, &ids)?;
         for id in &deleted_ids {
             store.context_index().remove_entity(*id);
         }
@@ -3111,6 +3207,7 @@ impl RedDBRuntime {
             name,
             final_count,
         )?;
+        self.publish_collection_drop(name)?;
 
         let topology_lock = self.inner.index_store.collection_topology_lock(name);
         let _topology_guard = topology_lock.write();
@@ -4195,6 +4292,215 @@ mod tests {
             .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'again')")
             .expect_err("a duplicate of a row on disk");
         assert!(error.to_string().contains("idx_clean_id"), "{error}");
+    }
+
+    struct TruncateCase {
+        name: &'static str,
+        fill: &'static [&'static str],
+        /// Inserted after the checkpoint, so it is the only row in memory.
+        in_memory: &'static str,
+        truncate: &'static str,
+        /// Inserted after `TRUNCATE`, with a key that was used before.
+        again: &'static str,
+        /// Each finds at least one row before `TRUNCATE`, none after it and
+        /// one after `again`.
+        reads: &'static [(&'static str, &'static str)],
+    }
+
+    const TRUNCATE_CASES: &[TruncateCase] = &[
+        TruncateCase {
+            name: "notes",
+            fill: &[
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, score INTEGER)",
+                "CREATE INDEX notes_body ON notes (body) USING HASH",
+                "CREATE INDEX notes_score ON notes (score) USING BTREE",
+                "INSERT INTO notes (id, body, score) VALUES (1, 'alpha', 10), (2, 'beta', 20)",
+                "UPDATE notes SET score = 25 WHERE id = 2",
+            ],
+            in_memory: "INSERT INTO notes (id, body, score) VALUES (3, 'gamma', 30)",
+            truncate: "TRUNCATE TABLE notes",
+            again: "INSERT INTO notes (id, body, score) VALUES (1, 'alpha', 11)",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM notes", "total"),
+                ("SELECT id FROM notes WHERE id = 1", "id"),
+                ("SELECT id FROM notes WHERE body = 'alpha'", "id"),
+                ("SELECT id FROM notes WHERE score > 5", "id"),
+            ],
+        },
+        TruncateCase {
+            name: "logs",
+            fill: &[
+                "CREATE DOCUMENT logs",
+                "CREATE INDEX logs_level ON logs (level) USING HASH",
+                r#"INSERT INTO logs DOCUMENT VALUES ({"level":"info","n":1})"#,
+                r#"INSERT INTO logs DOCUMENT VALUES ({"level":"warn","n":2})"#,
+            ],
+            in_memory: r#"INSERT INTO logs DOCUMENT VALUES ({"level":"info","n":3})"#,
+            truncate: "TRUNCATE DOCUMENT logs",
+            again: r#"INSERT INTO logs DOCUMENT VALUES ({"level":"info","n":4})"#,
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM logs", "total"),
+                ("SELECT n FROM logs WHERE level = 'info'", "n"),
+            ],
+        },
+        TruncateCase {
+            name: "settings",
+            fill: &[
+                "CREATE KV settings",
+                "KV PUT settings.color = 'red'",
+                "KV PUT settings.size = 'big'",
+            ],
+            in_memory: "KV PUT settings.shape = 'round'",
+            truncate: "TRUNCATE KV settings",
+            again: "KV PUT settings.color = 'blue'",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM settings", "total"),
+                ("KV GET settings.color", "value"),
+            ],
+        },
+        TruncateCase {
+            name: "people",
+            fill: &[
+                "CREATE GRAPH people",
+                "INSERT INTO people NODE (label, name) VALUES ('person', 'ana')",
+                "INSERT INTO people NODE (label, name) VALUES ('person', 'bia')",
+            ],
+            in_memory: "INSERT INTO people NODE (label, name) VALUES ('person', 'caio')",
+            truncate: "TRUNCATE GRAPH people",
+            again: "INSERT INTO people NODE (label, name) VALUES ('person', 'ana')",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM people", "total"),
+                ("SELECT name FROM people WHERE name = 'ana'", "name"),
+            ],
+        },
+        TruncateCase {
+            name: "faces",
+            fill: &[
+                "CREATE VECTOR faces DIM 3 METRIC cosine",
+                "INSERT INTO faces VECTOR (embedding, content) VALUES ([1.0, 0.0, 0.0], 'one')",
+                "INSERT INTO faces VECTOR (embedding, content) VALUES ([0.0, 1.0, 0.0], 'two')",
+            ],
+            in_memory:
+                "INSERT INTO faces VECTOR (embedding, content) VALUES ([0.0, 0.0, 1.0], 'three')",
+            truncate: "TRUNCATE VECTOR faces",
+            again: "INSERT INTO faces VECTOR (embedding, content) VALUES ([1.0, 0.0, 0.0], 'four')",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM faces", "total"),
+                (
+                    "VECTOR SEARCH faces SIMILAR TO [1.0, 0.0, 0.0] LIMIT 5",
+                    "content",
+                ),
+                (
+                    "VECTOR SEARCH faces SIMILAR TO [1.0, 0.0, 0.0] MODE EXACT LIMIT 5",
+                    "content",
+                ),
+            ],
+        },
+        TruncateCase {
+            name: "cpu",
+            fill: &[
+                "CREATE TIMESERIES cpu RETENTION 9000 d",
+                "INSERT INTO cpu (timestamp, metric, value) \
+                 VALUES (1790000000000000000, 'load', 1), (1790000001000000000, 'load', 2)",
+            ],
+            in_memory: "INSERT INTO cpu (timestamp, metric, value) \
+                        VALUES (1790000002000000000, 'load', 3)",
+            truncate: "TRUNCATE TIMESERIES cpu",
+            again: "INSERT INTO cpu (timestamp, metric, value) \
+                    VALUES (1790000000000000000, 'load', 4)",
+            reads: &[
+                ("SELECT COUNT(*) AS total FROM cpu", "total"),
+                ("SELECT value FROM cpu WHERE metric = 'load'", "value"),
+            ],
+        },
+    ];
+
+    /// Rows with a value in `column`, or the number that a `COUNT` gave.
+    fn rows_found(runtime: &RedDBRuntime, sql: &str, column: &str) -> i64 {
+        let found = runtime
+            .execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let mut values = found
+            .result
+            .records
+            .iter()
+            .filter_map(|record| record.get(column))
+            .filter(|value| !matches!(value, Value::Null));
+        if column == "total" {
+            return values.next().and_then(Value::as_integer).expect("a count");
+        }
+        i64::try_from(values.count()).expect("few rows")
+    }
+
+    /// `TRUNCATE` looked for rows in memory only. It kept the ones that a
+    /// checkpoint had moved to disk and still reported success.
+    #[test]
+    fn b320_truncate_removes_rows_on_disk_and_in_memory() {
+        for case in TRUNCATE_CASES {
+            for restart_first in [false, true] {
+                let directory = tempfile::tempdir().expect("fixture");
+                let open = || {
+                    RedDBRuntime::with_options(
+                        RedDBOptions::persistent(directory.path().join("truncate.rdb"))
+                            .with_memory_budget(64 * 1024 * 1024)
+                            .with_bounded_disk_residency(true),
+                    )
+                    .expect("runtime")
+                };
+                let run = |runtime: &RedDBRuntime, sql: &str| {
+                    runtime
+                        .execute_query(sql)
+                        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                };
+                let all_find = |runtime: &RedDBRuntime, expected: i64, when: &str| {
+                    for (sql, column) in case.reads {
+                        assert_eq!(
+                            rows_found(runtime, sql, column),
+                            expected,
+                            "{when}, restart first: {restart_first}: {sql}"
+                        );
+                    }
+                };
+
+                let mut runtime = open();
+                for sql in case.fill {
+                    run(&runtime, sql);
+                }
+                runtime.checkpoint().expect("checkpoint");
+                if restart_first {
+                    drop(runtime);
+                    runtime = open();
+                }
+                let rows = runtime
+                    .db()
+                    .store()
+                    .get_collection(case.name)
+                    .expect("collection");
+                assert!(rows.has_backing(), "{} must be on disk", case.name);
+                assert!(
+                    rows.query_all(|_| true).is_empty(),
+                    "{} must have no row in memory",
+                    case.name
+                );
+                drop(rows);
+                run(&runtime, case.in_memory);
+                for (sql, column) in case.reads {
+                    assert!(rows_found(&runtime, sql, column) > 0, "before: {sql}");
+                }
+
+                run(&runtime, case.truncate);
+                all_find(&runtime, 0, "after TRUNCATE");
+                drop(runtime);
+                let runtime = open();
+                all_find(&runtime, 0, "after TRUNCATE and a restart");
+
+                run(&runtime, case.again);
+                all_find(&runtime, 1, "after a new row");
+                runtime.checkpoint().expect("checkpoint the new row");
+                drop(runtime);
+                all_find(&open(), 1, "after a new row, a checkpoint and a restart");
+            }
+        }
     }
 
     fn make_allow_policy(id: &str, action: &str, collection: &str) -> Policy {

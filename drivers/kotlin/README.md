@@ -1,6 +1,6 @@
 # reddb-kotlin
 
-Coroutine-first Kotlin/JVM driver for [RedDB](https://reddb.dev). Speaks the
+Coroutine-first Kotlin/JVM driver for [RedDB](https://github.com/reddb-io/reddb). Speaks the
 same RedWire binary protocol and HTTP REST API as the Rust / Go / Java / JS
 drivers shipped in this repo.
 
@@ -14,6 +14,30 @@ drivers shipped in this repo.
   so a single connection always reads exactly one response per request.
 - **SCRAM-SHA-256, bearer, anonymous** auth methods; auto-login over HTTP
   when credentials are supplied.
+
+## Install
+
+This package is not published yet. Use the source: clone the repository next to your project,
+
+```bash
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+```
+
+include the driver in `settings.gradle.kts`:
+
+```kotlin
+includeBuild("../reddb/drivers/kotlin")
+```
+
+and add it in `build.gradle.kts`:
+
+```kotlin
+dependencies {
+    implementation("dev.reddb:reddb-kotlin")
+}
+```
+
+Gradle then builds the driver together with your project. The build needs JDK 17.
 
 ## Usage
 

@@ -257,6 +257,29 @@ fn append_refuses_an_externally_corrupted_published_tail() {
 }
 
 #[test]
+fn a_new_writer_can_commit_over_a_damaged_last_commit() {
+    let dir = temp_dir("new-writer-damaged-tail");
+    let path = dir.path().join("data.rdb");
+    let writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("first writer");
+    EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"kept".to_vec()]).expect("append");
+    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"damaged".to_vec()])
+        .expect("append last");
+    drop(writer);
+    rot_bit(&path, open.manifest.wal_recovery_boundary - 1);
+
+    let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("second writer");
+    let open = EmbeddedRdbArtifact::open(&path).expect("recover");
+    assert!(open.ignored_wal_tail.is_some());
+    let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"next".to_vec()])
+        .expect("commit after recovery");
+    assert_eq!(open.ignored_wal_tail, None);
+    assert_eq!(
+        EmbeddedRdbArtifact::read_wal_payloads(&open).expect("read"),
+        [b"kept".to_vec(), b"next".to_vec()]
+    );
+}
+
+#[test]
 fn append_invalidates_replacement_with_identical_superblocks() {
     let dir = temp_dir("append-same-headers");
     let path = dir.path().join("data.rdb");

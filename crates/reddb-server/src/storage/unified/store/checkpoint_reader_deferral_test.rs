@@ -2382,13 +2382,13 @@ pub(super) fn record_reader_wait(budget: super::ReaderWaits, wait: Duration) {
 /// the 30 s an HTTP handler has. All of them come out of one budget, and the
 /// tables still held once it is spent are deferred without waiting.
 ///
-/// Each table here has more changes than its mutation journal keeps, so its
-/// delta gives up before it waits and the checkpoint waits for the reader of
-/// its base, a whole step, before it would copy it.
+/// Discard each table's mutation history after a real update, so its delta
+/// gives up before waiting and the copy must wait for the base reader. This
+/// exercises the same cutoff as journal overflow without a bulk load.
 #[test]
 fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     const TABLES: usize = 6;
-    const CHANGED: u64 = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
+    const CHANGED: u64 = 32;
     let _deadline = Deadline::new("due budget", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     // Room for every change before the first deferring checkpoint: a
@@ -2408,7 +2408,8 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
             ))
             .expect("create table");
-        load(&runtime, table, 0, CHANGED + 1_000);
+        // Leave unchanged rows on disk for HeldScan to pin.
+        load(&runtime, table, 0, CHANGED * 2);
     }
     runtime.checkpoint().expect("baseline checkpoint");
     let change = |round: u64| {
@@ -2422,6 +2423,16 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
         }
     };
     change(0);
+    let store = runtime.db().store();
+    for table in &tables {
+        let manager = store.get_collection(table).expect("held table");
+        let before = store.checkpoint_versions.read()[table].segments.clone();
+        manager.compact_resident_tombstones(true);
+        assert!(
+            manager.checkpoint_mutations_since(&before).is_none(),
+            "{table} must require a copy instead of a sparse delta"
+        );
+    }
     let scans: Vec<HeldScan> = tables
         .iter()
         .map(|table| HeldScan::start_on(&runtime, table, None))
@@ -2479,6 +2490,21 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
         scan.release();
     }
     runtime.checkpoint().expect("explicit checkpoint");
+    for table in &tables {
+        assert_eq!(
+            scalar(&runtime, &format!("SELECT COUNT(*) AS n FROM {table}")),
+            CHANGED * 2,
+            "{table} must retain both changed and untouched rows"
+        );
+        assert_eq!(
+            scalar(
+                &runtime,
+                &format!("SELECT score AS n FROM {table} WHERE id = 0")
+            ),
+            4,
+            "{table} must retain all four updates"
+        );
+    }
     check_invariants(&runtime, &tables, "after the explicit checkpoint");
 }
 

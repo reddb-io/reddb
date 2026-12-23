@@ -54,7 +54,8 @@ pub struct Settings {
     /// Default 8192. Exceeded → 413 `max_prompt_tokens`.
     pub max_prompt_tokens: u32,
     /// Hard ceiling on the streamed completion size.
-    /// Default 1024. Exceeded → 413 `max_completion_tokens`.
+    /// Default 2048: models that reason first spend much of it unseen.
+    /// Exceeded → 413 `max_completion_tokens`.
     pub max_completion_tokens: u32,
     /// Hard ceiling on the total bytes of source payloads (the
     /// concatenated `sources_flat` content). Default 262_144.
@@ -72,7 +73,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             max_prompt_tokens: 8192,
-            max_completion_tokens: 1024,
+            max_completion_tokens: 2048,
             max_sources_bytes: 262_144,
             timeout_ms: 30_000,
             daily_cost_cap_usd: None,
@@ -579,7 +580,7 @@ mod tests {
     fn defaults_match_spec() {
         let s = Settings::default();
         assert_eq!(s.max_prompt_tokens, 8192);
-        assert_eq!(s.max_completion_tokens, 1024);
+        assert_eq!(s.max_completion_tokens, 2048);
         assert_eq!(s.max_sources_bytes, 262_144);
         assert_eq!(s.timeout_ms, 30_000);
         assert_eq!(s.daily_cost_cap_usd, None);

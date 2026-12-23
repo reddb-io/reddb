@@ -55,10 +55,8 @@ pub(crate) fn handle_query_or_moved(
         Err(_) => return Ok(make_error(b"invalid UTF-8 in query").into()),
     };
 
-    if !direct_scan_disabled()
-        && runtime.cluster_coordinator().is_none()
-        && crate::runtime::execution_context::current_auth_identity_for_audit().is_none()
-    {
+    // The direct scan declines every caller and table that needs a check.
+    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
         if let Some(resp) = super::query_direct::try_handle_query_binary_direct(runtime, sql) {
             return Ok(resp);
         }
@@ -168,15 +166,19 @@ pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<
         rows.push(input);
     }
 
-    match runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
-        collection: decoded.collection,
-        rows,
-        suppress_events: false,
-    }) {
+    let (result, post_lsn) = runtime.with_commit_lsn(|| {
+        runtime.check_direct_write()?;
+        runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
+            collection: decoded.collection,
+            rows,
+            suppress_events: false,
+        })
+    });
+    match result {
         Ok(outputs) => {
             let count = outputs.len() as u64;
             if count > 0 {
-                if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
+                if let Err(response) = enforce_wire_commit_policy_after_write(runtime, post_lsn) {
                     return response;
                 }
             }
@@ -261,10 +263,12 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
         rows.push(values);
     }
 
-    match runtime.create_rows_batch_columnar(collection, column_names, rows) {
+    let (result, post_lsn) = runtime
+        .with_commit_lsn(|| runtime.create_rows_batch_columnar(collection, column_names, rows));
+    match result {
         Ok(count) => {
             if count > 0 {
-                if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
+                if let Err(response) = enforce_wire_commit_policy_after_write(runtime, post_lsn) {
                     return response;
                 }
             }
@@ -329,10 +333,13 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
         rows.push(values);
     }
 
-    match runtime.create_rows_batch_prevalidated_columnar(collection, schema, rows) {
+    let (result, post_lsn) = runtime.with_commit_lsn(|| {
+        runtime.create_rows_batch_prevalidated_columnar(collection, schema, rows)
+    });
+    match result {
         Ok(count) => {
             if count > 0 {
-                if let Err(response) = enforce_wire_commit_policy_after_write(runtime) {
+                if let Err(response) = enforce_wire_commit_policy_after_write(runtime, post_lsn) {
                     return response;
                 }
             }
@@ -365,6 +372,8 @@ pub(crate) struct BulkStreamSession {
     pending: Vec<Vec<reddb_types::Value>>,
     pending_bytes: usize,
     total_flushed: u64,
+    /// The last flush. COMMIT waits for the replicas once, for all flushes.
+    last_lsn: u64,
     flush_row_threshold: usize,
     flush_byte_threshold: usize,
 }
@@ -417,14 +426,25 @@ fn flush_pending_rows(
     if session.pending.is_empty() {
         return Ok(());
     }
+    runtime
+        .check_direct_write()
+        .map_err(|error| error.to_string())?;
+    // Refuse a policy that this server cannot meet before anything is stored.
+    runtime
+        .validated_request_commit_policy(None)
+        .map_err(|error| error.to_string())?;
     let rows = std::mem::take(&mut session.pending);
     let count = rows.len() as u64;
-    match runtime.create_rows_batch_prevalidated_columnar(
-        session.collection.clone(),
-        std::sync::Arc::clone(&session.schema),
-        rows,
-    ) {
+    let (result, lsn) = runtime.with_commit_lsn(|| {
+        runtime.create_rows_batch_prevalidated_columnar(
+            session.collection.clone(),
+            std::sync::Arc::clone(&session.schema),
+            rows,
+        )
+    });
+    match result {
         Ok(_) => {
+            session.last_lsn = lsn;
             session.total_flushed = session.total_flushed.saturating_add(count);
             session.pending_bytes = 0;
             Ok(())
@@ -454,6 +474,7 @@ pub(crate) fn handle_stream_start(
         pending: Vec::new(),
         pending_bytes: 0,
         total_flushed: 0,
+        last_lsn: 0,
         flush_row_threshold,
         flush_byte_threshold,
     });
@@ -532,6 +553,11 @@ pub(crate) fn handle_stream_commit(
     if !state.pending.is_empty() {
         if let Err(msg) = flush_pending_rows(runtime, &mut state) {
             return make_error(format!("stream commit: {msg}").as_bytes());
+        }
+    }
+    if state.last_lsn != 0 && runtime.current_xid().is_none() {
+        if let Err(response) = enforce_wire_commit_policy_after_write(runtime, state.last_lsn) {
+            return response;
         }
     }
     let payload = encode_bulk_ok_count_payload(state.total_flushed);
@@ -627,15 +653,9 @@ pub(crate) fn handle_execute_prepared_or_moved(
         Some(prepared) => prepared,
         None => return Ok(make_error(b"unknown prepared stmt_id").into()),
     };
-    // DDL ran between PREPARE and EXECUTE — the cached shape may bind columns
-    // that no longer exist. Force a re-PREPARE rather than executing a stale
-    // plan. Checked ahead of arity so a stale client learns to replan first.
-    match stmts.registry.ddl_epoch(prepared_id) {
-        Some(epoch) if epoch != runtime.ddl_epoch() => {
-            return Ok(make_error(b"prepared_needs_replan").into());
-        }
-        Some(_) => {}
-        None => return Ok(make_error(b"unknown prepared stmt_id").into()),
+    // The registry evicts its oldest entry when it is full.
+    if stmts.registry.ddl_epoch(prepared_id).is_none() {
+        return Ok(make_error(b"unknown prepared stmt_id").into());
     }
     if request.params.len() != parameter_count {
         return Ok(make_error(b"prepared param count mismatch").into());
@@ -659,13 +679,12 @@ pub(crate) fn handle_execute_prepared_or_moved(
     // QueryExpr, so the byte-level shape parser in `query_direct` is
     // skipped; we go straight to the eligibility gate + scan loop and
     // emit the wire frame without ever materialising `UnifiedRecord`.
+    // The scan declines every caller and table that needs a check.
     // Same kill switch as MSG_QUERY_BINARY (`REDDB_DISABLE_DIRECT_SCAN`).
     if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
         if let Some(reddb_rql::ast::QueryExpr::Table(tq)) = bound.prepared_expr() {
-            if super::query_direct::is_shape_direct_eligible(tq) {
-                if let Some(resp) = super::query_direct::execute_direct_scan(runtime, tq) {
-                    return Ok(resp);
-                }
+            if let Some(resp) = super::query_direct::try_direct_scan(runtime, tq) {
+                return Ok(resp);
             }
         }
     }
@@ -698,8 +717,10 @@ pub(crate) fn wire_param_value(
     }
 }
 
-fn enforce_wire_commit_policy_after_write(runtime: &RedDBRuntime) -> Result<(), Vec<u8>> {
-    let post_lsn = runtime.replication_commit_lsn();
+fn enforce_wire_commit_policy_after_write(
+    runtime: &RedDBRuntime,
+    post_lsn: u64,
+) -> Result<(), Vec<u8>> {
     runtime
         .enforce_commit_policy(post_lsn)
         .map(|_| ())
@@ -1097,6 +1118,98 @@ mod tests {
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
     }
 
+    /// The rows of a binary answer, and the values as in `SELECT`.
+    fn decoded_rows(answer: &[u8]) -> Vec<Vec<reddb_wire::legacy::WireValue>> {
+        assert_eq!(answer.get(4), Some(&MSG_RESULT));
+        let body = &answer[5..];
+        let columns = usize::from(u16::from_le_bytes([body[0], body[1]]));
+        let mut at = 2;
+        for _ in 0..columns {
+            at += 2 + usize::from(u16::from_le_bytes([body[at], body[at + 1]]));
+        }
+        let rows = u32::from_le_bytes(body[at..at + 4].try_into().expect("row count"));
+        at += 4;
+        let mut value = || reddb_wire::legacy::try_decode_value(body, &mut at).expect("value");
+        let rows = (0..rows)
+            .map(|_| (0..columns).map(|_| value()).collect())
+            .collect();
+        assert_eq!(at, body.len());
+        rows
+    }
+
+    /// B-658: these came back as NULL, except the types with a tag of their own.
+    #[test]
+    fn binary_answers_have_the_values_of_every_column_type() {
+        use reddb_wire::legacy::WireValue;
+        let text = |text: &str| WireValue::Text(text.to_string());
+        let runtime = create_runtime();
+        for (number, (kind, literal, expected)) in [
+            ("INTEGER", "7", WireValue::I64(7)),
+            (
+                "BIGINT",
+                "9007199254740993",
+                WireValue::I64(9_007_199_254_740_993),
+            ),
+            ("FLOAT", "1.5", WireValue::F64(1.5)),
+            ("DECIMAL", "'3.25'", text("3.2500")),
+            ("BOOLEAN", "true", WireValue::Bool(true)),
+            ("TEXT", "'x'", text("x")),
+            ("DATE", "'1970-01-31'", WireValue::I64(30)),
+            (
+                "UUID",
+                "'6f9619ff-8b86-d011-b42d-00cf4fc964ff'",
+                text("6f9619ff8b86d011b42d00cf4fc964ff"),
+            ),
+            ("EMAIL", "'a@b.co'", text("a@b.co")),
+            ("BLOB", "'ab'", text("6162")),
+            ("JSON", r#"{"k": [1, "a"]}"#, text(r#"{"k":[1,"a"]}"#)),
+            ("VECTOR(3)", "[1, -0.5, 2]", text("[1,-0.5,2]")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for sql in [
+                format!("CREATE TABLE t{number} (id INTEGER, v {kind})"),
+                format!("INSERT INTO t{number} (id, v) VALUES (1, {literal})"),
+                format!("INSERT INTO t{number} (id, v) VALUES (2, NULL)"),
+            ] {
+                runtime
+                    .execute_query(&sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+            let one = format!("SELECT v FROM t{number} WHERE id = 1");
+            assert_eq!(
+                decoded_rows(&handle_query(&runtime, one.as_bytes())),
+                [[expected.clone()]],
+                "{kind}"
+            );
+            assert_eq!(
+                decoded_rows(&handle_query_binary(&runtime, one.as_bytes())),
+                [[expected.clone()]],
+                "{kind}, direct"
+            );
+            let all = format!("SELECT v FROM t{number} WHERE id > 0");
+            for answer in [
+                handle_query(&runtime, all.as_bytes()),
+                handle_query_binary(&runtime, all.as_bytes()),
+            ] {
+                let rows = decoded_rows(&answer);
+                assert_eq!(rows.len(), 2, "{kind}");
+                assert!(rows.contains(&vec![expected.clone()]), "{kind}: {rows:?}");
+                assert!(rows.contains(&vec![WireValue::Null]), "{kind}: {rows:?}");
+            }
+
+            let mut statements = PreparedStatements::default();
+            handle_prepare(&runtime, &prepare_payload(1, &one), &mut statements);
+            let bound = execute_payload(1, &[Value::Integer(1)]);
+            assert_eq!(
+                decoded_rows(&handle_execute_prepared(&runtime, &bound, &statements)),
+                [[expected]],
+                "{kind}, prepared"
+            );
+        }
+    }
+
     #[test]
     fn execute_prepared_insert_enforces_ack_n_commit_policy_fail_closed() {
         if crate::ran_with_test_env(&[
@@ -1126,8 +1239,7 @@ mod tests {
         let response = handle_execute_prepared(&runtime, &execute_payload(77, &binds), &stmts);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "prepared write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);
@@ -1136,12 +1248,9 @@ mod tests {
     }
 
     #[test]
-    fn execute_prepared_after_ddl_returns_needs_replan() {
-        // PREPARE captures runtime.ddl_epoch(); any subsequent
-        // invalidate_plan_cache (CREATE INDEX, DROP TABLE, ALTER TABLE…)
-        // bumps the epoch and EXECUTE must refuse with the
-        // `prepared_needs_replan` sentinel so the client can re-PREPARE
-        // against the new schema instead of running a stale plan.
+    fn execute_prepared_runs_after_a_definition_changed() {
+        // The answer carries its own columns, so the server can plan the
+        // statement again without the client.
         let runtime = create_runtime();
         seed_users_table(&runtime);
         let mut stmts = PreparedStatements::default();
@@ -1159,24 +1268,271 @@ mod tests {
         );
         assert_eq!(ok.get(4), Some(&MSG_RESULT));
 
-        // CREATE INDEX bumps the epoch.
-        runtime
-            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
-            .unwrap();
+        assert!(!String::from_utf8_lossy(&ok[5..]).contains("extra"));
 
-        let stale = handle_execute_prepared(
+        runtime
+            .execute_query("ALTER TABLE users ADD COLUMN extra TEXT DEFAULT 'new'")
+            .unwrap();
+        let wider = handle_execute_prepared(
             &runtime,
             &execute_payload(101, &[Value::Integer(1)]),
             &stmts,
         );
-        assert_eq!(decode_error_message(&stale), "prepared_needs_replan");
+        assert_eq!(wider.get(4), Some(&MSG_RESULT));
+        assert!(String::from_utf8_lossy(&wider[5..]).contains("extra"));
+
+        // CREATE INDEX changes a definition too.
+        runtime
+            .execute_query("CREATE INDEX idx_id ON users (id) USING HASH")
+            .unwrap();
+        let again = handle_execute_prepared(
+            &runtime,
+            &execute_payload(101, &[Value::Integer(1)]),
+            &stmts,
+        );
+        assert_eq!(again.get(4), Some(&MSG_RESULT));
+
+        // The count of the values stays the one of PREPARE.
+        let short = handle_execute_prepared(&runtime, &execute_payload(101, &[]), &stmts);
+        assert_eq!(
+            decode_error_message(&short),
+            "prepared param count mismatch"
+        );
+    }
+
+    /// Runs `statement` as `user` over both frames that know the direct scan:
+    /// `QueryBinary`, then `Prepare` and `ExecutePrepared`.
+    fn read_as(
+        runtime: &RedDBRuntime,
+        tenant: Option<&str>,
+        user: &str,
+        statement: &str,
+    ) -> [Result<String, String>; 2] {
+        let mut stmts = PreparedStatements::default();
+        as_user(tenant, user, || {
+            let prepared = prepare_payload(60, statement);
+            assert_eq!(
+                handle_prepare(runtime, &prepared, &mut stmts).get(4),
+                Some(&MSG_PREPARED_OK),
+                "{statement}"
+            );
+            [
+                answer(&handle_query_binary(runtime, statement.as_bytes())),
+                execute_literals(runtime, &stmts, 60, statement),
+            ]
+        })
+    }
+
+    fn as_user<T>(tenant: Option<&str>, user: &str, run: impl FnOnce() -> T) -> T {
+        let caller = crate::runtime::mvcc::SnapshotBundle {
+            anonymous: false,
+            peer: Default::default(),
+            snapshot: None,
+            auth: Some((user.to_string(), crate::auth::Role::Write)),
+            auth_principal: Some(crate::auth::UserId::from_parts(tenant, user)),
+            tenant: tenant.map(str::to_string),
+        };
+        crate::runtime::mvcc::with_snapshot_bundle(&caller, run)
+    }
+
+    /// Executes a statement prepared from `statement` with its own literals.
+    fn execute_literals(
+        runtime: &RedDBRuntime,
+        stmts: &PreparedStatements,
+        stmt_id: u32,
+        statement: &str,
+    ) -> Result<String, String> {
+        let literal = if statement.contains("id = 2") { 2 } else { 5 };
+        let binds = vec![Value::Integer(literal); stmts.wire_ids[&stmt_id].1];
+        answer(&handle_execute_prepared(
+            runtime,
+            &execute_payload(stmt_id, &binds),
+            stmts,
+        ))
+    }
+
+    fn answer(response: &[u8]) -> Result<String, String> {
+        let text = String::from_utf8_lossy(&response[5..]).into_owned();
+        if response[4] == MSG_ERROR {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    /// One table for each kind of protection. Row 2 holds what the caller of
+    /// the test must not see.
+    fn protected_runtime() -> (RedDBRuntime, std::sync::Arc<crate::auth::store::AuthStore>) {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::{AuthStore, PrincipalRef};
+        let runtime = create_runtime();
+        for (table, tenant_by, mask) in [
+            ("plain", "", ""),
+            ("owned", "", ""),
+            ("narrow", "", ""),
+            ("tenanted", " TENANT BY (tenant_id)", ""),
+            ("masked", "", " MASKED WITH DEFAULT"),
+        ] {
+            for statement in [
+                format!(
+                    "CREATE TABLE {table} (id INTEGER, tenant_id TEXT, note TEXT{mask}){tenant_by}"
+                ),
+                format!("CREATE INDEX {table}_id ON {table} (id) USING HASH"),
+                format!("INSERT INTO {table} (id, tenant_id, note) VALUES (1, 'acme', 'SHOWN')"),
+                format!("INSERT INTO {table} (id, tenant_id, note) VALUES (2, 'victim', 'MARK')"),
+            ] {
+                runtime
+                    .execute_query(&statement)
+                    .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            }
+        }
+        for statement in [
+            "CREATE POLICY first_row ON owned FOR SELECT USING (id = 1)",
+            "ALTER TABLE owned ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime.execute_query(statement).expect(statement);
+        }
+
+        let auth = std::sync::Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..Default::default()
+        }));
+        const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        const NOT_THE_NOTE: &str =
+            r#"{"effect":"deny","actions":["select"],"resources":["column:narrow.note"]}"#;
+        for (tenant, user, statements) in [
+            (None, "nobody", String::new()),
+            (None, "reader", format!("{ALL},{NOT_THE_NOTE}")),
+            (Some("acme"), "member", ALL.to_string()),
+        ] {
+            auth.create_user_in_tenant(tenant, user, "pw", crate::auth::Role::Write)
+                .expect("user");
+            if !statements.is_empty() {
+                let policy =
+                    format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
+                auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                    .expect("install policy");
+                auth.attach_policy(
+                    PrincipalRef::User(crate::auth::UserId::from_parts(tenant, user)),
+                    &format!("p_{user}"),
+                )
+                .expect("attach policy");
+            }
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(std::sync::Arc::clone(&auth));
+        (runtime, auth)
+    }
+
+    /// The two shapes that the direct scan serves.
+    fn direct_shapes(table: &str) -> [String; 2] {
+        [
+            format!("SELECT id, note FROM {table} WHERE id = 2"),
+            format!("SELECT id, note FROM {table} LIMIT 5"),
+        ]
+    }
+
+    #[test]
+    fn prepared_and_binary_reads_check_rights_like_any_select() {
+        let (runtime, _auth) = protected_runtime();
+        for (tenant, user, table, refused) in [
+            (None, "nobody", "plain", true),
+            (None, "reader", "narrow", true),
+            (None, "reader", "owned", false),
+            (None, "reader", "masked", false),
+            (Some("acme"), "member", "tenanted", false),
+        ] {
+            for statement in direct_shapes(table) {
+                for answer in read_as(&runtime, tenant, user, &statement) {
+                    match answer {
+                        Err(error) => assert!(
+                            refused && error.contains("permission denied"),
+                            "{user}: {statement}: {error}"
+                        ),
+                        Ok(seen) => {
+                            assert!(!refused, "{user}: {statement}: {seen:?}");
+                            assert!(!seen.contains("MARK"), "{user}: {statement}: {seen:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // An allowed caller still gets the rows.
+        for statement in direct_shapes("plain") {
+            for answer in read_as(&runtime, None, "reader", &statement) {
+                let seen = answer.expect("the reader may read this table");
+                assert!(seen.contains("MARK"), "{statement}: {seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn execute_prepared_sees_a_right_taken_away_after_prepare() {
+        for statement in direct_shapes("plain") {
+            let (runtime, auth) = protected_runtime();
+            let mut stmts = PreparedStatements::default();
+            as_user(None, "reader", || {
+                let _ = handle_prepare(&runtime, &prepare_payload(61, &statement), &mut stmts);
+                let seen = execute_literals(&runtime, &stmts, 61, &statement).expect("allowed");
+                assert!(seen.contains("MARK"), "{statement}: {seen:?}");
+            });
+            auth.detach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("reader")),
+                "p_reader",
+            )
+            .expect("take the right away");
+            let refused = as_user(None, "reader", || {
+                execute_literals(&runtime, &stmts, 61, &statement)
+            });
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("permission denied")),
+                "{statement}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_prepared_sees_a_row_that_an_open_update_changes() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = create_runtime();
+        seed_users_table(&runtime);
+        runtime
+            .execute_query("CREATE INDEX idx_age ON users (age) USING HASH")
+            .unwrap();
+        let mut stmts = PreparedStatements::default();
+        let statement = "SELECT id, name FROM users WHERE age = 20";
+        let _ = handle_prepare(&runtime, &prepare_payload(62, statement), &mut stmts);
+        let read = || {
+            answer(&handle_execute_prepared(
+                &runtime,
+                &execute_payload(62, &[Value::Integer(20)]),
+                &stmts,
+            ))
+            .expect("prepared read")
+        };
+        assert!(read().contains("u2"));
+
+        set_current_connection_id(62_001);
+        runtime.execute_query("BEGIN").unwrap();
+        runtime
+            .execute_query("UPDATE users SET age = 50 WHERE id = 2")
+            .unwrap();
+        clear_current_connection_id();
+        let seen = read();
+        set_current_connection_id(62_001);
+        runtime.execute_query("ROLLBACK").unwrap();
+        clear_current_connection_id();
+        assert!(seen.contains("u2"), "the update is not committed: {seen:?}");
     }
 
     #[test]
     fn execute_prepared_uses_direct_scan_for_eligible_shape() {
         // `SELECT * FROM t WHERE id = ?` is the canonical direct-scan
         // shape — once bound, the EXECUTE_PREPARED handler should route
-        // through `execute_direct_scan` and return a byte-equivalent
+        // through `try_direct_scan` and return a byte-equivalent
         // frame to the same inline SQL hitting MSG_QUERY's direct path.
         let runtime = create_runtime();
         seed_users_table(&runtime);
@@ -1285,8 +1641,7 @@ mod tests {
         );
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "listener write should report the resolved commit policy, got {message}"
         );
 
@@ -1544,6 +1899,7 @@ mod tests {
             pending: Vec::new(),
             pending_bytes: 0,
             total_flushed: 0,
+            last_lsn: 0,
             flush_row_threshold: flush_rows,
             flush_byte_threshold: flush_bytes,
         })
@@ -1867,8 +2223,7 @@ mod tests {
         let response = handle_bulk_insert_binary(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "binary bulk write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);
@@ -1904,8 +2259,7 @@ mod tests {
         let response = handle_bulk_insert_binary_prevalidated(&runtime, &payload);
         let message = decode_error_message(&response);
         assert!(
-            message.contains("commit policy timed out")
-                && message.contains("local commit is durable"),
+            message.contains("commit_uncertain: ") && message.contains("is stored on this server"),
             "prevalidated bulk write should identify commit timeout, got {message}"
         );
         assert!(runtime.cdc_current_lsn() > 0);

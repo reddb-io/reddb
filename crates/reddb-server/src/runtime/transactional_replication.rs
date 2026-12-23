@@ -16,7 +16,7 @@ const OUTBOX_KEY: &str = "replication.transaction_outbox";
 const OUTBOX_BINARY_MAGIC: &[u8; 4] = b"RBO1";
 // Members are hex-encoded inside the envelope and again by the JSON stream.
 // Leave room below the default 32 MiB gRPC message bound for both expansions.
-const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PENDING_RECORDS: usize = 65_536;
 
 /// In-memory index of durable primary outbox rows eliminating per-commit full
@@ -287,6 +287,9 @@ pub(crate) struct PendingPrimaryOutbox {
     wal_coords: Option<(usize, u64, u64)>,
 }
 
+// Every replicated commit builds one `PendingFsync` and consumes it at once.
+// Boxing it would add an allocation to the commit path.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum StagedPrimaryOutbox {
     PendingFsync {
         wal_pending: crate::storage::unified::store::PendingResultCacheAppend,
@@ -357,11 +360,99 @@ impl RedDBRuntime {
         let target_lsn =
             self.persist_logical_outbox_grouped(records, 0, DeferredStoreWalActions::default())?;
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
+    }
+
+    /// Keep both sides of a dead-letter move and all group metadata in one
+    /// replica transaction. Never return a post-commit projection error to the
+    /// storage rollback guard.
+    pub(super) fn publish_queue_retirement(
+        &self,
+        rows: crate::storage::unified::store::RowPublication,
+    ) -> RedDBResult<()> {
+        use crate::application::entity::metadata_to_json;
+        use crate::replication::cdc::server_json_to_wire_json;
+        let store = self.db().store();
+        let replicated = self.primary_replication().is_some();
+        let term = self.current_replication_term();
+        let timestamp = crate::utils::now_unix_millis();
+        let mut records = Vec::new();
+        let mut changes = Vec::new();
+        let mut add = |op,
+                       collection: &str,
+                       id: EntityId,
+                       entity: Option<&UnifiedEntity>,
+                       metadata: Option<&crate::storage::Metadata>| {
+            let kind = if collection == super::queue_storage_index::META_COLLECTION {
+                "queue_meta"
+            } else {
+                "queue_message"
+            };
+            changes.push((op, collection.to_owned(), id, kind));
+            if replicated {
+                let mut record = ChangeRecord {
+                    term,
+                    timestamp,
+                    operation: op,
+                    lsn: 0,
+                    collection: collection.to_owned(),
+                    entity_id: id.raw(),
+                    entity_kind: kind.into(),
+                    entity_bytes: entity
+                        .map(|e| UnifiedStore::serialize_entity(e, store.format_version())),
+                    metadata: metadata.map(metadata_to_json).map(server_json_to_wire_json),
+                    publication: None,
+                    old_key: None,
+                    refresh_records: None,
+                    range_id: None,
+                    ownership_epoch: None,
+                };
+                self.capture_publication(&mut record);
+                records.push(record);
+            }
+        };
+        for (collection, id) in &rows.deletes {
+            add(ChangeOperation::Delete, collection, *id, None, None);
+        }
+        for (collection, entity, _) in &rows.replacements {
+            add(ChangeOperation::Delete, collection, entity.id, None, None);
+        }
+        for (collection, entity, meta) in rows.replacements.iter().chain(&rows.inserts) {
+            add(
+                ChangeOperation::Insert,
+                collection,
+                entity.id,
+                Some(entity),
+                meta.as_ref(),
+            );
+        }
+        if replicated {
+            if records.len() > MAX_PENDING_RECORDS
+                || records.iter().map(|r| r.encode().len()).sum::<usize>() > MAX_PENDING_BYTES
+            {
+                return Err(PendingLogicalChanges::limit_error());
+            }
+            let envelope = ChangeRecord::for_transaction(0, timestamp, records).with_term(term);
+            if envelope.encode().len().saturating_mul(2).saturating_add(96)
+                > crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024)
+            {
+                return Err(RedDBError::InvalidOperation(
+                    "queue promotion exceeds replication transport limit".into(),
+                ));
+            }
+            store.publish_rows_with_outbox(rows, |actions| {
+                self.persist_logical_outbox(vec![envelope], 0, actions)
+                    .map_err(|e| crate::storage::StoreError::Internal(e.to_string()))
+            })?;
+        } else {
+            store.publish_rows(rows)?;
+        }
+        for (op, collection, id, kind) in changes {
+            self.inner.cdc.emit(op, &collection, id.raw(), kind);
+            self.invalidate_result_cache_for_table(&collection);
+        }
+        Ok(())
     }
 
     pub(super) fn stage_keyed_logical_record(&self, record: ChangeRecord) -> RedDBResult<()> {
@@ -433,11 +524,8 @@ impl RedDBRuntime {
             return Ok(());
         }
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     pub(super) fn stage_published_delete(
@@ -664,11 +752,8 @@ impl RedDBRuntime {
             })
         });
         if !defer {
-            self.recover_transactional_replication().map_err(|error| {
-                RedDBError::Internal(format!(
-                    "commit is locally durable; replication publication is pending: {error}"
-                ))
-            })?;
+            self.recover_transactional_replication()
+                .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(deleted_ids)
     }
@@ -758,11 +843,8 @@ impl RedDBRuntime {
             })
         });
         if !defer {
-            self.recover_transactional_replication().map_err(|error| {
-                RedDBError::Internal(format!(
-                    "commit is locally durable; replication publication is pending: {error}"
-                ))
-            })?;
+            self.recover_transactional_replication()
+                .map_err(|error| self.stored_but_not_replicated(error))?;
         }
         Ok(())
     }
@@ -1266,11 +1348,7 @@ impl RedDBRuntime {
 
         let mut durable_records = Vec::with_capacity(count);
         let mut total_encoded_bytes = 0usize;
-        for (idx, (&eid, bytes)) in entity_ids
-            .iter()
-            .zip(entity_bytes_batch.into_iter())
-            .enumerate()
-        {
+        for (idx, (&eid, bytes)) in entity_ids.iter().zip(entity_bytes_batch).enumerate() {
             let record = ChangeRecord {
                 term,
                 lsn: first_lsn + idx as u64,
@@ -1506,6 +1584,8 @@ impl RedDBRuntime {
                 .lock()
                 .remove(&outbox.last_lsn);
             self.inner.pending_outbox_cv.notify_all();
+            // A later writer may have left its durable record to this one.
+            let _ = self.publish_ready_outboxes_fast();
             return Err(RedDBError::Internal(error.to_string()));
         }
         if !outbox.retired_deletes.is_empty() {
@@ -1594,16 +1674,39 @@ impl RedDBRuntime {
         }
     }
 
+    /// The error for a write that is stored here, but could not be written to
+    /// the replication log. The cause can name files, so only the server's log
+    /// gets it. A later write or a restart completes the replication log.
+    pub(super) fn stored_but_not_replicated(&self, cause: impl std::fmt::Display) -> RedDBError {
+        let lsn = COMMIT_RECEIPTS
+            .with(|frames| frames.borrow().last().and_then(|(_, lsn, _)| *lsn))
+            .unwrap_or_else(|| self.inner.logical_allocated_lsn.load(Ordering::Acquire));
+        Self::stored_but_not_replicated_at(lsn, cause)
+    }
+
+    pub(super) fn stored_but_not_replicated_at(
+        lsn: u64,
+        cause: impl std::fmt::Display,
+    ) -> RedDBError {
+        tracing::error!(
+            target: "reddb::replication",
+            lsn,
+            error = %cause,
+            "a stored write could not be written to the replication log"
+        );
+        RedDBError::CommitUncertain {
+            lsn,
+            detail: "the replication log could not be written; see the server log".into(),
+        }
+    }
+
     pub(crate) fn publish_staged_primary_outbox_already_durable(
         &self,
         target_lsn: u64,
     ) -> RedDBResult<()> {
         self.wait_for_prior_outboxes_durable(target_lsn);
-        self.publish_ready_outboxes_fast().map_err(|error| {
-            RedDBError::Internal(format!(
-                "commit is locally durable; replication publication is pending: {error}"
-            ))
-        })
+        self.publish_ready_outboxes_fast()
+            .map_err(|error| self.stored_but_not_replicated(error))
     }
 
     /// Abort a staged Primary outbox before fsync (e.g., if secondary-index
@@ -1666,8 +1769,14 @@ impl RedDBRuntime {
         if target_lsn == 0 {
             return;
         }
+        let store = self.inner.db.snapshot().store();
         let mut guard = self.inner.pending_outbox_lsns.lock();
         while guard.first().is_some_and(|&min| min <= target_lsn) {
+            // The earlier writer can need this fence to finish, so its holder
+            // must not wait. That writer then publishes both records in order.
+            if store.vault_publication_lock.is_owned_by_current_thread() {
+                return;
+            }
             self.inner.pending_outbox_cv.wait(&mut guard);
         }
     }
@@ -1694,6 +1803,13 @@ impl RedDBRuntime {
 
         let (first_lsn, last, outbox_id, durable_records, retired_deletes, pending_wal) = {
             let _storage = store.vault_publication_lock.lock();
+            forget_outdated_rows(&store, &mut records)?;
+            if records.is_empty() {
+                store
+                    .append_deferred_store_wal_actions(actions)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                return Ok(0);
+            }
             let _publication = self.inner.logical_publication.lock();
             let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
             if outbox_xid != 0 {
@@ -1912,6 +2028,8 @@ impl RedDBRuntime {
                 );
                 self.inner.pending_outbox_lsns.lock().remove(&last);
                 self.inner.pending_outbox_cv.notify_all();
+                // A later writer may have left its durable record to this one.
+                let _ = self.publish_ready_outboxes_fast();
                 return Err(RedDBError::Internal(error.to_string()));
             }
             if !retired_deletes.is_empty() {
@@ -1936,7 +2054,7 @@ impl RedDBRuntime {
         Ok(last)
     }
 
-    fn persist_logical_outbox(
+    pub(super) fn persist_logical_outbox(
         &self,
         mut records: Vec<ChangeRecord>,
         outbox_xid: u64,
@@ -1944,6 +2062,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
+        forget_outdated_rows(&store, &mut records)?;
         if records.is_empty() {
             return store
                 .append_deferred_store_wal_actions(actions)
@@ -2160,6 +2279,40 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    pub(super) fn publish_access_records(&self, records: Vec<ChangeRecord>) -> RedDBResult<()> {
+        let envelopes = records.iter().map(Self::catalog_envelope);
+        let envelopes = envelopes.collect::<RedDBResult<Vec<_>>>()?;
+        self.persist_logical_outbox(envelopes, 0, DeferredStoreWalActions::default())?;
+        self.recover_transactional_replication()
+    }
+
+    /// A catalog record travels alone in a transaction envelope.
+    pub(super) fn catalog_envelope(record: &ChangeRecord) -> RedDBResult<ChangeRecord> {
+        let member = record.encode_compact();
+        if member.len() > crate::transport::max_replicated_entity_bytes() {
+            return Err(RedDBError::InvalidOperation(format!(
+                "{} exceeds replication size limit",
+                record.operation.as_wire_str()
+            )));
+        }
+        let mut envelope =
+            ChangeRecord::for_transaction(0, record.timestamp, Vec::new()).with_term(record.term);
+        envelope.refresh_records = Some(vec![member]);
+        envelope.metadata = Some(record.operation.as_wire_str().into());
+        Ok(envelope)
+    }
+
+    /// Add a change that is only stored while its transaction commits.
+    pub(super) fn stage_commit_record(
+        &self,
+        connection_id: u64,
+        xid: u64,
+        record: ChangeRecord,
+    ) -> RedDBResult<()> {
+        let mut pending = self.inner.pending_logical_records.lock();
+        pending.entry(connection_id).or_default().push(xid, record)
+    }
+
     fn create_replicated_catalog(
         &self,
         operation: ChangeOperation,
@@ -2290,6 +2443,7 @@ impl RedDBRuntime {
             return self.recover_transactional_replication();
         }
         let _publication = self.inner.logical_publication.lock();
+        let published_head = primary.current_logical_lsn();
         let ready: Vec<(EntityId, u64, Vec<DurableLogicalRecord>)> = {
             let mut tracker = self.inner.outbox_tracker.lock();
             if !tracker.seeded {
@@ -2324,7 +2478,11 @@ impl RedDBRuntime {
                     .ready_to_publish
                     .remove(&first_lsn)
                     .expect("checked");
-                drained.push(entry);
+                // A scan that met a later unfinished write has published this
+                // entry and left it here. The segment refuses a second copy.
+                if entry.1 > published_head {
+                    drained.push(entry);
+                }
             }
             drained
         };
@@ -2363,6 +2521,9 @@ impl RedDBRuntime {
         let storage = store.vault_publication_lock.lock();
         let publication = self.inner.logical_publication.lock();
         let boot_reconcile = primary.needs_boot_projection_reconcile();
+        if boot_reconcile {
+            primary.begin_projection_repair();
+        }
         let Some(manager) = store.get_collection(OUTBOX_COLLECTION) else {
             if boot_reconcile {
                 primary.mark_boot_projection_reconciled();
@@ -2524,6 +2685,11 @@ impl RedDBRuntime {
             primary
                 .sync_durable_projections()
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            if primary.needs_boot_projection_reconcile() {
+                // Some of these records are missing in the files.
+                self.inner.outbox_tracker.lock().invalidate();
+                return Ok(());
+            }
             let _retire_storage = store.vault_publication_lock.lock();
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             for prev in to_retire {
@@ -2538,6 +2704,41 @@ impl RedDBRuntime {
         }
         Ok(())
     }
+}
+
+/// Rows can still wait to be sent when their collection is dropped, or when the
+/// view they belong to gets another definition, for example in an open
+/// transaction. Sent after that, they would bring back the collection or the
+/// old rows on the replicas. The caller holds the publication lock.
+fn forget_outdated_rows(store: &UnifiedStore, records: &mut Vec<ChangeRecord>) -> RedDBResult<()> {
+    use super::continuous_materialized_view::{load, of_refresh};
+    let is_current = |record: &ChangeRecord| -> RedDBResult<bool> {
+        if !matches!(
+            record.operation,
+            ChangeOperation::Insert
+                | ChangeOperation::Update
+                | ChangeOperation::Delete
+                | ChangeOperation::Refresh
+        ) {
+            return Ok(true);
+        }
+        if store.get_collection(&record.collection).is_none() {
+            return Ok(false);
+        }
+        if record.operation != ChangeOperation::Refresh {
+            return Ok(true);
+        }
+        let view = of_refresh(record)?;
+        Ok(view.is_none() || view == load(store, &record.collection)?)
+    };
+    let mut result = Ok(());
+    records.retain(|record| {
+        is_current(record).unwrap_or_else(|error| {
+            result = Err(error);
+            false
+        })
+    });
+    result
 }
 
 fn replication_crash_point(point: &str) {
@@ -2705,6 +2906,333 @@ mod receipt_tests {
         for (idx, (lsn, _)) in records.iter().enumerate() {
             assert_eq!(*lsn, base_lsn + idx as u64 + 1);
         }
+    }
+
+    fn b406_open_primary(path: &std::path::Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(path)
+                .with_storage_profile(
+                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaProductionHa
+                        .selection(),
+                )
+                .unwrap()
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .unwrap()
+    }
+
+    fn b406_published(rt: &RedDBRuntime, since: u64) -> Vec<u64> {
+        let primary = rt.primary_replication().unwrap();
+        primary.sync_durable_projections().unwrap();
+        let spool = primary.logical_wal_spool.as_ref().unwrap();
+        let records = spool.read_since(since, 10).unwrap();
+        records.iter().map(|(lsn, _)| *lsn).collect()
+    }
+
+    fn b406_copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                b406_copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// B-406: the holder of the publication fence waited for an earlier
+    /// record, whose writer needed that fence to finish it.
+    #[test]
+    fn a_fence_holder_leaves_its_record_to_the_earlier_writer() {
+        for earlier_fails in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let files = directory.path().join("primary");
+            std::fs::create_dir(&files).unwrap();
+            let rt = b406_open_primary(&files.join("fence.rdb"));
+            rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+            let primary = rt.primary_replication().unwrap();
+            let store = rt.db().store();
+            let base = primary.current_logical_lsn();
+
+            let earlier = rt
+                .enqueue_autocommit_primary_outbox_with_actions(
+                    "items",
+                    store.next_entity_id(),
+                    "table",
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(matches!(earlier, StagedPrimaryOutbox::PendingFsync { .. }));
+            let (done, finished) = std::sync::mpsc::channel();
+            let later = rt.clone();
+            std::thread::spawn(move || {
+                let store = later.db().store();
+                let _fence = store.vault_publication_lock.lock();
+                let id = store.next_entity_id().raw();
+                done.send(later.with_commit_lsn(|| {
+                    later.cdc_emit(ChangeOperation::Delete, "items", id, "table")
+                }))
+            });
+            let (written, wait_for) = finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the fence holder waits for the earlier record");
+            written.unwrap();
+            assert_eq!(primary.current_logical_lsn(), base, "published too early");
+            assert_eq!(wait_for, base + 2, "a replica must have the own record");
+
+            // The process dies now: both records are on disk, without a gap.
+            let crashed = directory.path().join("crashed");
+            b406_copy(&files, &crashed);
+            let restarted = b406_open_primary(&crashed.join("fence.rdb"));
+            assert_eq!(b406_published(&restarted, base)[..2], [base + 1, base + 2]);
+            // A start only adds the definition of the vault.
+            let primary = restarted.primary_replication().unwrap();
+            let spool = primary.logical_wal_spool.as_ref().unwrap();
+            for (_, record) in spool.read_since(base + 2, 10).unwrap() {
+                let envelope = ChangeRecord::decode(&record).unwrap();
+                let members = envelope.refresh_records.unwrap();
+                assert_eq!(members.len(), 1);
+                let record = ChangeRecord::decode(&members[0]).unwrap();
+                let added = (record.operation, record.collection.as_str());
+                assert_eq!(added, (ChangeOperation::AccessRules, "red.vault"));
+            }
+
+            if earlier_fails {
+                rt.abort_staged_primary_outbox(earlier, "injected");
+            } else {
+                rt.complete_staged_primary_outbox_with_rollback(earlier, || {})
+                    .unwrap();
+            }
+            let published = b406_published(&rt, base);
+            assert_eq!(published.last(), Some(&(base + 2)));
+            assert_eq!(published.first() == Some(&(base + 1)), !earlier_fails);
+        }
+    }
+
+    /// B-554: a scan publishes a finished write and keeps it in the tracker
+    /// when a later write is unfinished. Its own writer must not send it again.
+    #[test]
+    fn a_write_that_a_scan_published_is_not_published_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("twice.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let _stream = primary.register_active_wal_stream();
+        rt.execute_query("INSERT INTO items (id) VALUES (1)")
+            .unwrap();
+        primary.sync_durable_projections().unwrap();
+        assert!(rt.inner.outbox_tracker.lock().seeded);
+        let base = primary.current_logical_lsn();
+        let written = primary.projection_stats().3;
+
+        let store = rt.db().store();
+        let stage = || {
+            rt.enqueue_autocommit_primary_outbox_with_actions(
+                "items",
+                store.next_entity_id(),
+                "table",
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let StagedPrimaryOutbox::PendingFsync {
+            mut wal_pending,
+            wal_actions,
+            outbox,
+        } = stage()
+        else {
+            panic!("the first write is already finished");
+        };
+        let later = stage();
+        store
+            .complete_grouped_actions_with_resident(&mut wal_pending, &wal_actions, true)
+            .unwrap();
+        // The first writer has announced its write, but not published it yet.
+        {
+            let mut tracker = rt.inner.outbox_tracker.lock();
+            tracker.inflight_wal_coords.remove(&outbox.last_lsn);
+            tracker.ready_to_publish.insert(
+                outbox.first_lsn,
+                (outbox.outbox_id, outbox.last_lsn, outbox.durable_records),
+            );
+        }
+        rt.inner.pending_outbox_lsns.lock().remove(&outbox.last_lsn);
+
+        rt.recover_transactional_replication().unwrap();
+        assert_eq!(primary.current_logical_lsn(), base + 1);
+        assert_eq!(rt.inner.outbox_tracker.lock().ready_to_publish.len(), 1);
+        rt.publish_ready_outboxes_fast().unwrap();
+        primary.sync_durable_projections().unwrap();
+        assert_eq!(primary.projection_stats().3 - written, 1, "sent twice");
+
+        rt.complete_staged_primary_outbox_with_rollback(later, || {})
+            .unwrap();
+        assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
+        assert_eq!(primary.projection_stats().3 - written, 2);
+    }
+
+    /// B-554: the next write also writes what a failed batch left out.
+    #[test]
+    fn records_that_the_background_left_out_are_written_with_the_next_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("left_out.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let _stream = primary.register_active_wal_stream();
+        primary.sync_durable_projections().unwrap();
+        let base = primary.current_logical_lsn();
+
+        primary.break_projection_for_test(false);
+        for id in 1..=2 {
+            rt.execute_query(&format!("INSERT INTO items (id) VALUES ({id})"))
+                .unwrap();
+        }
+        assert_eq!(primary.current_logical_lsn(), base + 2);
+        assert!(b406_published(&rt, base).is_empty());
+        assert_eq!(primary.durable_projection_lsn(), base);
+
+        primary.break_projection_for_test(true);
+        rt.execute_query("INSERT INTO items (id) VALUES (3)")
+            .unwrap();
+        assert!(!primary.needs_boot_projection_reconcile());
+        assert_eq!(b406_published(&rt, base), [base + 1, base + 2, base + 3]);
+        assert_eq!(primary.durable_projection_lsn(), base + 3);
+    }
+
+    /// B-406: a write that fails after it got its number leaves that number
+    /// unused. Nobody else may wait for a replica to reach it.
+    #[test]
+    fn a_number_that_was_never_used_does_not_hold_up_other_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("skipped.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let store = rt.db().store();
+        let (_, wait_for) = rt.with_commit_lsn(|| {
+            rt.execute_query("INSERT INTO items (id) VALUES (1)")
+                .unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let id = store.next_entity_id();
+                    let failing = rt
+                        .enqueue_autocommit_primary_outbox_with_actions(
+                            "items", id, "table", None, None,
+                        )
+                        .unwrap();
+                    rt.abort_staged_primary_outbox(failing, "injected");
+                });
+            });
+        });
+
+        let head = primary.current_logical_lsn();
+        let given_out = rt.inner.logical_allocated_lsn.load(Ordering::Acquire);
+        assert_eq!(given_out, head + 1, "the failed write used no number");
+        primary.register_replica("replica".into());
+        primary.ack_replica_lsn("replica", head, head);
+        let limit = std::time::Duration::from_millis(200);
+        let outcome = |lsn| rt.await_replica_acks(lsn, 1, limit);
+        assert!(matches!(
+            outcome(wait_for),
+            crate::replication::AwaitOutcome::Reached(1)
+        ));
+        assert!(matches!(
+            outcome(given_out),
+            crate::replication::AwaitOutcome::TimedOut { .. }
+        ));
+    }
+
+    /// B-406: queue commands that hold the publication fence run next to
+    /// ordinary writers. Every message is delivered exactly once.
+    #[test]
+    fn concurrent_queue_commands_on_a_primary_always_finish() {
+        const WORKERS: usize = 4;
+        const MESSAGES: usize = 60;
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("queues.rdb"));
+        // Commands on a queue with history hold the fence until they finish.
+        for sql in [
+            "CREATE TABLE items (id INTEGER)",
+            "CREATE QUEUE jobs LOCK_DEADLINE_MS 600000",
+            "QUEUE GROUP CREATE jobs workers",
+            "CREATE QUEUE history LOCK_DEADLINE_MS 600000",
+            "QUEUE GROUP CREATE history workers",
+        ] {
+            rt.execute_query(sql).unwrap();
+        }
+        rt.vcs_set_versioned("history", true).unwrap();
+
+        let (done, finished) = std::sync::mpsc::channel();
+        for worker in 0..WORKERS {
+            for queue in ["jobs", "history"] {
+                let (rt, done) = (rt.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let connection = 40_600 + worker * 2 + usize::from(queue == "jobs");
+                    crate::runtime::execution_context::set_current_connection_id(connection as u64);
+                    let run = |sql: String| rt.execute_query(&sql).expect(&sql);
+                    let mut taken = Vec::new();
+                    for number in 0..MESSAGES {
+                        // From here on, the next writers remove old records.
+                        // They need the fence for that before they finish.
+                        let primary = rt.primary_replication().unwrap();
+                        primary.sync_durable_projections().unwrap();
+                        let id = worker * MESSAGES + number;
+                        run(format!("QUEUE PUSH {queue} '{queue}-{id}'"));
+                        run(format!("INSERT INTO items (id) VALUES ({id})"));
+                        let read = run(format!(
+                            "QUEUE READ {queue} GROUP workers CONSUMER c{worker} COUNT 1"
+                        ));
+                        for row in &read.result.records {
+                            let field = |name| match row.get(name) {
+                                Some(reddb_types::Value::Text(text)) => text.to_string(),
+                                other => panic!("{name}: {other:?}"),
+                            };
+                            taken.push(field("payload"));
+                            run(format!(
+                                "QUEUE ACK {queue} GROUP workers '{}'",
+                                field("message_id")
+                            ));
+                        }
+                    }
+                    done.send(taken).unwrap();
+                });
+            }
+        }
+        let mut taken = Vec::new();
+        for _ in 0..WORKERS * 2 {
+            taken.extend(
+                finished
+                    .recv_timeout(std::time::Duration::from_secs(120))
+                    .expect("queue commands stopped answering"),
+            );
+        }
+        for queue in ["jobs", "history"] {
+            let left = rt
+                .execute_query(&format!("QUEUE PEEK {queue} 1000"))
+                .unwrap();
+            for row in &left.result.records {
+                match row.get("payload") {
+                    Some(reddb_types::Value::Text(text)) => taken.push(text.to_string()),
+                    other => panic!("payload: {other:?}"),
+                }
+            }
+        }
+        let mut expected: Vec<String> = (0..WORKERS * MESSAGES)
+            .flat_map(|id| [format!("jobs-{id}"), format!("history-{id}")])
+            .collect();
+        taken.sort();
+        expected.sort();
+        assert_eq!(taken, expected);
+        assert!(!rt.has_inflight_primary_outboxes());
+        assert_eq!(
+            rt.primary_replication().unwrap().current_logical_lsn(),
+            rt.inner.logical_allocated_lsn.load(Ordering::Acquire),
+            "every record is published"
+        );
     }
 
     #[test]
@@ -3207,6 +3735,106 @@ mod receipt_tests {
         (applied_lsn, decoded)
     }
 
+    #[test]
+    fn b170b_queue_promotion_is_one_replica_transaction_live_and_reopened() {
+        use crate::storage::queue::lifecycle::QueueStore;
+        use reddb_types::Value;
+        for (durability, expire) in [
+            ("DURABLE", false),
+            ("VOLATILE", false),
+            ("DURABLE", true),
+            ("VOLATILE", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pp = dir.path().join("primary.rdb");
+            let rp = dir.path().join("replica.rdb");
+            let verify = |rt: &RedDBRuntime| {
+                assert!(rt
+                    .execute_query("QUEUE PEEK jobs COUNT 2")
+                    .unwrap()
+                    .result
+                    .records
+                    .is_empty());
+                let dead = rt.execute_query("QUEUE PEEK dead COUNT 2").unwrap();
+                assert_eq!(dead.result.records.len(), 1, "{durability}");
+                assert_eq!(
+                    dead.result.records[0].get("payload"),
+                    Some(&Value::text("poison"))
+                );
+            };
+            {
+                let primary = b91_open_primary(&pp);
+                let replica = b91_open_replica(&rp);
+                primary
+                    .execute_query("CREATE QUEUE dead MAX_ATTEMPTS 7")
+                    .unwrap();
+                primary.execute_query(&format!(
+                    "CREATE QUEUE jobs LEASE_DURABILITY {durability} MAX_ATTEMPTS 1 LOCK_DEADLINE_MS 600000 WITH DLQ dead"
+                )).unwrap();
+                primary
+                    .execute_query("QUEUE GROUP CREATE jobs workers")
+                    .unwrap();
+                primary.execute_query("QUEUE PUSH jobs 'poison'").unwrap();
+                let read = primary
+                    .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
+                    .unwrap();
+                let Some(Value::Text(id)) = read.result.records[0].get("delivery_id") else {
+                    panic!("missing delivery")
+                };
+                if expire {
+                    if durability == "VOLATILE" {
+                        primary
+                            .queue_hot_index()
+                            .volatile()
+                            .extend_delivery("jobs", id, 1, u64::MIN)
+                            .unwrap();
+                    } else {
+                        let (_, ps, txn) =
+                            super::super::impl_queue::runtime_lifecycle(&primary, "jobs");
+                        ps.refresh_pending_deadline(&txn, id, std::time::Instant::now())
+                            .unwrap();
+                    }
+                }
+                let (cursor, _) = b91_apply_spool_to_replica(&primary, &replica, 0);
+                if expire {
+                    assert!(primary
+                        .execute_query("QUEUE READ jobs GROUP workers CONSUMER c COUNT 1")
+                        .unwrap()
+                        .result
+                        .records
+                        .is_empty());
+                } else {
+                    primary
+                        .execute_query(&format!("QUEUE NACK jobs WITH delivery_id = '{id}'"))
+                        .unwrap();
+                }
+                let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+                assert_eq!(end, cursor + 1, "{durability}");
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].operation, ChangeOperation::Transaction);
+                let mutations = records[0]
+                    .refresh_records
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|bytes| ChangeRecord::decode(bytes).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(mutations
+                    .iter()
+                    .any(|r| r.collection == "jobs" && r.operation == ChangeOperation::Delete));
+                assert!(mutations
+                    .iter()
+                    .any(|r| r.collection == "dead" && r.operation == ChangeOperation::Insert));
+                verify(&primary);
+                verify(&replica);
+                primary.checkpoint().unwrap();
+                replica.checkpoint().unwrap();
+            }
+            verify(&b91_open_primary(&pp));
+            verify(&b91_open_replica(&rp));
+        }
+    }
+
     fn document_values(last: &str) -> String {
         let values = (1..100)
             .map(|i| format!(r#"({{"doc_id":{i},"score":{}}})"#, i * 10))
@@ -3259,6 +3887,18 @@ mod receipt_tests {
         cursor
     }
 
+    /// Every start of a primary sends the rules of its vault again.
+    fn assert_only_vault_rules(records: &[ChangeRecord]) {
+        let [record] = records else {
+            panic!("{records:?}");
+        };
+        let members = record.refresh_records.as_ref().expect("members");
+        let member = ChangeRecord::decode(&members[0]).expect("member");
+        assert_eq!(members.len(), 1);
+        assert_eq!(member.operation, ChangeOperation::AccessRules);
+        assert_eq!(member.collection, "red.vault");
+    }
+
     fn assert_last_document_rejected(last: &str, expected_error: &str, unique: bool) {
         let dir = tempfile::tempdir().unwrap();
         let primary_path = dir.path().join("primary.rdb");
@@ -3283,13 +3923,8 @@ mod receipt_tests {
         }
         let primary = b91_open_primary(&primary_path);
         let replica = b91_open_replica(&replica_path);
-        assert_eq!(
-            primary.primary_replication().unwrap().current_logical_lsn(),
-            cursor
-        );
-        let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
-        assert_eq!(end, cursor);
-        assert!(records.is_empty());
+        let (_, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+        assert_only_vault_rules(&records);
         assert_documents(&primary, 0);
         assert_documents(&replica, 0);
     }
@@ -3343,10 +3978,8 @@ mod receipt_tests {
         }
         let primary = b91_open_primary(&primary_path);
         let replica = b91_open_replica(&replica_path);
-        assert_eq!(
-            primary.primary_replication().unwrap().current_logical_lsn(),
-            cursor + 1
-        );
+        let (_, records) = b91_apply_spool_to_replica(&primary, &replica, cursor + 1);
+        assert_only_vault_rules(&records);
         assert_documents(&primary, 100);
         assert_documents(&replica, 100);
     }

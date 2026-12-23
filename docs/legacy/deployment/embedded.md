@@ -53,7 +53,7 @@ use reddb::RedDB;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = RedDB::open("./data/reddb.rdb")?;
-    db.enforce_retention_policy()?;
+    db.enforce_retention_policy()?; // only cleans up old exports, deletes no expired rows
     db.flush()?;
     Ok(())
 }

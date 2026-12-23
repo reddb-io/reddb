@@ -43,6 +43,7 @@ impl RedDBServer {
             return json_error(403, err.to_string());
         }
         let reveal = self.runtime.may_read_sensitive_config();
+        let engine_keys = self.runtime.may_read_engine_config();
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return json_response(200, JsonValue::Object(Map::new()));
@@ -61,6 +62,14 @@ impl RedDBServer {
                                 _ => None,
                             })
                             .unwrap_or("");
+                        if !engine_keys
+                            && crate::runtime::engine_config_keys::names_engine_objects(
+                                k,
+                                named.get("value"),
+                            )
+                        {
+                            return true;
+                        }
                         let v = if !reveal
                             && crate::runtime::impl_login_protection::is_sensitive_config_key(k)
                         {
@@ -115,6 +124,7 @@ impl RedDBServer {
             return json_error(403, err.to_string());
         }
         let reveal = self.runtime.may_read_sensitive_config();
+        let engine_keys = self.runtime.may_read_engine_config();
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return json_error(404, format!("config key not found: {key_path}"));
@@ -135,7 +145,13 @@ impl RedDBServer {
                         _ => None,
                     })
                     .unwrap_or("");
-                if key.is_empty() {
+                if key.is_empty()
+                    || (!engine_keys
+                        && crate::runtime::engine_config_keys::names_engine_objects(
+                            key,
+                            named.get("value"),
+                        ))
+                {
                     return true;
                 }
                 let value = if !reveal
@@ -241,14 +257,14 @@ impl RedDBServer {
 
         // If value is an object, set as subtree
         if let JsonValue::Object(_) = &value {
-            let store = self.runtime.db().store();
-            let count = match store.try_set_config_tree(&key, &value) {
+            let count = match self.runtime.change_setting(&key, &value) {
                 Ok(count) => count,
                 Err(err) => return json_error(400, err.to_string()),
             };
-            self.runtime.finish_red_config_writes(&writes);
+            let warning = self.runtime.finish_red_config_writes(&writes);
             let mut obj = Map::new();
             obj.insert("ok".to_string(), JsonValue::Bool(true));
+            insert_warning(&mut obj, warning);
             obj.insert("key".to_string(), JsonValue::String(key));
             obj.insert("set".to_string(), JsonValue::Number(count as f64));
             return json_response(200, JsonValue::Object(obj));
@@ -256,12 +272,15 @@ impl RedDBServer {
 
         // Through the config store, like `SET CONFIG`: red.config is not
         // reachable through the KV surfaces.
-        let store = self.runtime.db().store();
-        match store.try_set_config_tree(&key, &config_scalar_json(&value)) {
+        match self
+            .runtime
+            .change_setting(&key, &config_scalar_json(&value))
+        {
             Ok(_) => {
-                self.runtime.finish_red_config_writes(&writes);
+                let warning = self.runtime.finish_red_config_writes(&writes);
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
+                insert_warning(&mut obj, warning);
                 obj.insert("key".to_string(), JsonValue::String(key));
                 obj.insert("value".to_string(), value);
                 json_response(200, JsonValue::Object(obj))
@@ -338,19 +357,20 @@ impl RedDBServer {
         }
 
         let mut saved = 0usize;
-        let store = self.runtime.db().store();
         for (key, value) in &pairs {
-            if store
-                .try_set_config_tree(key, &config_scalar_json(value))
+            if self
+                .runtime
+                .change_setting(key, &config_scalar_json(value))
                 .is_ok()
             {
                 saved += 1;
             }
         }
 
-        self.runtime.finish_red_config_writes(&writes);
+        let warning = self.runtime.finish_red_config_writes(&writes);
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
+        insert_warning(&mut object, warning);
         object.insert("imported".to_string(), JsonValue::Number(saved as f64));
         object.insert(
             "keys".to_string(),
@@ -1484,10 +1504,7 @@ impl RedDBServer {
     fn write_red_config_text(&self, key: &str, value: &str) -> Result<(), crate::RedDBError> {
         self.runtime.authorize_red_config_write(key)?;
         self.runtime
-            .db()
-            .store()
-            .try_set_config_tree(key, &JsonValue::String(value.to_string()))
-            .map_err(crate::RedDBError::from)?;
+            .change_setting(key, &JsonValue::String(value.to_string()))?;
         self.runtime
             .audit_red_config_write(key, Some(&Value::text(value.to_string())));
         Ok(())
@@ -1896,32 +1913,29 @@ impl RedDBServer {
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return Vec::new();
         };
-        let entities = manager.query_all(|_| true);
         let mut out = Vec::new();
-        for entity in entities {
+        let read = manager.try_for_each_entity(usize::MAX, |entity| {
             let EntityData::Row(row) = &entity.data else {
-                continue;
+                return true;
             };
-            let Some(named) = row.named.as_ref() else {
-                continue;
-            };
-            let key = match named.get("key") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
+            let (Some(Value::Text(key)), Some(Value::Text(value))) =
+                (row.get_field("key"), row.get_field("value"))
+            else {
+                return true;
             };
             let Some(model_name) = key.strip_prefix(AI_MODEL_KEY_PREFIX) else {
-                continue;
+                return true;
             };
             if model_name.is_empty() || model_name.contains('.') {
-                continue;
+                return true;
             }
-            let value = match named.get("value") {
-                Some(Value::Text(s)) => s.to_string(),
-                _ => continue,
-            };
-            if let Ok(parsed) = crate::json::parse_json(&value) {
+            if let Ok(parsed) = crate::json::parse_json(value) {
                 out.push((model_name.to_string(), JsonValue::from(parsed)));
             }
+            true
+        });
+        if let Err(error) = read {
+            tracing::warn!(%error, "not all registered AI models can be read");
         }
         out
     }
@@ -2503,6 +2517,12 @@ fn config_scalar_json(value: &JsonValue) -> JsonValue {
     match value {
         JsonValue::Array(_) => JsonValue::String(crate::json::to_string(value).unwrap_or_default()),
         other => other.clone(),
+    }
+}
+
+fn insert_warning(answer: &mut Map<String, JsonValue>, warning: Option<String>) {
+    if let Some(warning) = warning {
+        answer.insert("warning".to_string(), JsonValue::String(warning));
     }
 }
 

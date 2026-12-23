@@ -895,11 +895,9 @@ impl RedDBServer {
         let resume_params = parse_resume_params(&body);
 
         // Acceptance criterion #4 — refuse OpenStream when a `BEGIN`
-        // is active on the session. HTTP currently runs with the
-        // default connection id (0); the stdio transport sets a real
-        // id. The gate calls into the runtime accessor either way so
-        // future HTTP-level connection-id plumbing wires through with
-        // no further routing change.
+        // is active on the session. An HTTP request has its own
+        // connection and starts outside any transaction, so this only
+        // guards a caller that runs on a session's connection.
         let conn_id = crate::runtime::impl_core::current_connection_id();
         if self.runtime.connection_in_transaction(conn_id) {
             let err = OpenStreamError::TransactionActive;
@@ -1016,7 +1014,10 @@ impl RedDBServer {
             let mut prefix_hash_emit = PrefixHasher::new();
 
             if stream_error.is_none() {
-                let exec = self.runtime.execute_query(&(query.clone()));
+                let exec = self
+                    .runtime
+                    .execute_query_under_commit_policy(&query)
+                    .and_then(|result| self.runtime.refuse_open_transaction().map(|()| result));
                 drop(execution_permit.take());
                 match exec {
                     Ok(result) => {
@@ -1345,7 +1346,7 @@ impl RedDBServer {
                 if verify_mode.is_enabled() {
                     sql.push_str(" RETURNING rid");
                 }
-                match runtime.execute_query(&sql) {
+                match runtime.execute_client_query_under_commit_policy(&sql) {
                     Ok(result) => {
                         *row_count += rows.len() as u64;
                         *committed_rid = runtime.cdc_current_lsn();
@@ -4142,6 +4143,40 @@ mod tests {
         assert!(text.contains("openai"), "{text}");
         assert!(text.contains("502"), "{text}");
         assert!(text.contains("503"), "{text}");
+    }
+
+    #[test]
+    fn http_query_ask_how_to_returns_statements_and_runs_none() {
+        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
+        let stub = SequenceOpenAiStub::start(vec![
+            r#"{"intent":"how_to","answer":"Create a queue.","suggestion":[{"rql":"CREATE QUEUE jobs;","rationale":"the queue"},{"rql":"not a statement","rationale":"dropped"}],"rationale":"guide"}"#,
+            r#"{"intent":"how_to","answer":"","suggestion":[],"rationale":"guide"}"#,
+        ]);
+        let _api_base =
+            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
+        let server = make_server();
+        configure_ask_stub_runtime(&server);
+        server
+            .runtime
+            .execute_query("SET CONFIG ai.ask.planner = true")
+            .expect("exercise the planner");
+
+        let r = server.handle_query(br#"{"query": "ASK 'how do I make a queue?'"}"#.to_vec());
+        let text = body_str(&r);
+        assert_eq!(r.status, 200, "{text}");
+        assert!(
+            text.contains(r#""answer":"Create a queue.\n\nCREATE QUEUE jobs;""#),
+            "{text}"
+        );
+        assert!(text.contains(r#""rql":"CREATE QUEUE jobs""#), "{text}");
+        assert!(!text.contains("not a statement"), "{text}");
+        assert!(server.runtime.db().store().get_collection("jobs").is_none());
+
+        let r = server.handle_query(br#"{"query": "ASK 'how do I make a table?'"}"#.to_vec());
+        let text = body_str(&r);
+        assert_eq!(r.status, 200, "{text}");
+        assert!(text.contains("could not confirm a statement"), "{text}");
     }
 
     #[test]

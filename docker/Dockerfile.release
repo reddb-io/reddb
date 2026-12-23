@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 
-# Release image: use binaries already produced by the release build matrix.
-# This keeps GHCR publishing from recompiling RedDB inside Docker.
+# glibc server image for comparisons with the published one, which is built
+# from Dockerfile.musl. Uses binaries already produced by the release build
+# matrix. Keep runtime settings identical in both files.
 
 FROM busybox:1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 AS layout
 

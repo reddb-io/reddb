@@ -19,17 +19,20 @@ use tokio::sync::Notify;
 use reddb_rql::ast::{QueryExpr, QueueCommand, QueueSide};
 use reddb_types::Value;
 use reddb_wire::redwire::{
-    build_dispatch_reply_frame, build_error_frame_lossy, decode_queue_ack, decode_queue_push,
-    decode_queue_subscribe, encode_queue_ack_ok, encode_queue_push_batch_event,
+    build_dispatch_reply_frame, build_error_frame_lossy, build_stream_frame, decode_queue_ack,
+    decode_queue_push, decode_queue_subscribe, encode_queue_ack_ok, encode_queue_push_batch_event,
     encode_queue_push_ok, BinaryDeliveredMessage, BinaryQueuePayload, BinaryQueueSide, Frame,
-    FrameBuilder, MessageKind, QUEUE_SUBSCRIBE_MAX_PREFETCH,
+    MessageKind, QUEUE_SUBSCRIBE_MAX_PREFETCH,
 };
 
 use super::output_stream::FrameTx;
 use super::queue_wait as qw;
-use crate::auth::{Role, UserId};
 use crate::runtime::queue_wait_registry::WaitOutcome;
-use crate::runtime::RedDBRuntime;
+use crate::runtime::{QueueCaller, RedDBRuntime};
+
+/// How long an idle subscription waits before it checks again what it may read.
+/// Every delivery checks that first, however short the wait was.
+const IDLE_RECHECK: Duration = Duration::from_secs(5);
 
 /// Per-subscription shared credit & cancellation control block.
 pub(crate) struct QueueSubscriptionState {
@@ -162,6 +165,10 @@ fn escape_sql_literal(s: &str) -> String {
 
 /// Execute `MessageKind::QueuePush` (`0x36`) directly without RQL lexing/parsing.
 pub(crate) fn run_queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
+    super::session::reply_after_commit_policy(runtime, frame, || queue_push(runtime, frame))
+}
+
+fn queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let req = match decode_queue_push(&frame.payload) {
         Ok(req) => req,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
@@ -273,6 +280,10 @@ pub(crate) fn run_queue_ack(
     frame: &Frame,
     subs: &QueueSubscriptionRegistry,
 ) -> Frame {
+    super::session::reply_after_commit_policy(runtime, frame, || queue_ack(runtime, frame, subs))
+}
+
+fn queue_ack(runtime: &RedDBRuntime, frame: &Frame, subs: &QueueSubscriptionRegistry) -> Frame {
     let req = match decode_queue_ack(&frame.payload) {
         Ok(req) => req,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
@@ -307,15 +318,21 @@ pub(crate) fn run_queue_ack(
         message_ids: id_strings,
     });
 
-    if let Err(err) = runtime.execute_prepared_query_clustered(raw_sql, expr) {
+    let acknowledged = runtime.execute_prepared_query_clustered(raw_sql, expr);
+    // The messages are acknowledged here, so their credits are free even when
+    // the replicas have not confirmed it or do not get it.
+    let stored = matches!(
+        acknowledged,
+        Ok(_) | Err(crate::api::RedDBError::CommitUncertain { .. })
+    );
+    if stored && req.auto_refill_credits && frame.stream_id != 0 {
+        subs.refill_credits(frame.stream_id, u32::from(count));
+    }
+    if let Err(err) = acknowledged {
         return build_error_frame_lossy(
             frame.correlation_id,
             &crate::api::client_facing_message(&err),
         );
-    }
-
-    if req.auto_refill_credits && frame.stream_id != 0 {
-        subs.refill_credits(frame.stream_id, u32::from(count));
     }
 
     let mut reply = build_dispatch_reply_frame(
@@ -328,15 +345,12 @@ pub(crate) fn run_queue_ack(
 }
 
 /// Spawn a persistent credit-based push/prefetch consumer task on `queue_wait_tasks`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_queue_subscribe_task(
     runtime: Arc<RedDBRuntime>,
     out_tx: FrameTx,
     subs: Arc<QueueSubscriptionRegistry>,
     frame: Frame,
-    auth_identity: Option<(String, Role)>,
-    auth_principal: Option<UserId>,
-    tenant: Option<String>,
+    caller: QueueCaller,
 ) {
     let corr_id = frame.correlation_id;
     let sid = frame.stream_id;
@@ -373,9 +387,7 @@ pub(crate) async fn run_queue_subscribe_task(
             &req.group,
             &req.consumer,
             usize::from(req.max_batch),
-            auth_identity.clone(),
-            auth_principal.clone(),
-            tenant.clone(),
+            caller.clone(),
         )
         .await
     {
@@ -406,12 +418,12 @@ pub(crate) async fn run_queue_subscribe_task(
     };
 
     // Confirm subscription live via OpenAck before pushing any messages.
-    if let Ok(ack) = FrameBuilder::reply_to(corr_id)
-        .kind(MessageKind::OpenAck)
-        .stream_id(sid)
-        .payload(b"{\"ok\":true}".to_vec())
-        .build()
-    {
+    if let Ok(ack) = build_stream_frame(
+        corr_id,
+        sid,
+        MessageKind::OpenAck,
+        b"{\"ok\":true}".to_vec(),
+    ) {
         if out_tx.send_frame(ack).await.is_err() {
             subs.remove(sid);
             return;
@@ -425,6 +437,15 @@ pub(crate) async fn run_queue_subscribe_task(
     #[cfg(target_family = "wasm")]
     let is_clustered = false;
     let mut consecutive_empty: u32 = 0;
+    // The error ends the subscription, and the client sees why.
+    let fail = |err: crate::RedDBError| {
+        qw::build_queue_wait_error_frame(
+            corr_id,
+            sid,
+            qw::WAIT_FAILED_CODE,
+            &crate::api::client_facing_message(&err),
+        )
+    };
 
     loop {
         if state.is_cancelled() || registry.is_cancelled() {
@@ -442,9 +463,28 @@ pub(crate) async fn run_queue_subscribe_task(
                 continue;
             }
             tokio::select! {
-                _ = &mut credit_fut => continue,
+                _ = &mut credit_fut => {}
                 _ = &mut cancel_fut => break,
+                // In a cluster the owner of the queue checks each delivery.
+                _ = tokio::time::sleep(IDLE_RECHECK), if !is_clustered => {
+                    let allowed = runtime
+                        .redwire_queue_subscribe_check(
+                            &req.queue,
+                            &resolved_group,
+                            &req.consumer,
+                            caller.clone(),
+                        )
+                        .await;
+                    if let Err(err) = allowed {
+                        if let Ok(ef) = fail(err) {
+                            let _ = out_tx.send_frame(ef).await;
+                        }
+                        subs.remove(sid);
+                        return;
+                    }
+                }
             }
+            continue;
         }
 
         // Snapshot wake generation BEFORE probing so concurrent pushes never miss a wake.
@@ -456,20 +496,13 @@ pub(crate) async fn run_queue_subscribe_task(
                 &resolved_group,
                 &req.consumer,
                 claim_limit,
-                auth_identity.clone(),
-                auth_principal.clone(),
-                tenant.clone(),
+                caller.clone(),
             )
             .await
         {
             Ok(pair) => pair,
             Err(err) => {
-                if let Ok(ef) = qw::build_queue_wait_error_frame(
-                    corr_id,
-                    sid,
-                    qw::WAIT_FAILED_CODE,
-                    &crate::api::client_facing_message(&err),
-                ) {
+                if let Ok(ef) = fail(err) {
                     let _ = out_tx.send_frame(ef).await;
                 }
                 subs.remove(sid);
@@ -494,11 +527,8 @@ pub(crate) async fn run_queue_subscribe_task(
                 subs.remove(sid);
                 return;
             };
-            let Ok(push_frame) = FrameBuilder::reply_to(corr_id)
-                .kind(MessageKind::QueueEventPush)
-                .stream_id(sid)
-                .payload(payload)
-                .build()
+            let Ok(push_frame) =
+                build_stream_frame(corr_id, sid, MessageKind::QueueEventPush, payload)
             else {
                 subs.remove(sid);
                 return;
@@ -518,7 +548,7 @@ pub(crate) async fn run_queue_subscribe_task(
         let max_park = if is_clustered {
             crate::runtime::impl_queue::clustered_wait_poll_interval(consecutive_empty)
         } else {
-            Duration::from_secs(5)
+            IDLE_RECHECK
         };
         consecutive_empty = consecutive_empty.saturating_add(1);
         let park_horizon = match next_available_at_ns {
@@ -551,12 +581,12 @@ pub(crate) async fn run_queue_subscribe_task(
     }
 
     subs.remove(sid);
-    if let Ok(end) = FrameBuilder::reply_to(corr_id)
-        .kind(MessageKind::StreamEnd)
-        .stream_id(sid)
-        .payload(b"{\"cancelled\":true}".to_vec())
-        .build()
-    {
+    if let Ok(end) = build_stream_frame(
+        corr_id,
+        sid,
+        MessageKind::StreamEnd,
+        b"{\"cancelled\":true}".to_vec(),
+    ) {
         let _ = out_tx.send_frame(end).await;
     }
 }
@@ -649,12 +679,8 @@ mod tests {
             max_batch: 2,
         })
         .expect("encode sub");
-        let sub_frame = FrameBuilder::request(13)
-            .kind(MessageKind::QueueSubscribe)
-            .stream_id(7)
-            .payload(sub_payload)
-            .build()
-            .expect("sub frame");
+        let sub_frame =
+            build_stream_frame(13, 7, MessageKind::QueueSubscribe, sub_payload).expect("sub frame");
         client
             .write_all(&encode_frame(&sub_frame))
             .await
@@ -698,12 +724,8 @@ mod tests {
             auto_refill_credits: true,
         })
         .expect("encode ack");
-        let ack_frame = FrameBuilder::request(14)
-            .kind(MessageKind::QueueAck)
-            .stream_id(7)
-            .payload(ack_payload)
-            .build()
-            .expect("ack frame");
+        let ack_frame =
+            build_stream_frame(14, 7, MessageKind::QueueAck, ack_payload).expect("ack frame");
         client
             .write_all(&encode_frame(&ack_frame))
             .await
@@ -746,20 +768,19 @@ mod tests {
         );
 
         // ACK final 2 messages and cancel subscription cleanly.
-        let ack2 = FrameBuilder::request(15)
-            .kind(MessageKind::QueueAck)
-            .stream_id(7)
-            .payload(
-                encode_queue_ack(&QueueAckRequest {
-                    queue: "qstream".into(),
-                    group: "workers".into(),
-                    message_ids: msgs3.iter().map(|m| m.message_id).collect(),
-                    auto_refill_credits: false,
-                })
-                .expect("ack2"),
-            )
-            .build()
-            .expect("ack2 frame");
+        let ack2 = build_stream_frame(
+            15,
+            7,
+            MessageKind::QueueAck,
+            encode_queue_ack(&QueueAckRequest {
+                queue: "qstream".into(),
+                group: "workers".into(),
+                message_ids: msgs3.iter().map(|m| m.message_id).collect(),
+                auto_refill_credits: false,
+            })
+            .expect("ack2"),
+        )
+        .expect("ack2 frame");
         client
             .write_all(&encode_frame(&ack2))
             .await
@@ -767,12 +788,8 @@ mod tests {
         let ack2_ok = read_frame_async(&mut client).await.expect("ack2 ok");
         assert_eq!(ack2_ok.kind, MessageKind::BulkOk);
 
-        let cancel = FrameBuilder::request(16)
-            .kind(MessageKind::StreamCancel)
-            .stream_id(7)
-            .payload(Vec::new())
-            .build()
-            .expect("cancel");
+        let cancel =
+            build_stream_frame(16, 7, MessageKind::StreamCancel, Vec::new()).expect("cancel");
         client
             .write_all(&encode_frame(&cancel))
             .await

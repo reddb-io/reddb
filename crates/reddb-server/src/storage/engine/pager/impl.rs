@@ -707,7 +707,7 @@ impl Pager {
             })??
         };
         let mut pages = Vec::with_capacity(raw_pages.len());
-        for (&id, raw) in page_ids.iter().zip(raw_pages.into_iter()) {
+        for (&id, raw) in page_ids.iter().zip(raw_pages) {
             let arr: [u8; PAGE_SIZE] = raw.try_into().map_err(|_| {
                 PagerError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,

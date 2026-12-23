@@ -88,6 +88,34 @@ thread_local! {
     /// active connection/request via `SessionReadOnlyGuard` — never touches
     /// node-wide `WriteGate` so sibling read-write connections stay unaffected.
     static SESSION_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Table of the SQL `INSERT` running on this thread. See [`SqlInsertScope`].
+    static SQL_INSERT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Marks rows that SQL `INSERT` hands to the storage writers. SQL has already
+/// checked the columns the caller named, sealed ledger rows and verified row
+/// signatures. The writers apply those rules to every other caller.
+pub(crate) struct SqlInsertScope {
+    previous: Option<String>,
+}
+
+impl SqlInsertScope {
+    pub(crate) fn enter(collection: &str) -> Self {
+        Self {
+            previous: SQL_INSERT.replace(Some(collection.to_owned())),
+        }
+    }
+
+    pub(crate) fn covers(collection: &str) -> bool {
+        SQL_INSERT.with_borrow(|table| table.as_deref() == Some(collection))
+    }
+}
+
+impl Drop for SqlInsertScope {
+    fn drop(&mut self) {
+        SQL_INSERT.set(self.previous.take());
+    }
 }
 
 pub(crate) const VISITOR_GROUP: &str = "__rest_visitor__";
@@ -311,6 +339,14 @@ pub(crate) fn set_anonymous_request(active: bool) -> bool {
 /// while the server's auth store is enabled.
 pub(crate) fn anonymous_request_active() -> bool {
     ANONYMOUS_REQUEST.with(std::cell::Cell::get)
+}
+
+/// Whether row policies limit the work on this thread. They limit every user,
+/// and a request without a login on a server whose login is on: such a caller
+/// has no role and no tenant. They don't limit the server's own work, embedded
+/// use, or a server without login.
+pub(crate) fn row_policies_limit_caller() -> bool {
+    anonymous_request_active() || current_auth_identity().is_some()
 }
 
 /// Whether the caller on this thread may see and change protected data
@@ -580,9 +616,22 @@ pub(crate) fn try_secret_query_input(
     CURRENT_SECRET_RESOLVER.with(|cell| {
         let resolver = cell.borrow();
         match resolver.as_ref() {
-            Some(resolver) => resolver.runtime.try_secret_query_input(value),
+            Some(resolver) => {
+                resolver.read_secret.set(true);
+                resolver.runtime.try_secret_query_input(value)
+            }
             None => Ok(None),
         }
+    })
+}
+
+/// Whether this statement compared or used a stored secret, so its text can
+/// hold the same secret.
+pub(super) fn statement_read_a_secret() -> bool {
+    CURRENT_SECRET_RESOLVER.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|resolver| resolver.read_secret.get())
     })
 }
 
@@ -610,6 +659,7 @@ fn secret_value_from_snapshot(values: &HashMap<String, String>, key: &str) -> Op
 struct SecretResolver {
     runtime: super::RedDBRuntime,
     values: HashMap<String, Option<Value>>,
+    read_secret: std::cell::Cell<bool>,
 }
 
 pub(crate) struct SecretStoreGuard {
@@ -622,6 +672,7 @@ impl SecretStoreGuard {
             cell.replace(Some(SecretResolver {
                 runtime: runtime.clone(),
                 values: HashMap::new(),
+                read_secret: std::cell::Cell::new(false),
             }))
         });
         Self {
@@ -634,7 +685,12 @@ impl Drop for SecretStoreGuard {
     fn drop(&mut self) {
         let previous = self.previous.take().map(|boxed| *boxed);
         CURRENT_SECRET_RESOLVER.with(|cell| {
-            cell.replace(previous);
+            let nested = cell.replace(previous);
+            if nested.is_some_and(|nested| nested.read_secret.get()) {
+                if let Some(outer) = cell.borrow().as_ref() {
+                    outer.read_secret.set(true);
+                }
+            }
         });
     }
 }
@@ -1153,12 +1209,28 @@ struct ConfigResolver {
 
 impl ConfigResolver {
     fn can_read(&self, key: &str) -> bool {
-        config_key_read_allowed(
+        if !config_key_read_allowed(
             self.store.as_ref(),
             self.identity.as_ref(),
             self.anonymous,
             key,
-        )
+        ) {
+            return false;
+        }
+        let platform_admin = match &self.identity {
+            Some((_, role, tenant)) => role.can_admin() && tenant.is_none(),
+            None => !self.anonymous,
+        };
+        if self.store.is_none() || platform_admin {
+            return true;
+        }
+        let bare = key.strip_prefix("red.config/").unwrap_or(key);
+        let stored = match &self.values {
+            Some(values) => values.get(bare).cloned(),
+            // A value that cannot be read counts as engine state.
+            None => (self.db.store().try_get_config(bare)).unwrap_or(Some(Value::Null)),
+        };
+        !engine_config_hidden(false, key, stored.as_ref())
     }
 
     /// `KV(collection, key)` on an ordinary collection follows the same
@@ -1260,12 +1332,21 @@ fn sensitive_config_hidden(privileged: bool, key: &str) -> bool {
     !privileged && super::impl_login_protection::is_sensitive_config_key(bare)
 }
 
+/// Engine state is hidden from everyone but a platform administrator (see
+/// [`super::engine_config_keys`]). Some keys are engine state only with a
+/// certain value, so `stored` is the value behind `key`.
+fn engine_config_hidden(platform_admin: bool, key: &str, stored: Option<&Value>) -> bool {
+    let bare = key.strip_prefix("red.config/").unwrap_or(key);
+    !platform_admin && super::engine_config_keys::names_engine_objects(bare, stored)
+}
+
 /// Whether the caller on this thread is barred from system collections
-/// (`red`, `red.*`, the retired `red_config`): an authenticated non-admin or
-/// an anonymous request on a server with auth enabled. Callers that fan out to worker threads must decide this on the
-/// request thread, where the identity is installed.
+/// (`red`, `red.*`, the retired `red_config`). Their rows describe every
+/// tenant, so only a platform administrator, or the server itself, reads them.
+/// Callers that fan out to worker threads must decide this on the request
+/// thread, where the identity is installed.
 pub(crate) fn system_collections_hidden_from_current_caller() -> bool {
-    !current_caller_is_privileged()
+    !super::authz::privilege::caller_is_platform_admin()
 }
 
 /// Whether the current principal may read config `key` through the inline
@@ -1278,6 +1359,13 @@ pub(crate) fn config_read_permitted(key: &str) -> bool {
         None => {
             !is_reserved_config_key(&key)
                 && !sensitive_config_hidden(current_caller_is_privileged(), &key)
+                // The stored value is out of reach here: assume the one that
+                // makes the key engine state.
+                && !engine_config_hidden(
+                    super::authz::privilege::caller_is_platform_admin(),
+                    &key,
+                    Some(&Value::Null),
+                )
         }
     })
 }
@@ -1347,15 +1435,25 @@ impl Drop for UniversalSourceGuard {
     }
 }
 
-/// Start a read of the universal source: marks the statement and returns its
-/// runtime. `None` outside a statement or on a thread without its context;
-/// the caller's rights are unknown there, so the read must be refused.
+/// Start a read of the universal source, or of a collection that the statement
+/// does not name in its FROM: marks the statement and returns its runtime.
+/// `None` outside a statement or on a thread without its context; the caller's
+/// rights are unknown there, so the read must be refused.
 pub(crate) fn begin_universal_source_read() -> Option<super::RedDBRuntime> {
     UNIVERSAL_SOURCE.with(|cell| {
         cell.borrow_mut().as_mut().map(|context| {
             context.scanned = true;
             context.runtime.clone()
         })
+    })
+}
+
+/// The runtime of the current statement, to look up something other than rows.
+pub(crate) fn statement_runtime() -> Option<super::RedDBRuntime> {
+    UNIVERSAL_SOURCE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|context| context.runtime.clone())
     })
 }
 

@@ -57,13 +57,23 @@ fn exec_sql(
 }
 
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String, String) {
+    http_request_as(port, method, path, "application/json", body)
+}
+
+fn http_request_as(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: Option<&str>,
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let payload = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     stream.write_all(req.as_bytes()).expect("write http");
@@ -648,6 +658,45 @@ async fn b103_send_sql(
         .expect("read SQL response")
 }
 
+/// The `id` of every row in the answer. `Query` replies with a summary only,
+/// so this sends the frame whose reply carries the rows.
+async fn b103_select_ids(
+    stream: &mut tokio::net::TcpStream,
+    correlation_id: u64,
+    sql: &str,
+) -> Vec<i64> {
+    let payload =
+        reddb_wire::query_with_params::encode_query_with_params(sql, &[]).expect("encode SELECT");
+    let frame = reddb_wire::redwire::build_query_with_params_frame(correlation_id, payload)
+        .expect("build SELECT frame");
+    reddb_wire::redwire::write_frame_async(stream, &frame)
+        .await
+        .expect("send SELECT frame");
+    let reply = reddb_wire::redwire::read_frame_async(stream)
+        .await
+        .expect("read SELECT response");
+    let text = String::from_utf8_lossy(&reply.payload);
+    assert_eq!(
+        reply.kind,
+        reddb_wire::redwire::MessageKind::Result,
+        "{sql}: {text}"
+    );
+    let answer: serde_json::Value = serde_json::from_str(&text).expect("SELECT answer");
+    let mut ids: Vec<i64> = answer["result"]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no rows field, {sql}: {text}"))
+        .iter()
+        .map(|record| {
+            let id = &record["values"]["id"];
+            id.as_i64()
+                .or_else(|| id.as_f64().map(|id| id as i64))
+                .unwrap_or_else(|| panic!("row without id, {sql}: {text}"))
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies() {
     use reddb_wire::redwire::MessageKind;
@@ -715,12 +764,30 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         &nodes[0].coordinator,
         "b103_tenant_events",
         "node-2",
-        3000,
-        1,
-    )[0];
+        3_000_000,
+        3,
+    );
     let rls_local = keys_owned_by(&nodes[0].coordinator, "b103_rls_events", "node-1", 4000, 1)[0];
-    let rls_remote = keys_owned_by(&nodes[0].coordinator, "b103_rls_events", "node-2", 5000, 1)[0];
+    let rls_remote = keys_owned_by(
+        &nodes[0].coordinator,
+        "b103_rls_events",
+        "node-2",
+        5_000_000,
+        2,
+    );
 
+    for node in &nodes {
+        node.runtime
+            .auth_store()
+            .expect("runtime auth store")
+            .create_user_in_tenant(
+                Some("globex"),
+                "b103_other_tenant",
+                "b98-test-password",
+                reddb_server::auth::Role::Read,
+            )
+            .expect("create other tenant's user");
+    }
     let auth = nodes[0].runtime.auth_store().expect("runtime auth store");
     let reader_token = auth
         .authenticate("b98_reader", "b98-test-password")
@@ -734,6 +801,10 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         .authenticate_in_tenant(Some("acme"), "b98_tenant_writer", "b98-test-password")
         .expect("tenant login")
         .token;
+    let other_token = auth
+        .authenticate_in_tenant(Some("globex"), "b103_other_tenant", "b98-test-password")
+        .expect("other tenant login")
+        .token;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -746,6 +817,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     let mut reader = b98_connect_bearer(addr, &reader_token).await;
     let mut writer = b98_connect_bearer(addr, &writer_token).await;
     let mut tenant_writer = b98_connect_bearer(addr, &tenant_token).await;
+    let mut other_tenant = b98_connect_bearer(addr, &other_token).await;
 
     for (cid, key) in [
         (10, local[0]),
@@ -796,36 +868,159 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     )
     .await;
     assert_eq!(tenant_allowed.kind, MessageKind::Result);
-    for sql in [
-        format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({tenant_remote}, 'globex', 7)"),
-        format!("SELECT id FROM b103_tenant_events WHERE id={tenant_remote}"),
+    // The statement reaches the other node with the user's own identity,
+    // so that node applies the tenant and row policy checks. Without a shared
+    // secret the statement is refused before it leaves:
+    // `b118b_verified_forward_identity_preserves_rls_masking_and_fails_closed_unauth`.
+    let [foreign, own, refused] = tenant_remote[..] else {
+        panic!("three remote tenant keys expected");
+    };
+    let owner = nodes[1].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &owner,
+            &format!(
+                "INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({foreign}, 'globex', 7)"
+            ),
+        )
+        .expect("store another tenant's row on its owner");
+    })
+    .await
+    .expect("join other tenant's row");
+
+    let reply = b103_send_sql(
+        &mut tenant_writer,
+        31,
+        &format!(
+            "INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({refused}, 'globex', 7)"
+        ),
+    )
+    .await;
+    assert_eq!(reply.kind, MessageKind::Error);
+    let text = String::from_utf8_lossy(&reply.payload).into_owned();
+    assert!(
+        text.contains("INSERT tenant discriminator 'tenant_id' must match active tenant 'acme'"),
+        "unexpected tenant denial: {text}"
+    );
+
+    let reply = b103_send_sql(
+        &mut tenant_writer,
+        32,
+        &format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({own}, 'acme', 7)"),
+    )
+    .await;
+    assert_eq!(
+        reply.kind,
+        MessageKind::Result,
+        "own row on another node: {}",
+        String::from_utf8_lossy(&reply.payload)
+    );
+
+    // Its own rows must show, or an empty answer would prove nothing.
+    for (cid, filter, expected) in [
+        (33, format!("WHERE id = {own}"), vec![own]),
+        (34, format!("WHERE id = {foreign}"), vec![]),
+        (35, String::new(), vec![tenant_local, own]),
+        (36, "WHERE v = 7".to_string(), vec![tenant_local, own]),
+        (37, "WHERE tenant_id = 'globex'".to_string(), vec![]),
     ] {
-        let reply = b103_send_sql(&mut tenant_writer, 31, &sql).await;
-        assert_eq!(reply.kind, MessageKind::Error, "remote tenant query: {sql}");
-        assert!(
-            String::from_utf8_lossy(&reply.payload).contains("protected collection"),
-            "unexpected tenant denial for {sql}: {}",
-            String::from_utf8_lossy(&reply.payload)
+        let sql = format!("SELECT id FROM b103_tenant_events {filter}");
+        assert_eq!(
+            b103_select_ids(&mut tenant_writer, cid, &sql).await,
+            expected,
+            "{sql}"
         );
     }
 
-    let rls_allowed = b103_send_sql(
-        &mut writer,
-        40,
-        &format!("INSERT INTO b103_rls_events (id, v) VALUES ({rls_local}, 7)"),
-    )
-    .await;
-    assert_eq!(rls_allowed.kind, MessageKind::Result);
-    for sql in [
-        format!("INSERT INTO b103_rls_events (id, v) VALUES ({rls_remote}, 99)"),
-        format!("SELECT id FROM b103_rls_events WHERE id={rls_remote}"),
+    // Changes to the other tenant's row may be refused or hit nothing.
+    for (cid, sql) in [
+        (
+            38,
+            format!("UPDATE b103_tenant_events SET v = 99 WHERE id = {foreign}"),
+        ),
+        (
+            39,
+            format!("DELETE FROM b103_tenant_events WHERE id = {foreign}"),
+        ),
     ] {
-        let reply = b103_send_sql(&mut writer, 41, &sql).await;
-        assert_eq!(reply.kind, MessageKind::Error, "remote RLS query: {sql}");
+        b103_send_sql(&mut tenant_writer, cid, &sql).await;
+    }
+    let sql = format!("SELECT id FROM b103_tenant_events WHERE id = {foreign} AND v = 7");
+    assert_eq!(
+        b103_select_ids(&mut other_tenant, 45, &sql).await,
+        [foreign],
+        "another tenant's row was changed or deleted"
+    );
+    let stored = |node: &LiveClusterNode, table: &str, key: i64| {
+        let mut found = Vec::new();
+        node.runtime
+            .db()
+            .store()
+            .get_collection(table)
+            .expect("collection on every node")
+            .scan_for_each(None, |entity| {
+                if let Some(row) = entity.data.as_row() {
+                    if val_as_i64(row.get_field("id")) == Some(key) {
+                        found.push(val_as_i64(row.get_field("v")));
+                    }
+                }
+                true
+            });
+        found
+    };
+    assert_eq!(
+        stored(&nodes[1], "b103_tenant_events", foreign),
+        [Some(7)],
+        "another tenant's row changed"
+    );
+    assert_eq!(stored(&nodes[1], "b103_tenant_events", own), [Some(7)]);
+    for node in &nodes {
         assert!(
-            String::from_utf8_lossy(&reply.payload).contains("protected collection"),
-            "unexpected RLS denial for {sql}: {}",
-            String::from_utf8_lossy(&reply.payload)
+            stored(node, "b103_tenant_events", refused).is_empty(),
+            "{} stored a refused row",
+            node.node_id
+        );
+    }
+
+    let [rls_refused, rls_other] = rls_remote[..] else {
+        panic!("two remote policy keys expected");
+    };
+    for (cid, key, v, allowed) in [
+        (40, rls_local, 7, true),
+        (41, rls_other, 7, true),
+        (42, rls_refused, 99, false),
+    ] {
+        let sql = format!("INSERT INTO b103_rls_events (id, v) VALUES ({key}, {v})");
+        let reply = b103_send_sql(&mut writer, cid, &sql).await;
+        let text = String::from_utf8_lossy(&reply.payload).into_owned();
+        if allowed {
+            assert_eq!(reply.kind, MessageKind::Result, "{sql}: {text}");
+        } else {
+            assert_eq!(reply.kind, MessageKind::Error, "{sql}: {text}");
+            assert!(
+                text.contains("row-level security"),
+                "unexpected RLS denial: {text}"
+            );
+        }
+    }
+    for node in &nodes {
+        assert!(
+            stored(node, "b103_rls_events", rls_refused).is_empty(),
+            "{} stored a row its policy refuses",
+            node.node_id
+        );
+    }
+    assert_eq!(stored(&nodes[1], "b103_rls_events", rls_other), [Some(7)]);
+    // No policy allows SELECT, so no row shows, wherever it is stored.
+    for (cid, filter) in [
+        (43, format!("WHERE id = {rls_local}")),
+        (44, format!("WHERE id = {rls_other}")),
+        (46, String::new()),
+    ] {
+        let sql = format!("SELECT id FROM b103_rls_events {filter}");
+        assert!(
+            b103_select_ids(&mut writer, cid, &sql).await.is_empty(),
+            "{sql}"
         );
     }
 
@@ -5644,5 +5839,742 @@ async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
 
     for n in nodes {
         n.kill();
+    }
+}
+
+/// A PostgreSQL client that sends plain statements, as `psql` does.
+struct PlainPg(TcpStream);
+
+impl PlainPg {
+    fn connect(port: u16, user: &str, tenant: Option<&str>) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect PostgreSQL");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        let mut client = Self(stream);
+        let mut startup = (3u32 << 16).to_be_bytes().to_vec();
+        startup.extend_from_slice(format!("user\0{user}\0database\0reddb\0").as_bytes());
+        if let Some(tenant) = tenant {
+            startup.extend_from_slice(format!("tenant\0{tenant}\0").as_bytes());
+        }
+        startup.push(0);
+        let length = (startup.len() as u32 + 4).to_be_bytes();
+        client.0.write_all(&length).expect("startup length");
+        client.0.write_all(&startup).expect("startup");
+        loop {
+            match client.read() {
+                (b'R', body) if body == 3u32.to_be_bytes() => {
+                    client.send(b'p', b"b98-test-password\0");
+                }
+                (b'E', body) => panic!("login of {user}: {}", String::from_utf8_lossy(&body)),
+                (b'Z', _) => return client,
+                _ => {}
+            }
+        }
+    }
+
+    fn send(&mut self, tag: u8, body: &[u8]) {
+        let mut frame = vec![tag];
+        frame.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+        frame.extend_from_slice(body);
+        self.0.write_all(&frame).expect("send");
+    }
+
+    fn read(&mut self) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 5];
+        self.0.read_exact(&mut head).expect("answer");
+        let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0; length - 4];
+        self.0.read_exact(&mut body).expect("answer body");
+        (head[0], body)
+    }
+
+    /// The command tag, or the error. `rows` go out if the server asks for them.
+    fn copy(&mut self, sql: &str, rows: &str) -> Result<String, String> {
+        self.send(b'Q', format!("{sql}\0").as_bytes());
+        let mut answer = Err("no answer".to_string());
+        loop {
+            match self.read() {
+                (b'G', _) => {
+                    self.send(b'd', rows.as_bytes());
+                    self.send(b'c', b"");
+                }
+                (b'C', body) => {
+                    answer = Ok(String::from_utf8_lossy(&body)
+                        .trim_end_matches('\0')
+                        .to_string());
+                }
+                (b'E', body) => {
+                    answer = Err(String::from_utf8_lossy(&body).replace('\0', " "));
+                }
+                (b'Z', _) => return answer,
+                _ => {}
+            }
+        }
+    }
+
+    fn run(&mut self, sql: &str) -> Result<String, String> {
+        self.copy(sql, "")
+    }
+}
+
+async fn serve_postgres(runtime: &RedDBRuntime) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind PostgreSQL");
+    let address = listener.local_addr().expect("address");
+    let runtime = Arc::new(runtime.clone());
+    let config = reddb_server::wire::postgres::PgWireConfig {
+        bind_addr: address.to_string(),
+        ..Default::default()
+    };
+    let task = tokio::spawn(async move {
+        let _ = reddb_server::wire::postgres::start_pg_wire_listener_on(listener, config, runtime)
+            .await;
+    });
+    (address.port(), task)
+}
+
+/// Every row of `table` as `id=v`, in the order of the ids.
+fn ids_and_values(runtime: &RedDBRuntime, table: &str) -> Vec<String> {
+    let answer = exec_sql(runtime, &format!("SELECT id, v FROM {table}")).expect("read");
+    let mut rows: Vec<(i64, String)> = answer
+        .result
+        .records
+        .iter()
+        .map(|row| {
+            let text = match row.get("v") {
+                Some(Value::Text(text)) => text.to_string(),
+                other => format!("{other:?}"),
+            };
+            (val_as_i64(row.get("id")).expect("id"), text)
+        })
+        .collect();
+    rows.sort();
+    rows.iter().map(|(id, v)| format!("{id}={v}")).collect()
+}
+
+/// What this server holds, whoever may read it. A copy can arrive a moment
+/// after the confirmation.
+fn assert_stored(runtime: &RedDBRuntime, table: &str, wanted: &[String]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut rows = Vec::new();
+        runtime
+            .db()
+            .store()
+            .get_collection(table)
+            .expect("table")
+            .scan_for_each(None, |entity| {
+                if let Some(row) = entity.data.as_row() {
+                    let id = val_as_i64(row.get_field("id")).expect("id");
+                    let text = match row.get_field("v") {
+                        Some(Value::Text(text)) => text.to_string(),
+                        other => val_as_i64(other).expect("v").to_string(),
+                    };
+                    rows.push((id, text));
+                }
+                true
+            });
+        rows.sort();
+        let rows: Vec<String> = rows.iter().map(|(id, v)| format!("{id}={v}")).collect();
+        if rows == wanted {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{table}: {rows:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Writes that carry no SQL, over HTTP.
+fn direct_http_writes(table: &str, rid: u64) -> Vec<(&'static str, String, &'static str)> {
+    let path = |rest: &str| format!("/collections/{table}{rest}");
+    vec![
+        ("POST", path("/rows"), r#"{"fields":{"id":900,"v":"x"}}"#),
+        (
+            "POST",
+            path("/bulk/rows"),
+            r#"{"items":[{"fields":{"id":901,"v":"x"}}]}"#,
+        ),
+        ("POST", path("/batch"), r#"[{"fields":{"id":902,"v":"x"}}]"#),
+        ("POST", path("/documents"), r#"{"body":{"a":1}}"#),
+        ("POST", path("/nodes"), r#"{"label":"a","node_type":"x"}"#),
+        (
+            "POST",
+            path("/vectors"),
+            r#"{"dense":[1,2,3],"content":"c"}"#,
+        ),
+        ("PUT", path("/kvs/k"), r#"{"value":"x"}"#),
+        ("DELETE", path("/kvs/k"), ""),
+        ("POST", path("/kvs/invalidate_tags"), r#"{"tags":["x"]}"#),
+        (
+            "PATCH",
+            path(&format!("/entities/{rid}")),
+            r#"{"fields":{"v":"patched"}}"#,
+        ),
+        ("DELETE", path(&format!("/entities/{rid}")), ""),
+        (
+            "POST",
+            "/collections".to_string(),
+            r#"{"name":"b635_made"}"#,
+        ),
+    ]
+}
+
+/// B-635: a write that did not come over `POST /query` changed only what the
+/// server that got it holds. The client read "ok".
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn every_write_reaches_all_rows_or_is_refused() {
+    use reddb_wire::redwire::MessageKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    for (index, node) in nodes.iter().enumerate() {
+        let table = format!("w{index}");
+        let (pg_port, pg_task) = serve_postgres(&node.runtime).await;
+        let (statements, runtime) = (table.clone(), node.runtime.clone());
+        let mut pg = tokio::task::spawn_blocking(move || {
+            let mut pg = PlainPg::connect(pg_port, "reddb", None);
+            let table = statements;
+            pg.run(&format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, v TEXT)"
+            ))
+            .expect("CREATE TABLE");
+            pg.run(&format!(
+                "INSERT INTO {table} (id, v) VALUES (1, 'a'), (2, 'a'), (3, 'a'), (4, 'a'), \
+                 (5, 'a'), (6, 'a'), (7, 'a'), (8, 'a')"
+            ))
+            .expect("INSERT of many rows");
+            for id in 9..=16 {
+                pg.run(&format!("INSERT INTO {table} (id, v) VALUES ({id}, 'a')"))
+                    .expect("INSERT of one row");
+            }
+            assert_eq!(
+                pg.run(&format!("UPDATE {table} SET v = 'b' WHERE id > 8")),
+                Ok("UPDATE 8".into())
+            );
+            assert_eq!(
+                pg.run(&format!("DELETE FROM {table} WHERE id <= 4")),
+                Ok("DELETE 4".into())
+            );
+            let mut wanted: Vec<String> = (5..=8).map(|id| format!("{id}=a")).collect();
+            wanted.extend((9..=16).map(|id| format!("{id}=b")));
+            assert_eq!(ids_and_values(&runtime, &table), wanted);
+            pg
+        })
+        .await
+        .expect("PostgreSQL");
+        for other in &nodes {
+            assert!(
+                other.runtime.db().store().get_collection(&table).is_some(),
+                "a table made over PostgreSQL is missing on {}",
+                other.node_id
+            );
+        }
+
+        // RedWire: what `insert`, `bulkInsert` and `delete` of the clients send.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redwire");
+        let address = listener.local_addr().expect("address");
+        let shared = Arc::new(node.runtime.clone());
+        let wire_task = tokio::spawn(async move {
+            let _ = reddb_server::wire::redwire::start_redwire_listener_on(listener, shared).await;
+        });
+        let mut wire = redwire_connect_anonymous(address).await;
+        let mut correlation = 10;
+        let mut ask = async |kind: MessageKind, payload: Vec<u8>| {
+            correlation += 1;
+            let frame = reddb_wire::redwire::build_request_frame(correlation, kind, payload)
+                .expect("frame");
+            reddb_wire::redwire::write_frame_async(&mut wire, &frame)
+                .await
+                .expect("send");
+            let answer = reddb_wire::redwire::read_frame_async(&mut wire)
+                .await
+                .expect("answer");
+            (
+                answer.kind,
+                String::from_utf8_lossy(&answer.payload).into_owned(),
+            )
+        };
+        let many: Vec<String> = (17..=28)
+            .map(|id| format!(r#"{{"id":{id},"v":"c"}}"#))
+            .collect();
+        for body in [
+            format!(r#"{{"collection":"{table}","payload":{{"id":29,"v":"c"}}}}"#),
+            format!(
+                r#"{{"collection":"{table}","payloads":[{}]}}"#,
+                many.join(",")
+            ),
+        ] {
+            let (kind, text) = ask(MessageKind::BulkInsert, body.into_bytes()).await;
+            assert_eq!(kind, MessageKind::BulkOk, "{text}");
+        }
+        let (runtime, name) = (node.runtime.clone(), table.clone());
+        let rids: Vec<u64> = tokio::task::spawn_blocking(move || {
+            exec_sql(&runtime, &format!("SELECT rid FROM {name} WHERE id > 24"))
+                .expect("rids")
+                .result
+                .records
+                .iter()
+                .map(|row| val_as_i64(row.get("rid")).expect("rid") as u64)
+                .collect()
+        })
+        .await
+        .expect("join");
+        assert_eq!(rids.len(), 5);
+        for rid in &rids[..4] {
+            let body = format!(r#"{{"collection":"{table}","id":"{rid}"}}"#);
+            let (kind, text) = ask(MessageKind::Delete, body.into_bytes()).await;
+            assert_eq!(kind, MessageKind::DeleteOk, "{text}");
+        }
+
+        // Without SQL nothing knows the owner, so these are refused.
+        let typed =
+            reddb_wire::redwire::encode_typed_insert(&reddb_wire::redwire::TypedInsertRequest {
+                collection: table.clone(),
+                fields: vec![reddb_wire::redwire::TypedInsertField {
+                    name: "id".into(),
+                    value: reddb_wire::query_with_params::ParamValue::Int(903),
+                }],
+            })
+            .expect("typed insert");
+        let (kind, text) = ask(MessageKind::TypedInsert, typed).await;
+        assert_eq!(kind, MessageKind::Error, "{text}");
+        assert!(text.contains("query()"), "{text}");
+
+        let start = reddb_wire::redwire::encode_bulk_stream_start_payload(&table, &["id", "v"])
+            .expect("stream start");
+        assert_eq!(
+            ask(MessageKind::BulkStreamStart, start).await.0,
+            MessageKind::BulkStreamAck
+        );
+        let rows = reddb_wire::redwire::encode_bulk_stream_rows_payload(
+            &[vec![
+                reddb_wire::legacy::WireValue::I64(904),
+                reddb_wire::legacy::WireValue::Text("x".into()),
+            ]],
+            2,
+        )
+        .expect("stream rows");
+        let frame = reddb_wire::redwire::build_request_frame(5, MessageKind::BulkStreamRows, rows)
+            .expect("frame");
+        // Rows have no answer of their own.
+        reddb_wire::redwire::write_frame_async(&mut wire, &frame)
+            .await
+            .expect("send rows");
+        let commit =
+            reddb_wire::redwire::build_request_frame(6, MessageKind::BulkStreamCommit, Vec::new())
+                .expect("frame");
+        reddb_wire::redwire::write_frame_async(&mut wire, &commit)
+            .await
+            .expect("send commit");
+        let answer = reddb_wire::redwire::read_frame_async(&mut wire)
+            .await
+            .expect("answer");
+        assert_eq!(answer.kind, MessageKind::Error);
+
+        let (port, runtime, name) = (node.http_port, node.runtime.clone(), table.clone());
+        let kept = rids[4];
+        tokio::task::spawn_blocking(move || {
+            for (method, path, body) in direct_http_writes(&name, kept) {
+                let (status, _, text) = http_request(port, method, &path, Some(body));
+                assert_eq!(status, 400, "{method} {path}: {text}");
+                assert!(text.contains("POST /query"), "{method} {path}: {text}");
+            }
+            let refused = pg.copy(&format!("COPY {name} (id, v) FROM STDIN"), "905\tx\n");
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("POST /query")),
+                "COPY: {refused:?}"
+            );
+            // Statements that one server could undo and another not.
+            pg.run("BEGIN").expect("BEGIN");
+            for id in 906..=909 {
+                let refused = pg.run(&format!("INSERT INTO {name} (id, v) VALUES ({id}, 'x')"));
+                assert!(refused.is_err(), "a write in a transaction: {refused:?}");
+            }
+            pg.run("ROLLBACK").expect("ROLLBACK");
+            pg.run(&format!("INSERT INTO {name} (id, v) VALUES (30, 'd')"))
+                .expect("INSERT after a refused transaction");
+
+            let rows = ids_and_values(&runtime, &name);
+            assert_eq!(rows.len(), 12 + 13 - 4 + 1, "{rows:?}");
+            assert!(
+                rows.iter()
+                    .all(|row| row.split('=').next().unwrap().parse::<i64>().unwrap() <= 30),
+                "a refused row was stored: {rows:?}"
+            );
+            // A stream of rows over HTTP makes statements of its own.
+            let lines: String = (31..=42)
+                .map(|id| format!("{{\"row\":{{\"id\":{id},\"v\":\"e\"}}}}\n"))
+                .collect();
+            let body = format!(
+                "{{\"open\":{{\"target\":\"{name}\",\"columns\":[\"id\",\"v\"]}}}}\n{lines}"
+            );
+            let (status, _, text) = http_request_as(
+                port,
+                "POST",
+                "/streams/input",
+                "application/x-ndjson",
+                Some(&body),
+            );
+            assert_eq!(status, 200, "{text}");
+            assert_eq!(
+                ids_and_values(&runtime, &name).len(),
+                rows.len() + 12,
+                "{text}"
+            );
+            pg.run(&format!("ALTER TABLE {name} ADD COLUMN extra TEXT"))
+                .expect("ALTER TABLE");
+        })
+        .await
+        .expect("refusals");
+        for other in &nodes {
+            let columns = other
+                .runtime
+                .db()
+                .collection_contract(&table)
+                .expect("definition")
+                .declared_columns
+                .len();
+            assert_eq!(columns, 3, "ALTER TABLE did not reach {}", other.node_id);
+        }
+        let (runtime, name) = (node.runtime.clone(), table.clone());
+        tokio::task::spawn_blocking(move || {
+            PlainPg::connect(pg_port, "reddb", None)
+                .run(&format!("DROP TABLE {name}"))
+                .expect("DROP TABLE");
+            drop(runtime);
+        })
+        .await
+        .expect("drop");
+        for other in &nodes {
+            assert!(
+                other.runtime.db().store().get_collection(&table).is_none(),
+                "DROP TABLE did not reach {}",
+                other.node_id
+            );
+        }
+        pg_task.abort();
+        wire_task.abort();
+    }
+    for node in nodes {
+        node.kill();
+    }
+}
+
+/// A plain statement over PostgreSQL runs with the rights and the tenant of its
+/// connection, on whichever server the row lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn plain_postgres_statements_keep_the_rights_of_the_connection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster_with_lease_and_auth(
+        dir.path(),
+        CommitPolicy::Quorum,
+        6,
+        2500,
+        2200,
+        true,
+    )
+    .await;
+    let runtime = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for sql in [
+            "CREATE TABLE plain (id BIGINT PRIMARY KEY, v TEXT)",
+            "CREATE TABLE owned (id BIGINT PRIMARY KEY, tenant_id TEXT, v TEXT) TENANT BY (tenant_id)",
+            "CREATE TABLE small (id BIGINT PRIMARY KEY, v BIGINT)",
+            "CREATE POLICY small_only ON small FOR INSERT USING (v < 10)",
+            "ALTER TABLE small ENABLE ROW LEVEL SECURITY",
+        ] {
+            exec_sql(&runtime, sql).expect(sql);
+        }
+    })
+    .await
+    .expect("tables");
+    for node in &nodes {
+        node.runtime
+            .auth_store()
+            .expect("auth store")
+            .create_user_in_tenant(
+                Some("globex"),
+                "b635_other_tenant",
+                "b98-test-password",
+                reddb_server::auth::Role::Write,
+            )
+            .expect("a user of another tenant");
+    }
+    let (port, task) = serve_postgres(&nodes[0].runtime).await;
+    let runtime = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut writer = PlainPg::connect(port, "b98_writer", None);
+        let mut reader = PlainPg::connect(port, "b98_reader", None);
+        let mut acme = PlainPg::connect(port, "b98_tenant_writer", Some("acme"));
+        let mut globex = PlainPg::connect(port, "b635_other_tenant", Some("globex"));
+        for id in 1..=12 {
+            globex
+                .run(&format!(
+                    "INSERT INTO owned (id, tenant_id, v) VALUES ({id}, 'globex', 'theirs')"
+                ))
+                .expect("rows of another tenant");
+        }
+        for id in 1..=12 {
+            writer
+                .run(&format!("INSERT INTO plain (id, v) VALUES ({id}, 'a')"))
+                .expect("a user who may write");
+            for sql in [
+                format!("INSERT INTO plain (id, v) VALUES ({}, 'x')", id + 100),
+                format!("UPDATE plain SET v = 'x' WHERE id = {id}"),
+                format!("DELETE FROM plain WHERE id = {id}"),
+            ] {
+                assert!(reader.run(&sql).is_err(), "a user who may only read: {sql}");
+            }
+
+            acme.run(&format!(
+                "INSERT INTO owned (id, tenant_id, v) VALUES ({}, 'acme', 'ours')",
+                id + 100
+            ))
+            .expect("a row of the own tenant");
+            let foreign = format!(
+                "INSERT INTO owned (id, tenant_id, v) VALUES ({}, 'globex', 'x')",
+                id + 200
+            );
+            assert!(acme.run(&foreign).is_err(), "{foreign}");
+            // Refused, or no row to change: both are right.
+            for sql in [
+                format!("UPDATE owned SET v = 'x' WHERE id = {id}"),
+                format!("DELETE FROM owned WHERE id = {id}"),
+            ] {
+                let _ = acme.run(&sql);
+            }
+
+            writer
+                .run(&format!("INSERT INTO small (id, v) VALUES ({id}, 7)"))
+                .expect("a row that the policy allows");
+            let large = format!("INSERT INTO small (id, v) VALUES ({}, 70)", id + 100);
+            assert!(writer.run(&large).is_err(), "{large}");
+        }
+        assert_eq!(
+            acme.run("UPDATE owned SET v = 'changed'"),
+            Ok("UPDATE 12".into())
+        );
+        let _ = acme.run("DELETE FROM owned WHERE v = 'theirs'");
+        let wanted: Vec<String> = (1..=12).map(|id| format!("{id}=a")).collect();
+        assert_eq!(ids_and_values(&runtime, "plain"), wanted);
+        let theirs = (1..=12).map(|id| format!("{id}=theirs"));
+        let ours = (101..=112).map(|id| format!("{id}=changed"));
+        assert_stored(&runtime, "owned", &theirs.chain(ours).collect::<Vec<_>>());
+        let small: Vec<String> = (1..=12).map(|id| format!("{id}=7")).collect();
+        assert_stored(&runtime, "small", &small);
+    })
+    .await
+    .expect("statements");
+    task.abort();
+    for node in nodes {
+        node.kill();
+    }
+}
+
+/// `SELECT` on one table over PostgreSQL gives every row or an error, never a
+/// part of them.
+/// With one snapshot for the transaction, as after a plain `BEGIN`, the rows
+/// must all be on this server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn postgres_reads_give_every_row_or_an_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    let port = nodes[0].http_port;
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        let policy = r#"{"collection":"two","replication_factor":2}"#;
+        http_request(port, "POST", "/cluster/tiering/policy", Some(policy))
+    })
+    .await
+    .expect("policy");
+    assert_eq!(status, 200, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !nodes
+        .iter()
+        .all(|node| node.coordinator.tiering_policies().len() == 1)
+    {
+        assert!(Instant::now() < deadline, "the policy did not arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let wanted: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
+    let runtimes: Vec<RedDBRuntime> = nodes.iter().map(|node| node.runtime.clone()).collect();
+    let rows = wanted.clone();
+    tokio::task::spawn_blocking(move || {
+        for table in ["three", "two"] {
+            exec_sql(
+                &runtimes[0],
+                &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, v TEXT)"),
+            )
+            .expect("CREATE TABLE");
+            for id in 1..=30 {
+                exec_sql(
+                    &runtimes[0],
+                    &format!("INSERT INTO {table} (id, v) VALUES ({id}, 'a')"),
+                )
+                .expect("INSERT");
+            }
+        }
+        for runtime in &runtimes {
+            assert_stored(runtime, "three", &rows);
+        }
+    })
+    .await
+    .expect("tables");
+
+    for (server, node) in nodes.iter().enumerate() {
+        let (pg_port, task) = serve_postgres(&node.runtime).await;
+        let writer = nodes[(server + 1) % 3].runtime.clone();
+        let own = node.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut pg = PlainPg::connect(pg_port, "reddb", None);
+            // Each earlier server added one row to `three`.
+            let rows = 30 + server;
+            for begin in [None, Some("BEGIN ISOLATION LEVEL READ COMMITTED")] {
+                if let Some(begin) = begin {
+                    pg.run(begin).expect(begin);
+                }
+                for (table, count) in [("three", rows), ("two", 30)] {
+                    let read = pg.run(&format!("SELECT id, v FROM {table}"));
+                    assert_eq!(read, Ok(format!("SELECT {count}")), "{table} {begin:?}");
+                }
+                for table in ["three", "two"] {
+                    for id in 1..=6 {
+                        let read = pg.run(&format!("SELECT id, v FROM {table} WHERE id = {id}"));
+                        assert_eq!(read, Ok("SELECT 1".to_string()), "{table} {id} {begin:?}");
+                    }
+                }
+                if begin.is_some() {
+                    pg.run("COMMIT").expect("COMMIT");
+                }
+            }
+            for level in ["", "REPEATABLE READ", "SERIALIZABLE"] {
+                let begin = match level {
+                    "" => "BEGIN".to_string(),
+                    level => format!("BEGIN ISOLATION LEVEL {level}"),
+                };
+                pg.run(&begin).expect("BEGIN");
+                for sql in [
+                    "SELECT id, v FROM three",
+                    "SELECT id FROM three WHERE id IN (SELECT id FROM three)",
+                    "WITH all_rows AS (SELECT id FROM three) SELECT id FROM all_rows",
+                ] {
+                    assert_eq!(pg.run(sql), Ok(format!("SELECT {rows}")), "{level} {sql}");
+                }
+                for id in 1..=6 {
+                    let read = pg.run(&format!("SELECT id, v FROM three WHERE id = {id}"));
+                    assert_eq!(read, Ok("SELECT 1".to_string()), "{id} {level}");
+                }
+                if level == "SERIALIZABLE" {
+                    // The transaction keeps its first view.
+                    let id = 101 + server;
+                    exec_sql(
+                        &writer,
+                        &format!("INSERT INTO three (id, v) VALUES ({id}, 'a')"),
+                    )
+                    .expect("INSERT of another client");
+                    let mut now: Vec<String> = (1..=30).map(|id| format!("{id}=a")).collect();
+                    now.extend((101..=id).map(|id| format!("{id}=a")));
+                    assert_stored(&own, "three", &now);
+                    let read = pg.run("SELECT id, v FROM three");
+                    assert_eq!(read, Ok(format!("SELECT {rows}")), "{level}");
+                }
+                pg.run("COMMIT").expect("COMMIT");
+
+                // One table that is only partly here is enough to refuse.
+                for sql in [
+                    "SELECT id, v FROM two",
+                    "SELECT id FROM three WHERE id IN (SELECT id FROM two)",
+                    "SELECT id FROM three WHERE id NOT IN (SELECT id FROM two)",
+                ] {
+                    pg.run(&begin).expect("BEGIN");
+                    let refused = pg.run(sql).expect_err(sql);
+                    assert!(refused.contains("READ COMMITTED"), "{sql}: {refused}");
+                    pg.run("ROLLBACK").expect("ROLLBACK");
+                }
+
+                let mut refusals = 0;
+                for id in 1..=30 {
+                    pg.run(&begin).expect("BEGIN");
+                    match pg.run(&format!("SELECT id, v FROM two WHERE id = {id}")) {
+                        Ok(read) => assert_eq!(read, "SELECT 1", "{id} {level}"),
+                        Err(refused) => {
+                            assert!(refused.contains("READ COMMITTED"), "{refused}");
+                            refusals += 1;
+                        }
+                    }
+                    pg.run("ROLLBACK").expect("ROLLBACK");
+                }
+                assert!((1..30).contains(&refusals), "{refusals} {level}");
+            }
+        })
+        .await
+        .expect("reads");
+        task.abort();
+    }
+    for node in nodes {
+        node.kill();
+    }
+}
+
+/// Outside a cluster nothing of this is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_without_sql_work_outside_a_cluster() {
+    use reddb_server::replication::ReplicationConfig;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, primary) in [("single", false), ("primary", true)] {
+        let mut options = RedDBOptions::persistent(dir.path().join(name).join("data.rdb"));
+        std::fs::create_dir_all(dir.path().join(name)).expect("folder");
+        if primary {
+            options = options.with_replication(ReplicationConfig::primary());
+        }
+        let runtime = tokio::task::spawn_blocking(move || RedDBRuntime::with_options(options))
+            .await
+            .expect("join")
+            .expect("open");
+        let (listener, port) = bind_free_tcp();
+        let server = RedDBServer::with_options(
+            runtime.clone(),
+            ServerOptions {
+                bind_addr: format!("127.0.0.1:{port}"),
+                ..ServerOptions::default()
+            },
+        );
+        let _http = server.serve_in_background_on(listener);
+        let (pg_port, task) = serve_postgres(&runtime).await;
+        tokio::task::spawn_blocking(move || {
+            let mut pg = PlainPg::connect(pg_port, "reddb", None);
+            pg.run("CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)")
+                .expect("CREATE TABLE");
+            pg.run("INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'a')")
+                .expect("INSERT");
+            pg.copy("COPY t (id, v) FROM STDIN", "3\ta\n4\ta\n")
+                .expect("COPY");
+            pg.run("BEGIN").expect("BEGIN");
+            pg.run("INSERT INTO t (id, v) VALUES (5, 'a')")
+                .expect("INSERT in a transaction");
+            pg.run("COMMIT").expect("COMMIT");
+            for (path, body) in [
+                ("/collections/t/rows", r#"{"fields":{"id":6,"v":"a"}}"#),
+                (
+                    "/collections/t/bulk/rows",
+                    r#"{"items":[{"fields":{"id":7,"v":"a"}}]}"#,
+                ),
+                ("/collections", r#"{"name":"made"}"#),
+            ] {
+                let (status, _, text) = http_request(port, "POST", path, Some(body));
+                assert_eq!(status, 200, "{name} {path}: {text}");
+            }
+            let wanted: Vec<String> = (1..=7).map(|id| format!("{id}=a")).collect();
+            assert_eq!(ids_and_values(&runtime, "t"), wanted, "{name}");
+        })
+        .await
+        .expect("statements");
+        task.abort();
     }
 }

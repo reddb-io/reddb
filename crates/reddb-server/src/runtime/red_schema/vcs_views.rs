@@ -6,6 +6,7 @@
 
 use super::helpers::*;
 use super::*;
+use crate::runtime::request_connection::lasting_connection_id;
 
 fn isolation_level_name(level: crate::storage::transaction::IsolationLevel) -> &'static str {
     match level {
@@ -41,7 +42,7 @@ pub(super) fn commits_snapshot(
             connection_id: if hash.is_some() {
                 0
             } else {
-                current_connection_id()
+                lasting_connection_id()
             },
             range,
         })?
@@ -116,12 +117,13 @@ pub(super) fn status_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unified
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-    let connection_id = current_connection_id();
-    let status = runtime.vcs_status(crate::application::vcs::StatusInput { connection_id })?;
+    let status = runtime.vcs_status(crate::application::vcs::StatusInput {
+        connection_id: lasting_connection_id(),
+    })?;
     let isolation = runtime
         .inner
         .transaction_state
-        .context(connection_id)
+        .context(current_connection_id())
         .map(|ctx| ctx.isolation);
     Ok(vec![UnifiedRecord::with_schema(
         schema,
@@ -164,7 +166,7 @@ pub(super) fn conflicts_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unif
             .collect::<Vec<_>>(),
     );
     let status = runtime.vcs_status(crate::application::vcs::StatusInput {
-        connection_id: current_connection_id(),
+        connection_id: lasting_connection_id(),
     })?;
     let Some(merge_state_id) = status.merge_state_id else {
         return Ok(Vec::new());

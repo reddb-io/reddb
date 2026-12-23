@@ -1,5 +1,6 @@
 //! Projection-value evaluation and projection scalar helpers.
 use super::*;
+use crate::runtime::authz::privilege::semantic_cache_scope;
 
 pub(in crate::runtime) fn eval_projection_value(
     proj: &Projection,
@@ -265,10 +266,9 @@ pub(in crate::runtime::join_filter) fn semantic_cache_get(
     args: &[Projection],
     source: &UnifiedRecord,
 ) -> Option<Value> {
-    // args[0] = namespace (reserved, currently ignored)
-    let _ns = resolve_scalar_arg(args, 0, source)?;
+    let scope = semantic_cache_scope(&resolve_scalar_arg(args, 0, source)?);
     let embedding = resolve_feature_vector(args, 1, source)?;
-    match db.semantic_cache().lookup(&embedding) {
+    match db.semantic_cache().lookup(&scope, &embedding) {
         Some(response) => Some(Value::text(response)),
         None => Some(Value::Null),
     }
@@ -279,7 +279,7 @@ pub(in crate::runtime::join_filter) fn semantic_cache_put(
     args: &[Projection],
     source: &UnifiedRecord,
 ) -> Option<Value> {
-    let _ns = resolve_scalar_arg(args, 0, source)?;
+    let scope = semantic_cache_scope(&resolve_scalar_arg(args, 0, source)?);
     let prompt = match resolve_scalar_arg(args, 1, source)? {
         Value::Text(s) => s.to_string(),
         other => other.display_string(),
@@ -290,7 +290,7 @@ pub(in crate::runtime::join_filter) fn semantic_cache_put(
     };
     let embedding = resolve_feature_vector(args, 3, source)?;
     db.semantic_cache()
-        .insert(prompt, response, embedding, None);
+        .insert(scope, prompt, response, embedding, None);
     Some(Value::Boolean(true))
 }
 
@@ -332,11 +332,8 @@ pub(in crate::runtime::join_filter) fn evaluate_projection_kv_function(
     let collection = projection_path_text(args.first()?)?;
     let key = projection_path_text(args.get(1)?)?;
     if let Some(db) = db {
-        // #1743 — config-collection `KV()` reads are gated on `config:read`.
-        if crate::runtime::impl_core::kv_read_permitted(&collection, &key) {
-            if let Some(value) = super::expr_eval::lookup_latest_kv_value(db, &collection, &key) {
-                return Some(value);
-            }
+        if let Some(value) = super::expr_eval::kv_function_value(db, &collection, &key) {
+            return Some(value);
         }
     }
     args.get(2)
@@ -368,7 +365,9 @@ pub(in crate::runtime::join_filter) fn projection_path_text(
 ) -> Option<String> {
     match projection {
         Projection::Field(field, _) => Some(field_ref_name(field)),
-        Projection::Column(column) => column.strip_prefix("LIT:").map(|text| text.to_string()),
+        Projection::Column(column) => {
+            reddb_rql::projection_literal::literal_text(column).map(str::to_string)
+        }
         Projection::Alias(column, _) => Some(column.clone()),
         _ => None,
     }

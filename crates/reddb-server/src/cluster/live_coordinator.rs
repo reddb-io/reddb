@@ -6856,7 +6856,7 @@ impl LiveClusterCoordinator {
         // Distribute all `k + m` shards in parallel to distinct data nodes.
         let mut set = JoinSet::new();
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2);
-        for (shard, peer) in shards.into_iter().zip(target_peers.into_iter()) {
+        for (shard, peer) in shards.into_iter().zip(target_peers) {
             let coord = Arc::clone(self);
             let coll = collection.to_string();
             let aid = archive_id.clone();
@@ -8463,7 +8463,7 @@ impl LiveClusterCoordinator {
                 if in_transaction {
                     self.txn_aborted.lock().insert(connection_id);
                 }
-                return Err(RedDBError::InvalidOperation(reason));
+                Err(RedDBError::InvalidOperation(reason))
             }
             ClusterStatement::Ddl {
                 collection,
@@ -8688,7 +8688,12 @@ impl LiveClusterCoordinator {
                     return Ok(Some(res));
                 }
 
-                let operation = if in_transaction {
+                // A transaction in READ COMMITTED has no common snapshot, so its
+                // owner can answer a read by key, as it does for a whole table.
+                let snapshot_read = (!is_write)
+                    .then(|| Self::active_cluster_snapshot_isolation(runtime))
+                    .flatten();
+                let operation = if in_transaction && (is_write || snapshot_read.is_some()) {
                     RequestOperation::Transaction
                 } else {
                     RequestOperation::SafePointOp
@@ -8760,6 +8765,17 @@ impl LiveClusterCoordinator {
                         let catalog = self.catalog.read();
                         catalog.plan_route(&self.local_identity, &routed, &policy)
                     };
+                    let elsewhere = matches!(
+                        decision,
+                        RouteDecision::Forward { .. } | RouteDecision::Redirect { .. }
+                    );
+                    if let Some(isolation) = snapshot_read.filter(|_| elsewhere && !local_only) {
+                        return Err(self.reject_cluster_snapshot_read(
+                            connection_id,
+                            isolation,
+                            &collection,
+                        ));
+                    }
 
                     let step = match decision {
                         RouteDecision::Local { range_id, epoch } => {
@@ -8841,17 +8857,6 @@ impl LiveClusterCoordinator {
                             res
                         }
                         RouteDecision::Forward { ref hint } => {
-                            if !is_write && !local_only {
-                                if let Some(isolation) =
-                                    Self::active_cluster_snapshot_isolation(runtime)
-                                {
-                                    return Err(self.reject_cluster_snapshot_read(
-                                        connection_id,
-                                        isolation,
-                                        &collection,
-                                    ));
-                                }
-                            }
                             let forwarded = if is_eligible_single_key_read {
                                 if let Some(sf_key) =
                                     build_sf_key(hint.range_id().value(), hint.epoch().value())
@@ -9290,6 +9295,33 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// Whether the connection is in a transaction that no error has ended.
+    pub(crate) fn in_usable_transaction(&self, runtime: &RedDBRuntime) -> bool {
+        runtime.transaction_characteristics().is_some()
+            && !self
+                .txn_aborted
+                .lock()
+                .contains(&crate::runtime::execution_context::current_connection_id())
+    }
+
+    /// Whether this server has a complete copy of `collection`. A name without
+    /// a placement can be a view over other collections, so it doesn't count.
+    pub(crate) fn has_copy_of_every_range(&self, collection: &str) -> bool {
+        let Ok(id) = CollectionId::new(collection) else {
+            return false;
+        };
+        let catalog = self.catalog.read();
+        let mut ranges = catalog.ranges_for(&id).peekable();
+        ranges.peek().is_some()
+            && ranges.all(|range| {
+                matches!(
+                    range.role_of(&self.local_identity),
+                    RangeRole::Owner | RangeRole::Replica
+                )
+            })
+            && !self.collection_install_incomplete(collection)
+    }
+
     /// Pre-execution fail-closed rejection for `REPEATABLE READ` / `SERIALIZABLE`
     /// reads that require scanning or forwarding to remote cluster owners without
     /// a distributed MVCC snapshot cut (`B-109b`). Transitions the transaction to
@@ -9306,7 +9338,7 @@ impl LiveClusterCoordinator {
         };
         self.txn_aborted.lock().insert(connection_id);
         RedDBError::InvalidOperation(format!(
-            "unsupported in cluster transaction: {label} read on distributed collection `{collection}` across remote/sharded owners requires a distributed MVCC snapshot cut; use READ COMMITTED or autocommit"
+            "unsupported in a cluster: a {label} transaction can't read `{collection}` here, because the rows are on more than one server. Read it outside a transaction, or start the transaction with BEGIN ISOLATION LEVEL READ COMMITTED (a plain BEGIN uses REPEATABLE READ)"
         ))
     }
 
@@ -18823,11 +18855,9 @@ fn extract_single_chunk_bucket_from_where(
                                     reddb_rql::ast::BinOp::Le => {
                                         *upper = Some(upper.map_or(ts, |v| v.min(ts)));
                                     }
-                                    reddb_rql::ast::BinOp::Lt => {
-                                        if ts > 0 {
-                                            let v = ts - 1;
-                                            *upper = Some(upper.map_or(v, |cur| cur.min(v)));
-                                        }
+                                    reddb_rql::ast::BinOp::Lt if ts > 0 => {
+                                        let v = ts - 1;
+                                        *upper = Some(upper.map_or(v, |cur| cur.min(v)));
                                     }
                                     _ => {}
                                 }
@@ -32483,27 +32513,35 @@ mod tests {
             }
         };
 
+        // A write to the indexes during a read makes the server read again, and
+        // the counters then add up. Every read must return the right number of
+        // documents, but only one that ran once shows how many it checked.
+        let lookup = |doc_id: i64, documents: usize| {
+            let sql =
+                format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {doc_id}");
+            for _ in 0..20 {
+                let _ = take_last_cluster_scatter_read_outcome();
+                let read = coord
+                    .intercept_query(&sql, &[], None, 0, true)
+                    .expect("scatter")
+                    .expect("handled by scatter");
+                let outcome = take_last_cluster_scatter_read_outcome();
+                assert!(outcome.enforced, "private scatter scope must enforce");
+                assert!(
+                    outcome.hash_index_probes >= 1,
+                    "expected HASH index probe on scatter leg, got {outcome:?}"
+                );
+                assert_eq!(read.result.records.len(), documents, "{outcome:?}");
+                if outcome.entities_checked == 1 {
+                    return (read, outcome);
+                }
+            }
+            panic!("no read of doc_id {doc_id} checked exactly one HASH candidate");
+        };
+
         // 1. Owned document equality lookup uses HASH index in O(1) without exposing body.
-        let _ = take_last_cluster_scatter_read_outcome();
-        let owned_sql =
-            format!("SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {owned_doc_id}");
-        let owned_res = coord
-            .intercept_query(&owned_sql, &[], None, 0, true)
-            .expect("owned scatter")
-            .expect("handled by scatter");
-        let outcome = take_last_cluster_scatter_read_outcome();
-        assert!(outcome.enforced, "private scatter scope must enforce");
-        assert!(
-            outcome.hash_index_probes >= 1,
-            "expected HASH index probe on scatter leg, got {outcome:?}"
-        );
-        assert!(
-            outcome.entities_checked <= 2,
-            "expected O(1) HASH candidate check (<=2), scanned {} entities",
-            outcome.entities_checked
-        );
+        let (owned_res, outcome) = lookup(owned_doc_id, 1);
         assert_eq!(outcome.entities_accepted, 1);
-        assert_eq!(owned_res.result.records.len(), 1);
         assert_no_private_leak(&owned_res, &["doc_id", "region", "score"]);
         assert_eq!(
             owned_res.result.records[0]
@@ -32514,26 +32552,8 @@ mod tests {
         );
 
         // 2. Non-owner mirror lookup also probes HASH index in O(1) and returns 0 rows.
-        let mirror_sql = format!(
-            "SELECT doc_id, region, score FROM bench_docs WHERE doc_id = {mirrored_doc_id}"
-        );
-        let mirror_res = coord
-            .intercept_query(&mirror_sql, &[], None, 0, true)
-            .expect("mirror scatter")
-            .expect("handled by scatter");
-        let mirror_outcome = take_last_cluster_scatter_read_outcome();
-        assert!(mirror_outcome.enforced);
-        assert!(
-            mirror_outcome.hash_index_probes >= 1,
-            "expected HASH index probe on mirror leg, got {mirror_outcome:?}"
-        );
-        assert!(
-            mirror_outcome.entities_checked <= 2,
-            "mirror leg should only check O(1) HASH candidate, checked {}",
-            mirror_outcome.entities_checked
-        );
+        let (_, mirror_outcome) = lookup(mirrored_doc_id, 0);
         assert_eq!(mirror_outcome.entities_accepted, 0);
-        assert!(mirror_res.result.records.is_empty());
 
         // 3. BTREE range lookup preserves sorted index probe & filters to owned rows only.
         let btree_res = coord

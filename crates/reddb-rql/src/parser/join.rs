@@ -1,6 +1,7 @@
 //! Join query parsing (FROM ... JOIN GRAPH/PATH/TABLE/VECTOR ...)
 
 use super::error::ParseError;
+use super::filter::chain_filters;
 use super::Parser;
 use crate::ast::{
     CompareOp, Expr, FieldRef, Filter, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection,
@@ -129,6 +130,9 @@ impl<'a> Parser<'a> {
 
     /// Parse JOIN query
     pub(crate) fn parse_join_query(&mut self, left: QueryExpr) -> Result<QueryExpr, ParseError> {
+        self.chained_joins += 1;
+        self.check_chained_joins()?;
+
         // Parse join type
         let join_type = if self.consume(&Token::Inner)? {
             self.expect(Token::Join)?;
@@ -243,7 +247,7 @@ impl<'a> Parser<'a> {
     fn parse_table_join_query(
         &mut self,
         left: QueryExpr,
-        join_type: JoinType,
+        mut join_type: JoinType,
     ) -> Result<QueryExpr, ParseError> {
         let lateral =
             matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
@@ -275,7 +279,7 @@ impl<'a> Parser<'a> {
         // CROSS JOIN has no ON clause — emit a sentinel JoinCondition
         // that the runtime join loops treat as "always matches".
         let mut using_columns = Vec::new();
-        let mut on_filter = None;
+        let mut on_filters = Vec::new();
         let on = if matches!(join_type, JoinType::Cross) {
             cross_join_sentinel()
         } else if lateral {
@@ -316,17 +320,14 @@ impl<'a> Parser<'a> {
                 }
                 let left_field = FieldRef::column(left_name, column);
                 let right_field = FieldRef::column(right_name, column);
-                extend_join_filter(&mut on_filter, Filter::IsNotNull(left_field.clone()));
-                extend_join_filter(&mut on_filter, Filter::IsNotNull(right_field.clone()));
+                on_filters.push(Filter::IsNotNull(left_field.clone()));
+                on_filters.push(Filter::IsNotNull(right_field.clone()));
                 if index > 0 {
-                    extend_join_filter(
-                        &mut on_filter,
-                        Filter::CompareFields {
-                            left: left_field,
-                            op: CompareOp::Eq,
-                            right: right_field,
-                        },
-                    );
+                    on_filters.push(Filter::CompareFields {
+                        left: left_field,
+                        op: CompareOp::Eq,
+                        right: right_field,
+                    });
                 }
             }
             JoinCondition {
@@ -335,21 +336,19 @@ impl<'a> Parser<'a> {
             }
         } else {
             self.expect(Token::On)?;
-            self.parse_table_join_condition()?
-        };
-        // Keep the first equality as the join key. The remaining
-        // conjuncts are equivalent to a post-filter for inner joins.
-        if matches!(join_type, JoinType::Inner) && using_columns.is_empty() {
-            while self.consume(&Token::And)? {
-                let condition = self.parse_table_join_condition()?;
-                let conjunct = Filter::CompareFields {
-                    left: condition.left_field,
-                    op: CompareOp::Eq,
-                    right: condition.right_field,
-                };
-                extend_join_filter(&mut on_filter, conjunct);
+            if matches!(join_type, JoinType::Inner) {
+                let (key, conditions) =
+                    self.parse_inner_join_conditions(&left, &table, alias.as_deref())?;
+                on_filters = conditions;
+                key.unwrap_or_else(|| {
+                    // Without a key every combination of rows is tested.
+                    join_type = JoinType::Cross;
+                    cross_join_sentinel()
+                })
+            } else {
+                self.parse_table_join_condition()?
             }
-        }
+        };
         let table_query = if let Some(inner) = source {
             TableQuery::from_subquery(inner, alias)
         } else {
@@ -365,7 +364,7 @@ impl<'a> Parser<'a> {
             lateral,
             using_columns,
             on,
-            filter: on_filter,
+            filter: chain_filters(on_filters, Filter::And),
             group_by: Vec::new(),
             having: None,
             order_by: Vec::new(),
@@ -670,7 +669,7 @@ impl<'a> Parser<'a> {
 
     /// Parse join condition: table.col = node.prop
     fn parse_graph_join_condition(&mut self) -> Result<JoinCondition, ParseError> {
-        let left_field = self.parse_field_ref()?;
+        let left_field = self.parse_join_column()?;
         self.expect(Token::Eq)?;
         let right_first = self.expect_ident()?;
         self.expect(Token::Dot)?;
@@ -693,14 +692,127 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_table_join_condition(&mut self) -> Result<JoinCondition, ParseError> {
-        let left_field = self.parse_field_ref()?;
+        let left_field = self.parse_join_column()?;
         self.expect(Token::Eq)?;
-        let right_field = self.parse_field_ref()?;
+        let right_field = self.parse_join_column()?;
 
         Ok(JoinCondition {
             left_field,
             right_field,
         })
+    }
+
+    /// Parse one side of a join key. `parse_field_ref` accepts any keyword as
+    /// a column name, and would also take `2` or `NULL` for one.
+    fn parse_join_column(&mut self) -> Result<FieldRef, ParseError> {
+        if matches!(
+            self.peek(),
+            Token::Integer(_)
+                | Token::Float(_)
+                | Token::String(_)
+                | Token::True
+                | Token::False
+                | Token::Null
+                | Token::Dollar
+                | Token::Question
+        ) {
+            return Err(ParseError::new(
+                "ON in this JOIN compares a column of each table, not a value",
+                self.position(),
+            ));
+        }
+        self.parse_field_ref()
+    }
+
+    /// Parse the `ON` of an inner join. A condition keeps the same rows there
+    /// as in `WHERE`, so it is read as one: an equality between the two inputs
+    /// becomes the join key and the others filter the joined rows.
+    fn parse_inner_join_conditions(
+        &mut self,
+        left: &QueryExpr,
+        table: &str,
+        alias: Option<&str>,
+    ) -> Result<(Option<JoinCondition>, Vec<Filter>), ParseError> {
+        let mut conditions = Vec::new();
+        let mut pending = vec![self.parse_filter()?];
+        while let Some(filter) = pending.pop() {
+            if let Filter::And(first, second) = filter {
+                pending.push(*second);
+                pending.push(*first);
+            } else {
+                conditions.push(filter);
+            }
+        }
+
+        // None when the qualifier is missing, unknown or names both inputs.
+        let is_right = |field: &FieldRef| {
+            let FieldRef::TableColumn { table: name, .. } = field else {
+                return None;
+            };
+            let right = [Some(table), alias]
+                .into_iter()
+                .flatten()
+                .any(|known| known.eq_ignore_ascii_case(name));
+            (right != join_input_is_named(left, name)).then_some(right)
+        };
+        let sides: Vec<_> = conditions
+            .iter()
+            .map(|condition| {
+                compared_columns(condition)
+                    .map(|(first, second)| (is_right(first), is_right(second)))
+            })
+            .collect();
+        // Prefer a pair that is known to span both inputs. Two columns of the
+        // same input cannot be the key.
+        let key = sides
+            .iter()
+            .position(|side| matches!(side, Some((Some(first), Some(second))) if first != second))
+            .or_else(|| {
+                sides
+                    .iter()
+                    .position(|side| matches!(side, Some((None, _) | (_, None))))
+            });
+        let key = key
+            .map(|index| conditions.remove(index))
+            .as_ref()
+            .and_then(compared_columns)
+            .map(|(first, second)| JoinCondition {
+                left_field: first.clone(),
+                right_field: second.clone(),
+            });
+        Ok((key, conditions))
+    }
+}
+
+/// The two columns of a `column = column` condition.
+fn compared_columns(condition: &Filter) -> Option<(&FieldRef, &FieldRef)> {
+    match condition {
+        Filter::CompareFields {
+            left,
+            op: CompareOp::Eq,
+            right,
+        } => Some((left, right)),
+        Filter::CompareExpr {
+            lhs: Expr::Column { field: left, .. },
+            op: CompareOp::Eq,
+            rhs: Expr::Column { field: right, .. },
+        } => Some((left, right)),
+        _ => None,
+    }
+}
+
+/// Whether `name` is the table name or alias of an input in `query`.
+fn join_input_is_named(query: &QueryExpr, name: &str) -> bool {
+    let is_named = |known: &str| known.eq_ignore_ascii_case(name);
+    match query {
+        QueryExpr::Table(query) => {
+            is_named(&query.table) || query.alias.as_deref().is_some_and(is_named)
+        }
+        QueryExpr::Vector(query) => query.alias.as_deref().is_some_and(is_named),
+        QueryExpr::Join(query) => {
+            join_input_is_named(&query.left, name) || join_input_is_named(&query.right, name)
+        }
+        _ => false,
     }
 }
 
@@ -721,13 +833,6 @@ fn normalize_table_join_return_projections(projections: Vec<Projection>) -> Vec<
             other => other,
         })
         .collect()
-}
-
-fn extend_join_filter(filter: &mut Option<Filter>, conjunct: Filter) {
-    *filter = Some(match filter.take() {
-        Some(previous) => Filter::And(Box::new(previous), Box::new(conjunct)),
-        None => conjunct,
-    });
 }
 
 /// Sentinel JoinCondition used for CROSS JOIN — neither field references

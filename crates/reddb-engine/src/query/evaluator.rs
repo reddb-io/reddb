@@ -294,10 +294,11 @@ pub fn evaluate_with_literal_decoder(
             negated,
             ..
         } => eval_between(target, low, high, *negated, row, decode_literal),
-        Expr::Subquery { .. } => Err(EvalError::UnknownFunction {
-            name: "SUBQUERY".to_string(),
-            args: Vec::new(),
-        }),
+        // Not an unknown function: callers retry those with an evaluator that
+        // reads a subquery as "no value", and NOT would accept the row.
+        Expr::Subquery { .. } => Err(EvalError::ExistsFailed(
+            "a subquery reached a row test before it ran".into(),
+        )),
         Expr::WindowFunctionCall { name, .. } => Err(EvalError::UnknownFunction {
             name: format!("{name} OVER (...)"),
             args: Vec::new(),
@@ -367,6 +368,7 @@ fn eval_binary(
                 });
             }
             let result = super::runtime::values::equal_any(&l, &array, |left, right| {
+                refuse_unnamed_variant(left, right)?;
                 Ok::<_, EvalError>(super::runtime::values::runtime_values_equal(left, right))
             })?;
             return Ok(result.map_or(Value::Null, Value::Boolean));
@@ -695,7 +697,14 @@ fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         // Cross-numeric — operand coercion should have homogenised
         // these but if a caller invokes the evaluator with mixed
         // numerics directly, fall back to f64 ordering.
-        (Value::Integer(_) | Value::Float(_) | Value::BigInt(_), _) => {
+        (
+            Value::Integer(_) | Value::Float(_) | Value::BigInt(_),
+            Value::Integer(_)
+            | Value::Float(_)
+            | Value::BigInt(_)
+            | Value::UnsignedInteger(_)
+            | Value::Decimal(_),
+        ) => {
             let l = as_f64(a);
             let r = as_f64(b);
             l.partial_cmp(&r)
@@ -847,13 +856,16 @@ fn eval_function(
             },
         );
     }
-    if sql_name == "ILIKE" {
-        return super::runtime::filter::evaluate_ilike(&arg_values).ok_or_else(|| {
-            EvalError::UnknownFunction {
+    if matches!(
+        sql_name.as_str(),
+        "LIKE" | "ILIKE" | "STARTS_WITH" | "ENDS_WITH"
+    ) {
+        return super::runtime::filter::evaluate_text_predicate(&sql_name, &arg_values).ok_or_else(
+            || EvalError::UnknownFunction {
                 name: name.into(),
                 args: arg_values.iter().map(Value::data_type).collect(),
-            }
-        });
+            },
+        );
     }
     if sql_name == "HLL_COUNT" {
         return match arg_values.as_slice() {
@@ -1012,11 +1024,12 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
                 args: vec![other.data_type()],
             }),
         },
-        "STARTS_WITH" | "STRPOS" => super::runtime::text::postgres_text_search(name, args)
-            .ok_or_else(|| EvalError::UnknownFunction {
+        "STRPOS" => super::runtime::text::postgres_text_search(name, args).ok_or_else(|| {
+            EvalError::UnknownFunction {
                 name: name.into(),
                 args: args.iter().map(Value::data_type).collect(),
-            }),
+            }
+        }),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
             super::runtime::text::postgres_text_function(name, args)
                 .map_err(EvalError::InvalidTextFunctionArgument)?
@@ -1462,7 +1475,7 @@ fn eval_in_list(
             saw_null = true;
             continue;
         }
-        if values_equal(&needle, &candidate) {
+        if equals_list_value(&needle, candidate)? {
             return Ok(Value::Boolean(!negated));
         }
     }
@@ -1470,6 +1483,46 @@ fn eval_in_list(
         return Ok(Value::Null);
     }
     Ok(Value::Boolean(negated))
+}
+
+/// The equality of `IN` in a filter: `7` equals `7.0`, and a date equals its
+/// text. With `NOT IN`, a value that is not found selects the row.
+fn equals_list_value(needle: &Value, candidate: Value) -> Result<bool, EvalError> {
+    let is_hidden = |value: &Value| matches!(value, Value::Secret(_) | Value::Password(_));
+    if is_hidden(needle) || is_hidden(&candidate) {
+        return Ok(*needle == candidate);
+    }
+    refuse_unnamed_variant(needle, &candidate)?;
+    let candidate = text_beside_number(needle, candidate);
+    Ok(super::runtime::values::runtime_values_equal(
+        needle, &candidate,
+    ))
+}
+
+/// An ENUM value is a place in the list of its type. Without the names, `NOT IN`
+/// would select every row.
+fn refuse_unnamed_variant(left: &Value, right: &Value) -> Result<(), EvalError> {
+    let is_variant = |value: &Value| matches!(value, Value::EnumValue(_));
+    if is_variant(left) == is_variant(right) {
+        return Ok(());
+    }
+    Err(EvalError::OperatorMismatch {
+        op: BinOp::Eq,
+        lhs: left.data_type(),
+        rhs: right.data_type(),
+    })
+}
+
+/// Text next to a number, as the number that it says.
+fn text_beside_number(number: &Value, value: Value) -> Value {
+    let read = match (number, &value) {
+        (
+            Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) | Value::Float(_),
+            Value::Text(text),
+        ) => reddb_types::value_compare::text_as_type(text, number.data_type()),
+        _ => None,
+    };
+    read.unwrap_or(value)
 }
 
 fn eval_between(
@@ -1486,6 +1539,8 @@ fn eval_between(
     if v.is_null() || lo.is_null() || hi.is_null() {
         return Ok(Value::Null);
     }
+    let lo = text_beside_number(&v, lo);
+    let hi = text_beside_number(&v, hi);
     let lo_ok = compare_values(&v, &lo)
         .ok_or(EvalError::OperatorMismatch {
             op: BinOp::Ge,
@@ -2015,6 +2070,43 @@ mod tests {
         };
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::UnboundParameter(1));
+    }
+
+    #[test]
+    fn a_subquery_that_did_not_run_is_an_error_in_every_condition() {
+        let subquery = Expr::Subquery {
+            query: reddb_rql::ast::ExprSubquery {
+                query: Box::new(reddb_rql::ast::QueryExpr::Table(
+                    reddb_rql::ast::TableQuery::new("orders"),
+                )),
+            },
+            span: Span::synthetic(),
+        };
+        let in_list = |negated| Expr::InList {
+            target: Box::new(lit(Value::Integer(1))),
+            values: vec![subquery.clone()],
+            negated,
+            span: Span::synthetic(),
+        };
+        for condition in [
+            subquery.clone(),
+            in_list(false),
+            in_list(true),
+            binop(BinOp::Ne, lit(Value::Integer(1)), subquery.clone()),
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                operand: Box::new(in_list(false)),
+                span: Span::synthetic(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    evaluate(&condition, &empty_row()),
+                    Err(EvalError::ExistsFailed(_))
+                ),
+                "{condition:?}"
+            );
+        }
     }
 
     #[test]

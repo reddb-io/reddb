@@ -109,7 +109,7 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
                 }
             }
         }
-        "STARTS_WITH" | "STRPOS" => super::text::postgres_text_search(name, args),
+        "STRPOS" => super::text::postgres_text_search(name, args),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
             super::text::postgres_text_function(name, args)
                 .ok()
@@ -242,7 +242,10 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         "NULLIF" | "GREATEST" | "LEAST" => {
             reddb_types::conditional::ConditionalFunction::from_name(name)?.evaluate(args)
         }
-        "ILIKE" => super::filter::evaluate_ilike(args),
+        "LIKE" | "ILIKE" | "STARTS_WITH" | "ENDS_WITH" => {
+            super::filter::evaluate_text_predicate(name, args)
+        }
+        "REGEXP_LIKE" => super::text::regexp_like(args).ok().flatten(),
         "__COLLATE_C" => match args {
             [value @ (Value::Text(_) | Value::Null)] => Some(value.clone()),
             _ => None,

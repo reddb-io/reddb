@@ -178,6 +178,19 @@ impl UnifiedStore {
             .store(true, Ordering::Release);
         Ok(())
     }
+
+    /// Remove every cached result. The epoch marker is a row of the same
+    /// collection, so the store goes back to the state before its first cached
+    /// result; otherwise the next write would look for the marker and fail.
+    pub(crate) fn drop_result_cache(&self) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        if self.get_collection(CACHE_COLLECTION).is_some() {
+            self.drop_collection(CACHE_COLLECTION)?;
+            self.load_result_cache_epoch()?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn set_result_cache_pending_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.result_cache_epoch.on_pending.lock() = hook;

@@ -283,8 +283,10 @@ mod b99_tests {
 
             rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)")
                 .expect("create table");
-            rt.execute_query("INSERT INTO items (id, label, amount) VALUES (1, 'alpha', 42), (2, 'beta', 84)")
-                .expect("insert items");
+            rt.execute_query(
+                "INSERT INTO items (id, label, amount) VALUES (1, 'alpha', 42), (2, 'beta', 84)",
+            )
+            .expect("insert items");
 
             rt.execute_query("CREATE TIMESERIES ticks")
                 .expect("create timeseries");
@@ -342,7 +344,10 @@ mod b99_tests {
         let item_sum = reopened
             .execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM items")
             .expect("query compacted items");
-        assert_eq!(item_sum.result.records[0].get("c"), Some(&Value::Integer(2)));
+        assert_eq!(
+            item_sum.result.records[0].get("c"),
+            Some(&Value::Integer(2))
+        );
         assert_eq!(
             item_sum.result.records[0].get("s"),
             Some(&Value::Integer(126))

@@ -6,7 +6,7 @@ evaluated per-row against session state.
 
 ## Quick reference
 
-```sql
+```text
 CREATE POLICY policy_name
   ON [<kind> OF] table_or_collection_name
   [FOR SELECT|INSERT|UPDATE|DELETE|ALL]
@@ -20,12 +20,36 @@ ALTER TABLE collection_name DISABLE ROW LEVEL SECURITY;
 ```
 
 `<kind>` is one of `NODES`, `EDGES`, `VECTORS`, `MESSAGES`, `POINTS`,
-`DOCUMENTS`, or `TABLE` (default). Kind-scoped policies only gate
-the matching entity kind — a `NODES` policy never filters a table
-SELECT on the same collection.
+`DOCUMENTS`, or `TABLE` (default). Leave it out: a policy `ON <name>`
+covers every kind of data in the collection. With a kind, the policy can
+also hide rows that it allows; see
+[Known Issues](../reference/limitations.md#known-issues).
 
 Use `ENABLE ROW LEVEL SECURITY` to activate policies on a table.
 `TENANT BY` activates row-level security automatically.
+
+### Who can change a protected table
+
+The policies are all that protects the rows from other users who may write to
+the table. So on a table with row-level security or tenancy, only an admin
+without a tenant can:
+
+- turn row-level security or tenancy off;
+- empty or drop the table;
+- change it with `ALTER TABLE`, except `ADD COLUMN`;
+- change the chunks or the expiry of a protected time series with a function,
+  such as `HYPERTABLE_DROP_CHUNKS_BEFORE`.
+
+Creating or dropping a row policy needs that admin on **every** table. A policy
+counts from the moment row-level security is turned on, also when somebody
+created it long before that.
+
+Anyone else needs an access policy that allows `create`, `drop`, `truncate` or
+`alter` on `collection:<table>`. `CREATE INDEX` and `ADD COLUMN` need nothing
+extra, because they neither show nor remove a row.
+
+A migration script that changes such tables has to run as that admin, or as a
+user with these access policies.
 
 ## Gate model
 
@@ -48,36 +72,54 @@ ignored.
 
 ### Per-user ownership
 
-Users see only their own rows:
+Quote the table name `"documents"` here. An unquoted `DOCUMENTS` after
+`ON` starts a kind-scoped policy such as `ON DOCUMENTS OF notes`.
 
 ```sql
 CREATE POLICY own_rows
-  ON documents
+  ON "documents"
   USING (owner_id = CURRENT_USER());
 
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 ```
+
+### Hide some values
+
+A policy with `<>`, `!=`, `NOT` or `NOT IN` can also show rows whose column is
+`NULL` or missing, and let users change them. Add `AND <column> IS NOT NULL` to
+hide those rows:
+
+```sql
+CREATE POLICY no_secrets
+  ON articles
+  USING (status NOT IN ('secret', 'draft') AND status IS NOT NULL);
+
+ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
+```
+
+This is the same rule as in `WHERE`; see
+[Known Issues](../reference/limitations.md#known-issues).
 
 ### Role-scoped policies
 
 Different policies for different roles:
 
 ```sql
--- analysts see everything non-draft
+-- analysts see every row with a status, except drafts
 CREATE POLICY analyst_read
-  ON documents
+  ON "documents"
   FOR SELECT
   TO analyst
-  USING (status != 'draft');
+  USING (status != 'draft' AND status IS NOT NULL);
 
 -- editors see their drafts + published
 CREATE POLICY editor_read
-  ON documents
+  ON "documents"
   FOR SELECT
   TO editor
   USING (status = 'published' OR owner_id = CURRENT_USER());
 
-ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "documents" ENABLE ROW LEVEL SECURITY;
 ```
 
 A logged-in `analyst` gets only the analyst policy. A logged-in
@@ -114,40 +156,69 @@ CREATE POLICY cancel_own_pending
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ```
 
-### Per-entity-kind policies
+### Policies for other kinds of data
 
-RLS works across every data model, not just tables. Target the kind
-explicitly with `ON <kind> OF <collection>`:
+RLS works across every data model, not just tables. Write
+`ON <collection>`, which covers every kind of data in the collection:
 
 ```sql
--- graph nodes
-CREATE POLICY own_nodes ON NODES OF social
-  USING (properties.owner = CURRENT_USER());
-
--- graph edges
-CREATE POLICY my_relations ON EDGES OF social
-  USING (properties.visibility = 'public');
+-- graph nodes and edges
+CREATE POLICY own_or_public ON social
+  USING (owner = CURRENT_USER() OR visibility = 'public');
 
 -- vector collections (metadata-scoped)
-CREATE POLICY tenant_vecs ON VECTORS OF articles
+CREATE POLICY tenant_vecs ON articles
   USING (metadata.tenant = CURRENT_TENANT());
 
 -- queue messages (payload-scoped)
-CREATE POLICY my_jobs ON MESSAGES OF jobs
+CREATE POLICY my_jobs ON jobs
   USING (payload.user_id = CURRENT_USER());
 
 -- timeseries points (tag-scoped)
-CREATE POLICY my_hosts ON POINTS OF metrics
-  USING (tags.host IN (SELECT host FROM my_hosts));
+CREATE POLICY my_hosts ON metrics
+  USING (tags.host IN ('web-1', 'web-3'));
 
+ALTER TABLE social ENABLE ROW LEVEL SECURITY;
+ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE metrics ENABLE ROW LEVEL SECURITY;
 ```
 
+Don't write `ON POINTS OF metrics` in the last policy: that form also hides the points
+that it allows. [Known Issues](../reference/limitations.md#known-issues) lists the other
+kinds with this problem.
+
+Separate policies `ON <collection>` combine with `OR`, and each one applies to nodes
+and edges alike. So write one policy for a graph.
+
+From v1.62.24, a policy can use `IN` with a subquery that stands on its own:
+
+```sql
+CREATE POLICY own_projects ON tasks
+USING (project_id IN (SELECT project_id FROM members WHERE user_name = CURRENT_USER()));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+```
+
+Every user needs the `SELECT` right on the table in the subquery, here `members`. Without
+it, every statement on the protected table gives `403`.
+
+- `EXISTS` or `NOT EXISTS` directly in a policy: `CREATE POLICY` gives an error.
+- `EXISTS` inside the subquery, or a column of the protected table inside it: you can create
+  the policy, but every `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table then gives an
+  error.
+
+Up to v1.62.23, a policy with `IN (SELECT ...)` hides every row of a table, a document
+collection or a time series, and refuses every `INSERT`. List the values there, or compare a
+column with `CURRENT_TENANT()` or `CURRENT_USER()`.
+
 The predicate evaluates against the entity's native fields —
-`properties` for nodes/edges, `metadata` for vectors, `payload`
-JSON for queue messages, `tags` for timeseries points. Dotted
+`metadata` for vectors, `payload` JSON for queue messages, `tags`
+for timeseries points. For nodes and edges, name the property
+directly, such as `owner`: with `properties.owner`, `MATCH` works but
+`SELECT` returns no rows. For vectors, a policy on `metadata` works with
+`VECTOR SEARCH`, but `SELECT * FROM articles` returns no rows. Dotted
 paths work on any of them (same resolver as
-[Multi-Tenancy dotted paths](multi-tenancy.md#dotted-paths—json-native-tenancy)).
+[Multi-Tenancy dotted paths](multi-tenancy.md#dotted-paths--json-native-tenancy)).
 
 Legacy `TABLE` policies on the same collection still apply to
 non-tabular reads for backwards compatibility — `CREATE TABLE ...
@@ -176,7 +247,7 @@ or explicitly enabling row-level security also requires a matching policy
 for the action and role. The tenant predicate is mandatory for every action.
 
 ```sql
-CREATE TABLE articles (...) TENANT BY (org);
+CREATE TABLE articles (id INT, org TEXT, visibility TEXT) TENANT BY (org);
 -- implicit policy __tenant_iso: USING (org = CURRENT_TENANT())
 
 CREATE POLICY public_reads
@@ -214,6 +285,10 @@ point. [Serverless WAL archive and RPO](../deployment/serverless.md#wal-archive-
   the proposed row before publication. For a state transition such as
   `ready` to `claimed`, authorize both states and select the source state
   in the query. There is no separate `WITH CHECK` clause yet.
+- A `LEFT`, `RIGHT` or `FULL JOIN` with a table that has a policy can leave out the
+  rows without a match. See the
+  [known issues](../reference/limitations.md#known-issues) for a second statement
+  that finds them.
 - `BYPASSRLS` privilege for admin users is planned.
 
 ## See also

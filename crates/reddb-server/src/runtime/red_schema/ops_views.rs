@@ -218,7 +218,7 @@ pub(super) fn subscriptions_snapshot(
                     Value::UnsignedInteger(outbox_dlq_count(
                         store.as_ref(),
                         &subscription.target_queue,
-                    )),
+                    )?),
                     Value::TimestampMs(created_at as i64),
                 ],
             ));
@@ -227,14 +227,20 @@ pub(super) fn subscriptions_snapshot(
 
     Ok(records)
 }
-fn outbox_dlq_count(store: &UnifiedStore, target_queue: &str) -> u64 {
+fn outbox_dlq_count(store: &UnifiedStore, target_queue: &str) -> RedDBResult<u64> {
     let dlq = format!("{target_queue}_outbox_dlq");
     let Some(manager) = store.get_collection(&dlq) else {
-        return 0;
+        return Ok(0);
     };
-    manager
-        .query_all(|entity| matches!(&entity.kind, crate::storage::EntityKind::QueueMessage { queue, .. } if queue == &dlq))
-        .len() as u64
+    let mut messages = 0u64;
+    manager.try_for_each_entity(usize::MAX, |entity| {
+        messages += u64::from(matches!(
+            &entity.kind,
+            crate::storage::EntityKind::QueueMessage { queue, .. } if queue == &dlq
+        ));
+        true
+    })?;
+    Ok(messages)
 }
 fn subscription_queue_mode(store: &UnifiedStore, queue: &str) -> String {
     match store.get_config(&format!("queue.{queue}.mode")) {
@@ -441,13 +447,13 @@ pub(super) fn queue_pending_snapshot(
         .collect();
 
     let mut records = Vec::new();
-    let attempts_by_key: HashMap<(String, String, u64), u64> = manager
-        .query_all(|entity| {
+    let attempts_by_key: HashMap<(String, String, u64), u64> =
+        stored_entities(&manager, |entity| {
             entity
                 .data
                 .as_row()
                 .is_some_and(|row| row_text(row, "kind").as_deref() == Some("queue_attempts_lc"))
-        })
+        })?
         .into_iter()
         .filter_map(|entity| {
             let row = entity.data.as_row()?;
@@ -462,14 +468,14 @@ pub(super) fn queue_pending_snapshot(
         })
         .collect();
     let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
-    let entities = manager.query_all(|entity| {
+    let entities = stored_entities(&manager, |entity| {
         entity.data.as_row().is_some_and(|row| {
             matches!(
                 row_text(row, "kind").as_deref(),
                 Some("queue_pending") | Some("queue_pending_lc")
             )
         })
-    });
+    })?;
     for entity in entities {
         let Some(row) = entity.data.as_row() else {
             continue;
@@ -487,6 +493,13 @@ pub(super) fn queue_pending_snapshot(
             continue;
         };
         if !seen_pending.insert((queue.clone(), group.clone(), message_id)) {
+            continue;
+        }
+        if !runtime.queue_message_admitted(
+            &queue,
+            EntityId::new(message_id),
+            &[reddb_rql::ast::PolicyAction::Select],
+        ) {
             continue;
         }
         let kind = row_text(row, "kind").unwrap_or_default();
@@ -561,7 +574,7 @@ pub(super) fn queues_snapshot(
             .collect::<Vec<_>>(),
     );
     let store = runtime.db().store();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
 
     let now_ms: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -577,14 +590,14 @@ pub(super) fn queues_snapshot(
     let mut per_queue: HashMap<String, (u64, u64)> = HashMap::new();
     let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
     if let Some(manager) = store.get_collection("red.queue.meta") {
-        let entities = manager.query_all(|entity| {
+        let entities = stored_entities(&manager, |entity| {
             entity.data.as_row().is_some_and(|row| {
                 matches!(
                     row_text(row, "kind").as_deref(),
                     Some("queue_pending") | Some("queue_pending_lc")
                 )
             })
-        });
+        })?;
         for entity in entities {
             let Some(row) = entity.data.as_row() else {
                 continue;

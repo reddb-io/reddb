@@ -23,7 +23,8 @@ try {
 } catch {}
 
 export function databaseName() { return selected }
-export type Progress = (label: string, fraction?: number) => void
+// Omit the label when setup finishes and the explorer takes over the loading state.
+export type Progress = (label?: string, fraction?: number) => void
 export class SampleRequired extends Error {}
 
 function remember(name: string) {
@@ -380,7 +381,7 @@ export async function query(sql: string, report?: Progress) {
     scalar = undefined
     database = await connect(report)
   }
-  report?.('Running your query…')
+  report?.()
   const result = await database.query(sql)
   if (['create', 'drop', 'alter', 'insert', 'update', 'delete'].includes(result.statement)) {
     return { columns: ['affectedRows'], rows: [[result.affected]] }

@@ -38,6 +38,8 @@ pub(crate) use super::deque::QueueSide;
 pub(crate) enum QueueStoreError {
     UnknownDelivery(DeliveryId),
     UnknownQueue(QueueId),
+    /// The change is stored, but not the record that replicas need for it.
+    NotRecorded,
 }
 
 impl std::fmt::Display for QueueStoreError {
@@ -45,6 +47,7 @@ impl std::fmt::Display for QueueStoreError {
         match self {
             Self::UnknownDelivery(id) => write!(f, "unknown delivery {id}"),
             Self::UnknownQueue(q) => write!(f, "unknown queue {q}"),
+            Self::NotRecorded => write!(f, "the record for the replicas could not be stored"),
         }
     }
 }
@@ -172,6 +175,12 @@ pub(crate) trait QueueStore {
     /// Available (not yet pending) message ids on `queue`, scanning from `side`.
     fn available_messages(&self, queue: &str, side: QueueSide) -> Vec<MessageId>;
 
+    /// Whether the caller may see this message. The lifecycle skips the others
+    /// and leaves them in the queue.
+    fn admits(&self, _queue: &str, _message_id: MessageId) -> bool {
+        true
+    }
+
     /// Look up the `DeliveryId` currently held for the
     /// `(queue, message_id, group)` tuple, if any. Returns `None` when
     /// no pending row matches — including the case where the tuple was
@@ -298,6 +307,15 @@ pub(crate) trait QueueStore {
     /// seed map on `InMemoryQueueStore`. Returns a sensible default if no
     /// per-message override is set so the trait surface is total.
     fn read_max_attempts(&self, queue: &str, message_id: MessageId) -> u32;
+
+    /// Retire the source and publish the destination as one transition.
+    fn promote_dlq(
+        &self,
+        txn: &QueueTxn,
+        delivery_id: &str,
+        fanout: bool,
+        dlq_target: &str,
+    ) -> Result<()>;
 
     /// Move `original` onto the DLQ at `dlq_target`.
     fn enqueue_dlq(
@@ -789,6 +807,26 @@ impl QueueStore for InMemoryQueueStore {
             .get(&(queue.to_string(), message_id))
             .copied()
             .unwrap_or(DEFAULT_READ_MAX_ATTEMPTS)
+    }
+
+    fn promote_dlq(
+        &self,
+        txn: &QueueTxn,
+        delivery_id: &str,
+        fanout: bool,
+        target: &str,
+    ) -> Result<()> {
+        let pending = self.read_pending_attempt(delivery_id)?;
+        let payload = self
+            .read_pending_payload(delivery_id)
+            .ok_or_else(|| QueueStoreError::UnknownDelivery(delivery_id.to_string()))?;
+        let key = self.read_ordering_key(&pending.queue, pending.message_id);
+        if fanout {
+            self.retire_for_group(txn, delivery_id)?;
+        } else {
+            self.ack_pending(txn, delivery_id)?;
+        }
+        self.enqueue_dlq(txn, target, payload, key.as_deref())
     }
 
     fn enqueue_dlq(

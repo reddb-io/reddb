@@ -80,8 +80,18 @@ impl RedDBRuntime {
 
     /// Replace the values of sensitive config keys with
     /// [`REDACTED_CONFIG_VALUE`] in a config listing, unless the caller may
-    /// read them. The `key` column decides; metadata columns stay.
+    /// read them. The `key` column decides; metadata columns stay. Records
+    /// about engine state (see [`super::engine_config_keys`]) go entirely.
     pub(crate) fn redact_sensitive_config_records(&self, result: &mut UnifiedResult) {
+        if !self.may_read_engine_config() {
+            result.records.retain(|record| {
+                !matches!(
+                    record.get("key"),
+                    Some(Value::Text(key))
+                        if super::engine_config_keys::names_engine_objects(key, record.get("value"))
+                )
+            });
+        }
         if self.may_read_sensitive_config() {
             return;
         }
@@ -106,7 +116,8 @@ impl RedDBRuntime {
     /// guardrail, then the config-write privilege (IAM `config:write`, or
     /// under legacy RBAC a write role, and an admin for the sensitive
     /// namespaces: `auth.`, `ai.`, `backup.`, `wal.`, `secret.`, `iam.`,
-    /// `acl.`, `replication.`).
+    /// `acl.`, `policy.`, `replication.`, `grpc.`, `redwire.`; their
+    /// administrator has no tenant).
     pub(crate) fn authorize_red_config_write(&self, key: &str) -> RedDBResult<()> {
         validate_config_key_shape(key)?;
         self.check_managed_config_write_for_set_config(key)?;
@@ -138,6 +149,7 @@ impl RedDBRuntime {
             self.authorize_red_config_write(key)?;
             if let Some(value) = value {
                 crate::auth::login_config::validate(key, value).map_err(RedDBError::Query)?;
+                self.check_backup_setting(key, value)?;
             }
         }
         Ok(writes
@@ -147,8 +159,11 @@ impl RedDBRuntime {
 
     /// After an HTTP config write: audit each key with the actor (the SQL
     /// path audits each statement itself), and apply login-protection
-    /// changes.
-    pub(crate) fn finish_red_config_writes(&self, writes: &[(String, Option<Value>)]) {
+    /// and backup changes. Returns what the caller should know about them.
+    pub(crate) fn finish_red_config_writes(
+        &self,
+        writes: &[(String, Option<Value>)],
+    ) -> Option<String> {
         let mut login_settings = false;
         for (key, value) in writes {
             self.audit_red_config_write(key, value.as_ref());
@@ -157,6 +172,7 @@ impl RedDBRuntime {
         if login_settings {
             self.reload_login_settings();
         }
+        self.backup_settings_written(writes.iter().map(|(key, _)| key.as_str()))
     }
 
     /// Re-resolve the login-protection settings from the environment and

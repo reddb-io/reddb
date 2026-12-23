@@ -210,12 +210,12 @@ pub struct ReddbStmt {
 impl ReddbStmt {
     fn prepare(engine: &Arc<OpenEngine>, sql: &str) -> Result<Self, (ReddbStatus, String)> {
         #[cfg(not(target_family = "wasm"))]
-        if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
+        if !engine.fits_callers_stack(sql) {
             let engine_cloned = Arc::clone(engine);
             let sql_owned = sql.to_string();
             return engine
                 .stack_pool
-                .run(crate::stack::MIN_QUERY_INLINE_STACK_BYTES, move || {
+                .run(crate::stack::MAX_STATEMENT_STACK_BYTES, move || {
                     Self::prepare_inline(&engine_cloned, &sql_owned)
                 })
                 .map_err(|err| (ReddbStatus::InternalError, err))?;
@@ -439,12 +439,12 @@ impl ReddbStmt {
         let prepared = {
             #[cfg(not(target_family = "wasm"))]
             {
-                if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
+                if !engine.fits_callers_stack(&self.sql) {
                     let engine_cloned = Arc::clone(engine);
                     let sql_owned = self.sql.clone();
                     engine
                         .stack_pool
-                        .run(crate::stack::MIN_QUERY_INLINE_STACK_BYTES, move || {
+                        .run(crate::stack::MAX_STATEMENT_STACK_BYTES, move || {
                             if uses_user {
                                 engine_cloned
                                     .prepared
@@ -534,7 +534,7 @@ impl ReddbStmt {
             _ => None,
         };
         #[cfg(not(target_family = "wasm"))]
-        if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
+        if !engine.fits_callers_stack(&self.sql) {
             let engine_cloned = Arc::clone(engine);
             let sql = self.sql.clone();
             let prepared_id = self.prepared_id;
@@ -545,7 +545,7 @@ impl ReddbStmt {
             let params = std::mem::take(&mut self.params);
             let (params, outcome) = engine
                 .stack_pool
-                .run(crate::stack::MIN_QUERY_INLINE_STACK_BYTES, move || {
+                .run(crate::stack::MAX_STATEMENT_STACK_BYTES, move || {
                     let res = execute_prepared_core(
                         &engine_cloned,
                         &sql,

@@ -254,8 +254,8 @@ gated / private repos:
 
 1. Stage the token in the vault under the canonical AI secret path:
 
-   ```bash
-   reddb-cli vault set red.secret.ai.providers.huggingface.tokens.{alias} "hf_xxx"
+   ```sql
+   SET SECRET red.secret.ai.providers.huggingface.tokens.{alias} = 'hf_xxx';
    ```
 
 2. Reference it from the model:

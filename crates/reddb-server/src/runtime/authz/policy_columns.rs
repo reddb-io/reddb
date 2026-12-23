@@ -156,6 +156,37 @@ pub(crate) fn update_set_target_columns(query: &reddb_rql::ast::UpdateQuery) -> 
     columns
 }
 
+/// The UPDATE that `ON CONFLICT DO UPDATE` stands for, to check its rights.
+/// What the statement reads is checked with the INSERT.
+pub(crate) fn update_of_upsert(
+    insert: &reddb_rql::ast::InsertQuery,
+) -> Option<reddb_rql::ast::UpdateQuery> {
+    let reddb_rql::ast::OnConflictAction::DoUpdate { assignments, .. } =
+        &insert.on_conflict.as_ref()?.action
+    else {
+        return None;
+    };
+    Some(reddb_rql::ast::UpdateQuery {
+        table: insert.table.clone(),
+        source: None,
+        target: Default::default(),
+        assignment_exprs: assignments.clone(),
+        compound_assignment_ops: vec![None; assignments.len()],
+        assignments: Vec::new(),
+        where_expr: None,
+        filter: None,
+        ttl_ms: None,
+        expires_at_ms: None,
+        with_metadata: Vec::new(),
+        returning: None,
+        claim_limit: None,
+        claim_exact: false,
+        order_by: Vec::new(),
+        limit: None,
+        suppress_events: insert.suppress_events,
+    })
+}
+
 pub(crate) fn column_access_request_for_table_update(
     table_name: &str,
     columns: Vec<String>,
@@ -328,43 +359,149 @@ pub(crate) fn returning_row_item_kind(
 pub(crate) fn requested_table_columns_for_policy(
     table: &reddb_rql::ast::TableQuery,
 ) -> Vec<String> {
+    let mut columns = std::collections::BTreeSet::new();
+    for projection in reddb_rql::sql_lowering::effective_table_projections(table) {
+        collect_projection_columns(
+            &projection,
+            &table.table,
+            table.alias.as_deref(),
+            &mut columns,
+        );
+    }
+    collect_clause_columns(table, &mut columns);
+    columns.into_iter().collect()
+}
+
+/// Every column that a SELECT reads outside its projection. The statement
+/// gate and the relational read path both use this, so a column that a user
+/// may not read can't be filtered, grouped or sorted by at any depth.
+pub(crate) fn collect_clause_columns(
+    table: &reddb_rql::ast::TableQuery,
+    columns: &mut std::collections::BTreeSet<String>,
+) {
     use reddb_rql::sql_lowering::{
         effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
-        effective_table_projections,
     };
 
     let table_name = table.table.as_str();
     let table_alias = table.alias.as_deref();
-    let mut columns = std::collections::BTreeSet::new();
-
-    for projection in effective_table_projections(table) {
-        collect_projection_columns(&projection, table_name, table_alias, &mut columns);
-    }
     if let Some(filter) = effective_table_filter(table) {
-        collect_filter_columns(&filter, table_name, table_alias, &mut columns);
+        collect_filter_columns(&filter, table_name, table_alias, columns);
     }
     for expr in effective_table_group_by_exprs(table) {
-        collect_expr_columns(&expr, table_name, table_alias, &mut columns);
+        collect_expr_columns(&expr, table_name, table_alias, columns);
     }
     for expr in table
         .distinct_on
         .iter()
         .chain(table.grouping_sets.iter().flatten())
     {
-        collect_expr_columns(expr, table_name, table_alias, &mut columns);
+        collect_expr_columns(expr, table_name, table_alias, columns);
     }
     if let Some(filter) = effective_table_having_filter(table) {
-        collect_filter_columns(&filter, table_name, table_alias, &mut columns);
+        collect_filter_columns(&filter, table_name, table_alias, columns);
     }
-    for order in &table.order_by {
+    collect_order_columns(&table.order_by, table_name, table_alias, columns);
+    if let Some(sessionize) = &table.sessionize {
+        let named = [&sessionize.actor_col, &sessionize.order_col];
+        columns.extend(named.into_iter().flatten().cloned());
+    }
+}
+
+/// [`collect_clause_columns`] for a join, as seen from one of its tables.
+pub(crate) fn collect_join_clause_columns(
+    join: &JoinQuery,
+    table_name: &str,
+    table_alias: Option<&str>,
+    columns: &mut std::collections::BTreeSet<String>,
+) {
+    for field in [&join.on.left_field, &join.on.right_field]
+        .into_iter()
+        .chain(&join.group_by)
+    {
+        let field = Projection::Field(field.clone(), None);
+        collect_projection_columns_for_table(&field, table_name, table_alias, columns);
+    }
+    if let Some(filter) = &join.filter {
+        collect_filter_columns(filter, table_name, table_alias, columns);
+    }
+    if let Some(having) = &join.having {
+        collect_expr_columns(having, table_name, table_alias, columns);
+    }
+    collect_order_columns(&join.order_by, table_name, table_alias, columns);
+}
+
+/// The table that a write changes, the columns of it that the write reads, and
+/// the RETURNING items that show stored values. A joined write is `None`: it
+/// authorizes each of its relations when it runs.
+pub(crate) fn write_read_columns(
+    expr: &QueryExpr,
+) -> Option<(&str, BTreeSet<String>, &[reddb_rql::ast::ReturningItem])> {
+    use reddb_rql::ast::{OnConflictAction, OnConflictClause};
+
+    let mut columns = BTreeSet::new();
+    let (table, filter, predicate, assignments, returning) = match expr {
+        QueryExpr::Update(update) if update.source.is_none() => {
+            collect_order_columns(&update.order_by, &update.table, None, &mut columns);
+            (
+                &update.table,
+                update.filter.as_ref(),
+                update.where_expr.as_ref(),
+                update.assignment_exprs.as_slice(),
+                update.returning.as_deref(),
+            )
+        }
+        QueryExpr::Delete(delete) if delete.source.is_none() => (
+            &delete.table,
+            delete.filter.as_ref(),
+            delete.where_expr.as_ref(),
+            Default::default(),
+            delete.returning.as_deref(),
+        ),
+        QueryExpr::Insert(insert) => match &insert.on_conflict {
+            Some(OnConflictClause {
+                action:
+                    OnConflictAction::DoUpdate {
+                        assignments,
+                        predicate,
+                    },
+                ..
+            }) => (
+                &insert.table,
+                None,
+                predicate.as_ref(),
+                assignments.as_slice(),
+                insert.returning.as_deref(),
+            ),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if let Some(filter) = filter {
+        collect_filter_columns(filter, table, None, &mut columns);
+    }
+    for expr in predicate
+        .into_iter()
+        .chain(assignments.iter().map(|(_, value)| value))
+    {
+        collect_expr_columns(expr, table, None, &mut columns);
+    }
+    Some((table.as_str(), columns, returning.unwrap_or_default()))
+}
+
+fn collect_order_columns(
+    order_by: &[reddb_rql::ast::OrderByClause],
+    table_name: &str,
+    table_alias: Option<&str>,
+    columns: &mut std::collections::BTreeSet<String>,
+) {
+    for order in order_by {
         if let Some(expr) = order.expr.as_ref() {
-            collect_expr_columns(expr, table_name, table_alias, &mut columns);
+            collect_expr_columns(expr, table_name, table_alias, columns);
         } else {
-            collect_field_ref_column(&order.field, table_name, table_alias, &mut columns);
+            collect_field_ref_column(&order.field, table_name, table_alias, columns);
         }
     }
-
-    columns.into_iter().collect()
 }
 
 pub(crate) fn collect_projection_columns(
@@ -377,6 +514,10 @@ pub(crate) fn collect_projection_columns(
     match projection {
         Projection::All => {
             columns.insert("*".to_string());
+        }
+        // Its mark alone stands for a constant: the text can look like a path.
+        Projection::Column(column) | Projection::Alias(column, _) if is_constant(column) => {
+            columns.insert(CONSTANT.to_string());
         }
         Projection::Column(column) | Projection::Alias(column, _) => {
             if column != "*" {
@@ -571,33 +712,50 @@ pub(crate) fn legacy_resource_to_iam(
     out
 }
 
-#[derive(Debug)]
-pub(crate) struct JoinTableSide {
-    pub(crate) table: String,
-    pub(crate) alias: String,
-}
-
-pub(crate) fn table_side_context(expr: &QueryExpr) -> Option<JoinTableSide> {
-    match expr {
-        QueryExpr::Table(table)
-            if !matches!(
-                table.source,
-                Some(
-                    reddb_rql::ast::TableSource::Values { .. }
-                        | reddb_rql::ast::TableSource::Unnest { .. }
-                        | reddb_rql::ast::TableSource::Recursive { .. }
-                )
-            ) =>
-        {
-            Some(JoinTableSide {
-                table: table.table.clone(),
-                alias: table.alias.clone().unwrap_or_else(|| table.table.clone()),
-            })
+/// The stored tables that a join reads, at any depth. A subquery side is
+/// authorized on its own, and the right side of a LATERAL join is bound to
+/// each left row before it is authorized.
+pub(crate) fn join_tables<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery>) {
+    let right = (!join.lateral).then_some(join.right.as_ref());
+    for side in std::iter::once(join.left.as_ref()).chain(right) {
+        match side {
+            QueryExpr::Join(inner) => join_tables(inner, out),
+            QueryExpr::Table(table) if is_stored_table(table) => out.push(table),
+            _ => {}
         }
-        _ => None,
     }
 }
 
+/// Whether `table` reads a stored table, and not a subquery or a list of rows.
+pub(crate) fn is_stored_table(table: &TableQuery) -> bool {
+    use reddb_rql::ast::TableSource;
+
+    !matches!(
+        table.source,
+        Some(
+            TableSource::Values { .. }
+                | TableSource::Unnest { .. }
+                | TableSource::Recursive { .. }
+                | TableSource::Subquery(_)
+                | TableSource::SetOperation { .. }
+        )
+    ) && !super::super::query_exec::table_query_is_implicit_scalar_select(table)
+}
+
+/// Every relation that the clauses of a join can name, at any depth: its stored
+/// tables, subqueries and lists of rows.
+pub(crate) fn join_sources<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery>) {
+    for side in [join.left.as_ref(), join.right.as_ref()] {
+        match side {
+            QueryExpr::Join(inner) => join_sources(inner, out),
+            QueryExpr::Table(table) => out.push(table),
+            _ => {}
+        }
+    }
+}
+
+/// Columns of `table` that a projection reads. A name qualified by something
+/// else is kept whole, as the statement gate does: it may be a document path.
 pub(crate) fn collect_projection_columns_for_table(
     projection: &Projection,
     table: &str,
@@ -609,29 +767,17 @@ pub(crate) fn collect_projection_columns_for_table(
         return;
     }
     match projection {
+        Projection::Column(column) | Projection::Alias(column, _) if is_constant(column) => {}
         Projection::Column(column) | Projection::Alias(column, _) => {
+            let own = |qualifier: &str| qualifier == table || Some(qualifier) == alias;
             match split_qualified_column(column) {
-                Some((qualifier, column))
-                    if qualifier == table || alias.is_some_and(|alias| qualifier == alias) =>
-                {
-                    push_policy_column(column, out);
-                }
-                Some(_) => {}
-                None => push_policy_column(column, out),
+                Some((qualifier, column)) if own(qualifier) => push_policy_column(column, out),
+                _ => push_policy_column(column, out),
             }
         }
-        Projection::Field(
-            FieldRef::TableColumn {
-                table: qualifier,
-                column,
-            },
-            _,
-        ) => {
-            if qualifier.is_empty()
-                || qualifier == table
-                || alias.is_some_and(|alias| qualifier == alias)
-            {
-                push_policy_column(column, out);
+        Projection::Field(field @ FieldRef::TableColumn { .. }, _) => {
+            if let Some(column) = policy_column_name_from_field_ref(field, table, alias) {
+                push_policy_column(&column, out);
             }
         }
         Projection::Field(
@@ -654,89 +800,28 @@ pub(crate) fn collect_projection_columns_for_table(
         }
         Projection::Function(_, args) => {
             for arg in args {
-                collect_projection_columns_for_table(arg, table, alias, out);
+                // The type in a CAST. A column in an argument is a `Field`.
+                if !matches!(arg, Projection::Column(name) if name.starts_with("TYPE:")) {
+                    collect_projection_columns_for_table(arg, table, alias, out);
+                }
             }
             if let Some((_, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args)
             {
                 collect_expr_columns(predicate, table, alias, out);
             }
         }
-        Projection::Expression(_, _) | Projection::All | Projection::Field(_, _) => {}
-        Projection::Window { args, .. } => {
+        Projection::Expression(filter, _) => collect_filter_columns(filter, table, alias, out),
+        Projection::All | Projection::Field(_, _) => {}
+        Projection::Window { args, window, .. } => {
             for arg in args {
                 collect_projection_columns_for_table(arg, table, alias, out);
             }
-        }
-    }
-}
-
-pub(crate) fn collect_projection_columns_for_join_side(
-    projection: &Projection,
-    left: Option<&JoinTableSide>,
-    right: Option<&JoinTableSide>,
-    out: &mut HashMap<String, BTreeSet<String>>,
-) -> RedDBResult<()> {
-    if let Some(input) = reddb_rql::sql_lowering::sum_distinct_input(projection) {
-        return collect_expr_columns_for_join_side(input, left, right, out);
-    }
-    match projection {
-        Projection::Column(column) | Projection::Alias(column, _) => {
-            if let Some((qualifier, column)) = split_qualified_column(column) {
-                push_qualified_join_column(qualifier, column, left, right, out);
-            } else {
-                push_unqualified_join_column(column, left, right, out);
-            }
-        }
-        Projection::Field(FieldRef::TableColumn { table, column }, _) => {
-            if table.is_empty() {
-                push_unqualified_join_column(column, left, right, out);
-            } else if let Some(side) = [left, right]
-                .into_iter()
-                .flatten()
-                .find(|side| table == side.table.as_str() || table == side.alias.as_str())
-            {
-                push_join_column(&side.table, column, out);
-            }
-        }
-        Projection::Field(FieldRef::NodeProperty { alias, property }, _)
-        | Projection::Field(FieldRef::EdgeProperty { alias, property }, _) => {
-            push_qualified_join_column(alias, property, left, right, out);
-        }
-        Projection::Function(_, args) => {
-            for arg in args {
-                collect_projection_columns_for_join_side(arg, left, right, out)?;
-            }
-            if let Some((_, predicate)) = reddb_rql::sql_lowering::aggregate_filter_projection(args)
-            {
-                collect_expr_columns_for_join_side(predicate, left, right, out)?;
-            }
-        }
-        Projection::Expression(_, _) | Projection::All | Projection::Field(_, _) => {}
-        Projection::Window { args, .. } => {
-            for arg in args {
-                collect_projection_columns_for_join_side(arg, left, right, out)?;
+            let sort_keys = window.order_by.iter().map(|order| &order.expr);
+            for expr in window.partition_by.iter().chain(sort_keys) {
+                collect_expr_columns(expr, table, alias, out);
             }
         }
     }
-    Ok(())
-}
-
-fn collect_expr_columns_for_join_side(
-    expr: &reddb_rql::ast::Expr,
-    left: Option<&JoinTableSide>,
-    right: Option<&JoinTableSide>,
-    out: &mut HashMap<String, BTreeSet<String>>,
-) -> RedDBResult<()> {
-    let mut columns = Vec::new();
-    reddb_engine::query::parameters::visit_expr(expr, &mut |expr| {
-        if let reddb_rql::ast::Expr::Column { field, .. } = expr {
-            columns.push(Projection::Field(field.clone(), None));
-        }
-    });
-    for column in &columns {
-        collect_projection_columns_for_join_side(column, left, right, out)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn split_qualified_column(column: &str) -> Option<(&str, &str)> {
@@ -747,56 +832,19 @@ pub(crate) fn split_qualified_column(column: &str) -> Option<(&str, &str)> {
     Some((qualifier, column))
 }
 
-pub(crate) fn push_qualified_join_column(
-    qualifier: &str,
-    column: &str,
-    left: Option<&JoinTableSide>,
-    right: Option<&JoinTableSide>,
-    out: &mut HashMap<String, BTreeSet<String>>,
-) {
-    if let Some(side) = [left, right]
-        .into_iter()
-        .flatten()
-        .find(|side| qualifier == side.table.as_str() || qualifier == side.alias.as_str())
-    {
-        push_join_column(&side.table, column, out);
-    }
-}
-
-pub(crate) fn push_unqualified_join_column(
-    column: &str,
-    left: Option<&JoinTableSide>,
-    right: Option<&JoinTableSide>,
-    out: &mut HashMap<String, BTreeSet<String>>,
-) {
-    for side in [left, right].into_iter().flatten() {
-        push_join_column(&side.table, column, out);
-    }
-}
-
-pub(crate) fn push_join_column(
-    table: &str,
-    column: &str,
-    out: &mut HashMap<String, BTreeSet<String>>,
-) {
-    if is_policy_column_name(column) {
-        out.entry(table.to_string())
-            .or_default()
-            .insert(column.to_string());
-    }
-}
-
 pub(crate) fn push_policy_column(column: &str, out: &mut BTreeSet<String>) {
-    if is_policy_column_name(column) {
+    if !column.is_empty() && column != "*" {
         out.insert(column.to_string());
     }
 }
 
-pub(crate) fn is_policy_column_name(column: &str) -> bool {
-    !column.is_empty()
-        && column != "*"
-        && !column.starts_with("LIT:")
-        && !column.starts_with("TYPE:")
+const CONSTANT: &str = "LIT:";
+
+/// Whether the whole text of a projected column is a constant of the parser.
+/// Only [`Projection::Column`] and [`Projection::Alias`] hold them. In a
+/// [`FieldRef`], the same text is a name that the user wrote.
+fn is_constant(column: &str) -> bool {
+    column.starts_with(CONSTANT)
 }
 
 pub(crate) fn runtime_iam_context(
@@ -850,6 +898,40 @@ pub(crate) fn explicit_graph_projection_properties(
             _ => {}
         }
     }
+    columns
+}
+
+/// Every property that a MATCH returns or tests. A node returned as a whole
+/// also shows its label and type; its denied properties are left out later.
+pub(crate) fn graph_query_properties(query: &reddb_rql::ast::GraphQuery) -> Vec<String> {
+    use reddb_rql::ast::Expr;
+
+    let mut columns: Vec<String> = Vec::new();
+    let mut read = |field: &FieldRef| match field {
+        FieldRef::NodeProperty { property, .. } | FieldRef::EdgeProperty { property, .. } => {
+            columns.push(property.clone())
+        }
+        FieldRef::TableColumn { column, .. } => columns.push(column.clone()),
+        FieldRef::NodeId { .. } => {
+            columns.extend(["label", "node_type", "weight"].map(str::to_string))
+        }
+    };
+    for projection in &query.return_ {
+        if let Projection::Field(field, _) = projection {
+            read(field);
+        }
+    }
+    if let Some(filter) = &query.filter {
+        let filter = reddb_rql::sql_lowering::filter_to_expr(filter);
+        reddb_engine::query::parameters::visit_expr(&filter, &mut |expr| {
+            if let Expr::Column { field, .. } = expr {
+                read(field);
+            }
+        });
+    }
+    let nodes = query.pattern.nodes.iter();
+    let tested = nodes.flat_map(|node| &node.properties);
+    columns.extend(tested.map(|property| property.name.clone()));
     columns
 }
 

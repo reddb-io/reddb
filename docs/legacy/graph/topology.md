@@ -18,7 +18,10 @@ curl -X POST http://127.0.0.1:5000/graph/analytics/topological-sort \
   -d '{}'
 ```
 
-The command fails if the graph contains a cycle; use `GRAPH CYCLES` or check `is_acyclic` from `GRAPH PROPERTIES` first.
+**Over HTTP, [declare the analysis](../api/http.md#graph-analytics) once before the first call.** Without it,
+the answer is `409`. The SQL commands don't need this.
+
+If the graph contains a cycle, the result is empty, without an error. Check with `GRAPH CYCLES`, or `is_cyclic` from `GRAPH PROPERTIES`.
 
 ### Response Shape
 
@@ -226,7 +229,7 @@ curl -X POST http://127.0.0.1:5000/graph/analytics/properties \
 
 ## Use Case: Package Dependency Resolution
 
-Resolve the install order for a package manager. Each package declares its dependencies; topological sort gives a safe install sequence.
+Resolve the install order for a package manager. Each package declares its dependencies; topological sort puts each package before the packages it requires.
 
 ```sql
 INSERT INTO packages NODE (label, node_type, version) VALUES ('app',     'package', '2.1.0');
@@ -250,16 +253,16 @@ INSERT INTO packages EDGE (label, from, to) VALUES ('requires', 1028, 1029);  --
 -- Detect circular deps before resolving
 GRAPH CYCLES MAX_LENGTH 10
 
--- Safe install order
+-- Each package comes before the packages it requires: app first, stdlib last.
+-- Install them in the reverse order.
 GRAPH TOPOLOGICAL_SORT
--- Expected: stdlib, crypto, http, router, web-fw, app
 ```
 
 ---
 
 ## Checking Topology Before Sort
 
-`GRAPH TOPOLOGICAL_SORT` fails on cyclic graphs. The standard pre-flight sequence:
+`GRAPH TOPOLOGICAL_SORT` returns nothing for a graph with a cycle. The standard pre-flight sequence:
 
 ```sql
 -- 1. Confirm no cycles
@@ -267,7 +270,7 @@ GRAPH CYCLES MAX_LENGTH 20
 
 -- 2. Confirm the graph is a DAG
 GRAPH PROPERTIES
--- Inspect: is_acyclic = true
+-- Inspect: is_cyclic = false
 
 -- 3. Run the sort
 GRAPH TOPOLOGICAL_SORT

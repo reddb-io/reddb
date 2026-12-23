@@ -127,6 +127,8 @@ mod handlers_graph;
 mod handlers_iam_policy;
 mod handlers_keyed;
 mod handlers_log;
+#[cfg(test)]
+pub(crate) use handlers_log::handle_log_query;
 mod handlers_metrics;
 mod handlers_ops;
 mod handlers_ops_policy;

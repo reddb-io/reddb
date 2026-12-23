@@ -147,17 +147,20 @@ impl GrpcRuntime {
     /// ack window is mapped to `Status::deadline_exceeded` so
     /// clients map it to a retry.
     ///
-    /// Each create_* / update / delete RPC calls this right before
-    /// building its `Response::new(reply)`. The post_lsn is the
-    /// CDC current LSN at call time — which is the LSN of the
-    /// just-completed write because the runtime advances it
-    /// synchronously inside the storage path.
-    pub(crate) fn enforce_commit_policy_after_write(&self) -> Result<(), Status> {
-        let post_lsn = self.runtime.replication_commit_lsn();
+    /// Each create_* / update / delete RPC runs its write in here, so that
+    /// post_lsn is the LSN of that write and not of another connection's.
+    pub(crate) async fn replicated_write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce() -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        let runtime = self.runtime.clone();
+        let (result, post_lsn) =
+            grpc_spawn_blocking(&self.runtime, move || runtime.with_commit_lsn(write)).await?;
+        let reply = result?;
         self.runtime
             .enforce_commit_policy(post_lsn)
-            .map(|_| ())
-            .map_err(|err| Status::deadline_exceeded(err.to_string()))
+            .map_err(|err| Status::deadline_exceeded(err.to_string()))?;
+        Ok(reply)
     }
 
     pub(crate) fn start_graph_analytics_job(
@@ -227,6 +230,9 @@ pub(crate) fn to_status(err: crate::api::RedDBError) -> Status {
         }
         crate::api::RedDBError::Query(msg) if msg.starts_with("ask_primary_sync_unavailable:") => {
             Status::unavailable(msg)
+        }
+        crate::api::RedDBError::Query(msg) if msg.starts_with(crate::runtime::DENIED_COLUMN) => {
+            Status::permission_denied(msg)
         }
         crate::api::RedDBError::QuotaExceeded(msg) => Status::resource_exhausted(msg),
         error @ crate::api::RedDBError::MaterializationLimitExceeded { .. } => {

@@ -59,10 +59,10 @@ Status:
 | `table:orders` | Runtime-enforced for SQL `SELECT`. |
 | `column:users.email` | Simulator/audit vocabulary until the specific query path has column enforcement. Use a safe view or omit fields at the query boundary today. |
 
-Policy:
+Create the policy and attach it to the group.
 
-```json
-{
+```sql
+CREATE POLICY 'analyst-orders' AS '{
   "version": 1,
   "id": "analyst-orders",
   "statements": [
@@ -79,13 +79,7 @@ Policy:
       "resources": ["column:users.email", "column:users.phone", "column:users.ssn"]
     }
   ]
-}
-```
-
-Attach:
-
-```sql
-CREATE POLICY 'analyst-orders' AS $$ { ... } $$;
+}';
 ATTACH POLICY 'analyst-orders' TO GROUP analysts;
 ALTER USER alice ADD GROUP analysts;
 ```
@@ -253,7 +247,7 @@ POST /admin/policies/simulate
 Expected: `decision=allow`, `matched_sid=tenant-data`.
 
 ```sql
-SIMULATE acme_owner ACTION policy:put ON policy:analyst;
+SIMULATE acme_owner ACTION 'policy:put' ON 'policy:analyst';
 -- decision=deny, matched_sid=no-platform-admin
 ```
 
@@ -327,72 +321,69 @@ Expected: `decision=allow`, `matched_sid=write-events-from-private-net`.
 
 Expected: `decision=deny`, `matched_sid=no-readback`.
 
-## 5. KV Prefix Writer
+## 5. Key-Value Writer For One Prefix
 
-Intent: a service can manage keys under `feature_flags/app1/*` but cannot read
-or mutate the rest of the KV collection.
+Intent: a service can manage the keys that start with `app1/` in the collection
+`flags`, but cannot read or change the other keys.
 
-Status:
+To limit a whole key/value collection, write the rule for `table:<collection>`. To allow
+access, name `table:<collection>` and `collection:<collection>` in the same rule. To limit
+single keys, use a row policy on the column `key`.
 
-| Surface | Status |
-|---|---|
-| `kv-prefix:*` | Simulator/audit vocabulary. |
-| SQL over KV collection | Runtime-enforced as `table:<collection>` for SQL paths. |
-| Direct KV HTTP path | Role-gated today. |
+Status: runtime-enforced. The rule for the collection is an IAM policy, and the
+row policy limits the keys.
 
 Policy:
 
 ```json
 {
   "version": 1,
-  "id": "kv-app1-flags",
+  "id": "flags-writer",
   "statements": [
     {
-      "sid": "write-app1-flags",
+      "sid": "write-flags",
       "effect": "allow",
       "actions": ["select", "insert", "update", "delete"],
-      "resources": ["kv-prefix:config/feature_flags/app1/*"]
-    },
-    {
-      "sid": "no-all-config",
-      "effect": "deny",
-      "actions": ["select", "insert", "update", "delete"],
-      "resources": ["kv:config/*"]
+      "resources": ["table:flags", "collection:flags"]
     }
   ]
 }
 ```
 
-The explicit deny above is intentionally broad. If you use it, add a narrower
-allow that the evaluator can match before the broad deny only when your
-resource vocabulary distinguishes the prefix at the live hook. Until direct KV
-hooks land, prefer separate collections such as `config_app1`.
+Limit the keys:
+
+```sql
+CREATE POLICY app1_keys ON flags USING (key LIKE 'app1/%');
+ALTER TABLE flags ENABLE ROW LEVEL SECURITY;
+```
+
+The row policy applies to every user of the collection, administrators included. In a
+`LIKE` pattern, `_` stands for any one character, so don't use it in a prefix.
 
 Prove it:
 
 ```sql
-SIMULATE svc_app1 ACTION update ON kv-prefix:config/feature_flags/app1/new_checkout;
--- decision=allow, matched_sid=write-app1-flags
+SIMULATE svc_app1 ACTION update ON 'table:flags';
+-- decision=allow, matched_sid=write-flags
 
-SIMULATE svc_app1 ACTION update ON kv:config/database/password;
--- decision=deny, matched_sid=no-all-config
+SIMULATE svc_app1 ACTION update ON 'table:sessions';
+-- decision=default_deny
 ```
 
-Safer today:
+`SIMULATE` doesn't check row policies. Log in as `svc_app1` and try both kinds of keys:
 
-```json
-{
-  "version": 1,
-  "id": "kv-app1-flags-table-path",
-  "statements": [
-    {
-      "sid": "write-app1-config-collection",
-      "effect": "allow",
-      "actions": ["select", "insert", "update", "delete"],
-      "resources": ["table:config_app1"]
-    }
-  ]
-}
+```sql
+KV PUT flags.'app1/dark_mode' = 'on';
+-- works
+
+KV PUT flags.'app2/dark_mode' = 'on';
+-- error: denied by row-level security
+
+KV GET flags.'app2/dark_mode';
+-- no value
+
+SELECT key, value FROM flags;
+-- only keys that start with app1/
 ```
 
 ## 6. Document Owner With RLS
@@ -428,7 +419,7 @@ IAM policy:
 RLS:
 
 ```sql
-CREATE POLICY docs_visibility ON DOCUMENTS OF docs
+CREATE POLICY docs_visibility ON docs
   USING (
     body.owner_id = CURRENT_USER()
     OR body.visibility = 'public'
@@ -440,7 +431,7 @@ ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 Prove coarse auth:
 
 ```sql
-SIMULATE alice ACTION select ON document:docs/123;
+SIMULATE alice ACTION select ON 'document:docs/123';
 -- decision=allow, matched_sid=read-docs-collection
 ```
 
@@ -486,16 +477,11 @@ Policy:
 RLS:
 
 ```sql
-CREATE POLICY visible_nodes ON NODES OF social
+-- covers the nodes and the edges
+CREATE POLICY visible_graph ON social
   USING (
-    properties.tenant = CURRENT_TENANT()
-    OR properties.visibility = 'public'
-  );
-
-CREATE POLICY visible_edges ON EDGES OF social
-  USING (
-    properties.tenant = CURRENT_TENANT()
-    OR properties.visibility = 'public'
+    tenant = CURRENT_TENANT()
+    OR visibility = 'public'
   );
 
 ALTER TABLE social ENABLE ROW LEVEL SECURITY;
@@ -504,10 +490,10 @@ ALTER TABLE social ENABLE ROW LEVEL SECURITY;
 Prove it:
 
 ```sql
-SIMULATE alice ACTION select ON path:social/*;
+SIMULATE alice ACTION select ON 'path:social/*';
 -- decision=allow, matched_sid=read-visible-social-graph
 
-SIMULATE alice ACTION execute ON graph-analytics:social/pagerank;
+SIMULATE alice ACTION execute ON 'graph-analytics:social/pagerank';
 -- decision=deny, matched_sid=no-graph-analytics
 ```
 
@@ -613,14 +599,18 @@ Policy:
 RLS:
 
 ```sql
-CREATE POLICY rag_visible_vectors ON VECTORS OF docs
+CREATE POLICY rag_visible_vectors ON docs
   USING (
     metadata.tenant = CURRENT_TENANT()
     AND metadata.classification != 'restricted'
+    AND metadata.classification IS NOT NULL
   );
 
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ```
+
+Without the last condition, vectors whose `classification` is `NULL` are visible
+too. See [Hide some values](../security/rls.md#hide-some-values).
 
 Prove it:
 
@@ -640,7 +630,7 @@ POST /admin/policies/simulate
 Expected: `decision=allow`, `matched_sid=read-doc-vectors`.
 
 ```sql
-SIMULATE svc_rag ACTION alter ON vector-index:docs/hnsw;
+SIMULATE svc_rag ACTION alter ON 'vector-index:docs/hnsw';
 -- decision=deny, matched_sid=no-sensitive-vector-index-admin
 ```
 
@@ -758,7 +748,7 @@ Dashboard policy:
 RLS:
 
 ```sql
-CREATE POLICY tenant_points ON POINTS OF cpu_metrics
+CREATE POLICY tenant_points ON cpu_metrics
   USING (tags.tenant = CURRENT_TENANT());
 
 ALTER TABLE cpu_metrics ENABLE ROW LEVEL SECURITY;
@@ -767,7 +757,7 @@ ALTER TABLE cpu_metrics ENABLE ROW LEVEL SECURITY;
 Prove it:
 
 ```sql
-SIMULATE svc_metrics ACTION insert ON point:cpu_metrics/2026-04-26T10:00:00Z;
+SIMULATE svc_metrics ACTION insert ON 'point:cpu_metrics/2026-04-26T10:00:00Z';
 -- decision=allow, matched_sid=insert-points
 
 SIMULATE svc_metrics ACTION alter ON retention:cpu_metrics;
@@ -844,13 +834,13 @@ ALTER USER svc_email_worker ADD GROUP queue_workers;
 Prove it:
 
 ```sql
-SIMULATE svc_jobs_api ACTION insert ON message:jobs/abc;
+SIMULATE svc_jobs_api ACTION insert ON 'message:jobs/abc';
 -- decision=allow, matched_sid=enqueue-jobs
 
-SIMULATE svc_jobs_api ACTION update ON message:jobs/abc;
+SIMULATE svc_jobs_api ACTION update ON 'message:jobs/abc';
 -- decision=deny, matched_sid=producer-no-read-or-ack
 
-SIMULATE svc_email_worker ACTION update ON consumer-group:jobs/email_workers;
+SIMULATE svc_email_worker ACTION update ON 'consumer-group:jobs/email_workers';
 -- decision=allow, matched_sid=consume-jobs
 ```
 
@@ -883,7 +873,7 @@ Policy:
       "sid": "no-data",
       "effect": "deny",
       "actions": ["select", "insert", "update", "delete"],
-      "resources": ["table:*", "collection:*", "document:*", "kv:*", "graph:*", "vector:*", "queue:*"]
+      "resources": ["table:*", "collection:*", "document:*", "graph:*", "vector:*", "queue:*"]
     }
   ]
 }
@@ -892,7 +882,7 @@ Policy:
 Prove it:
 
 ```sql
-SIMULATE authz_admin ACTION policy:put ON policy:tenant-reader;
+SIMULATE authz_admin ACTION 'policy:put' ON 'policy:tenant-reader';
 -- decision=allow, matched_sid=manage-policies
 
 SIMULATE authz_admin ACTION select ON table:orders;

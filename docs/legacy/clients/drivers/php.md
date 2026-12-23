@@ -2,14 +2,18 @@
 
 Official PHP client for RedDB. Speaks the binary `redwire/1` TCP protocol and the HTTP REST surface from a single entry point. Targets PHP 8.2+.
 
-- **Package:** Composer: [`reddb-io/reddb`](https://packagist.org/packages/reddb-io/reddb)
+- **Package:** `reddb-io/reddb`, not published yet
 - **Source:** [`drivers/php/`](https://github.com/reddb-io/reddb/tree/main/drivers/php)
 - **Status:** Preview
 
 ## Install
 
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
 ```bash
-composer require reddb-io/reddb
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+composer config repositories.reddb path ../reddb/drivers/php
+composer require "reddb-io/reddb:@dev"
 ```
 
 Optional: install the PECL `zstd` extension if you need to receive zstd-compressed frames. Without it the driver still talks to zstd-capable servers as long as they don't actually flip the `COMPRESSED` bit (otherwise raises `CompressedButNoZstd`).
@@ -79,11 +83,11 @@ The cross-driver contract is tracked in
 [ADR #352](https://github.com/reddb-io/reddb/issues/352):
 
 ```php
-// Scalar params: int / text / null
+// Scalar params: int / text
 $rows = json_decode(
     $conn->query(
-        'SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3',
-        [42, 'acme', null],
+        'SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL',
+        [42, 'acme'],
     ),
     true,
 );
@@ -91,7 +95,7 @@ $rows = json_decode(
 // Vector param (HNSW / IVF similarity search):
 $hits = json_decode(
     $conn->query(
-        'SEARCH SIMILAR $1 IN embeddings K 5',
+        'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5',
         [[0.1, 0.2, 0.3]],
     ),
     true,

@@ -150,53 +150,50 @@ impl std::error::Error for DocBodyError {}
 /// Fields are written in iteration order.  Duplicate field names are allowed
 /// (deduplication is the caller's responsibility).
 ///
-/// Returns an error only if `fields.len() > 65535` or a field name is longer
-/// than 65535 bytes; both are pathological in practice.
+/// On a field limit or unrepresentable value offset, the existing bytes
+/// in `out` are preserved.
 pub fn encode(fields: &[(&str, &Value)], out: &mut Vec<u8>) -> Result<(), DocBodyError> {
-    let n = fields.len();
-    if n > u16::MAX as usize {
-        return Err(DocBodyError::FieldLimitExceeded);
-    }
-
-    // Encode all keys and values into scratch buffers, tracking per-field
-    // sizes so we can compute absolute offsets before writing anything.
-    let mut key_buf: Vec<u8> = Vec::new();
-    let mut val_buf: Vec<u8> = Vec::new();
-    let mut key_lens: Vec<u16> = Vec::with_capacity(n);
-    let mut val_starts: Vec<u32> = Vec::with_capacity(n);
-
-    for (key, value) in fields {
-        let kb = key.as_bytes();
-        if kb.len() > u16::MAX as usize {
+    let count = u16::try_from(fields.len()).map_err(|_| DocBodyError::FieldLimitExceeded)?;
+    // Validate key lengths before writing. The first value starts after the
+    // fixed header, offset table and all UTF-8 field names.
+    let directory_len = fields.len() * ENTRY_SIZE;
+    let mut values_start = 7 + directory_len;
+    for (key, _) in fields {
+        if key.len() > u16::MAX as usize {
             return Err(DocBodyError::FieldLimitExceeded);
         }
-        key_lens.push(kb.len() as u16);
-        key_buf.extend_from_slice(kb);
-
-        val_starts.push(val_buf.len() as u32); // relative for now
-        value_codec::encode(value, &mut val_buf);
+        values_start = values_start
+            .checked_add(key.len())
+            .ok_or(DocBodyError::OffsetOutOfBounds)?;
+    }
+    if values_start > u32::MAX as usize {
+        return Err(DocBodyError::OffsetOutOfBounds);
     }
 
-    // Absolute offset of the values section within the final container:
-    //   magic(4) + version(1) + num_fields(2) + table(n * ENTRY_SIZE) + keys
-    let vals_abs_start = 4 + 1 + 2 + n * ENTRY_SIZE + key_buf.len();
-
-    // Write header
+    let start = out.len();
+    out.reserve(values_start);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
-    out.extend_from_slice(&(n as u16).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
 
-    // Write offset table
-    for i in 0..n {
-        let abs_val_offset = vals_abs_start + val_starts[i] as usize;
-        out.extend_from_slice(&key_lens[i].to_le_bytes());
-        out.extend_from_slice(&(abs_val_offset as u32).to_le_bytes());
+    // Keep indices, not slices: appending keys and values can move the buffer.
+    let directory = out.len();
+    out.resize(directory + directory_len, 0);
+    for (key, _) in fields {
+        out.extend_from_slice(key.as_bytes());
     }
 
-    // Write keys then values
-    out.extend_from_slice(&key_buf);
-    out.extend_from_slice(&val_buf);
-
+    for (i, (key, value)) in fields.iter().enumerate() {
+        // Offsets are relative to this container even when out has a prefix.
+        let Ok(offset) = u32::try_from(out.len() - start) else {
+            out.truncate(start);
+            return Err(DocBodyError::OffsetOutOfBounds);
+        };
+        let entry = directory + i * ENTRY_SIZE;
+        out[entry..entry + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+        out[entry + 2..entry + ENTRY_SIZE].copy_from_slice(&offset.to_le_bytes());
+        value_codec::encode(value, out);
+    }
     Ok(())
 }
 
@@ -818,6 +815,68 @@ mod tests {
         let mut buf = Vec::new();
         encode(&refs, &mut buf).expect("encode");
         decode(&buf).expect("decode")
+    }
+
+    #[test]
+    fn b147h_v3_bytes_match_buffered_layout_with_prefix_and_duplicate_keys() {
+        // Independent layout oracle: encode values separately, then concatenate
+        // the header, directory, UTF-8 keys and payloads in their original order.
+        fn buffered(fields: &[(&str, &Value)]) -> Vec<u8> {
+            let mut bytes = b"RDOC\x03".to_vec();
+            bytes.extend_from_slice(&(fields.len() as u16).to_le_bytes());
+            let mut values = Vec::new();
+            let keys: Vec<u8> = fields.iter().flat_map(|(key, _)| key.bytes()).collect();
+            let start = 7 + 6 * fields.len() + keys.len();
+            for (key, value) in fields {
+                bytes.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                bytes.extend_from_slice(&((start + values.len()) as u32).to_le_bytes());
+                value_codec::encode(value, &mut values);
+            }
+            bytes.extend(keys);
+            bytes.extend(values);
+            bytes
+        }
+
+        let long = "k".repeat(u16::MAX as usize);
+        let fields = [
+            ("", &Value::Null),
+            ("café", &Value::text("東京")),
+            ("café", &Value::Integer(i64::MIN)),
+            (
+                long.as_str(),
+                &Value::Json(br#"{"nested":[true,0]}"#.to_vec()),
+            ),
+            ("🦀", &Value::Boolean(true)),
+        ];
+        let mut out = b"prefix".to_vec();
+        for len in 0..=fields.len() {
+            let prefix = out.clone();
+            encode(&fields[..len], &mut out).unwrap();
+            assert_eq!(&out[..prefix.len()], prefix);
+            let body = &out[prefix.len()..];
+            assert_eq!(body, buffered(&fields[..len]));
+            assert_eq!(decode(body).unwrap().len(), len);
+        }
+    }
+
+    #[test]
+    fn b147h_v3_limit_errors_preserve_buffer_and_allow_reuse() {
+        let oversized = "é".repeat(32768);
+        let mut out = b"previous body".to_vec();
+        let too_many = vec![("k", &Value::Null); u16::MAX as usize + 1];
+        let late_key = [
+            ("valid", &Value::Integer(1)),
+            (oversized.as_str(), &Value::Null),
+        ];
+        for fields in [too_many.as_slice(), &late_key[..]] {
+            assert_eq!(
+                encode(fields, &mut out),
+                Err(DocBodyError::FieldLimitExceeded)
+            );
+            assert_eq!(out, b"previous body");
+        }
+        encode(&[], &mut out).unwrap();
+        assert_eq!(out, b"previous bodyRDOC\x03\x00\x00");
     }
 
     #[test]

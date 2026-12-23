@@ -34,6 +34,11 @@ impl MvccReclaimCursor {
             || (self.scan.finished() && self.cold_finished)
     }
 
+    /// Whether the pass ended because the collection used up its share.
+    pub(crate) fn waits_for_checkpoint(&self) -> bool {
+        self.waits_for_checkpoint
+    }
+
     /// Whether the pass ended because nothing was left to visit.
     pub(crate) fn visited_every_position(&self) -> bool {
         !self.invalidated && self.scan.finished() && self.cold_finished
@@ -357,6 +362,7 @@ impl UnifiedStore {
             |_| Ok(cutoff),
             scan_budget,
             reclaim_budget,
+            usize::MAX,
         )
     }
 
@@ -380,6 +386,7 @@ impl UnifiedStore {
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
         scan_budget: usize,
         reclaim_budget: usize,
+        slices_max: usize,
     ) -> Result<usize, StoreError> {
         let tick_started = std::time::Instant::now();
         let read_limit = self.mvcc_reclaim_read_limit();
@@ -389,13 +396,12 @@ impl UnifiedStore {
         let mut total_reclaimed = 0_usize;
         let mut slice_index = 0_usize;
 
-        while scan_left > 0
-            && reclaim_left > 0
-            && decoded_bytes < read_limit
-            && !cursor.finished()
+        while scan_left > 0 && reclaim_left > 0 && decoded_bytes < read_limit && !cursor.finished()
         {
             if slice_index > 0 {
-                if tick_started.elapsed() >= RECLAIM_TOTAL_SLICE_WALL_MAX {
+                if slice_index >= slices_max
+                    || tick_started.elapsed() >= RECLAIM_TOTAL_SLICE_WALL_MAX
+                {
                     break;
                 }
                 std::thread::yield_now();
@@ -424,7 +430,8 @@ impl UnifiedStore {
                 publication.unlock_fair();
                 break;
             }
-            let allowance = self.maintenance_allowance(&cursor.collection);
+            let allowance =
+                self.maintenance_allowance_up_to(&cursor.collection, RECLAIM_DELETE_BATCH_MAX);
             if allowance == 0 {
                 // The pass ends here: the caller moves on to the next collection
                 // and comes back to this one after the checkpoint.
@@ -610,10 +617,11 @@ impl UnifiedStore {
             if !reclaim.is_empty() {
                 reclaim.sort_unstable();
                 reclaim.dedup();
+                let before = self.mutations_since_checkpoint(&cursor.collection);
                 let reclaimed = self
                     .delete_batch_between_walks(&cursor.collection, &reclaim)?
                     .len();
-                self.charge_maintenance(&cursor.collection, reclaimed);
+                self.charge_maintenance(&cursor.collection, reclaimed, before);
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
             }
@@ -1174,6 +1182,7 @@ mod tests {
                     |_| Ok(runtime.mvcc_vacuum_cutoff_xid()),
                     8_192,
                     1_024,
+                    usize::MAX,
                 )
                 .expect("sliced reclaim tick");
             reclaimed_total += reclaimed;
@@ -1267,8 +1276,7 @@ mod tests {
                         1_024,
                     )
                     .expect("idle mem tick");
-                let tick_slices =
-                    slice_test_hooks::SLICE_COUNT.with(|c| c.get()) - slices_before;
+                let tick_slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get()) - slices_before;
                 max_tick_reclaimed = max_tick_reclaimed.max(tick_reclaimed);
                 max_tick_slices = max_tick_slices.max(tick_slices);
                 mem_total += tick_reclaimed;
@@ -1345,7 +1353,10 @@ mod tests {
             let total_slices = slice_test_hooks::SLICE_COUNT.with(|c| c.get());
             slice_test_hooks::reset();
             assert!(cursor.finished(), "idle cursor must finish completely");
-            assert!(total_slices >= 5, "300 dead versions must span >= 5 64-row slices, got {total_slices}");
+            assert!(
+                total_slices >= 5,
+                "300 dead versions must span >= 5 64-row slices, got {total_slices}"
+            );
             assert_eq!(total, 300, "zero leaked dead versions expected");
             assert_eq!(
                 store
@@ -1365,10 +1376,7 @@ mod tests {
         let check = reopened
             .execute_query("SELECT COUNT(*) AS c FROM b102_idle WHERE n = 1")
             .expect("verify reopened updated rows");
-        assert_eq!(
-            check.result.records[0].get("c"),
-            Some(&Value::Integer(300))
-        );
+        assert_eq!(check.result.records[0].get("c"), Some(&Value::Integer(300)));
         let check_all = reopened
             .execute_query("SELECT COUNT(*) AS c FROM b102_idle")
             .expect("verify reopened total rows");
@@ -1435,6 +1443,7 @@ mod tests {
                     |_| Ok(cutoff_read.load(Ordering::SeqCst)),
                     512,
                     512,
+                    usize::MAX,
                 )
                 .unwrap();
             slice_test_hooks::reset();

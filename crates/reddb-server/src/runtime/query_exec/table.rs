@@ -17,7 +17,7 @@ use super::helpers::{
 };
 use super::indexed_scan::{
     extract_cross_index_predicates, find_range_predicate_with_sorted_index,
-    try_sorted_index_filtered_by_set, try_sorted_index_lookup,
+    lookup_stopped_too_early, try_sorted_index_filtered_by_set, try_sorted_index_lookup,
 };
 use super::*;
 use crate::runtime::record_search::DocumentProjection;
@@ -961,6 +961,11 @@ pub(super) fn indexed_table_records(
     indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches)
 }
 
+/// False when a walk of the table can stop early, at the `LIMIT`.
+fn needs_every_row(query: &TableQuery) -> bool {
+    query.limit.is_none() || !query.order_by.is_empty()
+}
+
 // Feed either source through the same MVCC resolution, masking, residual
 // filter and projection. A finite window must stop at the same accepted row.
 fn visit_index_candidates(
@@ -1391,6 +1396,10 @@ fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
         ) || matches!(
             projection,
             Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
+        ) || matches!(
+            // Names no column of the row, and no column would mean all of them.
+            projection,
+            Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
         )
     })
 }
@@ -2182,17 +2191,11 @@ fn execute_runtime_canonical_table_query_inner(
     if let Some(reddb_rql::ast::TableSource::Subquery(inner)) = &query.source {
         match inner.as_ref() {
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
-                let mut records = if !inner_table.distinct_on.is_empty()
-                    || !inner_table.grouping_sets.is_empty()
-                    || super::cron_occurrences::projection_index(inner_table).is_some()
-                    // `SELECT 1` has no source: one row, not one per entity.
-                    || super::table_query_is_storage_free(inner_table)
-                {
+                // Run it like the same statement on its own: the table scan
+                // alone skips GROUP BY, aggregates and DISTINCT.
+                let mut records =
                     super::execute_runtime_table_query_materialized(db, inner_table, index_store)?
-                        .records
-                } else {
-                    execute_runtime_canonical_table_query_indexed(db, inner_table, index_store)?
-                };
+                        .records;
 
                 // Outer WHERE: re-evaluate the legacy filter walker
                 // against each materialised record. The alias is the
@@ -2389,8 +2392,12 @@ fn execute_runtime_canonical_table_query_inner(
             if let Some(lookup) =
                 super::expression_residual::lookup_filter(filter, &query.table, store)
             {
-                let Some(ids) =
-                    super::expression_residual::candidates(&lookup, &query.table, store)?
+                let Some(ids) = super::expression_residual::candidates(
+                    &lookup,
+                    &query.table,
+                    store,
+                    needs_every_row(query),
+                )?
                 else {
                     return execute_table_plan_with_candidates(db, query, None);
                 };
@@ -2477,17 +2484,47 @@ fn execute_runtime_canonical_table_query_inner(
                 }
         );
         let mut validated = None;
+        // The keys of an index on `n` are not in the order of `deep.n`.
+        let alias = query.alias.as_deref().unwrap_or(&query.table);
+        let key_order = if query.order_by.iter().any(|clause| {
+            super::helpers::names_nested_field(db, &query.table, alias, &clause.field)
+        }) {
+            &[]
+        } else {
+            query.order_by.as_slice()
+        };
         let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_with_rows(
             &query.table,
             filter,
-            &query.order_by,
+            key_order,
             reuse_rows.then_some(&mut validated),
         )?;
-        let uses_paged_range = paged_result.is_some();
-        let sorted_res = match paged_result {
-            Some(ids) => Some(ids),
-            None => try_sorted_index_lookup(filter, &query.table, idx_store, sorted_lookup_limit)?,
+        let (mut sorted_res, mut lookup_limit) = match paged_result {
+            Some(ids) => (Some(ids), None),
+            None => (
+                try_sorted_index_lookup(filter, &query.table, idx_store, sorted_lookup_limit)?,
+                sorted_lookup_limit,
+            ),
         };
+        // An equality index, below, names fewer rows than a wide range.
+        let equality_column = match filter {
+            Filter::In {
+                field: FieldRef::TableColumn { column, .. },
+                ..
+            } => Some(column.clone()),
+            _ => extract_index_candidate(filter).map(|(column, _)| column),
+        };
+        if sorted_res.is_none()
+            && needs_every_row(query)
+            && equality_column.is_none_or(|column| {
+                idx_store
+                    .find_hash_index_for_column(&query.table, &column)
+                    .is_none()
+            })
+        {
+            sorted_res = idx_store.paged_btree_wide_lookup(&query.table, filter)?;
+            lookup_limit = None;
+        }
         if trace {
             eprintln!(
                 "sorted_index_lookup table={} filter={:?} result={:?}",
@@ -2503,47 +2540,26 @@ fn execute_runtime_canonical_table_query_inner(
             let mut explicit_cols = extract_select_column_names(&effective_projections);
             let has_added_order_by_columns = append_order_by_columns(&mut explicit_cols, query);
 
-            // Re-apply the full filter — when the filter is a compound AND, the
-            // sorted lookup used only the range predicate to narrow candidates.
-            // Residual predicates (equality, other ranges) must be checked here.
-            //
-            // But: when the filter is a *leaf* predicate (single Between /
-            // Compare / In on a sorted-indexed column) the sorted lookup
-            // already returned exactly the matching ids — every candidate
-            // passes the residual check by construction. Skipping the
-            // re-compile + re-evaluate shaves ~20% off range/filtered
-            // scans on `SELECT * WHERE age BETWEEN X AND Y`.
+            // Check the full filter again. The lookup can use only a part of
+            // it, and a row can change between the lookup and the read.
             let table_name = query.table.as_str();
             let table_alias = query.alias.as_deref().unwrap_or(table_name);
-            let filter_fully_covered = !uses_paged_range
-                && matches!(
+            let schema_arc = db
+                .store()
+                .get_collection(table_name)
+                .and_then(|m| m.column_schema());
+            let compiled_filter = match schema_arc.as_ref() {
+                Some(schema) => super::filter_compiled::CompiledEntityFilter::compile_with_schema(
                     filter,
-                    reddb_rql::ast::Filter::Between { .. }
-                        | reddb_rql::ast::Filter::Compare { .. }
-                        | reddb_rql::ast::Filter::In { .. }
-                );
-            let compiled_filter = if filter_fully_covered {
-                None
-            } else {
-                let schema_arc = db
-                    .store()
-                    .get_collection(table_name)
-                    .and_then(|m| m.column_schema());
-                Some(match schema_arc.as_ref() {
-                    Some(schema) => {
-                        super::filter_compiled::CompiledEntityFilter::compile_with_schema(
-                            filter,
-                            table_name,
-                            table_alias,
-                            schema.as_ref(),
-                        )
-                    }
-                    None => super::filter_compiled::CompiledEntityFilter::compile(
-                        filter,
-                        table_name,
-                        table_alias,
-                    ),
-                })
+                    table_name,
+                    table_alias,
+                    schema.as_ref(),
+                ),
+                None => super::filter_compiled::CompiledEntityFilter::compile(
+                    filter,
+                    table_name,
+                    table_alias,
+                ),
             };
             let limit =
                 if (query.order_by.is_empty() && query.offset.is_none()) || paged_order_satisfied {
@@ -2562,25 +2578,43 @@ fn execute_runtime_canonical_table_query_inner(
                     usize::MAX
                 };
 
-            let Some(records) = indexed_table_records_from_rows(
-                db,
-                &query.table,
+            let read = |ids: &[EntityId], rows: Option<&[UnifiedEntity]>| {
+                indexed_table_records_from_rows(
+                    db,
+                    &query.table,
+                    ids,
+                    rows,
+                    &explicit_cols,
+                    limit,
+                    |entity| {
+                        optional_compiled_entity_filter_matches(
+                            db,
+                            Some(&compiled_filter),
+                            entity,
+                            Some(filter),
+                            table_name,
+                            table_alias,
+                        )
+                    },
+                )
+            };
+            let mut records = read(
                 &entity_ids,
                 validated.as_ref().map(|batch| batch.rows.as_slice()),
-                &explicit_cols,
-                limit,
-                |entity| {
-                    optional_compiled_entity_filter_matches(
-                        db,
-                        compiled_filter.as_ref(),
-                        entity,
-                        Some(filter),
-                        table_name,
-                        table_alias,
-                    )
-                },
-            )?
-            else {
+            )?;
+            let too_early = lookup_limit
+                .zip(records.as_ref())
+                .is_some_and(|(limit, rows)| {
+                    lookup_stopped_too_early(entity_ids.len(), limit, rows.len())
+                });
+            if too_early {
+                drop(entity_ids);
+                records = match try_sorted_index_lookup(filter, &query.table, idx_store, None)? {
+                    Some(ids) => read(&ids, None)?,
+                    None => None,
+                };
+            }
+            let Some(records) = records else {
                 return execute_runtime_canonical_table_query_inner(db, query, None);
             };
             return finish_ordered_index_records(
@@ -2641,13 +2675,16 @@ fn execute_runtime_canonical_table_query_inner(
                         let hash_set =
                             idx_store.candidate_set(hash_ids.iter().map(|id| id.raw()))?;
                         // Stream sorted range, collect only IDs in hash_set
-                        if let Some(intersection_ids) = try_sorted_index_filtered_by_set(
-                            range_filter,
-                            &query.table,
-                            idx_store,
-                            &hash_set,
-                            limit,
-                        )? {
+                        let lookup = |limit| {
+                            try_sorted_index_filtered_by_set(
+                                range_filter,
+                                &query.table,
+                                idx_store,
+                                &hash_set,
+                                limit,
+                            )
+                        };
+                        if let Some(intersection_ids) = lookup(limit)? {
                             cluster_scatter_read_record_hash_probe(&query.table);
                             let table_name = query.table.as_str();
                             let table_alias = query.alias.as_deref().unwrap_or(table_name);
@@ -2676,24 +2713,36 @@ fn execute_runtime_canonical_table_query_inner(
                             let has_added_order_by_columns =
                                 append_order_by_columns(&mut explicit_cols, query);
 
-                            let Some(records) = indexed_table_records(
-                                db,
-                                &query.table,
-                                &intersection_ids,
-                                &explicit_cols,
-                                limit,
-                                |entity| {
-                                    optional_compiled_entity_filter_matches(
-                                        db,
-                                        compiled_filter.as_ref(),
-                                        entity,
-                                        Some(filter),
-                                        table_name,
-                                        table_alias,
-                                    )
-                                },
-                            )?
-                            else {
+                            let read = |ids: &[EntityId]| {
+                                indexed_table_records(
+                                    db,
+                                    &query.table,
+                                    ids,
+                                    &explicit_cols,
+                                    limit,
+                                    |entity| {
+                                        optional_compiled_entity_filter_matches(
+                                            db,
+                                            compiled_filter.as_ref(),
+                                            entity,
+                                            Some(filter),
+                                            table_name,
+                                            table_alias,
+                                        )
+                                    },
+                                )
+                            };
+                            let mut records = read(&intersection_ids)?;
+                            if records.as_ref().is_some_and(|rows| {
+                                lookup_stopped_too_early(intersection_ids.len(), limit, rows.len())
+                            }) {
+                                drop(intersection_ids);
+                                records = match lookup(usize::MAX)? {
+                                    Some(ids) => read(&ids)?,
+                                    None => None,
+                                };
+                            }
+                            let Some(records) = records else {
                                 return execute_runtime_canonical_table_query_inner(
                                     db, query, None,
                                 );
@@ -2822,42 +2871,8 @@ fn execute_runtime_canonical_table_query_inner(
                 // Handles `WHERE city='NYC' AND status='active' AND age > 30` fully in-index.
                 // Uses find_range_predicate_with_sorted_index (not extract_cross_index_predicates)
                 // because the eq predicates are already handled by the intersection above.
-                let entity_ids = if let Some(range_filter) =
-                    find_range_predicate_with_sorted_index(filter, table_name, idx_store)
-                {
-                    let filter_set =
-                        idx_store.candidate_set(intersected.iter().map(|id| id.raw()))?;
-                    drop(intersected);
-                    // Sorted-range scan filtered by the eq-intersection set
-                    if let Some(range_ids) = try_sorted_index_filtered_by_set(
-                        range_filter,
-                        table_name,
-                        idx_store,
-                        &filter_set,
-                        limit,
-                    )? {
-                        range_ids
-                    } else {
-                        // Sorted range not applicable; use eq-intersection directly
-                        let mut candidates = idx_store
-                            .collect_candidates(filter_set.iter().copied().map(EntityId::new))?;
-                        candidates
-                            .as_mut_slice()
-                            .sort_unstable_by_key(|id| id.raw());
-                        candidates
-                    }
-                } else {
-                    // Already deduplicated and sorted ascending by EntityId for sequential access
-                    intersected
-                };
-
-                let Some(records) = indexed_table_records(
-                    db,
-                    &query.table,
-                    &entity_ids,
-                    &explicit_cols,
-                    limit,
-                    |entity| {
+                let read = |ids: &[EntityId]| {
+                    indexed_table_records(db, &query.table, ids, &explicit_cols, limit, |entity| {
                         compiled_entity_filter_matches(
                             db,
                             &compiled_filter,
@@ -2866,9 +2881,48 @@ fn execute_runtime_canonical_table_query_inner(
                             table_name,
                             table_alias,
                         )
-                    },
-                )?
-                else {
+                    })
+                };
+                let mut records = None;
+                let range = find_range_predicate_with_sorted_index(filter, table_name, idx_store);
+                let candidates = if let Some(range_filter) = range {
+                    let filter_set =
+                        idx_store.candidate_set(intersected.iter().map(|id| id.raw()))?;
+                    drop(intersected);
+                    // Sorted-range scan filtered by the eq-intersection set
+                    let mut answered = false;
+                    if let Some(ids) = try_sorted_index_filtered_by_set(
+                        range_filter,
+                        table_name,
+                        idx_store,
+                        &filter_set,
+                        limit,
+                    )? {
+                        records = read(&ids)?;
+                        answered = !records.as_ref().is_some_and(|rows| {
+                            lookup_stopped_too_early(ids.len(), limit, rows.len())
+                        });
+                    }
+                    if answered {
+                        None
+                    } else {
+                        // Sorted range not applicable, or it stopped too early:
+                        // the equality conditions name every row that can match.
+                        let mut candidates = idx_store
+                            .collect_candidates(filter_set.iter().copied().map(EntityId::new))?;
+                        candidates
+                            .as_mut_slice()
+                            .sort_unstable_by_key(|id| id.raw());
+                        Some(candidates)
+                    }
+                } else {
+                    // Already deduplicated and sorted ascending by EntityId for sequential access
+                    Some(intersected)
+                };
+                if let Some(ids) = candidates {
+                    records = read(&ids)?;
+                }
+                let Some(records) = records else {
                     return execute_runtime_canonical_table_query_inner(db, query, None);
                 };
                 return finish_ordered_index_records(
@@ -3005,7 +3059,14 @@ fn execute_runtime_canonical_table_query_inner(
             values,
         } = filter
         {
-            if !values.is_empty() && values.len() <= 1024 {
+            // A key costs what a walk of the table takes for about eight rows,
+            // and more when its pages are cold.
+            let keys_max = db
+                .store()
+                .get_collection(&query.table)
+                .map_or(0, |manager| manager.count() / 32)
+                .max(128);
+            if !values.is_empty() && values.len() <= keys_max.max(1024) {
                 if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, column) {
                     if values
                         .iter()
@@ -3030,7 +3091,7 @@ fn execute_runtime_canonical_table_query_inner(
                             crate::storage::unified::hash_index::HashCandidates,
                         > = match resident_ids {
                             Some(ids) => Some(ids),
-                            None if values.len() <= 128 => {
+                            None if values.len() <= keys_max => {
                                 // Paged hash index: probe each distinct IN key via the
                                 // admitted per-key lookup path.
                                 let mut seen_keys =
@@ -3274,9 +3335,13 @@ fn execute_runtime_canonical_table_query_inner(
     // Evaluates the filter directly on raw entity data to avoid materializing
     // UnifiedRecord for every entity in the collection.
     // Excludes universal entity sources (e.g. "any") which span all collections.
+    // The tag index holds the stored values and replaces the condition.
     let tag_series_candidates_for_filter = db
         .collection_contract(&query.table)
-        .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES)
+        .filter(|contract| {
+            !filter_touches_masked
+                && contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES
+        })
         .and_then(|_| {
             effective_filter.as_ref().and_then(|filter| {
                 let store = db.store();
@@ -3432,6 +3497,9 @@ fn execute_runtime_canonical_table_query_inner(
         // which storage scan workers do not inherit. Undeclared schemas may
         // contain SECRET values even when no column type advertises them.
         let filter_requires_statement_context = residual_filter.as_ref().is_some_and(|filter| {
+            if crate::runtime::where_subquery::reads_as_caller(filter) {
+                return true;
+            }
             let Some(contract) = db.collection_contract(table_name) else {
                 return true;
             };
@@ -3598,7 +3666,7 @@ fn execute_runtime_canonical_table_query_inner(
             if !filter_touches_masked && time_filter.is_none() && tag_series_candidates.is_none() {
                 if let Some(doc_filter) = residual_filter.as_ref() {
                     crate::runtime::function_budget::try_scan_result(
-                        |mut visit| {
+                        |visit| {
                             if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
                                 db,
                                 &manager,
@@ -3610,7 +3678,7 @@ fn execute_runtime_canonical_table_query_inner(
                                 explicit_limit.is_none(),
                                 !scatter_scoped && super::document_scan::borrowed_doc_scan_enabled(),
                                 None,
-                                &mut visit,
+                                visit,
                             )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
                             {
                                 bitmap_handled = true;

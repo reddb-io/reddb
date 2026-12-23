@@ -163,6 +163,7 @@ pub fn coerce(
         }
         DataType::ColorAlpha => parse_color_alpha(input),
         DataType::BigInt => parse_signed_integer(input).map(Value::BigInt),
+        DataType::Vector => parse_vector(input),
         DataType::KeyRef => parse_key_ref(input),
         DataType::DocRef => parse_doc_ref(input),
         DataType::TableRef => Ok(Value::TableRef(input.to_string())),
@@ -176,7 +177,6 @@ pub fn coerce(
         | DataType::BlobZstd
         | DataType::Json
         | DataType::Array
-        | DataType::Vector
         | DataType::Secret
         | DataType::Password => Err(format!("{target} requires a typed value")),
     }
@@ -497,6 +497,32 @@ pub fn cast_text_to_sql_json(input: &str) -> Result<Value, String> {
     Ok(Value::Json(json.to_string_compact().into_bytes()))
 }
 
+/// A list that is written in a statement, such as `[1, {"a": 2}]`, as JSON.
+/// `None`: JSON has no such value.
+pub fn list_to_sql_json(items: &[Value]) -> Option<Value> {
+    fn json(value: &Value) -> Option<crate::json::Value> {
+        use crate::json::Value as Json;
+        Some(match value {
+            Value::Null => Json::Null,
+            Value::Boolean(value) => Json::Bool(*value),
+            Value::Integer(value) | Value::BigInt(value) => Json::Integer(*value),
+            Value::UnsignedInteger(value) => match i64::try_from(*value) {
+                Ok(value) => Json::Integer(value),
+                Err(_) => Json::Decimal(value.to_string()),
+            },
+            Value::Float(value) if value.is_finite() => Json::Number(*value),
+            Value::DecimalText(value) => Json::Decimal(value.clone()),
+            Value::Text(value) => Json::String(value.to_string()),
+            Value::Json(bytes) => crate::json::from_slice(bytes).ok()?,
+            Value::Array(items) => Json::Array(items.iter().map(json).collect::<Option<_>>()?),
+            _ => return None,
+        })
+    }
+    let items = items.iter().map(json).collect::<Option<_>>()?;
+    let text = crate::json::Value::Array(items).to_string_compact_limited(usize::MAX)?;
+    Some(Value::Json(text.into_bytes()))
+}
+
 pub fn parse_sql_local_timestamp(input: &str) -> Option<i64> {
     let pieces = jiff::fmt::temporal::Pieces::parse(input.trim()).ok()?;
     let datetime = pieces
@@ -790,6 +816,30 @@ fn parse_color_alpha(input: &str) -> Result<Value, String> {
     Ok(Value::ColorAlpha([r, g, b, a]))
 }
 
+/// Parse a list of numbers such as `[0.1, 0.2]`.
+fn parse_vector(input: &str) -> Result<Value, String> {
+    let list = input
+        .trim()
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .ok_or("expected a list of numbers such as [0.1, 0.2]")?;
+    if list.trim().is_empty() {
+        return Ok(Value::Vector(Vec::new()));
+    }
+    list.split(',')
+        .enumerate()
+        .map(|(index, number)| {
+            number
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| format!("value {} isn't a number that a vector can hold", index + 1))
+        })
+        .collect::<Result<_, _>>()
+        .map(Value::Vector)
+}
+
 fn parse_key_ref(input: &str) -> Result<Value, String> {
     let parts: Vec<&str> = input.splitn(2, ':').collect();
     if parts.len() != 2 {
@@ -875,6 +925,66 @@ mod tests {
             ),
         ] {
             assert_eq!(coerce(input, target, None), Ok(expected), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_numbers_becomes_a_vector() {
+        for (input, expected) in [
+            ("[1,2,3]", vec![1.0, 2.0, 3.0]),
+            (" [ -0.5, 1e-3 ] ", vec![-0.5, 0.001]),
+            ("[]", vec![]),
+        ] {
+            assert_eq!(
+                coerce(input, DataType::Vector, None),
+                Ok(Value::Vector(expected)),
+                "{input}"
+            );
+        }
+        let list = Value::Array(vec![
+            Value::Integer(-1),
+            Value::UnsignedInteger(2),
+            Value::Float(0.1),
+            Value::DecimalText("0.12345678901234567890".into()),
+        ]);
+        assert_eq!(
+            coerce_via_catalog(&list, DataType::Array, DataType::Vector, None),
+            Ok(Value::Vector(vec![-1.0, 2.0, 0.1, 0.123_456_79]))
+        );
+        for input in [
+            "", "1,2", "[1,2", "[1,,2]", "[1,]", "[NULL]", "['1']", "[[1]]", "[NaN]", "[inf]",
+            "[1e39]",
+        ] {
+            assert!(coerce(input, DataType::Vector, None).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_written_list_becomes_exact_json() {
+        let list = [
+            Value::Integer(9_007_199_254_740_993),
+            Value::UnsignedInteger(u64::MAX),
+            Value::Float(0.1),
+            Value::DecimalText("0.12345678901234567890".into()),
+            Value::text("a \"b\""),
+            Value::Boolean(true),
+            Value::Null,
+            Value::Json(br#"{"a":[1]}"#.to_vec()),
+            Value::Array(vec![Value::Integer(1), Value::Array(vec![])]),
+        ];
+        let text = r#"[9007199254740993,18446744073709551615,0.1,0.12345678901234567890,"a \"b\"",true,null,{"a":[1]},[1,[]]]"#;
+        assert_eq!(
+            list_to_sql_json(&list),
+            Some(Value::Json(text.as_bytes().to_vec()))
+        );
+        assert_eq!(cast_text_to_sql_json(text).ok(), list_to_sql_json(&list));
+        for other in [
+            Value::Secret(b"x".to_vec()),
+            Value::Password("x".into()),
+            Value::Float(f64::NAN),
+            Value::Vector(vec![1.0]),
+        ] {
+            assert_eq!(list_to_sql_json(&[Value::Array(vec![other])]), None);
         }
     }
 

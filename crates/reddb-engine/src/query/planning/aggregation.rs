@@ -9,6 +9,7 @@ use reddb_rql::ast::{
     BinOp, Expr, FieldRef, Filter, OrderByClause, Projection, SelectItem, Span, TableQuery,
     UnaryOp, WindowFrameBound, WindowSpec,
 };
+use reddb_rql::projection_literal::{literal_text, typed_literal};
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
     function_args_to_projections, postgres_text_argument, projection_to_expr, sum_distinct_input,
@@ -32,6 +33,8 @@ struct HiddenAggregateRegistry {
     reserved_outputs: std::collections::HashSet<String>,
     projections: Vec<Projection>,
     outputs_by_signature: std::collections::HashMap<String, String>,
+    /// Names of the grouped expressions in the result, such as `UPPER(name)`.
+    group_outputs: std::collections::HashSet<String>,
 }
 
 impl HiddenAggregateRegistry {
@@ -111,6 +114,16 @@ pub fn prepare_aggregate_runtime_plan(
     }
     let mut hidden = HiddenAggregateRegistry {
         reserved_outputs,
+        group_outputs: group_bindings
+            .iter()
+            .filter(|binding| {
+                !matches!(
+                    binding.expression,
+                    Expr::Column { .. } | Expr::Literal { .. }
+                )
+            })
+            .filter_map(|binding| binding.key.clone())
+            .collect(),
         ..Default::default()
     };
 
@@ -233,6 +246,17 @@ fn rewrite_aggregate_expr_refs(
     visible_outputs: &std::collections::HashMap<String, String>,
     hidden: &mut HiddenAggregateRegistry,
 ) -> Expr {
+    // HAVING and ORDER BY read a group, which has the grouped expression but
+    // no longer the columns that it was computed from.
+    if !hidden.group_outputs.is_empty()
+        && !matches!(expr, Expr::Column { .. } | Expr::Literal { .. })
+    {
+        if let Some(output) = render_expr_signature_unchecked(expr)
+            .filter(|signature| hidden.group_outputs.contains(signature))
+        {
+            return aggregate_output_expr(output, expr.span());
+        }
+    }
     match expr {
         Expr::FunctionCall { name, args, span } => {
             let func_name = name.to_uppercase();
@@ -389,6 +413,9 @@ fn aggregate_expr_signature(func_name: &str, args: &[Expr]) -> Option<String> {
 }
 
 fn render_projection_signature_unchecked(projection: &Projection) -> String {
+    if let Some(value) = typed_literal(projection) {
+        return render_value_signature(value);
+    }
     if let Some(input) =
         sum_distinct_input(projection).or_else(|| postgres_text_argument(projection))
     {
@@ -396,8 +423,7 @@ fn render_projection_signature_unchecked(projection: &Projection) -> String {
     }
     match projection {
         Projection::All => "*".to_string(),
-        Projection::Column(column) => column
-            .strip_prefix("LIT:")
+        Projection::Column(column) => literal_text(column)
             .map(str::to_string)
             .unwrap_or_else(|| column.clone()),
         Projection::Alias(_, alias) => alias.clone(),
@@ -1016,8 +1042,7 @@ fn render_time_bucket_group_expr(args: &[Projection]) -> Option<String> {
 fn render_group_by_argument(arg: &Projection) -> Option<String> {
     match arg {
         Projection::Column(column) => Some(
-            column
-                .strip_prefix("LIT:")
+            literal_text(column)
                 .map(str::to_string)
                 .unwrap_or_else(|| column.clone()),
         ),

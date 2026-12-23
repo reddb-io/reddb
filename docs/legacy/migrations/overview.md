@@ -62,12 +62,11 @@ immediately available for inspection, dependency analysis, and application.
 ### VCS-native: one commit per applied migration
 
 Every `APPLY MIGRATION` creates a VCS commit in RedDB's built-in version control
-layer. The commit hash is recorded in `red_migrations.vcs_commit_hash`. Rolling
-back a migration does not run compensating SQL — it calls `vcs_revert` on the
-commit, restoring the exact data state that existed before the migration ran.
+layer. The commit hash is recorded in `red_migrations.vcs_commit_hash`. You can
+query versioned tables as they were at that commit.
 
-This means rollback is exact and instantaneous for schema migrations and
-data migrations alike, regardless of how many rows were affected.
+To undo a migration, write a new one that reverses the change.
+[`ROLLBACK MIGRATION`](./commands.md#rollback-migration) is always refused.
 
 ### Automatic dependency inference
 
@@ -134,12 +133,6 @@ ordering with explicit `DEPENDS ON` edges after both migration definitions exist
 Migration status is still global in `red_migrations`, so native per-tenant
 progress tracking and tenant-specific rollback are not implemented yet.
 
-### Irreversibility is explicit
-
-`NO ROLLBACK` marks a migration as intentionally one-way. The engine blocks
-`ROLLBACK MIGRATION` on that name, surfacing a clear error rather than silently
-doing nothing or applying a broken compensating migration.
-
 ---
 
 ## Comparison table
@@ -151,8 +144,7 @@ doing nothing or applying a broken compensating migration.
 | **Dependency graph (DAG)** | yes, auto-inferred | no | no | no | no |
 | **Cycle detection** | yes, at CREATE time | no | no | no | no |
 | **Checkpoint resume on crash** | yes (`BATCH N ROWS`) | no | no | no | no |
-| **Rollback mechanism** | VCS revert (exact) | compensating SQL | compensating SQL | manual | manual |
-| **Irreversible migration guard** | yes (`NO ROLLBACK`) | no | no | no | no |
+| **Rollback mechanism** | a new migration that reverses the change | compensating SQL | compensating SQL | manual | manual |
 | **VCS commit per migration** | yes | no | no | no | no |
 | **Branch-scoped application** | no, definitions are global | no | no | no | no |
 | **Multi-tenant fanout** | limited (`FOR TENANT` context, global status) | no | no | no | no |
@@ -181,7 +173,7 @@ directly with `SELECT`.
 | `rows_total` | BIGINT | Estimated total rows (data migrations) |
 | `rows_processed` | BIGINT | Checkpoint cursor (data migrations) |
 | `vcs_commit_hash` | TEXT | Commit hash created by the last APPLY |
-| `no_rollback` | BOOLEAN | Whether ROLLBACK MIGRATION is blocked |
+| `no_rollback` | BOOLEAN | Whether the migration was declared `NO ROLLBACK` |
 | `batch_size` | BIGINT | Batch size (null for non-batched migrations) |
 
 **`red_migration_deps`** — one row per dependency edge.
@@ -198,7 +190,7 @@ directly with `SELECT`.
 
 - [Command Reference](./commands.md) — full syntax and options for all four migration commands
 - [Walkthrough](./walkthrough.md) — end-to-end tutorial from scratch
-- [Data Migrations](./data-migrations.md) — `BATCH N ROWS`, checkpoint resume, `NO ROLLBACK`
+- [Data Migrations](./data-migrations.md) — `BATCH N ROWS` and checkpoint resume
 - [Dependency Graph](./dependency-graph.md) — DAG management, auto-inference, cycle detection
 - [VCS Integration](./vcs-integration.md) — commits, rollback via revert, current VCS scope
 - [Multi-Tenancy](./multi-tenancy.md) — `FOR TENANT`, RLS context, current global-status limitation

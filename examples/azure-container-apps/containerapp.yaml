@@ -8,7 +8,7 @@
 # - For the writer, set minReplicas=1 maxReplicas=1 so the writer
 #   lease is held by exactly one revision.
 # - Replicas can scale-to-zero. Use a separate Container App for
-#   reads with RED_REPLICATION_MODE=replica + RED_PRIMARY_ADDR.
+#   reads with REDDB_NODE_ROLE=replica + REDDB_PRIMARY_ADDR.
 # - Persistent storage via Azure Files: mounted volume at /data.
 
 properties:
@@ -57,14 +57,7 @@ properties:
             value: "true"
           - name: RED_AUTO_RESTORE
             value: "true"
-          - name: RED_BACKUP_ON_SHUTDOWN
-            value: "true"
-          - name: RED_BACKUP_INTERVAL_SECS
-            value: "300"
-          - name: RED_LOG_FORMAT
-            value: "json"
-          - name: RED_LOG_LEVEL
-            value: "info"
+          # This setup makes no online backups. See docs/legacy/operations/backup.md
           - name: RED_LEASE_REQUIRED
             value: "true"
           - name: REDDB_CERTIFICATE

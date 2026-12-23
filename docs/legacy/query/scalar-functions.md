@@ -10,34 +10,29 @@ For persisted operations authored by applications, see [Stored RQL Functions](/q
 
 | Function | Arguments | Returns | Description |
 |:---------|:----------|:--------|:------------|
-| `GEO_DISTANCE(col, POINT(lat, lon))` | GeoPoint column + POINT literal | Float (km) | Haversine great-circle distance |
-| `GEO_DISTANCE_VINCENTY(col, POINT(lat, lon))` | GeoPoint column + POINT literal | Float (km) | WGS-84 geodesic distance (sub-mm accuracy) |
-| `GEO_BEARING(col, POINT(lat, lon))` | GeoPoint column + POINT literal | Float (degrees) | Initial bearing [0, 360) |
+| `GEO_DISTANCE(col, lat, lon)` | GeoPoint column + two numbers | Float (km) | Haversine great-circle distance |
+| `GEO_DISTANCE_VINCENTY(col, lat, lon)` | GeoPoint column + two numbers | Float (km) | WGS-84 geodesic distance (sub-mm accuracy) |
+| `GEO_BEARING(col, lat, lon)` | GeoPoint column + two numbers | Float (degrees) | Initial bearing [0, 360) |
 | `GEO_MIDPOINT(col1, col2)` | Two GeoPoint columns | GeoPoint | Geographic midpoint on great-circle arc |
 
 Aliases: `HAVERSINE(...)` = `GEO_DISTANCE(...)`, `VINCENTY(...)` = `GEO_DISTANCE_VINCENTY(...)`
 
-### POINT Literal
+### Writing a point
 
-The `POINT(lat, lon)` syntax creates an inline geographic reference. Latitude comes first (geographic convention).
-
-```sql
-POINT(-23.550520, -46.633308)  -- São Paulo
-POINT(48.8566, 2.3522)         -- Paris
-POINT(0.0, 0.0)                -- Null Island
-```
+Write a fixed point as two numbers, latitude first: `GEO_DISTANCE(location, 48.8566, 2.3522)`.
+`GEO_DISTANCE` also accepts a second column: `GEO_DISTANCE(departure, arrival)`.
 
 ### Examples
 
 ```sql
 -- Nearest stores
-SELECT name, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist_km
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist_km
 FROM stores
 ORDER BY dist_km
 LIMIT 10
 
 -- Bearing to headquarters
-SELECT branch, GEO_BEARING(coords, POINT(40.71, -74.00)) AS heading
+SELECT branch, GEO_BEARING(coords, 40.71, -74.00) AS heading
 FROM offices
 
 -- Midpoint between origin and destination
@@ -184,7 +179,7 @@ SELECT COALESCE(phone, email, 'no contact') AS contact FROM customers
 All scalar functions support the `AS` alias syntax. The alias can then be used in `ORDER BY`:
 
 ```sql
-SELECT name, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist
 FROM stores
 ORDER BY dist
 LIMIT 20
@@ -222,7 +217,7 @@ GROUP BY day;
 You can mix scalar and non-function columns in the same SELECT:
 
 ```sql
-SELECT name, city, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist
+SELECT name, city, GEO_DISTANCE(location, -23.55, -46.63) AS dist
 FROM stores
 ORDER BY dist
 ```

@@ -2,6 +2,11 @@
 
 RedDB includes a native vector engine for similarity search, supporting HNSW, IVF, product quantization, and hybrid retrieval. Vectors live alongside rows and graph entities in the same database.
 
+> [!WARNING]
+> Stay well below 100 vector collections. With more, a server started with `--role primary`
+> can stop saving, and **after the next stop it doesn't start again**. Keep several groups in
+> one collection instead, and read the [known issue](../reference/limitations.md#known-issues).
+
 ## SQL First
 
 If you want to work with vectors from the query language, RedDB exposes search commands directly in SQL-style syntax:
@@ -36,10 +41,6 @@ SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 
 ```sql
 SEARCH HYBRID TEXT 'neural networks' VECTOR [0.15, 0.89, 0.40] IN docs K $1
-```
-
-```sql
-SEARCH IVF [0.12, 0.91, 0.44] IN embeddings K 10 PROBES 3
 ```
 
 Submit placeholder examples through `db.query(sql, params)` so supported
@@ -142,8 +143,8 @@ MIN_SCORE $3
 Text-to-embedding form:
 
 ```sql
-SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2
-VECTOR SEARCH docs SIMILAR TO 'machine learning fundamentals' LIMIT 5
+SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2;
+VECTOR SEARCH docs SIMILAR TO 'machine learning fundamentals' LIMIT 5;
 ```
 
 > [!TIP]
@@ -165,13 +166,11 @@ curl -X POST http://127.0.0.1:5000/collections/docs/ivf/search \
   }'
 ```
 
-SQL form:
+Use `n_probes` on the HTTP endpoint to control how many partitions to
+search. For a SQL similarity query, bind the query vector to `$1`.
 
 ```sql
-SEARCH IVF [0.15, 0.89, 0.40, 0.30, 0.70, 0.85, 0.25, 0.50]
-IN docs
-K 10
-PROBES 3
+SEARCH SIMILAR $1 COLLECTION docs LIMIT 10
 ```
 
 ## Text Search
@@ -196,12 +195,12 @@ SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 ```
 
 ```sql
-SEARCH TEXT 'machne lerning' IN docs FUZZY LIMIT $1
+SEARCH TEXT 'machne lerning' IN docs LIMIT $1 FUZZY
 ```
 
 ## Hybrid Search
 
-Combine structured filters with vector similarity:
+Combine a text search with vector similarity:
 
 ```bash
 curl -X POST http://127.0.0.1:5000/hybrid/search \
@@ -210,10 +209,7 @@ curl -X POST http://127.0.0.1:5000/hybrid/search \
     "collections": ["docs"],
     "vector": [0.15, 0.89, 0.40, 0.30, 0.70, 0.85, 0.25, 0.50],
     "query": "neural networks",
-    "k": 10,
-    "filters": {
-      "topic": "ml-basics"
-    }
+    "k": 10
   }'
 ```
 
@@ -241,11 +237,13 @@ This is useful for debugging ingestion pipelines, checking metadata, or auditing
 ```bash
 curl -X POST http://127.0.0.1:5000/collections/docs/bulk/vectors \
   -H 'content-type: application/json' \
-  -d '[
-    {"dense": [0.1, 0.2, 0.3], "content": "Document A"},
-    {"dense": [0.4, 0.5, 0.6], "content": "Document B"},
-    {"dense": [0.7, 0.8, 0.9], "content": "Document C"}
-  ]'
+  -d '{
+    "items": [
+      {"dense": [0.1, 0.2, 0.3], "content": "Document A"},
+      {"dense": [0.4, 0.5, 0.6], "content": "Document B"},
+      {"dense": [0.7, 0.8, 0.9], "content": "Document C"}
+    ]
+  }'
 ```
 
 ## AUTO EMBED

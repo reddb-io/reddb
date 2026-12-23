@@ -43,15 +43,11 @@ kill_timeout = "60s"
   RED_S3_PATH_STYLE = "true"
 
   RED_AUTO_RESTORE = "true"
-  RED_BACKUP_ON_SHUTDOWN = "true"
-  RED_BACKUP_INTERVAL_SECS = "300"
+  # This setup makes no online backups. See docs/legacy/operations/backup.md
 
   RED_MAX_DB_SIZE_BYTES = "10737418240"
   RED_MAX_BATCH_SIZE = "10000"
-  RED_LOG_FORMAT = "json"
-  RED_LOG_LEVEL = "info"
   RED_LEASE_REQUIRED = "true"
-  RED_SHUTDOWN_TIMEOUT_SECS = "60"
 
 [mounts]
   source = "reddb_data"

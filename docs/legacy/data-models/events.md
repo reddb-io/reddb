@@ -125,6 +125,11 @@ Consumers should order by `lsn` within a collection and deduplicate by
 
 ## Operations
 
+> [!WARNING]
+> **Some changes send no event yet:** an inserted document, an inserted graph node, and
+> `KV DELETE`. The change itself is stored. See the
+> [known issue](../reference/limitations.md#known-issues).
+
 | Operation | Event behavior |
 |---|---|
 | `INSERT` | One `insert` event per inserted entity. |
@@ -208,8 +213,17 @@ and its event together at the store WAL boundary. See
 [ADR 0015](../../../.red/adr/0015-events-dual-write-window.md) for the historical
 dual-write window that this same-batch path closed.
 
-If the target queue is full or the outbox exceeds configured pressure limits,
-RedDB routes the payload to `<queue>_outbox_dlq`, emits an operator event, and
+A target queue without a `MAX_SIZE` and without a reader grows without a limit
+and can fill the disk. That includes the queue RedDB creates for you. Read the
+events, or create the queue with a `MAX_SIZE` before you subscribe.
+
+`MAX_SIZE` is exact while one connection writes. A write doesn't count messages
+that other connections are still writing, so with several writers the queue can
+hold more: usually one message more for each other writer, but a whole batch, or
+all messages of an open transaction, if that is what the other writer adds.
+
+If the target queue has a `MAX_SIZE` and is full, RedDB routes the payload to
+`<queue>_outbox_dlq`, emits an operator event, and
 updates Prometheus counters:
 
 ```text
@@ -235,8 +249,15 @@ that every `after` object has the same set of keys forever.
 Backfill is the bootstrap/replay path for existing rows:
 
 ```sql
-EVENTS BACKFILL users WHERE created_at >= '2026-01-01' TO audit_log LIMIT 10000;
+-- 1767225600 is 2026-01-01 00:00 UTC, in seconds
+EVENTS BACKFILL users WHERE created_at >= 1767225600 TO audit_log LIMIT 10000;
 ```
+
+> [!WARNING]
+> **`EVENTS BACKFILL` can miss rows.** It only finds rows that are still in memory,
+> so after a restart or a checkpoint it can send nothing, without an error.
+> Compare `matched` in its answer with `SELECT COUNT(*)`. For missing rows, read
+> them with `SELECT` and send them with `QUEUE PUSH`.
 
 Backfill events carry `synthetic: true`, use deterministic `event_id` values so
 reruns are idempotent, honor tenant scope, and apply the target subscription's

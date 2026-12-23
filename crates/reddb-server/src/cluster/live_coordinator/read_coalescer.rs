@@ -111,6 +111,10 @@ pub(super) struct SingleFlightKey {
     pub(super) tenant: Option<String>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The wave already lives in an Arc. Keep its result inline to avoid a second allocation."
+)]
 enum CoalescedOutcome {
     Ready(RuntimeQueryResult),
     Fallback,

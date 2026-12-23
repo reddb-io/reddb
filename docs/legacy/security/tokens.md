@@ -1,95 +1,96 @@
 # Auth Methods, Tokens & Keys
 
-RedDB supports six authentication paths, each suited to a different
-deployment shape:
+`red server` supports three ways to log in:
 
 | Method | Best fit | Wire transports | RTT cost |
 |--------|----------|-----------------|----------|
-| API key (`rdb_k_*`) | service accounts, CI | HTTP, gRPC, RedWire | 0 (header) |
-| Session token (`rdb_s_*`) | interactive logins | HTTP, gRPC, RedWire | 1 RTT to mint |
-| SCRAM-SHA-256 | drivers wanting RFC 5802 challenge/response without TLS | RedWire, PG wire | 3 RTTs |
-| OAuth / OIDC JWT | external IdP federation | HTTP, gRPC, RedWire | 0 (header) |
-| HMAC-signed request | tamper-evident replay-protected calls | HTTP, gRPC, RedWire | 0 (header) |
-| Client certificate (mTLS) | zero-trust mesh | HTTPS, RedWire + TLS | 0 (TLS handshake) |
+| API key (`rk_*`) | service accounts, CI | HTTP, gRPC, RedWire | 0 (header) |
+| Session token (`rs_*`) | interactive logins | HTTP, gRPC, RedWire | 1 RTT to mint |
+| SCRAM-SHA-256 | challenge/response with a password | RedWire, PG wire | 3 RTTs |
+
+- **OAuth / OIDC tokens** need [your own Rust program](#oauth--oidc-jwt) that embeds the
+  server. `red server` has no setting for them.
+- **A client certificate** can be required for HTTPS and gRPC, but it
+  [doesn't log anyone in](#client-certificate-mtls).
+- **Signed requests** aren't supported.
 
 The RedWire handshake (`Hello` → `HelloAck`) advertises the
 methods the server has enabled, so drivers pick the strongest one
 without an extra probe round-trip.
 
+The local examples use curl with `--json` support on loopback. Use HTTPS for remote requests. Work in
+a private directory with owner-only files. Keep passwords, headers and
+responses out of source control and logs. Remove temporary files after
+transferring credentials to your secret manager.
+
 ## API Keys
 
-API keys are persistent credentials tied to a user and role. They don't expire until revoked.
+Use a key for an application that needs to authenticate without a password
+login on each request. Enable the [vault](vault.md) to keep keys across restarts.
 
 ### Create an API Key
 
+[Log in](#login) as an administrator. Put the single line
+`Authorization: Bearer <admin-session-token>` in `admin.headers`, replacing
+the placeholder with the returned `token`. For an existing `write` account
+named `alice`, this request issues a key valid for one day.
+
 ```bash
-# Via CLI
-red auth create-api-key alice --name "ci-token" --role write
-
-# Via HTTP
-curl -X POST http://127.0.0.1:5000/auth/api-keys \
-  -H 'content-type: application/json' \
-  -H 'Authorization: Bearer <admin-token>' \
-  -d '{"username": "alice", "name": "ci-token", "role": "write"}'
+curl --fail-with-body -sS -H @admin.headers \
+  --json '{"username":"alice","name":"ci-token","role":"write","expires_in_secs":86400}' \
+  http://127.0.0.1:5000/auth/api-keys --output key.json
 ```
 
-Response:
-
-```json
-{
-  "ok": true,
-  "key": "rdb_k_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "name": "ci-token",
-  "role": "write",
-  "username": "alice"
-}
-```
-
-> [!WARNING]
-> The full API key is only shown once. Store it securely.
+Check for HTTP 201 and `ok` set to `true` in `key.json`. Store the `key`
+immediately. This is the only response that shows the bearer secret.
+The response also includes `key_id`, `name`, `role` and `expires_at` in Unix milliseconds.
+If you omit `expires_in_secs`, the key has no scheduled expiration.
 
 ### Using an API Key
 
+Put `Authorization: Bearer <key>` in `app.headers` using the value of `key`
+from the response. Check that the returned username and role match the
+application account.
+
 ```bash
-curl http://127.0.0.1:5000/collections/users/scan \
-  -H 'Authorization: Bearer rdb_k_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+curl --fail-with-body -sS -H @app.headers http://127.0.0.1:5000/auth/whoami
 ```
 
 ### Revoking an API Key
 
-```bash
-grpcurl -plaintext \
-  -H 'Authorization: Bearer <admin-token>' \
-  -d '{"payloadJson": "{\"key\":\"rdb_k_xxxx\"}"}' \
-  127.0.0.1:55055 reddb.v1.RedDb/AuthRevokeApiKey
-```
+Issuing a replacement leaves the old key active. Set an expiration when
+issuing the key and switch clients before the deadline. Verify that the
+old key receives HTTP 401 from `/auth/whoami` after expiry.
+
+Immediate HTTP revocation has a known limitation. The delete endpoint
+can return 404 for `key_id` even while the key works. A timeout also
+leaves the outcome uncertain. Keep bearer secrets out of request URLs
+and treat the key as active until a fresh authentication check rejects it.
 
 ## Session Tokens
 
-Session tokens are obtained by logging in and expire after the session ends.
-
 ### Login
 
-```bash
-# Via CLI
-red auth login alice --password secret
-
-# Via HTTP
-curl -X POST http://127.0.0.1:5000/auth/login \
-  -H 'content-type: application/json' \
-  -d '{"username": "alice", "password": "secret"}'
-```
-
-Response:
+Use the credentials of an existing account. For the first login use
+the administrator created by [red bootstrap](../api/cli.md#red-bootstrap).
+Create a protected `login.json` with the actual username and password.
 
 ```json
-{
-  "ok": true,
-  "token": "rdb_s_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-  "username": "alice",
-  "role": "admin"
-}
+{"username":"alice","password":"<password>"}
 ```
+
+```bash
+curl --fail-with-body -sS --json @login.json \
+  http://127.0.0.1:5000/auth/login --output session.json
+```
+
+On HTTP 200, `session.json` contains `ok`, `username`, `role`, `token`
+and `expires_at` in Unix milliseconds. Put one line in `session.headers`
+with `Authorization: Bearer <token>`, replacing `<token>` with the returned
+value. [Check the session](#using-a-session-token) before using it.
+
+For password changes and administrator resets, see
+[Change a password](../operations/secrets.md#change-a-password).
 
 ### Login rate limiting
 
@@ -272,8 +273,7 @@ The guard and the rate limit cover these transports:
 | RedWire over the WebSocket bridge, Unix sockets | SCRAM bucket | account only (no peer address) |
 | MCP `reddb_auth_login` | principal | account only (no peer address) |
 
-API keys, session tokens, OAuth JWTs and client certificates are not
-passwords and are not counted.
+API keys, session tokens and OAuth JWTs are not passwords and are not counted.
 
 A refused login answers like a rate-limited one: HTTP `429` with
 `Retry-After` and `error_code` `AUTH_LOGIN_RATE_LIMITED`, gRPC
@@ -359,137 +359,97 @@ not Argon2, and works as `Authorization: Bearer` over HTTP and as the
 
 ### Using a Session Token
 
+Use the header file from [Login](#login). The response identifies the
+authenticated user and role.
+
 ```bash
-curl -X POST http://127.0.0.1:5000/query \
-  -H 'Authorization: Bearer rdb_s_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' \
-  -H 'content-type: application/json' \
-  -d '{"query": "SELECT * FROM users"}'
+curl --fail-with-body -sS -H @session.headers http://127.0.0.1:5000/auth/whoami
 ```
 
 ## Token Prefixes
 
 | Prefix | Type |
 |:-------|:-----|
-| `rdb_k_` | API Key |
-| `rdb_s_` | Session Token |
+| `rk_` | API Key |
+| `rs_` | Session Token |
 
 ## SCRAM-SHA-256
 
-RFC 5802 SCRAM is wired both at the PG-wire listener and inside the
-RedWire handshake. Useful when a driver wants a challenge/response
-flow without forcing TLS — the password never crosses the wire and a
-replay can't steal future sessions.
+The server derives a SCRAM verifier when it creates a password user.
+[Changing the account password](../operations/secrets.md#change-a-password)
+updates the verifier automatically. There is no separate SCRAM password
+or CLI command to set the iteration count.
 
-Server-side primitives: `src/auth/scram.rs`. Client-side primitives:
-`crates/reddb-client/src/redwire/scram.rs`. The `ScramServer` / `ScramClient`
-state machines pair with the user-vault entry stored as
-`SCRAM-SHA-256$<iterations>:<salt-b64>:<stored-key-b64>:<server-key-b64>`.
-
-```bash
-# Provision a SCRAM credential for an existing user
-red auth set-scram alice --password 'changeme' --iterations 4096
-```
-
-```rust
-// Driver-side, abstracted by `connect()`
-use reddb::redwire::scram::{ScramClient, ScramConfig};
-let mut client = ScramClient::new("alice", "changeme")?;
-let client_first = client.client_first_message();
-// ... server-first → client-final → server-final exchange happens
-//     transparently inside the RedWire Hello/AuthStart/AuthChallenge frames.
-```
+For PostgreSQL connections, set `REDDB_PG_AUTH_METHOD=scram-sha-256`
+on the server with a PostgreSQL listener enabled. Reconnect with a
+SCRAM-capable client and the current account password. RedWire also
+supports SCRAM during its handshake. Use TLS to protect traffic after
+authentication.
 
 ## OAuth / OIDC JWT
 
-Bearer tokens minted by an external identity provider (Auth0,
-Keycloak, Cognito, Azure AD, Google Identity, …). The server mounts
-a pluggable `JwtVerifier` so the operator picks the signing
-algorithm and key source (JWKS URL, shared secret, KMS).
+`red server` has no option, variable or configuration entry for tokens of an identity
+provider such as Auth0, Keycloak or Azure AD. Use [API keys](#api-keys) or users with
+passwords.
 
-Server config (`AuthConfig.oauth`):
-
-```toml
-[auth.oauth]
-issuer  = "https://auth.example.com/"
-audience = "reddb"
-username_claim = "preferred_username"      # default; falls back to `sub`
-role_claim = "https://reddb/role"           # optional, otherwise lookup user
-jwks_url = "https://auth.example.com/.well-known/jwks.json"
-```
-
-The validator enforces `iss`, `aud`, `exp`, and `nbf`. Every
-transport that already understands `Authorization: Bearer …`
-(HTTP, gRPC, RedWire) accepts JWTs without further config.
-
-```bash
-curl http://reddb:5000/collections/users/scan \
-  -H "Authorization: Bearer ${OIDC_JWT}"
-```
-
-## HMAC-signed requests
-
-When you want tamper-evidence and replay protection (e.g. cross-org
-webhook traffic), the HMAC scheme signs the canonical request and
-travels alongside the standard bearer header.
-
-Headers expected on the request:
-
-| Header | Description |
-|--------|-------------|
-| `X-RedDB-Key-Id` | API key ID (the bearer half) |
-| `X-RedDB-Timestamp` | RFC 3339 timestamp; rejected outside ±5 min window |
-| `X-RedDB-Nonce` | Single-use 128-bit random; replay cache keyed by `(key_id, nonce)` |
-| `X-RedDB-Signature` | `base64(HMAC-SHA-256(secret, "{method}\n{path}\n{timestamp}\n{nonce}\n{sha256(body)}"))` |
-
-The shared secret is the same value shown once at API-key creation
-time (`rdb_k_…`). The server resolves it via the auth store, then
-recomputes the signature against the canonical string. A mismatch is
-a 401; a stale timestamp or replayed nonce is a 401 as well.
-
-```bash
-KEY_ID="rdb_k_xxxx"
-SECRET="<from key creation>"
-TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-NONCE=$(openssl rand -hex 16)
-BODY='{"query":"SELECT 1"}'
-BODY_HASH=$(printf '%s' "$BODY" | openssl dgst -sha256 -binary | base64)
-CANONICAL="POST\n/query\n$TS\n$NONCE\n$BODY_HASH"
-SIG=$(printf "$CANONICAL" | openssl dgst -sha256 -hmac "$SECRET" -binary | base64)
-curl -X POST https://reddb:55555/query \
-  -H "X-RedDB-Key-Id: $KEY_ID" \
-  -H "X-RedDB-Timestamp: $TS" \
-  -H "X-RedDB-Nonce: $NONCE" \
-  -H "X-RedDB-Signature: $SIG" \
-  -H 'content-type: application/json' \
-  -d "$BODY"
-```
+A Rust program that embeds the server can accept such tokens. See
+[OAuth in your own Rust program](transport-tls.md#oauth-in-your-own-rust-program).
 
 ## Client certificate (mTLS)
 
-Issue every workload a client cert from your private CA, configure
-the server with that CA bundle, and the TLS handshake itself proves
-identity. Two server-side identity-mapping modes:
+With `--http-tls-client-ca` for HTTPS, or `REDDB_GRPC_TLS_CLIENT_CA` for gRPC, the server
+only accepts connections with a certificate from your CA. **The certificate doesn't log
+anyone in.** Each request still needs an API key or a session token:
 
-- **`CommonName`** — the cert's CN is looked up against the user vault.
-- **`SanRfc822Name`** — the cert's `subjectAltName rfc822Name` is the username.
+```bash
+curl https://localhost:55555/query \
+  --cacert ca.pem --cert client.pem --key client.key \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"query":"SELECT 1"}'
+```
 
-Optional X.509 OID-to-role mapping lets the cert carry the RedDB
-role inline, skipping the vault lookup. Configure via
-`AuthConfig.cert`. Drivers connecting to RedWire + TLS pass
-`cert`, `key`, and `ca` either through the URL or via the
-`tls: { ca, cert, key }` options object documented in
-[`/clients/connection-strings`](../clients/connection-strings.md).
+Without the token, the answer is `401` for HTTPS and `UNAUTHENTICATED` for gRPC when the
+server runs with `--require-auth`. The name in the certificate isn't compared with your
+users. The RedWire listener doesn't ask for a client certificate. See
+[Require client certificates](transport-tls.md#require-client-certificates).
+
+## Open connections
+
+A RedWire or PostgreSQL connection, and an open gRPC stream, keeps the login it
+started with. The server ends it at once, with an error, when:
+
+- the user is deleted or disabled, or its `VALID UNTIL` time passes;
+- the user gets another password or role;
+- the API key that it logged in with is revoked or expires.
+
+A statement that is already running can finish. An open transaction is rolled
+back. If you delete a user and create it again with the same name, it has to log
+in again. Connection pools reconnect, so give them the new password before you
+change it on the server.
+
+Grants, policies and row policies don't end a connection. The next statement
+follows them, and so do the next message of an open queue wait and the next
+change of a gRPC `KvWatch`. Without the right to read, the wait or watch ends
+with an error.
+
+A session token and an OIDC token only count at login. The
+connection stays open when they expire, or after `POST /auth/logout`. To end the
+access of a user at once, delete or disable it.
+
+HTTP requests, including MCP over HTTP, and gRPC calls that aren't streams check
+the login every time.
 
 ## Where each method is checked
 
-| Surface | API key | Session | SCRAM | OAuth | HMAC | mTLS |
-|---------|---------|---------|-------|-------|------|------|
-| HTTP `/auth/*` | ✅ | mints | ❌ | ✅ | ✅ | via TLS |
-| HTTP `/collections/*`, `/query` | ✅ | ✅ | ❌ | ✅ | ✅ | via TLS |
-| HTTP `/admin/*` (audit logged) | ✅ | ✅ | ❌ | ✅ | ✅ | via TLS |
-| gRPC | ✅ | ✅ | ❌ | ✅ | ✅ | n/a |
-| RedWire handshake | ✅ | mints | ✅ | ✅ | ✅ | ✅ |
-| PG wire | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ |
+| Surface | API key | Session | SCRAM |
+|---------|---------|---------|-------|
+| HTTP `/auth/*` | ✅ | mints | ❌ |
+| HTTP `/collections/*`, `/query` | ✅ | ✅ | ❌ |
+| HTTP `/admin/*` (audit logged) | ✅ | ✅ | ❌ |
+| gRPC | ✅ | ✅ | ❌ |
+| RedWire handshake | ✅ | ✅ | ✅ |
+| PG wire | ❌ | ❌ | ✅ |
 
 ## See also
 

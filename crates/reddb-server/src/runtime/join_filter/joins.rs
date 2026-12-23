@@ -55,14 +55,64 @@ pub(crate) fn execute_runtime_nested_loop_join(
         );
     }
 
+    // Columns of different types: only the rows that share a key can be equal.
+    let target = typed_join_target(
+        (
+            left_records,
+            left_join_field,
+            left_table_name,
+            left_table_alias,
+        ),
+        (
+            right_records,
+            right_join_field,
+            right_table_name,
+            right_table_alias,
+        ),
+    )?;
+    let key =
+        |record: &UnifiedRecord, field: &FieldRef, table: Option<&str>, alias: Option<&str>| {
+            resolve_runtime_field(record, field, table, alias)
+                .and_then(|value| typed_join_key(&value, target?))
+        };
+    let mut typed_index: HashMap<RuntimeJoinKey, Vec<usize>> = HashMap::new();
+    if target.is_some() {
+        for (index, record) in right_records.iter().enumerate() {
+            crate::runtime::function_budget::charge(1)?;
+            if let Some(key) = key(
+                record,
+                right_join_field,
+                right_table_name,
+                right_table_alias,
+            ) {
+                typed_index.entry(key).or_default().push(index);
+            }
+        }
+    }
+    let every_index: Vec<usize> = (0..right_records.len()).collect();
+
     let mut matched_right = vec![false; right_records.len()];
     let mut records = Vec::new();
 
     for left_record in left_records {
         crate::runtime::function_budget::charge(1)?;
         let mut matched = false;
-        for (index, right_record) in right_records.iter().enumerate() {
+        let candidates: &[usize] = if target.is_some() {
+            key(
+                left_record,
+                left_join_field,
+                left_table_name,
+                left_table_alias,
+            )
+            .and_then(|key| typed_index.get(&key))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        } else {
+            &every_index
+        };
+        for &index in candidates {
             crate::runtime::function_budget::charge(1)?;
+            let right_record = &right_records[index];
             if join_condition_matches(
                 left_record,
                 left_table_name,
@@ -829,42 +879,40 @@ pub(crate) fn execute_runtime_indexed_join(
                                 cur = next[pos];
                             }
                         }
-                    } else if let Some(key) = runtime_join_lookup_key(v) {
-                        if let RuntimeJoinKey::Number(bits) = key {
-                            let f = f64::from_bits(bits);
-                            if f.is_finite()
-                                && f.fract() == 0.0
-                                && f >= i64::MIN as f64
-                                && f < 9_223_372_036_854_775_808.0
-                            {
-                                let n = f as i64;
-                                if let Some(&head) = heads.get(&n) {
-                                    let mut cur = head;
-                                    while cur != FLAT_CHAIN_END {
-                                        crate::runtime::function_budget::charge(1)?;
-                                        let pos = cur as usize;
-                                        let idx = right_int_keys[pos].1 as usize;
-                                        let right_record = &right_records[idx];
-                                        if join_condition_matches(
-                                            left_record,
-                                            left_table_name,
-                                            left_table_alias,
-                                            left_join_field,
-                                            right_record,
-                                            right_table_name,
-                                            right_table_alias,
-                                            right_join_field,
-                                        ) {
-                                            matched = true;
-                                            if need_matched_right {
-                                                matched_right[idx] = true;
-                                            }
-                                            records.push(
-                                                merger.merge(Some(left_record), Some(right_record)),
-                                            );
+                    } else if let Some(RuntimeJoinKey::Number(bits)) = runtime_join_lookup_key(v) {
+                        let f = f64::from_bits(bits);
+                        if f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= i64::MIN as f64
+                            && f < 9_223_372_036_854_775_808.0
+                        {
+                            let n = f as i64;
+                            if let Some(&head) = heads.get(&n) {
+                                let mut cur = head;
+                                while cur != FLAT_CHAIN_END {
+                                    crate::runtime::function_budget::charge(1)?;
+                                    let pos = cur as usize;
+                                    let idx = right_int_keys[pos].1 as usize;
+                                    let right_record = &right_records[idx];
+                                    if join_condition_matches(
+                                        left_record,
+                                        left_table_name,
+                                        left_table_alias,
+                                        left_join_field,
+                                        right_record,
+                                        right_table_name,
+                                        right_table_alias,
+                                        right_join_field,
+                                    ) {
+                                        matched = true;
+                                        if need_matched_right {
+                                            matched_right[idx] = true;
                                         }
-                                        cur = next[pos];
+                                        records.push(
+                                            merger.merge(Some(left_record), Some(right_record)),
+                                        );
                                     }
+                                    cur = next[pos];
                                 }
                             }
                         }

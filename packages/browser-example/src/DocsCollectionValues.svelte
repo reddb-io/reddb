@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Skeleton } from '@reddb-io/design-system/base'
   import { label, select } from '@reddb-io/design-system/base/recipes'
   import DescriptionList from '../../../vendor/ds/kits/base/src/DescriptionList.svelte'
   import type { Rows } from './docs-graph'
@@ -17,7 +18,7 @@
     {#each result.rows as row, i}<option value={i}>{row.length > 1 ? display(row[0]) : 'Document ' + (i + 1)}</option>{/each}
   </select></label></div>
   {#await import('../../../vendor/ds/kits/data/src/JsonTree.svelte')}
-    <p class="tool-message">Loading document…</p>
+    <Skeleton shape="document" label="Loading document" />
   {:then tree}
     {#key index}<tree.default label="Document fields" value={result.rows[index]?.at(-1)}/>{/key}
   {:catch error}<p role="alert">{String(error)}</p>{/await}

@@ -41,7 +41,7 @@ use crate::runtime::join_filter::{
     sort_records_by_order_by_with_db, try_eval_projection_value_with_db, try_secret_runtime_input,
     ExistsEvaluator,
 };
-use crate::runtime::runtime_table_record_from_entity_ref;
+use crate::runtime::record_search::runtime_table_record_from_entity_ref_with_schema;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::RedDB;
 use reddb_rql::ast::{Expr, FieldRef, Filter, OrderByClause, Projection};
@@ -72,7 +72,7 @@ impl AggregateShapeHost for NativeAggregateShapeHost {
 pub(super) struct NativeAggregateHost;
 impl AggregateHost for NativeAggregateHost {
     fn compare_values(&self, left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
-        crate::runtime::join_filter::runtime_partial_cmp(left, right)
+        crate::runtime::join_filter::runtime_sort_cmp(left, right)
     }
     fn evaluate_static_projection(&self, projection: &Projection) -> Option<Value> {
         eval_projection_value_with_db(None, projection, &UnifiedRecord::new())
@@ -181,18 +181,22 @@ fn distinct_group_column(query: &TableQuery) -> Option<(&str, Option<usize>, usi
     {
         return None;
     }
+    // `deep.org` is a field inside an object, not the column `org`.
+    let own = |table: &str| {
+        table.is_empty() || table == query.table || query.alias.as_deref() == Some(table)
+    };
     let column = match (query.group_by_exprs.as_slice(), query.group_by.as_slice()) {
         (
             [Expr::Column {
-                field: FieldRef::TableColumn { column, .. },
+                field: FieldRef::TableColumn { table, column },
                 ..
             }],
             _,
-        ) => column.as_str(),
+        ) if own(table) => column.as_str(),
         ([], [column]) => column.as_str(),
         _ => return None,
     };
-    let names = |field: &FieldRef| matches!(field, FieldRef::TableColumn { column: candidate, .. } if candidate == column);
+    let names = |field: &FieldRef| matches!(field, FieldRef::TableColumn { table, column: candidate } if own(table) && candidate == column);
     let projects_only_the_group =
         effective_table_projections(query)
             .iter()
@@ -359,6 +363,15 @@ pub(super) fn execute_aggregate_query(
     index_store: Option<&IndexStore>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
+    // Rows of a query in `FROM` or `WITH` belong to no collection.
+    use reddb_rql::ast::TableSource;
+    if matches!(
+        query.source,
+        Some(TableSource::Subquery(_) | TableSource::Values { .. })
+    ) {
+        let records = super::enhanced_select::relational_inputs(db, query, index_store)?;
+        return aggregate_materialized_records(db, query, &records, exists);
+    }
     let filter_touches_masked =
         super::bound_table_filter(db, query)
             .as_ref()
@@ -446,7 +459,7 @@ pub(super) fn aggregate_materialized_records(
                 if limit_reached {
                     crate::runtime::materialization_limit::guard(
                         db,
-                        "GROUPING SETS aggregation",
+                        "aggregation",
                         group_limit.saturating_add(1),
                     )?;
                 }
@@ -477,7 +490,7 @@ pub(super) fn aggregate_materialized_records(
                     db,
                     record,
                     predicate,
-                    table.unwrap_or_default(),
+                    query.table.as_str(),
                     alias.unwrap_or_default(),
                     &regex_cache,
                 )? {
@@ -936,6 +949,42 @@ fn aggregate_rows(
         }
     }
 
+    if scalar_count
+        && indexed.is_none()
+        && manager.has_backing()
+        && !sensitive_query
+        && !table_masked
+        && aggregate_filters.iter().all(Option::is_none)
+        && runtime_plan.hidden_aggregates.is_empty()
+        && effective_table_having_filter(query).is_none()
+        && query.order_by.is_empty()
+        && count_projection_has_no_expiry
+    {
+        if let (Some(filter), Some(ctx)) = (effective_filter.as_ref(), snapshot.as_ref()) {
+            if super::document_scan::can_use_borrowed_document_scan(db, &manager, query, table_name)
+            {
+                crate::runtime::query_budget::charge(0)?;
+                if let Some(count) = crate::storage::doc_bitmap_cache::try_count_document_ge(
+                    db,
+                    &manager,
+                    table_name,
+                    table_alias,
+                    filter,
+                    ctx,
+                ) {
+                    crate::runtime::query_budget::charge(0)?;
+                    reddb_engine::storage::scan_metrics::record_count(
+                        reddb_engine::storage::scan_metrics::CountScan {
+                            matched: count,
+                            ..Default::default()
+                        },
+                    );
+                    return finish_count((count != 0).then_some(count), None);
+                }
+            }
+        }
+    }
+
     // Cap the estimated in-memory group state for input and partition merging.
     const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
     // Approximate per-entry cost: 128 B for AggState + 64 B for group key + overhead
@@ -1039,6 +1088,9 @@ fn aggregate_rows(
         },
     );
     let agg_mask_schema = table_masked.then(|| manager.column_schema()).flatten();
+    // Rows from old files can lack their own names. Without the table's names
+    // a row policy would test an empty column and admit the row.
+    let record_schema = manager.column_schema();
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
     let mut matched_count = 0u64;
@@ -1053,6 +1105,9 @@ fn aggregate_rows(
         } else {
             entity
         };
+        if !crate::runtime::masking::stored_row_admitted(db, table_name, entity) {
+            return Ok(true);
+        }
         let masked_entity = crate::runtime::masking::mask_entity_ref(
             table_name,
             entity,
@@ -1068,7 +1123,10 @@ fn aggregate_rows(
         macro_rules! get_or_make_record {
             () => {{
                 if record_cache.is_none() {
-                    record_cache = runtime_table_record_from_entity_ref(entity);
+                    record_cache = runtime_table_record_from_entity_ref_with_schema(
+                        entity,
+                        record_schema.as_ref(),
+                    );
                 }
                 record_cache.as_ref()
             }};
@@ -1338,7 +1396,7 @@ fn aggregate_rows(
                 if time_filter.is_none() {
                     if let Some(doc_filter) = effective_filter.as_ref() {
                         crate::runtime::function_budget::try_scan_result(
-                            |mut visit| {
+                            |visit| {
                                 if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
                                     db,
                                     &manager,
@@ -1350,7 +1408,7 @@ fn aggregate_rows(
                                     true,
                                     !initial_sensitive_query && !table_masked && super::document_scan::borrowed_doc_scan_enabled(),
                                     observed.as_mut(),
-                                    &mut visit,
+                                    visit,
                                 )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
                                 {
                                     bitmap_handled = true;
@@ -3622,7 +3680,7 @@ impl RadixScatterAccumulator {
         if self.unsupported_value {
             return;
         }
-        for (dst, mut src) in self.partitions.iter_mut().zip(other.partitions.into_iter()) {
+        for (dst, mut src) in self.partitions.iter_mut().zip(other.partitions) {
             dst.append(&mut src);
         }
     }
@@ -4023,7 +4081,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                         numeric_slots,
                         slot_is_float,
                         max_groups,
-                        hasher.clone(),
+                        hasher,
                     );
                     let mut elastic_bail = false;
                     let mut elastic_scanned = 0u32;
@@ -4313,7 +4371,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     // allocations, OS thread spawning, and per-row Cow/Arc<str> clones, and
     // supports unordered, `ORDER BY group`, and projected `ORDER BY`.
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
-        if let (Some(ref row_schema_arc), Some(g_idx_u16)) =
+        if let (Some(row_schema_arc), Some(g_idx_u16)) =
             (schema_cols.as_ref(), group_accessor.schema_idx)
         {
             let g_idx = g_idx_u16 as usize;
@@ -4529,7 +4587,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         }
 
         let partitions = scattered.partitions;
-        let workers = morsel_plan.workers.min(RADIX_AGG_PARTITIONS).max(1);
+        let workers = morsel_plan.workers.clamp(1, RADIX_AGG_PARTITIONS);
         let next_part = std::sync::atomic::AtomicUsize::new(0);
         let outputs_ref = &outputs;
         let output_slots_ref = &output_slots;
@@ -4746,7 +4804,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         // Stage 2 (finish): work-stealing morsel aggregation across all
         // `effective_vcpus` (`1..=32`) using one L1/L2-hot FastHashMap per thread.
         let partitions = scattered.partitions;
-        let workers = morsel_plan.workers.min(RADIX_AGG_PARTITIONS).max(1);
+        let workers = morsel_plan.workers.clamp(1, RADIX_AGG_PARTITIONS);
         let next_part = std::sync::atomic::AtomicUsize::new(0);
         let mut results = Vec::new();
         std::thread::scope(|scope| {
@@ -9115,6 +9173,286 @@ mod streaming_group_memory_tests {
             result.result.records[0].get("COUNT(*)"),
             Some(&Value::Integer(8192))
         );
+    }
+}
+
+#[cfg(test)]
+mod dense_document_count_tests {
+    use super::super::document_scan::{
+        borrowed_doc_scan_override_lock, ScopedBorrowedDocScanOverride,
+    };
+    use crate::runtime::execution_context::{current_connection_id, set_current_connection_id};
+    use crate::storage::doc_bitmap_cache::{
+        doc_bitmap_override_lock, ScopedDocBitmapCacheOverride,
+    };
+    use crate::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+    use std::sync::atomic::Ordering;
+
+    const SQL: &str = "SELECT COUNT(*) AS n FROM docs WHERE score >= 10";
+
+    fn fixture(rows: usize, mixed: bool) -> (tempfile::TempDir, RedDBOptions) {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join("counts.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+        rt.execute_query("CREATE DOCUMENT docs").unwrap();
+        for start in (0..rows).step_by(250) {
+            let values = (start..rows.min(start + 250))
+                .map(|i| {
+                    let score = if mixed && i < 10 {
+                        [
+                            "0", "1", "255", "256", "257", "-1", "10.5", "\"42\"", "null", "",
+                        ][i]
+                            .to_owned()
+                    } else if i == 0 {
+                        "256".to_owned()
+                    } else {
+                        (i % 1000).to_string()
+                    };
+                    if score.is_empty() {
+                        return r#"({"doc_id":9})"#.to_owned();
+                    }
+                    format!(r#"({{"doc_id":{i},"score":{score}}})"#)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            rt.execute_query(&format!("INSERT INTO docs DOCUMENT VALUES {values}"))
+                .unwrap();
+        }
+        rt.checkpoint().unwrap();
+        (dir, opts)
+    }
+
+    fn open(opts: &RedDBOptions) -> RedDBRuntime {
+        let mut rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt
+    }
+
+    fn count(rt: &RedDBRuntime, sql: &str) -> i64 {
+        let rows = rt.execute_query(sql).unwrap().result.records;
+        let Some(Value::Integer(n)) = rows[0].get("n") else {
+            panic!("expected count")
+        };
+        *n
+    }
+
+    fn hits(rt: &RedDBRuntime) -> u64 {
+        rt.db()
+            .doc_bitmap_cache()
+            .exact_counts
+            .load(Ordering::Relaxed)
+    }
+
+    fn warm(rt: &RedDBRuntime, expected: i64) {
+        for _ in 0..2 {
+            assert_eq!(count(rt, SQL), expected);
+        }
+        assert_eq!(rt.db().doc_bitmap_cache().cached_level("docs"), Some(3));
+        assert_eq!(hits(rt), 0);
+    }
+
+    #[test]
+    fn b147g_dense_count_reopens_and_decodes_no_rows() {
+        let _borrowed = borrowed_doc_scan_override_lock();
+        let _bitmap = doc_bitmap_override_lock();
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let _cache = ScopedDocBitmapCacheOverride::force(true);
+        let (_dir, opts) = fixture(24_500, false);
+        for _ in 0..2 {
+            let rt = open(&opts);
+            warm(&rt, 24_251);
+            let (result, metrics) =
+                reddb_engine::storage::scan_metrics::capture(|| count(&rt, SQL));
+            assert_eq!(result, 24_251);
+            assert_eq!(hits(&rt), 1);
+            let scan = metrics.count_scan.unwrap();
+            assert_eq!((scan.matched, scan.decoded, scan.resident), (24_251, 0, 0));
+            for bound in [0, 1, 255, 256, 257] {
+                let sql = format!("SELECT COUNT(*) AS n FROM docs WHERE score >= {bound}");
+                let expected = (0..24_500)
+                    .filter(|&i| (if i == 0 { 256 } else { i % 1000 }) >= bound)
+                    .count();
+                assert_eq!(count(&rt, &sql), expected as i64);
+            }
+            assert_eq!(hits(&rt), 5, "257 needs a row check");
+        }
+    }
+
+    #[test]
+    fn b147g_mixed_types_recheck_against_stock_scan() {
+        let _borrowed = borrowed_doc_scan_override_lock();
+        let _bitmap = doc_bitmap_override_lock();
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let _cache = ScopedDocBitmapCacheOverride::force(true);
+        let (_dir, opts) = fixture(131, true);
+        let rt = open(&opts);
+        for bound in [0, 1, 10, 255, 256, 257] {
+            let sql = format!("SELECT COUNT(*) AS n FROM docs WHERE score >= {bound}");
+            let expected = {
+                let _off = ScopedDocBitmapCacheOverride::force(false);
+                let _row = ScopedBorrowedDocScanOverride::force(false);
+                count(&rt, &sql)
+            };
+            for _ in 0..3 {
+                assert_eq!(count(&rt, &sql), expected);
+            }
+        }
+        assert_eq!(rt.db().doc_bitmap_cache().cached_level("docs"), Some(3));
+        assert_eq!(hits(&rt), 0);
+    }
+
+    #[test]
+    fn b147g_snapshot_overlay_and_checkpoint_do_not_reuse_stale_counts() {
+        let _borrowed = borrowed_doc_scan_override_lock();
+        let _bitmap = doc_bitmap_override_lock();
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let _cache = ScopedDocBitmapCacheOverride::force(true);
+        let (_dir, opts) = fixture(128, false);
+        let rt = open(&opts);
+        warm(&rt, 119);
+        assert_eq!(count(&rt, SQL), 119);
+        assert_eq!(hits(&rt), 1);
+        rt.execute_query("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .unwrap();
+        assert_eq!(count(&rt, SQL), 119);
+        rt.execute_query("ROLLBACK").unwrap();
+        assert_eq!(hits(&rt), 1, "SSI must register the row reads");
+        let previous = current_connection_id();
+        set_current_connection_id(20);
+        rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        assert_eq!(count(&rt, SQL), 119);
+        set_current_connection_id(10);
+        rt.execute_query("UPDATE docs SET score = 2 WHERE doc_id = 100")
+            .unwrap();
+        rt.execute_query("DELETE FROM docs WHERE doc_id = 101")
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":200,"score":300})"#)
+            .unwrap();
+        assert_eq!(count(&rt, SQL), 118);
+        set_current_connection_id(20);
+        assert_eq!(count(&rt, SQL), 119);
+        rt.execute_query("COMMIT").unwrap();
+        set_current_connection_id(previous);
+        assert_eq!(count(&rt, SQL), 118);
+        assert_eq!(hits(&rt), 1);
+        rt.checkpoint().unwrap();
+        drop(rt);
+        let rt = open(&opts);
+        for _ in 0..3 {
+            assert_eq!(count(&rt, SQL), 118);
+        }
+    }
+
+    #[test]
+    fn b147g_count_respects_work_limits_cancellation_and_ttl() {
+        use crate::runtime::{function_budget, query_budget::RequestCancellation};
+        let _borrowed = borrowed_doc_scan_override_lock();
+        let _bitmap = doc_bitmap_override_lock();
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let _cache = ScopedDocBitmapCacheOverride::force(true);
+        let (_dir, opts) = fixture(128, false);
+        let rt = open(&opts);
+        warm(&rt, 119);
+        {
+            let _scope = function_budget::Scope::enter(16, 10_000).unwrap();
+            let err = rt
+                .execute_query(SQL)
+                .expect_err("must charge each visited row");
+            assert!(err.to_string().contains("work_max"), "{err}");
+        }
+        {
+            let cancel = RequestCancellation::new();
+            let _scope = cancel.install();
+            cancel.cancel();
+            assert!(rt.execute_query(SQL).is_err());
+        }
+        assert_eq!(hits(&rt), 0);
+        assert_eq!(count(&rt, SQL), 119);
+        assert_eq!(hits(&rt), 1);
+        rt.execute_query(
+            r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":200,"score":300}) WITH TTL 24 h"#,
+        )
+        .unwrap();
+        rt.checkpoint().unwrap();
+        drop(rt);
+        let rt = open(&opts);
+        assert!(rt.db().collection_has_timed_visibility("docs"));
+        for _ in 0..3 {
+            assert_eq!(count(&rt, SQL), 120);
+        }
+        assert_eq!(hits(&rt), 0);
+    }
+
+    #[test]
+    fn b147g_warm_count_respects_rls_and_masking() {
+        use crate::auth::{AuthConfig, AuthStore, Role};
+        use crate::runtime::execution_context::{
+            clear_current_auth_identity, set_current_auth_identity,
+        };
+        let _borrowed = borrowed_doc_scan_override_lock();
+        let _bitmap = doc_bitmap_override_lock();
+        let _on = ScopedBorrowedDocScanOverride::force(true);
+        let _cache = ScopedDocBitmapCacheOverride::force(true);
+        let (_dir, opts) = fixture(128, false);
+        let rt = open(&opts);
+        warm(&rt, 119);
+        rt.execute_query("ALTER COLLECTION docs ENABLE ROW LEVEL SECURITY")
+            .unwrap();
+        rt.execute_query("CREATE POLICY partial_docs ON docs FOR SELECT USING (doc_id < 20)")
+            .unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
+        auth.bootstrap("admin", "admin-pw").unwrap();
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
+        auth.create_user("analyst", "analyst-pw", Role::Read)
+            .unwrap();
+        rt.set_auth_store(auth);
+        set_current_auth_identity("analyst".into(), Role::Read);
+        let filtered = rt.execute_query(SQL);
+        clear_current_auth_identity();
+        assert_eq!(
+            filtered.unwrap().result.records[0].get("n"),
+            Some(&Value::Integer(11))
+        );
+        assert_eq!(hits(&rt), 0);
+
+        let (_other, opts) = fixture(128, false);
+        let masked = open(&opts);
+        warm(&masked, 119);
+        let mut contract = masked.db().collection_contract("docs").unwrap();
+        contract
+            .declared_columns
+            .push(reddb_engine::catalog::DeclaredColumnContract {
+                name: "email".into(),
+                description: None,
+                description_generated: false,
+                data_type: "TEXT".into(),
+                sql_type: None,
+                not_null: false,
+                default: None,
+                generated: None,
+                check: None,
+                masking: Some(reddb_types::catalog::ColumnMaskingFunction::Email),
+                compress: None,
+                unique: false,
+                primary_key: false,
+                enum_variants: Vec::new(),
+                array_element: None,
+                decimal_precision: None,
+            });
+        masked
+            .db()
+            .save_collection_contract(contract.clone())
+            .unwrap();
+        masked.sync_table_masking_from_contract(&contract);
+        assert_eq!(count(&masked, SQL), 119);
+        assert_eq!(hits(&masked), 0);
     }
 }
 

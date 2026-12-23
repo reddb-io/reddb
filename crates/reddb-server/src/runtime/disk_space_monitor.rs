@@ -19,23 +19,33 @@ const DEBOUNCE: Duration = Duration::from_secs(30);
 /// Poll interval for the non-fanotify fallback path (non-Linux or EPERM).
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Emit when used% is at least this. The key can change while the server runs.
+pub const CRITICAL_PCT_KEY: &str = "disk_space.critical_pct";
+pub const DEFAULT_CRITICAL_PCT: u64 = 90;
+
+/// Reads the threshold as configured now.
+type CriticalPct = dyn Fn() -> u64 + Send + Sync;
+
 /// Background disk-space watchdog. Spawn with [`DiskSpaceMonitor::spawn`].
 pub struct DiskSpaceMonitor {
     path: PathBuf,
-    /// 1–99. Default 90 (= emit when used% ≥ 90).
-    critical_pct: u8,
+    critical_pct: Box<CriticalPct>,
+}
+
+/// The threshold for the next check, 1–99.
+fn threshold(critical_pct: &CriticalPct) -> u8 {
+    critical_pct().clamp(1, 99) as u8
 }
 
 impl DiskSpaceMonitor {
-    pub fn new(path: impl Into<PathBuf>, critical_pct: u8) -> Self {
+    pub fn new(
+        path: impl Into<PathBuf>,
+        critical_pct: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
         Self {
             path: path.into(),
-            critical_pct: critical_pct.clamp(1, 99),
+            critical_pct: Box::new(critical_pct),
         }
-    }
-
-    pub fn with_default_threshold(path: impl Into<PathBuf>) -> Self {
-        Self::new(path, 90)
     }
 
     /// Spawn the monitor as detached background work. When the caller is inside
@@ -64,15 +74,15 @@ impl DiskSpaceMonitor {
     }
 }
 
-async fn run(path: PathBuf, critical_pct: u8) {
+async fn run(path: PathBuf, critical_pct: Box<CriticalPct>) {
     #[cfg(target_os = "linux")]
     {
-        if run_fanotify(&path, critical_pct).await {
+        if run_fanotify(&path, &*critical_pct).await {
             return;
         }
         // fanotify failed (EPERM / unsupported kernel) — fall through to poll.
     }
-    run_poll(&path, critical_pct).await;
+    run_poll(&path, &*critical_pct).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -125,7 +135,7 @@ fn disk_free_total(path: &Path) -> Option<(u64, u64)> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-async fn run_fanotify(path: &Path, critical_pct: u8) -> bool {
+async fn run_fanotify(path: &Path, critical_pct: &CriticalPct) -> bool {
     match FanotifyWatcher::open(path) {
         Ok(watcher) => {
             let mut last_emit: Option<Instant> = None;
@@ -186,7 +196,12 @@ impl FanotifyWatcher {
 
     /// Block-read fanotify events using a background blocking thread so the
     /// tokio executor doesn't stall. Each event wakes a check.
-    async fn run_loop(&self, path: &Path, critical_pct: u8, last_emit: &mut Option<Instant>) {
+    async fn run_loop(
+        &self,
+        path: &Path,
+        critical_pct: &CriticalPct,
+        last_emit: &mut Option<Instant>,
+    ) {
         let fd = self.fd;
         let path = path.to_path_buf();
 
@@ -210,7 +225,7 @@ impl FanotifyWatcher {
         });
 
         while rx.recv().await.is_some() {
-            check(&path, critical_pct, last_emit);
+            check(&path, threshold(critical_pct), last_emit);
         }
     }
 }
@@ -226,13 +241,13 @@ impl Drop for FanotifyWatcher {
 // Polling fallback (non-Linux or when fanotify is unavailable)
 // ---------------------------------------------------------------------------
 
-async fn run_poll(path: &Path, critical_pct: u8) {
+async fn run_poll(path: &Path, critical_pct: &CriticalPct) {
     let mut last_emit: Option<Instant> = None;
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        check(path, critical_pct, &mut last_emit);
+        check(path, threshold(critical_pct), &mut last_emit);
     }
 }
 
@@ -261,16 +276,17 @@ mod tests {
     }
 
     #[test]
-    fn check_threshold_zero_excluded_by_clamp() {
-        // clamp(0, 1, 99) → 1, which is always ≥1% used → fires on any non-empty disk
-        let monitor = DiskSpaceMonitor::new("/tmp", 0);
-        assert_eq!(monitor.critical_pct, 1);
-    }
-
-    #[test]
-    fn check_threshold_100_excluded_by_clamp() {
-        let monitor = DiskSpaceMonitor::new("/tmp", 100);
-        assert_eq!(monitor.critical_pct, 99);
+    fn a_changed_threshold_applies_to_the_next_check() {
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let store = runtime.db().store();
+        let monitor = DiskSpaceMonitor::new("/tmp", move || {
+            runtime.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
+        });
+        assert_eq!(threshold(&*monitor.critical_pct), 90);
+        for (configured, used) in [(80_u64, 80), (0, 1), (100, 99)] {
+            store.set_config_tree(CRITICAL_PCT_KEY, &crate::json!(configured));
+            assert_eq!(threshold(&*monitor.critical_pct), used);
+        }
     }
 
     #[test]

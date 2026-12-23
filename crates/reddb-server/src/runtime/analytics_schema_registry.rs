@@ -18,10 +18,8 @@
 //! Persistence shape: a single JSON document stored under
 //! `analytics.schema_registry.entries_json` as a Text value. It
 //! contains an array of entries `{event_name, version, schema_json,
-//! registered_at_ms}`. `red.config` is append-only, so we read by
-//! scanning that collection and keeping the row with the largest
-//! engine-assigned `EntityId` (most recent write) — same trick
-//! `signed_writes_kind` uses.
+//! registered_at_ms}`. `red.config` is append-only, and the newest row
+//! holds the current list. See `definition_list`.
 //!
 //! The schema language is a minimal JSON Schema subset:
 //! ```json
@@ -36,9 +34,10 @@
 //!   field rejected — strict mode),
 //! * for keys present in both, the type tag must match.
 
-use crate::storage::unified::{EntityData, UnifiedStore};
+use super::definition_list;
+use crate::api::RedDBResult;
+use crate::storage::unified::UnifiedStore;
 use crate::utils::json::{parse_json, JsonValue};
-use reddb_types::Value;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -69,6 +68,8 @@ pub enum SchemaError {
         previous_version: u32,
         offenders: Vec<BreakingChange>,
     },
+    /// The stored schemas can't be read or saved. Nothing was changed.
+    Unavailable(String),
 }
 
 /// One reason why a candidate schema is not an additive successor of
@@ -151,46 +152,10 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// Read the *latest* Text payload for the registry key out of
-/// `red.config`. `red.config` is append-only — `UnifiedStore::get_config`
-/// returns the first matching row, but the most-recent write wins
-/// for us. We sort by `EntityId` descending and keep the first
-/// matching row — identical to `signed_writes_kind::read_latest_config`.
-fn read_latest_registry_json(store: &UnifiedStore) -> Option<String> {
-    let manager = store.get_collection("red.config")?;
-    let mut all = manager.query_all(|_| true);
-    all.sort_by_key(|b| std::cmp::Reverse(b.id.raw()));
-    for entity in all {
-        let EntityData::Row(row) = &entity.data else {
-            continue;
-        };
-        let Some(named) = &row.named else { continue };
-        let matches = matches!(
-            named.get("key"),
-            Some(Value::Text(s)) if s.as_ref() == REGISTRY_KEY
-        );
-        if matches {
-            if let Some(Value::Text(s)) = named.get("value") {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn load(store: &UnifiedStore) -> Vec<SchemaEntry> {
-    let raw = match read_latest_registry_json(store) {
-        Some(s) => s,
-        None => return Vec::new(),
-    };
-    let Ok(parsed) = parse_json(&raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = parsed.as_array() else {
-        return Vec::new();
-    };
+fn load(store: &UnifiedStore) -> RedDBResult<Vec<SchemaEntry>> {
+    let arr = definition_list::read(store, REGISTRY_KEY)?;
     let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
+    for item in &arr {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -214,7 +179,7 @@ fn load(store: &UnifiedStore) -> Vec<SchemaEntry> {
             registered_at_ms: registered_at_ms as u128,
         });
     }
-    out
+    Ok(out)
 }
 
 fn entry_to_json(e: &SchemaEntry) -> crate::serde_json::Value {
@@ -238,13 +203,12 @@ fn entry_to_json(e: &SchemaEntry) -> crate::serde_json::Value {
     crate::serde_json::Value::Object(obj)
 }
 
-fn save(store: &UnifiedStore, entries: &[SchemaEntry]) {
-    let arr = crate::serde_json::Value::Array(entries.iter().map(entry_to_json).collect());
-    // Store the array as one Text value, not as a flattened tree,
-    // so `set_config_tree` writes a single row whose `value` column
-    // round-trips back into the same JSON bytes.
-    let wrapped = crate::serde_json::Value::String(arr.to_string());
-    store.set_config_tree(REGISTRY_KEY, &wrapped);
+fn save(store: &UnifiedStore, entries: &[SchemaEntry]) -> RedDBResult<()> {
+    definition_list::write(
+        store,
+        REGISTRY_KEY,
+        entries.iter().map(entry_to_json).collect(),
+    )
 }
 
 /// Parse + minimal shape check on the schema string. Returns the
@@ -309,7 +273,8 @@ pub fn register(
     schema_json: &str,
 ) -> Result<u32, SchemaError> {
     let candidate = validate_schema_shape(schema_json)?;
-    let mut entries = load(store);
+    let unavailable = |error: crate::api::RedDBError| SchemaError::Unavailable(error.to_string());
+    let mut entries = load(store).map_err(unavailable)?;
 
     let previous = entries
         .iter()
@@ -344,7 +309,7 @@ pub fn register(
         schema_json: schema_json.to_string(),
         registered_at_ms: now_ms(),
     });
-    save(store, &entries);
+    save(store, &entries).map_err(unavailable)?;
     Ok(next_version)
 }
 
@@ -461,7 +426,7 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
 /// exists". Once evolution lands, the resolver will keep the
 /// max-version row per event_name.
 pub fn latest(store: &UnifiedStore, event_name: &str) -> Option<(u32, String)> {
-    let entries = load(store);
+    let entries = load(store).unwrap_or_default();
     entries
         .into_iter()
         .filter(|e| e.event_name == event_name)
@@ -472,7 +437,7 @@ pub fn latest(store: &UnifiedStore, event_name: &str) -> Option<(u32, String)> {
 /// Snapshot every registered schema. Used by the
 /// `red.schema_registry` virtual table.
 pub fn list(store: &UnifiedStore) -> Vec<SchemaEntry> {
-    load(store)
+    load(store).unwrap_or_default()
 }
 
 fn json_type_name(v: &JsonValue) -> &'static str {
@@ -1014,9 +979,8 @@ mod tests {
         // process restart on a durable backend.
         let s = store();
         register(&s, "page_view", PAGE_VIEW_SCHEMA).unwrap();
-        let raw =
-            read_latest_registry_json(&s).expect("registry json must be persisted on register");
-        assert!(raw.contains("page_view"));
+        let stored = definition_list::read(&s, REGISTRY_KEY).expect("stored on register");
+        assert_eq!(stored.len(), 1);
         // Round-trip through a fresh load that reuses only the
         // public read path:
         let (v, schema) = latest(&s, "page_view").expect("latest after persist");

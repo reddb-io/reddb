@@ -48,6 +48,9 @@ pub(super) struct RuntimeReplicationState {
     pub(super) primary: parking_lot::RwLock<Option<Arc<PrimaryReplication>>>,
     pub(super) quorum: parking_lot::RwLock<Option<Arc<QuorumCoordinator>>>,
     pub(super) replica_loop: parking_lot::Mutex<Option<ReplicaLoopHandle>>,
+    /// The log positions before and after the records that this primary sent
+    /// while it started.
+    pub(super) start_records: parking_lot::Mutex<Option<(u64, u64)>>,
 }
 
 impl RuntimeReplicationState {
@@ -83,6 +86,7 @@ impl RuntimeReplicationState {
             primary: parking_lot::RwLock::new(primary),
             quorum: parking_lot::RwLock::new(quorum),
             replica_loop: parking_lot::Mutex::new(None),
+            start_records: parking_lot::Mutex::new(None),
         })
     }
 }
@@ -210,6 +214,7 @@ impl RedDBRuntime {
         let weak_inner = Arc::downgrade(&self.inner);
         let thread = std::thread::Builder::new()
             .name("reddb-replica".into())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 let Some(inner) = weak_inner.upgrade() else {
                     return;
@@ -412,6 +417,20 @@ impl RedDBRuntime {
             .as_ref()
             .map(|primary| primary.current_logical_lsn())
             .unwrap_or_else(|| self.current_durable_logical_lsn());
+        // The records of its start repeat what this node already has. A primary
+        // that took over earlier used the same positions for its own changes,
+        // so follow from before them, unless a replica has them or something
+        // else was written since.
+        let start_records = self.inner.replication_state.start_records.lock().take();
+        let demoted_head_lsn = match (start_records, &old_primary) {
+            (Some((before, after)), Some(primary)) if after == demoted_head_lsn => primary
+                .replica_snapshots()
+                .iter()
+                .map(|replica| replica.last_acked_lsn.max(replica.last_durable_lsn))
+                .fold(before, u64::max)
+                .min(after),
+            _ => demoted_head_lsn,
+        };
 
         if let Some(primary) = old_primary {
             primary.shutdown();
@@ -819,6 +838,12 @@ impl RedDBRuntime {
         self.load_probabilistic_state()
             .map_err(|err| RedDBError::Internal(format!("load probabilistic state: {err}")))?;
         self.rehydrate_tenant_tables()?;
+        self.hydrate_table_masking_from_contracts();
+        let auth = self.inner.auth_store.read().clone();
+        if let (Some(auth), Some(pager)) = (auth, fresh_db.store().pager()) {
+            auth.replace_pager(Arc::clone(pager))
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        }
         self.rehydrate_primary_key_indexes();
         self.rehydrate_materialized_view_descriptors()?;
         self.inner
@@ -925,6 +950,55 @@ mod tests {
         assert!(runtime
             .execute_query("INSERT INTO after_flip (id, label) VALUES (2, 'fenced')")
             .is_err());
+    }
+
+    /// The next primary used the positions of the start records for its own
+    /// changes, so a node must not skip them.
+    #[test]
+    fn hot_demote_follows_from_before_the_records_of_its_start() {
+        for since_start in ["nothing", "confirmed", "written"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("old_primary.rdb");
+            let open = || {
+                let options = RedDBOptions::persistent(&path)
+                    .with_replication(ReplicationConfig::primary())
+                    .with_replica_loop_enabled(false);
+                RedDBRuntime::with_options(options).expect("boot primary")
+            };
+            let runtime = open();
+            runtime
+                .execute_query("CREATE TABLE kept (id INT)")
+                .expect("create table");
+            let stopped_at = runtime.primary_logical_head_lsn();
+            drop(runtime);
+
+            let runtime = open();
+            let started_at = runtime.primary_logical_head_lsn();
+            assert!(started_at > stopped_at);
+            let expected = match since_start {
+                "nothing" => stopped_at,
+                "confirmed" => {
+                    // A new replica starts with everything sent so far.
+                    let primary = runtime.primary_replication().expect("primary");
+                    assert_eq!(primary.register_replica("replica".into()), started_at);
+                    started_at
+                }
+                _ => {
+                    runtime
+                        .execute_query("INSERT INTO kept (id) VALUES (1)")
+                        .expect("insert");
+                    runtime.primary_logical_head_lsn()
+                }
+            };
+            runtime
+                .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
+                .expect("demote primary");
+            assert_eq!(
+                runtime.current_durable_logical_lsn(),
+                expected,
+                "{since_start}"
+            );
+        }
     }
 
     #[test]

@@ -534,14 +534,16 @@ mod tests {
                 .try_set_config_tree("system", &crate::json!({"value": "new", "other": 2}))
                 .unwrap();
             let open = crate::storage::EmbeddedRdbArtifact::open(&path).unwrap();
+            // V3 appends one transaction frame without rotating the superblock.
             assert_eq!(
                 open.selected_superblock.generation,
-                initial.selected_superblock.generation + 1
+                initial.selected_superblock.generation
             );
+            let payloads = crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap();
+            assert_eq!(payloads.len(), 1, "{mode:?}");
+            assert!(reddb_file::is_store_wal_tx_batch_envelope(&payloads[0]));
             let replay = UnifiedStore::load_from_bytes(&snapshot).unwrap();
-            for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap() {
-                replay.apply_encoded_store_wal_action(&payload).unwrap();
-            }
+            replay.apply_encoded_store_wal_action(&payloads[0]).unwrap();
             assert_eq!(
                 replay.get_config("system.value"),
                 Some(reddb_types::Value::text("new"))
@@ -618,11 +620,7 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            for point in [
-                "wal_after_frame_write",
-                "wal_after_frame_sync",
-                "wal_after_superblock_write",
-            ] {
+            for point in ["wal_after_frame_write", "wal_after_frame_sync"] {
                 let path = directory.path().join(format!("{mode:?}-{point}.rdb"));
                 let store = UnifiedStore::new();
                 store
@@ -647,27 +645,33 @@ mod tests {
                 let (open, snapshot) =
                     crate::storage::EmbeddedRdbArtifact::open_with_snapshot(&path).unwrap();
                 let recovered = UnifiedStore::load_from_bytes(&snapshot.unwrap()).unwrap();
-                for payload in
-                    crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap()
-                {
-                    recovered.apply_encoded_store_wal_action(&payload).unwrap();
-                }
+                let payloads =
+                    crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap();
+                // Before sync the whole frame may already be visible. After sync
+                // it must be present, and both keys must replay together.
+                let expected = match payloads.as_slice() {
+                    [] if point == "wal_after_frame_write" => ("old", 1),
+                    [payload] => {
+                        assert!(reddb_file::is_store_wal_tx_batch_envelope(payload));
+                        recovered.apply_encoded_store_wal_action(payload).unwrap();
+                        ("new", 2)
+                    }
+                    _ => panic!(
+                        "unexpected frame count at {mode:?} {point}: {}",
+                        payloads.len()
+                    ),
+                };
                 let values = (
                     recovered.get_config("system.value"),
                     recovered.get_config("system.other"),
                 );
-                assert!(
-                    values
-                        == (
-                            Some(reddb_types::Value::text("old")),
-                            Some(reddb_types::Value::UnsignedInteger(1))
-                        )
-                        || values
-                            == (
-                                Some(reddb_types::Value::text("new")),
-                                Some(reddb_types::Value::UnsignedInteger(2))
-                            ),
-                    "partial config after {mode:?} {point}: {values:?}"
+                assert_eq!(
+                    values,
+                    (
+                        Some(reddb_types::Value::text(expected.0)),
+                        Some(reddb_types::Value::UnsignedInteger(expected.1))
+                    ),
+                    "{mode:?} {point}"
                 );
                 assert_eq!(
                     recovered

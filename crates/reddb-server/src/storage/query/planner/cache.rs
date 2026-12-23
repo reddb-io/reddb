@@ -10,9 +10,13 @@
 //! - Statistics tracking
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::{CacheStats, QueryPlan};
+use reddb_rql::ast::QueryExpr;
+use reddb_types::Value;
+
+use super::{cache_key, reuse, shape, CacheStats, QueryPlan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheEntryState {
@@ -43,6 +47,9 @@ pub struct CachedPlan {
     pub last_observed_rows_scanned: Option<u64>,
     /// Number of literal binds expected by the cached shape skeleton.
     pub parameter_count: usize,
+    /// The values of the statement stored here, or `None` when its form can't
+    /// take other values. Found out when another statement first needs it.
+    reusable: OnceLock<Option<Vec<Value>>>,
     /// When true, the next cache lookup forces a fresh replan.
     pub replan_pending: bool,
     /// Monotonic recency stamp assigned by the owning [`PlanCache`] on every
@@ -67,6 +74,7 @@ impl CachedPlan {
             expected_rows_scanned: None,
             last_observed_rows_scanned: None,
             parameter_count: 0,
+            reusable: OnceLock::new(),
             replan_pending: false,
             lru_seq: 0,
         }
@@ -101,6 +109,30 @@ impl CachedPlan {
 
     pub fn matches_exact_query(&self, query: &str) -> bool {
         self.exact_query.as_deref() == Some(query)
+    }
+
+    /// The statement for `query`, which has this entry's key and these values.
+    /// `None` means that the caller must parse `query`.
+    pub fn statement_for(&self, query: &str, values: &[Value]) -> Option<QueryExpr> {
+        let first = self.exact_query.as_deref()?;
+        if first == query {
+            return Some(self.plan.original.clone());
+        }
+        if self.parameter_count != values.len() || values.is_empty() {
+            return None;
+        }
+        let form = &self.plan.optimized;
+        let first_values = self
+            .reusable
+            .get_or_init(|| {
+                reuse::takes_other_values(first, form, self.parameter_count)
+                    .then(|| cache_key::normalize_and_extract(first).1)
+            })
+            .as_ref()?;
+        if !reuse::same_kinds(form, first_values, values) {
+            return None;
+        }
+        shape::bind_parameterized_query(form, values, self.parameter_count)
     }
 
     pub fn needs_replan(&self) -> bool {

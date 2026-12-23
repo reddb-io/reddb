@@ -14,17 +14,17 @@ red <command> [args] [flags]
 |:--------|:------------|
 | `server` | Start the database server (router, HTTP, gRPC, or wire) |
 | `query` | One-shot SQL with `--path` (embedded) and `--param` bindings |
-| `insert` | Insert command (currently placeholder; execution not wired) |
-| `get` | Get command (currently placeholder; execution not wired) |
-| `delete` | Delete command (currently placeholder; execution not wired) |
+| `insert` | Insert one row from a JSON object |
+| `get` | Show one item by its `rid` |
+| `delete` | Delete command (does not delete anything yet) |
 | `health` | Run a health check against a server |
 | `doctor` | Probe `/metrics` + `/admin/status` against operator-tunable thresholds |
 | `replica` | Start as a read replica connected to a primary |
-| `status` | Replication status command (currently placeholder) |
+| `status` | Status command (does not contact a server yet) |
 | `tick` | Run maintenance/reclaim tick operations |
 | `service` | Install or inspect a systemd service |
 | `mcp` | Start MCP server for AI agent integration |
-| `auth` | Authentication commands (bootstrap implemented) |
+| `bootstrap` | Create the first administrator in a new vault before starting the server |
 | `admin` | Operator catalog and cache commands |
 | `connect` | Connect to a remote RedDB server (interactive REPL) |
 | `version` | Show version information |
@@ -62,6 +62,10 @@ red server [--grpc] [--http] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.
 | `--wire-tls-bind` | | | Explicit wire TLS bind address |
 | `--wire-tls-cert` | | | TLS certificate PEM for wire TLS |
 | `--wire-tls-key` | | | TLS private key PEM for wire TLS |
+| `--http-tls-bind` | | | HTTPS address, next to `--http-bind` |
+| `--http-tls-cert` | | | Certificate file (PEM) for HTTPS |
+| `--http-tls-key` | | | Private key file (PEM) for HTTPS |
+| `--pg-bind` | | | Address for PostgreSQL clients, such as `psql` |
 | `--role` | `-r` | `standalone` | Replication role: `standalone`, `primary`, `replica` |
 | `--primary-addr` | | | Primary gRPC address (for replica mode) |
 | `--read-only` | | | Open in read-only mode |
@@ -71,7 +75,7 @@ red server [--grpc] [--http] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.
 | `--vault` | | `false` | Enable encrypted auth/secret vault |
 | `--no-auth` | | `false` | Hard-disable auth and vault for local/dev boots |
 | `--bootstrap-preset` | | `simple` | First-boot preset: `simple`, `production`, `regulated`, `cloud` |
-| `--bootstrap-manifest` | | | First-boot manifest JSON path; can supply preset/admin intent with `password_file` secrets |
+| `--bootstrap-manifest` | | | First-boot manifest JSON path; can supply preset/admin intent with `password_file` secrets. Set the certificate file with `REDDB_BOOTSTRAP_CERT_OUT` |
 | `--bootstrap-admin` | | | First admin username for production/cloud bootstrap |
 | `--bootstrap-admin-password-file` | | | File containing first admin password |
 | `--cloud-head-admin` | | | Cloud preset head/platform admin username |
@@ -94,11 +98,13 @@ red server --path ./data/reddb.rdb --wire-bind 127.0.0.1:5050
 # HTTP-only server
 red server --http --bind 0.0.0.0:5000
 
-# Primary mode with vault
-red server --path ./data/primary.rdb --role primary --vault --grpc-bind 0.0.0.0:55055 --http-bind 0.0.0.0:5000
+# Primary mode with a login, for a database that already has users
+red server --path ./data/primary.rdb --role primary --vault --require-auth --grpc-bind 0.0.0.0:55055 --http-bind 0.0.0.0:5000
 
 # First boot from mounted files, with no secrets on argv
-red server --path /data/reddb.rdb --bootstrap-manifest /etc/reddb/bootstrap.json
+REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
+red server --path /data/reddb.rdb --vault \
+  --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
 ### Requiring existing data
@@ -164,8 +170,8 @@ red service print-unit \
 
 ## red query
 
-One-shot SQL execution against an embedded engine (`--path`) or
-in-memory database.
+Run one SQL statement on a running server (`--bind`), on a local file (`--path`) or on an empty
+database in memory.
 
 ```bash
 red query "SELECT * FROM users WHERE age > 21" --path ./data.rdb
@@ -174,6 +180,8 @@ red query "SELECT * FROM users WHERE age > 21" --path ./data.rdb
 | Flag | Short | Default | Description |
 |:-----|:------|:--------|:------------|
 | `--path` | | (in-memory) | Open a local `.rdb` file |
+| `--bind` | `-b` | | HTTP address of a running server |
+| `--dry-run` | | `false` | Show the plan of the statement and change nothing |
 | `--param` | `-p` | | Positional parameter for `$1`, `$2`, … (repeatable) |
 | `--param-type` | | (auto) | Type override for the preceding `--param` |
 | `--format` | | `table` | Row output format: `table`, `json`, `ndjson`, `csv`, `tsv`, `toon` |
@@ -254,8 +262,11 @@ param fills `$1`, the second `$2`, and so on. Values are auto-typed:
 anything that parses as JSON is taken as that JSON type, otherwise
 the value is bound as text.
 
+Put the SQL in **single quotes**. Inside double quotes, the shell replaces `$1` before `red`
+sees it.
+
 ```bash
-red query "SELECT $1" -p 42
+red query 'SELECT $1' -p 42
 ```
 
 | Input | Bound as |
@@ -271,7 +282,7 @@ red query "SELECT $1" -p 42
 the parameter — useful for large vectors:
 
 ```bash
-red query "SEARCH SIMILAR $1 IN embeddings K 5" \
+red query 'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5' \
   --param @query_vec.json \
   --path ./data.rdb
 ```
@@ -282,12 +293,12 @@ red query "SEARCH SIMILAR $1 IN embeddings K 5" \
 
 ```bash
 # Force "42" to bind as a text literal (otherwise it would auto-type to int).
-red query "SELECT * FROM t WHERE name = $1" \
+red query 'SELECT * FROM t WHERE name = $1' \
   --param 42 --param-type text \
   --path ./data.rdb
 
 # Two-arg INSERT.
-red query "INSERT INTO articles (title, body) VALUES ($1, $2)" \
+red query 'INSERT INTO articles (title, body) VALUES ($1, $2)' \
   --param 'AI Safety' --param @body.txt \
   --path ./data.rdb
 ```
@@ -328,41 +339,43 @@ curl -X POST http://127.0.0.1:5000/query -H 'content-type: application/json' -d 
 
 ## red insert
 
-Insert command scaffold.
-
-> [!WARNING]
-> `red insert` is not wired yet. For inserts today, use HTTP `POST /collections/{name}/rows` or the gRPC `CreateRow` RPC.
+Insert one row from a JSON object.
 
 ```bash
-red insert <collection> '<json>'
+red insert <collection> '<json>' --path <file>
+red insert <collection> '<json>' --bind <host:port>
 ```
 
-| Flag | Short | Default | Description |
-|:-----|:------|:--------|:------------|
-| `--bind` | `-b` | `0.0.0.0:6380` | Reserved for future runtime wiring |
+> [!IMPORTANT]
+> Always give `--path` or `--bind`. Without them, `red insert`, `red get`, `red delete` and
+> `red query` use an empty database in memory, which is gone when the command ends.
 
-Example:
+| Flag | Short | Description |
+|:-----|:------|:------------|
+| `--path` | `-p` | Local database file |
+| `--bind` | `-b` | HTTP address of a running server |
+
+Examples:
 
 ```bash
-curl -X POST http://127.0.0.1:5000/collections/users/rows \
-  -H 'content-type: application/json' \
-  -d '{"fields":{"name":"Alice","age":30}}'
+red insert users '{"name":"Alice","age":30}' --path ./data.rdb
+red insert users '{"name":"Alice","age":30}' --bind 127.0.0.1:5000
 ```
 
 ## red get
 
-Get command scaffold (`not yet wired`).
+Show one item by its `rid`. The flags are the same as for `red insert`.
 
 ```bash
-red get <collection> <rid>
+red get users 1029 --path ./data.rdb
 ```
 
 ## red delete
 
-Delete command scaffold (`not yet wired`).
+`red delete` answers `0 rows affected` and doesn't delete the item. Use SQL:
 
 ```bash
-red delete <collection> <rid>
+red query 'DELETE FROM users WHERE rid = 1029' --path ./data.rdb
 ```
 
 ## red health
@@ -382,34 +395,31 @@ red health [--bind host:port] [--grpc|--http]
 ## red doctor
 
 Probe the running server's `/metrics` and `/admin/status` against
-operator-tunable thresholds. Designed for CI gates, on-call runbooks,
-and Kubernetes liveness wrappers.
+operator-tunable thresholds. Use it in scripts and runbooks, but not as a check that restarts
+the server: a missing backup is also a warning. For that, use `/health/live`.
 
 ```bash
 red doctor --bind <host>:<port> [--token <admin-token>] [--json] \
   [--backup-age-warn-secs 600] [--backup-age-crit-secs 3600] \
-  [--wal-lag-warn 1000] [--wal-lag-crit 10000] \
-  [--replica-lag-warn 1000] [--replica-lag-crit 100000]
+  [--wal-lag-warn 1000] [--wal-lag-crit 10000]
 ```
 
 | Flag | Default | Description |
 |:-----|:--------|:------------|
 | `--bind` | `127.0.0.1:5000` | Server address (HTTP). |
-| `--token` | `$RED_ADMIN_TOKEN` | Admin bearer token. |
+| `--token` | `$RED_ADMIN_TOKEN` | Admin token, or the login token of an administrator. Without it, a server with an administrator answers 401, and the result is critical. |
 | `--json` | off | Emit a structured report instead of human-readable text. |
 | `--backup-age-warn-secs` | `600` | Warn when `reddb_backup_age_seconds` exceeds this. |
 | `--backup-age-crit-secs` | `3600` | Critical when `reddb_backup_age_seconds` exceeds this. |
 | `--wal-lag-warn` | `1000` | Warn on `reddb_wal_archive_lag_records`. |
 | `--wal-lag-crit` | `10000` | Critical on `reddb_wal_archive_lag_records`. |
-| `--replica-lag-warn` | `1000` | Warn on max `reddb_replica_lag_records`. |
-| `--replica-lag-crit` | `100000` | Critical on max `reddb_replica_lag_records`. |
 
 Exit codes are stable for automation:
 
 | Code | Meaning |
 |------|---------|
 | `0` | Healthy. No checks fired. |
-| `1` | At least one warn (backup older than warn threshold, read-only flag set, etc.). |
+| `1` | At least one warning, for example an old backup, no online backup yet, or a read-only server such as a replica. |
 | `2` | At least one critical (lease lost, divergence, server unreachable, sha256 mismatch). |
 
 Examples:
@@ -418,8 +428,8 @@ Examples:
 # Quick local probe
 red doctor --bind 127.0.0.1:5000
 
-# Kubernetes liveness probe
-red doctor --bind 127.0.0.1:5000 --json | jq -e '.status == "ok"'
+# Show only the checks that need attention
+red doctor --bind 127.0.0.1:5000 --json | jq '.data.checks[] | select(.severity != "ok")'
 
 # Tighter backup SLA
 red doctor --bind 127.0.0.1:5000 \
@@ -475,6 +485,10 @@ red mcp [--uri memory://]
 |:-----|:------|:--------|:------------|
 | `--uri` | | `REDDB_MCP_URI` or `memory://` | Connection URI; `memory://` and `file://` run embedded, remote schemes are selected by URI scheme |
 | `--path` | `-d` | (in-memory) | Legacy file-backed embedded path when `--uri`/`REDDB_MCP_URI` is not set |
+| `--allow-write` | | `false` | Allow tools and statements that change data. Without it, a session can only read |
+| `--allow-admin` | | `false` | Allow the vault and account tools too |
+
+See [MCP](./mcp.md) for the tools and for remote servers.
 
 ## red acp
 
@@ -498,21 +512,37 @@ attachment. For remote databases, use authenticated MCP and its `reddb.ask`
 tool. See [ACP (ASK sessions)](/api/acp.md) for the ASK/MCP/ACP decision guide,
 provider setup, host configuration, and protocol lifecycle.
 
+## red bootstrap
+
+Create the first administrator offline. Start in a private directory with a
+`data` subdirectory, a new database path and a protected `admin-password.txt`
+containing one line. The vault certificate goes to standard output. Use a
+new, owner-only destination for it and keep a separate secure copy.
+Never redirect another bootstrap into an existing certificate file.
+
+```bash
+red bootstrap --path ./data/reddb.rdb --vault --username admin \
+  --password-stdin < admin-password.txt > vault.cert
+```
+
+Start the server with the same database file and certificate. This example
+uses a loopback listener and requires authentication.
+
+```bash
+REDDB_CERTIFICATE_FILE=./vault.cert red server --http --bind 127.0.0.1:5000 \
+  --path ./data/reddb.rdb --vault --require-auth
+```
+
+[Log in as admin](../security/tokens.md#login) and check the identity
+before creating other users. See [vault startup](../security/vault.md)
+for certificate storage and unsealing.
+
 ## red auth
 
-Manage authentication.
-
-```bash
-red auth <subcommand>
-```
-
-Implemented today:
-
-```bash
-red auth bootstrap --password s3cret!
-```
-
-`create-user`, `list-users`, and `login` are listed in help output but are not wired in the current CLI command dispatcher.
+`red auth` displays command help. A zero exit status or `"ok": true` in
+JSON output can describe that help even when no account was created.
+Use [red bootstrap](#red-bootstrap) for first use, [account management](../security/rbac.md)
+for users, and [HTTP authentication](../security/tokens.md) for sessions and keys.
 
 ## red admin
 

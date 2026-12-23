@@ -16,6 +16,9 @@ SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
 <p>Choose <code>ROLLBACK</code> while the transaction is still open. RedDB discards the pending update. Reading the same row after rollback returns <mark>108025</mark> cents. Run either ending against the open transaction.</p>
 <pre><code class="language-sql">ROLLBACK;
 SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
+<h2 id="short">Keep transactions short</h2>
+<p><strong>End each transaction with <code>COMMIT</code> or <code>ROLLBACK</code>, also after an error.</strong> While a transaction is open, even an idle or read-only one, queries on other connections can’t use indexes and read the whole table. The results stay right, but on a large table such a query can take hundreds of milliseconds instead of less than one.</p>
+<p><strong>Queries inside the transaction don’t use indexes either.</strong> Run single statements without <code>BEGIN</code>, and use a transaction only where several changes belong together. Check whether your framework or ORM opens a transaction for every request.</p>
 <h2 id="visibility">Snapshots and conflicting updates</h2>
 <p>For SQL table rows, snapshot isolation gives a transaction a stable view of committed row versions plus its own writes. If two concurrent transactions update the same row from the same snapshot, the first successful commit wins.</p>
 <aside data-note="info" title="Retry after a write conflict"><p>Open a fresh transaction, read the current fare and recalculate the change. Retrying only the final update can reuse a price that another writer has already changed.</p></aside>
@@ -25,6 +28,5 @@ SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
 <pre><code class="language-sql">CREATE TABLE fare_previews (id INT PRIMARY KEY, cents INT)
 WITH (durability = 'async_window(100)');</code></pre>
 <aside data-note="warning" title="A crash can lose acknowledged writes"><p>The server can acknowledge a staged write before it reaches durable storage. The window sets a flush schedule. Storage stalls can delay completion. Keep strict durability for purchases and other records you cannot reconstruct.</p></aside>
-<p>The window accepts 1 to 60,000 milliseconds. <code>everysec</code> selects 1,000 milliseconds. The buffer is bounded, so writers can block if storage falls behind. To change the runtime policy beyond a single table, set <code>REDDB_DURABILITY</code> at startup or use the following commands on an isolated test server. The second command restores strict mode.</p>
-<pre><code class="language-sql">SET CONFIG durability.mode = 'async_window(100)';
-SET CONFIG durability.mode = 'strict';</code></pre>
+<p>The window accepts 1 to 60,000 milliseconds. <code>everysec</code> selects 1,000 milliseconds. The buffer is bounded, so writers can block if storage falls behind. To choose the policy for the whole server, set <code>REDDB_DURABILITY</code> before you start it.</p>
+<aside data-note="warning" title="Don’t change the mode while the server runs"><p>After <code>SET CONFIG durability.mode</code>, a crash can lose rows that the server confirmed. If you already used it, <strong>don’t stop the server</strong> before you read the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues">known issues</a>.</p></aside>

@@ -1269,13 +1269,7 @@ fn eligibility_check(db: &RedDB, req: &AdaptiveWindowQuery, config: &AdaptiveReg
         if rt.current_xid().is_some() {
             return false;
         }
-        if crate::runtime::impl_core::rls_policy_filter(
-            &rt,
-            &req.table,
-            reddb_rql::ast::PolicyAction::Select,
-        )
-        .is_some()
-        {
+        if crate::runtime::impl_core::rls_is_enabled(&rt, &req.table) {
             return false;
         }
     }

@@ -555,6 +555,16 @@ impl RedDB {
         &self,
         contract: crate::physical::CollectionContract,
     ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
+        let saved = self.save_received_contract(contract)?;
+        crate::runtime::access_rules::contract_saved(self, &saved.name);
+        Ok(saved)
+    }
+
+    /// Save a contract that came from a replication record.
+    pub(crate) fn save_received_contract(
+        &self,
+        contract: crate::physical::CollectionContract,
+    ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
         let required_capabilities =
             reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
         self.fence_contract_capabilities(required_capabilities)?;
@@ -649,6 +659,7 @@ impl RedDB {
                 .unwrap_or_default()
                 .as_millis();
             self.save_collection_contract_locked(contract)?;
+            crate::runtime::access_rules::contract_saved(self, collection);
         }
         Ok(changed)
     }

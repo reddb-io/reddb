@@ -14,7 +14,7 @@ Parent/PRD/umbrella issue. Kept out of Ralph's top-level implementation queue.
 
 ## What to build
 
-The landing docs at `rdb-lair/apps/landing/src/lib/data/data-types.ts` previously advertised two verbs that don't exist in the engine: `QUEUE MOVE FROM <a> TO <b> [WHERE …]` and `SELECT … FROM QUEUE <name>`. The landing copy is being corrected to match the real grammar (see reddb-io/red-lair#69), but the original UX (DLQ-as-queryable-collection + bulk replay back to live) is genuinely useful and worth designing properly.
+The landing docs previously advertised two verbs that don't exist in the engine: `QUEUE MOVE FROM <a> TO <b> [WHERE …]` and `SELECT … FROM QUEUE <name>`. The landing copy is being corrected to match the real grammar, but the original UX (DLQ-as-queryable-collection + bulk replay back to live) is genuinely useful and worth designing properly.
 
 This is a design / HITL issue because both verbs touch transaction semantics that need a design call before implementation:
 

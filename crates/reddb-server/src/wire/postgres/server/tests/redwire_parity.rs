@@ -246,11 +246,16 @@ async fn partial_parameter_payloads_cannot_become_valid_shorter_writes() {
 #[tokio::test]
 async fn bind_reads_every_mixed_input_format_without_reordering_or_losing_nulls() {
     let statement = PgPreparedStatement {
-        sql: INSERT.to_owned(),
         metadata: None,
-        prepared_id: None,
-        param_type_oids: vec![23, 25, 16, 23],
-        result_columns: None,
+        plan: PgPlan {
+            text: INSERT.into(),
+            param_type_oids: [23, 25, 16, 23].into(),
+            sql: INSERT.to_owned(),
+            prepared_id: None,
+            result_columns: None,
+            conflict_columns: None,
+            ddl_epoch: 0,
+        },
     };
     let text: [&[u8]; 4] = [b"133", "ação".as_bytes(), b"true", b"-2147483648"];
     let binary: [&[u8]; 4] = [

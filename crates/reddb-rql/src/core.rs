@@ -3339,11 +3339,6 @@ pub enum QueueAvailability {
     AtUnixMs(u64),
 }
 
-/// Queue operation commands
-// The largest variant carries an inline `Filter`; boxing it would ripple
-// to every construction and match site for a marginal stack-size win, so
-// the size difference is accepted.
-#[allow(clippy::large_enum_variant)]
 /// Target cursor position for `QUEUE GROUP SEEK <queue> <group> TO ...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueGroupSeekTarget {
@@ -3358,6 +3353,9 @@ pub enum QueueGroupSeekTarget {
     Position(u64),
 }
 
+/// Queue operation commands
+// Boxing Move's filter would change the public AST for constructors and pattern matches.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum QueueCommand {
     Push {

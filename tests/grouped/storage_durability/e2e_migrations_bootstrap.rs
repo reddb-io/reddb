@@ -240,10 +240,11 @@ fn rollback_migration_refuses_when_applied_dependents_exist() {
     let err = rt
         .execute_query("ROLLBACK MIGRATION create_parent")
         .expect_err("rollback must reject applied dependents");
+    // B-347: refused for every migration until it can undo only its own changes.
     let msg = err.to_string();
     assert!(
-        msg.contains("cannot rollback") && msg.contains("seed_child"),
-        "rollback error should name the applied dependent, got: {msg}"
+        msg.contains("'create_parent' was not rolled back and nothing changed"),
+        "rollback error should say that nothing changed, got: {msg}"
     );
 
     let migrations = rt
@@ -292,11 +293,12 @@ fn rollback_migration_keeps_status_when_vcs_revert_fails() {
 
     let err = rt
         .execute_query("ROLLBACK MIGRATION revert_target")
-        .expect_err("rollback must propagate VCS revert failure");
+        .expect_err("rollback must not report success");
+    // B-347: refused before it reaches version control.
     let msg = err.to_string();
     assert!(
-        msg.contains("VCS revert failed"),
-        "rollback error should expose VCS revert failure, got: {msg}"
+        msg.contains("'revert_target' was not rolled back and nothing changed"),
+        "rollback error should say that nothing changed, got: {msg}"
     );
 
     let migrations = rt

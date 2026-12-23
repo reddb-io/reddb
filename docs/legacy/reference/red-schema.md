@@ -10,6 +10,10 @@ description says otherwise. New columns may be added according to the evolution
 rules in [ADR 0011](../../../.red/adr/0011-red-schema-stability-policy.md); protocol
 translation remains adapter-owned per [ADR 0010](../../../.red/adr/0010-wire-adapters-translate-never-duplicate.md).
 
+> [!WARNING]
+> After a restart, some of these views are empty or incomplete, although the data is
+> complete. See the [known issue](limitations.md#known-issues).
+
 Implemented relations:
 
 | Relation          | Primary shortcut commands |
@@ -169,6 +173,11 @@ contract. Document collections without an explicit schema expose inferred
 top-level fields when RedDB can inspect flattened document fields; fields missing
 from at least one observed document are reported as nullable. Schemaless table
 contracts with no stored schema return no rows.
+
+**The fields of documents come from a sample.** In a large collection, RedDB
+reads the first 10,000 documents, about 10,000 of the newest, and all documents
+in memory. A field that only other documents have can be missing, and `nullable`
+can be `false` although one of them lacks the field.
 
 ## `red.show_indexes`
 
@@ -333,7 +342,7 @@ Row-table (`TABLE` model) metric set:
 | `projection_lag` | `NULL` | Difference between `current_lsn` and `last_materialized_lsn`. |
 | `checkpoints_completed` | `NULL` | Number of checkpoints completed by this runtime. |
 | `last_checkpoint_duration_ms` | `NULL` | Duration of the last completed checkpoint in milliseconds. |
-| `pending_wal_records` | `NULL` | Pending embedded WAL records in the single-file artifact; `0` for non-embedded runtimes. |
+| `pending_wal_records` | `NULL` | Pending embedded WAL records in the single-file artifact. Commits confirmed by the same disk sync count as one record; `0` for non-embedded runtimes. |
 | `null_count` | column name | Number of rows where the column is `NULL` or absent. |
 | `distinct_count` | column name | Number of distinct non-null values in the column. |
 | `most_common_values` | column name | Array of the column's most common values (hottest first, capped). Only platform administrators get these rows. |

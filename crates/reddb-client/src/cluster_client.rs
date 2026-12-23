@@ -9,6 +9,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use reddb_wire::auth::bearer_authorization_value;
 use reddb_wire::MovedRedirect;
 use serde_json::Value as SerdeValue;
 
@@ -87,7 +88,7 @@ impl ClusterHttpClient {
             let url = format!("{seed}/cluster/topology");
             let mut req = self.agent.get(&url);
             if let Some(token) = &self.bearer_token {
-                req = req.header("Authorization", &format!("Bearer {token}"));
+                req = req.header("Authorization", &bearer_authorization_value(token));
             }
             match req.call() {
                 Ok(mut resp) if resp.status().as_u16() == 200 => {
@@ -395,7 +396,7 @@ impl ClusterHttpClient {
             .post(&url)
             .header("Content-Type", "application/json");
         if let Some(token) = &self.bearer_token {
-            req = req.header("Authorization", &format!("Bearer {token}"));
+            req = req.header("Authorization", &bearer_authorization_value(token));
         }
         let mut resp = match req.send(body_str.as_bytes()) {
             Ok(resp) => resp,

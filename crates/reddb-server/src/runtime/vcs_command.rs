@@ -14,7 +14,6 @@
 //!
 //! `impl_core` re-exports the free fns still referenced from the central
 //! dispatch so those call sites need no edits.
-use super::execution_context::current_connection_id;
 use super::impl_core::peek_top_level_as_of_with_table;
 use super::*;
 
@@ -380,7 +379,7 @@ impl RedDBRuntime {
         };
         use crate::application::VcsUseCases;
 
-        let conn_id = current_connection_id();
+        let conn_id = super::request_connection::lasting_connection_id();
         let vcs = VcsUseCases::new(self);
         let default_author = || Author {
             name: "rql".to_string(),

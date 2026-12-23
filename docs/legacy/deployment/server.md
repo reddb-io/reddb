@@ -50,7 +50,7 @@ degraded and why.
 ## Production Checklist
 
 - [ ] Use `--path` for persistent storage
-- [ ] Enable `--vault` for authentication
+- [ ] Require a login: [create the first user](first-boot.md), then start with `--vault --require-auth`
 - [ ] Set appropriate `--bind` address
 - [ ] Configure health checks at `/health`
 - [ ] Set up monitoring at `/stats`
@@ -115,11 +115,11 @@ sudo red service install \
 ## Health Monitoring
 
 ```bash
-# Liveness
-curl http://localhost:5000/health
+# Does the process answer? Use this to decide about a restart
+curl http://localhost:5000/health/live
 
-# Readiness
-curl http://localhost:5000/ready
+# Can it take requests?
+curl http://localhost:5000/health/ready
 
 # Statistics
 curl http://localhost:5000/stats
@@ -152,11 +152,14 @@ ExecStart=/usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance
 Description=Run RedDB maintenance every 5 minutes
 
 [Timer]
+OnBootSec=5m
 OnUnitActiveSec=5m
-Persistent=true
 
 [Install]
 WantedBy=timers.target
 ```
+
+Start it with `systemctl enable --now reddb-tick.timer`. With `--require-auth`, `/tick` needs
+a login: use `curl` with a token instead of `red tick`.
 
 For Kubernetes, run the same command as a `CronJob` that targets the service DNS name.

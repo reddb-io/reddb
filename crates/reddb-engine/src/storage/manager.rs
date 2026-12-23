@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::entity::{EntityId, EntityKind, UnifiedEntity};
-use super::metadata::{Metadata, MetadataFilter, MetadataValue};
+use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataValue};
 use super::segment::{
     GraphEntityKind, GrowingSegment, SegmentConfig, SegmentError, SegmentId, SegmentScanCursor,
     SegmentState, UnifiedSegment, ZoneColPred,
@@ -1218,6 +1218,49 @@ impl SegmentManager {
         }
     }
 
+    /// Name the rows an old file stores by position only (multi-row `INSERT`s).
+    /// Owned reads add the names, but filters, row policies and aggregates read
+    /// resident rows as they are and would see empty columns. Call before
+    /// serving requests. Nothing is written.
+    ///
+    /// A wrong name is worse than none, so the table definition must match the
+    /// stored column list and no row may hold more values than it has columns.
+    /// Returns the rows left without names.
+    #[doc(hidden)]
+    pub fn name_positional_rows(&self, declared: &[String]) -> usize {
+        if self.recovery_preserves_named_rows()
+            || self.snapshot_rows_aligned.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let mut growing = self.growing.write();
+        let mut sealed = self.sealed.write();
+        let (mut rows, mut widest) = (0, 0);
+        for segment in growing.iter().chain(sealed.iter()) {
+            let (segment_rows, segment_widest) = segment.read().positional_rows();
+            rows += segment_rows;
+            widest = widest.max(segment_widest);
+        }
+        if rows == 0 {
+            return 0;
+        }
+        let schema = self
+            .column_schema()
+            .filter(|schema| schema.as_slice() == declared && widest <= schema.len());
+        let Some(schema) = schema else {
+            return rows;
+        };
+        let mut unnamed = 0;
+        for segment in growing.iter_mut().chain(sealed.iter_mut()) {
+            match Arc::get_mut(segment) {
+                Some(segment) => segment.get_mut().name_positional_rows(&schema),
+                // A captured segment must never change under its cursor.
+                None => unnamed += segment.read().positional_rows().0,
+            }
+        }
+        unnamed
+    }
+
     /// Compact named records after recovery has restored the authoritative
     /// column schema, before serving requests. Captured segments are skipped:
     /// a cursor's immutable view must never change under it.
@@ -2128,11 +2171,21 @@ impl SegmentManager {
     /// The callback must not re-enter storage or runtime memory admission.
     #[doc(hidden)]
     pub fn get_with<T>(&self, id: EntityId, visit: impl FnOnce(&UnifiedEntity) -> T) -> Option<T> {
+        self.get_with_metadata(id, |entity, _| visit(entity))
+    }
+
+    /// [`Self::get_with`], with a look-up for the entity's metadata fields.
+    #[doc(hidden)]
+    pub fn get_with_metadata<T>(
+        &self,
+        id: EntityId,
+        visit: impl for<'a> FnOnce(&'a UnifiedEntity, &dyn Fn() -> Option<&'a MetadataFields>) -> T,
+    ) -> Option<T> {
         // Growing segment first (most likely for recent inserts)
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
             if let Some(entity) = growing.get(id) {
-                return Some(visit(entity));
+                return Some(visit(entity, &|| growing.metadata_fields(id)));
             }
         }
 
@@ -2141,7 +2194,7 @@ impl SegmentManager {
         for segment in sealed.iter() {
             let seg = segment.read();
             if let Some(entity) = seg.get(id) {
-                return Some(visit(entity));
+                return Some(visit(entity, &|| seg.metadata_fields(id)));
             }
         }
 
@@ -4104,6 +4157,30 @@ impl SegmentManager {
         best.map(|(_, projected)| projected)
     }
 
+    /// Resident half of [`Self::try_visible_key_entities`], in no order.
+    fn resident_key_entities(
+        &self,
+        key: &str,
+        snapshot: &SnapshotContext,
+    ) -> Vec<(UnifiedEntity, Option<Metadata>)> {
+        let mut rows = Vec::new();
+        let mut collect = |segment: &GrowingSegment| {
+            segment.find_key_entity(key, true, &mut |entity| {
+                if Self::scan_entity_visible(Some(snapshot), entity) {
+                    rows.push((entity.clone(), segment.get_metadata(entity.id)));
+                }
+                false
+            });
+        };
+        if let Some(growing) = self.growing.read().as_ref() {
+            collect(&growing.read());
+        }
+        for segment in self.sealed.read().iter() {
+            collect(&segment.read());
+        }
+        rows
+    }
+
     /// Indexed resident producer-dedup lookup; disk candidates are merged by
     /// the store. The callback borrows rows under the segment read guard.
     #[doc(hidden)]
@@ -4306,6 +4383,31 @@ impl SegmentManager {
     pub fn scan_batches(
         &self,
         snapshot: Option<&SnapshotContext>,
+        before_work: impl FnMut() -> bool,
+        consume: impl FnMut(&[UnifiedEntity]) -> bool,
+    ) -> bool {
+        self.scan_batches_where(
+            |entity| Self::scan_entity_visible(snapshot, entity),
+            before_work,
+            consume,
+        )
+    }
+
+    /// [`scan_batches`](Self::scan_batches) over every stored version, visible
+    /// or not. For state shared between snapshots; the caller must check the
+    /// visibility of each entity before it reaches a result.
+    #[doc(hidden)]
+    pub fn scan_physical_batches(
+        &self,
+        before_work: impl FnMut() -> bool,
+        consume: impl FnMut(&[UnifiedEntity]) -> bool,
+    ) -> bool {
+        self.scan_batches_where(|_| true, before_work, consume)
+    }
+
+    fn scan_batches_where(
+        &self,
+        keep: impl Fn(&UnifiedEntity) -> bool,
         mut before_work: impl FnMut() -> bool,
         mut consume: impl FnMut(&[UnifiedEntity]) -> bool,
     ) -> bool {
@@ -4343,7 +4445,7 @@ impl SegmentManager {
                     return false;
                 }
                 self.for_each_id(&ids, |_, entity| {
-                    if Self::scan_entity_visible(snapshot, entity) {
+                    if keep(entity) {
                         batch.push(entity.clone());
                     }
                 });

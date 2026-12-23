@@ -331,6 +331,11 @@ impl RedDBRuntime {
             let expr = parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
             (expr, Vec::new())
         };
+        // A plan shows the row count of a table and, after ANALYZE, how many
+        // rows hold a value. So it needs the privilege of the statement it
+        // describes. SQL `EXPLAIN`, HTTP and gRPC all come through here.
+        self.check_query_privilege(&expr)
+            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
         let statement = query_expr_name(&expr);
         let mut planner = QueryPlanner::with_stats_provider(Arc::new(
             crate::storage::query::planner::stats_provider::CatalogStatsProvider::from_db(
@@ -659,6 +664,9 @@ impl RedDBRuntime {
         {
             return false;
         }
+        if self.check_whole_rows(collection).is_err() {
+            return false;
+        }
         // Search results serialize raw entities. Until the search response
         // applies column policies, do not return any part of a masked table
         // to a client (including fields used for scoring or expansion).
@@ -688,6 +696,7 @@ impl RedDBRuntime {
     }
 
     fn require_search_collection_visible(&self, collection: &str) -> RedDBResult<()> {
+        self.check_whole_rows(collection)?;
         if self.search_collection_visible(collection) {
             Ok(())
         } else {
@@ -719,12 +728,18 @@ impl RedDBRuntime {
         .limit(k);
         query.metric = Some(reddb_rql::ast::DistanceMetric::Cosine);
         query.threshold = Some(min_score);
-        super::query_exec::runtime_vector_matches(
+        let matches = super::query_exec::runtime_vector_matches(
             self,
             &query,
             vector,
             &mut crate::storage::query::unified::VectorQueryStats::default(),
-        )
+        )?;
+        if let Some(denied) = self.denied_columns(collection) {
+            for found in &matches {
+                denied.check_entity(&found.entity, None)?;
+            }
+        }
+        Ok(matches)
     }
 
     pub fn search_ivf(
@@ -741,6 +756,8 @@ impl RedDBRuntime {
             collection,
             crate::catalog::CollectionModel::Vector,
         )?;
+        let _row_policies =
+            self.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
         let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(collection)
@@ -839,6 +856,11 @@ impl RedDBRuntime {
                 entity: self.inner.db.snapshot().get(EntityId::new(result.id)),
             })
             .collect();
+        if let Some(denied) = self.denied_columns(collection) {
+            for entity in matches.iter().filter_map(|found| found.entity.as_ref()) {
+                denied.check_entity(entity, None)?;
+            }
+        }
         matches.sort_by(|left, right| {
             left.distance
                 .partial_cmp(&right.distance)
@@ -858,8 +880,7 @@ impl RedDBRuntime {
 
     /// Visit the visible rows of a collection, from disk and memory, until
     /// `visit` returns false.
-    fn visit_search_rows(
-        &self,
+    pub(crate) fn visit_search_rows(
         store: &crate::storage::UnifiedStore,
         manager: &crate::storage::unified::manager::SegmentManager,
         snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
@@ -911,6 +932,7 @@ impl RedDBRuntime {
             ));
         }
 
+        let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections);
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
@@ -959,7 +981,7 @@ impl RedDBRuntime {
                     let Some(manager) = store.get_collection(&collection) else {
                         continue;
                     };
-                    self.visit_search_rows(&store, &manager, snapshot.as_ref(), |entity| {
+                    Self::visit_search_rows(&store, &manager, snapshot.as_ref(), |entity| {
                         if !self.search_entity_allowed(
                             &collection,
                             &entity,
@@ -1052,6 +1074,7 @@ impl RedDBRuntime {
             ));
         }
 
+        let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections.clone());
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
@@ -1141,6 +1164,7 @@ impl RedDBRuntime {
         fuzzy: bool,
     ) -> RedDBResult<DslQueryResult> {
         let started = std::time::Instant::now();
+        let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections);
         // A scope that the caller may not search at all (e.g. only system
         // collections for a non-admin) is empty, not "every collection":
@@ -1234,6 +1258,14 @@ impl RedDBRuntime {
         if !entity_visible_with_context(snap_ctx, entity) {
             return false;
         }
+        if let Some(denied) = self.denied_columns(collection) {
+            let manager = self.inner.db.snapshot().store().get_collection(collection);
+            let schema = manager.and_then(|manager| manager.column_schema());
+            let schema = schema.as_deref().map(Vec::as_slice);
+            if denied.check_entity(entity, schema).is_err() {
+                return false;
+            }
+        }
         self.search_entity_rls_allowed(collection, entity, rls_cache)
     }
 
@@ -1264,10 +1296,11 @@ impl RedDBRuntime {
         let kind = super::rls_injection::entity_policy_target_kind(self, collection, entity);
         let cache_key = format!("{}\0{}", collection, kind.as_ident());
         let filter = rls_cache.entry(cache_key).or_insert_with(|| {
-            if kind == PolicyTargetKind::Table {
-                return rls_policy_filter(self, collection, PolicyAction::Select);
-            }
-            rls_policy_filter_for_kind(self, collection, PolicyAction::Select, kind)
+            super::rls_injection::admitted(if kind == PolicyTargetKind::Table {
+                rls_policy_filter(self, collection, PolicyAction::Select)
+            } else {
+                rls_policy_filter_for_kind(self, collection, PolicyAction::Select, kind)
+            })
         });
         let Some(filter) = filter else {
             // RLS on but no policy matches this role/action → deny.
@@ -1366,6 +1399,7 @@ impl RedDBRuntime {
         let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
         let store = self.inner.db.snapshot().store();
+        let _row_policies = self.prepare_read_policies(input.collections.as_deref())?;
         let collection_scope = self.search_scope(input.collections);
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
@@ -1467,7 +1501,10 @@ impl RedDBRuntime {
                     let Some(manager) = store.get_collection(collection_name) else {
                         continue;
                     };
-                    self.visit_search_rows(&store, &manager, snap_ctx.as_ref(), |entity| {
+                    let denied = self.denied_columns(collection_name);
+                    let schema = denied.as_ref().and_then(|_| manager.column_schema());
+                    let schema = schema.as_deref().map(Vec::as_slice);
+                    Self::visit_search_rows(&store, &manager, snap_ctx.as_ref(), |entity| {
                         if scored.contains_key(&entity.id.raw()) {
                             return true;
                         }
@@ -1481,6 +1518,13 @@ impl RedDBRuntime {
                             .filter(|t| entity_tokens.binary_search(t).is_ok())
                             .count();
                         if overlap == 0 {
+                            return true;
+                        }
+                        // The other steps ask `search_entity_allowed`.
+                        if denied
+                            .as_ref()
+                            .is_some_and(|denied| denied.check_entity(&entity, schema).is_err())
+                        {
                             return true;
                         }
                         let score =
@@ -1951,6 +1995,7 @@ impl RedDBRuntime {
         let cache_settings = self.ask_answer_cache_settings();
         let cache_mode = ask_cache_mode(&ask.cache)?;
         let source_dependencies = ask_source_dependencies(&ask_context);
+        let cache_caller = super::statement_frame::answer_cache_caller();
 
         let live_streaming = stream_emit.is_some();
         let mut attempt_provider = |provider_name: &str| -> RedDBResult<AskLlmAttempt> {
@@ -1996,11 +2041,7 @@ impl RedDBRuntime {
                         let key = crate::runtime::ai::answer_cache_key::derive_key(
                             crate::runtime::ai::answer_cache_key::Scope {
                                 tenant: scope.tenant.as_deref().unwrap_or(""),
-                                user: scope
-                                    .identity
-                                    .as_ref()
-                                    .map(|(user, _)| user.as_str())
-                                    .unwrap_or(""),
+                                user: &cache_caller,
                             },
                             crate::runtime::ai::answer_cache_key::Inputs {
                                 question,
@@ -2551,8 +2592,13 @@ impl RedDBRuntime {
         // Production and unit tests share this state machine. The executor is
         // deliberately narrow: fixed parameterized metadata reads and
         // parser-validated exploratory reads can run between planner rounds.
-        let tool_executor =
-            |call: &ask_planner::PlannerToolCall| self.execute_ask_planner_tool(&scope, call);
+        let tools = ask_planner::ask_tool_definitions();
+        let tool_executor = |call: &ask_planner::PlannerToolCall,
+                             messages: &[crate::ai::AiChatMessage]| {
+            let sent = flatten_ask_chat(messages, &tools).len();
+            let limit = planner_observation_limit(settings.max_prompt_tokens, sent);
+            self.execute_ask_planner_tool(&scope, call, limit)
+        };
         let (route, observations) = match ask_planner::run_bounded_chat_agent_loop(
             question,
             &slice,
@@ -2894,6 +2940,7 @@ impl RedDBRuntime {
         &self,
         scope: &crate::runtime::statement_frame::EffectiveScope,
         call: &crate::runtime::ai::ask_planner::PlannerToolCall,
+        observation_limit: usize,
     ) -> RedDBResult<String> {
         if matches!(
             call,
@@ -2912,7 +2959,7 @@ impl RedDBRuntime {
             crate::runtime::agent_tools::ToolExecutionProfile::Ask,
         )
         .execute(call)?;
-        Ok(planner_tool_observation(&result.result))
+        Ok(planner_tool_observation(&result.result, observation_limit))
     }
 
     /// One synthesis attempt against a single provider: cost-metered LLM
@@ -3244,13 +3291,20 @@ impl RedDBRuntime {
         answer: &str,
         suggestion: &[crate::runtime::ai::ask_planner::SuggestedStatement],
     ) -> RedDBResult<RuntimeQueryResult> {
-        let answer = if answer.is_empty() {
-            "Here is how you could approach this. The suggested statements below are advisory \
-             and are not executed."
-                .to_string()
-        } else {
-            answer.to_string()
-        };
+        let mut answer = answer.to_string();
+        if suggestion.is_empty() {
+            answer.push_str(
+                "\n\nRedDB could not confirm a statement for this question, so none is suggested.",
+            );
+        }
+        // Some transports carry only the answer text, so it holds the
+        // statements as well.
+        for statement in suggestion {
+            answer.push_str("\n\n");
+            answer.push_str(&statement.rql);
+            answer.push(';');
+        }
+        let answer = answer.trim_start().to_string();
 
         // Structured suggestion array: one object per validated statement,
         // carrying the mutating flag, canonical kind, and rationale.
@@ -3806,7 +3860,13 @@ impl RedDBRuntime {
             };
         }
 
-        let decision = crate::runtime::ai::cost_guard::evaluate(usage, state, settings, now);
+        // The prompt limit was checked before the call. The provider's own count
+        // can be higher than that estimate, but by now the reply is paid for.
+        let checked = crate::runtime::ai::cost_guard::Usage {
+            prompt_tokens: 0,
+            ..*usage
+        };
+        let decision = crate::runtime::ai::cost_guard::evaluate(&checked, state, settings, now);
         if usage.estimated_cost_usd.is_finite() && usage.estimated_cost_usd > 0.0 {
             state.spent_usd += usage.estimated_cost_usd;
         }
@@ -4314,20 +4374,26 @@ impl RedDBRuntime {
         else {
             return Ok(());
         };
-        let expired = manager.query_all(|entity| {
-            entity
+        // Entries are in the order of time, so the first one that stays ends the
+        // search: every `ASK` comes through here.
+        let mut expired = Vec::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            let ts = entity
                 .data
                 .as_row()
                 .and_then(|row| row.get_field("ts"))
-                .and_then(storage_value_i128)
-                .is_some_and(|ts| ts < cutoff)
-        });
-        for entity in expired {
+                .and_then(storage_value_i128);
+            if ts.is_some_and(|ts| ts < cutoff) {
+                expired.push(entity.id);
+            }
+            ts.is_none_or(|ts| ts < cutoff)
+        })?;
+        for id in expired {
             self.inner
                 .db
                 .snapshot()
                 .store()
-                .delete(ASK_AUDIT_COLLECTION, entity.id)
+                .delete(ASK_AUDIT_COLLECTION, id)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         Ok(())
@@ -4827,9 +4893,10 @@ fn duration_millis_u32(duration: std::time::Duration) -> u32 {
     duration.as_millis().min(u128::from(u32::MAX)) as u32
 }
 
+const PROMPT_BYTES_PER_TOKEN: usize = 4;
+
 fn estimate_prompt_tokens(prompt: &str) -> u32 {
-    let bytes = prompt.len().saturating_add(3) / 4;
-    saturating_u32(bytes).max(1)
+    saturating_u32(prompt.len().div_ceil(PROMPT_BYTES_PER_TOKEN)).max(1)
 }
 
 fn ask_cost_guard_now() -> crate::runtime::ai::cost_guard::Now {
@@ -5320,17 +5387,30 @@ fn planner_value_to_json(value: &Value) -> crate::json::Value {
 }
 
 const PLANNER_TOOL_OBSERVATION_BYTES_MAX: usize = 32 * 1024;
+/// Prompt bytes that a tool result leaves for the rest of the planning.
+const PLANNER_PROMPT_BYTES_KEPT: usize = 4 * 1024;
+
+/// How many bytes the next tool result may add to a prompt that already has
+/// `sent` bytes. When little room is left, it takes at most half of it.
+fn planner_observation_limit(max_prompt_tokens: u32, sent: usize) -> usize {
+    let room = (max_prompt_tokens as usize)
+        .saturating_mul(PROMPT_BYTES_PER_TOKEN)
+        .saturating_sub(sent);
+    (room - (room / 2).min(PLANNER_PROMPT_BYTES_KEPT)).min(PLANNER_TOOL_OBSERVATION_BYTES_MAX)
+}
 
 /// Serialize metadata tool rows into a valid, bounded JSON observation. The
 /// bound covers database-controlled names as well as row count, so a planner
 /// round cannot grow without limit even when the visible catalog is large.
-fn planner_tool_observation(result: &UnifiedResult) -> String {
+/// `limit` counts the observation as it is sent: inside a JSON string.
+fn planner_tool_observation(result: &UnifiedResult, limit: usize) -> String {
     const PREFIX: &str = "{\"rows\":[";
     const COMPLETE_SUFFIX: &str = "],\"truncated\":false}";
     const TRUNCATED_SUFFIX: &str = "],\"truncated\":true}";
 
-    let mut observation = String::with_capacity(PLANNER_TOOL_OBSERVATION_BYTES_MAX);
-    observation.push_str(PREFIX);
+    let sent_bytes = |json: &str| json.len() + json.matches(['"', '\\']).count();
+    let mut observation = String::from(PREFIX);
+    let mut sent = sent_bytes(PREFIX) + sent_bytes(COMPLETE_SUFFIX);
     let mut truncated = false;
     for record in &result.records {
         let mut row = crate::json::Map::new();
@@ -5339,14 +5419,12 @@ fn planner_tool_observation(result: &UnifiedResult) -> String {
         }
         let row = crate::json::to_string(&crate::json::Value::Object(row))
             .expect("invariant: a JSON value must serialize");
-        let separator_bytes = usize::from(observation.len() > PREFIX.len());
-        if observation.len() + separator_bytes + row.len() + COMPLETE_SUFFIX.len()
-            > PLANNER_TOOL_OBSERVATION_BYTES_MAX
-        {
+        sent += sent_bytes(&row) + 1;
+        if sent > limit {
             truncated = true;
             break;
         }
-        if separator_bytes == 1 {
+        if observation.len() > PREFIX.len() {
             observation.push(',');
         }
         observation.push_str(&row);
@@ -5357,7 +5435,6 @@ fn planner_tool_observation(result: &UnifiedResult) -> String {
     } else {
         COMPLETE_SUFFIX
     });
-    assert!(observation.len() <= PLANNER_TOOL_OBSERVATION_BYTES_MAX);
     observation
 }
 
@@ -6159,6 +6236,7 @@ mod planner_scope_tests {
                     purpose: "resolve the visible traveler".to_string(),
                     phase: QueryPhase::Explore,
                 },
+                PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
             .expect("execute exploratory query");
         assert!(exploration.contains("Alice"), "{exploration}");
@@ -6207,6 +6285,7 @@ mod planner_scope_tests {
                 &PlannerToolCall::FindField {
                     field: "passport_number' OR name = 'arrived_at".to_string(),
                 },
+                PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
             .expect("metadata tool result");
 
@@ -6233,6 +6312,7 @@ mod planner_scope_tests {
                     purpose: "attempt a mutation".to_string(),
                     phase: QueryPhase::Explore,
                 },
+                PLANNER_TOOL_OBSERVATION_BYTES_MAX,
             )
             .expect_err("the ASK executor must enforce read-only queries itself");
 
@@ -6255,7 +6335,7 @@ mod planner_scope_tests {
         );
         result.push(oversized);
 
-        let observation = planner_tool_observation(&result);
+        let observation = planner_tool_observation(&result, PLANNER_TOOL_OBSERVATION_BYTES_MAX);
         assert!(observation.len() <= PLANNER_TOOL_OBSERVATION_BYTES_MAX);
         let parsed: crate::json::Value =
             crate::json::from_str(&observation).expect("bounded observation must be valid JSON");
@@ -6273,6 +6353,32 @@ mod planner_scope_tests {
         assert_eq!(rows.len(), 1);
         assert!(observation.contains("visible"));
         assert!(!observation.contains(&"x".repeat(1024)));
+    }
+
+    #[test]
+    fn planner_tool_observation_fits_the_room_left_in_the_prompt() {
+        let mut result = UnifiedResult::with_columns(vec!["note".to_string()]);
+        for _ in 0..1000 {
+            let mut record = UnifiedRecord::new();
+            record.set("note", Value::text(r#"a "quoted" \ path"#.to_string()));
+            result.push(record);
+        }
+        let prompt_limit = 8192 * PROMPT_BYTES_PER_TOKEN;
+        let mut sent = 10_000;
+        for _ in 0..4 {
+            let limit = planner_observation_limit(8192, sent);
+            let observation = planner_tool_observation(&result, limit);
+            assert!(observation.contains(r#""truncated":true"#));
+            assert!(
+                observation.contains("quoted"),
+                "every look-up gets some room"
+            );
+            sent += crate::json::Value::String(observation)
+                .to_string_compact()
+                .len();
+            assert!(sent < prompt_limit, "{sent}");
+        }
+        assert_eq!(planner_observation_limit(8192, prompt_limit + 1), 0);
     }
 }
 
@@ -6808,6 +6914,28 @@ mod citation_wedge_tests {
     }
 
     #[test]
+    fn a_paid_reply_survives_a_higher_prompt_count_from_the_provider() {
+        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let settings = crate::runtime::ai::cost_guard::Settings {
+            daily_cost_cap_usd: Some(0.000_020),
+            ..Default::default()
+        };
+        let usage = crate::runtime::ai::cost_guard::Usage {
+            prompt_tokens: settings.max_prompt_tokens + 1,
+            estimated_cost_usd: 0.000_015,
+            ..Default::default()
+        };
+        let now = crate::runtime::ai::cost_guard::Now { epoch_secs: 1 };
+
+        rt.check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
+            .expect("the prompt limit applies before the call");
+        let err = rt
+            .check_and_record_ask_daily_cost_at("tenant:a", &usage, &settings, now)
+            .expect_err("the first call's cost was recorded");
+        assert!(err.to_string().contains("daily_cost_cap_usd"), "{err}");
+    }
+
+    #[test]
     fn primary_ask_side_effects_payload_records_cost_and_audit() {
         let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
         rt.execute_query("SET CONFIG ask.daily_cost_cap_usd = 0.000020")
@@ -7021,7 +7149,9 @@ mod citation_wedge_tests {
 
     #[test]
     fn ask_audit_retention_purge_deletes_rows_older_than_setting() {
-        let rt = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
+        let directory = tempfile::tempdir().expect("temporary database");
+        let options = crate::RedDBOptions::persistent(directory.path().join("data.rdb"));
+        let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("runtime");
         rt.execute_query("SET CONFIG ask.audit.retention_days = 1")
             .expect("set retention");
         rt.ensure_ask_audit_collection().expect("audit collection");
@@ -7065,6 +7195,11 @@ mod citation_wedge_tests {
             rt.insert_ask_audit_row(row).expect("insert audit row");
         }
 
+        // After a restart the entries are only on disk.
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        let rt = crate::runtime::RedDBRuntime::with_options(options).expect("runtime");
+
         rt.purge_ask_audit_retention(172_800_000_000_000)
             .expect("purge audit retention");
 
@@ -7073,7 +7208,13 @@ mod citation_wedge_tests {
             .store()
             .get_collection(ASK_AUDIT_COLLECTION)
             .expect("audit collection");
-        let rows = manager.query_all(|entity| entity.data.as_row().is_some());
+        let mut rows = Vec::new();
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                rows.push(entity.clone());
+                true
+            })
+            .expect("read the audit rows");
         assert_eq!(rows.len(), 1);
         let row = rows[0].data.as_row().expect("audit row");
         assert!(matches!(
@@ -7326,6 +7467,32 @@ mod search_scan_tests {
             .collect()
     }
 
+    fn text(
+        runtime: &RedDBRuntime,
+        query: &str,
+        collections: Option<&[&str]>,
+        limit: usize,
+    ) -> Vec<(String, u64)> {
+        runtime
+            .search_text(
+                query.into(),
+                owned(collections),
+                None,
+                None,
+                None,
+                Some(limit),
+                false,
+            )
+            .expect("text search")
+            .matches
+            .into_iter()
+            .map(|found| {
+                let id = found.entity.id;
+                (collection_of(runtime, id), id.raw())
+            })
+            .collect()
+    }
+
     fn collection_of(runtime: &RedDBRuntime, id: EntityId) -> String {
         let store = runtime.db().store();
         let mut collections = store.list_collections().into_iter();
@@ -7457,7 +7624,7 @@ mod search_scan_tests {
 
     #[test]
     fn b188_checkpoint_during_the_scan_does_not_lose_rows() {
-        for search in ["context", "multimodal"] {
+        for search in ["context", "multimodal", "text"] {
             let directory = tempfile::tempdir().expect("temporary database");
             let runtime = open_paged(&directory.path().join("search.rdb"));
             execute(&runtime, "CREATE TABLE people (name TEXT)");
@@ -7469,6 +7636,7 @@ mod search_scan_tests {
             let scope = Some(&["people"][..]);
             let found = match search {
                 "context" => context(&runtime, "needle", scope, 25),
+                "text" => text(&runtime, "needle", scope, 25),
                 _ => multimodal(&runtime, "needle", scope, None, 25),
             };
             assert!(BEFORE_MEMORY_SCAN.take().is_none(), "{search}: memory scan");
@@ -7542,6 +7710,92 @@ mod search_scan_tests {
         execute(&runtime, "ALTER TABLE people ENABLE ROW LEVEL SECURITY");
         check("full", None, &["links", "notes", "settings"]);
         check("full", Some(&["people"]), &[]);
+    }
+
+    /// `SEARCH TEXT` read rows in memory only, so it found nothing after a
+    /// checkpoint or a restart.
+    #[test]
+    fn b326_text_search_finds_rows_on_disk() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let path = directory.path().join("search.rdb");
+        // Text search does not look into documents.
+        const MODELS: [&str; 4] = ["faces", "links", "people", "settings"];
+        let check = |runtime: &RedDBRuntime, stage: &str| {
+            assert_eq!(
+                collections(text(runtime, "needle", None, 25)),
+                MODELS,
+                "{stage}"
+            );
+            for collection in MODELS {
+                assert_eq!(
+                    collections(text(runtime, "needle", Some(&[collection]), 25)),
+                    [collection],
+                    "{stage}"
+                );
+            }
+            assert!(text(runtime, "absentword", None, 25).is_empty(), "{stage}");
+        };
+        let runtime = open_paged(&path);
+        insert_every_model(&runtime);
+        execute(&runtime, "CREATE VECTOR faces DIM 2 METRIC cosine");
+        for content in ["needle", "hay"] {
+            execute(
+                &runtime,
+                &format!(
+                    "INSERT INTO faces VECTOR (embedding, content) VALUES ([1.0, 0.0], '{content}')"
+                ),
+            );
+        }
+        check(&runtime, "in memory");
+        runtime.checkpoint().expect("move rows to disk");
+        for collection in MODELS {
+            assert_eq!(rows_on_disk(&runtime, collection), 2, "{collection}");
+        }
+        check(&runtime, "on disk");
+        drop(runtime);
+        let runtime = open_paged(&path);
+        check(&runtime, "reopened");
+
+        // Changes in memory replace the rows on disk.
+        execute(&runtime, "INSERT INTO people (name) VALUES ('new needle')");
+        execute(
+            &runtime,
+            "UPDATE people SET name = 'pin' WHERE name = 'needle'",
+        );
+        execute(
+            &runtime,
+            "UPDATE people SET name = 'needle' WHERE name = 'hay'",
+        );
+        execute(&runtime, "DELETE FROM links WHERE label = 'needle'");
+        let changed = ["faces", "people", "people", "settings"];
+        for stage in ["disk and memory", "on disk again"] {
+            assert_eq!(
+                collections(text(&runtime, "needle", None, 25)),
+                changed,
+                "{stage}"
+            );
+            assert_eq!(collections(text(&runtime, "pin", None, 25)), ["people"]);
+            runtime.checkpoint().expect("move rows to disk");
+        }
+    }
+
+    #[test]
+    fn b326_text_search_limits_keep_the_best_matches() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = ranking_fixture(&directory.path().join("search.rdb"));
+        // Settings of the database itself can contain "one" too.
+        let scope: &[&str] = &["links", "people"];
+        let search = |limit| text(&runtime, "one two three", Some(scope), limit);
+        let full = search(200);
+        assert_eq!(full.len(), 120);
+        for on_disk in [0, 60] {
+            assert_eq!(rows_on_disk(&runtime, "people"), on_disk);
+            assert_eq!(search(200), full);
+            for limit in [1, 7, 25, 45] {
+                assert_eq!(search(limit), full[..limit], "limit {limit}, {on_disk}");
+            }
+            runtime.checkpoint().expect("move rows to disk");
+        }
     }
 
     #[test]

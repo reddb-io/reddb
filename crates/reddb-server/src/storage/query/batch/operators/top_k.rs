@@ -167,7 +167,7 @@ impl ChunkZoneMap {
                 let mut min_v = i64::MAX;
                 let mut max_v = i64::MIN;
                 let mut any = false;
-                for row in start..end {
+                for (row, &v) in data[..end].iter().enumerate().skip(start) {
                     let valid = validity
                         .as_ref()
                         .and_then(|v| v.get(row).copied())
@@ -176,7 +176,6 @@ impl ChunkZoneMap {
                         null_count += 1;
                         continue;
                     }
-                    let v = data[row];
                     if !any {
                         min_v = v;
                         max_v = v;
@@ -204,7 +203,7 @@ impl ChunkZoneMap {
                 let mut max_v = f64::NEG_INFINITY;
                 let mut has_nan = false;
                 let mut any = false;
-                for row in start..end {
+                for (row, &v) in data[..end].iter().enumerate().skip(start) {
                     let valid = validity
                         .as_ref()
                         .and_then(|v| v.get(row).copied())
@@ -213,7 +212,6 @@ impl ChunkZoneMap {
                         null_count += 1;
                         continue;
                     }
-                    let v = data[row];
                     if v.is_nan() {
                         has_nan = true;
                         any = true;
@@ -251,7 +249,7 @@ impl ChunkZoneMap {
                 let mut min_v = true;
                 let mut max_v = false;
                 let mut any = false;
-                for row in start..end {
+                for (row, &v) in data[..end].iter().enumerate().skip(start) {
                     let valid = validity
                         .as_ref()
                         .and_then(|v| v.get(row).copied())
@@ -260,7 +258,6 @@ impl ChunkZoneMap {
                         null_count += 1;
                         continue;
                     }
-                    let v = data[row];
                     if !any {
                         min_v = v;
                         max_v = v;
@@ -282,7 +279,7 @@ impl ChunkZoneMap {
             ColumnVector::Text { data, validity } => {
                 let mut min_s: Option<&str> = None;
                 let mut max_s: Option<&str> = None;
-                for row in start..end {
+                for (row, value) in data[..end].iter().enumerate().skip(start) {
                     let valid = validity
                         .as_ref()
                         .and_then(|v| v.get(row).copied())
@@ -291,7 +288,7 @@ impl ChunkZoneMap {
                         null_count += 1;
                         continue;
                     }
-                    let s = data[row].as_str();
+                    let s = value.as_str();
                     min_s = Some(match min_s {
                         Some(cur) if cur <= s => cur,
                         _ => s,
@@ -558,8 +555,8 @@ pub(crate) fn can_occlude_chunk(
             SortDirection::Desc => *max < *w,
         },
         (ZoneBound::Bool { min, max }, SortCell::Bool(w)) => match lead_key.direction {
-            SortDirection::Asc => *min > *w,
-            SortDirection::Desc => *max < *w,
+            SortDirection::Asc => *min && !*w,
+            SortDirection::Desc => !*max && *w,
         },
         (ZoneBound::Text { min, max }, SortCell::Text(w)) => match lead_key.direction {
             SortDirection::Asc => min.as_str() > w.as_str(),

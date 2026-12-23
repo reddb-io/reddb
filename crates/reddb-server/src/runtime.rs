@@ -1475,6 +1475,9 @@ struct RuntimeInner {
     /// Lock-free count of `rls_enabled_tables` so hot read/write paths skip
     /// `rls_enabled_tables.read()` completely when no table uses RLS (`M-14`).
     rls_enabled_count: std::sync::atomic::AtomicUsize,
+    /// Set when a policy with a subquery is loaded, and never cleared. While it
+    /// is unset, no path looks for subqueries in policies.
+    rls_subquery_policies: std::sync::atomic::AtomicBool,
     // A dropped or not-yet-restored application policy must not grant tenant-wide access.
     rls_requires_policy: parking_lot::RwLock<HashSet<String>>,
     /// Dynamic PII column masking registry (`MASKED WITH`), keyed by canonical table name.
@@ -1582,6 +1585,7 @@ struct RuntimeInner {
     /// (`LogicalChangeApplier`) reaches into the store directly and
     /// bypasses the gate by construction.
     write_gate: Arc<crate::runtime::write_gate::WriteGate>,
+    commit_settings: crate::replication::commit_policy::CommitSettings,
     /// Process lifecycle state machine (PLAN.md Phase 1 — Lifecycle
     /// Contract). Drives `/health/live`, `/health/ready`,
     /// `/health/startup`, and `POST /admin/shutdown` so any
@@ -1771,6 +1775,10 @@ pub struct RedDBRuntime {
 pub(crate) struct WeakRuntime(std::sync::Weak<RuntimeInner>);
 
 impl WeakRuntime {
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+
     pub(crate) fn upgrade(&self) -> Option<RedDBRuntime> {
         self.0.upgrade().map(|inner| RedDBRuntime {
             background_tasks: None,
@@ -2100,6 +2108,7 @@ pub(crate) fn causal_select_text(mut query: &str) -> RedDBResult<Option<&str>> {
     Ok(read.then_some(query))
 }
 
+pub(crate) mod access_rules;
 pub(crate) mod agent_tools;
 pub mod ai;
 mod allocator_pressure;
@@ -2111,7 +2120,9 @@ pub mod audit_log;
 pub mod audit_query;
 pub mod authorized_search;
 pub(crate) mod authz;
+pub(crate) use authz::denied_columns::DENIED_COLUMN;
 mod background_tasks;
+mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
 mod collection_contract;
@@ -2130,6 +2141,8 @@ mod delete_publication;
 mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
+mod dump;
+pub(crate) mod engine_config_keys;
 pub mod evidence_export;
 pub(crate) mod execution_context;
 pub(crate) mod execution_watchdog;
@@ -2197,7 +2210,7 @@ mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
 mod transactional_replication;
-pub(crate) use impl_queue::RedwireWaitOutcome;
+pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
 mod evaluator_differential;
@@ -2207,6 +2220,7 @@ mod function_execution;
 mod function_validation;
 pub(crate) use function_validation::validate_statement as validate_statement_effect;
 mod foreign_key;
+mod function_access;
 mod graph_contract;
 mod hybrid_search;
 mod impl_index_integrity;
@@ -2224,6 +2238,12 @@ pub(crate) use table_projection::{key as table_projection_key, verify_table_proj
 mod impl_tree;
 mod impl_vcs;
 mod index_store;
+#[cfg(test)]
+mod insert_admission_tests;
+#[cfg(test)]
+mod repair_secrets_tests;
+#[cfg(test)]
+mod secret_storage_tests;
 pub(crate) use index_store::value_to_bytes_cow;
 mod paged_btree_index;
 mod paged_count;
@@ -2235,16 +2255,23 @@ mod startup_io_budget;
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
 #[cfg(test)]
 mod cold_keyed_models;
+mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
 mod index_intersection_memory;
+#[cfg(test)]
+mod index_limit_tests;
+#[cfg(test)]
+mod index_order_tests;
 pub mod integrity_tombstone;
 mod join_filter;
+mod join_own_columns;
 mod keyed_spine;
 mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
 pub(crate) mod kv_write;
+pub(crate) mod lease_files;
 pub mod lease_lifecycle;
 pub mod lease_loop;
 pub mod lease_timer_wheel;
@@ -2253,6 +2280,7 @@ pub mod lifecycle;
 pub mod lock_manager;
 pub mod locking;
 pub(crate) mod masking;
+mod masking_writes;
 pub(crate) mod materialization_limit;
 /// Samples every governed pool's live usage into the shared accounting
 /// (ADR 0073 §2).
@@ -2267,7 +2295,10 @@ mod mutation_index_topology_tests;
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
 pub(crate) mod mvcc_maintenance;
+#[cfg(test)]
+mod nested_document_field_tests;
 pub(crate) mod node_load_telemetry;
+mod null_comparison;
 pub(crate) mod occupancy_sampler;
 pub(crate) mod owned_query_result;
 #[cfg(test)]
@@ -2276,6 +2307,8 @@ mod page_integrity_faults;
 mod recovery_io_faults;
 pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
+#[cfg(test)]
+mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
@@ -2286,6 +2319,7 @@ pub(crate) mod query_latency_telemetry;
 pub mod query_request;
 pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
+mod queue_policies;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
@@ -2294,6 +2328,8 @@ pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
+pub mod repair_secrets;
+pub(crate) mod request_connection;
 pub(crate) use red_schema::render_filter_for_catalog;
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;
@@ -2316,6 +2352,7 @@ pub mod snapshot_reuse;
 mod statement_frame;
 pub(crate) use statement_frame::sql_transaction_timestamp_ms;
 mod table_row_mvcc_resolver;
+mod text_comparison;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
 mod unique_index_admission;
@@ -2323,6 +2360,7 @@ mod vcs_command;
 mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
+mod where_subquery;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;

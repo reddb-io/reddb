@@ -10,7 +10,7 @@ RedDB stores geographic coordinates as **microdegrees** (degrees x 1,000,000) in
 
 | Type | Storage | Size | Example |
 |:-----|:--------|:-----|:--------|
-| `GeoPoint` | `(lat_micro, lon_micro)` | 8 bytes | `POINT(-23.550520, -46.633308)` → `(-23550520, -46633308)` |
+| `GeoPoint` | `(lat_micro, lon_micro)` | 8 bytes | `'-23.550520,-46.633308'` → `(-23550520, -46633308)` |
 | `Latitude` | `lat_micro` | 4 bytes | `-23550520` |
 | `Longitude` | `lon_micro` | 4 bytes | `-46633308` |
 
@@ -46,16 +46,16 @@ Geodesic distance using the Vincenty inverse formula on the WGS-84 ellipsoid. It
 
 ### GEO_DISTANCE
 
-Returns the great-circle distance in kilometers between a column and a point.
+Returns the great-circle distance in kilometers between a column and a point. Write the point as latitude, then longitude.
 
 ```sql
 -- Distance from each store to a reference point
-SELECT name, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist_km
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist_km
 FROM stores
 ORDER BY dist_km
 
 -- Find the 10 nearest stores
-SELECT name, GEO_DISTANCE(location, POINT(-23.55, -46.63)) AS dist
+SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist
 FROM stores
 ORDER BY dist
 LIMIT 10
@@ -66,7 +66,7 @@ LIMIT 10
 Same as GEO_DISTANCE but uses the Vincenty formula for sub-millimeter accuracy.
 
 ```sql
-SELECT name, GEO_DISTANCE_VINCENTY(location, POINT(40.71, -74.00)) AS dist
+SELECT name, GEO_DISTANCE_VINCENTY(location, 40.71, -74.00) AS dist
 FROM airports
 ORDER BY dist
 ```
@@ -76,7 +76,7 @@ ORDER BY dist
 Returns the initial bearing (forward azimuth) in degrees [0, 360) from a column to a point. North = 0, East = 90, South = 180, West = 270.
 
 ```sql
-SELECT name, GEO_BEARING(location, POINT(-23.55, -46.63)) AS direction
+SELECT name, GEO_BEARING(location, -23.55, -46.63) AS heading
 FROM landmarks
 ```
 
@@ -89,16 +89,11 @@ SELECT GEO_MIDPOINT(origin, destination) AS midpoint
 FROM flights
 ```
 
-### POINT literal
+### Writing a point
 
-The `POINT(lat, lon)` literal creates a geographic reference point in SQL expressions.
-
-```sql
--- Latitude first, longitude second (geographic convention)
-POINT(-23.550520, -46.633308)  -- São Paulo
-POINT(48.8566, 2.3522)         -- Paris
-POINT(51.5074, -0.1278)        -- London
-```
+In these functions, write a fixed point as two numbers: latitude first, longitude second. The
+column can be a `GEOPOINT` or an object with `lat` and `lon` in a document. A point as text, such as
+`'48.8566,2.3522'`, only works in an `INSERT`; in a function it gives `NULL`.
 
 ---
 

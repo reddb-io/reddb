@@ -101,13 +101,11 @@ impl KvAtomicOps<'_> {
         let stored = self.runtime.store_vault_write(&mut write);
         let actions = crate::storage::UnifiedStore::take_deferred_store_wal_capture();
         let result = stored.and_then(|()| {
+            let record =
+                self.runtime
+                    .vault_value_record(collection, &write.entity, &write.metadata);
             self.runtime
-                .inner
-                .db
-                .snapshot()
-                .store()
-                .append_deferred_store_wal_actions(actions)
-                .map_err(|error| RedDBError::Internal(error.to_string()))
+                .persist_logical_outbox(record.into_iter().collect(), 0, actions)
         });
         if let Err(error) = result {
             manager.rollback(writer_xid);
@@ -124,6 +122,9 @@ impl KvAtomicOps<'_> {
             .write()
             .remove(&write.entity.id);
         self.runtime.invalidate_result_cache_for_table(collection);
+        self.runtime
+            .recover_transactional_replication()
+            .map_err(|error| self.runtime.stored_but_not_replicated(error))?;
         Ok(write
             .entry()
             .expect("stored vault writes contain keyed rows"))
@@ -250,6 +251,11 @@ impl RedDBRuntime {
                     .expect("pending vault write set remains until commit")[index]
                     .applied = true;
                 self.store_vault_write(&mut write)?;
+                let record =
+                    self.vault_value_record(&write.collection, &write.entity, &write.metadata);
+                if let Some(record) = record {
+                    self.stage_commit_record(connection_id, context.xid, record)?;
+                }
             }
             Ok(())
         })();

@@ -268,6 +268,8 @@ fn operational_store_from_embedded_artifact(
     }
     let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(path)?;
     let (artifact, snapshot) = EmbeddedRdbArtifact::try_open_with_snapshot(path)?;
+    // The conversion replaces this file, so it must hold every commit.
+    EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
     let source = match snapshot {
         Some(snapshot) => UnifiedStore::load_from_bytes_with_config(&snapshot, config.clone())?,
         None => UnifiedStore::with_config(config.clone()),
@@ -825,6 +827,7 @@ impl RedDB {
                 let validation_started = std::time::Instant::now();
                 match crate::storage::EmbeddedRdbArtifact::try_open_with_snapshot(&path_buf) {
                     Ok((artifact, snapshot)) => {
+                        crate::storage::EmbeddedRdbArtifact::check_recovered_wal(&artifact)?;
                         tracing::debug!(
                             target: "reddb::storage::startup",
                             path = %path_buf.display(),
@@ -1022,6 +1025,20 @@ impl RedDB {
         replica_bootstrap: Option<(u64, String)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         if options.read_only {
+            // A tool may read such a store. A server would answer without the
+            // settings, so without tenancy.
+            if options
+                .metadata
+                .contains_key(crate::api::SERVER_METADATA_KEY)
+                && (store.old_config_to_move() || !store.access_rules_to_move()?.is_empty())
+            {
+                return Err(
+                    "this database still has its settings, tenancy included, where a version \
+                     before v1.48.5 left them, and a read-only server can't move them: start it \
+                     once without the read-only option"
+                        .into(),
+                );
+            }
             store.require_normalized_red_config_keys()?;
         } else {
             let normalized_config_keys = store.normalize_red_config_keys()?;
@@ -1029,6 +1046,16 @@ impl RedDB {
                 tracing::warn!(
                     migrated = normalized_config_keys,
                     "normalized legacy red.config keys before database initialization"
+                );
+            }
+            let unread = store.unread_old_settings()?;
+            if !unread.is_empty() {
+                eprintln!(
+                    "warning: this version does not use {} settings from a version before \
+                     v1.48.5. If a tenant_tables or rls name is among them, another value counts \
+                     for that table, so check that it is the right one: {}",
+                    unread.len(),
+                    unread.join(", ")
                 );
             }
         }
@@ -1361,6 +1388,8 @@ impl RedDB {
         Ok(())
     }
 
+    /// WAL records that no checkpoint has covered yet. The commits of one append
+    /// share a record, so this can be lower than the number of commits.
     pub fn embedded_pending_wal_records(&self) -> Option<u64> {
         if self.paged_mode || !embedded_single_file_selected(&self.options) {
             return None;
@@ -1953,7 +1982,25 @@ impl RedDB {
     }
 
     /// Full logical catalog snapshot including inferred collection models and indices.
+    ///
+    /// After a restart, queues show the default settings here until their settings
+    /// are in memory. `stored_catalog_model_snapshot` reads them.
     pub fn catalog_model_snapshot(&self) -> CatalogModelSnapshot {
+        self.model_snapshot(crate::catalog::resident_queue_policies(&self.store))
+    }
+
+    /// The same, with the settings of every queue. It reads all deliveries that
+    /// are not finished, so it is for views, not for each statement.
+    pub(crate) fn stored_catalog_model_snapshot(
+        &self,
+    ) -> Result<CatalogModelSnapshot, crate::storage::StoreError> {
+        Ok(self.model_snapshot(crate::catalog::stored_queue_policies(&self.store)?))
+    }
+
+    fn model_snapshot(
+        &self,
+        queue_policies: HashMap<String, crate::catalog::QueuePolicySnapshot>,
+    ) -> CatalogModelSnapshot {
         let catalog = self.runtime_index_catalog();
         let contracts = self.collection_contracts();
         let declarations = self
@@ -1967,12 +2014,13 @@ impl RedDB {
                 operational_graph_projections: metadata.graph_projections,
                 operational_analytics_jobs: metadata.analytics_jobs,
             });
-        snapshot_store_with_declarations(
+        crate::catalog::snapshot_store_with_queue_policies(
             "reddb",
             self.store.as_ref(),
             Some(&catalog),
             declarations.as_ref(),
             Some(contracts.as_slice()),
+            queue_policies,
         )
     }
 
@@ -2606,10 +2654,9 @@ mod b73_embedded_atomicity_tests {
             let after_frames = EmbeddedRdbArtifact::read_wal_payloads(&after_artifact)
                 .expect("read async wal")
                 .len();
-            assert_eq!(
-                after_frames, 2,
-                "two async multi-statement txns must emit exactly 2 V3 frames"
-            );
+            // One flush is one frame. The async window may expire in between and
+            // flush the first transaction on its own.
+            assert!((1..=2).contains(&after_frames), "{after_frames} V3 frames");
             let after = std::fs::read(&path).expect("read after async");
             drop(rt);
 
@@ -2914,8 +2961,11 @@ mod b73_embedded_atomicity_tests {
         };
         assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_1));
         assert!(!reddb_file::is_store_wal_tx_batch_envelope(&legacy_2));
-        EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy_1, legacy_2])
-            .expect("append legacy v3 frames");
+        // One append each: payloads of the same append would share a frame.
+        for legacy in [legacy_1, legacy_2] {
+            EmbeddedRdbArtifact::append_wal_payloads(&path, &[legacy])
+                .expect("append legacy v3 frame");
+        }
 
         // Reopen, verify legacy frames replayed, then commit a new RDBETXB1 batch txn.
         {

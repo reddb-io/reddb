@@ -104,17 +104,14 @@ metadata and WAL targeting either side of these pairs are refused. Consumed
 identities are retained, and the JSON report exposes
 `reconciled_system_collections` and `imported_system_records`.
 
-The retired `red_config` spelling of `red.config` is no longer migrated by
-boot, WAL replay or these commands, and the former
-`--retain-canonical-system-config` option was removed. A store last opened by
-RedDB 1.48.5 or later already uses `red.config`. A store never opened by a
-migrating release, a store where both spellings hold rows, and a restore of an
-older backup, snapshot or WAL archive must first be opened and checkpointed by
-RedDB 1.51.5, the last release that migrates it (using that release's
-`--retain-canonical-system-config` recovery when both spellings hold rows).
-A newer engine that still finds a physical `red_config` collection boots, leaves
-it untouched, logs an error naming it and reports
-`reddb_storage_retired_collection_present{collection="red_config"} 1`.
+Old databases keep their settings in `red_config`, the former name of `red.config`. A
+database last opened by RedDB 1.48.5 or later already uses `red.config`. **From v1.62.24,
+the first start of the server moves the settings itself.** Start the server normally, not
+with `--read-only`, and read its start messages. The commands on this page don't move the
+settings, and the former `--retain-canonical-system-config` option was removed.
+
+Before any command of the new version opens an old database,
+[copy the whole data folder](backup.md). The old version can't open it afterwards.
 
 The source read lock excludes normal writers; the original file and sidecars
 remain unchanged. The operation strictly reads the WAL and validates any
@@ -153,8 +150,8 @@ their authority are preserved. Runtime checkpoints serialize probabilistic
 snapshots before discarding these records. A turbo index rebuild also scans the
 durable vector entities because an existing snapshot may be older than the WAL.
 
-`VACUUM FULL` currently vacuums MVCC history and checkpoints. It does not rewrite
-or shrink a native paged file. Use the explicit offline operation to reclaim
+`VACUUM FULL` can make a native paged file smaller, but it doesn't always, and it can
+leave unused space in the file. Use the explicit offline operation to reclaim
 historical physical allocation:
 
 ```sh
