@@ -1678,17 +1678,27 @@ mod tests {
         let allowed = b108_http(&server, Some(&reader), "GET", &status_path, "");
         assert_eq!(allowed.0, 200);
         assert!(allowed.1.contains("87654"), "{allowed:?}");
-        assert_eq!(
-            b108_http(
-                &server,
-                Some(&writer),
-                "POST",
-                "/ec/b108_secret_rows/balance/add",
-                &format!(r#"{{"id":{id},"value":1}}"#),
-            )
-            .0,
-            200
-        );
+        // Counters change rows of the embedded API. They refuse the row created
+        // over HTTP, because its amounts would be lost (B-359).
+        let counter_row = |runtime: &RedDBRuntime, collection: &str| {
+            let fields = vec![("balance", reddb_types::Value::Integer(1))];
+            let row = runtime.db().row(collection, fields).save();
+            row.expect("counter row").raw()
+        };
+        let counter_id = counter_row(&runtime, "b108_secret_rows");
+        for (id, status) in [(counter_id, 200), (id, 400)] {
+            assert_eq!(
+                b108_http(
+                    &server,
+                    Some(&writer),
+                    "POST",
+                    "/ec/b108_secret_rows/balance/add",
+                    &format!(r#"{{"id":{id},"value":1}}"#),
+                )
+                .0,
+                status
+            );
+        }
 
         auth.put_policy(
             Policy::from_json_str(
@@ -1720,13 +1730,15 @@ mod tests {
             403
         );
         for action in ["add", "sub", "set", "consolidate"] {
-            let path = format!("/ec/b108_secret_rows/balance/{action}");
-            let body = format!(r#"{{"id":{id},"value":999}}"#);
-            assert_eq!(
-                b108_http(&server, Some(&writer), "POST", &path, &body).0,
-                403,
-                "{action} must honor IAM deny"
-            );
+            for id in [counter_id, id] {
+                let path = format!("/ec/b108_secret_rows/balance/{action}");
+                let body = format!(r#"{{"id":{id},"value":999}}"#);
+                assert_eq!(
+                    b108_http(&server, Some(&writer), "POST", &path, &body).0,
+                    403,
+                    "{action} must honor IAM deny"
+                );
+            }
         }
 
         let open_runtime = RedDBRuntime::in_memory().expect("auth-disabled runtime");
@@ -1762,17 +1774,20 @@ mod tests {
         );
         assert_eq!(open_status.0, 200);
         assert!(open_status.1.contains("11"), "{open_status:?}");
-        assert_eq!(
-            b108_http(
-                &open_server,
-                None,
-                "POST",
-                "/ec/b108_open_rows/balance/set",
-                &format!(r#"{{"id":{open_id},"value":13}}"#),
-            )
-            .0,
-            200
-        );
+        let open_counter_id = counter_row(&open_runtime, "b108_open_rows");
+        for (id, status) in [(open_counter_id, 200), (open_id, 400)] {
+            assert_eq!(
+                b108_http(
+                    &open_server,
+                    None,
+                    "POST",
+                    "/ec/b108_open_rows/balance/set",
+                    &format!(r#"{{"id":{id},"value":13}}"#),
+                )
+                .0,
+                status
+            );
+        }
         assert_eq!(
             b108_http(
                 &open_server,
