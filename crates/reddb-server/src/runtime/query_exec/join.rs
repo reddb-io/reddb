@@ -40,6 +40,8 @@ use having::JoinHaving;
 mod paged_documents;
 #[path = "join_sorted_rows.rs"]
 mod sorted_rows;
+#[path = "join_through_index.rs"]
+mod through_index;
 use sorted_rows::SortedRows;
 
 pub(crate) fn execute_runtime_join_query(
@@ -1272,7 +1274,8 @@ pub(crate) fn execute_runtime_canonical_join_base(
 
     let phase_start = tracing::enabled!(target: "reddb::runtime::join", tracing::Level::TRACE)
         .then(std::time::Instant::now);
-    let pruned_inputs = if crate::runtime::masking::any_active_masking() {
+    let masked = crate::runtime::masking::any_active_masking();
+    let pruned_inputs = if masked {
         None
     } else {
         match join_strategy {
@@ -1286,9 +1289,21 @@ pub(crate) fn execute_runtime_canonical_join_base(
             _ => None,
         }
     };
-    let (inputs, _document_memory) = match pruned_inputs {
-        Some(inputs) => inputs,
-        None => (
+    let indexed_inputs = if masked || pruned_inputs.is_some() {
+        None
+    } else {
+        through_index::try_inputs(
+            runtime,
+            node,
+            query,
+            &join_type,
+            [&left_join_field, &right_join_field],
+        )?
+    };
+    let (inputs, _document_memory) = match (pruned_inputs, indexed_inputs) {
+        (Some(inputs), _) => inputs,
+        (None, Some(inputs)) => (inputs, None),
+        (None, None) => (
             (
                 execute_runtime_canonical_expr_node(
                     runtime,
