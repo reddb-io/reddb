@@ -122,6 +122,13 @@ impl ReplicaHealthWriter {
     }
 }
 
+/// Status of a replica that can't continue from its own position.
+#[cfg(not(target_family = "wasm"))]
+const COPYING_AGAIN: &str = concat!(
+    "the primary no longer has all changes that this replica needs, ",
+    "so it copies everything again and shows old data until then"
+);
+
 fn replica_health_updated_at_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4172,6 +4179,16 @@ impl RedDBRuntime {
                             {
                                 Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
                             } else {
+                                // Copying takes a while, and until then reads see old data.
+                                persist_health_with_catchup(
+                                    "rebootstrap_required",
+                                    &format!(
+                                        "{COPYING_AGAIN} (replication slot invalidated: {reason})"
+                                    ),
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                    Some(catchup_mode),
+                                );
                                 match self
                                     .stage_primary_replica_rebootstrap_from_snapshot(
                                         &mut client,
@@ -4350,6 +4367,12 @@ impl RedDBRuntime {
                             {
                                 Some(self.config_u64("replication.rebootstrap_checkpoint_lsn", 0))
                             } else {
+                                persist_health(
+                                    "rebootstrap_required",
+                                    COPYING_AGAIN,
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                );
                                 match self
                                     .stage_primary_replica_rebootstrap_from_snapshot(
                                         &mut client,
