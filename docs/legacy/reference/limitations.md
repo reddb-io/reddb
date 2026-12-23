@@ -803,6 +803,17 @@ when `id` has a `BTREE` or `UNIQUE` index.
   documents in the wrong order, and a `DELETE` with `ORDER BY` and `LIMIT` in its subquery
   then removes the wrong ones. `ORDER BY docs.body.deep.n` is right.
 
+  **In a `JOIN`, this form isn't enough for `GROUP BY` and for functions.** `GROUP BY
+  docs.body.address.city` returns one group with `NULL`, `SUM` and `AVG` return `NULL`, and
+  `COUNT` returns 0. Take the fields out of the object before the `JOIN`:
+
+  ```sql
+  SELECT d.city AS city, COUNT(*) AS c, SUM(d.n) AS total
+  FROM (SELECT no, docs.body.address.city AS city, docs.body.address.n AS n FROM docs) d
+  JOIN sales s ON s.doc_no = d.no
+  GROUP BY d.city
+  ```
+
   **With three or more tables in the `JOIN`, this form alone isn't enough.** See the next
   entry.
 - **In a `JOIN` of three or more tables, a field inside an object is empty unless its table
