@@ -757,6 +757,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     WHERE docs.body.deep.org NOT IN ('globex', 'umbra'))
   ```
 
+  `JSON` columns in tables have the same problem in a `JOIN`. Write only the table name or
+  alias there, without `body.`: `orders.info.city`.
+
   Use the same form in `ORDER BY`, with and without a `JOIN`. `ORDER BY deep.n` can sort
   documents in the wrong order, and a `DELETE` with `ORDER BY` and `LIMIT` in its subquery
   then removes the wrong ones. `ORDER BY docs.body.deep.n` is right.
