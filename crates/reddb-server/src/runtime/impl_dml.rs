@@ -7353,15 +7353,13 @@ mod tests {
             "INSERT INTO emb VECTOR (embedding, content) VALUES ([0, 1], 'north')",
             "CHECKPOINT 'north'",
             "MERGE 'work'",
+            // Every search is exact while a collection is versioned.
+            "ALTER TABLE emb SET VERSIONED = false",
         ] {
             rt.execute_query(sql)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        // This connection did a `CHECKOUT`, so its searches are exact.
-        crate::runtime::mvcc::set_current_connection_id(662);
-        let nearest = nearest_to_west(&rt);
-        crate::runtime::mvcc::clear_current_connection_id();
-        assert_eq!(nearest, "west");
+        assert_eq!(nearest_to_west(&rt), "west");
     }
 
     #[test]
