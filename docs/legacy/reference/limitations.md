@@ -909,9 +909,11 @@ when `id` has a `BTREE` or `UNIQUE` index.
   everywhere. From v1.62.24, the server refuses this statement with an error. In
   every version, run the subquery first and write its values in the statement:
   `CASE WHEN id IN (1, 3) THEN 'x' ELSE 'y' END`.
-- **A `JOIN` with a `WITH` query reads its columns as `NULL`** (measured in v1.62.6 to
-  v1.62.23), without an error. **An `INSERT` can write too many rows.** This one
-  should copy the users without an order, but it copies every user:
+- **In a `JOIN`, the columns of a `WITH` name have no value** (not new: measured in v1.52.0
+  to v1.62.23; a fix is planned). There is no error. With `LEFT JOIN v`, the conditions
+  `v.user_id IS NULL` and `v.total NOT IN (...)` match every row. A `JOIN` without `LEFT`
+  can find no rows at all. Without a `JOIN`, `WITH` is right. **An `INSERT` can store wrong
+  rows.** This one should copy the users without an order, but it copies every user:
 
   ```sql
   WITH v AS (SELECT user_id FROM orders)
@@ -920,9 +922,17 @@ when `id` has a `BTREE` or `UNIQUE` index.
   WHERE v.user_id IS NULL
   ```
 
-  A `JOIN` without `LEFT` finds too few rows, and an `UPDATE` that chooses its rows
-  this way changes too few. Until the fix, join the table itself
-  (`LEFT JOIN orders v ON ...`) or use
+  An `UPDATE` that chooses its rows this way changes too few. Until the fix, write the query
+  in `FROM`, on the left side of the `JOIN`. Instead of a `LEFT JOIN`, use a `RIGHT JOIN`:
+
+  ```sql
+  INSERT INTO inactive (id)
+  SELECT u.id FROM (SELECT user_id FROM orders) v RIGHT JOIN users u ON v.user_id = u.id
+  WHERE v.user_id IS NULL
+  ```
+
+  Name the columns in the outer `SELECT` instead of using `*`. If the query only picks
+  columns, you can also join the table itself (`LEFT JOIN orders v ON ...`), or use
   `WHERE id NOT IN (SELECT user_id FROM orders)`.
 - **`SUM` of an expression in a `JOIN`, and `AVG`, can lose digits of integers above
   9,007,199,254,740,992** (measured in v1.62.23, not fixed in v1.62.24). With a
