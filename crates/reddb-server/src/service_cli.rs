@@ -2051,6 +2051,10 @@ fn build_runtime_with_bootstrap(
     if let Some(problem) = db_options.metadata.get(REMOTE_BACKEND_PROBLEM_META) {
         tracing::warn!(target: "reddb::backup", "{problem}; no backup will be uploaded");
     }
+    if let Some(warning) = db_options.misplaced_backups() {
+        tracing::warn!(target: "reddb::backup", "{warning}");
+    }
+    runtime.log_backup_schedule();
     if let Some(limit) = runtime.db().store().config().resident_memory_bytes_max {
         tracing::info!(
             target: "reddb::storage::residency",

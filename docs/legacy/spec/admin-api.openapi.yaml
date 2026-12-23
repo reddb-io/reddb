@@ -96,6 +96,8 @@ components:
         ok: { type: boolean }
         snapshot_id: { type: integer, format: int64 }
         uploaded: { type: boolean }
+        uploaded_to: { type: string, description: 'Full path of the snapshot in a file store, or the name of the store and the object key.' }
+        warning: { type: string, description: 'Set when older backups of this database are in another folder.' }
         duration_ms: { type: integer, format: int64 }
 
     RestoreReport:

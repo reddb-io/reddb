@@ -39,6 +39,15 @@ impl RedDBRuntime {
 
     /// Trigger an immediate backup.
     pub fn trigger_backup(&self) -> RedDBResult<crate::replication::scheduler::BackupResult> {
+        self.run_backup(false)
+    }
+
+    /// `scheduled` marks the backup, so that it can be removed later when there
+    /// are more of them than wanted.
+    pub(super) fn run_backup(
+        &self,
+        scheduled: bool,
+    ) -> RedDBResult<crate::replication::scheduler::BackupResult> {
         let result = (|| {
             self.check_write(crate::runtime::write_gate::WriteKind::Backup)?;
             // Defense in depth — check_write above already rejects when
@@ -46,33 +55,10 @@ impl RedDBRuntime {
             // explicitly so dashboards distinguish "lease lost" from a
             // generic read-only refusal.
             self.assert_remote_write_allowed("admin/backup")?;
-            let db = self.inner.db.snapshot();
-            if let Some(problem) = db
-                .options()
-                .metadata
-                .get(crate::api::REMOTE_BACKEND_PROBLEM_META)
-            {
+            if let Some(problem) = self.online_backup_problem() {
                 return Err(RedDBError::InvalidOperation(format!(
                     "no backup was made: {problem}"
                 )));
-            }
-            if db.remote_backend.is_some() && db.path().is_none() {
-                return Err(RedDBError::InvalidOperation(
-                    "no backup was made: an in-memory database has no file to upload".into(),
-                ));
-            }
-            // This transport archives only the main file. Paged stores need
-            // metadata sidecars even when opened with embedded options, and
-            // operational stores also own manifest/collection/index files in
-            // .ops. Reporting success here would publish an unrestorable snapshot.
-            // A checkpoint-consistent physical bundle is required before this
-            // online path can support operational-directory packaging.
-            if self.inner.db.snapshot().remote_backend.is_some()
-                && (!self.inner.embedded_single_file || self.inner.db.snapshot().is_paged())
-            {
-                return Err(RedDBError::InvalidOperation(
-                    "online backup of paged or operational-directory stores requires a checkpoint-consistent physical bundle; use a fenced offline backup of the complete store layout".into(),
-                ));
             }
             let started = std::time::Instant::now();
             // Bind the descriptor, immutable bytes, and WAL frontier to one
@@ -100,7 +86,7 @@ impl RedDBRuntime {
                     .unwrap_or_else(|| self.inner.cdc.current_lsn());
                 (snapshot, payload, current_lsn)
             };
-            let mut uploaded = false;
+            let mut uploaded_to = None;
 
             if let (Some(backend), Some(path)) = (
                 &self.inner.db.snapshot().remote_backend,
@@ -131,6 +117,10 @@ impl RedDBRuntime {
                     &snapshot_prefix,
                 )
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                let snapshot_place = backend.local_path(&snapshot_key).map_or_else(
+                    || format!("{}: {snapshot_key}", backend.name()),
+                    |path| path.display().to_string(),
+                );
                 let last_archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
                 // Hash the local snapshot bytes so the manifest can carry
                 // the digest for restore-side verification (PLAN.md
@@ -158,8 +148,29 @@ impl RedDBRuntime {
                     format_version: crate::api::REDDB_FORMAT_VERSION,
                     snapshot_sha256,
                 };
-                crate::storage::wal::publish_snapshot_manifest(backend.as_ref(), &manifest)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                // A backup made by hand can have the same file, if nothing
+                // changed since. It must not become one that is removed.
+                let may_be_removed = scheduled && {
+                    use crate::storage::wal::{
+                        load_scheduled_snapshot_manifest, load_snapshot_manifest,
+                    };
+                    let backend = backend.as_ref();
+                    matches!(load_snapshot_manifest(backend, &snapshot_key), Ok(None))
+                        || matches!(
+                            load_scheduled_snapshot_manifest(backend, &snapshot_key),
+                            Ok(Some(_))
+                        )
+                };
+                if may_be_removed {
+                    crate::storage::wal::publish_scheduled_snapshot_manifest(
+                        backend.as_ref(),
+                        &manifest,
+                    )
+                } else {
+                    crate::storage::wal::publish_snapshot_manifest(backend.as_ref(), &manifest)
+                        .map(|_| ())
+                }
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
                 // PLAN.md Phase 11.3 — read the head of the WAL hash chain
                 // so the new segment can link back. `None` means we're
@@ -360,12 +371,13 @@ impl RedDBRuntime {
                     }
                 }
 
-                uploaded = true;
+                uploaded_to = Some(snapshot_place);
             }
 
             Ok(crate::replication::scheduler::BackupResult {
                 snapshot_id: snapshot.snapshot_id,
-                uploaded,
+                uploaded: uploaded_to.is_some(),
+                uploaded_to,
                 duration_ms: started.elapsed().as_millis() as u64,
                 timestamp: snapshot.created_at_unix_ms as u64,
             })
