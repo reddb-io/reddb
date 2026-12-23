@@ -5250,12 +5250,10 @@ impl RedDBRuntime {
                 subtree_summary: parking_lot::Mutex::new(None),
             }),
         );
-        if index.columns.len() >= 2 {
-            prepared
-                .sorted
-                .drop_composite(&index.collection, &index.columns);
-        }
         prepared.has_paged_btrees.store(true, Ordering::Release);
+        // CREATE INDEX built sorted keys in memory. Its caller keeps writers
+        // out until this index has taken over from them.
+        prepared.drop_unused_sorted(&prepared.registry.read(), &index.collection, &index.columns);
         Ok(())
     }
 }
