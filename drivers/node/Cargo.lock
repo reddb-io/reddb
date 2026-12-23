@@ -2378,6 +2378,7 @@ dependencies = [
  "libc",
  "lru",
  "lz4_flex",
+ "memchr",
  "parking_lot",
  "prost",
  "rayon",
