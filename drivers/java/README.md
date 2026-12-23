@@ -5,11 +5,27 @@ Java / JVM driver for [RedDB](../../). Speaks RedWire (`red://`,
 
 ## Install
 
+This package is not published yet. Use the source: clone the repository next to your project,
+
+```bash
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+```
+
+include the driver in `settings.gradle.kts`:
+
+```kotlin
+includeBuild("../reddb/drivers/java")
+```
+
+and add it in `build.gradle.kts`:
+
 ```kotlin
 dependencies {
-    implementation("dev.reddb:reddb-jvm:0.1.0")
+    implementation("dev.reddb:reddb-jvm")
 }
 ```
+
+Gradle then builds the driver together with your project. The build needs JDK 17.
 
 ## Quick start
 

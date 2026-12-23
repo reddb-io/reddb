@@ -479,7 +479,7 @@ One connection-string API, multiple languages. Same `connect(uri)` everywhere �
 |-------------------|------------------|--------------------------------|-------------------------------------|
 | Rust              | `reddb-io-client` | `cargo add reddb-io-client`   | embedded ✅ · gRPC ✅ · HTTP ✅      |
 | Node / Bun / Deno | `@reddb-io/sdk` (npm) | `pnpm add @reddb-io/sdk`  | stdio subprocess ✅                 |
-| Python            | `reddb` (PyPI)   | `pip install reddb` *(soon)*   | embedded ✅ · gRPC ✅ · wire ✅      |
+| Python            | `reddb`          | not published yet, [install from source](docs/legacy/clients/drivers/python.md#install) | embedded ✅ · gRPC ✅ · wire ✅      |
 
 All drivers accept the same URIs:
 

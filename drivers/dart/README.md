@@ -8,6 +8,17 @@ the RedWire binary protocol over TCP / TLS and the REST/HTTP transport.
 Works on the Dart VM (server, CLI) and Flutter (mobile / desktop / web — HTTP
 only on the browser since `dart:io` is not available there).
 
+## Install
+
+This package is not published yet. Install it from the source. Clone the repository next to your project, then run in your project:
+
+```bash
+git clone --depth 1 https://github.com/reddb-io/reddb.git ../reddb
+dart pub add reddb --path ../reddb/drivers/dart
+```
+
+## Quickstart
+
 ```dart
 import 'package:reddb/reddb.dart';
 

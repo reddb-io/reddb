@@ -2,7 +2,7 @@
 
 `reddb-asyncio` is a **pure-Python asyncio driver** for remote RedDB servers — no native build, no PyO3. It speaks RedWire (TCP / TLS) and HTTP REST. Use it when you want an async API and don't need to embed the engine.
 
-- **Package:** [`reddb-asyncio`](https://pypi.org/project/reddb-asyncio/) on PyPI
+- **Package:** `reddb-asyncio`, not published yet
 - **Source:** [`drivers/python-asyncio/`](https://github.com/reddb-io/reddb/tree/main/drivers/python-asyncio)
 - **Status:** Preview
 - **Python:** 3.10+
@@ -10,9 +10,12 @@
 
 ## Install
 
+This package is not published yet. Install it from the source:
+
 ```bash
-pip install reddb-asyncio          # core
-pip install reddb-asyncio[zstd]    # + zstandard (RedWire frame compression)
+git clone --depth 1 https://github.com/reddb-io/reddb.git
+pip install ./reddb/drivers/python-asyncio            # core
+pip install "./reddb/drivers/python-asyncio[zstd]"    # + zstandard (RedWire frame compression)
 ```
 
 ## Quickstart

@@ -1,6 +1,6 @@
 # Client Drivers
 
-Official drivers for talking to a RedDB server (or, where supported, embedding the engine in-process). Pick your language, install the package, point it at a connection string, run a query.
+Official drivers for talking to a RedDB server (or, where supported, embedding the engine in-process). Pick your language, install the driver, point it at a connection string, run a query.
 
 For the wire-level details every driver implements, see
 [Connection Strings](./connection-strings.md), [SDK & Client Compatibility](./sdk-compatibility.md), and [ADR 0001 — RedWire](../../../.red/adr/0001-redwire-tcp-protocol.md).
@@ -12,22 +12,27 @@ transaction pinning, consistency options, and the scope of driver support.
 
 ## Driver matrix
 
+> [!NOTE]
+> The JavaScript and TypeScript packages and the Rust crate are published. The drivers for the
+> other languages are **not published yet**: install them from the source in this repository.
+> Each page shows the commands.
+
 | Language | Package / coordinate | Embedded | RedWire (TCP / TLS / mTLS) | HTTP / HTTPS | gRPC | Status | Page |
 |----------|----------------------|:--------:|:--------------------------:|:------------:|:----:|--------|------|
 | JavaScript / TypeScript (Node) | npm: [`@reddb-io/sdk`](https://www.npmjs.com/package/@reddb-io/sdk) | ✅ (native addon) | — | — | — | Stable | [Guide](../guides/javascript-typescript-driver.md) |
 | JavaScript / TypeScript (thin remote-only) | npm: [`@reddb-io/client`](https://www.npmjs.com/package/@reddb-io/client) | ❌ | ✅ | ✅ | ✅ | Stable | [Guide](../guides/javascript-typescript-driver.md#reddb-ioclient) |
 | Bun (native TCP fast-path) | npm: [`@reddb-io/client-bun`](https://www.npmjs.com/package/@reddb-io/client-bun) | ❌ | ✅ | — | — | Preview | [bun](./drivers/bun.md) |
 | Rust | crates.io: [`reddb-io-client`](https://crates.io/crates/reddb-io-client) | ✅ (feature `embedded`) | ✅ | ✅ | ✅ | Stable | [rust](./drivers/rust.md) |
-| Python (embedded, PyO3) | PyPI: [`reddb`](https://pypi.org/project/reddb/) | ✅ | — | — | ✅ | Preview | [python](./drivers/python.md) |
-| Python (pure asyncio, remote) | PyPI: [`reddb-asyncio`](https://pypi.org/project/reddb-asyncio/) | ❌ | ✅ | ✅ | — | Preview | [python-asyncio](./drivers/python-asyncio.md) |
-| Go | `github.com/reddb-io/reddb-go` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [go](./drivers/go.md) |
-| PHP | Composer: [`reddb-io/reddb`](https://packagist.org/packages/reddb-io/reddb) | ✅ (FFI + shared ABI) | ✅ | ✅ | — | Preview | [php](./drivers/php.md) |
-| Dart / Flutter | pub.dev: [`reddb`](https://pub.dev/packages/reddb) | ✅ (native VM + shared ABI) | ✅ (VM only) | ✅ | — | Preview | [dart](./drivers/dart.md) |
+| Python (embedded, PyO3) | source: `drivers/python/` | ✅ | — | — | ✅ | Preview | [python](./drivers/python.md) |
+| Python (pure asyncio, remote) | source: `drivers/python-asyncio/` | ❌ | ✅ | ✅ | — | Preview | [python-asyncio](./drivers/python-asyncio.md) |
+| Go | source: `drivers/go/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [go](./drivers/go.md) |
+| PHP | source: `drivers/php/` | ✅ (FFI + shared ABI) | ✅ | ✅ | — | Preview | [php](./drivers/php.md) |
+| Dart / Flutter | source: `drivers/dart/` | ✅ (native VM + shared ABI) | ✅ (VM only) | ✅ | — | Preview | [dart](./drivers/dart.md) |
 | C++ (17+) | source: `drivers/cpp/` (CMake) | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [cpp](./drivers/cpp.md) |
 | Zig (0.14.1+) | source: `drivers/zig/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [zig](./drivers/zig.md) |
-| .NET (C# / F#) | NuGet: `Reddb` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [dotnet](../../../drivers/dotnet/README.md) |
-| Java | Maven: `dev.reddb:reddb-jvm` | ✅ (JNA + shared ABI) | ✅ | ✅ | — | Preview | [java](../../../drivers/java/README.md) |
-| Kotlin | Maven: `dev.reddb:reddb-kotlin` | ✅ (JNA + shared ABI) | ✅ | ✅ | — | Preview | [kotlin](../../../drivers/kotlin/README.md) |
+| .NET (C# / F#) | source: `drivers/dotnet/` | ✅ (shared ABI) | ✅ | ✅ | — | Preview | [dotnet](../../../drivers/dotnet/README.md) |
+| Java | source: `drivers/java/` | ✅ (JNA + shared ABI) | ✅ | ✅ | — | Preview | [java](../../../drivers/java/README.md) |
+| Kotlin | source: `drivers/kotlin/` | ✅ (JNA + shared ABI) | ✅ | ✅ | — | Preview | [kotlin](../../../drivers/kotlin/README.md) |
 
 > **Status legend.** *Stable* — version-locked with the engine, covered by CI, semver-stable public API.
 > *Preview* — feature-complete for the documented transports but the public surface may still shift in minor releases; pin the version in production.
