@@ -41,6 +41,36 @@ RedDB v0.1 (Beta) has the following known limitations:
 
 ## Known Issues
 
+- **A `DELETE` with `LIKE` can delete every row** (measured in v1.62.23). In some
+  places `LIKE` is false for every row, without an error. Both of these statements
+  empty the table:
+
+  ```sql
+  DELETE FROM t WHERE NOT (LOWER(email) LIKE '%@example.com')
+
+  DELETE FROM side WHERE NOT EXISTS (
+    SELECT 1 FROM t WHERE t.n = side.n AND t.email LIKE '%@example.com')
+  ```
+
+  `LIKE` never matches in these places:
+  - in parentheses, when it compares anything other than a column with a text:
+    `(LOWER(email) LIKE 'a%')`, `(email LIKE other_column)`;
+  - inside `EXISTS` and `NOT EXISTS`. `ENDS WITH` doesn't match there either, and
+    `STARTS WITH` not on a column with numbers;
+  - in a `CASE` of an `UPDATE`:
+    `SET name = CASE WHEN email LIKE 'boss%' THEN 'B' ELSE 'A' END` stores `'A'` in
+    every row. `~` doesn't match there either, nor in the `WHERE` of a `JOIN`.
+
+  `WHERE email LIKE 'a%'` on a column works, but it can miss rows: `LIKE '50%'`
+  doesn't find `50%off`, because the value has a `%` in the same place, and
+  `LIKE 'jo_o'` doesn't find `joão`, because `_` doesn't match a letter with an
+  accent.
+
+  Until the fix, use `ILIKE`, which ignores upper and lower case. It finds all of
+  these rows. You can also write `NOT IN (SELECT ...)` instead of `NOT EXISTS`.
+  **Don't use `ILIKE` directly on a column with numbers.** It never matches there, so
+  inside `NOT EXISTS` it also deletes every row. Write
+  `CAST(num AS TEXT) ILIKE '7%'`.
 - **After `CREATE INDEX`, conditions on the indexed column can miss rows until
   the server restarts** (`BTREE` and `UNIQUE`, v1.60.6 to v1.62.23). There is no
   error, and a `DELETE` can remove rows that it should keep: with an index on
