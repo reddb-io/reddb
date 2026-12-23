@@ -4024,10 +4024,10 @@ fn columns_named_like_a_position_are_read_by_their_name() {
     }
     for name in ["single_rows", "many_rows"] {
         let result = run(&format!(
-            "SELECT COUNT(c1) AS n, MAX(c1) AS last FROM {name}"
+            "SELECT COUNT(c1) AS n, MAX(c1) AS highest FROM {name}"
         ));
         assert_eq!(uint_at(&result, 0, "n"), 2, "{name}");
-        assert_eq!(text_at(&result, 0, "last"), "SP", "{name}");
+        assert_eq!(text_at(&result, 0, "highest"), "SP", "{name}");
         let groups = run(&format!("SELECT c1, COUNT(*) AS n FROM {name} GROUP BY c1"));
         assert_eq!(groups.result.records.len(), 3, "{name}");
         let last = run(&format!(
