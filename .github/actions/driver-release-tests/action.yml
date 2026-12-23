@@ -89,8 +89,8 @@ runs:
         CARGO_BUILD_JOBS: 4
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
       run: |
-        cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
-        npm test --prefix drivers/js-client
+        cargo test --locked -p reddb-io-client --features redwire,http,grpc --test conformance redwire
+        RED_SMOKE=1 npm test --prefix drivers/js-client
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       if: inputs.lane == 'all' || inputs.lane == 'wire'
       with:
