@@ -45,6 +45,17 @@ RedDB v0.1 (Beta) has the following known limitations:
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.
 - Remote backends (S3, Turso, D1) add significant latency.
+- When several clients insert or update the same document at once with
+  `INSERT INTO c DOCUMENT ... ON CONFLICT`, some statements fail with
+  `serialization conflict` and change nothing. Run a failed statement again.
+  With 8 clients writing to one key, about 28% of the statements failed this way.
+- A unique index on a graph does not reject a second node with the same value.
+  `INSERT INTO g NODE ... ON CONFLICT` adds another node instead of using the
+  existing one.
+- A row policy written for one kind of data, such as `ON DOCUMENTS OF c` or
+  `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
+  nothing, and `SELECT` on a graph or a time series returns nothing. There is no
+  error. Write `ON c` instead, which covers every kind of data in the collection.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as
