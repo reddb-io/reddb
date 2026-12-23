@@ -1710,8 +1710,21 @@ mod fast_classify_tests {
             "/* note */ UPDATE bulk_t SET payload = 'a' WHERE id = 1",
             "WITHIN TENANT 'acme' DELETE FROM bulk_t WHERE id = 1",
             "INSERT INTO bulk_t (id, payload) VALUES (",
+            "insert into bulk_t (id) values (1); commit",
+            "COMMIT; INSERT INTO bulk_t (id) VALUES (1)",
+            "WITH one AS (SELECT 1 AS id) INSERT INTO bulk_t (id) SELECT id FROM one",
+            "EXPLAIN INSERT INTO bulk_t (id) VALUES (1)",
+            "INSERT INTO bulk_t (payload) VALUES (?x) :y",
+            "UPDATE",
+            "DELETE nothing at all",
+            "TRUNCATE TABLE bulk_t",
+            "MERGE 'work'",
+            "KV PUT s.k = 'COMMIT'",
+            "KV GET s.k",
             "BEGIN",
             "COMMIT",
+            "  commit;",
+            "END",
         ];
         for sql in non_strict {
             assert_eq!(
