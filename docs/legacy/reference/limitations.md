@@ -68,6 +68,46 @@ RedDB v0.1 (Beta) has the following known limitations:
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
   read the ids with a `SELECT` first and write them into the `UPDATE`:
   `UPDATE t SET n = 0 WHERE id NOT IN (1, 2, 3)`.
+- **`DELETE ... WHERE id NOT IN ($1, $2)` can delete every row** (measured in
+  v1.51.1 to v1.62.23). When `id` is a `UUID` column, this statement deletes all
+  sessions, also the two that it should keep:
+
+  ```sql
+  DELETE FROM sessions WHERE id NOT IN ($1, $2)
+  ```
+
+  There is no error. The server compares the text in `$1` with the stored `UUID`,
+  and finds them different. One parameter in the list is enough. `SELECT` and
+  `UPDATE` use the wrong rows in the same way. So do most other types, such as
+  `DATE`, `TIMESTAMP`, `DECIMAL`, `MONEY`, `TIME`, `EMAIL`, `URL` and IP addresses,
+  and numbers sent as text. A whole number for a `FLOAT` column is also different.
+  Until the fix, put the type of the column around every parameter:
+
+  ```sql
+  DELETE FROM sessions WHERE id NOT IN (CAST($1 AS UUID), CAST($2 AS UUID))
+  ```
+
+  This is right for all the types above. For `TIMESTAMP`, send seconds since 1970.
+  A value that isn't a `UUID` then gives an error, and a `NULL` in the list deletes
+  nothing. For `UUID`, values in the text of the statement are right too:
+  `id NOT IN ('6f1c...', '9b2e...')`. Your application must then quote and check
+  them itself, so prefer `CAST`.
+
+  Two more forms have this problem, with the same solution:
+  - `NOT IN (SELECT ...)` when the two columns have different types, such as `UUID`
+    and `TEXT`, or `DECIMAL` and `INT`. In a `DELETE`, write
+    `id NOT IN (SELECT CAST(session_id AS UUID) FROM active)`;
+  - a function around the column, such as `COALESCE(paid_on, due_on) NOT IN (...)`,
+    also without parameters.
+- **A condition on an `ENUM` column never finds its value, and `<>` and `NOT IN`
+  match every row** (measured in v1.51.1 to v1.62.23). There is no error:
+  **`DELETE FROM orders WHERE status <> 'paid'` deletes the paid orders too**, and
+  `status = 'paid'` finds nothing. Until the fix, don't use an `ENUM` column in the
+  condition of a `DELETE` or `UPDATE`. Use a `TEXT` column, or read `id` and
+  `status` first and choose the ids in your application. `SELECT` returns the
+  position of the value in the list, counted from 0. `COLOR`, `LATITUDE`,
+  `LONGITUDE`, `BLOB` and `BYTEA` columns have the same problem, but are right with
+  `CAST`, such as `color <> CAST($1 AS COLOR)`.
 - **A condition on a date, a decimal or another typed column can match the wrong
   rows** (measured in v1.62.23). The server compares the stored number with your
   text character by character, without an error.
