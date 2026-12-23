@@ -292,13 +292,10 @@ fn tree_json_value_to_storage_value(value: &JsonValue) -> Result<Value, ParseErr
         JsonValue::Null => Value::Null,
         JsonValue::Bool(value) => Value::Boolean(*value),
         JsonValue::Integer(value) => Value::Integer(*value),
-        JsonValue::Number(value) => {
-            if value.fract().abs() < f64::EPSILON {
-                Value::Integer(*value as i64)
-            } else {
-                Value::Float(*value)
-            }
-        }
+        JsonValue::Number(value) => match reddb_types::types::f64_to_i64(*value) {
+            Some(whole) if value.fract() == 0.0 => Value::Integer(whole),
+            _ => Value::Float(*value),
+        },
         JsonValue::Decimal(value) => Value::DecimalText(value.clone()),
         JsonValue::String(value) => Value::text(value.clone()),
         JsonValue::Array(_) | JsonValue::Object(_) => {

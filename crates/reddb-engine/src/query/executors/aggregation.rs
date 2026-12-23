@@ -189,8 +189,8 @@ impl Aggregator for SumAggregator {
 
     fn finalize(&self) -> Value {
         if self.has_value {
-            if self.all_integers && self.sum.fract() == 0.0 {
-                Value::Integer(self.sum as i64)
+            if self.all_integers {
+                super::super::runtime::aggregation::sum_f64_to_value(self.sum)
             } else {
                 Value::Float(self.sum)
             }
@@ -908,6 +908,12 @@ mod tests {
         sum.accumulate(Some(&Value::Integer(4)));
 
         assert_eq!(sum.finalize(), Value::Float(19.5));
+
+        // Above the i64 range.
+        let mut sum = SumAggregator::new();
+        sum.accumulate(Some(&Value::Integer(i64::MAX)));
+        sum.accumulate(Some(&Value::Integer(i64::MAX)));
+        assert_eq!(sum.finalize(), Value::Float(18_446_744_073_709_551_616.0));
     }
 
     #[test]
