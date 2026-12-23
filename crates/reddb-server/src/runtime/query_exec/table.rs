@@ -2175,17 +2175,11 @@ fn execute_runtime_canonical_table_query_inner(
     if let Some(reddb_rql::ast::TableSource::Subquery(inner)) = &query.source {
         match inner.as_ref() {
             reddb_rql::ast::QueryExpr::Table(inner_table) => {
-                let mut records = if !inner_table.distinct_on.is_empty()
-                    || !inner_table.grouping_sets.is_empty()
-                    || super::cron_occurrences::projection_index(inner_table).is_some()
-                    // `SELECT 1` has no source: one row, not one per entity.
-                    || super::table_query_is_storage_free(inner_table)
-                {
+                // Run it like the same statement on its own: the table scan
+                // alone skips GROUP BY, aggregates and DISTINCT.
+                let mut records =
                     super::execute_runtime_table_query_materialized(db, inner_table, index_store)?
-                        .records
-                } else {
-                    execute_runtime_canonical_table_query_indexed(db, inner_table, index_store)?
-                };
+                        .records;
 
                 // Outer WHERE: re-evaluate the legacy filter walker
                 // against each materialised record. The alias is the
