@@ -45,6 +45,10 @@ refuse it.
 > again before you import the rows. Then create the users and rights, test with one
 > ordinary user, and only then open the new database to others. Create views last. See
 > [all steps](#move-tables-to-a-new-database).
+>
+> **The values of `SECRET` and `PASSWORD` aren't in the dump either.**
+> [Set them again](#set-secrets-and-passwords-again) before an application uses the new
+> database.
 
 **Did you already import without the tables?**
 
@@ -71,8 +75,9 @@ unambiguously repaired: regenerate them from the original database.
 
 **Until the last step, only the administrator may reach the new database.**
 
-1. On the old database, list what the dump leaves out. Use the version that the database
-   runs on now:
+1. On the old database, list all your data with `SHOW COLLECTIONS`. `SHOW TABLES` leaves
+   out documents, keys and queues. Then list what the dump leaves out. Use the version
+   that the database runs on now:
 
    | What | Command |
    |---|---|
@@ -99,14 +104,15 @@ unambiguously repaired: regenerate them from the original database.
    ```
 
 4. Stop both servers. Export the rows and import them, as shown above. `red restore` must
-   end with `0 errors`.
+   end with `0 errors`, or list only rows with a value in a `PASSWORD` column.
 5. Compare the number of rows. **In a table with tenancy or a row policy, the
    administrator can see 0 rows, although they are all there.** So export the new
    database again, and count the lines of each table in both files:
    `grep -c '^{"collection":"users"' rows.jsonl`.
 6. Start the new server. Create the users and their rights, and then the views. Views
    must be created again [after each restart](../query/views.md). If you used
-   `WITH EVENTS` or `EMBED`, set them again now.
+   `WITH EVENTS` or `EMBED`, set them again now. Then
+   [set secrets and passwords again](#set-secrets-and-passwords-again).
 7. Log in as an ordinary user, with one user for each tenant. Check that each one sees
    the same rows and the same masked values as in the old database.
 8. Only then open the new database to your users.
@@ -166,12 +172,49 @@ number column `amount`:
 
 If a table has no column that refuses text, let your application write the `id` itself.
 
+## Set secrets and passwords again
+
+`red dump` doesn't export the values of `SECRET('...')` and `PASSWORD('...')`. The file
+has `***` in their place, in tables, keys and arrays, and `red restore` imports that text.
+Set the real values before an application uses the new database.
+
+1. Find them in the exported file. Each line shows the collection and the row or key:
+
+   ```sh
+   grep '"\*\*\*"' rows.jsonl
+   ```
+
+2. Import the file. `red restore` refuses each row with a value in a `PASSWORD` column.
+   It also refuses rows with a `SECRET` value if it can't open the vault. Set
+   `REDDB_CERTIFICATE` or `REDDB_VAULT_PASSPHRASE` for it, as for the new server.
+3. In the new database, set each value again. Insert the refused rows again too:
+
+   ```sql
+   KV PUT app.token = SECRET('the token');
+   UPDATE provider SET token = SECRET('the token') WHERE id = 1;
+   UPDATE hooks SET items = [SECRET('the token'), 'open'] WHERE id = 1;
+   INSERT INTO staff (id, name, pw) VALUES (1, 'desk', PASSWORD('a new password'));
+   ```
+
+4. Check that you didn't miss a secret in a key or a `SECRET` column. These queries must
+   find nothing:
+
+   ```sql
+   SELECT key FROM app WHERE value = '***';
+   SELECT id FROM provider WHERE token = '***';
+   ```
+
+   They can't check arrays, or keys that you stored with `PASSWORD('...')`. For those, use
+   the list from step 1. **In a table with tenancy or a row policy, the administrator can
+   see 0 rows.** Run steps 3 and 4 there as a user who sees the rows.
+
 ## What the export leaves out
 
 - Table definitions, indexes, tenancy, masks, row policies, views, users and rights are
   absent. [Create them again](#move-tables-to-a-new-database).
-- Typed `SECRET` and `PASSWORD` values serialize as `***`. Import cannot recover
-  those values, and a table that declares such a column rejects the row. Ordinary text can still contain sensitive data.
+- `SECRET` and `PASSWORD` values are written as `***`.
+  [Set them again](#set-secrets-and-passwords-again). Ordinary text can still contain
+  sensitive data.
 - Graphs, vectors, time series, queues and `CONFIG` collections can't be
   exported.
 - Expiry times, tags and other metadata are absent, and expired rows are left out.
