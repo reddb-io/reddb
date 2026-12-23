@@ -1442,6 +1442,218 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
     );
 }
 
+/// A constant in a select list can change: `'007'` becomes 7 and `2.0` becomes 2
+/// (B-460). An UPDATE that chooses its rows with one must not write.
+#[test]
+fn update_refuses_a_where_subquery_whose_constants_would_change() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+    for sql in [
+        "CREATE TABLE src (id INT, n INT, code TEXT)",
+        "INSERT INTO src (id, n, code) VALUES (1, 5, '007')",
+        "CREATE TABLE goal (row_no INT, code TEXT, price FLOAT, hits INT)",
+        "CREATE UNIQUE INDEX goal_row ON goal (row_no)",
+        "INSERT INTO goal (row_no, code, price, hits) VALUES (1, '007', 2.5, 0), (2, '7', 2.0, 0), (3, 'abc', 7.5, 0)",
+    ] {
+        run(sql);
+    }
+    let changed = || {
+        integers(
+            &runtime,
+            "SELECT row_no FROM goal WHERE hits <> 0",
+            "row_no",
+        )
+    };
+    let refused = |sql: &str, params: &[Value]| {
+        let error = runtime.execute_query_with_params(sql, params);
+        let error = error.expect_err(sql).to_string();
+        assert!(error.contains("could change"), "{sql}: {error}");
+        assert_eq!(changed(), [0i64; 0], "{sql}");
+    };
+
+    for predicate in [
+        "code IN (SELECT '007' FROM src)",
+        "code NOT IN (SELECT '007' FROM src)",
+        "NOT (code = (SELECT '007' FROM src))",
+        "code = (SELECT COALESCE(code, '') FROM src)",
+        "code <> (SELECT CASE WHEN id = 1 THEN '007' ELSE 'x' END FROM src)",
+        "code IN (SELECT code FROM src UNION SELECT '007' FROM src)",
+        "code IN (SELECT x FROM (SELECT '007' AS x FROM src) q)",
+        "row_no IN (SELECT id FROM src WHERE code IN (SELECT '007' FROM src))",
+        "price > (SELECT n / 2.0 FROM src)",
+        "price > (SELECT AVG(n / 2.0) FROM src)",
+        "price > (SELECT x / 2 FROM (SELECT n * 1.0 AS x FROM src) q)",
+        "price / (SELECT n * 1.0 FROM src) > 0",
+        "price > (SELECT n / -2.0 FROM src)",
+        "code IN (SELECT CAST('007' AS TEXT) FROM src)",
+        "code IN (SELECT '007' FROM src JOIN goal ON goal.row_no = src.id)",
+        "row_no IN (SELECT id FROM src WHERE n > (SELECT AVG(n / 2.0) FROM src))",
+        "code NOT IN (SELECT (SELECT code FROM src WHERE id = 1) FROM src)",
+        "row_no IN (SELECT COUNT(*) FROM src GROUP BY ROLLUP (n / 2.0))",
+        "row_no IN (SELECT COUNT(*) FROM src GROUP BY CUBE (n / 2.0))",
+        "row_no IN (SELECT COUNT(*) FROM src GROUP BY GROUPING SETS ((n / 2.0), ()))",
+        "row_no IN (SELECT id FROM src GROUP BY id HAVING AVG(n / 2.0) < 2.2)",
+        "row_no IN (SELECT id FROM src GROUP BY id ORDER BY SUM(n / 2.0) LIMIT 1)",
+    ] {
+        refused(&format!("UPDATE goal SET hits = 1 WHERE {predicate}"), &[]);
+        let upsert = format!(
+            "INSERT INTO goal (row_no, hits) VALUES (1, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE {}",
+            predicate
+                .replace("code IN (SELECT", "goal.code IN (SELECT")
+                .replace("price >", "goal.price >")
+        );
+        refused(&upsert, &[]);
+    }
+
+    // The same statement again, with another value each time.
+    let reused = "UPDATE goal SET hits = 1 WHERE code IN (SELECT $1 FROM src)";
+    refused(reused, &[Value::text("007")]);
+    runtime
+        .execute_query_with_params(reused, &[Value::text("abc")])
+        .expect("text that is no number");
+    assert_eq!(changed(), [3]);
+    run("UPDATE goal SET hits = 0");
+    refused(reused, &[Value::text("007")]);
+    let divided = "UPDATE goal SET hits = 1 WHERE price > (SELECT n / $1 FROM src)";
+    refused(divided, &[Value::Float(2.0)]);
+    refused(divided, &[Value::Float(2.0)]);
+
+    for (predicate, expected) in [
+        ("code IN (SELECT TRIM('007 ') FROM src)", &[1][..]),
+        ("code NOT IN (SELECT code FROM src)", &[2, 3]),
+        ("price > (SELECT CAST(n AS FLOAT) / 2 FROM src)", &[3]),
+        ("price >= (SELECT n * 0.5 FROM src)", &[1, 3]),
+        ("price > (SELECT n / CAST(2 AS FLOAT) FROM src)", &[3]),
+        ("price > (SELECT 5 FROM src)", &[3]),
+        ("code IN (SELECT 'abc' FROM src)", &[3]),
+        (
+            "code IN (SELECT code FROM src WHERE code = '007' AND n / 2.0 > 2.4)",
+            &[1],
+        ),
+        ("code IN ('007')", &[1]),
+        ("price / 2.0 > 2", &[3]),
+    ] {
+        run(&format!("UPDATE goal SET hits = 1 WHERE {predicate}"));
+        assert_eq!(changed(), expected, "{predicate}");
+        run("UPDATE goal SET hits = 0");
+    }
+}
+
+/// The sort ignores a window function, so LIMIT picks the wrong row (B-464).
+#[test]
+fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+    for sql in [
+        "CREATE TABLE g (id INT, n INT)",
+        "INSERT INTO g (id, n) VALUES (1, 10), (2, 20), (3, 30)",
+        "CREATE TABLE goal (row_no INT, hits INT)",
+        "CREATE UNIQUE INDEX goal_row ON goal (row_no)",
+        "INSERT INTO goal (row_no, hits) VALUES (1, 0), (2, 0), (3, 0)",
+    ] {
+        run(sql);
+    }
+    let changed = || {
+        integers(
+            &runtime,
+            "SELECT row_no FROM goal WHERE hits <> 0",
+            "row_no",
+        )
+    };
+    let statements = |select: &str| {
+        [
+            format!("UPDATE goal SET hits = 1 WHERE row_no IN ({select})"),
+            format!("INSERT INTO goal (row_no, hits) VALUES (3, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE goal.row_no IN ({select})"),
+        ]
+    };
+    for select in [
+        "SELECT id FROM g ORDER BY SUM(n) OVER (PARTITION BY id) DESC LIMIT 1",
+        "SELECT id FROM g ORDER BY ROW_NUMBER() OVER (ORDER BY n DESC)",
+        "SELECT id FROM g ORDER BY 0 - SUM(n) OVER (PARTITION BY id) LIMIT 1",
+        "SELECT a.id FROM g a JOIN g b ON a.id = b.id ORDER BY SUM(a.n) OVER (PARTITION BY a.id) DESC LIMIT 1",
+        "SELECT q.id FROM (SELECT id FROM g ORDER BY SUM(n) OVER (PARTITION BY id) DESC LIMIT 1) q",
+    ] {
+        for sql in statements(select) {
+            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("window function in the ORDER BY"), "{sql}: {error}");
+            assert_eq!(changed(), [0i64; 0], "{sql}");
+        }
+    }
+    let ranked = "(SELECT id, ROW_NUMBER() OVER (ORDER BY n DESC) AS r FROM g) s";
+    for select in [
+        format!("SELECT id FROM {ranked} ORDER BY r LIMIT 1"),
+        format!("SELECT id FROM {ranked} WHERE r = 1"),
+        "SELECT id FROM g ORDER BY n DESC LIMIT 1".to_string(),
+    ] {
+        for sql in statements(&select) {
+            run(&sql);
+            assert_eq!(changed(), [3], "{sql}");
+            run("UPDATE goal SET hits = 0");
+        }
+    }
+}
+
+/// A SELECT over a view uses only some of its own clauses (B-350). A LEFT JOIN
+/// that looks for rows without a match then accepts every row.
+#[test]
+fn update_refuses_a_view_in_a_where_subquery() {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+    for sql in [
+        "CREATE TABLE g (id INT, n INT)",
+        "INSERT INTO g (id, n) VALUES (1, 10), (2, 20), (3, 30)",
+        "CREATE TABLE goal (row_no INT, hits INT)",
+        "CREATE UNIQUE INDEX goal_row ON goal (row_no)",
+        "INSERT INTO goal (row_no, hits) VALUES (1, 0), (2, 0), (3, 0)",
+        "CREATE VIEW big AS SELECT id FROM g WHERE n > 20",
+        "CREATE VIEW big_again AS SELECT id FROM big",
+        "CREATE MATERIALIZED VIEW big_rows AS SELECT id FROM g WHERE n > 20",
+        "REFRESH MATERIALIZED VIEW big_rows",
+    ] {
+        run(sql);
+    }
+    let changed = || {
+        integers(
+            &runtime,
+            "SELECT row_no FROM goal WHERE hits <> 0",
+            "row_no",
+        )
+    };
+    let statements = |select: &str| {
+        [
+            format!("UPDATE goal SET hits = 1 WHERE row_no IN ({select})"),
+            format!("INSERT INTO goal (row_no, hits) VALUES (3, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE goal.row_no IN ({select})"),
+        ]
+    };
+    for select in [
+        "SELECT id FROM big",
+        "SELECT COUNT(*) FROM big",
+        "SELECT id FROM big_again",
+        "SELECT x.id FROM g x LEFT JOIN big y ON y.id = x.id WHERE y.id IS NULL",
+        "SELECT y.id FROM big y JOIN g x ON y.id = x.id",
+        "SELECT q.id FROM (SELECT id FROM big) q",
+        "SELECT id FROM g WHERE id IN (SELECT id FROM big)",
+        "SELECT id FROM g UNION SELECT id FROM big",
+    ] {
+        for sql in statements(select) {
+            let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains("read its tables directly"), "{sql}: {error}");
+            assert_eq!(changed(), [0i64; 0], "{sql}");
+        }
+    }
+    for sql in statements("SELECT id FROM big_rows") {
+        run(&sql);
+        assert_eq!(changed(), [3], "{sql}");
+        run("UPDATE goal SET hits = 0");
+    }
+    // Only a write that runs its subqueries since B-237 is refused.
+    run("DELETE FROM goal WHERE row_no IN (SELECT id FROM big)");
+    assert_eq!(
+        integers(&runtime, "SELECT row_no FROM goal", "row_no"),
+        [1, 2]
+    );
+}
+
 #[test]
 fn not_in_an_empty_subquery_fails_before_any_row_changes() {
     let runtime = runtime_for_where_subqueries();
