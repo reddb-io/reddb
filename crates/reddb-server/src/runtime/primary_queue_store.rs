@@ -2675,7 +2675,10 @@ impl PrimaryQueueStore {
         self.insert_meta_row(fields)?;
 
         let store = self.store();
-        if super::vcs_queue::runtime(store.as_ref()).is_some() {
+        // ROLLBACK takes back the row above, not a change of the message.
+        if super::vcs_queue::runtime(store.as_ref()).is_some()
+            || self.runtime.current_xid().is_some()
+        {
             return Ok(());
         }
         if let Some(manager) = store.get_collection(queue) {
@@ -3292,9 +3295,9 @@ impl QueueStore for PrimaryQueueStore {
                     let _ = self.write_attempts(&row.queue, row.message_id, &row.group, attempts);
                 }
             }
-            if super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id).is_ok() {
-                let _ = self.emit_meta_delete_ids(&[entity_id]);
-            }
+            super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id)
+                .map_err(queue_error)?;
+            let _ = self.emit_meta_delete_ids(&[entity_id]);
             self.runtime
                 .queue_hot_index()
                 .invalidate_pending(&row.queue);
@@ -3314,7 +3317,7 @@ impl QueueStore for PrimaryQueueStore {
         // Clear the adapter's own bookkeeping rows eagerly (pending +
         // attempts): these are lifecycle meta-state, not the durable
         // message.
-        let _ = super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id);
+        super::vcs_queue::delete_metadata(self.store().as_ref(), entity_id).map_err(queue_error)?;
         self.clear_attempts(&row.queue, row.message_id, &row.group);
         // Retire the underlying message through the runtime MVCC path
         // (current_xid → set_xmax → record_pending_tombstone) rather than

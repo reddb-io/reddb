@@ -478,11 +478,12 @@ pub(super) fn subject_rows_store(
             out.push((id, row));
         }
     }
-    manager.scan_for_each(None, |entity| {
+    let deliveries = super::queue_transactions::Deliveries::current(store);
+    manager.for_each_entity(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
-        if row_matches_subject(row, kind, queue, group, message_id) {
+        if row_matches_subject(row, kind, queue, group, message_id) && deliveries.count(entity) {
             out.push((entity.id, row.clone()));
         }
         true
@@ -545,11 +546,13 @@ pub(super) fn delivery_rows_store(
             out.push((id, row));
         }
     }
-    manager.scan_for_each(None, |entity| {
+    let deliveries = super::queue_transactions::Deliveries::current(store);
+    manager.for_each_entity(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
-        if row_text(row, "delivery_id").as_deref() == Some(delivery_id) {
+        if row_text(row, "delivery_id").as_deref() == Some(delivery_id) && deliveries.count(entity)
+        {
             out.push((entity.id, row.clone()));
         }
         true
@@ -619,11 +622,12 @@ pub(super) fn deadline_rows(
             out.push((id, row));
         }
     }
-    manager.scan_for_each(None, |entity| {
+    let deliveries = super::queue_transactions::Deliveries::current(store.as_ref());
+    manager.for_each_entity(|entity| {
         let Some(row) = entity.data.as_row() else {
             return true;
         };
-        if matches(row) {
+        if matches(row) && deliveries.count(entity) {
             out.push((entity.id, row.clone()));
         }
         true

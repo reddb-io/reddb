@@ -3,7 +3,8 @@
 //! or was still open, stay in.
 //!
 //! B-619: the same for a message that is only on disk, after a checkpoint or a
-//! restart, and with several consumers at the same time.
+//! restart, and with several consumers at the same time. ROLLBACK also puts
+//! deliveries, attempts and retry delays back.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -429,6 +430,334 @@ fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
         end_first("ROLLBACK");
         assert_eq!(messages(&rt, "moved"), ["m0", "m1"]);
 
+        clear_current_connection_id();
+        rt.graceful_shutdown(false).expect("shutdown");
+    }
+}
+
+const DELIVERY_WAYS: [&str; 13] = [
+    "read",
+    "ack",
+    "ack_batch",
+    "nack",
+    "nack_delay",
+    "nack_twice",
+    "nack_read",
+    "claim",
+    "extend",
+    "pop",
+    "purge",
+    "truncate",
+    "move",
+];
+
+/// Everything that the queue stores: groups, deliveries with their consumer and
+/// deadline, attempts, messages and retry delays.
+fn stored(rt: &RedDBRuntime, name: &str) -> Vec<String> {
+    let store = rt.db().store();
+    let mut found = Vec::new();
+    store
+        .get_collection("red.queue.meta")
+        .expect("queue deliveries")
+        .try_for_each_entity(usize::MAX, |entity| {
+            let row = entity.data.as_row().expect("row");
+            if row.get_field("queue") == Some(&Value::text(name)) {
+                let mut fields: Vec<_> = row
+                    .iter_fields()
+                    .map(|(field, value)| format!("{field}={value:?}"))
+                    .collect();
+                fields.sort();
+                found.push(format!(
+                    "{} removed by {}: {}",
+                    entity.id.raw(),
+                    entity.xmax,
+                    fields.join(" ")
+                ));
+            }
+            true
+        })
+        .expect("read deliveries");
+    let mut messages = Vec::new();
+    store
+        .get_collection(name)
+        .expect("queue")
+        .try_for_each_entity(usize::MAX, |entity| {
+            messages.push((entity.id, entity.xmax, format!("{:?}", entity.data)));
+            true
+        })
+        .expect("read messages");
+    for (id, xmax, message) in messages {
+        let mut metadata: Vec<_> = store
+            .get_metadata(name, id)
+            .unwrap_or_default()
+            .fields
+            .iter()
+            .map(|(field, value)| format!("{field}={value:?}"))
+            .collect();
+        metadata.sort();
+        found.push(format!(
+            "{} removed by {xmax}: {message} {}",
+            id.raw(),
+            metadata.join(" ")
+        ));
+    }
+    found.sort();
+    found
+}
+
+fn delivery_ids(rt: &RedDBRuntime, name: &str, count: usize) -> Vec<[String; 2]> {
+    let read = format!("QUEUE READ {name} GROUP workers CONSUMER c COUNT {count}");
+    exec(rt, &read)
+        .result
+        .records
+        .iter()
+        .map(|record| {
+            ["message_id", "delivery_id"].map(|column| match record.get(column) {
+                Some(Value::Text(id)) => id.to_string(),
+                other => panic!("{column}: {other:?}"),
+            })
+        })
+        .collect()
+}
+
+/// What one transaction does to the queue. `taken` was delivered before.
+fn change_deliveries(rt: &RedDBRuntime, way: &str, name: &str, taken: &[[String; 2]]) {
+    let [message, delivery] = &taken[0];
+    let nack = format!("QUEUE NACK {name} GROUP workers '{message}'");
+    let read = format!("QUEUE READ {name} GROUP workers CONSUMER d COUNT 4");
+    match way {
+        "read" => assert_eq!(payloads(rt, &read), ["m2", "m3"], "{name}"),
+        "ack" => {
+            exec(rt, &format!("QUEUE ACK {name} GROUP workers '{message}'"));
+        }
+        "ack_batch" => {
+            let batch = format!("'{message}', '{}'", taken[1][0]);
+            exec(
+                rt,
+                &format!("QUEUE ACK {name} BATCH GROUP workers ({batch})"),
+            );
+        }
+        "nack" => {
+            exec(rt, &nack);
+        }
+        "nack_delay" => {
+            exec(rt, &format!("{nack} WITH DELAY 1h"));
+        }
+        "nack_twice" => {
+            exec(rt, &nack);
+            exec(
+                rt,
+                &format!("QUEUE NACK {name} WITH delivery_id = '{}'", taken[1][1]),
+            );
+        }
+        "nack_read" => {
+            exec(rt, &nack);
+            assert_eq!(payloads(rt, &read), ["m0", "m2", "m3"], "{name}");
+        }
+        "claim" => {
+            let claim = format!("QUEUE CLAIM {name} GROUP workers CONSUMER d MIN_IDLE 0");
+            assert_eq!(payloads(rt, &claim), ["m0", "m1"], "{name}");
+        }
+        "extend" => {
+            exec(
+                rt,
+                &format!("QUEUE EXTEND {name} WITH delivery_id = '{delivery}'"),
+            );
+        }
+        "pop" => {
+            exec(rt, &format!("QUEUE POP {name} COUNT 1"));
+        }
+        "purge" => {
+            exec(rt, &format!("QUEUE PURGE {name}"));
+        }
+        "truncate" => {
+            exec(rt, &format!("TRUNCATE QUEUE {name}"));
+        }
+        "move" => {
+            exec(rt, &format!("QUEUE MOVE FROM {name} TO {name}_to LIMIT 1"));
+        }
+        other => unreachable!("{other}"),
+    }
+}
+
+fn rollback_puts_deliveries_back(primary: bool) {
+    let mut wrong = Vec::new();
+    for place in ["memory", "checkpoint", "restart"] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("queues.rdb");
+        let mut rt = open(&path, primary);
+        set_current_connection_id(8400);
+        let mut cases = Vec::new();
+        for way in DELIVERY_WAYS {
+            for end in ["rollback", "savepoint", "commit"] {
+                let name = format!("q_{way}_{end}");
+                for queue in [name.clone(), format!("{name}_to")] {
+                    exec(
+                        &rt,
+                        &format!("CREATE QUEUE {queue} MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 900000"),
+                    );
+                    exec(&rt, &format!("QUEUE GROUP CREATE {queue} workers"));
+                }
+                for message in 0..4 {
+                    exec(&rt, &format!("QUEUE PUSH {name} 'm{message}'"));
+                }
+                let taken = delivery_ids(&rt, &name, 2);
+                assert_eq!(taken.len(), 2, "{name}");
+                cases.push((way, end, name, taken));
+            }
+        }
+        if place != "memory" {
+            rt.checkpoint().expect("checkpoint");
+        }
+        if place == "restart" {
+            rt = restart(rt, &path, primary);
+        }
+        let both = |rt: &RedDBRuntime, name: &str| {
+            let mut all = stored(rt, name);
+            all.extend(stored(rt, &format!("{name}_to")));
+            all
+        };
+        let mut expected = Vec::new();
+        for (way, end, name, taken) in &cases {
+            let before = both(&rt, name);
+            exec(&rt, "BEGIN");
+            match *end {
+                "savepoint" => {
+                    exec(&rt, "SAVEPOINT first");
+                    change_deliveries(&rt, way, name, taken);
+                    exec(&rt, "ROLLBACK TO first");
+                    exec(&rt, "COMMIT");
+                }
+                "rollback" => {
+                    change_deliveries(&rt, way, name, taken);
+                    exec(&rt, "ROLLBACK");
+                }
+                _ => {
+                    change_deliveries(&rt, way, name, taken);
+                    exec(&rt, "COMMIT");
+                }
+            }
+            if *end != "commit" {
+                let after = both(&rt, name);
+                if after != before {
+                    wrong.push(format!(
+                        "{place} {name}:\n  before {before:#?}\n  after {after:#?}"
+                    ));
+                }
+            }
+            expected.push((
+                messages(&rt, name),
+                in_work(&rt, name),
+                length(&rt, name),
+                messages(&rt, &format!("{name}_to")),
+            ));
+        }
+        // The files say the same as the memory, for COMMIT too.
+        for when in ["restart", "checkpoint and restart"] {
+            if when != "restart" {
+                rt.checkpoint().expect("checkpoint");
+            }
+            rt = restart(rt, &path, primary);
+            for ((_, _, name, _), expected) in cases.iter().zip(&expected) {
+                let found = (
+                    messages(&rt, name),
+                    in_work(&rt, name),
+                    length(&rt, name),
+                    messages(&rt, &format!("{name}_to")),
+                );
+                if found != *expected {
+                    wrong.push(format!(
+                        "{place} {name} after a {when}: {found:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+        // The deliveries that are back end like all others.
+        for (_, end, name, taken) in &cases {
+            if *end == "commit" {
+                continue;
+            }
+            for [_, delivery] in taken {
+                exec(
+                    &rt,
+                    &format!("QUEUE ACK {name} WITH delivery_id = '{delivery}'"),
+                );
+            }
+            let left = (messages(&rt, name), in_work(&rt, name), length(&rt, name));
+            if left != (vec!["m2".to_string(), "m3".to_string()], 0, 2) {
+                wrong.push(format!("{place} {name} after ACK: {left:?}"));
+            }
+        }
+        clear_current_connection_id();
+        rt.graceful_shutdown(false).expect("shutdown");
+    }
+    assert!(wrong.is_empty(), "primary {primary}:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn rollback_puts_queue_deliveries_back() {
+    rollback_puts_deliveries_back(false);
+}
+
+#[test]
+fn rollback_puts_queue_deliveries_back_on_a_primary() {
+    rollback_puts_deliveries_back(true);
+}
+
+/// Until COMMIT, a message whose delivery ends in a transaction stays in work
+/// for everybody else.
+#[test]
+fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
+    for on_disk in [false, true] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("queues.rdb");
+        let mut rt = open(&path, false);
+        set_current_connection_id(8501);
+        let mut queues = Vec::new();
+        for way in ["ack", "nack", "nack_delay"] {
+            for end in ["ROLLBACK", "COMMIT", "disconnect"] {
+                let name = format!("q_{way}_{}", end.to_lowercase());
+                exec(
+                    &rt,
+                    &format!("CREATE QUEUE {name} MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 900000"),
+                );
+                exec(&rt, &format!("QUEUE GROUP CREATE {name} workers"));
+                exec(&rt, &format!("QUEUE PUSH {name} 'm0'"));
+                let taken = delivery_ids(&rt, &name, 1);
+                queues.push((way, end, name, taken));
+            }
+        }
+        if on_disk {
+            rt.checkpoint().expect("checkpoint");
+            rt = restart(rt, &path, false);
+        }
+        for (way, end, name, taken) in &queues {
+            let read = format!("QUEUE READ {name} GROUP workers CONSUMER other COUNT 4");
+            let connection = rt.acquire().expect("connection");
+            set_current_connection_id(connection.id());
+            exec(&rt, "BEGIN");
+            change_deliveries(&rt, way, name, taken);
+            assert_eq!(in_work(&rt, name), 0, "{name}");
+
+            set_current_connection_id(8502);
+            assert_eq!(in_work(&rt, name), 1, "{name}");
+            assert!(payloads(&rt, &read).is_empty(), "{name}");
+
+            if *end != "disconnect" {
+                set_current_connection_id(connection.id());
+                exec(&rt, end);
+                set_current_connection_id(8502);
+            }
+            drop(connection);
+            let again: &[&str] = if *end == "COMMIT" && *way == "nack" {
+                &["m0"]
+            } else {
+                &[]
+            };
+            assert_eq!(payloads(&rt, &read), again, "{name}");
+            let working = usize::from(*end != "COMMIT" || *way == "nack");
+            assert_eq!(in_work(&rt, name), working, "{name}");
+        }
         clear_current_connection_id();
         rt.graceful_shutdown(false).expect("shutdown");
     }

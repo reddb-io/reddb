@@ -4095,9 +4095,9 @@ pub(super) fn load_pending_entries(
     group: Option<&str>,
     message_id: Option<EntityId>,
 ) -> RedDBResult<Vec<QueuePendingEntry>> {
-    let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
+    if store.get_collection(QUEUE_META_COLLECTION).is_none() {
         return Ok(Vec::new());
-    };
+    }
     let lock_deadline_ns = load_queue_config(store, queue)
         .lock_deadline_ms
         .saturating_mul(1_000_000);
@@ -4108,21 +4108,13 @@ pub(super) fn load_pending_entries(
         group,
         message_id.map(|id| id.raw()),
     )?;
-    let attempts = indexed_attempts.unwrap_or_else(|| {
-        manager
-            .query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    row_text(row, "kind").as_deref() == Some("queue_attempts_lc")
-                        && row_text(row, "queue").as_deref() == Some(queue)
-                })
-            })
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                EntityData::Row(row) => Some((entity.id, row)),
-                _ => None,
-            })
-            .collect()
-    });
+    let attempts = match indexed_attempts {
+        Some(attempts) => attempts,
+        None => super::vcs_queue::metadata_rows(store, |row| {
+            row_text(row, "kind").as_deref() == Some("queue_attempts_lc")
+                && row_text(row, "queue").as_deref() == Some(queue)
+        })?,
+    };
     let attempts_by_key: HashMap<(String, String, u64), u64> = attempts
         .into_iter()
         .filter_map(|(_, row)| {
@@ -4146,30 +4138,16 @@ pub(super) fn load_pending_entries(
             message_id.map(|id| id.raw()),
         )? {
             Some(rows) => pending.extend(rows),
-            None => pending.extend(
-                manager
-                    .query_all(|entity| {
-                        entity.data.as_row().is_some_and(|row| {
-                            row_text(row, "kind").as_deref() == Some(kind)
-                                && row_text(row, "queue").as_deref() == Some(queue)
-                                && group
-                                    .map(|group_name| {
-                                        row_text(row, "group").as_deref() == Some(group_name)
-                                    })
-                                    .unwrap_or(true)
-                                && message_id
-                                    .map(|candidate| {
-                                        row_u64(row, "message_id") == Some(candidate.raw())
-                                    })
-                                    .unwrap_or(true)
-                        })
-                    })
-                    .into_iter()
-                    .filter_map(|entity| match entity.data {
-                        EntityData::Row(row) => Some((entity.id, row)),
-                        _ => None,
-                    }),
-            ),
+            None => pending.extend(super::vcs_queue::metadata_rows(store, |row| {
+                row_text(row, "kind").as_deref() == Some(kind)
+                    && row_text(row, "queue").as_deref() == Some(queue)
+                    && group
+                        .map(|group_name| row_text(row, "group").as_deref() == Some(group_name))
+                        .unwrap_or(true)
+                    && message_id
+                        .map(|candidate| row_u64(row, "message_id") == Some(candidate.raw()))
+                        .unwrap_or(true)
+            })?),
         }
     }
     pending.sort_unstable_by_key(|(id, _)| id.raw());
@@ -5063,8 +5041,11 @@ pub(super) fn insert_meta_row(
             schema: None,
         }),
     );
+    super::queue_transactions::stamp(store, &mut entity);
     super::vcs_queue::stamp_entity(store, QUEUE_META_COLLECTION, &mut entity)?;
-    Ok(store.insert_auto(QUEUE_META_COLLECTION, entity)?)
+    let id = store.insert_auto(QUEUE_META_COLLECTION, entity)?;
+    super::queue_transactions::added(store, id);
+    Ok(id)
 }
 
 pub(super) fn remove_meta_rows(
@@ -5216,27 +5197,18 @@ fn resolve_delivery_id(
     queue: &str,
     delivery_id: &str,
 ) -> RedDBResult<(String, EntityId)> {
-    let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
+    if store.get_collection(QUEUE_META_COLLECTION).is_none() {
         return Err(RedDBError::Query(format!(
             "delivery_id '{}' does not resolve to a live pending delivery",
             delivery_id
         )));
-    };
+    }
     let rows = match super::queue_storage_index::delivery_rows_store(store, delivery_id)? {
         Some(rows) => rows,
-        None => manager
-            .query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    row_text(row, "kind").as_deref() == Some("queue_pending_lc")
-                        && row_text(row, "delivery_id").as_deref() == Some(delivery_id)
-                })
-            })
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                EntityData::Row(row) => Some((entity.id, row)),
-                _ => None,
-            })
-            .collect(),
+        None => super::vcs_queue::metadata_rows(store, |row| {
+            row_text(row, "kind").as_deref() == Some("queue_pending_lc")
+                && row_text(row, "delivery_id").as_deref() == Some(delivery_id)
+        })?,
     };
     for (_, row) in rows {
         if row_text(&row, "kind").as_deref() == Some("queue_pending_lc") {
@@ -5593,6 +5565,7 @@ pub(super) fn set_message_available_at_ns(
             return Ok(());
         }
     }
+    super::queue_transactions::before_delay(store, queue, message_id);
     let existing_ttl_ms = store
         .get_metadata(queue, message_id)
         .and_then(|md| match md.get("_ttl_ms")? {
