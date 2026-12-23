@@ -1076,6 +1076,10 @@ RedDB ID `rid`, source `collection`, and item `kind`. Use `next_lsn` as the
 | `GET` | `/backup/status` | Scheduler status, last backup timestamp, backup history |
 | `POST` | `/backup/trigger` | Force an immediate backup outside the scheduled interval |
 
+These backups need a remote store and a database in a single file without a
+vault. Check that the answer has `"uploaded": true`. For all other setups, use a
+[stopped copy](../operations/backup.md).
+
 Check backup status:
 
 ```bash
@@ -1102,19 +1106,19 @@ curl http://127.0.0.1:5000/recovery/restore-points
 
 ### Backup & Recovery Configuration
 
-You can enable and tune backup, WAL archiving, and CDC through the runtime configuration endpoint:
+You can enable and tune backups and CDC through the runtime configuration endpoint:
 
 ```bash
 # Enable scheduled backups
 curl -X PUT localhost:5000/config/backup.enabled -d '{"value": true}'
 curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 3600}'
 
-# Enable WAL archiving
-curl -X PUT localhost:5000/config/wal.archive.enabled -d '{"value": true}'
-
 # CDC is enabled by default
 curl localhost:5000/config/cdc
 ```
+
+The log archive doesn't let you restore to a chosen time yet. You can only go
+back to the moment of a backup.
 
 See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-redbackup) for the full list of keys.
 

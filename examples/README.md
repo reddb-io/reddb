@@ -10,8 +10,7 @@ Available profiles:
 - `replica`: primary + one replica
 - `full`: primary + two replicas
 - `remote`: primary + replica + Floci S3 emulator for remote snapshot/WAL tests
-- `backup`: single remote-backed server + Floci for backup flows
-- `pitr`: single remote-backed primary + Floci for restore-point flows
+- `backup`: single server + Floci for online backups to S3. See [Back up and restore](../docs/legacy/operations/backup.md)
 - `serverless`: single remote-backed node + Floci for serverless-style readiness/warmup flows
 - `cluster`: three symmetric cluster-shape members with stable identity/discovery env
 

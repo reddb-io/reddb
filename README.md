@@ -289,24 +289,26 @@ Not just `TEXT` and `INTEGER`. RedDB understands your domain — validation on w
 
 ## 💾 Backup & Recovery
 
-Built-in backup scheduler, WAL archiving, CDC, and Point-in-Time Recovery — no sidecars required:
+**Stop the server and copy its whole data folder.** This works for every kind of
+database. Never copy only the `.rdb` file, because the newest rows can be in the
+files next to it.
 
 ```bash
-# Poll real-time changes
-curl 'localhost:5000/changes?since_lsn=0'
-
-# Trigger manual backup
-curl -X POST localhost:5000/backup/trigger
-
-# Check backup status
-curl localhost:5000/backup/status
+sudo systemctl stop reddb
+sudo cp -a /var/lib/reddb /backups/reddb-2026-12-22
+sudo systemctl start reddb
 ```
 
-Remote backends: S3, R2, DigitalOcean Spaces, GCS, Turso, Cloudflare D1, local filesystem.
+A database in a single file without a vault can also be backed up while the
+server runs, to a folder or an HTTP store. S3 needs your own build with
+`backend-s3`. You can go back to the moment of a backup, but not yet to any
+moment in between. See [Back up and restore](./docs/legacy/operations/backup.md).
 
-For concrete RTO/RPO numbers per failure mode (process crash, disk loss,
-PITR rollback, replica promotion), see
-[`docs/legacy/operations/rto-rpo.md`](./docs/legacy/operations/rto-rpo.md).
+Your application can also follow every change:
+
+```bash
+curl 'localhost:5000/changes?since_lsn=0'
+```
 
 ---
 

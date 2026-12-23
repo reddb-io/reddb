@@ -25,6 +25,10 @@ the server's internal L2 needs no separate archive step.
 
 ## 1. Server single-file backup and restore
 
+This section is about [online backups](backup.md#online-backup), which don't
+work with a vault. A stopped copy of the whole data folder already has the cache
+in it.
+
 The server stores L2 cache rows and their quota counter in the hidden
 `red.cache.blob_l2` collection inside the primary `.rdb`. When you run
 
