@@ -19,10 +19,16 @@ SELECT count(*) FROM active_users;
 SELECT * FROM active_users WHERE last_seen > 1767225600;
 ```
 
-Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
-body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`
+A view that only filters and picks columns of one table is merged with your
+statement. `SELECT * FROM active_users WHERE last_seen > 1767225600`
 evaluates `status = 'active' AND last_seen > 1767225600` against
-the base table, not a two-pass scan.
+the base table, not a two-pass scan. `COUNT(*)`, `GROUP BY`, `ORDER BY` and
+joins run on the base table too.
+
+Any other view, for example one with `GROUP BY`, `DISTINCT`, `LIMIT`, a join or
+a computed column, can run first. Your statement then reads its rows, as with
+`FROM (SELECT ...) AS view`. The limits `stream.executor.max_materialized_rows`
+and `RED_MAX_QUERY_DURATION_MS` apply to it.
 
 `CREATE OR REPLACE VIEW` updates an existing definition and flushes
 the plan / result caches so subsequent queries see the new body:
@@ -66,7 +72,7 @@ CREATE VIEW acme_users AS
   SELECT * FROM active_users WHERE tenant_id = 'acme';
 
 SELECT count(*) FROM acme_users;
--- rewrites to: SELECT count(*) FROM (SELECT ... FROM (SELECT ... FROM users ...))
+-- counts the rows of users that match both filters
 ```
 
 ## Materialized views
