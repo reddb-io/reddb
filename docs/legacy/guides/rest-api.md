@@ -129,7 +129,7 @@ curl -i -X DELETE "$BASE/rest/v1/leads/$LEAD_ID" \
   -H "Authorization: Bearer $STAFF_TOKEN" -H 'Prefer: return=representation'
 ```
 
-The PATCH returns **204**. The DELETE above physically removes the row and returns **200** with its last published values. Omit `Prefer` for an empty **204**. On a list with more results, follow the URL in the HTTP `Link` header with the same bearer to retrieve the next page.
+The PATCH returns **204**. After the DELETE above, queries no longer return the row, but its values can stay in the database files. The answer is **200** with its last published values. Omit `Prefer` for an empty **204**. On a list with more results, follow the URL in the HTTP `Link` header with the same bearer to retrieve the next page.
 
 The source checkout also includes a disposable playground in `examples/rest-collections/` with two tenants, a many-to-many tags relationship and an event queue. See the reference for relationship configuration, quotas, cache settings and errors. [Collection REST reference](/api/http.md#published-collection-resources)
 
