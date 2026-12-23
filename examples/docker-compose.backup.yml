@@ -47,9 +47,9 @@ services:
       floci-init:
         condition: service_completed_successfully
     ports:
-      - "5060:5050"
-      - "55061:55055"
-      - "5010:5000"
+      - "127.0.0.1:5060:5050"
+      - "127.0.0.1:55061:55055"
+      - "127.0.0.1:5010:5000"
     volumes:
       - backup-server-data:/data
     environment:
@@ -71,6 +71,8 @@ services:
       RED_S3_SECRET_KEY: test
       RED_S3_PATH_STYLE: "true"
       REDDB_VAULT: "false"
+      # For a local test only: everyone who reaches the ports has full access.
+      REDDB_NO_AUTH: "true"
     healthcheck:
       test: ["CMD", "/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
       interval: 5s
