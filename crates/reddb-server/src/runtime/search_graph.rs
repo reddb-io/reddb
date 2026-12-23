@@ -103,12 +103,8 @@ impl<'a> SearchGraphSelection<'a> {
         {
             let mut node_memory = memory.scratch();
             node_memory.entry::<()>(logical.len())?;
-            let entity = node_memory.entity_if(
-                graph.store,
-                &neighbor.collection,
-                neighbor.physical_id,
-                |entity| graph.visible(entity),
-            )?;
+            let entity =
+                graph.entity(&neighbor.collection, neighbor.physical_id, &mut node_memory)?;
             let entity = entity.filter(|entity| {
                 graph.runtime.search_entity_allowed(
                     &neighbor.collection,
@@ -177,13 +173,8 @@ impl<'a> SearchGraphSelection<'a> {
                 } else {
                     // Unrestricted destinations stay lazy: an early, large
                     // payload that loses the ranking is never cloned.
-                    memory
-                        .entity_if(
-                            graph.store,
-                            &neighbor.collection,
-                            neighbor.physical_id,
-                            |entity| graph.visible(entity),
-                        )?
+                    graph
+                        .entity(&neighbor.collection, neighbor.physical_id, memory)?
                         .filter(|entity| {
                             graph.runtime.search_entity_allowed(
                                 &neighbor.collection,
@@ -220,11 +211,241 @@ struct SearchGraphRead<'a> {
     adjacency: HashMap<String, Vec<SearchGraphNeighbor>>,
 }
 
+const EDGE_BATCH: usize = 256;
+
+/// Edges by node: `(node, edge, collection)`, sorted, both ends of each edge.
+#[derive(Default)]
+struct GraphEdgeList(Vec<(EntityId, (EntityId, usize))>);
+
+impl GraphEdgeList {
+    fn push(
+        &mut self,
+        node: EntityId,
+        edge: EntityId,
+        collection: usize,
+        memory: &mut GraphMemory<'_>,
+    ) -> RedDBResult<()> {
+        if self.0.len() == self.0.capacity() {
+            let extra = self.0.capacity().max(256);
+            // The old buffer lives until its rows are copied to the new one.
+            memory.admit(
+                extra.saturating_mul(2 * std::mem::size_of_val(&(node, (edge, collection)))),
+            )?;
+            self.0.reserve_exact(extra);
+        }
+        self.0.push((node, (edge, collection)));
+        Ok(())
+    }
+
+    /// Replace stored endpoints by the nodes they mean now, without edges to
+    /// nodes that are gone.
+    fn resolve_nodes(
+        &mut self,
+        mut resolve: impl FnMut(EntityId) -> RedDBResult<Option<EntityId>>,
+    ) -> RedDBResult<()> {
+        self.0.sort_unstable();
+        let mut last = None;
+        let mut failure = None;
+        self.0.retain_mut(|(node, _)| {
+            if failure.is_some() {
+                return false;
+            }
+            let resolved = match last {
+                Some((endpoint, resolved)) if endpoint == *node => resolved,
+                _ => match resolve(*node) {
+                    Ok(resolved) => resolved,
+                    Err(cause) => {
+                        failure = Some(cause);
+                        return false;
+                    }
+                },
+            };
+            last = Some((*node, resolved));
+            if let Some(resolved) = resolved {
+                *node = resolved;
+            }
+            resolved.is_some()
+        });
+        self.0.sort_unstable();
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Edges at `node` in physical-ID, then collection order.
+    fn of(&self, node: EntityId) -> impl Iterator<Item = (EntityId, usize)> + '_ {
+        let start = self.0.partition_point(|(other, _)| *other < node);
+        self.0[start..]
+            .iter()
+            .take_while(move |(other, _)| *other == node)
+            .map(|(_, edge)| *edge)
+    }
+}
+
 impl SearchGraphRead<'_> {
     fn visible(&self, entity: &UnifiedEntity) -> bool {
         // Preserve the scalar scan fallback for internal callers without a frame.
         (self.snapshot.is_some() || entity.xmax == 0)
             && super::impl_core::entity_visible_with_context(self.snapshot.as_ref(), entity)
+    }
+
+    /// The visible row `id`, from memory or disk.
+    fn entity(
+        &self,
+        collection: &str,
+        id: EntityId,
+        memory: &mut GraphMemory<'_>,
+    ) -> RedDBResult<Option<UnifiedEntity>> {
+        let resident =
+            memory.entity_if(self.store, collection, id, |entity| self.visible(entity))?;
+        if resident.is_some() {
+            return Ok(resident);
+        }
+        let Some(manager) = self.store.get_collection(collection) else {
+            return Ok(None);
+        };
+        // A hidden version in memory replaces the one on disk.
+        if !manager.has_backing() || manager.get_with(id, |_| ()).is_some() {
+            return Ok(None);
+        }
+        let entity = manager
+            .try_get(id, usize::MAX)?
+            .filter(|entity| self.visible(entity));
+        if let Some(entity) = &entity {
+            memory.admit(memory::payload_bytes(entity))?;
+        }
+        Ok(entity)
+    }
+
+    /// Whether any collection has rows on disk, where the in-memory graph
+    /// indexes do not reach.
+    fn has_rows_on_disk(&self) -> RedDBResult<bool> {
+        for collection in &self.collections {
+            let rows = self
+                .store
+                .get_collection(collection)
+                .map(|manager| manager.try_with_pinned_backing(|base| Ok(base.total_entities())))
+                .transpose()?
+                .flatten();
+            if rows.is_some_and(|rows| rows > 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read every visible graph row in scope, from disk and memory. Nodes and
+    /// endpoints go to the caches of this query, which are complete afterwards.
+    fn read_all_edges(&mut self, memory: &mut GraphMemory<'_>) -> RedDBResult<GraphEdgeList> {
+        self.nodes.clear();
+        self.endpoints.clear();
+        let mut edges = GraphEdgeList::default();
+        let mut aliases = Vec::new();
+        for index in 0..self.collections.len() {
+            function_budget::charge(1)?;
+            let Some(manager) = self.store.get_collection(&self.collections[index]) else {
+                continue;
+            };
+            let start = edges.0.len();
+            if !manager.has_backing() {
+                for kind in [GraphEntityKind::Node, GraphEntityKind::Edge] {
+                    self.read_resident_rows(&manager, index, kind, &mut edges, memory)?;
+                }
+                if !manager.has_backing() {
+                    continue;
+                }
+                // A checkpoint moved rows to disk during the scan. Read again.
+                edges.0.truncate(start);
+            }
+            let cursor = {
+                let _publication = self.store.vault_publication_lock.lock();
+                // Hidden versions still translate old physical node IDs.
+                manager.try_paged_physical_cursor()?
+            };
+            for record in cursor.into_iter().flatten() {
+                function_budget::charge(1)?;
+                let (entity, _) = record?;
+                if matches!(entity.kind, EntityKind::GraphNode(_))
+                    && entity.id != entity.logical_id()
+                {
+                    memory.entry::<(EntityId, EntityId)>(0)?;
+                    aliases.push((entity.id, entity.logical_id()));
+                }
+                self.read_row(&entity, index, &mut edges, memory)?;
+            }
+        }
+        for (alias, logical) in aliases {
+            // A visible node with this ID wins over a retained old version.
+            if !self.nodes.contains_key(&alias) && self.nodes.contains_key(&logical) {
+                memory.entry::<(String, Option<EntityId>)>(20)?;
+                self.endpoints
+                    .insert(alias.raw().to_string(), Some(logical));
+            }
+        }
+        edges.resolve_nodes(|endpoint| self.endpoint(&endpoint.raw().to_string(), memory))?;
+        Ok(edges)
+    }
+
+    fn read_resident_rows(
+        &mut self,
+        manager: &SegmentManager,
+        collection: usize,
+        kind: GraphEntityKind,
+        edges: &mut GraphEdgeList,
+        memory: &mut GraphMemory<'_>,
+    ) -> RedDBResult<()> {
+        let snapshot = self.snapshot.clone();
+        let mut failure = None;
+        manager.scan_graph_batches(
+            snapshot.as_ref(),
+            kind,
+            || function_budget::charge(1).is_ok(),
+            |batch| {
+                failure = batch
+                    .iter()
+                    .try_for_each(|entity| self.read_row(entity, collection, edges, memory))
+                    .err();
+                failure.is_none()
+            },
+        );
+        if let Some(cause) = failure {
+            return Err(cause);
+        }
+        // A scan stopped by the budget must not look like a complete one.
+        function_budget::charge(0)
+    }
+
+    fn read_row(
+        &mut self,
+        entity: &UnifiedEntity,
+        collection: usize,
+        edges: &mut GraphEdgeList,
+        memory: &mut GraphMemory<'_>,
+    ) -> RedDBResult<()> {
+        if !self.visible(entity) {
+            return Ok(());
+        }
+        match &entity.kind {
+            EntityKind::GraphNode(_) => {
+                let name = &self.collections[collection];
+                memory.entry::<(EntityId, Option<SearchGraphNodeLocation>)>(name.len())?;
+                self.nodes.insert(
+                    entity.logical_id(),
+                    Some(SearchGraphNodeLocation {
+                        collection: name.clone(),
+                        physical_id: entity.id,
+                        aliases: Vec::new(),
+                    }),
+                );
+            }
+            EntityKind::GraphEdge(edge) => {
+                for endpoint in [&edge.from_node, &edge.to_node] {
+                    if let Ok(endpoint) = endpoint.parse() {
+                        edges.push(EntityId::new(endpoint), entity.id, collection, memory)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn node(
@@ -328,31 +549,57 @@ impl SearchGraphRead<'_> {
         Ok(resolved)
     }
 
+    /// `all_edges` replaces the in-memory indexes once any row is on disk.
     fn neighbors<'a>(
         &mut self,
         current: &str,
         max_edges: usize,
+        all_edges: &mut Option<GraphEdgeList>,
         hydrated: &mut HashMap<String, Option<UnifiedEntity>>,
         memory: &mut GraphMemory<'a>,
         policies: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     ) -> RedDBResult<&[SearchGraphNeighbor]> {
         if !self.adjacency.contains_key(current) {
             let logical = EntityId::new(current.parse().expect("numeric logical node ID"));
-            let mut last_seen = None;
-            let mut selection = SearchGraphSelection::new(max_edges, memory);
-            self.visit_incident_edge_candidates(logical, memory, |graph, ids, memory| {
-                graph.neighbors_batch(
-                    logical,
-                    ids,
-                    &mut last_seen,
-                    &mut selection,
-                    hydrated,
-                    memory,
-                    policies,
-                )?;
-                Ok(true)
-            })?;
-            let neighbors = selection.finish(self, hydrated, memory, policies)?;
+            if all_edges.is_none() && self.has_rows_on_disk()? {
+                *all_edges = Some(self.read_all_edges(memory)?);
+            }
+            let neighbors = loop {
+                let mut last_seen = None;
+                let mut selection = SearchGraphSelection::new(max_edges, memory);
+                let mut consume =
+                    |graph: &mut Self, ids: &[(EntityId, usize)], memory: &mut GraphMemory<'a>| {
+                        graph.neighbors_batch(
+                            logical,
+                            ids,
+                            &mut last_seen,
+                            &mut selection,
+                            hydrated,
+                            memory,
+                            policies,
+                        )?;
+                        Ok(true)
+                    };
+                if let Some(edges) = all_edges {
+                    let mut edges = edges.of(logical);
+                    loop {
+                        let batch: Vec<_> = edges.by_ref().take(EDGE_BATCH).collect();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        consume(self, &batch, memory)?;
+                    }
+                    break selection.finish(self, hydrated, memory, policies)?;
+                }
+                #[cfg(test)]
+                tests::run_before_index_read();
+                self.visit_incident_edge_candidates(logical, memory, consume)?;
+                if !self.has_rows_on_disk()? {
+                    break selection.finish(self, hydrated, memory, policies)?;
+                }
+                // A checkpoint may have moved rows out of the indexes meanwhile.
+                *all_edges = Some(self.read_all_edges(memory)?);
+            };
             memory.entry::<(String, Vec<SearchGraphNeighbor>)>(current.len())?;
             self.adjacency.insert(current.to_string(), neighbors);
         }
@@ -417,9 +664,7 @@ impl SearchGraphRead<'_> {
                 continue;
             }
             let collection = &self.collections[*collection_index];
-            let Some(entity) =
-                scratch.entity_if(self.store, collection, *id, |entity| self.visible(entity))?
-            else {
+            let Some(entity) = self.entity(collection, *id, &mut scratch)? else {
                 continue;
             };
             // An invisible copy cannot hide a visible copy in a later
@@ -534,6 +779,7 @@ impl RedDBRuntime {
             adjacency: HashMap::new(),
         };
         let mut hydrated: HashMap<String, Option<UnifiedEntity>> = HashMap::new();
+        let mut all_edges = None;
         let mut expanded = 0;
         // Map logical identity to the existing result slot without changing the
         // physical entity envelope used by the other context-search stages.
@@ -559,8 +805,14 @@ impl RedDBRuntime {
                 if depth >= max_depth {
                     continue;
                 }
-                let neighbors =
-                    graph.neighbors(&current, max_edges, &mut hydrated, memory, policies)?;
+                let neighbors = graph.neighbors(
+                    &current,
+                    max_edges,
+                    &mut all_edges,
+                    &mut hydrated,
+                    memory,
+                    policies,
+                )?;
                 for adjacent in neighbors {
                     let neighbor = &adjacent.logical_id;
                     function_budget::charge(1)?;
@@ -926,7 +1178,14 @@ mod tests {
                 adjacency: HashMap::new(),
             };
             let neighbors = graph
-                .neighbors("100", 1, &mut hydrated, &mut memory, &mut policies)
+                .neighbors(
+                    "100",
+                    1,
+                    &mut None,
+                    &mut hydrated,
+                    &mut memory,
+                    &mut policies,
+                )
                 .expect("ordered read");
             let actual: Vec<_> = neighbors
                 .iter()
@@ -1875,5 +2134,337 @@ mod tests {
             );
             assert!(scored.contains_key(&neighbor_id.raw()));
         }
+    }
+
+    thread_local! {
+        static BEFORE_INDEX_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Lets a test change storage right before a node's edges are read from
+    /// memory.
+    pub(super) fn run_before_index_read() {
+        if let Some(action) = BEFORE_INDEX_READ.take() {
+            action();
+        }
+    }
+
+    fn open_paged(path: &std::path::Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(path)
+                .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
+                .expect("paged storage profile")
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(1 << 30),
+        )
+        .expect("persistent graph runtime")
+    }
+
+    fn execute(runtime: &RedDBRuntime, query: &str) {
+        runtime
+            .execute_query(query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+
+    fn insert_nodes(runtime: &RedDBRuntime, collection: &str, labels: &[&str]) {
+        for label in labels {
+            execute(
+                runtime,
+                &format!(
+                    "INSERT INTO {collection} NODE (label, node_type) VALUES ('{label}', 'n')"
+                ),
+            );
+        }
+    }
+
+    fn node_id(runtime: &RedDBRuntime, label: &str) -> u64 {
+        crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, label)
+            .expect(label)
+            .logical_id()
+            .raw()
+    }
+
+    fn insert_edges(runtime: &RedDBRuntime, collection: &str, edges: &[(&str, &str)]) {
+        for (from, to) in edges {
+            let (from, to) = (node_id(runtime, from), node_id(runtime, to));
+            execute(
+                runtime,
+                &format!("INSERT INTO {collection} EDGE (label, from, to, weight) VALUES ('step', {from}, {to}, 1.0)"),
+            );
+        }
+    }
+
+    /// Labels of the nodes that a search for `seed` reached over edges.
+    fn reached(
+        runtime: &RedDBRuntime,
+        collections: Option<&[&str]>,
+        max_edges: usize,
+    ) -> Vec<String> {
+        let names = |names: &[&str]| names.iter().map(|name| (*name).into()).collect();
+        let result = runtime
+            .search_context(SearchContextInput {
+                query: "seed".into(),
+                field: None,
+                vector: None,
+                collections: collections.map(names),
+                graph_depth: Some(3),
+                graph_max_edges: Some(max_edges),
+                max_cross_refs: None,
+                follow_cross_refs: Some(false),
+                expand_graph: Some(true),
+                global_scan: Some(true),
+                reindex: Some(false),
+                limit: Some(25),
+                min_score: Some(0.0),
+            })
+            .expect("context search");
+        let (reached, direct): (Vec<_>, Vec<_>) = result
+            .graph
+            .nodes
+            .iter()
+            .partition(|node| matches!(node.discovery, DiscoveryMethod::GraphTraversal { .. }));
+        assert_eq!(direct.len(), 1, "the search found the seed itself");
+        labels(reached.into_iter().map(|node| &node.entity))
+    }
+
+    fn labels<'a>(nodes: impl Iterator<Item = &'a UnifiedEntity>) -> Vec<String> {
+        let mut labels: Vec<_> = nodes
+            .map(|node| match &node.kind {
+                EntityKind::GraphNode(kind) => kind.label.clone(),
+                other => panic!("{other:?} is not a node"),
+            })
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    /// As `reached`, from a seed that the caller already found.
+    fn expanded(runtime: &RedDBRuntime, max_edges: usize) -> Vec<String> {
+        let seed = crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, "seed")
+            .expect("seed");
+        let id = seed.id.raw();
+        let mut scored = HashMap::from([(
+            id,
+            (seed, 1.0, DiscoveryMethod::GlobalScan, "disk".to_string()),
+        )]);
+        runtime
+            .search_context_expand_graph(
+                &mut scored,
+                None,
+                3,
+                max_edges,
+                0.0,
+                &mut GraphMemory::new(runtime),
+                &mut HashMap::new(),
+            )
+            .expect("expansion");
+        scored.remove(&id);
+        labels(scored.values().map(|(entity, ..)| entity))
+    }
+
+    fn is_on_disk(runtime: &RedDBRuntime, collection: &str) -> bool {
+        runtime
+            .db()
+            .store()
+            .get_collection(collection)
+            .expect(collection)
+            .try_with_pinned_backing(|base| Ok(base.total_entities() > 0))
+            .expect("read base")
+            .unwrap_or(false)
+    }
+
+    /// `seed -> near -> far` on disk, then `far -> fresh` in memory.
+    fn paged_fixture(path: &std::path::Path, memory_collection: &str) -> RedDBRuntime {
+        let runtime = open_paged(path);
+        execute(&runtime, "CREATE GRAPH disk");
+        // The text index finds the seed after its row moved to disk.
+        let store = runtime.db().store();
+        store.context_index().set_collection_enabled("disk", true);
+        insert_nodes(&runtime, "disk", &["seed", "near", "far"]);
+        insert_edges(&runtime, "disk", &[("seed", "near"), ("near", "far")]);
+        runtime.checkpoint().expect("move the graph to disk");
+        assert!(is_on_disk(&runtime, "disk"));
+        if memory_collection != "disk" {
+            execute(&runtime, &format!("CREATE GRAPH {memory_collection}"));
+        }
+        insert_nodes(&runtime, memory_collection, &["fresh"]);
+        insert_edges(&runtime, memory_collection, &[("far", "fresh")]);
+        runtime
+    }
+
+    const EVERYTHING: [&str; 3] = ["far", "fresh", "near"];
+
+    #[test]
+    fn b182_context_search_expands_over_edges_on_disk() {
+        for memory_collection in ["disk", "memory"] {
+            let directory = tempfile::tempdir().expect("temporary database");
+            let path = directory.path().join("graph.rdb");
+            let runtime = paged_fixture(&path, memory_collection);
+            assert_eq!(reached(&runtime, None, 20), EVERYTHING, "partly on disk");
+            runtime.checkpoint().expect("move everything to disk");
+            assert_eq!(reached(&runtime, None, 20), EVERYTHING, "all on disk");
+            drop(runtime);
+            let runtime = open_paged(&path);
+            assert_eq!(expanded(&runtime, 20), EVERYTHING, "reopened");
+        }
+    }
+
+    #[test]
+    fn b182_edge_limit_picks_the_same_nodes_on_disk_and_in_memory() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = open_paged(&directory.path().join("graph.rdb"));
+        execute(&runtime, "CREATE GRAPH disk");
+        let others: Vec<String> = (0..300).map(|index| format!("n{index}")).collect();
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        insert_nodes(&runtime, "disk", &["seed"]);
+        insert_nodes(&runtime, "disk", &others);
+        // Parallel edges, a loop, incoming edges, and more than one batch.
+        let mut edges = vec![("seed", "n7"), ("seed", "n7"), ("seed", "seed")];
+        edges.extend(others[..200].iter().map(|other| ("seed", *other)));
+        edges.extend(others[200..].iter().map(|other| (*other, "seed")));
+        insert_edges(&runtime, "disk", &edges);
+        let limits = [1, 2, 3, 40, 1000];
+        let in_memory = limits.map(|limit| expanded(&runtime, limit));
+        assert_eq!(in_memory[4].len(), 300);
+        assert!(!is_on_disk(&runtime, "disk"));
+        runtime.checkpoint().expect("move the graph to disk");
+        assert!(is_on_disk(&runtime, "disk"));
+        assert_eq!(limits.map(|limit| expanded(&runtime, limit)), in_memory);
+    }
+
+    #[test]
+    fn b182_edges_to_old_node_versions_on_disk_still_lead_to_the_node() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let path = directory.path().join("graph.rdb");
+        let runtime = open_paged(&path);
+        execute(&runtime, "CREATE GRAPH disk");
+        insert_nodes(&runtime, "disk", &["seed", "near"]);
+        runtime
+            .vcs_set_versioned("disk", true)
+            .expect("keep versions");
+        let physical = |runtime: &RedDBRuntime| {
+            crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, "near")
+                .expect("near")
+                .id
+        };
+        let update = "UPDATE disk NODES SET score = 1 WHERE label = 'near'";
+        execute(&runtime, update);
+        let old = physical(&runtime);
+        assert_ne!(old.raw(), node_id(&runtime, "near"), "a second version");
+        let seed = node_id(&runtime, "seed");
+        let store = runtime.db().store();
+        store
+            .insert(
+                "disk",
+                UnifiedEntity::graph_edge(
+                    store.next_entity_id(),
+                    "step",
+                    seed.to_string(),
+                    old.raw().to_string(),
+                    1.0,
+                    HashMap::new(),
+                ),
+            )
+            .expect("edge to the physical ID");
+        execute(&runtime, update);
+        assert_ne!(physical(&runtime), old, "a third version");
+        assert_eq!(expanded(&runtime, 20), ["near"], "in memory");
+        runtime.checkpoint().expect("move the graph to disk");
+        assert!(is_on_disk(&runtime, "disk"));
+        assert_eq!(expanded(&runtime, 20), ["near"], "on disk");
+        execute(&runtime, "DELETE FROM disk WHERE label = 'near'");
+        assert!(expanded(&runtime, 20).is_empty(), "deleted");
+    }
+
+    #[test]
+    fn b182_checkpoint_during_the_search_does_not_lose_edges() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = open_paged(&directory.path().join("graph.rdb"));
+        execute(&runtime, "CREATE GRAPH disk");
+        insert_nodes(&runtime, "disk", &["seed", "near", "far"]);
+        insert_edges(&runtime, "disk", &[("seed", "near"), ("near", "far")]);
+        // A new database already has a system row on disk. Only the graph is
+        // in scope, so the search starts in memory.
+        assert!(!is_on_disk(&runtime, "disk"));
+        let checkpointing = runtime.clone();
+        BEFORE_INDEX_READ.set(Some(Box::new(move || {
+            checkpointing
+                .checkpoint()
+                .expect("checkpoint during search");
+        })));
+        assert_eq!(reached(&runtime, Some(&["disk"]), 20), ["far", "near"]);
+        assert!(
+            BEFORE_INDEX_READ.take().is_none(),
+            "the search used the indexes"
+        );
+        assert!(
+            is_on_disk(&runtime, "disk"),
+            "the checkpoint moved the graph"
+        );
+    }
+
+    #[test]
+    fn b182_disk_expansion_keeps_scope_and_policies() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+        use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = paged_fixture(&directory.path().join("graph.rdb"), "memory");
+        runtime.checkpoint().expect("move everything to disk");
+        assert!(is_on_disk(&runtime, "memory"));
+        assert_eq!(reached(&runtime, Some(&["disk"]), 20), ["far", "near"]);
+
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        const DENY: &str =
+            r#",{"effect":"deny","actions":["select"],"resources":["collection:memory"]}"#;
+        for (user, deny) in [("full", ""), ("limited", DENY)] {
+            auth.create_user(user, "password", Role::Write)
+                .expect("user");
+            let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{ALLOW}{deny}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("put policy");
+            auth.attach_policy(
+                PrincipalRef::User(UserId::platform(user)),
+                &format!("p_{user}"),
+            )
+            .expect("attach policy");
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(auth);
+        let as_user = |user: &str| {
+            let bundle = SnapshotBundle {
+                anonymous: false,
+                snapshot: None,
+                auth: Some((user.to_string(), Role::Write)),
+                auth_principal: Some(UserId::from_parts(None, user)),
+                tenant: None,
+                peer: Default::default(),
+            };
+            with_snapshot_bundle(&bundle, || reached(&runtime, None, 20))
+        };
+        assert_eq!(as_user("full"), EVERYTHING);
+        assert_eq!(as_user("limited"), ["far", "near"]);
+
+        for query in [
+            "CREATE POLICY nodes ON NODES OF disk USING (label != 'far')",
+            "CREATE POLICY edges ON EDGES OF disk USING (true)",
+            "ALTER TABLE disk ENABLE ROW LEVEL SECURITY",
+        ] {
+            execute(&runtime, query);
+        }
+        assert_eq!(as_user("full"), ["near"], "hidden node");
+        execute(&runtime, "DROP POLICY edges ON disk");
+        execute(
+            &runtime,
+            "CREATE POLICY edges ON EDGES OF disk USING (false)",
+        );
+        assert!(as_user("full").is_empty(), "hidden edges");
     }
 }
