@@ -431,50 +431,76 @@ fn the_first_start_after_an_upgrade_shows_what_the_old_version_showed() {
     }
 }
 
-#[test]
-fn a_kill_at_any_step_leaves_one_complete_history() {
-    for kind in KINDS {
-        for upgrade in [false, true] {
-            for point in [
-                "downloaded",
-                "replacement_noted",
-                "sidecar_set_aside",
-                "data_set_aside",
-                "set_aside_noted",
-                "sidecars_removed",
-                "installed",
-                "done",
-            ] {
-                let case = format!("{kind:?} upgrade={upgrade} {point}");
-                let store = Store::new(kind);
-                store.killed_with_unpublished_rows();
-                let expected = if upgrade {
-                    store.forget_claims("a");
-                    match kind {
-                        Kind::EmbeddedPaged => ROWS_OF_A,
-                        _ => "1=start 2=start 3=start",
-                    }
-                } else {
-                    store.taken_over("stop");
-                    ROWS_OF_B
-                };
-                for _ in 0..2 {
-                    let killed = store.run_with("a", &["rows"], &[(CRASH, point)]);
-                    // A single-file database has no other files to move, and
-                    // nothing is left to do after a kill at the last step.
-                    assert!(
-                        killed.code == Some(CRASHED)
-                            || matches!(point, "sidecar_set_aside" | "done"),
-                        "{case}: {}",
-                        killed.log
-                    );
-                }
-                let back = store.run("a", &["rows"]).ok();
-                assert_eq!(back.rows, [expected], "{case}: {}", back.log);
-                assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
+/// Kill the server at each step of a start that replaces its files. One test
+/// for each case, because each needs dozens of server starts.
+fn kill_at_any_step(kind: Kind, upgrade: bool) {
+    for point in [
+        "downloaded",
+        "replacement_noted",
+        "sidecar_set_aside",
+        "data_set_aside",
+        "set_aside_noted",
+        "sidecars_removed",
+        "installed",
+        "done",
+    ] {
+        let case = format!("{kind:?} upgrade={upgrade} {point}");
+        let store = Store::new(kind);
+        store.killed_with_unpublished_rows();
+        let expected = if upgrade {
+            store.forget_claims("a");
+            match kind {
+                Kind::EmbeddedPaged => ROWS_OF_A,
+                _ => "1=start 2=start 3=start",
             }
+        } else {
+            store.taken_over("stop");
+            ROWS_OF_B
+        };
+        for _ in 0..2 {
+            let killed = store.run_with("a", &["rows"], &[(CRASH, point)]);
+            // A single-file database has no other files to move, and
+            // nothing is left to do after a kill at the last step.
+            assert!(
+                killed.code == Some(CRASHED) || matches!(point, "sidecar_set_aside" | "done"),
+                "{case}: {}",
+                killed.log
+            );
         }
+        let back = store.run("a", &["rows"]).ok();
+        assert_eq!(back.rows, [expected], "{case}: {}", back.log);
+        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
     }
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_embedded() {
+    kill_at_any_step(Kind::Embedded, false);
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_embedded_upgrade() {
+    kill_at_any_step(Kind::Embedded, true);
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_paged() {
+    kill_at_any_step(Kind::EmbeddedPaged, false);
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_paged_upgrade() {
+    kill_at_any_step(Kind::EmbeddedPaged, true);
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_serverless() {
+    kill_at_any_step(Kind::Serverless, false);
+}
+
+#[test]
+fn a_kill_at_any_step_leaves_one_complete_history_serverless_upgrade() {
+    kill_at_any_step(Kind::Serverless, true);
 }
 
 #[test]
