@@ -15,8 +15,18 @@ use std::time::{Duration, Instant};
 use reddb::server::RedDBServer;
 
 fn boot(handler_timeout: Duration) -> (support::TempDbFile, String, RedDBServer) {
+    boot_with_workers(handler_timeout, None)
+}
+
+fn boot_with_workers(
+    handler_timeout: Duration,
+    workers: Option<usize>,
+) -> (support::TempDbFile, String, RedDBServer) {
     let (db, runtime) = support::persistent_runtime("http-handler-deadline");
-    let server = RedDBServer::new(runtime).with_handler_timeout(handler_timeout);
+    let mut server = RedDBServer::new(runtime).with_handler_timeout(handler_timeout);
+    if let Some(workers) = workers {
+        server = server.with_http_execution_workers(workers);
+    }
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap().to_string();
     let server_clone = server.clone();
@@ -144,8 +154,27 @@ fn fast_request_unaffected_by_deadline() {
 }
 
 #[test]
-fn query_deadline_makes_readiness_fail_until_query_progress_resumes() {
-    let (_db, addr, server) = boot(Duration::from_millis(200));
+fn one_late_statement_leaves_the_server_ready() {
+    let (_db, addr, server) = boot_with_workers(Duration::from_millis(200), Some(2));
+    server.set_test_slow_inject_ms(u64::MAX);
+    let (timed_out, _) = send_query(&addr, Duration::from_secs(5));
+    assert!(timed_out.contains("handler_deadline_exceeded"));
+
+    // It still runs. The other place is free, so requests can come (B-761).
+    for path in ["/health/ready", "/health/startup"] {
+        let (ready, _) = send_get(&addr, path, Duration::from_secs(5));
+        assert!(ready.starts_with("HTTP/1.1 200"), "{path}: {ready:?}");
+        assert!(
+            ready.contains("overdue_executions") && ready.contains("HTTP POST /query"),
+            "{path}: {ready:?}"
+        );
+    }
+    server.set_test_slow_inject_ms(0);
+}
+
+#[test]
+fn late_statements_in_every_place_make_readiness_fail_until_one_finishes() {
+    let (_db, addr, server) = boot_with_workers(Duration::from_millis(200), Some(1));
 
     // Hold the blocking worker behind a deterministic test gate. Unlike a
     // fixed sleep, this cannot finish before the readiness assertion when the
