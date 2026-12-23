@@ -5801,6 +5801,41 @@ mod presence_integration_tests {
     }
 
     #[test]
+    fn probe_outcome_of_failed_inserts() {
+        for kept in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let options = if kept {
+                RedDBOptions::persistent(dir.path().join("p.rdb"))
+            } else {
+                RedDBOptions::in_memory()
+            };
+            let rt = RedDBRuntime::with_options(options).unwrap();
+            let (mut ok, mut failed, mut rows, mut events) = (0u64, 0u64, 0u64, 0u64);
+            for n in 0..40 {
+                rt.execute_query(&format!("CREATE QUEUE q{n} MAX_SIZE 1")).unwrap();
+                rt.execute_query(&format!("CREATE TABLE t{n} (id INT) WITH EVENTS TO q{n}")).unwrap();
+                rt.execute_query(&format!("INSERT INTO t{n} (id) VALUES (0)")).unwrap();
+                let start = std::sync::Barrier::new(8);
+                std::thread::scope(|scope| {
+                    let all: Vec<_> = (1..=8).map(|id| {
+                        let (rt, start) = (&rt, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            rt.execute_query(&format!("INSERT INTO t{n} (id) VALUES ({id})")).is_ok()
+                        })
+                    }).collect();
+                    for one in all {
+                        if one.join().unwrap() { ok += 1 } else { failed += 1 }
+                    }
+                });
+                rows += rt.execute_query(&format!("SELECT id FROM t{n} WHERE id > 0")).unwrap().result.records.len() as u64;
+                events += queue_len(&rt, &format!("q{n}_outbox_dlq"));
+            }
+            println!("PROBE persistent={kept} ok={ok} failed={failed} rows={rows} events={events}");
+        }
+    }
+
+    #[test]
     fn writers_that_fill_an_event_queue_together_all_succeed() {
         const WRITERS: u64 = 8;
         const QUEUES: usize = 40;
