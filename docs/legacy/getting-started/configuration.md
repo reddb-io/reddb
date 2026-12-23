@@ -238,6 +238,10 @@ red server \
 
 ### Replica Mode
 
+If the primary already has several MB of rows, first set `REDDB_GRPC_MAX_MESSAGE_BYTES`
+on both servers. See
+[Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+
 ```bash
 red replica \
   --primary-addr http://primary-host:55055 \
