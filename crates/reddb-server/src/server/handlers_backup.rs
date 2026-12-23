@@ -127,6 +127,12 @@ impl RedDBServer {
                     "duration_ms".to_string(),
                     JsonValue::Number(result.duration_ms as f64),
                 );
+                if !result.uploaded {
+                    object.insert(
+                        "message".to_string(),
+                        JsonValue::String(crate::replication::scheduler::NOT_UPLOADED.to_string()),
+                    );
+                }
                 JsonValue::Object(object)
             },
         )

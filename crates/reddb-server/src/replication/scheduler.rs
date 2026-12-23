@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Said when a backup succeeds without a remote store.
+pub(crate) const NOT_UPLOADED: &str = "no remote store is configured, so no copy left this server";
+
 /// Result of a backup operation.
 #[derive(Debug, Clone)]
 pub struct BackupResult {

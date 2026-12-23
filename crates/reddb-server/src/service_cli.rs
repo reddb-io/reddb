@@ -276,7 +276,7 @@ const BACKUP_KIND_META: &str = "red.boot.backup.backend_kind";
 /// the lag-monitor wiring entirely.
 const BACKUP_PAUSE_ON_LAG_META: &str = "red.boot.backup.pause_on_lag_secs";
 
-use crate::api::NO_AUTH_META;
+use crate::api::{NO_AUTH_META, REMOTE_BACKEND_PROBLEM_META};
 
 /// Loud, unmissable warning printed when the operator opts into
 /// anonymous access via `--no-auth` / `--dev`. Goes to stderr (always
@@ -452,16 +452,24 @@ impl ServerCommandConfig {
         // precedence. On Err, surface the partial-config message so
         // boot exits non-zero with a clear operator message. On
         // Ok(None), fall through to the legacy backend-from-env path.
-        match crate::backup_bootstrap::from_env(|k| std::env::var(k).ok()) {
+        let backend = match crate::backup_bootstrap::from_env(|k| std::env::var(k).ok()) {
             Err(msg) => {
                 return Err(format!("backup bootstrap: {msg}"));
             }
             Ok(Some(cfg)) => {
                 apply_backup_config(&mut options, &cfg);
+                "s3".to_string()
             }
             Ok(None) => {
                 configure_remote_backend_from_env(&mut options);
+                remote_backend_name()
             }
+        };
+        if options.remote_backend.is_none() && !matches!(backend.as_str(), "none" | "") {
+            options.metadata.insert(
+                REMOTE_BACKEND_PROBLEM_META.to_string(),
+                remote_backend_problem(&backend),
+            );
         }
 
         // A remote backend can be lease-only. Only explicit backup-task
@@ -1036,16 +1044,37 @@ fn periodic_loop<F: FnMut()>(
     }
 }
 
+fn remote_backend_name() -> String {
+    env_nonempty("RED_BACKEND")
+        .or_else(|| env_nonempty("REDDB_REMOTE_BACKEND"))
+        .unwrap_or_else(|| "none".to_string())
+        .to_ascii_lowercase()
+}
+
+/// Explain why `backend` was named in the environment but not set up.
+fn remote_backend_problem(backend: &str) -> String {
+    let reason = match backend {
+        "s3" | "minio" | "r2" if cfg!(not(feature = "backend-s3")) => {
+            "this build has no S3 support (Cargo feature `backend-s3`)"
+        }
+        "s3" | "minio" | "r2" => {
+            "RED_S3_ENDPOINT, RED_S3_BUCKET, RED_S3_ACCESS_KEY and RED_S3_SECRET_KEY are required"
+        }
+        "nfs" | "efs" => "RED_NFS_PATH or RED_REMOTE_KEY is required",
+        "fs" | "local" => "RED_FS_PATH or RED_REMOTE_KEY is required",
+        "http" => "RED_HTTP_BACKEND_URL is required",
+        _ => "the supported values are s3, nfs, fs, http and none",
+    };
+    format!("the remote store `{backend}` can't be used: {reason}")
+}
+
 fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
     // PLAN.md (cloud-agnostic) — prefer the new spelling
     // `RED_BACKEND`; accept the legacy `REDDB_REMOTE_BACKEND` for
     // existing dev installs. `none` (default) means standalone — no
     // remote backend, valid for development and on-prem without
     // remote.
-    let backend = env_nonempty("RED_BACKEND")
-        .or_else(|| env_nonempty("REDDB_REMOTE_BACKEND"))
-        .unwrap_or_else(|| "none".to_string())
-        .to_ascii_lowercase();
+    let backend = remote_backend_name();
 
     match backend.as_str() {
         // Universal S3-compatible — covers AWS, R2, MinIO, Ceph,
@@ -2004,6 +2033,10 @@ fn build_runtime_with_bootstrap(
         &runtime,
     );
     let telemetry_guard = crate::telemetry::init(merged);
+    // The options are resolved before logging starts, so repeat it here.
+    if let Some(problem) = db_options.metadata.get(REMOTE_BACKEND_PROBLEM_META) {
+        tracing::warn!(target: "reddb::backup", "{problem}; no backup will be uploaded");
+    }
     if let Some(limit) = runtime.db().store().config().resident_memory_bytes_max {
         tracing::info!(
             target: "reddb::storage::residency",
@@ -5114,6 +5147,71 @@ mod tests {
         assert_eq!(readiness.failed.len(), 1);
         assert!(!readiness.failed[0].explicit);
         assert_eq!(readiness.failed[0].bind_addr, addr);
+    }
+
+    #[test]
+    fn b369_a_store_that_cannot_be_used_fails_the_backup() {
+        const KEYS: [&str; 11] = [
+            "RED_BACKEND",
+            "REDDB_REMOTE_BACKEND",
+            "RED_FS_PATH",
+            "REDDB_FS_PATH",
+            "RED_NFS_PATH",
+            "REDDB_NFS_PATH",
+            "RED_REMOTE_KEY",
+            "REDDB_REMOTE_KEY",
+            "RED_HTTP_BACKEND_URL",
+            "REDDB_HTTP_BACKEND_URL",
+            "RED_S3_ENDPOINT",
+        ];
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let clear = || {
+            clear_preset_env();
+            clear_backup_env();
+            for key in KEYS {
+                // SAFETY: env serialised by `no_auth_env_lock`.
+                unsafe { std::env::remove_var(key) };
+            }
+        };
+        let s3 = if cfg!(feature = "backend-s3") {
+            "RED_S3_ENDPOINT"
+        } else {
+            "this build has no S3 support"
+        };
+        for (backend, expected) in [
+            ("s3", s3),
+            ("R2", s3),
+            ("fs", "RED_FS_PATH"),
+            ("nfs", "RED_NFS_PATH"),
+            ("http", "RED_HTTP_BACKEND_URL"),
+            ("turso", "supported values"),
+        ] {
+            clear();
+            // SAFETY: env serialised by `no_auth_env_lock`.
+            unsafe { std::env::set_var("RED_BACKEND", backend) };
+            let options = no_auth_test_config(true).to_db_options().expect("options");
+            let runtime = RedDBRuntime::with_options(options).expect("the server still starts");
+            let error = runtime.trigger_backup().expect_err(backend).to_string();
+            assert!(
+                error.contains(&format!("`{}`", backend.to_lowercase()))
+                    && error.contains(expected),
+                "{backend}: {error}"
+            );
+            assert_eq!(runtime.backup_status().total_backups, 0, "{backend}");
+        }
+
+        // Without a remote store the local snapshot is still a success.
+        for backend in [None, Some("none")] {
+            clear();
+            if let Some(backend) = backend {
+                // SAFETY: env serialised by `no_auth_env_lock`.
+                unsafe { std::env::set_var("RED_BACKEND", backend) };
+            }
+            let options = no_auth_test_config(true).to_db_options().expect("options");
+            let runtime = RedDBRuntime::with_options(options).expect("runtime");
+            assert!(!runtime.trigger_backup().expect("snapshot").uploaded);
+        }
+        clear();
     }
 
     #[test]

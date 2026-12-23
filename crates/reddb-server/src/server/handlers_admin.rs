@@ -328,6 +328,12 @@ impl RedDBServer {
                 for (k, v) in details {
                     object.insert(k, v);
                 }
+                if !result.uploaded {
+                    object.insert(
+                        "message".to_string(),
+                        JsonValue::String(crate::replication::scheduler::NOT_UPLOADED.to_string()),
+                    );
+                }
                 json_response(200, JsonValue::Object(object))
             }
             Err(err) => {
