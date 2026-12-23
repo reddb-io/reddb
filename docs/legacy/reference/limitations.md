@@ -82,7 +82,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **Text:** `CAST('007' AS TEXT)` doesn't help. Add a space at the end and remove it with
   `TRIM`: `TRIM('007 ')`, or `TRIM(' ')` for empty text. `INSERT ... VALUES` and
-  `UPDATE c SET code = '007'` store the text right without this.
+  `UPDATE c SET code = '007' WHERE id = 1` store the text right without this.
 
   **Numbers:** write `CAST(n AS FLOAT) / 2` or `n * 0.5`. Inside `SUM` and `AVG`, both
   give `NULL` up to v1.62.23 and are right from v1.62.24. In both versions, a `JOIN` of
