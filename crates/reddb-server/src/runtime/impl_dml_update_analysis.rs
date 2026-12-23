@@ -456,6 +456,83 @@ mod tests {
     }
 
     #[test]
+    fn an_update_in_a_transaction_reads_its_own_rows_after_a_savepoint() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = counters(50);
+        set_current_connection_id(875_301);
+        for sql in [
+            "BEGIN",
+            "UPDATE counters SET n = n + 1",
+            "SAVEPOINT kept",
+            "UPDATE counters SET n = n + 10",
+            "ROLLBACK TO SAVEPOINT kept",
+            "UPDATE counters SET n = n + 100 WHERE id < 25",
+            "SAVEPOINT released",
+            "UPDATE counters SET n = n + 1000",
+            "RELEASE SAVEPOINT released",
+            "UPDATE counters SET n = n + 10000",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let expected: Vec<i64> = (0..50)
+            .map(|id| if id < 25 { 11_101 } else { 11_001 })
+            .collect();
+        assert_eq!(values(&runtime), expected);
+        runtime.execute_query("COMMIT").expect("commit");
+        clear_current_connection_id();
+        assert_eq!(values(&runtime), expected);
+    }
+
+    #[test]
+    fn writers_of_the_same_rows_lose_no_update() {
+        for writers in [2_u64, 8] {
+            const STATEMENTS: usize = 20;
+            let runtime = counters(60);
+            let threads: Vec<_> = (0..writers)
+                .map(|writer| {
+                    let runtime = runtime.clone();
+                    std::thread::spawn(move || {
+                        use crate::runtime::mvcc::{
+                            clear_current_connection_id, set_current_connection_id,
+                        };
+                        set_current_connection_id(875_400 + writer);
+                        let mut done = 0;
+                        for statement in 0..STATEMENTS {
+                            // Every other one commits later than it writes.
+                            let transaction = statement % 2 == 0;
+                            let run = |sql: &str| runtime.execute_query(sql);
+                            if transaction {
+                                run("BEGIN").expect("begin");
+                            }
+                            let mut result = run("UPDATE counters SET n = n + 1").map(|_| ());
+                            if transaction {
+                                std::thread::yield_now();
+                                let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+                                result = result.and(run(end).map(|_| ()));
+                            }
+                            match result {
+                                Ok(()) => done += 1,
+                                Err(error) => assert!(
+                                    error.to_string().contains("conflict"),
+                                    "unexpected error: {error}"
+                                ),
+                            }
+                        }
+                        clear_current_connection_id();
+                        done
+                    })
+                })
+                .collect();
+            let done: i64 = threads
+                .into_iter()
+                .map(|thread| thread.join().expect("writer"))
+                .sum();
+            assert!(done > 0, "no statement of {writers} writers succeeded");
+            assert_eq!(values(&runtime), vec![done; 60], "{writers} writers");
+        }
+    }
+
+    #[test]
     fn an_update_reads_what_a_transaction_committed_after_its_first_snapshot() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use std::sync::{mpsc, Mutex};
