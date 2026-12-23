@@ -260,4 +260,4 @@ See [Docker Deployment](/deployment/docker.md) for a complete primary + replica 
 For a terminal-first walkthrough, see [Read Replica Tutorial](/guides/read-replica-tutorial.md).
 
 > [!NOTE]
-> Multi-region replication and automatic failover are planned for a future release. Currently, replication is single-region with manual failover.
+> Multi-region replication and automatic failover are planned for a future release. Currently, replication is single-region with manual failover. Don't set `REDDB_SUPERVISOR_PEERS`: it turns on an automatic failover that [can lose confirmed rows](../reference/limitations.md#known-issues).

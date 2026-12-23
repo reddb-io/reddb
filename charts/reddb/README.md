@@ -106,6 +106,12 @@ key to the Secret. Use `replication.credentials.existingSecret` for another Secr
 | `primary-replica` | 1 primary StatefulSet + `N` replica StatefulSet (`replica.replicaCount`) | `primary-replica-production-ha` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
 | `cluster` | `3N+` symmetric StatefulSet (`RF=3`) with stable pod DNS & private headless gRPC | `cluster` | Required (1 pod/node) | Default (`maxUnavailable: 1`, `N >= 2`) | Required (`Secret`) |
 
+**Automatic failover:** in `cluster` mode the chart sets `REDDB_SUPERVISOR_PEERS`.
+For a primary with replicas, that variable
+[can lose confirmed rows](../../docs/legacy/reference/limitations.md#known-issues) in
+a failover. We have not tested `cluster` mode for this problem. The chart doesn't set
+the variable in `primary-replica` mode, so don't add it there.
+
 ## Stateless cluster router
 
 Set `router.enabled=true` in `mode=cluster` to send clients through a separate
