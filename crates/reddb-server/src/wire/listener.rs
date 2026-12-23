@@ -661,7 +661,8 @@ pub(crate) fn handle_execute_prepared_or_moved(
     // emit the wire frame without ever materialising `UnifiedRecord`.
     // The scan declines every caller and table that needs a check.
     // Same kill switch as MSG_QUERY_BINARY (`REDDB_DISABLE_DIRECT_SCAN`).
-    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() {
+    if !direct_scan_disabled() && runtime.cluster_coordinator().is_none() && !bound.names_a_scope()
+    {
         if let Some(reddb_rql::ast::QueryExpr::Table(tq)) = bound.prepared_expr() {
             if let Some(resp) = super::query_direct::try_direct_scan(runtime, tq) {
                 return Ok(resp);
@@ -1134,6 +1135,29 @@ mod tests {
         assert!(runtime.cdc_current_lsn() > 0);
 
         cleanup(&data_path);
+    }
+
+    #[test]
+    fn execute_prepared_runs_in_the_tenant_that_it_names() {
+        let runtime = create_runtime();
+        for sql in [
+            "CREATE TABLE ten (id INT, org TEXT, val TEXT)",
+            "INSERT INTO ten (id, org, val) VALUES (1, 'acme', 'A'), (2, 'globex', 'G')",
+            "ALTER TABLE ten ENABLE TENANCY ON (org)",
+        ] {
+            runtime.execute_query(sql).unwrap();
+        }
+        let mut stmts = PreparedStatements::default();
+        for (id, tenant) in [(1, "acme"), (2, "globex"), (3, "none")] {
+            let sql = format!("WITHIN TENANT '{tenant}' SELECT id, val FROM ten WHERE id >= 1");
+            let prepared = handle_prepare(&runtime, &prepare_payload(id, &sql), &mut stmts);
+            assert_eq!(prepared.get(4), Some(&MSG_PREPARED_OK), "{sql}");
+            // The tenant is no value that a client gives.
+            assert_eq!(stmts.wire_ids[&id].1, 1, "{sql}");
+            let params = [Value::Integer(1)];
+            let answer = handle_execute_prepared(&runtime, &execute_payload(id, &params), &stmts);
+            assert_eq!(answer, handle_query(&runtime, sql.as_bytes()), "{sql}");
+        }
     }
 
     #[test]
