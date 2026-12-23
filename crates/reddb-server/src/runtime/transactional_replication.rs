@@ -2432,6 +2432,7 @@ impl RedDBRuntime {
             return self.recover_transactional_replication();
         }
         let _publication = self.inner.logical_publication.lock();
+        let published_head = primary.current_logical_lsn();
         let ready: Vec<(EntityId, u64, Vec<DurableLogicalRecord>)> = {
             let mut tracker = self.inner.outbox_tracker.lock();
             if !tracker.seeded {
@@ -2466,7 +2467,11 @@ impl RedDBRuntime {
                     .ready_to_publish
                     .remove(&first_lsn)
                     .expect("checked");
-                drained.push(entry);
+                // A scan that met a later unfinished write has published this
+                // entry and left it here. The segment refuses a second copy.
+                if entry.1 > published_head {
+                    drained.push(entry);
+                }
             }
             drained
         };
@@ -2987,6 +2992,69 @@ mod receipt_tests {
             assert_eq!(published.last(), Some(&(base + 2)));
             assert_eq!(published.first() == Some(&(base + 1)), !earlier_fails);
         }
+    }
+
+    /// B-554: a scan publishes a finished write and keeps it in the tracker
+    /// when a later write is unfinished. Its own writer must not send it again.
+    #[test]
+    fn a_write_that_a_scan_published_is_not_published_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let rt = b406_open_primary(&directory.path().join("twice.rdb"));
+        rt.execute_query("CREATE TABLE items (id INTEGER)").unwrap();
+        let primary = rt.primary_replication().unwrap();
+        let _stream = primary.register_active_wal_stream();
+        rt.execute_query("INSERT INTO items (id) VALUES (1)")
+            .unwrap();
+        primary.sync_durable_projections().unwrap();
+        assert!(rt.inner.outbox_tracker.lock().seeded);
+        let base = primary.current_logical_lsn();
+        let written = primary.projection_stats().3;
+
+        let store = rt.db().store();
+        let stage = || {
+            rt.enqueue_autocommit_primary_outbox_with_actions(
+                "items",
+                store.next_entity_id(),
+                "table",
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let StagedPrimaryOutbox::PendingFsync {
+            mut wal_pending,
+            wal_actions,
+            outbox,
+        } = stage()
+        else {
+            panic!("the first write is already finished");
+        };
+        let later = stage();
+        store
+            .complete_grouped_actions_with_resident(&mut wal_pending, &wal_actions, true)
+            .unwrap();
+        // The first writer has announced its write, but not published it yet.
+        {
+            let mut tracker = rt.inner.outbox_tracker.lock();
+            tracker.inflight_wal_coords.remove(&outbox.last_lsn);
+            tracker.ready_to_publish.insert(
+                outbox.first_lsn,
+                (outbox.outbox_id, outbox.last_lsn, outbox.durable_records),
+            );
+        }
+        rt.inner.pending_outbox_lsns.lock().remove(&outbox.last_lsn);
+
+        rt.recover_transactional_replication().unwrap();
+        assert_eq!(primary.current_logical_lsn(), base + 1);
+        assert_eq!(rt.inner.outbox_tracker.lock().ready_to_publish.len(), 1);
+        rt.publish_ready_outboxes_fast().unwrap();
+        primary.sync_durable_projections().unwrap();
+        assert_eq!(primary.projection_stats().3 - written, 1, "sent twice");
+
+        rt.complete_staged_primary_outbox_with_rollback(later, || {})
+            .unwrap();
+        assert_eq!(b406_published(&rt, base), [base + 1, base + 2]);
+        assert_eq!(primary.projection_stats().3 - written, 2);
     }
 
     /// B-406: a write that fails after it got its number leaves that number
