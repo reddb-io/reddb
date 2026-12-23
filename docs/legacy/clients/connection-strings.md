@@ -138,7 +138,7 @@ red server \
 ```
 
 Full flag / env-var reference:
-[`docs/security/transport-tls.md`](../security/transport-tls.md#grpc-agent-b-this-round).
+[`docs/security/transport-tls.md`](../security/transport-tls.md).
 
 ### Topology discovery (primary + read replicas)
 

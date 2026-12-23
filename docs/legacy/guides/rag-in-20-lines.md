@@ -169,7 +169,6 @@ error. Keep the JSON, and run `MODEL_REGISTER` again after every start.
 - [ASK your database](ask-your-database.md) — full semantic search
   tutorial (context indexes, auto-embed columns, natural-language
   questions)
-- [Vector engine](/vectors/engine.md) — indexes, quantisation, ANN
+- [Vector engine](/vectors/hnsw.md) — indexes, quantisation, ANN
   parameters
-- [Semantic cache internals](/data-models/semantic-cache.md) — LRU,
-  TTL, cosine threshold tuning *(coming soon)*
+- [Cache](/data-models/cache.md) — which cache for which job

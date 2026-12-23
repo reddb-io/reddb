@@ -64,10 +64,7 @@ job "reddb" {
         RED_S3_REGION            = "auto"
         RED_AUTO_RESTORE         = "true"
         # This setup makes no online backups. See docs/legacy/operations/backup.md
-        RED_LOG_FORMAT           = "json"
-        RED_LOG_LEVEL            = "info"
         RED_LEASE_REQUIRED       = "true"
-        RED_SHUTDOWN_TIMEOUT_SECS = "60"
       }
 
       vault {

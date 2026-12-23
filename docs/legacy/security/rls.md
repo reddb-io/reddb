@@ -218,7 +218,7 @@ directly, such as `owner`: with `properties.owner`, `MATCH` works but
 `SELECT` returns no rows. For vectors, a policy on `metadata` works with
 `VECTOR SEARCH`, but `SELECT * FROM articles` returns no rows. Dotted
 paths work on any of them (same resolver as
-[Multi-Tenancy dotted paths](multi-tenancy.md#dotted-paths—json-native-tenancy)).
+[Multi-Tenancy dotted paths](multi-tenancy.md#dotted-paths--json-native-tenancy)).
 
 Legacy `TABLE` policies on the same collection still apply to
 non-tabular reads for backwards compatibility — `CREATE TABLE ...

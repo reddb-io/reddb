@@ -232,5 +232,5 @@ Per-row authorization on top of authentication:
 - **Password Hashing**: Secure password storage
 - **`Secret` column type**: Transparent AES-256-GCM field-level encryption, keyed by the vault
 - **`Password` column type**: argon2id hashing with `VERIFY_PASSWORD()` comparator
-- **`_FILE` secrets convention**: every sensitive env var (`RED_ADMIN_TOKEN`, `RED_S3_SECRET_KEY`, `RED_BACKEND_HTTP_AUTH`, …) honours an `*_FILE` companion that wins over the inline value. Pairs with Kubernetes Secrets, Docker secrets, and systemd `LoadCredential`.
-- **Live secret rotation via SIGHUP**: sending `SIGHUP` records a reload event and re-reads per-request `*_FILE` secrets on their next use. TLS listener certs are loaded at listener start; rotate those with a restart or rolling restart.
+- **`_FILE` secrets convention**: every sensitive env var (`RED_ADMIN_TOKEN`, `RED_S3_SECRET_KEY`, `RED_HTTP_BACKEND_AUTH_HEADER`, …) honours an `*_FILE` companion. Set only one of the two. Pairs with Kubernetes Secrets, Docker secrets, and systemd `LoadCredential`.
+- **New admin token without a restart**: with `RED_ADMIN_TOKEN_FILE`, a new token works as soon as the file has it. Storage credentials and TLS certificates are loaded at the start and need a restart or rolling restart.

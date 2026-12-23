@@ -52,7 +52,7 @@ error line. A trailing summary compares gaps.
 
 The RedDB image ships with "opinionated but safe" defaults. Every
 Tier A config matrix key self-heals on first boot — see
-[`config-matrix.md`](./config-matrix.md) when it lands. Operators
+[`config_matrix.rs`](../../../crates/reddb-server/src/runtime/config_matrix.rs). Operators
 override knobs via:
 
 ### Environment variables

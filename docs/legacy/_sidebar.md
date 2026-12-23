@@ -129,9 +129,9 @@
   - [MVCC Read Resolver](/prd/mvcc-read-resolver-table-row-visibility.md)
 
 - **ADRs**
-  - [0001 — RedWire TCP Protocol](/adr/0001-redwire-tcp-protocol.md)
-  - [0006 — Tiered Blob Cache](/adr/0006-tiered-blob-cache.md)
-  - [0019 — Rid and Multi-Model Update Surface](/adr/0019-rid-and-multimodel-update-surface.md)
+  - [0001 — RedWire TCP Protocol](../../.red/adr/0001-redwire-tcp-protocol.md)
+  - [0006 — Tiered Blob Cache](../../.red/adr/0006-tiered-blob-cache.md)
+  - [0019 — Rid and Multi-Model Update Surface](../../.red/adr/0019-rid-and-multimodel-update-surface.md)
 
 - **Vector Engine**
   - [HNSW Index](/vectors/hnsw.md)
@@ -170,9 +170,9 @@
 
 - **Backup & Recovery**
   - [Back Up and Restore](/operations/backup.md)
-  - [CDC (Change Data Capture)](/api/http.md#cdc--change-data-capture)
+  - [CDC (Change Data Capture)](/api/http.md#cdc----change-data-capture)
   - [Scheduled Backups](/api/http.md#backups)
-  - [WAL Archiving](/getting-started/configuration.md#backup--recovery-redbackup)
+  - [WAL Archiving](/getting-started/configuration.md#backup--recovery-backup-wal-cdc)
   - [Remote Backends](/deployment/backends.md)
   - [Metrics Compatibility](/operations/metrics-compatibility.md)
 

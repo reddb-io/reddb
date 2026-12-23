@@ -28,8 +28,6 @@ SourceConfiguration:
         RED_S3_BUCKET: "reddb-prod"
         RED_AUTO_RESTORE: "true"
         # This setup makes no online backups. See docs/legacy/operations/backup.md
-        RED_LOG_FORMAT: "json"
-        RED_LOG_LEVEL: "info"
         RED_LEASE_REQUIRED: "true"
       RuntimeEnvironmentSecrets:
         # Encrypted-vault key — emitted by bootstrapping the real database

@@ -152,11 +152,14 @@ ExecStart=/usr/local/bin/red tick --bind 127.0.0.1:5000 --operations maintenance
 Description=Run RedDB maintenance every 5 minutes
 
 [Timer]
+OnBootSec=5m
 OnUnitActiveSec=5m
-Persistent=true
 
 [Install]
 WantedBy=timers.target
 ```
+
+Start it with `systemctl enable --now reddb-tick.timer`. With `--require-auth`, `/tick` needs
+a login: use `curl` with a token instead of `red tick`.
 
 For Kubernetes, run the same command as a `CronJob` that targets the service DNS name.

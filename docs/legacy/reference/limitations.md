@@ -1683,10 +1683,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as
 pending. See
-[`src/storage/query/executors/window.rs`](../../src/storage/query/executors/window.rs),
-[`src/storage/query/executors/cte.rs`](../../src/storage/query/executors/cte.rs),
+[`window.rs`](../../../crates/reddb-engine/src/query/executors/window.rs),
+[`cte.rs`](../../../crates/reddb-server/src/storage/query/executors/cte.rs),
 and
-[`src/storage/query/executors/aggregation.rs`](../../src/storage/query/executors/aggregation.rs)
+[`aggregation.rs`](../../../crates/reddb-engine/src/query/executors/aggregation.rs)
 for the surface.
 
 ## Planned for Future Releases

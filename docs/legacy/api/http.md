@@ -1137,7 +1137,7 @@ The server never removes old backups, and each one is a full copy. See
 The log archive doesn't let you restore to a chosen time yet. You can only go
 back to the moment of a backup.
 
-See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-redbackup) for the full list of keys.
+See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-backup-wal-cdc) for the full list of keys.
 
 ## Graph Analytics
 

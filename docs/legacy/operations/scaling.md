@@ -71,7 +71,7 @@ Alert thresholds (suggested, tune per workload):
 | `reddb_replica_lag_seconds` | 30s | 300s |
 | `reddb_replica_apply_errors_total{kind="divergence"}` | 0 (any) | 0 (any) — page immediately |
 
-Replica-side `apply_health` is in `/admin/status` under `replica.apply_health`. Possible values: `ok`, `healthy`, `connecting`, `stalled_gap`, `divergence`, `apply_error`.
+Replica-side `apply_health` is in `/admin/status` under `replica.apply_health`. Possible values: `healthy`, `connecting`, `stalled_gap`, `divergence`, `apply_error`.
 
 ## Bootstrapping a new replica
 
@@ -79,9 +79,19 @@ Replica-side `apply_health` is in `/admin/status` under `replica.apply_health`. 
 
 1. Provision the volume. Check that the primary has free memory of about 11 times the size of the rows. If it doesn't, the operating system can stop it.
 2. Set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on the primary and on the new replica, and restart the primary once. Without it, a new replica can't start when the primary has about 10 MB of rows or more. See [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
-3. Set `RED_REPLICATION_MODE=replica` + `RED_PRIMARY_ADDR=http://<primary>:55055`.
-4. Boot with an empty folder. Watch `replica.apply_health` flip to `connecting` then `ok`.
-5. Add to the read load balancer once `ok` and `lag_seconds < threshold`.
+3. Set the role and the address of the primary, with the options or with the variables:
+
+   ```bash
+   red replica --primary-addr http://<primary>:55055 --path /data/data.rdb
+   # or
+   REDDB_NODE_ROLE=replica REDDB_PRIMARY_ADDR=http://<primary>:55055 \
+     red server --path /data/data.rdb
+   ```
+
+   Other names, such as `RED_REPLICATION_MODE` or `RED_PRIMARY_ADDR`, are ignored: the
+   server then starts alone, with an empty database, and accepts writes.
+4. Boot with an empty folder. Watch `replica.apply_health` in `/admin/status` until it says `healthy`. If the field is missing, the server isn't a replica.
+5. Add to the read load balancer once it is `healthy` and `lag_seconds < threshold`.
 
 ## Commit policies
 

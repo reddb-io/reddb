@@ -360,7 +360,7 @@ updates and deletes for published tables. A durable slot retains the
 unconfirmed WAL position while its subscriber is disconnected. The
 `replication=database` connection also accepts `IDENTIFY_SYSTEM`.
 
-The [subscriber test](../../tests/pgwire_clients/logical_subscription.sh)
+The [subscriber test](../../../tests/pgwire_clients/logical_subscription.sh)
 exercises initial synchronization, composite key changes, aborts, savepoints,
 deletion, filtering and reconnect. It passed against PostgreSQL 17.12, 18.7
 and 19.0. [Real-client matrix](https://github.com/reddb-io/reddb/actions/runs/47604904319)
