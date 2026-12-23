@@ -1978,6 +1978,8 @@ mod tests {
             assert_eq!(spec.default_ttl_ns, original.default_ttl_ns);
         }
         run("INSERT INTO book (id, v) VALUES (1, 'a')");
+        run("DROP TABLE readings");
+        run("CREATE TABLE readings (id INT)");
 
         run("CREATE TABLE notes (id INT, at TIMESTAMP NOT NULL)");
         run("INSERT INTO notes (id, at) VALUES (1, 1704067200000)");
@@ -1996,6 +1998,9 @@ mod tests {
                 assert_eq!(contract(&primary, name), contract(replica, name), "{name}");
             }
             assert!(replica.vcs_is_versioned("notes").expect("versioned"));
+            for runtime in [&primary, replica] {
+                assert!(runtime.db().hypertables().get("readings").is_none());
+            }
             for sql in [
                 "SELECT id, state FROM notes ORDER BY id",
                 "SELECT name, mode FROM red.queues ORDER BY name",

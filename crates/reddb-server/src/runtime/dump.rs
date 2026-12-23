@@ -1,11 +1,24 @@
-//! The rows that `red dump` exports.
+//! The rows and definitions that `red dump` exports.
 
+use reddb_engine::catalog::schema::resolved_contract_columns;
 use reddb_engine::storage::manager::metadata_expiry_deadline_ms;
 use reddb_engine::transaction::read::entity_visibility_check;
 
+use super::table_definition::TableDefinition;
 use super::RedDBRuntime;
-use crate::storage::UnifiedEntity;
+use crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer;
+use crate::catalog::CollectionModel;
+use crate::storage::{MetadataValue, UnifiedEntity};
 use crate::{RedDBError, RedDBResult};
+use reddb_types::Value;
+
+/// When a dumped row expires, in Unix milliseconds, and the time to live it was
+/// written with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowExpiry {
+    pub expires_at_ms: Option<u64>,
+    pub ttl_ms: Option<u64>,
+}
 
 impl RedDBRuntime {
     /// Visit the current version of every row in `collection`, in ID order,
@@ -19,7 +32,7 @@ impl RedDBRuntime {
     pub fn for_each_dump_row(
         &self,
         collection: &str,
-        mut visit: impl FnMut(&UnifiedEntity) -> bool,
+        mut visit: impl FnMut(&UnifiedEntity, RowExpiry) -> bool,
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let manager = store
@@ -29,19 +42,117 @@ impl RedDBRuntime {
         let now_ms = crate::utils::now_unix_millis();
         let _publication = store.vault_publication_lock.lock();
         manager.try_for_each_physical_with_metadata(|entity, metadata| {
-            // A dump doesn't hold expiry times, so an expired row that is
-            // still stored would come back for good.
-            let expired = metadata
-                .and_then(|metadata| metadata_expiry_deadline_ms(entity, &metadata))
+            let expiry = metadata.map_or_else(RowExpiry::default, |metadata| RowExpiry {
+                expires_at_ms: metadata_expiry_deadline_ms(entity, &metadata),
+                ttl_ms: match metadata.get("_ttl_ms") {
+                    Some(MetadataValue::Int(ms)) => u64::try_from(*ms).ok(),
+                    Some(MetadataValue::Timestamp(ms)) => Some(*ms),
+                    _ => None,
+                },
+            });
+            // An expired row can still be stored.
+            let expired = expiry
+                .expires_at_ms
                 .is_some_and(|deadline_ms| deadline_ms <= now_ms);
             if expired || !entity_visibility_check(&snapshot, entity) {
                 return true;
             }
             let mut entity = entity.clone();
             manager.restore_owned_row_schemas(std::iter::once(&mut entity));
-            visit(&entity)
+            visit(&entity, expiry)
         })?;
         Ok(())
+    }
+
+    /// What makes `collection` again, protections included. This is for the
+    /// owner of the database file. `None`: `red dump` can't export its kind.
+    pub fn dump_definition(&self, collection: &str) -> RedDBResult<Option<TableDefinition>> {
+        let Some(contract) = self.db().collection_contract(collection) else {
+            return Ok(Some(TableDefinition::default()));
+        };
+        if !matches!(
+            contract.declared_model,
+            CollectionModel::TABLE | CollectionModel::Document | CollectionModel::KV
+        ) {
+            return Ok(None);
+        }
+        let mut definition = self.table_definition(&contract, true)?;
+        if self.vcs_is_versioned(collection)? {
+            definition
+                .left_out
+                .push("earlier versions of its rows".to_string());
+        }
+        Ok(Some(definition))
+    }
+
+    pub fn view_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.inner.views.read().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Make a table that no one declared, before its first row.
+    pub fn create_undeclared_table(&self, table: &str) -> RedDBResult<()> {
+        let db = self.db();
+        db.store()
+            .create_collection(table)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        CollectionContractWriteEnforcer::new(self, &db, table).ensure_model(CollectionModel::TABLE)
+    }
+
+    /// The columns of `table` that are declared as `VECTOR(n)`, and their `n`.
+    pub fn vector_lengths(&self, table: &str) -> Vec<(String, usize)> {
+        let contract = self.db().collection_contract(table);
+        contract
+            .iter()
+            .filter_map(|contract| resolved_contract_columns(contract).ok())
+            .flatten()
+            .filter_map(|column| Some((column.name, column.vector_dimension?)))
+            .collect()
+    }
+
+    /// The identity columns of `table`, and the last number each gave out.
+    pub fn identity_values(&self, table: &str) -> RedDBResult<Vec<(String, i64)>> {
+        let store = self.db().store();
+        let mut values = Vec::new();
+        for (column, key) in self.identity_keys(table) {
+            let last = match store.try_get_storage_metadata(&key)? {
+                Some(Value::Text(last)) => last.parse().unwrap_or(0),
+                _ => 0,
+            };
+            values.push((column, last));
+        }
+        Ok(values)
+    }
+
+    /// Let the identity `column` go on after `last`, unless it is further already.
+    pub fn advance_identity(&self, table: &str, column: &str, last: i64) -> RedDBResult<()> {
+        let current = self.identity_values(table)?;
+        if !current
+            .iter()
+            .any(|(name, current)| name == column && *current < last)
+        {
+            return Ok(());
+        }
+        for (name, key) in self.identity_keys(table) {
+            if name == column {
+                self.db().store().publish_sql_identity_current(&key, last)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn identity_keys(&self, table: &str) -> Vec<(String, String)> {
+        let contract = self.db().collection_contract(table);
+        contract
+            .iter()
+            .filter_map(|contract| contract.table_def.as_ref())
+            .flat_map(|table| &table.columns)
+            .filter_map(|column| {
+                let sequence = column.metadata.get("identity_sequence")?;
+                Some((column.name.clone(), format!("sql.identity.{sequence}")))
+            })
+            .collect()
     }
 }
 
@@ -53,7 +164,7 @@ mod tests {
     fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
         let mut rows = Vec::new();
         runtime
-            .for_each_dump_row("notes", |entity| {
+            .for_each_dump_row("notes", |entity, _| {
                 let row = entity.data.as_row().expect("a table row");
                 let id = row.get_field("id").and_then(Value::as_integer);
                 let body = row.get_field("body").and_then(Value::as_text);
@@ -143,12 +254,12 @@ mod tests {
         assert_eq!(rows(&runtime), [(1, "a".to_string()), (3, "c".to_string())]);
         let mut visited = 0;
         runtime
-            .for_each_dump_row("notes", |_| {
+            .for_each_dump_row("notes", |_, _| {
                 visited += 1;
                 false
             })
             .expect("stop after one row");
         assert_eq!(visited, 1);
-        assert!(runtime.for_each_dump_row("missing", |_| true).is_err());
+        assert!(runtime.for_each_dump_row("missing", |_, _| true).is_err());
     }
 }
