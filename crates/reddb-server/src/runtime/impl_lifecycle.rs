@@ -742,6 +742,7 @@ impl RedDBRuntime {
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
                 write_gate,
+                commit_settings: crate::replication::commit_policy::CommitSettings::from_env(),
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
@@ -1537,8 +1538,9 @@ impl RedDBRuntime {
                                     );
                                 }
                             }
+                            rt.try_reclaim_history_burst();
                             if !rt.hardware_governor().should_shed_background() {
-                                rt.try_reclaim_history_burst();
+                                rt.checkpoint_for_waiting_reclaim();
                             }
                             #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {

@@ -1534,16 +1534,22 @@ fn run_data_command(
                     json_mode,
                 );
             }
-            let sql = format!(
-                "DELETE FROM {} WHERE _entity_id = {}",
-                remaining[0], remaining[1]
-            );
-            (
-                runtime
-                    .block_on(client.query(&sql))
-                    .map_err(|err| err.to_string()),
-                None,
-            )
+            let (collection, id) = (&remaining[0], &remaining[1]);
+            let id: u64 = id.parse().unwrap_or_else(|_| {
+                data_usage_error(
+                    "delete",
+                    &format!("expected the rid of the item as a number, got `{id}`"),
+                    json_mode,
+                )
+            });
+            let sql = format!("DELETE FROM {collection} WHERE rid = {id}");
+            let result = match runtime.block_on(client.query(&sql)) {
+                Ok(result) if result.affected == 0 => {
+                    Err(format!("`{collection}` has no item with rid {id}"))
+                }
+                result => result.map_err(|err| err.to_string()),
+            };
+            (result, None)
         }
         other => (Err(format!("unsupported data command: {other}")), None),
     };

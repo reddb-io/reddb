@@ -20,9 +20,8 @@ config:
   file:
     enabled: true
     inline:
-      red:
-        logging:
-          level: info
+      vcs:
+        default_branch: main
 auth:
   vaultPassphrase:
     existingSecret: reddb-vault

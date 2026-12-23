@@ -311,6 +311,7 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
     }
 
     pub fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_row(input)
     }
 
@@ -318,26 +319,32 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
         &self,
         input: CreateRowsBatchInput,
     ) -> RedDBResult<Vec<CreateEntityOutput>> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_rows_batch(input)
     }
 
     pub fn create_node(&self, input: CreateNodeInput) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_node(input)
     }
 
     pub fn create_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_edge(input)
     }
 
     pub fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_vector(input)
     }
 
     pub fn create_document(&self, input: CreateDocumentInput) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_document(input)
     }
 
     pub fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_kv(input)
     }
 
@@ -345,6 +352,7 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
         &self,
         input: CreateTimeSeriesPointInput,
     ) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.create_timeseries_point(input)
     }
 
@@ -358,14 +366,17 @@ impl<'a, P: RuntimeEntityPort + ?Sized> EntityUseCases<'a, P> {
     }
 
     pub fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
+        self.runtime.check_direct_write()?;
         self.runtime.delete_kv(collection, key)
     }
 
     pub fn patch(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.patch_entity(input)
     }
 
     pub fn delete(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
+        self.runtime.check_direct_write()?;
         self.runtime.delete_entity(input)
     }
 }

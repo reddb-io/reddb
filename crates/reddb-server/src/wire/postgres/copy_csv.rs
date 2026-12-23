@@ -1137,6 +1137,9 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await;
     }
+    if let Err(error) = runtime.check_direct_write() {
+        return send_error(stream, "0A000", &error.to_string()).await;
+    }
     let validated = execute_with_pg_auth_context(auth, || {
         let contract = runtime
             .db()
@@ -1279,7 +1282,19 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         let result = run_runtime_blocking(|| {
             execute_with_pg_auth_context(auth, || {
-                runtime.create_rows_batch_columnar_count(table, column_names, rows, false)
+                runtime
+                    .write_under_commit_policy(
+                        || {
+                            runtime.create_rows_batch_columnar_count(
+                                table,
+                                column_names,
+                                rows,
+                                false,
+                            )
+                        },
+                        Result::is_ok,
+                    )
+                    .and_then(|inserted| inserted)
             })
         });
         match result {
@@ -1327,7 +1342,7 @@ async fn export<S: AsyncWrite + Unpin>(
     let result = run_runtime_blocking(|| {
         execute_with_pg_auth_context(auth, || {
             runtime
-                .execute_query(query)
+                .execute_query_under_commit_policy(query)
                 .and_then(|result| runtime.own_query_result(result))
         })
     });

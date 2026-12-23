@@ -8,6 +8,10 @@ INSERT INTO "select" ("key name", "text value") VALUES (1, 'hello');
 SELECT "text value" FROM "select" WHERE "key name" = 1;
 ```
 
+Some column names are also SQL words, such as `path`, `level`, `key`, `data` or `group`.
+**Write such a column name in double quotes everywhere, in `CREATE TABLE` and in every
+`INSERT`.**
+
 An identifier may name a table, column, alias, or constraint. Double an embedded
 quote: `"a""b"` names the column `a"b`. Ordinary unquoted identifiers continue to
 work. Field paths keep their dots outside the quotes, for example

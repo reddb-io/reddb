@@ -26,8 +26,9 @@ INSERT INTO table_name (column1, column2, ...) VALUES (value1, value2, ...)
 INSERT INTO users (name, email, age, active) VALUES ($1, $2, $3, $4)
 ```
 
-If a column's name is also an SQL word, such as `path`, `level`, `data` or `group`, write it
-in double quotes, in `CREATE TABLE` too:
+Some column names are also SQL words, such as `path`, `level`, `key`, `data` or `group`.
+**Write such a column name in double quotes everywhere, in `CREATE TABLE` and in every
+`INSERT`:**
 
 ```sql
 CREATE TABLE files ("path" TEXT, "level" INT);
@@ -178,6 +179,17 @@ curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
     ]
   }'
 ```
+
+### Large imports
+
+- **Keep each `INSERT` at 10,000 rows or fewer.** Do the same for each bulk request.
+- **During a large import, run `POST /checkpoint` now and then, and once at the end.** Otherwise
+  the server may stop saving in the background: memory, log and files grow, and the start after
+  a crash takes long.
+- **Don't use `COPY ... FROM '<file>'` for now:** it [can store wrong values](../reference/limitations.md#known-issues).
+
+**For a large file, use `/bulk/rows`.** Scripts for a [file with JSON lines](../api/ingest.md#large-files)
+and a [CSV file](../api/ingest.md#a-csv-file).
 
 ### Bulk Insert with AUTO EMBED
 

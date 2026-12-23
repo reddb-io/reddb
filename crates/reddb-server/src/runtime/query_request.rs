@@ -1,4 +1,4 @@
-use super::{OwnedQueryResult, RedDBRuntime};
+use super::{OwnedQueryResult, RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::planner::reuse::mixes_up_values;
 use crate::storage::query::planner::shape::{bind_parameterized_query, parameterize_query_expr};
 use crate::storage::query::user_params;
@@ -690,6 +690,11 @@ impl<'a> QueryRequestExecutor<'a> {
     /// data is immutable: result clones share the complete allocation and keep
     /// materialized-read admission alive until their last owner drops.
     pub fn execute_bound(&self, bound: BoundRequest) -> RedDBResult<OwnedQueryResult> {
+        self.run_bound(bound)
+            .and_then(|result| self.runtime.own_query_result(result))
+    }
+
+    fn run_bound(&self, bound: BoundRequest) -> RedDBResult<RuntimeQueryResult> {
         match &bound.statement {
             BoundStatement::Sql { sql, params, .. } => {
                 check_session_read_only_sql_with_params(sql, None, params.len())?
@@ -761,7 +766,7 @@ impl<'a> QueryRequestExecutor<'a> {
                 0,
                 false,
             )? {
-                return self.runtime.own_query_result(cluster_result);
+                return Ok(cluster_result);
             }
         }
         let result = match bound.statement {
@@ -816,7 +821,7 @@ impl<'a> QueryRequestExecutor<'a> {
             };
             self.runtime.enforce_commit_policy_for_policy(lsn, policy)?;
         }
-        self.runtime.own_query_result(result)
+        Ok(result)
     }
 
     pub fn execute(&self, request: QueryRequest) -> RedDBResult<OwnedQueryResult> {
@@ -844,6 +849,103 @@ impl<'a> QueryRequestExecutor<'a> {
     }
 }
 
+/// What a client reads when it uses a direct write in a cluster (B-635).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const DIRECT_WRITE_IN_CLUSTER: &str = "this call can't be used in a cluster: it writes on one server only, and the rows would be lost. Send the change as SQL, with query() of the client or with POST /query";
+
+impl RedDBRuntime {
+    /// `execute_query` for a transport that sends plain SQL text. A write answers
+    /// only when the configured commit policy is met.
+    pub(crate) fn execute_query_under_commit_policy(
+        &self,
+        sql: &str,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        if self.policy_to_wait_for().is_none() {
+            return self.execute_query(sql);
+        }
+        let prepared = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(self, &prepared);
+        executor.run_bound(executor.bind(QueryRequest::sql(sql, Vec::new()))?)
+    }
+
+    /// `execute_client_query` that answers a write only when the configured commit
+    /// policy is met. In a cluster the coordinator applies the policy itself.
+    pub(crate) fn execute_client_query_under_commit_policy(
+        &self,
+        sql: &str,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator() {
+            return self.execute_client_query(sql);
+        }
+        self.execute_query_under_commit_policy(sql)
+    }
+
+    /// Run the SQL text of a client. In a cluster it goes to the owners of the
+    /// rows, as over `POST /query`; the plain `execute_query` would change only
+    /// what this server holds (B-635).
+    pub(crate) fn execute_client_query(&self, sql: &str) -> RedDBResult<super::RuntimeQueryResult> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cluster) = self.cluster_coordinator() {
+            if self.is_complete_local_read(&cluster, sql) {
+                return self.execute_query(sql);
+            }
+            if let Some(result) = cluster.intercept_query(sql, &[], None, 0, false)? {
+                return Ok(result);
+            }
+        }
+        self.execute_query(sql)
+    }
+
+    /// Whether `sql` only reads, in a transaction, and this server has a copy
+    /// of every row that it can read. The owners don't know the transaction and
+    /// have no common snapshot, but the one of this server is then enough.
+    #[cfg(not(target_family = "wasm"))]
+    fn is_complete_local_read(
+        &self,
+        cluster: &crate::cluster::live_coordinator::LiveClusterCoordinator,
+        sql: &str,
+    ) -> bool {
+        if !cluster.in_usable_transaction(self) {
+            return false;
+        }
+        let Some(expr) = parse_client_statement(sql) else {
+            return false;
+        };
+        matches!(
+            expr,
+            QueryExpr::Table(_) | QueryExpr::Join(_) | QueryExpr::Explain(_)
+        ) && super::impl_core::query_expr_result_cache_scopes(&expr)
+            .iter()
+            .all(|collection| cluster.has_copy_of_every_range(collection))
+    }
+
+    /// Refuse a write without SQL in a cluster: nothing would send its rows to
+    /// their owners.
+    pub(crate) fn check_direct_write(&self) -> RedDBResult<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.has_cluster_coordinator()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
+            return Err(RedDBError::InvalidOperation(
+                DIRECT_WRITE_IN_CLUSTER.to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The statement that the runtime executes for `sql`, with its CTEs inlined.
+fn parse_client_statement(sql: &str) -> Option<QueryExpr> {
+    if super::impl_core::has_with_prefix(sql) {
+        reddb_rql::parser::parse(sql)
+            .ok()
+            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
+    } else {
+        parse_multi(sql).ok()
+    }
+}
+
 // Durability cannot rely on the first token: comments and WITHIN wrappers
 // must have the same contract as the statement that the runtime executes.
 fn commit_statement_kind(
@@ -867,12 +969,8 @@ fn commit_statement_kind(
     }
     let parsed = if prepared.is_some() {
         None
-    } else if super::impl_core::has_with_prefix(inner) {
-        reddb_rql::parser::parse(inner)
-            .ok()
-            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
     } else {
-        parse_multi(inner).ok()
+        parse_client_statement(inner)
     };
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
@@ -926,12 +1024,8 @@ fn check_session_read_only_sql_with_params(
     }
     let parsed = if prepared.is_some() {
         None
-    } else if super::impl_core::has_with_prefix(inner) {
-        reddb_rql::parser::parse(inner)
-            .ok()
-            .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
     } else {
-        parse_multi(inner).ok()
+        parse_client_statement(inner)
     };
     let expr = prepared.or(parsed.as_ref());
     if expr.is_some_and(is_read_only_query_expr) {
