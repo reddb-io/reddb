@@ -820,10 +820,11 @@ pub(super) fn capacity_reached(
     Ok(Some(count >= limit))
 }
 
+/// The visible messages in queue order: id, position and `xmax`.
 pub(super) fn ordered_messages(
     runtime: &RedDBRuntime,
     queue: &str,
-) -> RedDBResult<Option<Vec<(EntityId, u64)>>> {
+) -> RedDBResult<Option<Vec<(EntityId, u64, u64)>>> {
     let store = runtime.db().store();
     let _publication = store.vault_publication_lock.lock();
     let Some(manager) = store.get_collection(queue) else {
@@ -851,7 +852,7 @@ pub(super) fn ordered_messages(
             continue;
         };
         if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
-            out.push((id, position));
+            out.push((id, position, entity.xmax));
         }
     }
     manager.scan_for_each(snapshot.as_ref(), |entity| {
@@ -859,12 +860,12 @@ pub(super) fn ordered_messages(
             return true;
         };
         if matches!(entity.data, EntityData::QueueMessage(ref data) if !data.acked) {
-            out.push((entity.id, position));
+            out.push((entity.id, position, entity.xmax));
         }
         true
     });
-    out.sort_unstable_by_key(|(id, position)| (*position, id.raw()));
-    out.dedup_by_key(|(id, _)| *id);
+    out.sort_unstable_by_key(|(id, position, _)| (*position, id.raw()));
+    out.dedup_by_key(|(id, _, _)| *id);
     Ok(Some(out))
 }
 

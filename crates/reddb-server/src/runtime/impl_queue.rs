@@ -371,6 +371,7 @@ fn map_qse(err: QueueStoreError) -> RedDBError {
             "delivery_id '{id}' does not resolve to a live pending delivery"
         )),
         QueueStoreError::UnknownQueue(q) => RedDBError::NotFound(format!("queue '{q}' not found")),
+        conflict @ QueueStoreError::Conflict(_) => RedDBError::Query(conflict.to_string()),
     }
 }
 
@@ -3441,20 +3442,23 @@ impl RedDBRuntime {
         let mut messages =
             load_queue_message_views_with_runtime(Some(self), store.as_ref(), source)?;
         sort_queue_messages(&mut messages, &source_config, QueueSide::Left);
-        let selected = messages
-            .into_iter()
-            .filter(|message| {
-                filter
-                    .map(|f| queue_message_matches_filter(message, source_dlq, f))
-                    .unwrap_or(true)
-                    && self.queue_message_admitted(
-                        source,
-                        message.id,
-                        super::queue_policies::TAKE_MESSAGE,
-                    )
-            })
-            .take(limit)
-            .collect::<Vec<_>>();
+        let mut selected = Vec::new();
+        for message in messages {
+            if selected.len() >= limit {
+                break;
+            }
+            let wanted = filter
+                .is_none_or(|filter| queue_message_matches_filter(&message, source_dlq, filter))
+                && self.queue_message_admitted(
+                    source,
+                    message.id,
+                    super::queue_policies::TAKE_MESSAGE,
+                );
+            // As for POP: a message that another transaction is removing isn't here.
+            if wanted && queue_message_is_free(self, store.as_ref(), source, message.id)? {
+                selected.push(message);
+            }
+        }
         // All or nothing: a message that the destination refuses stays here
         // together with the others.
         self.check_queue_push(
@@ -3480,16 +3484,22 @@ impl RedDBRuntime {
             }
         }
 
-        for message in &selected {
-            let lock = queue_message_lock_handle(self, source, message.id);
-            let Some(_guard) = lock.try_lock() else {
+        // Held until the messages are moved, so that no consumer takes one meanwhile.
+        let locks = selected
+            .iter()
+            .map(|message| queue_message_lock_handle(self, source, message.id))
+            .collect::<Vec<_>>();
+        let mut guards = Vec::with_capacity(locks.len());
+        for (message, lock) in selected.iter().zip(&locks) {
+            let Some(guard) = lock.try_lock() else {
                 return Err(RedDBError::Query(format!(
                     "message '{}' is locked on queue '{}'",
                     message.id.raw(),
                     source
                 )));
             };
-            if queue_message_view_by_id(store.as_ref(), source, message.id)?.is_none() {
+            guards.push(guard);
+            if !queue_message_is_free(self, store.as_ref(), source, message.id)? {
                 return Err(RedDBError::Query(format!(
                     "message '{}' is no longer available on queue '{}'",
                     message.id.raw(),
@@ -3498,6 +3508,7 @@ impl RedDBRuntime {
             }
         }
 
+        let xid = self.current_xid();
         let mut inserted = Vec::new();
         for message in &selected {
             match insert_moved_queue_message(
@@ -3505,6 +3516,7 @@ impl RedDBRuntime {
                 destination,
                 &destination_config,
                 message,
+                xid,
             ) {
                 Ok(id) => inserted.push(id),
                 Err(err) => {
@@ -4488,6 +4500,7 @@ pub(super) fn insert_moved_queue_message_payload(
     store: &UnifiedStore,
     queue: &str,
     payload: &Value,
+    xid: Option<u64>,
 ) -> RedDBResult<EntityId> {
     let config = load_queue_config(store, queue);
     let position = next_queue_position(store, queue, QueueSide::Right)?;
@@ -4510,6 +4523,9 @@ pub(super) fn insert_moved_queue_message_payload(
             acked: false,
         })),
     );
+    if let Some(xid) = xid {
+        entity.set_xmin(xid);
+    }
     super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
     let id = store
         .insert_auto(queue, entity)
@@ -4522,11 +4538,14 @@ pub(super) fn insert_moved_queue_message_payload(
     Ok(id)
 }
 
+/// `xid` is the open transaction, as for PUSH: the message appears with its
+/// COMMIT, and ROLLBACK leaves no copy in the destination.
 fn insert_moved_queue_message(
     store: &UnifiedStore,
     queue: &str,
     config: &QueueRuntimeConfig,
     message: &QueueMessageView,
+    xid: Option<u64>,
 ) -> RedDBResult<EntityId> {
     let position = next_queue_position(store, queue, QueueSide::Right)?;
     let mut entity = UnifiedEntity::new(
@@ -4548,6 +4567,9 @@ fn insert_moved_queue_message(
             acked: false,
         })),
     );
+    if let Some(xid) = xid {
+        entity.set_xmin(xid);
+    }
     super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
     let id = store
         .insert_auto(queue, entity)
@@ -4795,19 +4817,27 @@ fn queue_value_number(value: &Value) -> Option<f64> {
     }
 }
 
-pub(super) fn queue_message_view_by_id(
+impl RedDBRuntime {
+    /// `xmax` of a message names a transaction that is removing it or has
+    /// removed it. Until ROLLBACK clears it, the message belongs to that
+    /// transaction: another consumer would receive it a second time.
+    pub(super) fn queue_message_is_leaving(&self, xmax: u64) -> bool {
+        xmax != 0 && !self.snapshot_manager().is_aborted(xmax)
+    }
+}
+
+/// Whether this statement may take the message: it is still there, in memory
+/// or on disk, and no transaction is removing it.
+pub(super) fn queue_message_is_free(
+    runtime: &RedDBRuntime,
     store: &UnifiedStore,
     queue: &str,
     message_id: EntityId,
-) -> RedDBResult<Option<QueueMessageView>> {
-    let manager = queue_manager(store, queue)?;
-    Ok(manager
-        .get(message_id)
-        .and_then(queue_message_view_from_entity)
-        .map(|mut view| {
-            view.available_at_ns = read_message_available_at_ns(store, queue, view.id);
-            view
-        }))
+) -> RedDBResult<bool> {
+    let message = store.try_get(queue, message_id, usize::MAX)?;
+    // VERSIONED queues find a conflict with another transaction at COMMIT.
+    let versioned = super::vcs_queue::runtime(store).is_some();
+    Ok(message.is_some_and(|message| versioned || !runtime.queue_message_is_leaving(message.xmax)))
 }
 
 pub(super) fn sort_queue_messages(

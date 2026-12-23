@@ -215,11 +215,9 @@ impl PrimaryQueueStore {
                 message_id,
             );
         }
-        txn.record_pending_tombstone(queue, message_id);
+        txn.record_pending_tombstone(queue, message_id)?;
         if !txn.has_context() {
-            let store = self.store();
-            let _ =
-                delete_message_with_state(Some(&self.runtime), store.as_ref(), queue, message_id);
+            delete_message_with_state(Some(&self.runtime), store.as_ref(), queue, message_id)?;
         }
         Ok(())
     }
@@ -980,7 +978,7 @@ impl PrimaryQueueStore {
             return;
         }
         let ordered: Vec<(MessageId, u64)> = self
-            .list_queue_messages(queue)
+            .list_free_messages(queue)
             .into_iter()
             .map(|m| (m.id.raw(), m.position))
             .collect();
@@ -1801,7 +1799,7 @@ impl PrimaryQueueStore {
         let durable_pending: std::collections::HashSet<MessageId> =
             self.pending_message_ids(queue, None).into_iter().collect();
         let ordered: Vec<(MessageId, u64)> = self
-            .list_queue_messages(queue)
+            .list_free_messages(queue)
             .into_iter()
             .filter(|m| !durable_pending.contains(&m.id.raw()))
             .map(|m| (m.id.raw(), m.position))
@@ -1878,7 +1876,9 @@ impl PrimaryQueueStore {
                     return Ok(None);
                 }
             };
-            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity) {
+            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
+                || self.runtime.queue_message_is_leaving(entity.xmax)
+            {
                 volatile.release_unconsumed_claim(queue, claim, true);
                 continue;
             }
@@ -2040,7 +2040,9 @@ impl PrimaryQueueStore {
                     return Ok(None);
                 }
             };
-            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity) {
+            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
+                || self.runtime.queue_message_is_leaving(entity.xmax)
+            {
                 hot.volatile()
                     .fanout_release_unconsumed(queue, group, claim);
                 continue;
@@ -2230,7 +2232,9 @@ impl PrimaryQueueStore {
                     return Ok((RowPublication::default(), None));
                 }
             };
-            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity) {
+            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity)
+                || self.runtime.queue_message_is_leaving(entity.xmax)
+            {
                 continue;
             }
             let (payload, max_attempts) = match entity.data {
@@ -2735,7 +2739,7 @@ impl PrimaryQueueStore {
             Ok(Some(rows)) => {
                 return rows
                     .into_iter()
-                    .map(|(id, position)| QueueMessageOrdered { id, position })
+                    .map(|(id, position, xmax)| QueueMessageOrdered { id, position, xmax })
                     .collect();
             }
             Ok(None) => {}
@@ -2771,10 +2775,22 @@ impl PrimaryQueueStore {
                 Some(QueueMessageOrdered {
                     id: entity.id,
                     position,
+                    xmax: entity.xmax,
                 })
             });
         out.sort_by_key(|m| m.position);
         out
+    }
+
+    /// The messages that a consumer may take: the visible ones without those
+    /// that another open transaction is removing. VERSIONED queues find such a
+    /// conflict at COMMIT.
+    fn list_free_messages(&self, queue: &str) -> Vec<QueueMessageOrdered> {
+        let mut messages = self.list_queue_messages(queue);
+        if super::vcs_queue::runtime(self.store().as_ref()).is_none() {
+            messages.retain(|message| !self.runtime.queue_message_is_leaving(message.xmax));
+        }
+        messages
     }
 
     #[cfg(test)]
@@ -2823,9 +2839,9 @@ pub(crate) struct RuntimeQueueBridge {
 }
 
 impl QueueTxnContext for RuntimeQueueBridge {
-    fn retire_message(&self, queue: &str, message_id: MessageId) {
+    fn retire_message(&self, queue: &str, message_id: MessageId) -> Result<()> {
         let store = self.runtime.db().store();
-        let _ = delete_message_with_state(Some(&self.runtime), store.as_ref(), queue, message_id);
+        delete_message_with_state(Some(&self.runtime), store.as_ref(), queue, message_id)
     }
 }
 
@@ -2844,34 +2860,43 @@ fn delete_message_with_state(
     let entity_id = EntityId::new(message_id);
     if let Some(runtime) = runtime {
         if let Some(xid) = runtime.current_xid() {
-            if let Some(manager) = store.get_collection(queue) {
-                if let Some(mut entity) = manager.get(entity_id) {
-                    if entity.xmax == 0 {
-                        let previous_xmax = entity.xmax;
-                        entity.set_xmax(xid);
-                        // COMMIT writes this to the log with the other changes of the
-                        // transaction. Without it, a crash brings the message back.
-                        store
-                            .persist_entities_to_pager_wal_only(
-                                queue,
-                                std::slice::from_ref(&entity),
-                            )
-                            .map_err(|_| QueueStoreError::UnknownQueue(queue.to_string()))?;
-                        if manager.update(entity).is_ok() {
-                            let conn_id = crate::runtime::impl_core::current_connection_id();
-                            runtime.record_pending_tombstone(
-                                conn_id,
-                                queue,
-                                entity_id,
-                                xid,
-                                previous_xmax,
-                                None,
-                            );
-                            super::impl_queue::forget_queue_message_lock(runtime, queue, entity_id);
-                            return Ok(());
-                        }
+            let _publication = store.vault_publication_lock.lock();
+            // A checkpoint can have moved the message to disk. Looked for only in
+            // memory, it was deleted at once, and ROLLBACK did not bring it back.
+            let entity = store
+                .try_get(queue, entity_id, usize::MAX)
+                .map_err(queue_error)?;
+            if let Some(mut entity) = entity {
+                let previous_xmax = entity.xmax;
+                if runtime.queue_message_is_leaving(previous_xmax) {
+                    if runtime.own_transaction_xids().contains(&previous_xmax) {
+                        return Ok(());
                     }
+                    return Err(QueueStoreError::Conflict(format!(
+                        "message '{message_id}' of queue '{queue}' is being removed by transaction {previous_xmax}; retry after it ends"
+                    )));
                 }
+                entity.set_xmax(xid);
+                // COMMIT writes this to the log with the other changes of the
+                // transaction. Without it, a crash brings the message back.
+                store
+                    .persist_entities_to_pager_wal_only(queue, std::slice::from_ref(&entity))
+                    .map_err(queue_error)?;
+                store
+                    .get_collection(queue)
+                    .ok_or_else(|| QueueStoreError::UnknownQueue(queue.to_string()))?
+                    .update(entity)
+                    .map_err(queue_error)?;
+                runtime.record_pending_tombstone(
+                    current_connection_id(),
+                    queue,
+                    entity_id,
+                    xid,
+                    previous_xmax,
+                    None,
+                );
+                super::impl_queue::forget_queue_message_lock(runtime, queue, entity_id);
+                return Ok(());
             }
         }
     }
@@ -3035,6 +3060,7 @@ impl PendingRow {
 struct QueueMessageOrdered {
     id: EntityId,
     position: u64,
+    xmax: u64,
 }
 
 impl QueueStore for PrimaryQueueStore {
@@ -3052,7 +3078,7 @@ impl QueueStore for PrimaryQueueStore {
         let now_ns = now_unix_ns();
         let store = self.store();
         let mut out: Vec<MessageId> = self
-            .list_queue_messages(queue)
+            .list_free_messages(queue)
             .into_iter()
             .map(|m| m.id.raw())
             .filter(|id| !pending.contains(id))
@@ -3088,7 +3114,7 @@ impl QueueStore for PrimaryQueueStore {
         let now_ns = now_unix_ns();
         let store = self.store();
         let mut out: Vec<MessageId> = self
-            .list_queue_messages(queue)
+            .list_free_messages(queue)
             .into_iter()
             .filter(|m| watermark.is_none_or(|wm| (m.position, m.id.raw()) > wm))
             .map(|m| m.id.raw())
@@ -3756,6 +3782,25 @@ impl QueueStore for PrimaryQueueStore {
             let Some(_guard) = message_lock.try_lock() else {
                 continue;
             };
+            // A READ publishes its deliveries under this lock. In a transaction
+            // the removal needs no disk write before COMMIT.
+            let store = self.store();
+            let _publication = self
+                .runtime
+                .current_xid()
+                .is_some()
+                .then(|| store.vault_publication_lock.lock());
+            // Another consumer can have taken the message since it was listed.
+            if !super::impl_queue::queue_message_is_free(
+                &self.runtime,
+                store.as_ref(),
+                queue,
+                entity_id,
+            )
+            .map_err(queue_error)?
+            {
+                continue;
+            }
             if self.pending_message_ids(queue, None).contains(&message_id)
                 || self.runtime.queue_hot_index().volatile().is_leased(
                     queue,
@@ -3791,8 +3836,7 @@ impl QueueStore for PrimaryQueueStore {
             );
         }
         if txn.has_context() {
-            txn.record_pending_tombstone(queue, message_id);
-            return Ok(());
+            return txn.record_pending_tombstone(queue, message_id);
         }
         let store = self.runtime.db().store();
         let res = delete_message_with_state(Some(&self.runtime), store.as_ref(), queue, message_id);
@@ -3823,9 +3867,11 @@ impl QueueStore for PrimaryQueueStore {
         if popped.is_empty() {
             return Ok(0);
         }
+        let xid = self.runtime.current_xid();
         let mut inserted: Vec<EntityId> = Vec::with_capacity(popped.len());
         for (_, payload) in &popped {
-            match super::impl_queue::insert_moved_queue_message_payload(&store, dest, payload) {
+            match super::impl_queue::insert_moved_queue_message_payload(&store, dest, payload, xid)
+            {
                 Ok(id) => inserted.push(id),
                 Err(_) => {
                     for id in inserted {

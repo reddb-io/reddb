@@ -1,6 +1,9 @@
 //! B-584: a message that a committed transaction took out of a queue stays out
 //! after the process dies. The messages of a transaction that was rolled back,
 //! or was still open, stay in.
+//!
+//! B-619: the same for a message that is only on disk, after a checkpoint or a
+//! restart, and with several consumers at the same time.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -54,8 +57,7 @@ fn seed(rt: &RedDBRuntime) {
 
 /// Take the first two messages out (PURGE and TRUNCATE: all) and store a row,
 /// both in one transaction.
-fn change(rt: &RedDBRuntime, way: &str, end: &str) {
-    let name = queue(way, end);
+fn change(rt: &RedDBRuntime, way: &str, name: &str) {
     let taken = if matches!(way, "ack" | "nack") {
         let read = exec(
             rt,
@@ -110,7 +112,7 @@ fn child(path: &Path, primary: bool) -> ! {
         .enumerate()
     {
         set_current_connection_id(8000 + number as u64);
-        change(&rt, way, end);
+        change(&rt, way, &queue(way, end));
         match end {
             "rollback" => {
                 exec(&rt, "ROLLBACK");
@@ -152,18 +154,38 @@ fn run_and_kill(test: &str, path: &Path) {
     assert!(!process.wait().expect("reap writer").success());
 }
 
-fn messages(rt: &RedDBRuntime, name: &str) -> Vec<String> {
-    let mut found: Vec<_> = exec(rt, &format!("QUEUE PEEK {name} 10"))
+fn payloads(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
+    let mut found: Vec<_> = exec(rt, sql)
         .result
         .records
         .iter()
         .map(|record| match record.get("payload") {
             Some(Value::Text(text)) => text.to_string(),
-            other => panic!("payload: {other:?}"),
+            other => panic!("{sql}: payload {other:?}"),
         })
         .collect();
     found.sort();
     found
+}
+
+/// The messages that wait for a consumer. Those in work aren't among them.
+fn messages(rt: &RedDBRuntime, name: &str) -> Vec<String> {
+    payloads(rt, &format!("QUEUE PEEK {name} 10"))
+}
+
+fn in_work(rt: &RedDBRuntime, name: &str) -> usize {
+    exec(rt, &format!("QUEUE PENDING {name} GROUP workers"))
+        .result
+        .records
+        .len()
+}
+
+fn length(rt: &RedDBRuntime, name: &str) -> u64 {
+    let answer = exec(rt, &format!("QUEUE LEN {name}"));
+    match answer.result.records[0].get("len") {
+        Some(Value::UnsignedInteger(length)) => *length,
+        other => panic!("{name}: length {other:?}"),
+    }
 }
 
 fn verify(rt: &RedDBRuntime, when: &str) {
@@ -173,8 +195,14 @@ fn verify(rt: &RedDBRuntime, when: &str) {
         for way in WAYS {
             let name = queue(way, end);
             let committed = end == "commit";
+            // READ took two messages of `ack` and `nack` before the transaction.
+            let working = if !committed && matches!(way, "ack" | "nack") {
+                2
+            } else {
+                0
+            };
             let left: &[&str] = match way {
-                _ if !committed => &all,
+                _ if !committed => &all[working..],
                 "purge" | "truncate" => &[],
                 _ => &all[2..],
             };
@@ -193,6 +221,10 @@ fn verify(rt: &RedDBRuntime, when: &str) {
             let found = messages(rt, &name);
             if found != left {
                 wrong.push(format!("{name}: {found:?}, expected {left:?}"));
+            }
+            let found = in_work(rt, &name);
+            if found != working {
+                wrong.push(format!("{name}: {found} in work, expected {working}"));
             }
             let found = messages(rt, &format!("{name}_to"));
             if found != moved {
@@ -236,4 +268,168 @@ fn committed_queue_removals_survive_a_kill() {
 #[test]
 fn committed_queue_removals_survive_a_kill_of_a_primary() {
     survives_a_kill("committed_queue_removals_survive_a_kill_of_a_primary", true);
+}
+
+/// The server closes its files, so that every message is only on disk.
+fn restart(rt: RedDBRuntime, path: &Path, primary: bool) -> RedDBRuntime {
+    rt.graceful_shutdown(false).expect("shutdown");
+    drop(rt);
+    open(path, primary)
+}
+
+fn fill(rt: &RedDBRuntime, name: &str, kind: &str) {
+    let mode = if kind == "fanout" { "FANOUT" } else { "" };
+    for queue in [name.to_string(), format!("{name}_to")] {
+        exec(
+            rt,
+            &format!("CREATE QUEUE {queue} {mode} MAX_ATTEMPTS 1 LOCK_DEADLINE_MS 900000"),
+        );
+        if kind == "versioned" {
+            exec(rt, &format!("ALTER TABLE {queue} SET VERSIONED = true"));
+        }
+        exec(rt, &format!("QUEUE GROUP CREATE {queue} workers"));
+    }
+    for message in 0..4 {
+        exec(rt, &format!("QUEUE PUSH {name} 'm{message}'"));
+    }
+}
+
+fn rollback_puts_messages_on_disk_back(primary: bool) {
+    let mut wrong = Vec::new();
+    for place in ["memory", "checkpoint", "restart"] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("queues.rdb");
+        let mut rt = open(&path, primary);
+        set_current_connection_id(8100);
+        exec(&rt, "CREATE TABLE results (name TEXT)");
+        let cases: Vec<_> = ["work", "fanout", "versioned"]
+            .iter()
+            .flat_map(|kind| WAYS.iter().map(move |way| (*kind, *way)))
+            // ACK and NACK of a FANOUT queue are refused in a transaction.
+            .filter(|(kind, way)| *kind != "fanout" || !matches!(*way, "ack" | "nack"))
+            .collect();
+        for (kind, way) in &cases {
+            fill(&rt, &format!("{kind}_{way}"), kind);
+        }
+        if place != "memory" {
+            rt.checkpoint().expect("checkpoint");
+        }
+        if place == "restart" {
+            rt = restart(rt, &path, primary);
+        }
+        for (kind, way) in &cases {
+            let name = format!("{kind}_{way}");
+            change(&rt, way, &name);
+            set_current_connection_id(8200);
+            // Another connection sees nothing of the open transaction.
+            let copies = length(&rt, &format!("{name}_to"));
+            let during = length(&rt, &name);
+            set_current_connection_id(8100);
+            exec(&rt, "ROLLBACK");
+            let working = if matches!(*way, "ack" | "nack") { 2 } else { 0 };
+            let after = (
+                messages(&rt, &name).len(),
+                in_work(&rt, &name),
+                length(&rt, &name),
+                length(&rt, &format!("{name}_to")),
+            );
+            if (copies, during) != (0, 4) || after != (4 - working, working, 4, 0) {
+                wrong.push(format!(
+                    "{place} {name}: during {during} and {copies} copies, after {after:?}"
+                ));
+            }
+        }
+        clear_current_connection_id();
+        rt.graceful_shutdown(false).expect("shutdown");
+    }
+    assert!(wrong.is_empty(), "primary {primary}:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn rollback_puts_queue_messages_back_after_a_checkpoint_and_a_restart() {
+    rollback_puts_messages_on_disk_back(false);
+}
+
+#[test]
+fn rollback_puts_queue_messages_back_after_a_checkpoint_and_a_restart_of_a_primary() {
+    rollback_puts_messages_on_disk_back(true);
+}
+
+#[test]
+fn queue_move_takes_messages_that_are_only_on_disk() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("queues.rdb");
+    let rt = open(&path, false);
+    for kind in ["work", "fanout", "versioned"] {
+        fill(&rt, kind, kind);
+    }
+    rt.checkpoint().expect("checkpoint");
+    let rt = restart(rt, &path, false);
+    for kind in ["work", "fanout", "versioned"] {
+        exec(&rt, &format!("QUEUE MOVE FROM {kind} TO {kind}_to LIMIT 2"));
+        assert_eq!(messages(&rt, kind), ["m2", "m3"], "{kind}");
+        assert_eq!(messages(&rt, &format!("{kind}_to")), ["m0", "m1"], "{kind}");
+    }
+    rt.graceful_shutdown(false).expect("shutdown");
+}
+
+/// The message that one open transaction took isn't given to anybody else. Its
+/// ROLLBACK puts it back, its COMMIT removes it once.
+#[test]
+fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
+    for on_disk in [false, true] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("queues.rdb");
+        let mut rt = open(&path, false);
+        for name in ["both", "pop", "read", "moved"] {
+            fill(&rt, name, "work");
+        }
+        if on_disk {
+            rt.checkpoint().expect("checkpoint");
+            rt = restart(rt, &path, false);
+        }
+        let first = |name: &str| {
+            set_current_connection_id(8301);
+            exec(&rt, "BEGIN");
+            assert_eq!(
+                payloads(&rt, &format!("QUEUE POP {name} COUNT 2")),
+                ["m0", "m1"],
+                "{name}"
+            );
+            set_current_connection_id(8302);
+        };
+        let end_first = |how: &str| {
+            set_current_connection_id(8301);
+            exec(&rt, how);
+            set_current_connection_id(8302);
+        };
+
+        first("both");
+        exec(&rt, "BEGIN");
+        assert_eq!(payloads(&rt, "QUEUE POP both COUNT 4"), ["m2", "m3"]);
+        exec(&rt, "ROLLBACK");
+        end_first("ROLLBACK");
+        assert_eq!(messages(&rt, "both"), ["m0", "m1", "m2", "m3"]);
+
+        first("pop");
+        assert_eq!(payloads(&rt, "QUEUE POP pop COUNT 4"), ["m2", "m3"]);
+        end_first("COMMIT");
+        assert_eq!(length(&rt, "pop"), 0);
+
+        let read = "QUEUE READ read GROUP workers CONSUMER c COUNT 4";
+        first("read");
+        assert_eq!(payloads(&rt, read), ["m2", "m3"]);
+        assert!(payloads(&rt, read).is_empty());
+        end_first("ROLLBACK");
+        assert_eq!(payloads(&rt, read), ["m0", "m1"]);
+
+        first("moved");
+        exec(&rt, "QUEUE MOVE FROM moved TO moved_to LIMIT 4");
+        assert_eq!(messages(&rt, "moved_to"), ["m2", "m3"]);
+        end_first("ROLLBACK");
+        assert_eq!(messages(&rt, "moved"), ["m0", "m1"]);
+
+        clear_current_connection_id();
+        rt.graceful_shutdown(false).expect("shutdown");
+    }
 }
