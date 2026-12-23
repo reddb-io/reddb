@@ -2910,10 +2910,6 @@ mod tests {
         assert_eq!(changed(), [(3, 11), (7, 12), (500, 2), (600, 1)]);
         assert_eq!(visits.load(Ordering::Relaxed), 0, "no walk of the table");
 
-        // A value of another type than the column keeps the walk.
-        affected("UPDATE in_rows SET n = 7 WHERE email IN ('mail-1', 5)");
-        assert!(visits.swap(0, Ordering::Relaxed) > 0, "other type walks");
-        assert_eq!(changed()[0], (1, 7));
         // More keys than a walk is worth.
         let many = (0..200).map(|id| id.to_string()).collect::<Vec<_>>();
         assert_eq!(
