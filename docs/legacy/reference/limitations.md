@@ -15,7 +15,7 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Historical secondary indexes | Not supported | Table-row correctness uses current indexes with MVCC recheck and fallback. Dedicated historical indexes are future performance work. |
 | Distributed query planner | Not supported | Local cost-based planner |
 | Full ACID guarantees | Partial | Table-row single-node transaction recovery uses `TxCommitBatch`; distributed and full multi-model history-store ACID guarantees are out of scope. |
-| Automatic failover | Not supported | Manual failover only |
+| Automatic failover | Not supported | Manual failover only. Don't set `REDDB_SUPERVISOR_PEERS` for a primary with replicas: [it can lose confirmed rows](#known-issues). |
 | SQL joins across collections | Limited | Single-table joins supported |
 | Persistent binary index formats | In progress | Being hardened |
 | Streaming query results | Not supported | Full result sets only |
@@ -59,6 +59,24 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Automatic failover can lose confirmed rows. Don't set `REDDB_SUPERVISOR_PEERS`
+  for a primary with replicas** (measured in v1.62.23, with three servers and the
+  default times). Two servers can accept writes as primary at the same time.
+  Afterwards, each one lacks rows that the other had confirmed, and there is no
+  error. We saw this in three cases:
+  - A primary loses its connection to the other servers. It keeps accepting writes
+    after they have chosen a new primary. In our tests, both accepted writes for
+    about 8 seconds.
+  - An old primary starts again while it is still cut off. It also accepts writes,
+    for 20 seconds in our test.
+  - An old primary has come back as a replica and is then restarted with
+    `--role primary`. It becomes a second primary, even when the network is fine.
+    Both still accepted writes when our test ended after 30 seconds.
+
+  A shorter lease doesn't solve this: confirmed rows were still lost in our tests.
+  The old primary reports `healthy` as a replica, although its data is different. If
+  a failover has already happened on your servers, compare their rows and don't rely
+  on that status.
 - **A `DELETE` with `LIKE` can delete every row** (measured in v1.62.23). In some
   places `LIKE` is false for every row, without an error. Both of these statements
   empty the table:
@@ -399,6 +417,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
   error. Write `ON c` instead, which covers every kind of data in the collection.
+- **The separate router doesn't work in a cluster that sets `REDDB_CLUSTER_VOTERS`**
+  (measured in v1.62.22 and v1.62.23). It never becomes ready: `/health/ready`
+  says `awaiting initial cluster topology`, and every query through it gets a
+  `503`. Setting `REDDB_CLUSTER_VOTERS` on the router too doesn't help. The
+  members themselves still work, so send requests directly to them. A member
+  [forwards a request to the right member, or answers with a redirect](../architecture/cluster-sharding.md#routing).
+  Clusters without `REDDB_CLUSTER_VOTERS` are not affected, and the Helm chart
+  doesn't set it.
 - **Priority queues ignore the priority.** Messages come in the order they arrived.
   For urgent messages, use [a second queue or `QUEUE LPUSH`](../data-models/queues.md#priority-queues).
 - `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an

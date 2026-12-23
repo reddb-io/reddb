@@ -1,6 +1,6 @@
 # Distributed Architecture & Roadmap
 
-RedDB ships **single-node**, **primary-replica HA**, and **multi-writer sharded
+RedDB ships **single-node**, **primary-replica**, and **multi-writer sharded
 cluster** runtimes. This page documents the verified state of the distributed
 engine in production code today and the explicit scope that remains on the
 roadmap.
@@ -9,9 +9,11 @@ roadmap.
 
 * **Primary-replica WAL replication & quorum policies** — primary writes to WAL;
   replicas stream and apply with `CommitPolicy::Local`, `Quorum`, `AckN`,
-  `RemoteWal`, and `All`, plus automatic Raft-equivalent Supervisor failover and
-  standalone Witness voting nodes (`--role witness`, ADR 0030 / ADR 0052). See
-  `crates/reddb-server/src/replication/supervisor.rs` and `logical.rs`.
+  `RemoteWal`, and `All`. See `crates/reddb-server/src/replication/logical.rs`.
+  **Automatic failover is not ready for use.** The Supervisor and its Witness
+  voting nodes (`--role witness`, ADR 0030 / ADR 0052) are in the code, but a
+  failover [can lose confirmed rows](../reference/limitations.md#known-issues).
+  Don't set `REDDB_SUPERVISOR_PEERS` for a primary with replicas.
 * **Durable control-plane consensus log** — `SupervisorNode` persists
   `FileLastVoteStore`, `FileTermStore`, `FileWatermarkStore`, and
   `FileControlPlaneLog` (`MembershipChange`, `OwnershipTransition`,

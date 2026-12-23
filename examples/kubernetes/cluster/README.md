@@ -13,6 +13,11 @@ Symmetric 3-node (or `3N+`, e.g. 5-node) HA cluster with replication factor `3`:
 > manifest accepts anonymous clients with full access. Its `NetworkPolicy` limits
 > clients to the `reddb-cluster` namespace, but only if your CNI enforces policies.
 
+> **Failover is not fully tested.** This manifest sets `REDDB_SUPERVISOR_PEERS`. For a
+> primary with replicas, that variable
+> [can lose confirmed rows](../../../docs/legacy/reference/limitations.md#known-issues)
+> in a failover. We have not tested a cluster for this problem.
+
 ## Deploy with `kubectl`
 
 ```bash

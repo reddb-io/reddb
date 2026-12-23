@@ -2665,7 +2665,7 @@ pub struct IndexStore {
     pub(super) paged_btrees: RwLock<PagedBtreeProviders>,
     pub(super) has_paged_btrees: std::sync::atomic::AtomicBool,
     /// Registry of all created indices: (collection, index_name) → metadata
-    registry: RwLock<HashMap<(String, String), RegisteredIndex>>,
+    pub(super) registry: RwLock<HashMap<(String, String), RegisteredIndex>>,
     /// Collections whose physical candidate artifacts are not authoritative.
     /// Reconciled from the catalog lifecycle outside query hot paths.
     non_queryable_collections: RwLock<HashSet<String>>,
@@ -4006,11 +4006,7 @@ impl IndexStore {
         }
         let is_document = self.is_document_collection(collection);
         let col = columns.first().map(|s| s.as_str()).unwrap_or("");
-        if columns.len() > 1 && columns.iter().any(|column| column.contains('.')) {
-            return Err(
-                "document path indexes currently support a single indexed column".to_string(),
-            );
-        }
+        check_path_columns(columns)?;
 
         match method {
             IndexMethodKind::Cron => {
@@ -4287,23 +4283,8 @@ impl IndexStore {
                     let col = info.columns.first().map(|s| s.as_str()).unwrap_or("");
                     self.bitmap.drop_index(collection, col)
                 }
-                // Remove the sorted backing when no other registered BTree
-                // index on this collection still covers the same columns so
-                // dropped (or formerly paged) composite shells can never return
-                // stale/empty skip-scan results.
                 IndexMethodKind::BTree => {
-                    let still_registered = registry.values().any(|other| {
-                        other.collection == collection
-                            && other.method == IndexMethodKind::BTree
-                            && other.columns == info.columns
-                    });
-                    if !still_registered {
-                        if info.columns.len() >= 2 {
-                            self.sorted.drop_composite(collection, &info.columns);
-                        } else if let [col] = info.columns.as_slice() {
-                            self.sorted.drop_single(collection, col);
-                        }
-                    }
+                    self.drop_unused_sorted(&registry, collection, &info.columns);
                     self.hash.drop_index(collection, &format!("{name}_hash"))
                 }
                 IndexMethodKind::H3 { .. } => false,
@@ -4311,6 +4292,31 @@ impl IndexStore {
             true
         } else {
             false
+        }
+    }
+
+    /// Remove the sorted keys of `columns` from memory unless an index in
+    /// memory still updates them. An index on disk does not, so a lookup would
+    /// miss the rows written since and find others by their old value.
+    pub(super) fn drop_unused_sorted(
+        &self,
+        registry: &HashMap<(String, String), RegisteredIndex>,
+        collection: &str,
+        columns: &[String],
+    ) {
+        let in_use = registry.values().any(|index| {
+            index.collection == collection
+                && index.columns == columns
+                && matches!(
+                    index.method,
+                    IndexMethodKind::BTree | IndexMethodKind::H3 { .. }
+                )
+                && !self.index_is_paged(index)
+        });
+        match columns {
+            _ if in_use => {}
+            [column] => self.sorted.drop_single(collection, column),
+            _ => self.sorted.drop_composite(collection, columns),
         }
     }
 
@@ -6496,6 +6502,14 @@ fn value_to_bytes_len(value: &Value) -> u64 {
 /// no key, because a NULL never equals anything and so cannot conflict.
 pub(crate) fn hash_index_key(columns: &[String], fields: &[(String, Value)]) -> Option<Vec<u8>> {
     hash_index_key_for_entity(columns, fields, false, EntityId::new(0))
+}
+
+/// An index on several columns cannot reach into documents.
+pub(super) fn check_path_columns(columns: &[String]) -> Result<(), String> {
+    if columns.len() > 1 && columns.iter().any(|column| column.contains('.')) {
+        return Err("document path indexes currently support a single indexed column".to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn hash_index_key_for_entity(

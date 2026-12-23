@@ -2240,6 +2240,8 @@ mod definition_list;
 mod hash_candidate_memory;
 #[cfg(test)]
 mod index_intersection_memory;
+#[cfg(test)]
+mod index_order_tests;
 pub mod integrity_tombstone;
 mod join_filter;
 mod keyed_spine;

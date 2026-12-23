@@ -372,6 +372,10 @@ export REDDB_SUPERVISOR_LEASE_WINDOW_MS=1100 REDDB_CLUSTER_FAILOVER_MS=2000
 export REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS=1600 REDDB_SUPERVISOR_ELECTION_JITTER_MS=300
 ```
 
+The separate stateless router doesn't work with `REDDB_CLUSTER_VOTERS` yet. Send
+requests directly to the members. See the
+[known issues](../reference/limitations.md#known-issues).
+
 Voters also store data. Use an odd number of at least three, on different
 hosts, sufficient for the initial RF. A worker contributes to range replication
 according to placement and never changes the voting majority. Disk IDs are
@@ -416,12 +420,14 @@ seconds. Managed shard probes expire after five seconds. These samples neither
 acknowledge WAL nor authorize writes. Continue checking the replication link
 and the target's own readiness before use.
 
-For manual promotion in a Primary/Replica deployment, leave
-`REDDB_SUPERVISOR_PEERS` unset on all members. Configuring that variable
-activates the existing HA supervisor, which can elect a new primary. A lost
-connection alone cannot establish that the former primary stopped accepting
-writes. Fence the former primary and verify the intended replica's committed
-position before issuing a manual promotion. Topology polling and changing a
+**Don't use automatic failover in a Primary/Replica deployment yet. Leave
+`REDDB_SUPERVISOR_PEERS` unset on all members.** With that variable, the servers
+can elect a new primary while the old one still accepts writes, and
+[confirmed rows are lost](../reference/limitations.md#known-issues).
+
+For a manual promotion, a lost connection alone cannot establish that the former
+primary stopped accepting writes. Fence the former primary and verify the intended
+replica's committed position before issuing a manual promotion. Topology polling and changing a
 client's entry point never issue a promotion.
 
 In red-ui, **Cluster → Live topology → Entry failover** accepts trusted external
