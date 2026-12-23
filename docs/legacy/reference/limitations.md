@@ -59,6 +59,44 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
+  value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
+  (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
+  that can be read as a number (also `nan` and `infinity`), to empty text, and to
+  numbers with only zeros after the point, like `2.0`:
+
+  | In the select list | Answer | Right |
+  |---|---|---|
+  | `'+5511999990000'` (a phone number) | 5511999990000 | `+5511999990000` |
+  | `'007'`, also in `CASE`, `COALESCE` and other functions, and as a parameter | 7 | `007` |
+  | `''` | `NULL` | empty text |
+  | `'1e3'` | 1000 | `1e3` |
+  | `'1.50'` | 1.5 | `1.50` |
+  | `n / 2.0`, with `n` = 5 in an `INT` column | 2 | 2.5 |
+  | `10.0 / n`, with `n` = 4 | 2 | 2.5 |
+  | `SUM(n / 2.0)`, with 1, 2 and 4 | 3 | 3.5 |
+  | `AVG(n / 2.0)`, with 1, 2 and 4 | 1 | 1.1667 |
+  | `n / $1`, with 2.0 as the parameter and `n` = 5 | 2 | 2.5 |
+
+  So `INSERT INTO c (id, phone) SELECT id, '+5511999990000' FROM t` stores the number
+  without its `+`. With `''` it stores `NULL`, and with `n / 2.0` the number loses its
+  fraction.
+
+  In a subquery, `DELETE FROM c WHERE phone NOT IN (SELECT '+5511999990000' FROM t)`
+  also removes the rows with that phone number. `NOT IN ('+5511999990000')` is right.
+
+  **Text:** `CAST('007' AS TEXT)` doesn't help. Add a space at the end and remove it with
+  `TRIM`: `TRIM('+5511999990000 ')`, or `TRIM(' ')` for empty text. `INSERT ... VALUES` and
+  `UPDATE c SET code = '007' WHERE id = 1` store the text right without this.
+
+  **Numbers:** write `CAST(n AS FLOAT) / 2` or `n * 0.5`. Inside `SUM` and `AVG`, both
+  give `NULL` up to v1.62.23 and are right from v1.62.24. In both versions, a `JOIN` of
+  the table with itself on a unique `id` gives the right sum and average:
+  `SELECT SUM(a.n / 2.0) FROM t a JOIN t b ON a.id = b.id`.
+
+  These are right: text from a column, text that can't be read as a number, a `FLOAT`
+  column, a number like `2.5`, and `n / 2.0` in `WHERE` (but not in a subquery there),
+  `ORDER BY` and `UPDATE ... SET`.
 - **Automatic failover can lose confirmed rows. Don't set `REDDB_SUPERVISOR_PEERS`
   for a primary with replicas** (measured in v1.62.23, with three servers and the
   default times). Two servers can accept writes as primary at the same time.
@@ -325,6 +363,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   this way changes too few. Until the fix, join the table itself
   (`LEFT JOIN orders v ON ...`) or use
   `WHERE id NOT IN (SELECT user_id FROM orders)`.
+- **`SUM` of an expression in a `JOIN`, and `AVG`, can lose digits of integers above
+  9,007,199,254,740,992** (measured in v1.62.23, not fixed in v1.62.24). With a
+  `BIGINT` column, `SUM(a.big + b.n)` in a `JOIN` and `AVG(big)` on one table can be
+  wrong in the last digits, without an error. `SUM(big)` was right to the last digit in
+  our tests, also in a `JOIN`. So write `SUM(a.big), SUM(b.n)` and add the two sums in
+  your program.
 - **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
   `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,
