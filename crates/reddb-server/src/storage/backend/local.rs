@@ -118,6 +118,10 @@ impl RemoteBackend for LocalBackend {
         "local"
     }
 
+    fn local_path(&self, key: &str) -> Option<PathBuf> {
+        std::path::absolute(confined_path(key).ok()?).ok()
+    }
+
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         reddb_file::local_backend_download(&confined_key(remote_key)?, local_path)
             .map_err(|e| BackendError::Transport(format!("local download failed: {e}")))
@@ -454,6 +458,10 @@ impl Drop for NfsExclusiveLockGuard {
 impl RemoteBackend for NfsBackend {
     fn name(&self) -> &str {
         "nfs"
+    }
+
+    fn local_path(&self, key: &str) -> Option<PathBuf> {
+        LocalBackend.local_path(key)
     }
 
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {

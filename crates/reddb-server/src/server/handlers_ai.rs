@@ -261,9 +261,10 @@ impl RedDBServer {
                 Ok(count) => count,
                 Err(err) => return json_error(400, err.to_string()),
             };
-            self.runtime.finish_red_config_writes(&writes);
+            let warning = self.runtime.finish_red_config_writes(&writes);
             let mut obj = Map::new();
             obj.insert("ok".to_string(), JsonValue::Bool(true));
+            insert_warning(&mut obj, warning);
             obj.insert("key".to_string(), JsonValue::String(key));
             obj.insert("set".to_string(), JsonValue::Number(count as f64));
             return json_response(200, JsonValue::Object(obj));
@@ -276,9 +277,10 @@ impl RedDBServer {
             .change_setting(&key, &config_scalar_json(&value))
         {
             Ok(_) => {
-                self.runtime.finish_red_config_writes(&writes);
+                let warning = self.runtime.finish_red_config_writes(&writes);
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
+                insert_warning(&mut obj, warning);
                 obj.insert("key".to_string(), JsonValue::String(key));
                 obj.insert("value".to_string(), value);
                 json_response(200, JsonValue::Object(obj))
@@ -365,9 +367,10 @@ impl RedDBServer {
             }
         }
 
-        self.runtime.finish_red_config_writes(&writes);
+        let warning = self.runtime.finish_red_config_writes(&writes);
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
+        insert_warning(&mut object, warning);
         object.insert("imported".to_string(), JsonValue::Number(saved as f64));
         object.insert(
             "keys".to_string(),
@@ -2517,6 +2520,12 @@ fn config_scalar_json(value: &JsonValue) -> JsonValue {
     match value {
         JsonValue::Array(_) => JsonValue::String(crate::json::to_string(value).unwrap_or_default()),
         other => other.clone(),
+    }
+}
+
+fn insert_warning(answer: &mut Map<String, JsonValue>, warning: Option<String>) {
+    if let Some(warning) = warning {
+        answer.insert("warning".to_string(), JsonValue::String(warning));
     }
 }
 

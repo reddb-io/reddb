@@ -389,15 +389,6 @@ pub static EVENTS_DLQ_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Total events successfully enqueued to their target queue.
 pub static EVENTS_ENQUEUED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Warn when total estimated outbox payload bytes exceed this value (1 GiB).
-const OUTBOX_WARN_BYTES: u64 = 1 << 30;
-
-/// Route all new events to DLQ when estimated outbox exceeds this value (10 GiB).
-const OUTBOX_MAX_BYTES: u64 = 10 * (1 << 30);
-
-/// Running estimate of bytes pending in event queues (approximate; not decremented on consume).
-static OUTBOX_APPROX_BYTES: AtomicU64 = AtomicU64::new(0);
-
 pub(super) const QUEUE_META_COLLECTION: &str = "red.queue.meta";
 pub(super) const KIND_QUEUE_PUSH_DEDUP: &str = "queue_push_dedup";
 pub(super) const QUEUE_POSITION_CENTER: u64 = u64::MAX / 2;
@@ -1070,49 +1061,19 @@ impl RedDBRuntime {
             crate::runtime::impl_ddl::ensure_event_target_queue_pub(self, queue)?;
         }
 
-        // Estimate payload bytes for outbox watermark checks.
-        let payload_bytes = estimate_payload_bytes(&payload);
-        let outbox_bytes = OUTBOX_APPROX_BYTES.fetch_add(payload_bytes, Ordering::Relaxed);
-
-        // Hard limit: route directly to DLQ without even trying.
-        if outbox_bytes > OUTBOX_MAX_BYTES {
-            OUTBOX_APPROX_BYTES.fetch_sub(payload_bytes, Ordering::Relaxed);
-            EVENTS_DRAIN_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return self.route_event_to_outbox_dlq(queue, payload, "outbox_max_bytes_exceeded");
-        }
-
-        // Soft limit: warn once per crossing.
-        if outbox_bytes > OUTBOX_WARN_BYTES && outbox_bytes - payload_bytes <= OUTBOX_WARN_BYTES {
-            tracing::warn!(
-                outbox_bytes,
-                warn_threshold = OUTBOX_WARN_BYTES,
-                "event outbox approaching capacity warning threshold"
-            );
-            crate::telemetry::operator_event::OperatorEvent::OutboxDlqActivated {
-                queue: queue.to_string(),
-                dlq: format!("{queue}_outbox_dlq"),
-                reason: "outbox_warn_bytes_exceeded".to_string(),
-            }
-            .emit_global();
-        }
-
         let config = load_queue_config(store.as_ref(), queue);
 
         // If the target queue has a max_size and is full, route to DLQ.
         if let Some(max_size) = config.max_size {
-            let current_len = load_queue_message_views(store.as_ref(), queue)
-                .unwrap_or_default()
-                .len();
-            if current_len >= max_size {
-                OUTBOX_APPROX_BYTES.fetch_sub(payload_bytes, Ordering::Relaxed);
-                EVENTS_DRAIN_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
-                return self.route_event_to_outbox_dlq(queue, payload, "queue_full");
-            }
             // Warn at 80% capacity.
-            if current_len * 10 >= max_size * 8 {
+            let near_capacity = max_size.saturating_mul(8).div_ceil(10);
+            if self.event_queue_holds(store.as_ref(), queue, near_capacity)? {
+                if self.event_queue_holds(store.as_ref(), queue, max_size)? {
+                    EVENTS_DRAIN_RETRIES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    return self.route_event_to_outbox_dlq(queue, payload, "queue_full");
+                }
                 tracing::warn!(
                     queue = %queue,
-                    size = current_len,
                     max = max_size,
                     "event target queue near capacity"
                 );
@@ -1122,6 +1083,20 @@ impl RedDBRuntime {
         let id = self.enqueue_event_payload_raw(store.as_ref(), queue, &config, payload)?;
         EVENTS_ENQUEUED_TOTAL.fetch_add(1, Ordering::Relaxed);
         Ok(id)
+    }
+
+    /// Whether an event queue holds at least `limit` messages. Unlike
+    /// `QUEUE PUSH`, this also counts messages a policy hides from the writer.
+    fn event_queue_holds(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        limit: usize,
+    ) -> RedDBResult<bool> {
+        match super::queue_storage_index::capacity_reached(self, queue, limit)? {
+            Some(reached) => Ok(reached),
+            None => Ok(load_queue_message_views(store, queue)?.len() >= limit),
+        }
     }
 
     /// Route a failed event to `<queue>_outbox_dlq`, auto-creating it if needed.
@@ -2881,14 +2856,22 @@ impl RedDBRuntime {
                     self.check_queue_ack(queue, EntityId::new(message_id))?;
                 }
                 let ps = PrimaryQueueStore::new(self.clone());
+                let mut acked = false;
                 if volatile {
-                    if fanout {
+                    let result = if fanout {
                         ps.ack_volatile_fanout_batch(queue, group, &parsed_ids)
-                            .map_err(map_qse)?;
                     } else {
                         ps.ack_volatile_batch(queue, group, &parsed_ids)
-                            .map_err(map_qse)?;
-                    }
+                    };
+                    acked = match result {
+                        Ok(()) => true,
+                        // They can be deliveries from before the queue changed
+                        // to VOLATILE, which are stored.
+                        Err(QueueStoreError::UnknownDelivery(_)) => false,
+                        Err(error) => return Err(map_qse(error)),
+                    };
+                }
+                if acked {
                     self.queue_telemetry().record_acked_many(
                         queue,
                         group,
@@ -5644,20 +5627,95 @@ pub(super) fn read_message_available_at_ns(
     }
 }
 
-/// Rough payload byte estimate for outbox watermark tracking.
-fn estimate_payload_bytes(payload: &Value) -> u64 {
-    match payload {
-        Value::Json(v) => v.len() as u64,
-        Value::Text(s) => s.len() as u64,
-        _ => 64,
-    }
-}
-
 #[cfg(test)]
 mod presence_integration_tests {
     use super::*;
     use crate::storage::queue::presence::{PresenceState, DEFAULT_PRESENCE_TTL_MS};
     use crate::{RedDBOptions, RedDBRuntime};
+
+    /// The consumer keeps up, so no event may leave for the dead-letter queue,
+    /// however many the server has sent since its start (B-575).
+    #[test]
+    fn consumed_events_do_not_count_against_later_ones() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE QUEUE t_events").unwrap();
+        rt.execute_query("CREATE TABLE t (id INT, v TEXT) WITH EVENTS TO t_events")
+            .unwrap();
+        for id in 0..8 {
+            let v = "x".repeat(1024);
+            rt.execute_query(&format!("INSERT INTO t (id, v) VALUES ({id}, '{v}')"))
+                .unwrap();
+            let popped = rt.execute_query("QUEUE POP t_events").unwrap();
+            assert_eq!(popped.result.records.len(), 1, "event {id} is missing");
+        }
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("t_events_outbox_dlq")
+            .is_none());
+    }
+
+    fn queue_len(rt: &RedDBRuntime, queue: &str) -> u64 {
+        let answer = rt.execute_query(&format!("QUEUE LEN {queue}")).unwrap();
+        match answer.result.records[0].get("len") {
+            Some(Value::UnsignedInteger(len)) => *len,
+            other => panic!("length of {queue}: {other:?}"),
+        }
+    }
+
+    /// Also when a policy hides every message from the writer.
+    #[test]
+    fn events_stop_exactly_at_max_size_with_one_writer() {
+        for hidden in [false, true] {
+            let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+            rt.execute_query("CREATE QUEUE t_events MAX_SIZE 5")
+                .unwrap();
+            rt.execute_query("CREATE TABLE t (id INT) WITH EVENTS TO t_events")
+                .unwrap();
+            if hidden {
+                rt.execute_query("ALTER TABLE t_events ENABLE ROW LEVEL SECURITY")
+                    .unwrap();
+            }
+            for id in 0..8 {
+                rt.execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
+                    .unwrap();
+            }
+            if hidden {
+                rt.execute_query("ALTER TABLE t_events DISABLE ROW LEVEL SECURITY")
+                    .unwrap();
+            }
+            assert_eq!(queue_len(&rt, "t_events"), 5, "hidden: {hidden}");
+            assert_eq!(queue_len(&rt, "t_events_outbox_dlq"), 3, "hidden: {hidden}");
+        }
+    }
+
+    /// Counting and inserting are two steps, so each other writer can add one
+    /// event more. None may get lost.
+    #[test]
+    fn events_of_several_writers_stay_near_max_size() {
+        const WRITERS: u64 = 4;
+        const EACH: u64 = 10;
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE QUEUE t_events MAX_SIZE 5")
+            .unwrap();
+        rt.execute_query("CREATE TABLE t (id INT) WITH EVENTS TO t_events")
+            .unwrap();
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let rt = &rt;
+                scope.spawn(move || {
+                    for n in 0..EACH {
+                        let id = writer * EACH + n;
+                        rt.execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let kept = queue_len(&rt, "t_events");
+        assert!((5..5 + WRITERS).contains(&kept), "{kept}");
+        assert_eq!(kept + queue_len(&rt, "t_events_outbox_dlq"), WRITERS * EACH);
+    }
 
     /// Issue #742 acceptance: `QUEUE READ` must register and refresh
     /// consumer presence. The snapshot exposes the same `(queue, group,

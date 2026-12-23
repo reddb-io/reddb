@@ -342,7 +342,7 @@ impl RedDBRuntime {
         if self.inner.resource_limits.batch_size_exceeded(requested) {
             let max = self.inner.resource_limits.max_batch_size.unwrap_or(0);
             return Err(RedDBError::QuotaExceeded(format!(
-                "max_batch_size:{requested}:{max}"
+                "payload:max_batch_size:{requested}:{max}"
             )));
         }
         Ok(())
@@ -452,6 +452,8 @@ impl RedDBRuntime {
             success = flush_res.is_ok(),
             "shutdown phase ended"
         );
+        // Position in the change log that the last snapshot covers.
+        let mut published_at = None;
         report.flushed_wal = flush_res.is_ok();
         report.final_checkpoint = flush_res.is_ok();
         if let Err(err) = &flush_res {
@@ -473,6 +475,7 @@ impl RedDBRuntime {
             // landed before anything else, so sleep/move loses nothing even
             // if the final generation upload below fails.
             let mut publish = true;
+            let before = self.inner.cdc.current_lsn();
             if let Some(archive) = self.serverless_wal_archive() {
                 let flush = archive.flush_for_shutdown(self);
                 match (&flush.archived_lsn, &flush.error) {
@@ -502,6 +505,8 @@ impl RedDBRuntime {
                     error = %err,
                     "graceful_shutdown: remote upload failed"
                 );
+            } else {
+                published_at = Some(before);
             }
         }
 
@@ -531,6 +536,9 @@ impl RedDBRuntime {
 
         if let Some(lease) = self.lease_lifecycle() {
             let _ = lease.release();
+            if published_at == Some(self.inner.cdc.current_lsn()) {
+                lease.note_clean_stop();
+            }
         }
         let completed_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -701,5 +709,32 @@ mod tests {
         let text = String::from_utf8_lossy(&answer.body);
         assert_eq!(answer.status, 507, "{text}");
         assert!(text.contains("max_db_size_bytes"), "{text}");
+    }
+
+    #[test]
+    fn an_insert_above_the_batch_limit_answers_413() {
+        let runtime = RedDBRuntime::with_pool_and_limits(
+            RedDBOptions::in_memory(),
+            crate::runtime::ConnectionPoolConfig::default(),
+            ResourceLimits {
+                max_batch_size: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .expect("table");
+        let server = crate::server::RedDBServer::new(runtime);
+        let insert = |rows: &str| {
+            let query = format!(r#"{{"query":"INSERT INTO t (id) VALUES {rows}"}}"#);
+            server.handle_query(query.into_bytes())
+        };
+        assert_eq!(insert("(1), (2)").status, 200);
+        // 429 would tell the client to send the same request again later.
+        let answer = insert("(3), (4), (5)");
+        let text = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 413, "{text}");
+        assert!(text.contains("max_batch_size"), "{text}");
     }
 }

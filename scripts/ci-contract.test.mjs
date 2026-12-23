@@ -173,3 +173,33 @@ test("Bun lanes install the linked workspace client before running tests", () =>
       /pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io\/client-bun\.\.\./);
   }
 });
+
+test("a failed test does not hide the checks after it", () => {
+  const jobs = jobBlocks(read(CI));
+  const steps = (id) => jobs.get(id).split(/^ {6}- /m).slice(1);
+  const always = (step) => /^ {8}if: \$\{\{ !cancelled\(\)/m.test(step);
+
+  const shards = steps("test-shards");
+  for (const name of ["Qualify bounded MCU flash profiles", "Doctests", "Run persistent multimodel layer"]) {
+    const step = shards.find((text) => text.startsWith("name: " + name));
+    assert.ok(step, `test-shards lost the step ${name}`);
+    assert.ok(always(step), `${name} is skipped when a test before it fails`);
+  }
+
+  for (const [id, first] of [
+    ["driver-param-conformance", "JS RedWire parameter fixtures"],
+    ["driver-runnable-examples", "Bun SDK and actual RedWire client regressions"],
+  ]) {
+    const all = steps(id);
+    const start = all.findIndex((text) => text.startsWith("name: " + first));
+    assert.ok(start >= 0, `${id} lost the step ${first}`);
+    for (const step of all.slice(start)) {
+      assert.ok(always(step), `${id} skips "${step.split("\n")[0]}" when a step before it fails`);
+    }
+  }
+
+  for (const id of ["chaos", "chaos-floci"]) {
+    assert.match(jobs.get(id), /^ {4}if: \$\{\{ !cancelled\(\) && /m,
+      `${id} is skipped when a test in the suite fails`);
+  }
+});

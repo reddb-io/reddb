@@ -2,6 +2,12 @@
 
 Status: design contract from security review.
 
+> [!IMPORTANT]
+> This page describes the design. Some of it is not available yet, for example
+> `SET CONFIG … = &secret.ref`, `ALTER SECRET`, `PUBLISH SECRET EVENT`, `PUBLISH CONFIG EVENT`,
+> `SECRET_FINGERPRINT()`, `$secret.…` inside `INSERT … VALUES`, and the `red secret` commands.
+> For what works today, see [Vault](vault.md).
+
 This document defines how RedDB configuration, vault secrets, native `SECRET`
 columns, native `PASSWORD` columns, backup, restore, break-glass reveal, and
 change events should work together.

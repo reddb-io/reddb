@@ -33,8 +33,6 @@ have.
 
 ## What we're closing in on them
 
-Tracked in the [12-week TS/CH parity plan](../../../.claude/plans/eu-recebi-esta-review-serene-glade.md):
-
 ### TimescaleDB parity
 
 | Feature                    | Status |

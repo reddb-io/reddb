@@ -45,8 +45,8 @@ pub(crate) use super::impl_audit_control::{
 };
 // Config/secret free helpers still called unqualified from the dispatch here.
 pub(crate) use super::impl_config_secret::{
-    insert_config_json_path, secret_sql_value_to_string, seed_storage_deploy_config,
-    show_config_json_result,
+    config_sql_value_to_json, insert_config_json_path, secret_sql_value_to_string,
+    seed_storage_deploy_config, show_config_json_result,
 };
 pub(super) use super::impl_core_outer_scope::{
     first_column_values, query_references_outer_scope, OuterScope,
@@ -1575,6 +1575,7 @@ impl RedDBRuntime {
                     )));
                 }
                 super::impl_login_protection::validate_config_key_shape(key)?;
+                let json_val = config_sql_value_to_json(value)?;
                 // ADR-0068 §5 clean break: reject the removed AI config keys
                 // (old `default.*` provider/model and per-alias base_url shape)
                 // with a didactic error naming the replacement key.
@@ -1668,19 +1669,14 @@ impl RedDBRuntime {
                     Err(err) => Err(err),
                     Ok(()) => {
                         self.check_config_write_privilege(key)?;
+                        self.check_backup_setting(key, value)?;
                         let store = self.inner.db.snapshot().store();
-                        let json_val = match value {
-                            Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
-                            Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
-                            Value::Float(n) => crate::serde_json::Value::Number(*n),
-                            Value::Boolean(b) => crate::serde_json::Value::Bool(*b),
-                            _ => crate::serde_json::Value::String(value.to_string()),
-                        };
                         self.change_setting(key, &json_val)?;
                         update_current_config_value(key, value.clone());
                         if login_settings {
                             self.reload_login_settings();
                         }
+                        let note = self.backup_settings_written(std::iter::once(key.as_str()));
                         if control_events_retention {
                             self.apply_control_events_retention()?;
                         }
@@ -1717,7 +1713,10 @@ impl RedDBRuntime {
                         self.invalidate_result_cache();
                         Ok(RuntimeQueryResult::ok_message(
                             query.to_string(),
-                            &format!("config set: {key}"),
+                            &match note {
+                                Some(note) => format!("config set: {key}; {note}"),
+                                None => format!("config set: {key}"),
+                            },
                             "set",
                         ))
                     }
@@ -2197,11 +2196,8 @@ impl RedDBRuntime {
                                 self.finalize_pending_kv_watch_events(conn_id);
                                 self.finalize_pending_queue_wakes(conn_id);
                                 self.release_pending_claim_locks(conn_id);
-                                self.recover_transactional_replication().map_err(|error| {
-                                    RedDBError::Internal(format!(
-                                        "commit is locally durable; replication publication is pending: {error}"
-                                    ))
-                                })?;
+                                self.recover_transactional_replication()
+                                    .map_err(|error| self.stored_but_not_replicated(error))?;
                                 drop(_vault_guard);
                                 if had_writes {
                                     let pace_scope =

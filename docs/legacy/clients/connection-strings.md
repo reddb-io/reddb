@@ -1,8 +1,8 @@
 # RedDB Connection Strings
 
 Single URL covers every transport. The driver parses, picks the
-right adapter, and falls back when needed. mTLS is wired through
-the URL or via the `options.tls` object.
+right adapter, and falls back when needed. Certificates go into
+the URL or the `options.tls` object.
 
 ## Transports — quick matrix
 
@@ -12,14 +12,13 @@ the URL or via the `options.tls` object.
 | `red://:memory` / `red://:memory:`                                      | embedded           | spawn → stdio JSON-RPC      | n/a                      |
 | `red:///path/to/data.rdb`                                               | embedded persistent| spawn → stdio JSON-RPC      | n/a                      |
 | `red://host:5000?proto=http` / `http://host:5000`                       | HTTP/1.1           | fetch() → REST              | bearer / basic / login   |
-| `red://host:55555?proto=https` / `https://host:55555`                     | HTTPS              | fetch() → REST + TLS        | bearer / basic / login / OAuth-JWT |
-| `red://host:55055?proto=grpc` / `grpc://host:55055`                     | gRPC plain         | HTTP/2 framed protobuf      | bearer / OAuth-JWT       |
-| `red://host:55555?proto=grpcs` / `grpcs://host:55555`                   | gRPC + TLS         | HTTP/2 + TLS                | bearer / mTLS / OAuth-JWT |
+| `red://host:55555?proto=https` / `https://host:55555`                     | HTTPS              | fetch() → REST + TLS        | bearer / basic / login |
+| `red://host:55055?proto=grpc` / `grpc://host:55055`                     | gRPC plain         | HTTP/2 framed protobuf      | bearer                   |
+| `red://host:55555?proto=grpcs` / `grpcs://host:55555`                   | gRPC + TLS         | HTTP/2 + TLS                | bearer |
 | `red://host:5050` / `red://host:5050` / `grpc://host:5050`          | RedWire plain      | TCP framed binary           | bearer / anonymous       |
-| `reds://host:5443` / `red://host:5443?proto=redwires`                | RedWire + TLS      | TLS-wrapped framed binary   | bearer / mTLS            |
+| `reds://host:5443` / `red://host:5443?proto=redwires`                | RedWire + TLS      | TLS-wrapped framed binary   | bearer / SCRAM           |
 | `ws://host` / `red+ws://host`                                        | RedWire WebSocket  | WS binary frames            | bearer / anonymous       |
 | `wss://host` / `red+wss://host`                                      | RedWire WebSocket + TLS | WSS binary frames       | bearer / login           |
-| `red://host:5443?tls=true&cert=/c.pem&key=/k.pem&ca=/ca.pem`             | RedWire + mTLS     | TLS + client cert           | mTLS (CN→user) + bearer  |
 | `red://host:5432?proto=pg`                                              | PostgreSQL wire    | PG F+B v3 (via psql / node-pg) | SCRAM or password   |
 
 PostgreSQL clients connect directly to the PG listener with a URI such as
@@ -77,30 +76,20 @@ const db = await connect('wss://reddb.example.com', {
 upgrades to `/redwire` internally. The plaintext aliases are `ws://host` and
 `red+ws://host`.
 
-### RedWire + mTLS (production)
+### RedWire + TLS with your own CA
 
-URL form (paths read from disk):
-```js
-const db = await connect(
-  'reds://reddb.example.com:5050'
-  + '?cert=/etc/reddb/client.pem'
-  + '&key=/etc/reddb/client.key'
-  + '&ca=/etc/reddb/ca.pem',
-)
-```
-
-Programmatic form (PEM strings or file paths):
 ```js
 const db = await connect('reds://reddb.example.com:5050', {
+  auth: { token: 'sk-abc' },
   tls: {
-    ca: pemCaBuffer,
-    cert: pemClientCert,
-    key: pemClientKey,
+    ca: fs.readFileSync('/etc/reddb/ca.pem'),
     servername: 'reddb.example.com',
     rejectUnauthorized: true,                          // default
   },
 })
 ```
+
+The RedWire listener doesn't ask for a client certificate.
 
 ### gRPC + TLS (`grpcs://`)
 
@@ -115,10 +104,12 @@ const db = await connect('grpcs://reddb.example.com:55555', {
 })
 ```
 
-Add `cert` / `key` for mTLS:
+If the server requires a client certificate, add `cert` and `key`. You still need the
+token:
 
 ```js
 const db = await connect('grpcs://reddb.example.com:55555', {
+  auth: { token: 'sk-abc' },
   tls: {
     ca:   fs.readFileSync('/etc/reddb/ca.pem'),
     cert: fs.readFileSync('/etc/reddb/client.pem'),
@@ -127,18 +118,19 @@ const db = await connect('grpcs://reddb.example.com:55555', {
 })
 ```
 
-Server side (Agent B in this round):
+On the server, set the certificate with variables. Leave out the last one if clients don't
+need a certificate:
 
 ```bash
-red server \
-  --grpc-tls-bind      0.0.0.0:55555 \
-  --grpc-tls-cert      /run/secrets/grpc.crt \
-  --grpc-tls-key       /run/secrets/grpc.key \
-  --grpc-tls-client-ca /run/secrets/clients-ca.pem    # optional, enables mTLS
+export REDDB_GRPC_TLS_BIND=0.0.0.0:55555
+export REDDB_GRPC_TLS_CERT=/run/secrets/grpc.crt
+export REDDB_GRPC_TLS_KEY=/run/secrets/grpc.key
+export REDDB_GRPC_TLS_CLIENT_CA=/run/secrets/clients-ca.pem
+red server --require-auth --grpc --grpc-bind 127.0.0.1:55055
 ```
 
 Full flag / env-var reference:
-[`docs/security/transport-tls.md`](../security/transport-tls.md#grpc-agent-b-this-round).
+[`docs/security/transport-tls.md`](../security/transport-tls.md).
 
 ### Topology discovery (primary + read replicas)
 
@@ -229,25 +221,25 @@ const db = await connect('grpc://reddb.example.com:5051?proto=spawn-grpc')
 |----------------|------|---------------|------------|---------|
 | Username + password (login → token) | ✅ | ✅ via `/auth/login` then bearer | ✅ same path | ❌ |
 | Bearer token / API key             | ✅ | ✅            | ✅         | ❌ |
-| mTLS client cert                   | ✅ via TLS | n/a    | ✅         | ✅ |
-| OAuth / OIDC JWT                   | ✅ | ✅            | ✅         | ❌ |
 | SCRAM-SHA-256                      | ❌ | ❌            | ✅         | ✅ |
-| HMAC-signed request                | ✅ | ✅            | ✅         | ❌ |
 | SQL-cleartext                      | ❌ | ❌            | ❌         | ✅ |
 | Anonymous (auth disabled)          | ✅ | ✅            | ✅         | ✅ |
 
 The RedWire handshake advertises supported methods inline in the
 server `Hello` frame, so the driver picks the strongest method
 without an extra probe round-trip. SCRAM-SHA-256 follows RFC 5802
-(client-first → server-first → client-final → server-final);
-OAuth/JWT validates via the server's pluggable `JwtVerifier`.
+(client-first → server-first → client-final → server-final).
+
+A client certificate can be required for HTTPS and gRPC, but it isn't a login. OAuth tokens
+need [your own Rust program](../security/transport-tls.md#oauth-in-your-own-rust-program)
+that embeds the server.
 
 ## Reference drivers
 
 | Driver | Transports landed | Auth methods |
 |--------|--------------------|--------------|
-| `@reddb-io/sdk` (JS / TS) — `drivers/js` | embedded, HTTP, HTTPS, RedWire (TCP / TLS / mTLS), PG wire | bearer, login, mTLS, OAuth/JWT, SCRAM (via RedWire) |
-| `reddb-io-client` (Rust) — `crates/reddb-client` | embedded, HTTP, HTTPS, RedWire (TCP / TLS / mTLS), PG wire | bearer, login, mTLS, OAuth/JWT, SCRAM (via RedWire) |
+| `@reddb-io/sdk` (JS / TS) — `drivers/js` | embedded, HTTP, HTTPS, RedWire (TCP / TLS / mTLS), PG wire | bearer, login, SCRAM (via RedWire) |
+| `reddb-io-client` (Rust) — `crates/reddb-client` | embedded, HTTP, HTTPS, RedWire (TCP / TLS / mTLS), PG wire | bearer, login, SCRAM (via RedWire) |
 | `reddb` (Python) — `drivers/python` | embedded (PyO3), HTTP | bearer, login |
 
 The JS and Rust drivers share the **6-transport matrix** (embedded,
@@ -261,5 +253,5 @@ adapter only — RedWire bindings live behind the `redwire` extra.
 - `docs/clients/wire-protocol-comparison.md` — vs Postgres / Mongo
 - `docs/clients/sdk-compatibility.md` — driver feature matrix
 - `docs/security/overview.md` — server-side auth config
-- `docs/security/tokens.md` — bearer / SCRAM / OAuth / HMAC token reference
-- `docs/security/transport-tls.md` — full TLS posture for `https://`, `grpcs://`, `reds://`: server flags, env vars, mTLS, OAuth/JWT, reverse-proxy patterns
+- `docs/security/tokens.md` — bearer tokens, SCRAM and client certificates
+- `docs/security/transport-tls.md` — full TLS posture for `https://`, `grpcs://`, `reds://`: server flags, env vars, client certificates, reverse-proxy patterns
