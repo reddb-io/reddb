@@ -229,4 +229,3 @@ returns:
 ERROR: AS OF requires a versioned collection — 'users' has not opted in.
 Call ALTER TABLE users SET VERSIONED = true first.
 ```
-
