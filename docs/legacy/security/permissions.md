@@ -270,6 +270,9 @@ created it with `POST /auth/bootstrap`, or with `REDDB_USERNAME` and
   It can no longer create tables or use `JOIN`, `KV PUT`, `QUEUE PUSH` or
   `SET CONFIG`.
 
+Is your administrator already locked out? Don't delete the database. The next
+release notes will have the steps to get back in.
+
 If you plan to use grants or policies on a new server, start it with
 [the preset `production`](../deployment/first-boot.md#bootstrap-presets). It gives
 the administrator a policy that allows everything.

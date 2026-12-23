@@ -40,6 +40,9 @@ REDDB_USERNAME=admin REDDB_PASSWORD=changeme \
   --http-bind 127.0.0.1:5000 --bootstrap-cert-out ./policy-demo-certificate
 ```
 
+Keep the file `policy-demo-certificate`. The preset uses a vault, and the vault
+can't be opened without this certificate.
+
 > [!WARNING]
 > Don't create the first policy before the admin has one. The first policy ends
 > the rights that users have from their role, and this locks the admin out. An
