@@ -516,6 +516,17 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Create the tables and indexes before the import.** If you already imported without
   them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
   it.
+- **After `red restore`, `SERIAL` and identity columns start at 1 again** (measured in
+  v1.62.23, not fixed in v1.62.24). This also happens when you create the tables first,
+  and there is no error. In a table without a primary key, a new row can get an `id` that
+  already exists. With a primary key, such an `INSERT` fails.
+
+  Before the import,
+  [move the numbers forward](../operations/cli-logical-export.md#move-serial-and-identity-numbers-forward).
+- **`red restore` refuses every row of a table with `GENERATED ALWAYS AS IDENTITY` or
+  `timestamps = true`** (measured in v1.62.23, not fixed in v1.62.24). It lists an error
+  for each row and ends with exit code 1. Before the import,
+  [change the table definition](../operations/cli-logical-export.md#change-the-table-definitions).
 - **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies** (measured in
   v1.62.23, not fixed in v1.62.24). If you use its answer to create a table in another
   database, bring them back yourself before users can reach it. Follow
@@ -524,6 +535,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   It also returns the default of a `DATE` column without quotes, as in
   `DEFAULT = 2025-01-01`. That statement gives a syntax error. Write
   `DEFAULT = '2025-01-01'`.
+
+  Options such as `TTL`, `append_only`, `VERSIONED`, partitions and events are missing
+  too, and a `VIRTUAL` column is shown as `STORED`. See
+  [the full list](../operations/cli-logical-export.md#change-the-table-definitions).
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
