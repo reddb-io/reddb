@@ -369,6 +369,27 @@ when `id` has a `BTREE` or `UNIQUE` index.
   wrong in the last digits, without an error. `SUM(big)` was right to the last digit in
   our tests, also in a `JOIN`. So write `SUM(a.big), SUM(b.n)` and add the two sums in
   your program.
+- **A window function in `ORDER BY` is ignored, so a `DELETE` with `LIMIT` in its
+  subquery can remove the wrong rows** (measured in v1.62.23, not fixed in v1.62.24 for
+  `SELECT` and `DELETE`). There is no error. This statement should delete the row with
+  the highest `score`, but it deletes the row that is stored first:
+
+  ```sql
+  DELETE FROM runs WHERE id IN (
+    SELECT id FROM runs ORDER BY ROW_NUMBER() OVER (ORDER BY score DESC) LIMIT 1)
+  ```
+
+  We saw it with `ROW_NUMBER()`, `RANK()` and `SUM(...) OVER`, also inside an
+  expression and in a `JOIN`. When a column is enough, sort by it:
+  `ORDER BY score DESC` is right. Otherwise, give the window function a name in a
+  subquery and sort by that name. This is right in both versions:
+
+  ```sql
+  DELETE FROM runs WHERE id IN (
+    SELECT id FROM (
+      SELECT id, ROW_NUMBER() OVER (ORDER BY score DESC) AS r FROM runs) q
+    ORDER BY r LIMIT 1)
+  ```
 - **A window function in a `SELECT` with a `JOIN` returns `NULL` in every row**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error, and
   `INSERT ... SELECT` stores the `NULL` values. We saw it with `ROW_NUMBER()`,
