@@ -93,6 +93,10 @@ Full-text search across collections:
 SEARCH TEXT 'machine learning basics' IN docs LIMIT $1
 ```
 
+It searches the text columns of tables, the text of vectors, and the labels and
+text properties of graphs. It doesn't look inside the JSON of documents yet. It
+reads every row of the collections in `IN`, so it takes longer on large ones.
+
 ### With Fuzzy Matching
 
 ```sql
