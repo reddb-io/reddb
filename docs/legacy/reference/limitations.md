@@ -485,6 +485,21 @@ when `id` has a `BTREE` or `UNIQUE` index.
   This also works for a table that is already slow, without a restart. In our tests,
   `INSERT` was then fast, and duplicates were still refused. Up to v1.62.23, don't leave
   out `USING HASH`, and don't use `BTREE`: such an index can miss rows (see the entry above).
+- **Large tables with steady updates get slower, and their file grows** (measured in
+  v1.62.23; a fix is planned). This affects tables with more than 32,768 rows, and old
+  versions of updated rows count too. The automatic cleanup can't keep up. No data is
+  lost, and there is no error. In our test with 100,000 rows and about 460 updates a
+  second, the file grew from 62 to 781 MB in 30 minutes, and a `SELECT` over the table
+  took 1.4 s instead of 0.2 s.
+
+  To check a table, compare `entities` in `SHOW COLLECTIONS` with `SELECT COUNT(*)`. If it
+  is much higher, call `POST /checkpoint` regularly, about once for every 1,000 updates to
+  the table. With a login, this needs a user with the role `write` or `admin`. With a call
+  every second, the file stopped growing at 207 MB and the `SELECT` stayed fast. This
+  wasn't enough at 1,000 updates a second.
+
+  To repair a slow table, stop the updates and call `POST /checkpoint` once a second until
+  the two numbers match. The file itself doesn't get smaller. A restart doesn't help.
 - **A `UNIQUE` index on a field or column named like an SQL word accepts duplicates if
   the name isn't in quotes** (measured in v1.62.23, not fixed in v1.62.24). There is no
   error, and `ON CONFLICT` then stores a second row or document. This affects document
