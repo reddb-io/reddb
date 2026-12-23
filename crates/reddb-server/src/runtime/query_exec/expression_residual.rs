@@ -184,7 +184,9 @@ pub(super) fn candidates(
     store: &IndexStore,
     every_row: bool,
 ) -> RedDBResult<Option<HashCandidates>> {
-    let mut ids = store.paged_btree_lookup_for_query(table, lookup, &[])?.0;
+    let mut ids = store
+        .paged_btree_lookup_for_query(table, lookup, &[], None)?
+        .0;
     if ids.is_none() {
         ids = super::indexed_scan::try_sorted_index_lookup(lookup, table, store, None)?;
     }
@@ -203,7 +205,7 @@ pub(super) fn candidates(
         }
     }
     if ids.is_none() && every_row {
-        ids = store.paged_btree_wide_lookup(table, lookup)?;
+        ids = store.paged_btree_wide_lookup(table, lookup, None)?;
     }
     if index_trace_enabled() {
         eprintln!(

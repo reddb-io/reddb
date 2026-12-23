@@ -472,17 +472,6 @@ pub(super) struct RuntimeBtreeIndex {
 /// Attempts of a range read without the publication lock before it takes it.
 const UNFENCED_ATTEMPTS: usize = 3;
 
-/// Private to one range attempt. Keep the memory charge until the executor
-/// has projected the validated rows. Larger ranges retain only the usual IDs.
-pub(super) struct ValidatedRangeRows {
-    pub(super) rows: Vec<UnifiedEntity>,
-    limit_bytes: usize,
-    _charge: super::memory_admission::QueryBufferReservation,
-}
-
-const RANGE_REUSE_BYTES: usize = 64 * 1024;
-const DOCUMENT_RANGE_REUSE_BYTES: usize = 512 * 1024;
-
 /// What a range read without the publication lock found.
 enum Unfenced {
     /// The answer the fenced read gives too: the rows, or `None` when the
@@ -1851,7 +1840,7 @@ impl RuntimeBtreeIndex {
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
-        self.lookup_with_rows(
+        self.lookup_unread(
             range,
             preserve_index_order,
             wide,
@@ -1861,14 +1850,18 @@ impl RuntimeBtreeIndex {
         )
     }
 
-    fn lookup_with_rows(
+    /// `unread`: the caller reads every row itself, finds out whether it is
+    /// still there and checks the complete filter. The lookup then sets it and
+    /// returns the candidates without reading their rows first.
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_unread(
         &self,
         range: &Range,
         preserve_index_order: bool,
         wide: bool,
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
-        mut reuse: Option<&mut Option<ValidatedRangeRows>>,
+        unread: Option<&std::cell::Cell<bool>>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
         // No key lies between the bounds: no row matches, and an ordered map
         // refuses such a range.
@@ -1896,7 +1889,7 @@ impl RuntimeBtreeIndex {
                 wide,
                 not_selective,
                 distinct,
-                reuse.as_deref_mut(),
+                unread,
             ) {
                 Err(StoreError::ReadLimitExceeded { required_bytes, .. })
                     if limit < ceiling && required_bytes <= ceiling =>
@@ -2076,7 +2069,8 @@ impl RuntimeBtreeIndex {
     /// an unchanged generation proves the two belong together (the overlay
     /// still holds every change the tree may lack). Rows are read last, with
     /// no lock held, and one this read cannot vouch for sends the lookup to
-    /// the fenced path, where no statement commits meanwhile.
+    /// the fenced path, where no statement commits meanwhile. A caller with
+    /// `unread` reads them itself.
     #[allow(clippy::too_many_arguments)]
     fn unfenced_range(
         &self,
@@ -2087,7 +2081,7 @@ impl RuntimeBtreeIndex {
         ids_max: usize,
         wide: bool,
         not_selective: &std::cell::Cell<bool>,
-        staged: &mut Option<ValidatedRangeRows>,
+        unread: Option<&std::cell::Cell<bool>>,
     ) -> Result<Unfenced, StoreError> {
         let generation = self.generation.load(Ordering::Acquire);
         let Some(index) = self.postings(store, manager, false) else {
@@ -2204,30 +2198,24 @@ impl RuntimeBtreeIndex {
         }
         // Rows on the same page one after another, not in the order of the keys.
         candidates.sort_unstable();
+        candidates.dedup();
+        if let Some(unread) = unread {
+            unread.set(true);
+            return Ok(Unfenced::Done(Some(candidates)));
+        }
         let mut ids = Vec::new();
         let mut key = [0; SECONDARY_KEY_BYTES_MAX];
-        // Charge both the vector slots and variable-sized data. If the cut
-        // cannot fit, continue validating IDs with no retained partial rows.
-        let mut retained = candidates
-            .len()
-            .saturating_mul(std::mem::size_of::<UnifiedEntity>());
-        if let Some(batch) = staged {
-            if retained > batch.limit_bytes
-                || batch.rows.try_reserve_exact(candidates.len()).is_err()
-            {
-                *staged = None;
-            }
-        }
         let cancel = super::query_budget::QueryCancellationHandle::capture();
-        for (position, entity_id) in candidates.into_iter().enumerate() {
+        // The candidates read so far, and why the read stopped before the end.
+        let mut read = 0;
+        let mut stopped = None;
+        let mut accept = |entity: &UnifiedEntity| -> Result<Option<Unfenced>, StoreError> {
             // The walk of the collection reports the cancellation at its start.
-            if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
-                return Ok(Unfenced::Done(None));
+            if wide && read % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
+                return Ok(Some(Unfenced::Done(None)));
             }
-            let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
-                return Ok(Unfenced::Fenced);
-            };
-            let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
+            read += 1;
+            let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
             if required_bytes > read_bytes_max {
                 return Err(StoreError::ReadLimitExceeded {
                     required_bytes,
@@ -2235,23 +2223,21 @@ impl RuntimeBtreeIndex {
                 });
             }
             if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax != 0 {
-                return Ok(Unfenced::Fenced);
+                return Ok(Some(Unfenced::Fenced));
             }
-            let Some(length) = self.projection.project(&entity, &mut key)? else {
-                continue;
+            let Some(length) = self.projection.project(entity, &mut key)? else {
+                return Ok(None);
             };
-            let mut outside = false;
             for scope in &range.families {
                 if !key[..length].starts_with(&scope.prefix) {
-                    outside = true;
-                    break;
+                    return Ok(None);
                 }
                 if key.get(scope.prefix.len()) != Some(&scope.family) {
-                    return Ok(Unfenced::Fenced);
+                    return Ok(Some(Unfenced::Fenced));
                 }
             }
-            if outside || !range.contains(&key[..length]) {
-                continue;
+            if !range.contains(&key[..length]) {
+                return Ok(None);
             }
             if ids.len() == ids_max {
                 return Err(StoreError::ReadLimitExceeded {
@@ -2260,24 +2246,21 @@ impl RuntimeBtreeIndex {
                 });
             }
             ids.push(entity.id);
-            if let Some(batch) = staged {
-                retained = retained.saturating_add(
-                    required_bytes.saturating_sub(std::mem::size_of::<UnifiedEntity>()),
-                );
-                if retained <= batch.limit_bytes
-                    && matches!(entity.kind, EntityKind::TableRow { .. })
-                {
-                    batch.rows.push(entity);
-                } else {
-                    *staged = None;
-                }
-            }
+            Ok(None)
+        };
+        manager.try_for_each_sorted_id(&candidates, read_bytes_max, |_, entity| {
+            stopped = accept(entity).transpose();
+            stopped.is_none()
+        })?;
+        if let Some(stopped) = stopped {
+            return stopped;
         }
-        // Validate again after hydration, before handing any rows to the
-        // executor. An invalidated batch is discarded with this attempt.
-        if staged.is_some() && self.generation.load(Ordering::Acquire) != generation {
-            return Ok(Unfenced::Retry);
+        if read != candidates.len() {
+            // A row is missing: only the fenced read can say why.
+            return Ok(Unfenced::Fenced);
         }
+        // Rows in memory are not visited in the order of their IDs.
+        ids.sort_unstable();
         Ok(Unfenced::Done(Some(ids)))
     }
 
@@ -2291,7 +2274,7 @@ impl RuntimeBtreeIndex {
         wide: bool,
         not_selective: &std::cell::Cell<bool>,
         distinct: Option<&DistinctWalk<'_>>,
-        reuse: Option<&mut Option<ValidatedRangeRows>>,
+        unread: Option<&std::cell::Cell<bool>>,
     ) -> Result<Option<HashCandidates>, StoreError> {
         let store = runtime.db().store();
         let manager = store
@@ -2312,22 +2295,6 @@ impl RuntimeBtreeIndex {
         // walks of groups keep the fenced path.
         if distinct.is_none() && !preserve_index_order {
             for _ in 0..UNFENCED_ATTEMPTS {
-                let mut staged = if reuse.is_some() && manager.has_backing() {
-                    let limit_bytes = if self.projection.is_document {
-                        DOCUMENT_RANGE_REUSE_BYTES
-                    } else {
-                        RANGE_REUSE_BYTES
-                    };
-                    runtime
-                        .try_reserve_query_buffer(limit_bytes)
-                        .map(|charge| ValidatedRangeRows {
-                            rows: Vec::new(),
-                            limit_bytes,
-                            _charge: charge,
-                        })
-                } else {
-                    None
-                };
                 match self.unfenced_range(
                     &store,
                     &manager,
@@ -2336,22 +2303,10 @@ impl RuntimeBtreeIndex {
                     ids_max,
                     wide,
                     not_selective,
-                    &mut staged,
+                    unread,
                 )? {
                     Unfenced::Done(found) => {
-                        return Ok(found.map(|mut found| {
-                            found.sort_unstable();
-                            found.dedup();
-                            if let (Some(out), Some(mut batch)) = (reuse, staged) {
-                                // Same physical order and dedup as the ordinary ID path.
-                                // Repeated postings use that path to avoid choosing a version.
-                                if !found.is_empty() && batch.rows.len() == found.len() {
-                                    batch.rows.sort_unstable_by_key(|row| row.id);
-                                    *out = Some(batch);
-                                }
-                            }
-                            HashCandidates::owned(found, Box::new(output))
-                        }));
+                        return Ok(found.map(|ids| HashCandidates::owned(ids, Box::new(output))));
                     }
                     Unfenced::Retry => continue,
                     Unfenced::Fenced => break,
@@ -3120,7 +3075,7 @@ impl IndexStore {
                 None => break,
             }
         }
-        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, true, false)? {
+        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, true, false, None)? {
             return Ok(Some(ids));
         }
         self.paged_btree_skip_scan(collection, filter)
@@ -3240,6 +3195,7 @@ impl IndexStore {
         filter: &Filter,
         long: bool,
         wide: bool,
+        unread: Option<&std::cell::Cell<bool>>,
     ) -> crate::RedDBResult<Option<HashCandidates>> {
         let Some(leaves) = conjuncts(filter) else {
             return Ok(None);
@@ -3340,7 +3296,14 @@ impl IndexStore {
                 let mut any_not_selective = false;
                 for range in &ranges {
                     let not_selective = std::cell::Cell::new(false);
-                    match provider.lookup(range, false, wide, &not_selective, None)? {
+                    match provider.lookup_unread(
+                        range,
+                        false,
+                        wide,
+                        &not_selective,
+                        None,
+                        unread,
+                    )? {
                         Some(candidates) => {
                             ids.extend_from_slice(&candidates);
                             if ids.len() > rows_max {
@@ -3445,68 +3408,48 @@ impl IndexStore {
         collection: &str,
         filter: &Filter,
         order_by: &[OrderByClause],
+        unread: Option<&std::cell::Cell<bool>>,
     ) -> crate::RedDBResult<(Option<HashCandidates>, bool)> {
-        self.paged_btree_lookup_with_rows(collection, filter, order_by, None)
-    }
-
-    /// The last index lookup before a statement walks the collection: a range
-    /// or a list with more rows than the other lookups admit. Only for a
-    /// statement that needs every matching row. One that stops at its `LIMIT`
-    /// can find its rows sooner in the walk.
-    pub(crate) fn paged_btree_wide_lookup(
-        &self,
-        collection: &str,
-        filter: &Filter,
-    ) -> crate::RedDBResult<Option<HashCandidates>> {
-        if self.paged_btrees.read().is_empty() {
-            return Ok(None);
-        }
-        for (provider, range) in self.paged_btree_choices(collection, filter) {
-            let not_selective = std::cell::Cell::new(false);
-            match provider.lookup(&range, false, true, &not_selective, None)? {
-                Some(candidates) => return Ok(Some(candidates)),
-                None if not_selective.get() => {}
-                None => break,
-            }
-        }
-        self.paged_btree_in_lookup(collection, filter, true, true)
-    }
-
-    pub(super) fn paged_btree_lookup_with_rows(
-        &self,
-        collection: &str,
-        filter: &Filter,
-        order_by: &[OrderByClause],
-        mut reuse: Option<&mut Option<ValidatedRangeRows>>,
-    ) -> crate::RedDBResult<(Option<HashCandidates>, bool)> {
-        if let Some(slot) = reuse.as_deref_mut() {
-            *slot = None;
-        }
         if self.paged_btrees.read().is_empty() {
             return Ok((None, false));
         }
         for (provider, range) in self.paged_btree_choices(collection, filter) {
             let ordered = provider.supports_order(&range, order_by);
             let not_selective = std::cell::Cell::new(false);
-            match provider.lookup_with_rows(
-                &range,
-                ordered,
-                false,
-                &not_selective,
-                None,
-                reuse.as_deref_mut().filter(|_| {
-                    provider.projection.is_document || matches!(filter, Filter::Between { .. })
-                }),
-            )? {
+            match provider.lookup_unread(&range, ordered, false, &not_selective, None, unread)? {
                 Some(candidates) => return Ok((Some(candidates), ordered)),
                 None if not_selective.get() => {}
                 None => break,
             }
         }
-        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, false, false)? {
+        if let Some(ids) = self.paged_btree_in_lookup(collection, filter, false, false, unread)? {
             return Ok((Some(ids), false));
         }
         Ok((self.paged_btree_skip_scan(collection, filter)?, false))
+    }
+
+    /// The last index lookup before a statement walks the collection: a range
+    /// or a list with more rows than the other lookups admit. Only for a
+    /// statement that needs every matching row. One that stops at its `LIMIT`
+    /// can find its rows sooner in the walk. `unread` as in the first lookup.
+    pub(crate) fn paged_btree_wide_lookup(
+        &self,
+        collection: &str,
+        filter: &Filter,
+        unread: Option<&std::cell::Cell<bool>>,
+    ) -> crate::RedDBResult<Option<HashCandidates>> {
+        if self.paged_btrees.read().is_empty() {
+            return Ok(None);
+        }
+        for (provider, range) in self.paged_btree_choices(collection, filter) {
+            let not_selective = std::cell::Cell::new(false);
+            match provider.lookup_unread(&range, false, true, &not_selective, None, unread)? {
+                Some(candidates) => return Ok(Some(candidates)),
+                None if not_selective.get() => {}
+                None => break,
+            }
+        }
+        self.paged_btree_in_lookup(collection, filter, true, true, unread)
     }
 }
 
@@ -6050,10 +5993,10 @@ mod tests {
     fn named(runtime: &RedDBRuntime, filter: &Filter) -> (Option<usize>, Option<usize>) {
         let store = runtime.index_store_ref();
         let (narrow, _) = store
-            .paged_btree_lookup_for_query("numbers", filter, &[])
+            .paged_btree_lookup_for_query("numbers", filter, &[], None)
             .expect("narrow lookup");
         let wide = store
-            .paged_btree_wide_lookup("numbers", filter)
+            .paged_btree_wide_lookup("numbers", filter, None)
             .expect("wide lookup");
         (narrow.map(|ids| ids.len()), wide.map(|ids| ids.len()))
     }
@@ -6197,10 +6140,96 @@ mod tests {
         let _pressure = runtime
             .try_reserve_query_buffer((available - 1024) as usize)
             .expect("memory pressure");
-        let wide = runtime
-            .index_store_ref()
-            .paged_btree_wide_lookup("numbers", &v_between(100, 299));
+        let wide = runtime.index_store_ref().paged_btree_wide_lookup(
+            "numbers",
+            &v_between(100, 299),
+            None,
+        );
         assert!(wide.expect("no error").is_none());
+    }
+
+    #[test]
+    fn b610_a_range_reads_each_row_once() {
+        let (_directory, runtime, options) = numbers(2000);
+        runtime.flush().expect("checkpoint");
+        drop(runtime);
+        let runtime = open(&options);
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("result cache");
+        deny_scan_table(&runtime, "numbers");
+        for (rest, expected, fetches) in [
+            ("v BETWEEN 100 AND 119", (100..120).collect(), 20),
+            ("v BETWEEN 100 AND 299", (100..300).collect::<Vec<_>>(), 200),
+            ("v > 1980", (1981..2000).collect(), 19),
+            ("v IN (7, 3, 900)", vec![3, 7, 900], 3),
+            ("v BETWEEN 100 AND 299 AND id = 150", vec![150], 200),
+            (
+                "v BETWEEN 100 AND 299 ORDER BY id DESC LIMIT 2",
+                vec![298, 299],
+                200,
+            ),
+            // No row after the last one that the answer needs.
+            ("v BETWEEN 100 AND 149 LIMIT 5", (100..105).collect(), 5),
+        ] {
+            let sql = format!("SELECT id FROM numbers WHERE {rest}");
+            POINT_FETCHES.set(0);
+            assert_eq!(sorted_ids(&runtime, &sql), expected, "{sql}");
+            assert_eq!(POINT_FETCHES.get(), fetches, "{sql}");
+        }
+    }
+
+    /// Another connection can change rows after the lookup named them.
+    #[test]
+    fn b610_a_change_between_the_lookup_and_the_read_loses_no_row() {
+        use crate::runtime::query_exec::table::AFTER_INDEX_LOOKUP;
+        let changes = [
+            "UPDATE numbers SET v = 5000 WHERE id = 105",
+            "UPDATE numbers SET v = 106 WHERE id = 105",
+            "UPDATE numbers SET v = 110 WHERE id = 1900",
+            "DELETE FROM numbers WHERE id = 105",
+            "INSERT INTO numbers (id, v) VALUES (9000, 110)",
+        ];
+        let questions = [
+            "v BETWEEN 100 AND 119",
+            "v BETWEEN 100 AND 299",
+            "v BETWEEN 100 AND 119 ORDER BY id DESC",
+            "v IN (105, 106, 110, 300)",
+            "v BETWEEN 100 AND 119 LIMIT 15",
+        ];
+        for on_disk in [false, true] {
+            for change in changes {
+                for rest in questions {
+                    let name = format!("{rest}, {change}, on disk: {on_disk}");
+                    let (_directory, runtime, _options) = numbers(2000);
+                    if on_disk {
+                        runtime.flush().expect("checkpoint");
+                    }
+                    let sql = format!("SELECT id FROM numbers WHERE {rest}");
+                    let before = sorted_ids(&runtime, &sql);
+                    let other = runtime.clone();
+                    AFTER_INDEX_LOOKUP.set(Some(Box::new(move || {
+                        std::thread::spawn(move || other.execute_query(change).map(drop))
+                            .join()
+                            .expect("the other connection")
+                            .expect(change);
+                    })));
+                    let found = sorted_ids(&runtime, &sql);
+                    assert!(AFTER_INDEX_LOOKUP.take().is_none(), "{name}: no change");
+                    let after = sorted_ids(&runtime, &sql);
+                    if rest.ends_with("LIMIT 15") {
+                        let complete = "SELECT id FROM numbers WHERE v BETWEEN 100 AND 119";
+                        let mut possible = sorted_ids(&runtime, complete);
+                        possible.push(105);
+                        assert!(found.iter().all(|id| possible.contains(id)), "{name}");
+                        assert!(found.windows(2).all(|pair| pair[0] < pair[1]), "{name}");
+                        assert_eq!(found.len(), 15, "{name}");
+                    } else {
+                        assert!(found == before || found == after, "{name}: {found:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -6247,8 +6276,6 @@ mod tests {
         seed.execute_query("CREATE DOCUMENT range_docs").unwrap();
         seed.execute_query("CREATE INDEX range_score ON range_docs (score) USING BTREE")
             .unwrap();
-        // Repeated text compresses inside the encoded document body. Keep the
-        // fixture above the retention limits even with compression enabled.
         let mut state = 0x3141_5926_5358_9793u64;
         let payload: String = (0..14 * 1024)
             .map(|_| {
@@ -6274,18 +6301,17 @@ mod tests {
     }
 
     #[test]
-    fn b147b_document_comparisons_reuse_only_complete_batches() {
+    fn b147b_document_comparisons_read_each_row_once() {
         use crate::storage::memory_pools::MemoryPool;
         let (_directory, runtime) = document_range_fixture();
         let accounting = runtime.memory_accounting();
         let before = accounting.used_bytes(MemoryPool::QueryBuffers);
-        // Twelve payloads exceed the table cap. Sixty exceed even the document cap.
         for (predicate, expected, fetches) in [
             ("< 12", 0..12, 12),
             ("<= 11", 0..12, 12),
             ("> 51", 52..64, 12),
             (">= 52", 52..64, 12),
-            ("< 60", 0..60, 120),
+            ("< 60", 0..60, 60),
         ] {
             let sql = format!("SELECT score FROM range_docs WHERE score {predicate}");
             POINT_FETCHES.set(0);
@@ -6309,79 +6335,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn b147b_document_ranges_discard_retired_and_unaffordable_batches() {
-        use crate::storage::memory_pools::MemoryPool;
-        use reddb_rql::ast::CompareOp;
-        let (_directory, runtime) = document_range_fixture();
-        let filter = Filter::Compare {
-            field: FieldRef::column("range_docs", "score"),
-            op: CompareOp::Lt,
-            value: Value::Integer(12),
-        };
-        let store = runtime.index_store_ref();
-        let (provider, _) = store
-            .paged_btree_choices("range_docs", &filter)
-            .pop()
-            .unwrap();
-        let accounting = runtime.memory_accounting();
-        let before = accounting.used_bytes(MemoryPool::QueryBuffers);
-        let lookup = || {
-            let mut batch = None;
-            let (ids, _) = store
-                .paged_btree_lookup_with_rows("range_docs", &filter, &[], Some(&mut batch))
-                .unwrap();
-            let ids = ids.expect("selective document range");
-            assert_eq!(ids.len(), 12);
-            (ids.iter().copied().collect::<Vec<_>>(), batch)
-        };
-        RETIRE_ON_FETCH.set(Some(provider));
-        POINT_FETCHES.set(0);
-        let (expected, batch) = lookup();
-        let batch = batch.expect("reuse the fresh generation");
-        assert_eq!(POINT_FETCHES.get(), 24);
-        let retained: usize = batch
-            .rows
-            .iter()
-            .map(crate::storage::unified::memory_size::entity_bytes)
-            .sum();
-        assert!(retained > super::RANGE_REUSE_BYTES);
-        assert!(retained <= super::DOCUMENT_RANGE_REUSE_BYTES);
-        assert!(batch
-            .rows
-            .iter()
-            .map(|row| row.id)
-            .eq(expected.iter().copied()));
-        assert_eq!(
-            accounting.used_bytes(MemoryPool::QueryBuffers) - before,
-            512 * 1024
-        );
-        drop(batch);
-        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
-
-        // Leave enough for the scan workspace and IDs but not the optional rows.
-        let available = accounting.budget().resolved_bytes - accounting.total_used_bytes();
-        let pressure = runtime
-            .try_reserve_query_buffer((available - 640 * 1024) as usize)
-            .unwrap();
-        let (actual, batch) = lookup();
-        assert_eq!(actual, expected);
-        assert!(batch.is_none());
-        drop(pressure);
-        assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), before);
-    }
-
     /// Bounds no key lies between answer no rows; they used to panic in the
     /// overlay's ordered map once a row was resident.
     #[test]
-    fn b123_between_reuses_only_complete_bounded_paged_batches() {
+    fn b123_between_reads_each_row_once() {
         let (_directory, runtime, _options) = fixture();
         runtime
             .execute_query("SET CONFIG runtime.result_cache.enabled = false")
             .unwrap();
         deny_scan(&runtime);
-        // Each payload is 14 KiB. Three rows fit the cap, six force the ID fallback.
-        for (end, expected_fetches) in [(5, 3), (8, 12)] {
+        for (end, expected_fetches) in [(5, 3), (8, 6)] {
             POINT_FETCHES.set(0);
             let sql = format!("SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND {end}");
             let mut found = ids(&runtime, &sql);
@@ -6405,8 +6368,11 @@ mod tests {
     }
 
     #[test]
-    fn b123_between_retries_a_generation_change_during_hydration() {
+    fn b123_between_keeps_its_rows_when_a_checkpoint_ends_during_the_read() {
         let (_directory, runtime, _options) = fixture();
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
         deny_scan(&runtime);
         let filter = Filter::Between {
             field: FieldRef::column("ordered_rows", "id"),
@@ -6420,19 +6386,10 @@ mod tests {
             .unwrap();
         RETIRE_ON_FETCH.set(Some(provider));
         POINT_FETCHES.set(0);
-        let mut batch = None;
-        let (ids, _) = store
-            .paged_btree_lookup_with_rows("ordered_rows", &filter, &[], Some(&mut batch))
-            .unwrap();
-        let ids = ids.expect("selective range");
-        let batch = batch.expect("second attempt must stage its own rows");
-        assert_eq!(
-            POINT_FETCHES.get(),
-            6,
-            "discard the invalidated three-row attempt"
-        );
-        assert_eq!(ids.len(), 3);
-        assert!(batch.rows.iter().map(|row| row.id).eq(ids.iter().copied()));
+        let range = "SELECT id FROM ordered_rows WHERE id BETWEEN 3 AND 5";
+        assert_eq!(sorted_ids(&runtime, range), [3, 4, 5]);
+        assert_eq!(POINT_FETCHES.get(), 3);
+        assert!(RETIRE_ON_FETCH.take().is_none(), "the generation changed");
     }
 
     #[test]
