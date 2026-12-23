@@ -365,6 +365,17 @@ when `id` has a `BTREE` or `UNIQUE` index.
   The old primary reports `healthy` as a replica, although its data is different. If
   a failover has already happened on your servers, compare their rows and don't rely
   on that status.
+- **With `VERSIONED` tables and other `VERSIONED` collections, work on a branch, `MERGE` and
+  `RESET` leave wrong data in `main` on replicas** (measured in v1.62.23 and v1.62.24; a fix
+  is planned). Rows that you update or delete on a branch disappear from `main` there. Merged
+  rows don't arrive. After a `RESET`, the table can look empty after the next change, and new
+  rows stay hidden. If the replica takes over, it stays like that. The primary isn't affected.
+
+  After each of these, start each replica again with an empty data folder and wait until it
+  has caught up. **After a `RESET`, or a `MERGE` into a `main` that has no new checkpoint of
+  its own, even the new replica is only right at its start:** rows that you update or delete
+  later stay there in their old form. Don't read these collections from a replica then, and
+  start it again with an empty folder right before a planned takeover.
 - **After a manual promotion, a replica can miss rows and still report `healthy`**
   (measured in v1.62.23). This happens if it keeps its old folder, gets the new term,
   and has rows that the promoted server never received. Start every other server with
