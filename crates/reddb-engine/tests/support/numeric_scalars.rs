@@ -183,13 +183,15 @@ fn legacy_precision() {
         arith_binop("ADD", Value::UnsignedInteger(u64::MAX), Value::Integer(1)),
         Value::Integer(0)
     );
+    // Integers stay exact above 2^53. Only a result that does not fit still
+    // takes the way through f64.
     assert_eq!(
         arith_binop(
             "ADD",
             Value::Integer(9_007_199_254_740_993),
             Value::Integer(0)
         ),
-        Value::Integer(9_007_199_254_740_992)
+        Value::Integer(9_007_199_254_740_993)
     );
     assert_eq!(
         arith_binop("ADD", Value::Integer(i64::MAX), Value::Integer(1)),

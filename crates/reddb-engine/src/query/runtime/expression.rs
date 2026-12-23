@@ -165,6 +165,19 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             ) {
                 return host.evaluate_special_function(&upper, args, &evaluate);
             }
+            // Aggregate and window arguments are lowered to projections, which
+            // keep arithmetic and CAST as calls with these names.
+            if let (Some(op), [lhs, rhs]) = (lowered_arithmetic(&upper), args.as_slice()) {
+                let left = evaluate(lhs)?.unwrap_or(Value::Null);
+                let right = evaluate(rhs)?.unwrap_or(Value::Null);
+                return Ok(Some(arith(op, left, right).unwrap_or(Value::Null)));
+            }
+            if let Some((inner, target)) = lowered_cast(&upper, args) {
+                return Ok(Some(match evaluate(inner)? {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(value) => runtime_cast(&value, target),
+                }));
+            }
             let mut values = Vec::with_capacity(args.len());
             for argument in args {
                 values.push(evaluate(argument)?.unwrap_or(Value::Null));
@@ -241,6 +254,31 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
         }
         Expr::Subquery { .. } | Expr::WindowFunctionCall { .. } => Ok(None),
     }
+}
+
+pub(super) fn lowered_arithmetic(name: &str) -> Option<BinOp> {
+    match name {
+        "ADD" => Some(BinOp::Add),
+        "SUB" => Some(BinOp::Sub),
+        "MUL" => Some(BinOp::Mul),
+        "MOD" => Some(BinOp::Mod),
+        _ => None,
+    }
+}
+
+/// `CAST(inner AS type)` is lowered to `CAST(inner, TYPE:type)`.
+fn lowered_cast<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, reddb_types::DataType)> {
+    let ("CAST", [inner, Expr::Column { field, .. }]) = (name, args) else {
+        return None;
+    };
+    let FieldRef::TableColumn { table, column } = field else {
+        return None;
+    };
+    let target = column
+        .strip_prefix("TYPE:")
+        .filter(|_| table.is_empty())
+        .and_then(reddb_types::DataType::from_sql_name)?;
+    Some((inner, target))
 }
 
 fn compare_values<H: FallibleRuntimeExpressionHost>(
@@ -321,6 +359,9 @@ fn arith(op: BinOp, a: Value, b: Value) -> Option<Value> {
             return result.ok();
         }
     }
+    if let Some(exact) = exact_integer_arith(op, &a, &b) {
+        return Some(Value::Integer(exact));
+    }
 
     let (la, lb) = (value_as_number(&a)?, value_as_number(&b)?);
     let force_float = matches!(op, BinOp::Div) || la.1 || lb.1;
@@ -347,6 +388,24 @@ fn arith(op: BinOp, a: Value, b: Value) -> Option<Value> {
     } else {
         Value::Integer(out as i64)
     })
+}
+
+/// Integers above 2^53 lose digits as `f64`. `None` when the result does not
+/// fit, or when an operand is not an integer.
+pub(super) fn exact_integer_arith(op: BinOp, a: &Value, b: &Value) -> Option<i64> {
+    let integer = |value: &Value| match value {
+        Value::Integer(n) | Value::BigInt(n) => Some(*n),
+        Value::UnsignedInteger(n) => i64::try_from(*n).ok(),
+        _ => None,
+    };
+    let (a, b) = (integer(a)?, integer(b)?);
+    match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        BinOp::Mod => a.checked_rem(b),
+        _ => None,
+    }
 }
 
 fn timestamp_ms_arith(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
