@@ -23,8 +23,9 @@ SELECT * FROM active_users WHERE last_seen > 1767225600;
 > on a view yet.** The answer can be the rows of the view instead, without an error.
 > Run such a statement on the tables, or on a
 > [materialized view](#materialized-views), whose rows are as old as the last refresh.
-> **Don't use a view that renames or computes a column in a `JOIN` either:** join the
-> tables directly. See the [known issues](../reference/limitations.md#known-issues).
+> **Don't join a view either:** the rows are wrong, and a `DELETE` that uses such a
+> `JOIN` can delete every row. Join the table itself or a materialized view. See the
+> [known issues](../reference/limitations.md#known-issues).
 
 Outer `WHERE`, `LIMIT`, and `OFFSET` clauses merge into the view's
 body — a `SELECT * FROM active_users WHERE last_seen > 1767225600`

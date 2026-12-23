@@ -59,6 +59,40 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **Don't join a view. A `JOIN` with a view gives wrong rows, and a `DELETE` that uses
+  one can delete every row** (not fixed in v1.62.24). There is no error. In v1.62.23, 50
+  of the 55 simple joins with a view that we tried were wrong, also with a view like
+  `SELECT * FROM orders`. Here `paid_orders` is a view, and the statement should delete
+  the users without a paid order. **It deletes all users:**
+
+  ```sql
+  DELETE FROM users WHERE id IN (
+    SELECT u.id FROM users u LEFT JOIN paid_orders p ON p.user_id = u.id
+    WHERE p.user_id IS NULL);
+  ```
+
+  It was the same in v1.52.0, v1.62.6 and v1.62.23. `INSERT ... SELECT` with this query
+  writes all users. Running the query as a `SELECT` first shows the same wrong rows. A
+  `JOIN` without `LEFT` often finds nothing, and a column that the view renames or
+  computes can be missing.
+
+  Use the table itself. This was right in all three versions:
+
+  ```sql
+  DELETE FROM users WHERE id NOT IN (
+    SELECT user_id FROM orders WHERE state = 'paid' AND user_id IS NOT NULL);
+  ```
+
+  Or make it a materialized view. All 55 joins were right with one, and so was the
+  `DELETE` with the `LEFT JOIN`. Its rows are as old as the last refresh, so refresh it
+  before you use it:
+
+  ```sql
+  CREATE MATERIALIZED VIEW paid_orders_now AS
+    SELECT id, user_id, state FROM orders WHERE state = 'paid';
+  REFRESH MATERIALIZED VIEW paid_orders_now;
+  ```
+
 - **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
   value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
@@ -443,10 +477,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   and `GROUP BY`, that form gives an error. On a materialized view, each of these
   `SELECT` statements was right in our test, but its rows are as old as the last
   refresh.
-- **A `JOIN` with a view that renames or computes a column (`n AS m`, `n + 1 AS m`)
-  can return wrong rows or leave that column out** (measured in v1.62.23, not fixed in
-  v1.62.24). There is no error. Join the tables directly instead. We didn't test this
-  with materialized views.
 - **A `JOIN` with a view that uses `GROUP BY` can show the same group several times**
   (measured in v1.62.23, not fixed in v1.62.24). There is no error. The same happens
   with a `WITH` query that uses `GROUP BY`. The view on its own gives the right rows,
