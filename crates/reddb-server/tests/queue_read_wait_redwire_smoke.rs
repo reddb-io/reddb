@@ -410,7 +410,15 @@ async fn native_waiters_do_not_consume_execution_workers() {
     wait_for_waiters(&server.runtime, "", "jobs", 2).await;
 
     assert_eq!(execution_limits.http_execution_workers(), 2);
-    assert_eq!(execution_limits.http_execution_active(), 0);
+    // A waiter reads the queue once more after it has registered. It holds a
+    // worker for that read only, not while it waits.
+    timeout(Duration::from_secs(1), async {
+        while execution_limits.http_execution_active() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a waiting client must not hold an execution worker");
 
     let mut query_client = connect_and_handshake(server.addr).await;
     write_frame(
