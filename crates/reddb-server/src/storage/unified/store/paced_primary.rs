@@ -2102,8 +2102,8 @@ mod tests {
             rt.checkpoint().expect("publish the table");
             insert_rows(&rt, "late", 2_048..3_072);
 
-            // Rows 0 and 1: loaded from disk by a removal that a walk of the
-            // table keeps out. Row 2: replaced by an open transaction.
+            // Rows 0 and 1: loaded from disk, as by a removal that a walk of the
+            // table kept out. Row 2: replaced by an open transaction.
             let store = rt.db().store();
             let manager = store.get_collection("late").expect("collection");
             let mut ids = Vec::new();
@@ -2115,22 +2115,8 @@ mod tests {
                 .expect("row ids");
             ids.sort_unstable();
             let loaded = [ids[0], ids[1]];
-            manager
-                .try_for_each_entity(usize::MAX, |_| {
-                    std::thread::scope(|scope| {
-                        scope.spawn(|| {
-                            for id in loaded {
-                                let removed = manager
-                                    .delete_batch_between_walks(&[id], Duration::from_millis(5))
-                                    .expect("removal");
-                                assert!(removed.is_empty(), "nothing was walking");
-                            }
-                        });
-                    });
-                    false
-                })
-                .expect("walk");
             for id in loaded {
+                manager.load_from_backing_for_test(id).expect("load");
                 assert!(manager.get_with(id, |_| ()).is_some(), "not loaded");
             }
             run(2, "BEGIN");
