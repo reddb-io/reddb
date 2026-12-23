@@ -5101,6 +5101,12 @@ impl RedDBRuntime {
             return Some(Err(RedDBError::Internal(error.to_string())));
         }
 
+        #[cfg(test)]
+        idx_store.mutation_test_hook(
+            &plan.table,
+            super::index_store::MutationTestPhase::LoggedBeforeCommit,
+        );
+
         // Hold `begin_indexed_mutation` ONLY across the ~0.5us publish-new ->
         // commit -> retire-old sequence (never across the 500us fdatasync!).
         // Inserting `new_id` BEFORE `snap_mgr.commit(xid)` and removing `old_id`
