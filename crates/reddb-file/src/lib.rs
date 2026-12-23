@@ -279,8 +279,8 @@ pub use local_backend::{
 };
 pub use logical_wal::{
     encode_logical_wal_v2_for_compat, encode_logical_wal_v3, read_logical_wal_entries_from,
-    read_logical_wal_entries_from_bounded, repair_and_index_logical_wal,
-    rewrite_logical_wal_entries, LogicalWalEntry, LogicalWalIndex,
+    read_logical_wal_entries_from_bounded, repair_and_index_logical_wal, LogicalWalCopy,
+    LogicalWalEntry, LogicalWalIndex,
     LOGICAL_WAL_CRC_LEN, LOGICAL_WAL_SEEK_INDEX_INTERVAL, LOGICAL_WAL_SPOOL_MAGIC,
     LOGICAL_WAL_SPOOL_VERSION_CURRENT, LOGICAL_WAL_SPOOL_VERSION_V1, LOGICAL_WAL_SPOOL_VERSION_V2,
     LOGICAL_WAL_SPOOL_VERSION_V3, LOGICAL_WAL_V3_HEADER_LEN,
