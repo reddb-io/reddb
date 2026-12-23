@@ -94,32 +94,35 @@ when `id` has a `BTREE` or `UNIQUE` index.
   REFRESH MATERIALIZED VIEW paid_orders_now;
   ```
 
-- **After `ALTER TABLE ... ADD COLUMN`, restart the server before you use the new
-  column. Until then, a query can read it as `NULL`, `INSERT ... SELECT` stores that
-  `NULL`, and a `DELETE` can remove the wrong rows** (measured in v1.62.23, not fixed in
-  v1.62.24). There is no error. v1.52.0 doesn't have this problem. The row itself is
-  stored right:
+- **After `ALTER TABLE ... ADD COLUMN`, a `DELETE` that sorts by the new column can
+  remove the wrong rows, until you restart the server** (measured in v1.62.23, not fixed
+  in v1.62.24). There is no error. v1.52.0 doesn't have this problem. This should remove
+  the user with the lowest phone number. **It removed another one in 23 of our 24
+  tests:**
 
   ```sql
   ALTER TABLE users ADD COLUMN phone TEXT;
-  INSERT INTO users (id, name, phone) VALUES (5, 'Ana', '555-0100');
-  SELECT id, phone FROM users WHERE id > 4;   -- phone is NULL
-  ```
-
-  It happens to rows inserted after `ADD COLUMN`, when the `SELECT` names its columns
-  and has a `WHERE`. `SELECT *`, a `SELECT` without `WHERE`, and `WHERE id = 5` show the
-  value. `ORDER BY phone` also sorts wrongly, so this statement removed the wrong row in
-  8 of our 12 tests:
-
-  ```sql
+  INSERT INTO users (id, name, phone) VALUES
+    (5, 'Ana', '555-0109'), (6, 'Bia', '555-0101'), (7, 'Caio', '555-0105');
   DELETE FROM users WHERE id IN (
     SELECT id FROM users WHERE id > 4 ORDER BY phone LIMIT 1);
   ```
 
-  One restart corrects the answers, also for rows that you inserted before it. For up to
-  30 seconds after it, an identical query can still repeat its old answer. Restart again
-  after every new `ADD COLUMN`. If you already copied rows with `INSERT ... SELECT`,
-  compare them with the source.
+  **The safe order is: `ADD COLUMN`, restart the server, then write.** With the restart
+  first, all 24 tests were right, and so were the queries below. Restart again after
+  every new `ADD COLUMN`.
+
+  Without the restart, queries also read the new column as `NULL` in rows that you
+  inserted after `ADD COLUMN`. The rows themselves are stored right:
+
+  - `SELECT id, phone FROM users WHERE id > 4` shows `NULL`. It happens when the
+    `SELECT` names its columns and has a `WHERE`. `SELECT *`, a `SELECT` without
+    `WHERE`, and `WHERE id = 5` show the value.
+  - **`INSERT ... SELECT` with such a query stores the `NULL` for good.** If you already
+    copied rows this way, compare them with the source.
+
+  If you already wrote rows, restart now. That corrects the answers for them too. For up
+  to 30 seconds after the restart, an identical query can still repeat its old answer.
 
 - **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
   value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
