@@ -21,62 +21,17 @@ impl RedDBRuntime {
         let projection = projection.as_ref();
         let _scope = native_graph_read_scope(self)?;
         let edge_filters = merge_edge_filters(edge_labels, projection);
-        let mut memory = GraphMemory::new(self);
         if projection.is_none() {
             if let (Some(source), Some(target)) = (logical_id(source), logical_id(target)) {
-                let store = self.db().store();
-                let mut collections = store.list_collections();
-                self.retain_graph_readable(&mut collections);
-                let _row_policies = self.prepare_read_policies(None)?;
-                let mut index = SearchGraphRead {
-                    runtime: self,
-                    store: store.as_ref(),
-                    snapshot: capture_current_snapshot(),
-                    collections,
-                    nodes: HashMap::new(),
-                    endpoints: HashMap::new(),
-                    adjacency: HashMap::new(),
-                };
-                let mut access = PathAccess {
-                    role: current_auth_identity().map(|(_, role)| role),
-                    ..PathAccess::default()
-                };
-                if access.node_allowed(&mut index, source, &mut memory)?
-                    && access.node_allowed(&mut index, target, &mut memory)?
+                if let Some(result) =
+                    self.indexed_shortest_path(source, target, direction, edge_filters.as_ref())?
                 {
-                    let (path, nodes_visited) = bidirectional_search(
-                        source,
-                        target,
-                        direction,
-                        &mut memory,
-                        |node, direction, memory, consume| {
-                            access.visit_adjacent(
-                                &mut index,
-                                node,
-                                direction,
-                                edge_filters.as_ref(),
-                                memory,
-                                consume,
-                            )
-                        },
-                    )?;
-                    let path = path
-                        .map(|path| {
-                            path.into_runtime(&mut memory, |id| {
-                                access
-                                    .nodes
-                                    .remove(&id)
-                                    .flatten()
-                                    .expect("path node passed policy")
-                            })
-                        })
-                        .transpose()?;
-                    return Ok(path_result(source, target, direction, path, nodes_visited));
+                    return Ok(result);
                 }
-                // A numeric input can also be a label. Preserve normal endpoint resolution.
             }
         }
 
+        let mut memory = GraphMemory::new(self);
         let graph = materialize_graph_with_projection(self, projection)?;
         let source = materialized_id(&resolve_graph_node_id(&graph, source)?);
         let target = materialized_id(&resolve_graph_node_id(&graph, target)?);
@@ -113,6 +68,159 @@ impl RedDBRuntime {
             .transpose()?;
         Ok(path_result(source, target, direction, path, nodes_visited))
     }
+
+    /// Search the in-memory graph indexes. `None` sends the caller to the
+    /// materialized graph: an endpoint is not a readable node ID (it can still
+    /// be a label), or the indexes do not hold every readable row.
+    fn indexed_shortest_path(
+        &self,
+        source: EntityId,
+        target: EntityId,
+        direction: RuntimeGraphDirection,
+        edge_filters: Option<&BTreeSet<String>>,
+    ) -> RedDBResult<Option<RuntimeGraphPathResult>> {
+        let store = self.db().store();
+        let mut collections = store.list_collections();
+        self.retain_graph_readable(&mut collections);
+        let _row_policies = self.prepare_read_policies(None)?;
+        let mut memory = GraphMemory::new(self);
+        let Some(coverage) = indexed_coverage(&store, &collections, &memory)? else {
+            return Ok(None);
+        };
+        let mut index = SearchGraphRead {
+            runtime: self,
+            store: store.as_ref(),
+            snapshot: capture_current_snapshot(),
+            collections,
+            nodes: HashMap::new(),
+            endpoints: HashMap::new(),
+            adjacency: HashMap::new(),
+        };
+        let mut access = PathAccess {
+            role: current_auth_identity().map(|(_, role)| role),
+            ..PathAccess::default()
+        };
+        if !access.node_allowed(&mut index, source, &mut memory)?
+            || !access.node_allowed(&mut index, target, &mut memory)?
+        {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        tests::run_during_indexed_search();
+        let (path, nodes_visited) = bidirectional_search(
+            source,
+            target,
+            direction,
+            &mut memory,
+            |node, direction, memory, consume| {
+                access.visit_adjacent(&mut index, node, direction, edge_filters, memory, consume)
+            },
+        )?;
+        // A checkpoint may have moved rows out of the indexes meanwhile. Both a
+        // missing path and a found one can then be wrong.
+        let unchanged = index
+            .collections
+            .iter()
+            .zip(&coverage)
+            .all(|(collection, source)| source.is_current(&store, collection));
+        if !unchanged {
+            return Ok(None);
+        }
+        let path = path
+            .map(|path| {
+                path.into_runtime(&mut memory, |id| {
+                    access
+                        .nodes
+                        .remove(&id)
+                        .flatten()
+                        .expect("path node passed policy")
+                })
+            })
+            .transpose()?;
+        Ok(Some(path_result(
+            source,
+            target,
+            direction,
+            path,
+            nodes_visited,
+        )))
+    }
+}
+
+/// Rows read from disk, over all collections, to prove that they are not graph
+/// rows. Enough for the system collections; more is left to the full search.
+const COVERAGE_ROWS_MAX: u64 = 1024;
+const COVERAGE_ROW_BYTES_MAX: usize = 64 * 1024;
+
+/// One collection whose graph rows were all in the in-memory indexes.
+struct IndexedSource {
+    manager: std::sync::Arc<SegmentManager>,
+    backing_revision: Option<u64>,
+}
+
+impl IndexedSource {
+    /// Whether no rows moved to disk since. A checkpoint changes the revision
+    /// before it drops rows from memory.
+    fn is_current(&self, store: &UnifiedStore, collection: &str) -> bool {
+        store
+            .get_collection(collection)
+            .is_some_and(|manager| std::sync::Arc::ptr_eq(&manager, &self.manager))
+            && self
+                .manager
+                .try_with_pinned_backing(|base| Ok(base.backing_revision()))
+                .is_ok_and(|revision| revision == self.backing_revision)
+    }
+}
+
+/// `None` unless the in-memory graph indexes provably hold every graph row of
+/// `collections`. The indexes never include rows on disk, and one edge there
+/// can create or shorten a path. Collection contracts prove nothing here: a
+/// table can hold graph rows, so the rows themselves are checked.
+fn indexed_coverage(
+    store: &UnifiedStore,
+    collections: &[String],
+    memory: &GraphMemory<'_>,
+) -> RedDBResult<Option<Vec<IndexedSource>>> {
+    let mut scratch = memory.scratch();
+    scratch.admit(COVERAGE_ROW_BYTES_MAX)?;
+    let mut rows_left = COVERAGE_ROWS_MAX;
+    let mut sources = Vec::with_capacity(collections.len());
+    for collection in collections {
+        let Some(manager) = store.get_collection(collection) else {
+            return Ok(None);
+        };
+        let rows_before = rows_left;
+        let checked = manager.try_with_pinned_backing(|base| {
+            if base.total_entities() > rows_left {
+                return Ok(None);
+            }
+            let mut cursor = base.source().cursor()?;
+            while let Some(record) = cursor.next_record(COVERAGE_ROW_BYTES_MAX)? {
+                let entity = base.decode_base_record(&record, COVERAGE_ROW_BYTES_MAX)?;
+                let is_graph_row = matches!(
+                    entity.kind,
+                    EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
+                );
+                if is_graph_row || rows_left == 0 {
+                    return Ok(None);
+                }
+                rows_left -= 1;
+            }
+            Ok(Some(base.backing_revision()))
+        });
+        function_budget::charge(rows_before - rows_left)?;
+        let backing_revision = match checked {
+            Ok(None) => None,
+            Ok(Some(Some(revision))) => Some(revision),
+            // Graph rows on disk, too many rows, or one that cannot be read here.
+            Ok(Some(None)) | Err(_) => return Ok(None),
+        };
+        sources.push(IndexedSource {
+            manager,
+            backing_revision,
+        });
+    }
+    Ok(Some(sources))
 }
 
 fn logical_id(input: &str) -> Option<EntityId> {
@@ -486,6 +594,331 @@ fn join_paths<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static DURING_INDEXED_SEARCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Lets a test change storage after the endpoints resolved in memory.
+    pub(super) fn run_during_indexed_search() {
+        if let Some(action) = DURING_INDEXED_SEARCH.take() {
+            action();
+        }
+    }
+
+    fn open_paged(path: &std::path::Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(path)
+                .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
+                .expect("paged storage profile")
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(1 << 30),
+        )
+        .expect("persistent graph runtime")
+    }
+
+    fn execute(runtime: &RedDBRuntime, query: &str) {
+        runtime
+            .execute_query(query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+
+    fn insert_nodes(runtime: &RedDBRuntime, collection: &str, labels: &[&str]) {
+        for label in labels {
+            execute(
+                runtime,
+                &format!(
+                    "INSERT INTO {collection} NODE (label, node_type) VALUES ('{label}', 'n')"
+                ),
+            );
+        }
+    }
+
+    fn insert_edges(runtime: &RedDBRuntime, collection: &str, edges: &[(&str, &str)]) {
+        for (from, to) in edges {
+            let (from, to) = (node_id(runtime, from), node_id(runtime, to));
+            execute(
+                runtime,
+                &format!("INSERT INTO {collection} EDGE (label, from, to, weight) VALUES ('step', {from}, {to}, 1.0)"),
+            );
+        }
+    }
+
+    fn node_id(runtime: &RedDBRuntime, label: &str) -> String {
+        crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, label)
+            .expect(label)
+            .logical_id()
+            .raw()
+            .to_string()
+    }
+
+    /// Node labels on the path from `a` to `b`, looked up by numeric ID.
+    fn route(runtime: &RedDBRuntime) -> Option<Vec<String>> {
+        let (a, b) = (node_id(runtime, "a"), node_id(runtime, "b"));
+        route_between(runtime, &a, &b).expect("path query")
+    }
+
+    fn route_between(
+        runtime: &RedDBRuntime,
+        source: &str,
+        target: &str,
+    ) -> RedDBResult<Option<Vec<String>>> {
+        let search = |source: &str, target: &str, direction| {
+            runtime
+                .graph_bidirectional_shortest_path(source, target, direction, None, None)
+                .map(|result| {
+                    result.path.map(|path| {
+                        assert_eq!(path.hop_count, path.nodes.len() - 1);
+                        assert_eq!(path.total_weight, path.hop_count as f64);
+                        path.nodes
+                            .into_iter()
+                            .map(|node| node.label)
+                            .collect::<Vec<_>>()
+                    })
+                })
+        };
+        let route = search(source, target, RuntimeGraphDirection::Outgoing)?;
+        let mut incoming = search(target, source, RuntimeGraphDirection::Incoming)?;
+        if let Some(incoming) = &mut incoming {
+            incoming.reverse();
+        }
+        assert_eq!(route, incoming, "both directions agree");
+        Ok(route)
+    }
+
+    fn is_paged(runtime: &RedDBRuntime, collection: &str) -> bool {
+        runtime
+            .db()
+            .store()
+            .get_collection(collection)
+            .expect(collection)
+            .has_backing()
+    }
+
+    /// `n0 -> n1` on disk, then `a -> n0` and `n1 -> b` in memory.
+    fn bridge_through_disk(path: &std::path::Path, memory_collection: &str) -> RedDBRuntime {
+        let runtime = open_paged(path);
+        execute(&runtime, "CREATE GRAPH disk");
+        insert_nodes(&runtime, "disk", &["n0", "n1"]);
+        insert_edges(&runtime, "disk", &[("n0", "n1")]);
+        runtime.checkpoint().expect("move the first edge to disk");
+        drop(runtime);
+        let runtime = open_paged(path);
+        assert!(is_paged(&runtime, "disk"));
+        if memory_collection != "disk" {
+            execute(&runtime, &format!("CREATE GRAPH {memory_collection}"));
+        }
+        insert_nodes(&runtime, memory_collection, &["a", "b"]);
+        insert_edges(&runtime, memory_collection, &[("a", "n0"), ("n1", "b")]);
+        runtime
+    }
+
+    const THROUGH_DISK: [&str; 4] = ["a", "n0", "n1", "b"];
+
+    #[test]
+    fn b166_path_by_id_crosses_edges_on_disk() {
+        for memory_collection in ["disk", "memory"] {
+            let directory = tempfile::tempdir().expect("temporary database");
+            let path = directory.path().join("graph.rdb");
+            let runtime = bridge_through_disk(&path, memory_collection);
+            assert_eq!(
+                route(&runtime).expect("path through disk"),
+                THROUGH_DISK,
+                "{memory_collection}"
+            );
+            let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
+            let reply = runtime
+                .execute_query(&format!(
+                    "GRAPH SHORTEST_PATH '{a}' TO '{b}' ALGORITHM bidirectional_bfs DIRECTION outgoing"
+                ))
+                .expect("SQL path");
+            assert_eq!(
+                reply.result.records[0].get("path_found"),
+                Some(&Value::Boolean(true))
+            );
+
+            runtime.checkpoint().expect("move everything to disk");
+            assert_eq!(route(&runtime).expect("after checkpoint"), THROUGH_DISK);
+            drop(runtime);
+            let reopened = open_paged(&path);
+            assert_eq!(route(&reopened).expect("after reopen"), THROUGH_DISK);
+        }
+    }
+
+    #[test]
+    fn b166_longer_path_in_memory_does_not_hide_a_shorter_one_on_disk() {
+        for memory_collection in ["disk", "memory"] {
+            let directory = tempfile::tempdir().expect("temporary database");
+            let path = directory.path().join("graph.rdb");
+            let runtime = bridge_through_disk(&path, memory_collection);
+            insert_nodes(&runtime, memory_collection, &["x", "y", "z"]);
+            insert_edges(
+                &runtime,
+                memory_collection,
+                &[("a", "x"), ("x", "y"), ("y", "z"), ("z", "b")],
+            );
+            assert_eq!(
+                route(&runtime).expect("shortest path"),
+                THROUGH_DISK,
+                "{memory_collection}"
+            );
+            drop(runtime);
+            let reopened = open_paged(&path);
+            assert_eq!(route(&reopened).expect("after reopen"), THROUGH_DISK);
+        }
+    }
+
+    /// Whether the search for `a` to `b` got past the coverage check.
+    fn uses_indexes(runtime: &RedDBRuntime, expected: &[&str]) -> bool {
+        DURING_INDEXED_SEARCH.set(Some(Box::new(|| {})));
+        assert_eq!(route(runtime).expect("path"), expected);
+        DURING_INDEXED_SEARCH.take().is_none()
+    }
+
+    #[test]
+    fn b166_only_graph_rows_on_disk_leave_the_indexes() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let path = directory.path().join("graph.rdb");
+        let runtime = open_paged(&path);
+        execute(&runtime, "CREATE TABLE people (name TEXT)");
+        execute(&runtime, "INSERT INTO people (name) VALUES ('ana')");
+        runtime.checkpoint().expect("move the table to disk");
+        drop(runtime);
+        let runtime = open_paged(&path);
+        assert!(is_paged(&runtime, "people"));
+        execute(&runtime, "CREATE GRAPH links");
+        insert_nodes(&runtime, "links", &["a", "b"]);
+        insert_edges(&runtime, "links", &[("a", "b")]);
+        assert!(
+            uses_indexes(&runtime, &["a", "b"]),
+            "only table rows on disk"
+        );
+
+        runtime.checkpoint().expect("move the graph to disk");
+        assert!(!uses_indexes(&runtime, &["a", "b"]), "graph rows on disk");
+    }
+
+    #[test]
+    fn b166_many_rows_on_disk_leave_the_indexes() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let path = directory.path().join("graph.rdb");
+        let runtime = open_paged(&path);
+        execute(&runtime, "CREATE TABLE people (name TEXT)");
+        let values = vec!["('ana')"; COVERAGE_ROWS_MAX as usize + 1].join(", ");
+        execute(
+            &runtime,
+            &format!("INSERT INTO people (name) VALUES {values}"),
+        );
+        runtime.checkpoint().expect("move the table to disk");
+        execute(&runtime, "CREATE GRAPH links");
+        insert_nodes(&runtime, "links", &["a", "b"]);
+        insert_edges(&runtime, "links", &[("a", "b")]);
+        assert!(!uses_indexes(&runtime, &["a", "b"]), "too many to check");
+    }
+
+    #[test]
+    fn b166_checkpoint_during_the_search_does_not_lose_edges() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = open_paged(&directory.path().join("graph.rdb"));
+        execute(&runtime, "CREATE GRAPH endpoints");
+        execute(&runtime, "CREATE GRAPH links");
+        insert_nodes(&runtime, "endpoints", &["a", "b"]);
+        insert_nodes(&runtime, "links", &["n0", "n1"]);
+        insert_edges(&runtime, "links", &[("a", "n0"), ("n0", "n1"), ("n1", "b")]);
+        let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
+        assert!(!is_paged(&runtime, "endpoints") && !is_paged(&runtime, "links"));
+
+        let checkpointing = runtime.clone();
+        DURING_INDEXED_SEARCH.set(Some(Box::new(move || {
+            checkpointing
+                .checkpoint()
+                .expect("checkpoint during search");
+        })));
+        let route = route_between(&runtime, &a, &b).expect("path query");
+        assert!(
+            DURING_INDEXED_SEARCH.take().is_none(),
+            "the indexed search ran"
+        );
+        assert!(
+            is_paged(&runtime, "links"),
+            "the checkpoint moved the edges"
+        );
+        assert_eq!(route.expect("path after checkpoint"), THROUGH_DISK);
+    }
+
+    #[test]
+    fn b166_disk_fallback_keeps_collection_and_row_policies() {
+        use crate::auth::policies::Policy;
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+        use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
+
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = bridge_through_disk(&directory.path().join("graph.rdb"), "memory");
+        insert_nodes(&runtime, "memory", &["x", "y", "z"]);
+        insert_edges(
+            &runtime,
+            "memory",
+            &[("a", "x"), ("x", "y"), ("y", "z"), ("z", "b")],
+        );
+        let (a, b) = (node_id(&runtime, "a"), node_id(&runtime, "b"));
+        let n0 = node_id(&runtime, "n0");
+
+        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        const ALLOW: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        for (user, statements) in [
+            ("full", ALLOW.to_string()),
+            (
+                "no_disk",
+                format!(
+                    r#"{ALLOW},{{"effect":"deny","actions":["select"],"resources":["collection:disk"]}}"#
+                ),
+            ),
+        ] {
+            auth.create_user(user, "password", Role::Write)
+                .expect("user");
+            let policy = format!(r#"{{"id":"p_{user}","version":1,"statements":[{statements}]}}"#);
+            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
+                .expect("put policy");
+            auth.attach_policy(
+                PrincipalRef::User(UserId::platform(user)),
+                &format!("p_{user}"),
+            )
+            .expect("attach policy");
+        }
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(auth);
+        let as_user = |user: &str, source: &str| {
+            let bundle = SnapshotBundle {
+                anonymous: false,
+                snapshot: None,
+                auth: Some((user.to_string(), Role::Write)),
+                auth_principal: Some(UserId::from_parts(None, user)),
+                tenant: None,
+                peer: Default::default(),
+            };
+            with_snapshot_bundle(&bundle, || route_between(&runtime, source, &b))
+        };
+        let memory_only = ["a", "x", "y", "z", "b"];
+        assert_eq!(as_user("full", &a).unwrap().unwrap(), THROUGH_DISK);
+        assert_eq!(as_user("no_disk", &a).unwrap().unwrap(), memory_only);
+        assert!(as_user("no_disk", &n0).is_err(), "hidden endpoint");
+
+        // A row policy on the paged collection has the same effect.
+        for query in [
+            "CREATE POLICY nodes ON NODES OF disk USING (label != 'n1')",
+            "CREATE POLICY edges ON EDGES OF disk USING (true)",
+            "ALTER TABLE disk ENABLE ROW LEVEL SECURITY",
+        ] {
+            execute(&runtime, query);
+        }
+        assert_eq!(as_user("full", &a).unwrap().unwrap(), memory_only);
+    }
 
     type SynthGraph = Vec<Vec<(usize, bool, bool, u32)>>;
     const HIGH_ID_OFFSET: u64 = u64::MAX - 65_535;
