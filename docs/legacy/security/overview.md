@@ -54,6 +54,49 @@ auto-enable auth and the vault. Every preset is policy-first — see
 [First Boot Contract](../deployment/first-boot.md#bootstrap-presets) for the
 per-preset behavior and credential flags.
 
+### Login on, but not required
+
+With `--auth` and without `--require-auth`, anyone who can reach the server can
+use every table without logging in. **Table and column permissions don't stop
+them; only row policies and tenancy do.** A user who is refused something can
+simply not log in. A server with private data needs `--require-auth`. The server
+says this in its log at startup.
+
+A request without a login has no role and no tenant: only row policies without
+a `TO` role apply to it, and `CURRENT_TENANT()` is `NULL`. It can't:
+
+- name a tenant, user or role with `SET TENANT` or `WITHIN TENANT`;
+- write settings, or read or write secrets;
+- do administrator work: users, grants, access policies, schemas, migrations,
+  version control, forks, maintenance, `COPY FROM`, foreign servers and tables,
+  AI models, backups, and the `/v1/ops/physical/` routes that change something,
+  rebuilding an index included;
+- create, change or drop a [stored function](../query/stored-functions.md) or a
+  row policy;
+- change, empty or drop a table that has
+  [row policies or tenancy](rls.md#who-can-change-a-protected-table).
+
+It can still create, change and drop other tables. It can also call `/tick` and
+the `/serverless/` routes, over gRPC too, which start the server's normal
+cleanup and show its state and file paths, but no rows. With `--require-auth`
+they need a login.
+
+## What the administrator of a tenant can't do
+
+Some work reaches beyond one tenant. It needs a user with the `admin` role and
+**no** tenant, whatever the access policies are:
+
+- reading files of the host: `COPY FROM` and foreign servers;
+- `APPLY MIGRATION`, `ROLLBACK MIGRATION`, version control and forks;
+- the routes that work on the files of the server: checkpoints, snapshots,
+  exports, retention, repair, index rebuilds and backups. A user without a
+  tenant needs only the `write` role for these;
+- downloading or deleting AI models on the server;
+- `VACUUM`, `ANALYZE`, `SCRUB`, `EVENTS BACKFILL`, `CREATE SCHEMA` and
+  `DROP SCHEMA`;
+- the [settings](../getting-started/configuration.md) that only an admin may
+  write, such as `backup.*` and `ai.*`.
+
 ## Bootstrap
 
 On a new database, [create the first administrator](../api/cli.md#red-bootstrap)

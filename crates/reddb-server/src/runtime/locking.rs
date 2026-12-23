@@ -23,6 +23,7 @@
 //! via phantom types yet (TODO for P1.T4); callers currently discipline
 //! themselves by always going `Global → Collection`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -112,6 +113,11 @@ struct Held {
     mode: LockMode,
 }
 
+thread_local! {
+    /// Guards on this thread that hold locks from the lock table.
+    static HOLDING_GUARDS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// RAII guard over a set of acquired locks. Drop releases every
 /// acquired resource in reverse-acquire order, so the common
 /// `Global → Collection` path releases `Collection` first then
@@ -120,19 +126,32 @@ pub struct LockerGuard {
     manager: Arc<LockManager>,
     txn_id: TxnId,
     held: Vec<Held>,
+    passes_queue: bool,
     fast_intent: Option<FastIntentGuard>,
 }
 
 impl LockerGuard {
     /// Start a new guard bound to the given manager. No locks are
     /// acquired yet — callers chain `acquire` calls.
+    ///
+    /// A statement that runs inside another one doesn't queue behind waiting
+    /// DDL: that DDL can be waiting for the outer statement.
     pub fn new(manager: Arc<LockManager>) -> Self {
+        let nested =
+            LockManager::thread_holds_fast_intent() || HOLDING_GUARDS.with(|n| n.get() > 0);
         Self {
             manager,
             txn_id: fresh_txn_id(),
             held: Vec::with_capacity(2),
+            passes_queue: nested,
             fast_intent: None,
         }
+    }
+
+    /// Don't queue behind waiting DDL. For a caller that already holds something
+    /// other statements wait for, such as reserved rows.
+    pub(crate) fn pass_queue(&mut self) {
+        self.passes_queue = true;
     }
 
     /// Zero-allocation fast path for mutually-compatible statement intent locks
@@ -143,6 +162,7 @@ impl LockerGuard {
             manager,
             txn_id: 0,
             held: Vec::new(),
+            passes_queue: false,
             fast_intent: Some(fast),
         })
     }
@@ -169,11 +189,16 @@ impl LockerGuard {
         }
 
         let key = resource.key();
-        match self.manager.acquire(self.txn_id, &key, mode) {
+        let result = if self.passes_queue {
+            self.manager.acquire_passing_queue(self.txn_id, &key, mode)
+        } else {
+            self.manager.acquire(self.txn_id, &key, mode)
+        };
+        match result {
             LockResult::Granted | LockResult::Upgraded | LockResult::Waiting => {
                 // `Waiting` shouldn't surface under the blocking
                 // `acquire()` — treat it defensively as granted.
-                self.held.push(Held { resource, mode });
+                self.record(resource, mode);
                 Ok(())
             }
             LockResult::Deadlock(cycle) => Err(AcquireError::Deadlock(cycle)),
@@ -184,10 +209,17 @@ impl LockerGuard {
             // caller's POV. `TxnNotFound` shouldn't reach this layer
             // (release-before-acquire bug); treat both as success.
             LockResult::AlreadyHeld | LockResult::TxnNotFound => {
-                self.held.push(Held { resource, mode });
+                self.record(resource, mode);
                 Ok(())
             }
         }
+    }
+
+    fn record(&mut self, resource: Resource, mode: LockMode) {
+        if self.held.is_empty() {
+            HOLDING_GUARDS.with(|n| n.set(n.get() + 1));
+        }
+        self.held.push(Held { resource, mode });
     }
 
     /// Number of currently-held resources. Useful for lock-stats
@@ -207,6 +239,9 @@ impl Drop for LockerGuard {
     fn drop(&mut self) {
         if self.fast_intent.take().is_some() {
             return;
+        }
+        if !self.held.is_empty() {
+            HOLDING_GUARDS.with(|n| n.set(n.get().saturating_sub(1)));
         }
         // Release in reverse acquire order. The per-resource release
         // is already robust against the lock not existing (manager

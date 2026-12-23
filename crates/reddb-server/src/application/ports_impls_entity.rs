@@ -33,7 +33,7 @@ fn refresh_context_index(
     Ok(())
 }
 
-fn ensure_insert_entity_rls(
+pub(crate) fn ensure_insert_entity_rls(
     runtime: &RedDBRuntime,
     collection: &str,
     entity: &crate::storage::UnifiedEntity,
@@ -43,13 +43,63 @@ fn ensure_insert_entity_rls(
         collection,
         reddb_rql::ast::PolicyAction::Insert,
         entity,
-    ) {
+    )? {
         Ok(())
     } else {
         Err(crate::RedDBError::Query(format!(
             "insert into collection '{collection}' denied by row-level security"
         )))
     }
+}
+
+/// [`ensure_insert_entity_rls`] for a node, before it is stored.
+pub(crate) fn ensure_insert_node_rls(
+    runtime: &RedDBRuntime,
+    input: &CreateNodeInput,
+) -> RedDBResult<()> {
+    if !runtime.is_rls_enabled(&input.collection) {
+        return Ok(());
+    }
+    let node_type = input
+        .node_type
+        .clone()
+        .unwrap_or_else(|| input.label.clone());
+    let candidate = crate::storage::UnifiedEntity::new(
+        crate::storage::EntityId::new(0),
+        crate::storage::EntityKind::GraphNode(Box::new(crate::storage::unified::GraphNodeKind {
+            label: input.label.clone(),
+            node_type,
+        })),
+        crate::storage::EntityData::Node(Box::new(crate::storage::NodeData::with_properties(
+            input.properties.iter().cloned().collect(),
+        ))),
+    );
+    ensure_insert_entity_rls(runtime, &input.collection, &candidate)
+}
+
+/// [`ensure_insert_entity_rls`] for an edge, before it is stored.
+pub(crate) fn ensure_insert_edge_rls(
+    runtime: &RedDBRuntime,
+    input: &CreateEdgeInput,
+) -> RedDBResult<()> {
+    if !runtime.is_rls_enabled(&input.collection) {
+        return Ok(());
+    }
+    let weight = input.weight.unwrap_or(1.0);
+    let candidate = crate::storage::UnifiedEntity::new(
+        crate::storage::EntityId::new(0),
+        crate::storage::EntityKind::GraphEdge(Box::new(crate::storage::unified::GraphEdgeKind {
+            label: input.label.clone(),
+            from_node: input.from.raw().to_string(),
+            to_node: input.to.raw().to_string(),
+            weight: (weight * 1000.0) as u32,
+        })),
+        crate::storage::EntityData::Edge(Box::new(crate::storage::EdgeData::with_properties(
+            weight,
+            input.properties.iter().cloned().collect(),
+        ))),
+    );
+    ensure_insert_entity_rls(runtime, &input.collection, &candidate)
 }
 
 /// Pull `(name, value)` pairs for every indexable field on an entity.
@@ -1607,6 +1657,11 @@ impl RedDBRuntime {
             return Ok(());
         }
 
+        for item in &ordinary {
+            store
+                .ensure_stored_update_protected(collection, &item.entity)
+                .map_err(|err| crate::RedDBError::Query(err.to_string()))?;
+        }
         manager
             .update_hot_batch_with_metadata(ordinary.iter().map(|item| {
                 (
@@ -1821,7 +1876,7 @@ impl RedDBRuntime {
             &applied.collection,
             reddb_rql::ast::PolicyAction::Update,
             &applied.entity,
-        ) {
+        )? {
             return Err(crate::RedDBError::NotFound("entity not found".to_string()));
         }
         self.validate_entity_changes(
@@ -1840,9 +1895,17 @@ impl RedDBRuntime {
             crate::runtime::MutationTestPhase::StoragePublished,
         );
         self.flush_applied_entity_mutation(&applied, topology_guard)?;
+        // The reply carries fields the caller did not write.
+        let shown = self
+            .denied_columns(&applied.collection)
+            .is_none_or(|denied| denied.may_show(&applied.entity));
         Ok(CreateEntityOutput {
             id: applied.entity.logical_id(),
-            entity: Some(public_document_entity(applied.entity)),
+            entity: shown.then(|| {
+                public_document_entity(
+                    self.mask_entity_for_caller(&applied.collection, applied.entity),
+                )
+            }),
         })
     }
 }
@@ -1927,6 +1990,8 @@ impl RedDBRuntime {
         &self,
         input: CreateNodeInput,
     ) -> RedDBResult<CreateEntityOutput> {
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         if self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
         {
@@ -1946,23 +2011,7 @@ impl RedDBRuntime {
             &input.collection,
             &mut input.properties,
         )?;
-        let node_type = input
-            .node_type
-            .clone()
-            .unwrap_or_else(|| input.label.clone());
-        let candidate = crate::storage::UnifiedEntity::new(
-            crate::storage::EntityId::new(0),
-            crate::storage::EntityKind::GraphNode(Box::new(
-                crate::storage::unified::GraphNodeKind {
-                    label: input.label.clone(),
-                    node_type,
-                },
-            )),
-            crate::storage::EntityData::Node(Box::new(crate::storage::NodeData::with_properties(
-                input.properties.iter().cloned().collect(),
-            ))),
-        );
-        ensure_insert_entity_rls(self, &input.collection, &candidate)?;
+        ensure_insert_node_rls(self, &input)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
@@ -2019,6 +2068,8 @@ impl RedDBRuntime {
         &self,
         input: CreateEdgeInput,
     ) -> RedDBResult<CreateEntityOutput> {
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         if self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
         {
@@ -2038,23 +2089,7 @@ impl RedDBRuntime {
             &input.collection,
             &mut input.properties,
         )?;
-        let weight = input.weight.unwrap_or(1.0);
-        let candidate = crate::storage::UnifiedEntity::new(
-            crate::storage::EntityId::new(0),
-            crate::storage::EntityKind::GraphEdge(Box::new(
-                crate::storage::unified::GraphEdgeKind {
-                    label: input.label.clone(),
-                    from_node: input.from.raw().to_string(),
-                    to_node: input.to.raw().to_string(),
-                    weight: (weight * 1000.0) as u32,
-                },
-            )),
-            crate::storage::EntityData::Edge(Box::new(crate::storage::EdgeData::with_properties(
-                weight,
-                input.properties.iter().cloned().collect(),
-            ))),
-        );
-        ensure_insert_entity_rls(self, &input.collection, &candidate)?;
+        ensure_insert_edge_rls(self, &input)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
         contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
@@ -2095,6 +2130,14 @@ impl RedDBRuntime {
     }
 }
 
+/// Every column that at least one row of the batch sets.
+fn batch_columns(input: &CreateRowsBatchInput) -> impl Iterator<Item = &str> {
+    input
+        .rows
+        .iter()
+        .flat_map(|row| row.fields.iter().map(|(name, _)| name.as_str()))
+}
+
 fn create_rows_batch_prevalidated_columnar_with_outputs(
     runtime: &RedDBRuntime,
     collection: String,
@@ -2110,7 +2153,9 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    if crate::runtime::execution_context::current_auth_identity().is_some() {
+    if crate::runtime::execution_context::current_auth_identity().is_some()
+        || runtime.insert_needs_named_rows(&collection)?
+    {
         let inputs = rows
             .into_iter()
             .map(|values| CreateRowInput {
@@ -2129,8 +2174,11 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
     }
     // Schema prevalidation does not admit standalone index keys. Route these
     // collections through the guarded columnar kernel (O(1) batch uniqueness +
-    // zero per-row tuple cloning) before installing any row.
-    if runtime.index_store_ref().has_unique_index(&collection) {
+    // zero per-row tuple cloning) before installing any row. The same kernel
+    // checks the types of SECRET and PASSWORD columns.
+    if runtime.index_store_ref().has_unique_index(&collection)
+        || runtime.insert_needs_typed_secrets(&collection)
+    {
         return runtime
             .create_rows_batch_columnar_count(collection, column_names, rows, false)
             .map(|count| {
@@ -2142,7 +2190,7 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
                     .collect()
             });
     }
-    runtime.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+    runtime.admit_row_insert(&collection)?;
     runtime.check_batch_size(rows.len())?;
     runtime.check_db_size()?;
     let _insert_publication = runtime
@@ -2253,6 +2301,12 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
 impl RuntimeEntityPort for RedDBRuntime {
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_insert_columns(
+            &input.collection,
+            input.fields.iter().map(|(name, _)| name.as_str()),
+        )?;
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
@@ -2436,7 +2490,11 @@ impl RuntimeEntityPort for RedDBRuntime {
         if input.rows.is_empty() {
             return Ok(Vec::new());
         }
+        if self.insert_needs_typed_secrets(&input.collection) {
+            return self.create_rows_batch(input);
+        }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_insert_columns(&input.collection, batch_columns(&input))?;
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
 
@@ -2521,6 +2579,8 @@ impl RuntimeEntityPort for RedDBRuntime {
     fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let versioned = self.vcs_is_versioned(&input.collection)?;
         let create = || {
             let mut vector_data = crate::storage::VectorData::new(input.dense.clone());
@@ -2643,7 +2703,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_kv(&self, input: CreateKvInput) -> RedDBResult<CreateEntityOutput> {
-        crate::runtime::kv_write::create(self, input, None)
+        crate::runtime::kv_write::create_checked(self, input)
     }
 
     fn create_timeseries_point(
@@ -2705,18 +2765,15 @@ impl RuntimeEntityPort for RedDBRuntime {
         let Some(record) = resolver.record(key)? else {
             return Ok(None);
         };
-        let visible = self
-            .db()
-            .store()
-            .get(collection, record.id)
-            .is_some_and(|entity| {
-                crate::runtime::rls_injection::entity_passes_rls_action(
-                    self,
-                    collection,
-                    reddb_rql::ast::PolicyAction::Select,
-                    &entity,
-                )
-            });
+        let visible = match self.db().store().get(collection, record.id) {
+            Some(entity) => crate::runtime::rls_injection::entity_passes_rls_action(
+                self,
+                collection,
+                reddb_rql::ast::PolicyAction::Select,
+                &entity,
+            )?,
+            None => false,
+        };
         Ok(visible.then_some((record.value.unwrap_or(Value::Null), record.id)))
     }
 
@@ -2756,7 +2813,25 @@ impl RedDBRuntime {
         input: CreateDocumentInput,
         parsed_body: bool,
     ) -> RedDBResult<CreateEntityOutput> {
+        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
+        // They can read rows, so before any lock of the write.
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+        let store = self.db().store();
         loop {
+            // The publication lock comes before the constraint lock, as in SQL
+            // INSERT. In the opposite order the two can wait for each other, and
+            // every write of the store then waits for them. A checkpoint holds its
+            // gate while it waits for the publication lock, so the gate comes first.
+            let publication_first = self.vcs_is_versioned(&input.collection)?
+                || self.needs_constraint_publication(&input.collection);
+            if publication_first {
+                // Not possible any more once this thread holds the lock.
+                self.checkpoint_before_statement()?;
+            }
+            let _admission = self.index_store_ref().admit_mutation();
+            let _publication = publication_first.then(|| store.vault_publication_lock.lock());
             let constraint_lock =
                 crate::application::collection_contract_enforcer::row_constraint_lock(
                     self,
@@ -2773,11 +2848,6 @@ impl RedDBRuntime {
                 continue;
             }
             return (|| -> RedDBResult<CreateEntityOutput> {
-                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-                self.check_collection_privilege(
-                    reddb_rql::ast::PolicyAction::Insert,
-                    &input.collection,
-                )?;
                 let db = self.db();
                 let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
                 contract.ensure_model(crate::catalog::CollectionModel::Document)?;
@@ -2951,6 +3021,8 @@ impl RedDBRuntime {
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Update])?;
         let _indexed_mutation = self
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
@@ -3001,7 +3073,7 @@ impl RedDBRuntime {
             &collection,
             reddb_rql::ast::PolicyAction::Update,
             &entity,
-        ) {
+        )? {
             return Err(crate::RedDBError::NotFound(format!(
                 "entity not found: {}",
                 id.raw()
@@ -3016,6 +3088,8 @@ impl RedDBRuntime {
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<DeleteEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Delete])?;
         let _indexed_mutation = self
             .index_store_ref()
             .begin_indexed_mutation(&input.collection);
@@ -3057,7 +3131,7 @@ impl RedDBRuntime {
             &input.collection,
             reddb_rql::ast::PolicyAction::Delete,
             &entity,
-        ) {
+        )? {
             return Ok(DeleteEntityOutput {
                 deleted: false,
                 id: input.id,
@@ -3139,6 +3213,37 @@ enum ParallelColumnarBatchResult {
 }
 
 impl RedDBRuntime {
+    /// Whether rows need the mutation engine because the table has a tenant
+    /// column, row policies, synchronous moderation or versioning. The
+    /// columnar writers apply none of these.
+    fn insert_needs_named_rows(&self, collection: &str) -> RedDBResult<bool> {
+        Ok(self.tenant_column(collection).is_some()
+            || (crate::runtime::execution_context::row_policies_limit_caller()
+                && crate::runtime::rls_injection::rls_is_enabled(self, collection))
+            || self
+                .collection_moderate_policy(collection)
+                .is_some_and(|p| p.sync_gate)
+            || self.vcs_is_versioned(collection)?)
+    }
+
+    /// Whether a prevalidated insert must check column types after all. A text
+    /// value for a SECRET or PASSWORD column is not encrypted or hashed, so it
+    /// must be refused. SQL `INSERT` has already prepared its values.
+    fn insert_needs_typed_secrets(&self, collection: &str) -> bool {
+        !crate::runtime::execution_context::SqlInsertScope::covers(collection)
+            && self
+                .db()
+                .collection_contract_arc(collection)
+                .is_some_and(|contract| {
+                    contract.declared_columns.iter().any(|column| {
+                        matches!(
+                            reddb_types::DataType::from_sql_name(&column.data_type),
+                            Some(reddb_types::DataType::Secret | reddb_types::DataType::Password)
+                        )
+                    })
+                })
+    }
+
     /// Direct columnar batch insert for PGWire `COPY ... FROM STDIN`.
     /// Normalizes and validates uniqueness directly over `Vec<Vec<Value>>` +
     /// shared `Arc<Vec<String>>` when no per-row features (TTL, VCS, tenant
@@ -3155,15 +3260,9 @@ impl RedDBRuntime {
         if rows.is_empty() {
             return Ok(0);
         }
-        let needs_named_fallback = self.tenant_column(&collection).is_some()
-            || (crate::runtime::execution_context::current_auth_identity().is_some()
-                && crate::runtime::rls_injection::rls_is_enabled(self, &collection))
-            || self
-                .collection_moderate_policy(&collection)
-                .is_some_and(|p| p.sync_gate)
-            || self.vcs_is_versioned(&collection)?;
+        self.check_insert_columns(&collection, column_names.iter().map(String::as_str))?;
         let mut rows_slot = Some(rows);
-        if !needs_named_fallback {
+        if !self.insert_needs_named_rows(&collection)? {
             // M-14 Pillar 1A: for multi-row resident single-PK batches, run
             // contract normalization, intra-batch PK uniqueness, entity
             // construction, and WAL record serialization 100% OUTSIDE all
@@ -3287,6 +3386,9 @@ impl RedDBRuntime {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
 
+        // This writer never reaches the mutation engine, which makes these
+        // checks for every other insert.
+        self.admit_row_insert(collection)?;
         self.check_batch_size(rows.len())?;
         self.check_db_size()?;
 
@@ -3878,7 +3980,7 @@ impl RedDBRuntime {
             && self.ddl_epoch() == plan.ddl_epoch
             && !self.needs_constraint_publication(&plan.table)
             && self.tenant_column(&plan.table).is_none()
-            && !(crate::runtime::execution_context::current_auth_identity().is_some()
+            && !(crate::runtime::execution_context::row_policies_limit_caller()
                 && crate::runtime::rls_injection::rls_is_enabled(self, &plan.table))
             && !self
                 .collection_moderate_policy(&plan.table)
@@ -4043,6 +4145,8 @@ impl RedDBRuntime {
         Vec<CreateEntityOutput>,
         Option<crate::runtime::mutation::PendingSingleRowCommit>,
     )> {
+        let _row_policies = self
+            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
         let branch_store = self.db().store();
         let _branch_publication = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
@@ -4055,6 +4159,7 @@ impl RedDBRuntime {
         if input.rows.is_empty() {
             return Ok((0, Vec::new(), None));
         }
+        self.check_insert_columns(&input.collection, batch_columns(&input))?;
         self.check_batch_size(input.rows.len())?;
         self.check_db_size()?;
 

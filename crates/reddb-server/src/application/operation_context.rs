@@ -87,6 +87,9 @@ pub struct OperationContext {
     /// Identity recorded in audit logs. `"anonymous"` when the
     /// caller did not authenticate.
     pub audit_principal: String,
+    /// Whether the caller proved who they are. Never derive it from
+    /// `audit_principal`, because a user can have any name.
+    pub authenticated: bool,
     /// Stable per-request id used for log correlation. Either
     /// supplied by the caller via `X-Request-Id` or minted as a
     /// monotonic ULID-like string at request entry.
@@ -123,6 +126,7 @@ impl OperationContextFactory {
             .request_id
             .filter(|request_id| !request_id.is_empty())
             .unwrap_or_else(mint_request_id);
+        let authenticated = input.principal.as_deref().is_some_and(|p| !p.is_empty());
         let audit_principal = input
             .principal
             .filter(|principal| !principal.is_empty())
@@ -132,6 +136,7 @@ impl OperationContextFactory {
             xid: input.xid,
             connection_id: input.connection_id,
             audit_principal,
+            authenticated,
             request_id,
             write_consent: input.write_consent,
             tenant: input.tenant,
@@ -148,6 +153,7 @@ impl OperationContext {
             xid: None,
             connection_id: None,
             audit_principal: "anonymous".to_string(),
+            authenticated: false,
             request_id: mint_request_id(),
             write_consent: None,
             tenant: None,
@@ -161,6 +167,7 @@ impl OperationContext {
             xid: None,
             connection_id: None,
             audit_principal: "anonymous".to_string(),
+            authenticated: false,
             request_id: request_id.into(),
             write_consent: None,
             tenant: None,
@@ -176,6 +183,7 @@ impl OperationContext {
             xid: None,
             connection_id: None,
             audit_principal: "anonymous".to_string(),
+            authenticated: false,
             request_id: request_id.into(),
             write_consent: Some(consent),
             tenant: None,
@@ -184,6 +192,7 @@ impl OperationContext {
 
     pub fn with_principal(mut self, principal: impl Into<String>) -> Self {
         self.audit_principal = principal.into();
+        self.authenticated = true;
         self
     }
 

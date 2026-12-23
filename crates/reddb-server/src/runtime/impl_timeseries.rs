@@ -97,6 +97,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
+        self.refuse_name_of_a_view(&query.name)?;
         store
             .create_collection(&query.name)
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
@@ -244,6 +245,7 @@ impl RedDBRuntime {
                 actual,
             )?;
         }
+        self.publish_collection_drop(&query.name)?;
         self.clear_sealed_timeseries(&query.name)?;
         // Remove from the hypertable registry before dropping the
         // underlying collection — the registry lookup is cheap and
@@ -266,9 +268,7 @@ impl RedDBRuntime {
             .snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        remove_timeseries_metadata(store.as_ref(), &query.name);
-        remove_timeseries_series_dictionary(store.as_ref(), &query.name);
-        remove_timeseries_tag_index(store.as_ref(), &query.name);
+        remove_timeseries_records(store.as_ref(), &query.name);
         self.invalidate_result_cache();
         self.inner
             .db
@@ -1970,6 +1970,15 @@ fn save_timeseries_metadata(
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
     Ok(())
+}
+
+pub(super) fn remove_timeseries_records(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+) {
+    remove_timeseries_metadata(store, collection);
+    remove_timeseries_series_dictionary(store, collection);
+    remove_timeseries_tag_index(store, collection);
 }
 
 fn remove_timeseries_metadata(store: &crate::storage::unified::UnifiedStore, series: &str) {

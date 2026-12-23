@@ -1620,6 +1620,43 @@ impl GrowingSegment {
         compacted
     }
 
+    /// Rows stored by position only, and the most values one of them holds.
+    pub(crate) fn positional_rows(&self) -> (usize, usize) {
+        self.flat_entities
+            .iter()
+            .chain(self.entities.values())
+            .filter_map(|entity| entity.data.as_row())
+            .filter(|row| row.is_positional())
+            .fold((0, 0), |(rows, widest), row| {
+                (rows + 1, widest.max(row.columns.len()))
+            })
+    }
+
+    /// Give every positional row the names in `schema`. The summaries were
+    /// built without these columns, so add the rows to them.
+    pub(crate) fn name_positional_rows(&mut self, schema: &std::sync::Arc<Vec<String>>) {
+        let mut flat = std::mem::take(&mut self.flat_entities);
+        let mut hashed = std::mem::take(&mut self.entities);
+        for entity in flat.iter_mut().chain(hashed.values_mut()) {
+            match &mut entity.data {
+                EntityData::Row(row) if row.is_positional() => {
+                    row.schema = Some(std::sync::Arc::clone(schema));
+                }
+                _ => continue,
+            }
+            self.update_col_zones_from_entity(entity);
+            if let Some(index) = self.key_lookup.as_mut() {
+                index.insert(entity);
+            }
+        }
+        self.flat_entities = flat;
+        self.entities = hashed;
+        self.invalidate_unique_key_lookup();
+        if !self.sealed_col_zones.is_empty() {
+            self.rebuild_sealed_col_zones();
+        }
+    }
+
     /// This segment's approximate resident bytes. One relaxed load — the
     /// arena's contribution to the shared accounting pool (ADR 0073 §2).
     /// Unlike `stats()` this never walks the entity map, so a stats reader

@@ -13,6 +13,7 @@ use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
 use crate::runtime::join_filter::refuse_unnamed_variant;
+use crate::runtime::join_own_columns;
 use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
@@ -163,11 +164,14 @@ pub(crate) fn execute_runtime_canonical_join_query(
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     validate_projection_functions(&query.return_items)?;
-    if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
-        return Ok(fast);
-    }
-    if let Some(fast) = try_execute_direct_table_join_aggregate(runtime, query)? {
-        return Ok(fast);
+    let _own = join_own_columns::enter(runtime, query);
+    if join_own_columns::current().is_empty() {
+        if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
+            return Ok(fast);
+        }
+        if let Some(fast) = try_execute_direct_table_join_aggregate(runtime, query)? {
+            return Ok(fast);
+        }
     }
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
@@ -336,15 +340,19 @@ pub(crate) fn execute_runtime_canonical_join_node(
                 })
                 .collect()
         }
-        "join" => execute_runtime_canonical_join_base(
-            runtime,
-            node,
-            query,
-            left_table_name,
-            left_table_alias,
-            right_table_name,
-            right_table_alias,
-        ),
+        "join" => {
+            let mut records = execute_runtime_canonical_join_base(
+                runtime,
+                node,
+                query,
+                left_table_name,
+                left_table_alias,
+                right_table_name,
+                right_table_alias,
+            )?;
+            join_own_columns::fill_absent(query, &mut records);
+            Ok(records)
+        }
         other => Err(RedDBError::Query(format!(
             "unsupported canonical join operator {other}"
         ))),
@@ -1673,18 +1681,16 @@ pub(crate) fn project_runtime_join_record_with_db(
                 .get(&label)
                 .cloned()
             }
+            // A constant can look like a path: `'x.email'` is not `email`.
+            Projection::Column(column) | Projection::Alias(column, _)
+                if column.starts_with("LIT:") =>
+            {
+                reddb_engine::query::runtime::projection_value::decode_projection_literal(column)
+            }
             Projection::Column(column) | Projection::Alias(column, _) => source
                 .get(column.as_str())
                 .cloned()
-                .or_else(|| resolve_runtime_document_path(source, column))
-                .or_else(|| match projection {
-                    Projection::Alias(_, _) if !sensitive => {
-                        reddb_engine::query::runtime::projection_value::decode_projection_literal(
-                            column,
-                        )
-                    }
-                    _ => None,
-                }),
+                .or_else(|| resolve_runtime_document_path(source, column)),
             Projection::Field(field, _) => resolve_runtime_join_field(
                 source,
                 field,
@@ -1705,7 +1711,9 @@ pub(crate) fn project_runtime_join_record_with_db(
                 )))
             }
             Projection::Function(name, args) => {
-                super::super::join_filter::evaluate_scalar_function_with_db(db, name, args, source)
+                super::super::join_filter::try_evaluate_scalar_function_with_db(
+                    db, name, args, source,
+                )?
             }
             Projection::All => None,
             Projection::Window { .. } => None,

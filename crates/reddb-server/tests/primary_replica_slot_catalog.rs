@@ -635,9 +635,12 @@ fn runtime_prunes_primary_replica_redwal_segments_after_replica_ack() {
     let plan = runtime
         .primary_replica_file_plan()
         .expect("primary-replica file plan");
+    // A primary sends its access rules when it opens, so its first segment
+    // already holds that record.
+    let opened = runtime.primary_logical_head_lsn();
     let mut segment_bytes = Vec::new();
     for index in 0..=18 {
-        let lsn = index * plan.segment_bytes;
+        let lsn = (index * plan.segment_bytes).max(opened + 1);
         let payload = format!("committed-segment-{index}");
         let path = plan
             .append_wal_record(lsn, payload.as_bytes())

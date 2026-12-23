@@ -73,6 +73,7 @@ fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
             .execute_query("CREATE TABLE committed_rows (id INT)")
             .expect("schema");
     }
+    let schema = primary.primary_logical_head_lsn();
     set_current_connection_id(9002);
     primary.execute_query("BEGIN").expect("begin");
     primary
@@ -98,7 +99,7 @@ fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
     assert_eq!(records.len(), 2, "aborted savepoint must not be published");
     assert_eq!(
         records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
-        vec![2, 3]
+        vec![schema + 1, schema + 2]
     );
     let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
     for record in &records {
@@ -159,22 +160,31 @@ fn durable_transaction_recovers_projection_after_process_loss() {
                 "--nocapture",
             ])
             .env("REDDB_TRANSACTION_REPLICATION_CRASH_PATH", &path)
-            .env("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point)
+            .env("REDDB_TRANSACTION_REPLICATION_CRASH_TEST", point)
             .status()
             .expect("crash child");
         assert_eq!(status.code(), Some(173), "crash at {point}");
-        let recovered = RedDBRuntime::with_options(options.clone()).expect("recover");
-        let expected = if point == "before_wal" { 1 } else { 2 };
-        assert_eq!(
-            recovered
-                .execute_query("SELECT * FROM crash_rows")
-                .expect("query")
-                .result
-                .records
-                .len(),
-            expected,
-            "source after {point}"
+        assert!(
+            path.with_extension("committing").exists(),
+            "{point}: the process stopped before the commit"
         );
+        let recovered = RedDBRuntime::with_options(options.clone()).expect("recover");
+        let rows = recovered
+            .execute_query("SELECT id FROM crash_rows ORDER BY id")
+            .expect("query");
+        let ids: Vec<String> = rows
+            .result
+            .records
+            .iter()
+            .map(|row| row.get("id").expect("id").display_string())
+            .collect();
+        let stored: &[&str] = if point == "before_wal" {
+            &["99"]
+        } else {
+            &["1", "2"]
+        };
+        assert_eq!(ids, stored, "source after {point}");
+        let expected = if point == "before_wal" { 1 } else { 2 };
         assert_eq!(
             logical_records(&recovered).len(),
             expected,
@@ -197,7 +207,7 @@ fn transaction_projection_crash_child() {
         return;
     };
     let runtime = RedDBRuntime::with_options(
-        RedDBOptions::persistent(path).with_replication(ReplicationConfig::primary()),
+        RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary");
     set_current_connection_id(9010);
@@ -217,6 +227,11 @@ fn transaction_projection_crash_child() {
     runtime
         .execute_query("DELETE FROM crash_rows WHERE id = 99")
         .expect("delete");
+    // Opening the store publishes records too. Only this commit may stop there.
+    let point = std::env::var("REDDB_TRANSACTION_REPLICATION_CRASH_TEST").expect("crash point");
+    let marker = std::path::Path::new(&path).with_extension("committing");
+    std::fs::write(marker, b"").expect("marker");
+    std::env::set_var("REDDB_TRANSACTION_REPLICATION_CRASH_AT", point);
     runtime.execute_query("COMMIT").expect("commit");
     panic!("expected crash point");
 }
@@ -230,6 +245,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     primary
         .execute_query("CREATE TABLE durable_rows (id INT)")
         .expect("schema");
+    let schema = primary.primary_logical_head_lsn();
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
     primary
         .primary_replication()
@@ -273,7 +289,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     let records = logical_records(&primary);
     assert_eq!(
         records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
-        vec![2, 3, 4]
+        vec![schema + 1, schema + 2, schema + 3]
     );
     let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
     replica
@@ -416,6 +432,7 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
     primary
         .execute_query("CREATE TABLE bulk_items (id INT, note TEXT)")
         .expect("table should be created");
+    let schema = primary.primary_logical_head_lsn();
 
     let values = (1..=50)
         .map(|i| format!("({i}, 'row-{i}')"))
@@ -464,18 +481,20 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
 
     let records = logical_records(&primary);
     let lsns: Vec<u64> = records.iter().map(|r| r.lsn).collect();
-    assert_eq!(lsns, (2..=52u64).collect::<Vec<_>>());
+    assert_eq!(lsns, (schema + 1..=schema + 51).collect::<Vec<_>>());
 
-    // Reopen must preserve all 51 DML records (LSN 2..=52 after CREATE TABLE LSN 1)
-    // and continue allocating cleanly at LSN 53.
+    // Reopen must preserve all 51 DML records and continue allocating without a gap.
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
+    // A start adds the definition of the vault, which `logical_records` leaves out.
+    let started = reopened.primary_logical_head_lsn();
+    assert!(started <= schema + 52);
     reopened
         .execute_query("INSERT INTO bulk_items (id, note) VALUES (52, 'row-52')")
         .expect("post-reopen insert should succeed");
     let after_reopen = logical_records(&reopened);
     assert_eq!(after_reopen.len(), 52);
-    assert_eq!(after_reopen.last().map(|r| r.lsn), Some(53));
+    assert_eq!(after_reopen.last().map(|r| r.lsn), Some(started + 1));
 }
 
 #[test]
@@ -543,6 +562,7 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
     primary
         .execute_query("CREATE TABLE async_rows (id INT)")
         .expect("schema");
+    let schema = primary.primary_logical_head_lsn();
     let repl = primary.primary_replication().expect("primary replication");
     // Simulate a live StreamWalBidi subscriber so PrimaryProjectionWorker runs
     // on the asynchronous background offload path.
@@ -577,7 +597,7 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
     let records = logical_records(&primary);
     assert_eq!(
         records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
-        vec![2, 3],
+        vec![schema + 1, schema + 2],
         "failed async projection must be replayed in exact LSN order on recovery"
     );
 }

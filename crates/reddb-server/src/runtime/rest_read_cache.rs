@@ -58,6 +58,7 @@ impl RestReads {
             || rt.inner.views.read().contains_key(name)
             || rt.inner.foreign_tables.is_foreign_table(name)
             || rt.inner.query_audit.has_rules()
+            || rt.has_subquery_policies()
             || rt.resource_limits().read_execution_limits_enabled()
             || !rt.result_cache_safe(current_connection_id())
         {

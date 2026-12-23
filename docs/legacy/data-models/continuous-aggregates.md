@@ -62,6 +62,19 @@ SELECT CA_DROP('five_min_load') AS ok;
 
 This removes the registration and its bucket data. The source rows remain.
 
+## Permissions
+
+On a server with login, every call is checked with the rights of the user who
+runs it, not those of whoever registered the aggregate.
+
+- `CA_REGISTER`, `CA_REFRESH`, `CA_QUERY` and `CA_STATE` need `SELECT` on the
+  source table, including the aggregated column.
+- `CA_DROP` needs the right to drop the aggregate, as `DROP VIEW` does for a
+  view. So does `CA_REGISTER` with a name that is already taken.
+- The call is refused if the source table has tenancy or row policies, or if
+  the aggregated column is masked for the user. An aggregate reads every row
+  as it is stored, so use `SELECT` with `GROUP BY` there.
+
 ## Related queries
 
 To merge summaries across intervals, see

@@ -316,6 +316,7 @@ impl PrimaryQueueStore {
             for &message_id in message_ids {
                 let delivery = self
                     .find_pending_by_key(queue, message_id, group)
+                    .filter(|_| self.admits(queue, message_id))
                     .ok_or_else(|| {
                         QueueStoreError::UnknownDelivery(format!(
                             "no pending delivery for message '{message_id}'"
@@ -3029,6 +3030,14 @@ struct QueueMessageOrdered {
 }
 
 impl QueueStore for PrimaryQueueStore {
+    fn admits(&self, queue: &str, message_id: MessageId) -> bool {
+        self.runtime.queue_message_admitted(
+            queue,
+            EntityId::new(message_id),
+            &[reddb_rql::ast::PolicyAction::Select],
+        )
+    }
+
     fn available_messages(&self, queue: &str, side: QueueSide) -> Vec<MessageId> {
         let pending: std::collections::HashSet<MessageId> =
             self.pending_message_ids(queue, None).into_iter().collect();
@@ -3472,21 +3481,22 @@ impl QueueStore for PrimaryQueueStore {
         ordering_key: Option<&str>,
     ) -> Result<()> {
         self.ensure_dlq(dlq_target)?;
-        self.runtime
-            .execute_queue_command(
-                "QUEUE PUSH",
-                &reddb_rql::ast::QueueCommand::Push {
-                    queue: dlq_target.to_owned(),
-                    value: original,
-                    side: reddb_rql::ast::QueueSide::Right,
-                    priority: None,
-                    key: ordering_key.map(str::to_owned),
-                    available: None,
-                    dedup_key: None,
-                },
-            )
-            .map(|_| ())
-            .map_err(queue_error)
+        // The server moves the message, possibly one of another tenant whose
+        // lease expired, so the caller's policies don't apply.
+        let command = reddb_rql::ast::QueueCommand::Push {
+            queue: dlq_target.to_owned(),
+            value: original,
+            side: reddb_rql::ast::QueueSide::Right,
+            priority: None,
+            key: ordering_key.map(str::to_owned),
+            available: None,
+            dedup_key: None,
+        };
+        super::queue_policies::as_server(|| {
+            self.runtime.execute_queue_command("QUEUE PUSH", &command)
+        })
+        .map(|_| ())
+        .map_err(queue_error)
     }
 
     fn read_lock_deadline(&self, delivery_id: &str) -> Option<Instant> {
@@ -3568,6 +3578,14 @@ impl QueueStore for PrimaryQueueStore {
         }
         ids.sort_unstable();
         ids.dedup();
+        let queued = ids.len();
+        ids.retain(|id| {
+            self.runtime.queue_message_admitted(
+                queue,
+                EntityId::new(*id),
+                super::queue_policies::TAKE_MESSAGE,
+            )
+        });
 
         // Retire each message through the runtime MVCC path (rollback-safe)
         // rather than an immediate hard delete; `retire_message_mvcc` also
@@ -3576,19 +3594,31 @@ impl QueueStore for PrimaryQueueStore {
         for message_id in &ids {
             self.retire_message_mvcc(txn, queue, *message_id)?;
         }
-        // Sweep every meta-row keyed off this queue (pending, acked,
-        // attempts, group offsets) — none of them are meaningful once the
-        // underlying messages are gone.
         let mut deleted_meta = Vec::new();
-        for kind in [
-            KIND_PENDING_LC,
-            KIND_ACKED_LC,
-            KIND_ATTEMPTS_LC,
-            KIND_GROUP_OFFSET_LC,
-        ] {
-            for (id, _) in self.subject_rows(kind, queue, None, None) {
-                if super::vcs_queue::delete_metadata(self.store().as_ref(), id).is_ok() {
-                    deleted_meta.push(id);
+        if ids.len() < queued {
+            // Messages that the caller may not remove stay, with their
+            // deliveries and the progress of the groups.
+            for message_id in &ids {
+                deleted_meta.extend(remove_message_state(
+                    self.store().as_ref(),
+                    queue,
+                    *message_id,
+                ));
+            }
+        } else {
+            // Sweep every meta-row keyed off this queue (pending, acked,
+            // attempts, group offsets) — none of them are meaningful once the
+            // underlying messages are gone.
+            for kind in [
+                KIND_PENDING_LC,
+                KIND_ACKED_LC,
+                KIND_ATTEMPTS_LC,
+                KIND_GROUP_OFFSET_LC,
+            ] {
+                for (id, _) in self.subject_rows(kind, queue, None, None) {
+                    if super::vcs_queue::delete_metadata(self.store().as_ref(), id).is_ok() {
+                        deleted_meta.push(id);
+                    }
                 }
             }
         }
@@ -3706,6 +3736,13 @@ impl QueueStore for PrimaryQueueStore {
             }
 
             let entity_id = EntityId::new(message_id);
+            if !self.runtime.queue_message_admitted(
+                queue,
+                entity_id,
+                super::queue_policies::TAKE_MESSAGE,
+            ) {
+                continue;
+            }
             let message_lock =
                 super::impl_queue::queue_message_lock_handle(&self.runtime, queue, entity_id);
             let Some(_guard) = message_lock.try_lock() else {
@@ -3823,6 +3860,7 @@ impl QueueStore for PrimaryQueueStore {
             dedup_key,
             EntityId::new(message_id),
             expires_at_ns,
+            None,
         )
         .map_err(|err| QueueStoreError::UnknownQueue(err.to_string()))?;
         self.runtime

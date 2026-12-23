@@ -456,6 +456,13 @@ and re-reads; a worker that gets a cancellation error knows the server is going
 away and should stop, not retry. `WAIT` always runs a non-blocking probe first,
 so an immediately-available read returns instantly and never parks.
 
+The server checks the reader's rights before every delivery, not only when the
+wait starts. If the reader can no longer read the queue, or its user was deleted,
+disabled or changed, the next message ends the wait with an error. The message
+stays in the queue for other readers, and its attempt count doesn't change. This
+also applies to RedWire queue subscriptions, which end within a few seconds even
+if no message arrives. A subscription doesn't start again on its own.
+
 ### Maximum wait cap
 
 `WAIT` budgets are capped by `queue.max_wait_ms` in `red.config` (default **60000**,
@@ -611,6 +618,38 @@ LIMIT 100
 ```
 
 `QUEUE MOVE` snapshots eligible source messages, applies the optional predicate, then removes from the source and appends to the destination as one replay operation. If the destination cannot accept the selected batch, the source remains unchanged. A `WHERE` clause requires an explicit `LIMIT`; without `WHERE`, the default limit is one message. Each committed move emits a `queue/move` audit event with source, destination, selected count, and committed count.
+
+## Tenancy and row policies
+
+A queue can be shared by several tenants. Name the field of the message that
+holds the tenant:
+
+```sql
+ALTER TABLE jobs ENABLE TENANCY ON (payload.tenant)
+```
+
+Or write [row policies](../security/rls.md) for its messages with
+`CREATE POLICY ... ON MESSAGES OF jobs` and enable them with
+`ALTER TABLE jobs ENABLE ROW LEVEL SECURITY`.
+
+Every queue command then acts only on messages that the logged-in user may see:
+
+- `PEEK`, `LEN`, `READ`, `POP`, `CLAIM`, `PENDING`, `PURGE` and `MOVE` skip the
+  other messages and leave them in the queue.
+- `ACK`, `NACK` and `EXTEND` on another tenant's delivery answer as if it did
+  not exist.
+- `POP`, `PURGE`, `MOVE` and `ACK` also need the `DELETE` policy, and `PUSH` and
+  the destination of `MOVE` need the `INSERT` policy. `MOVE` moves all of the
+  selected messages or none.
+- With tenancy, `PUSH` adds the user's tenant to an object that lacks the field.
+  It refuses a message of another tenant, and one that is not an object.
+- A `DEDUP` key belongs to its tenant. Two tenants can use the same key.
+- `QUEUE GROUP SEEK` needs an administrator without a tenant.
+- `TRUNCATE QUEUE` removes every message.
+
+**A dead-letter queue needs its own tenancy or policies.** The server moves
+exhausted messages there whatever their tenant, so without them everyone who can
+read the dead-letter queue sees the messages of every tenant.
 
 ## Delivery Guarantees
 

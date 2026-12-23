@@ -443,7 +443,7 @@ fn finalize_replicated_queue_meta_delete(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
+pub(super) fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
     if change.operation == ChangeOperation::Transaction {
         if let Some(encoded) = change.refresh_records.as_ref() {
             for raw in encoded {
@@ -533,6 +533,7 @@ impl ReplicaStageWalWorker {
         let worker_has_error = Arc::clone(&has_error);
         let join = std::thread::Builder::new()
             .name("reddb-replica-stage-wal".to_string())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 const MAX_STAGE_COALESCE_RECORDS: usize = 512;
                 let mut failed = false;
@@ -816,6 +817,7 @@ impl PipelinedReplicaApplier {
         let worker_error = Arc::clone(&last_error);
         let join = std::thread::Builder::new()
             .name("reddb-replica-apply".to_string())
+            .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
                 const MAX_COALESCED_RECORDS: usize = 512;
                 let mut current_applied = initial_applied_lsn;
@@ -1633,13 +1635,22 @@ mod tests {
         use crate::{GrpcServerOptions, RedDBGrpcServer};
         use std::time::Duration;
 
-        for (malformed, expected_error) in [
-            (vec![0], "failed to decode logical WAL record at LSN 2"),
-            (
-                ChangeRecord::for_refresh(2, 2, "items", vec![vec![0]]).encode(),
-                "apply error at lsn=2",
-            ),
-        ] {
+        // What a primary of a later version could send.
+        let unknown = |lsn: u64| {
+            let member = br#"{"operation":"a_later_one","collection":"items"}"#.to_vec();
+            let mut record = ChangeRecord::for_refresh(lsn, lsn, "", vec![member]);
+            record.operation = ChangeOperation::Transaction;
+            record.encode()
+        };
+        let broken =
+            |lsn: u64| ChangeRecord::for_refresh(lsn, lsn, "items", vec![vec![0]]).encode();
+        let garbage = |_: u64| vec![0_u8];
+        let cases: [(&dyn Fn(u64) -> Vec<u8>, &str); 3] = [
+            (&garbage, "failed to decode logical WAL record at LSN "),
+            (&unknown, "apply error at lsn="),
+            (&broken, "apply error at lsn="),
+        ];
+        for (malformed, expected_error) in cases {
             let primary = RedDBRuntime::with_options(
                 RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
             )
@@ -1657,12 +1668,14 @@ mod tests {
             )
             .expect("replica");
             let log = primary.primary_replication().expect("primary replication");
-            assert_eq!(log.register_replica(replica.resolve_replica_id()), 0);
+            // The primary has already sent the rules of its vault.
+            let valid = log.register_replica(replica.resolve_replica_id()) + 1;
+            let rejected = valid + 1;
             let refresh = |lsn| ChangeRecord::for_refresh(lsn, lsn, "items", vec![]).encode();
-            log.append_logical_record(1, refresh(1));
-            log.append_logical_record(2, malformed);
-            log.append_logical_record(3, refresh(3));
-            assert_eq!(primary.primary_logical_head_lsn(), 3);
+            log.append_logical_record(valid, refresh(valid));
+            log.append_logical_record(rejected, malformed(rejected));
+            log.append_logical_record(rejected + 1, refresh(rejected + 1));
+            assert_eq!(primary.primary_logical_head_lsn(), rejected + 1);
 
             let server = RedDBGrpcServer::with_options(
                 primary.clone(),
@@ -1699,13 +1712,16 @@ mod tests {
                 replica.config_string("replication.state", ""),
                 "apply_error"
             );
-            assert!(error.contains(expected_error), "unexpected error: {error}");
-            assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), 1);
+            assert!(
+                error.contains(&format!("{expected_error}{rejected}")),
+                "unexpected error: {error}"
+            );
+            assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), valid);
             assert_eq!(
                 replica.config_u64("replication.last_seen_primary_lsn", 0),
-                3
+                rejected + 1
             );
-            assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, 1);
+            assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, valid);
             assert_eq!(metrics.gap_total.load(AtomicOrdering::Relaxed), 0);
         }
     }
@@ -3683,6 +3699,18 @@ impl RedDBRuntime {
             let persist_health = |state: &str, message: &str, primary_lsn, oldest_lsn| {
                 persist_health_with_catchup(state, message, primary_lsn, oldest_lsn, None);
             };
+            // A refused record comes again with every retry. Log it once.
+            let refuse_record = |state: &str, message: &str, primary_lsn, oldest_lsn| {
+                if self.config_string("replication.last_error", "") != message {
+                    tracing::error!(
+                        target: "reddb::replication::replica",
+                        state,
+                        error = message,
+                        "this replica cannot apply a record and has stopped following the primary"
+                    );
+                }
+                persist_health(state, message, primary_lsn, oldest_lsn);
+            };
 
             'replay: loop {
                 if stopped.load(AtomicOrdering::Acquire) {
@@ -4625,7 +4653,7 @@ impl RedDBRuntime {
                                     self.inner.replica_apply_metrics.record(
                                         crate::replication::logical::ApplyErrorKind::Decode,
                                     );
-                                    persist_health(
+                                    refuse_record(
                                         "apply_error",
                                         &format!("failed to decode logical WAL record at LSN {}", record.lsn),
                                         current_lsn,
@@ -4751,7 +4779,7 @@ impl RedDBRuntime {
                                             crate::replication::logical::LogicalApplyError::RangeFenced { .. } => "authority_divergence",
                                             _ => "apply_error",
                                         };
-                                        persist_health(
+                                        refuse_record(
                                             kind,
                                             &format!("replica apply rejected: {err}"),
                                             current_lsn,

@@ -31,6 +31,9 @@ use crate::runtime::{
     RuntimeGraphComponentsMode, RuntimeGraphDirection, RuntimeGraphPathAlgorithm,
     RuntimeGraphTraversalStrategy,
 };
+use crate::server::handlers_auth::{
+    create_api_key_for, create_user_for, list_users_for, AccountCaller,
+};
 use crate::storage::EntityId;
 use reddb_types::Value;
 
@@ -41,6 +44,8 @@ use std::sync::Arc;
 pub struct McpServer {
     runtime: RedDBRuntime,
     auth_store: Arc<AuthStore>,
+    /// Who the account tools act for.
+    caller: AccountCaller,
     initialized: bool,
     /// What this session may do. Read-only unless the operator opted in —
     /// see [`crate::mcp::capability`] for why the tool list, not the
@@ -65,6 +70,7 @@ impl McpServer {
         Self {
             runtime,
             auth_store,
+            caller: AccountCaller::Operator,
             initialized: false,
             capability: McpCapability::default(),
             default_format: QueryResponseFormat::Json,
@@ -74,14 +80,17 @@ impl McpServer {
     /// Create an MCP server bound to an already-configured runtime and auth
     /// store (used by Streamable HTTP `/mcp` so it inherits the HTTP server's
     /// live auth/RBAC state without mutating `runtime.set_auth_store`).
+    /// `caller` decides what the account tools may reach.
     pub(crate) fn from_shared(
         runtime: RedDBRuntime,
         auth_store: Arc<AuthStore>,
+        caller: AccountCaller,
         capability: McpCapability,
     ) -> Self {
         Self {
             runtime,
             auth_store,
+            caller,
             initialized: false,
             capability,
             default_format: QueryResponseFormat::Json,
@@ -1492,11 +1501,12 @@ impl McpServer {
 
     fn tool_create_collection(&self, args: &JsonValue) -> Result<String, String> {
         let name = get_str_field(args, "name")?;
+        if name.trim().is_empty() {
+            return Err("field 'name' cannot be empty".to_string());
+        }
         self.runtime
-            .db()
-            .store()
-            .create_collection(name)
-            .map_err(|e| format!("{e:?}"))?;
+            .create_untyped_collection(name, None)
+            .map_err(|error| error.to_string())?;
         let mut resp = Map::new();
         resp.insert("ok".into(), JsonValue::Bool(true));
         resp.insert("collection".into(), JsonValue::String(name.to_string()));
@@ -1506,10 +1516,8 @@ impl McpServer {
     fn tool_drop_collection(&self, args: &JsonValue) -> Result<String, String> {
         let name = get_str_field(args, "name")?;
         self.runtime
-            .db()
-            .store()
-            .drop_collection(name)
-            .map_err(|e| format!("{e:?}"))?;
+            .drop_named_collection(name)
+            .map_err(|error| error.to_string())?;
         let mut resp = Map::new();
         resp.insert("ok".into(), JsonValue::Bool(true));
         resp.insert("dropped".into(), JsonValue::String(name.to_string()));
@@ -1920,6 +1928,11 @@ fn get_str_field<'a>(args: &'a JsonValue, field: &str) -> Result<&'a str, String
 // Auth tool implementations
 impl McpServer {
     fn tool_auth_bootstrap(&self, args: &JsonValue) -> Result<String, String> {
+        // Over the network the first admin is created only where the bootstrap
+        // token or a loopback connection is checked.
+        if matches!(self.caller, AccountCaller::Request(_)) {
+            return Err("use POST /auth/bootstrap to create the first admin user".to_string());
+        }
         let username = get_str_field(args, "username")?;
         let password = get_str_field(args, "password")?;
 
@@ -1963,13 +1976,22 @@ impl McpServer {
         let role_str = get_str_field(args, "role")?;
         let role = Role::from_str(role_str).ok_or_else(|| format!("invalid role: {role_str}"))?;
 
-        self.auth_store
-            .create_user(username, password, role)
-            .map_err(|e| e.to_string())?;
+        let user = create_user_for(
+            &self.auth_store,
+            &self.caller,
+            None,
+            username,
+            password,
+            role,
+        )
+        .map_err(|(_, message)| message)?;
 
         let mut result = Map::new();
         result.insert("ok".into(), JsonValue::Bool(true));
-        result.insert("username".into(), JsonValue::String(username.into()));
+        result.insert("username".into(), JsonValue::String(user.username));
+        if let Some(tenant) = user.tenant_id {
+            result.insert("tenant_id".into(), JsonValue::String(tenant));
+        }
         result.insert("role".into(), JsonValue::String(role.as_str().into()));
         json_to_string(&JsonValue::Object(result))
     }
@@ -1978,10 +2000,15 @@ impl McpServer {
         let username = get_str_field(args, "username")?;
         let password = get_str_field(args, "password")?;
 
+        // The account tools stay in the caller's tenant.
+        let tenant = match &self.caller {
+            AccountCaller::Request(Some(caller)) => caller.id.tenant.as_deref(),
+            AccountCaller::Request(None) | AccountCaller::Operator => None,
+        };
         let store = &self.auth_store;
         let session = store
-            .guarded_password_login(None, username, None, || {
-                store.authenticate_active(None, username, password)
+            .guarded_password_login(tenant, username, None, || {
+                store.authenticate_active(tenant, username, password)
             })
             .map_err(|e| e.to_string())?;
 
@@ -2006,10 +2033,16 @@ impl McpServer {
         let role_str = get_str_field(args, "role")?;
         let role = Role::from_str(role_str).ok_or_else(|| format!("invalid role: {role_str}"))?;
 
-        let key = self
-            .auth_store
-            .create_api_key(username, name, role)
-            .map_err(|e| e.to_string())?;
+        let key = create_api_key_for(
+            &self.auth_store,
+            &self.caller,
+            None,
+            username,
+            name,
+            role,
+            None,
+        )
+        .map_err(|(_, message)| message)?;
 
         let mut result = Map::new();
         result.insert("ok".into(), JsonValue::Bool(true));
@@ -2020,12 +2053,15 @@ impl McpServer {
     }
 
     fn tool_auth_list_users(&self) -> Result<String, String> {
-        let users = self.auth_store.list_users();
+        let users = list_users_for(&self.auth_store, &self.caller, None);
         let arr: Vec<JsonValue> = users
             .into_iter()
             .map(|u| {
                 let mut obj = Map::new();
                 obj.insert("username".into(), JsonValue::String(u.username));
+                if let Some(tenant) = u.tenant_id {
+                    obj.insert("tenant_id".into(), JsonValue::String(tenant));
+                }
                 obj.insert("role".into(), JsonValue::String(u.role.as_str().into()));
                 obj.insert("enabled".into(), JsonValue::Bool(u.enabled));
                 obj.insert(
@@ -2043,7 +2079,7 @@ impl McpServer {
     // ------------------------------------------------------------------
 
     fn tool_vcs_status(&self) -> Result<String, String> {
-        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let conn_id = crate::runtime::request_connection::lasting_connection_id();
         let status = self
             .runtime
             .vcs_status(crate::application::vcs::StatusInput {
@@ -2102,12 +2138,15 @@ impl McpServer {
     }
 
     fn tool_vcs_branch_create(&self, args: &JsonValue) -> Result<String, String> {
+        self.runtime
+            .check_version_control_scope()
+            .map_err(|e| e.to_string())?;
         let name = get_str_field(args, "name")?;
         let from = args
             .get("from")
             .and_then(JsonValue::as_str)
             .map(str::to_string);
-        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let conn_id = crate::runtime::request_connection::lasting_connection_id();
         let created = self
             .runtime
             .vcs_branch_create(crate::application::vcs::CreateBranchInput {
@@ -2124,13 +2163,16 @@ impl McpServer {
     }
 
     fn tool_vcs_checkout(&self, args: &JsonValue) -> Result<String, String> {
+        self.runtime
+            .check_version_control_scope()
+            .map_err(|e| e.to_string())?;
         use crate::application::vcs::{CheckoutInput, CheckoutTarget};
         let target_str = get_str_field(args, "target")?;
         let force = args
             .get("force")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let conn_id = crate::runtime::request_connection::lasting_connection_id();
         let target = if target_str.starts_with("refs/tags/") {
             CheckoutTarget::Tag(target_str.to_string())
         } else if target_str.len() == 64 && target_str.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2154,6 +2196,9 @@ impl McpServer {
     }
 
     fn tool_vcs_checkpoint(&self, args: &JsonValue) -> Result<String, String> {
+        self.runtime
+            .check_version_control_scope()
+            .map_err(|e| e.to_string())?;
         use crate::application::vcs::{Author, CreateCommitInput};
         let message = get_str_field(args, "message")?;
         let author_name = args
@@ -2164,7 +2209,7 @@ impl McpServer {
             .get("allow_empty")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let conn_id = crate::runtime::request_connection::lasting_connection_id();
         let commit = self
             .runtime
             .vcs_commit(CreateCommitInput {
@@ -2188,6 +2233,9 @@ impl McpServer {
     }
 
     fn tool_vcs_merge(&self, args: &JsonValue) -> Result<String, String> {
+        self.runtime
+            .check_version_control_scope()
+            .map_err(|e| e.to_string())?;
         use crate::application::vcs::{Author, MergeInput, MergeOpts};
         let branch = get_str_field(args, "branch")?;
         let message = args
@@ -2198,7 +2246,7 @@ impl McpServer {
             .get("abort_on_conflict")
             .and_then(JsonValue::as_bool)
             .unwrap_or(true);
-        let conn_id = crate::runtime::impl_core::current_connection_id();
+        let conn_id = crate::runtime::request_connection::lasting_connection_id();
         let outcome = self
             .runtime
             .vcs_merge(MergeInput {
@@ -2253,6 +2301,19 @@ mod tests {
     fn make_read_only_server() -> McpServer {
         let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
         McpServer::new(rt)
+    }
+
+    #[test]
+    fn bootstrap_tool_gives_the_first_admin_its_policy() {
+        let srv = make_server();
+        srv.tool_auth_bootstrap(&parse_json(
+            r#"{"username":"admin","password":"test-password"}"#,
+        ))
+        .expect("bootstrap");
+        let policies = srv
+            .auth_store
+            .effective_policies(&crate::auth::UserId::platform("admin"));
+        assert_eq!(policies.len(), 1);
     }
 
     #[test]

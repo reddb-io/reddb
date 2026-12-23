@@ -41,7 +41,7 @@ use crate::runtime::join_filter::{
     sort_records_by_order_by_with_db, try_eval_projection_value_with_db, try_secret_runtime_input,
     ExistsEvaluator,
 };
-use crate::runtime::runtime_table_record_from_entity_ref;
+use crate::runtime::record_search::runtime_table_record_from_entity_ref_with_schema;
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
 use crate::RedDB;
 use reddb_rql::ast::{Expr, FieldRef, Filter, OrderByClause, Projection};
@@ -181,18 +181,22 @@ fn distinct_group_column(query: &TableQuery) -> Option<(&str, Option<usize>, usi
     {
         return None;
     }
+    // `deep.org` is a field inside an object, not the column `org`.
+    let own = |table: &str| {
+        table.is_empty() || table == query.table || query.alias.as_deref() == Some(table)
+    };
     let column = match (query.group_by_exprs.as_slice(), query.group_by.as_slice()) {
         (
             [Expr::Column {
-                field: FieldRef::TableColumn { column, .. },
+                field: FieldRef::TableColumn { table, column },
                 ..
             }],
             _,
-        ) => column.as_str(),
+        ) if own(table) => column.as_str(),
         ([], [column]) => column.as_str(),
         _ => return None,
     };
-    let names = |field: &FieldRef| matches!(field, FieldRef::TableColumn { column: candidate, .. } if candidate == column);
+    let names = |field: &FieldRef| matches!(field, FieldRef::TableColumn { table, column: candidate } if own(table) && candidate == column);
     let projects_only_the_group =
         effective_table_projections(query)
             .iter()
@@ -1075,6 +1079,9 @@ fn aggregate_rows(
         },
     );
     let agg_mask_schema = table_masked.then(|| manager.column_schema()).flatten();
+    // Rows from old files can lack their own names. Without the table's names
+    // a row policy would test an empty column and admit the row.
+    let record_schema = manager.column_schema();
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
     let mut matched_count = 0u64;
@@ -1089,6 +1096,9 @@ fn aggregate_rows(
         } else {
             entity
         };
+        if !crate::runtime::masking::stored_row_admitted(db, table_name, entity) {
+            return Ok(true);
+        }
         let masked_entity = crate::runtime::masking::mask_entity_ref(
             table_name,
             entity,
@@ -1104,7 +1114,10 @@ fn aggregate_rows(
         macro_rules! get_or_make_record {
             () => {{
                 if record_cache.is_none() {
-                    record_cache = runtime_table_record_from_entity_ref(entity);
+                    record_cache = runtime_table_record_from_entity_ref_with_schema(
+                        entity,
+                        record_schema.as_ref(),
+                    );
                 }
                 record_cache.as_ref()
             }};

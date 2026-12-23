@@ -202,7 +202,9 @@ impl<S: QueueStore> QueueLifecycle<S> {
             if out.len() >= count {
                 break;
             }
-            if self.ordering_key_blocked(queue, group, message_id) {
+            if !self.store.admits(queue, message_id)
+                || self.ordering_key_blocked(queue, group, message_id)
+            {
                 continue;
             }
             let deadline = now + self.config.lock_duration;
@@ -282,6 +284,10 @@ impl<S: QueueStore> QueueLifecycle<S> {
                 let Some(&message_id) = available.peek() else {
                     break;
                 };
+                if !self.store.admits(queue, message_id) {
+                    available.next();
+                    continue;
+                }
                 let ordering_key = self.store.read_ordering_key(queue, message_id);
                 if ordering_key.is_some() && !selected.is_empty() {
                     break;
@@ -452,6 +458,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
         let available = self.store.available_messages(queue, QueueSide::Left);
         available
             .into_iter()
+            .filter(|message_id| self.store.admits(queue, *message_id))
             .take(count)
             .filter_map(|message_id| {
                 self.store
@@ -551,6 +558,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .pending_deliveries_for_queue(queue)
             .into_iter()
             .filter(|p| p.deadline <= now && now.duration_since(p.deadline) >= threshold)
+            .filter(|p| self.store.admits(queue, p.message_id))
             .collect();
         // Stable ordering by deadline keeps the oldest delivery first
         // because all rows in a queue share the same lock duration.

@@ -139,6 +139,8 @@ impl RedDB {
                 })
     }
 
+    /// Whether a read may use this stored row: it has not expired, and the row
+    /// policy that a mask took out of the query admits it.
     pub fn entity_visible_at_read(
         &self,
         collection: &str,
@@ -146,7 +148,7 @@ impl RedDB {
     ) -> bool {
         self.store.get_collection(collection).is_none_or(|manager| {
             self.entity_visible_in_collection_at_read(collection, &manager, entity)
-        })
+        }) && crate::runtime::masking::stored_row_admitted(self, collection, entity)
     }
 
     pub(crate) fn entity_visible_in_collection_at_read(

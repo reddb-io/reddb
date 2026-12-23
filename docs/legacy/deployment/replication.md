@@ -7,6 +7,22 @@
 > enabled, and validate failover/recovery in staging before calling
 > this production-grade multi-writer infrastructure.
 
+> [!IMPORTANT]
+> Upgrade from v1.62.23 to v1.62.24 in this order:
+>
+> 1. Update the replicas. They keep following the v1.62.23 primary.
+> 2. Update the primary.
+> 3. Copy every replica again, one at a time: stop it, and start it with an
+>    empty data directory. A replica made with an older version misses earlier
+>    changes of users, rights, definitions and settings, and drops. They are
+>    not sent again.
+>
+> A v1.62.23 replica stops following as soon as a v1.62.24 primary starts. It
+> still answers reads, with old data. `/health/ready` answers `503` with the
+> reason `replica_apply_error`, and `/replication/status` shows `apply_error`
+> and "invalid ChangeRecord binary operation byte 10". Its server log shows
+> nothing. Update the replica, then copy it again.
+
 RedDB supports primary-replica replication for read scaling and high availability.
 
 ## Architecture
@@ -120,6 +136,11 @@ The principal is also the stable replica ID used for acknowledgments. Use a
 distinct principal for each follower, and keep it stable across restarts. An
 existing persisted replica ID must agree with this principal; an identity
 conflict stops replication and reports `auth_error` rather than forging an ack.
+
+To cut off a replica, delete or disable its principal, or revoke its API key.
+That ends its open WAL stream at once. Taking away only
+`cluster:replication:stream` stops new streams, but not one that is open.
+
 A fresh replica requires a successful snapshot, including when authentication
 is disabled. A successful snapshot persists its WAL position before the
 background follower starts, so snapshot rows are not replayed twice.
@@ -136,6 +157,61 @@ Snapshot and WAL clients use the same bounded gRPC message size as the server
 increases response size; stores exceeding that limit need an explicitly sized
 limit on both ends or an independently validated recovery path. Raising the
 limit does not replace recovery, restart and failover verification.
+
+### Users and access rules
+
+Replicas follow the primary's users, API keys, rights, policies, secrets and
+vaults, and the column masks, row policies and tenancy of each table. A change
+reaches a replica in order with the data. When a user is removed, disabled or
+gets another password or role, its sessions end and its open PostgreSQL and
+RedWire connections and gRPC streams are closed, on the primary and on every
+replica that has received the change.
+
+- Run the same RedDB version on the primary and its replicas.
+- Give each replica the vault certificate or passphrase of the primary. Without
+  it, a replica cannot read the users. A replica that runs without a vault has
+  its own users, and they disappear when it restarts.
+- Change users and access rules on the primary. A replica refuses such changes.
+- Vault values are sent encrypted, as they are stored. Their keys and tags are
+  not encrypted.
+- Users, rights and secrets are sent encrypted, as one record. Together they
+  can take about 30 MiB, the same limit as for one row. A primary refuses a
+  change that would exceed this.
+- A replica that cannot apply a change stops following and reports
+  `503` on `/health/ready`. Do not send reads to it.
+
+### `DROP` and `TRUNCATE`
+
+`DROP` and `TRUNCATE` reach the replicas in order with the data, for every kind
+of collection. A row that was still waiting in an open transaction when its
+collection was dropped is not sent.
+
+### Definitions and settings
+
+The complete definition of a collection reaches the replicas, also while the
+collection is empty: its columns, options, retention, versioning, events, queue
+mode and materialized view. A replica shows the rows of the last `REFRESH` on
+the primary, and does not refresh a view itself.
+
+Settings changed with `SET CONFIG`, the HTTP API or the AI provider endpoints
+reach the replicas too. The ones that can hold a key or a password (`ai`,
+`auth`, `iam`, `acl` and `secret`) are sent encrypted. Without a vault they are
+not sent, and the primary logs a warning.
+
+- Settings that belong to one server stay there. These are the keys that start
+  with `backup`, `cache`, `cluster`, `grpc`, `http`, `logging`, `redwire`,
+  `replication`, `routing`, `runtime`, `storage`, `system`, `timeline` or `wal`.
+- A replica uses changed login limits at once. Other settings that are read at
+  the start need a restart of the replica.
+- These do not reach the replicas: normal views, SQL functions, sequences,
+  metrics collections, analytics sources, checkpoints and branches. Create them
+  again after a failover.
+- A restore from the archived log cannot read encrypted settings. It skips
+  the ones that start with `ai`, `auth`, `iam`, `acl` or `secret` and logs a
+  warning. Set them again after such a restore.
+- If the primary stops between a change of a definition and sending it, the
+  replicas get the definition with its next change. Masks, row policies and
+  tenancy are sent again at every start.
 
 ### Binary WAL data plane
 

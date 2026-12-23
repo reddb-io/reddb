@@ -44,6 +44,8 @@ pub const DEFAULT_ASYNC_RING_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound on an opt-in `ASYNC_WINDOW(ms)` flush interval (60 seconds).
 pub const MAX_ASYNC_WINDOW_MS: u64 = 60_000;
 pub(crate) const EPHEMERAL_RUNTIME_METADATA_KEY: &str = "__reddb_ephemeral_runtime";
+/// Set by `red server`. Offline tools leave it out.
+pub(crate) const SERVER_METADATA_KEY: &str = "__reddb_server";
 
 pub type RedDBResult<T> = Result<T, RedDBError>;
 
@@ -281,6 +283,10 @@ pub struct RedDBOptions {
     pub replication: ReplicationConfig,
     /// Whether replica runtimes start the background replication loop.
     pub replica_loop_enabled: bool,
+    /// Whether the runtime may change data on its own: remove expired rows and
+    /// old row versions, refresh views, run backups or replicate. An offline
+    /// command that must not lose anything turns this off.
+    pub background_work: bool,
     /// Authentication & authorization configuration.
     pub auth: AuthConfig,
     /// Control Event Ledger configuration (issue #652). Read from
@@ -377,6 +383,7 @@ impl fmt::Debug for RedDBOptions {
             .field("remote_bootstrap_key", &self.remote_bootstrap_key)
             .field("replication", &self.replication)
             .field("replica_loop_enabled", &self.replica_loop_enabled)
+            .field("background_work", &self.background_work)
             .field("auth", &self.auth)
             .field("control_events", &self.control_events)
             .field("query_audit", &self.query_audit)
@@ -421,6 +428,7 @@ impl Clone for RedDBOptions {
             remote_bootstrap_key: self.remote_bootstrap_key.clone(),
             replication: self.replication.clone(),
             replica_loop_enabled: self.replica_loop_enabled,
+            background_work: self.background_work,
             auth: self.auth.clone(),
             control_events: self.control_events,
             query_audit: self.query_audit.clone(),
@@ -474,6 +482,7 @@ impl Default for RedDBOptions {
             remote_bootstrap_key: None,
             replication: ReplicationConfig::standalone(),
             replica_loop_enabled: true,
+            background_work: true,
             auth: AuthConfig::default(),
             control_events: crate::runtime::control_events::ControlEventConfig::default(),
             query_audit: crate::runtime::query_audit::QueryAuditConfig::default(),
@@ -780,6 +789,11 @@ impl RedDBOptions {
 
     pub fn with_replica_loop_enabled(mut self, enabled: bool) -> Self {
         self.replica_loop_enabled = enabled;
+        self
+    }
+
+    pub fn with_background_work(mut self, enabled: bool) -> Self {
+        self.background_work = enabled;
         self
     }
 

@@ -9,8 +9,8 @@ use crate::catalog::CollectionModel;
 use crate::physical::{CollectionContract, DeclaredColumnContract};
 use crate::{RedDB, RedDBError, RedDBResult};
 use reddb_rql::ast::{
-    BinOp, Expr, FieldRef, Filter, JoinQuery, OnConflictAction, QueryExpr, SelectItem, TableQuery,
-    TableSource, UnaryOp,
+    BinOp, CreatePolicyQuery, Expr, FieldRef, Filter, JoinQuery, OnConflictAction, QueryExpr,
+    SelectItem, TableQuery, TableSource, UnaryOp,
 };
 use reddb_rql::sql_lowering::filter_to_expr;
 use reddb_types::value_compare::{is_unreadable, number_as_moment, number_as_type, text_as_type};
@@ -182,6 +182,17 @@ pub(super) fn refuse_read(db: &RedDB, query: &TableQuery) -> Option<RedDBError> 
         query.filter.as_ref(),
         true,
     )
+}
+
+/// The same for the condition of a row policy, also inside `NOT (...)`. A new
+/// policy follows the rules of a write.
+pub(super) fn refuse_policy(
+    db: &RedDB,
+    policy: &CreatePolicyQuery,
+    is_new: bool,
+) -> Option<RedDBError> {
+    let columns = ColumnTypes::new(db, &policy.table, &policy.table);
+    unreadable(&columns, None, Some(&*policy.using), !is_new)
 }
 
 /// The condition of a join, with its literals as values of the columns' types.

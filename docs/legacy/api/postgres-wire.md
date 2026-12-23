@@ -62,7 +62,9 @@ Supply the password through libpq's prompt or password file. An incorrect
 password returns SQLSTATE `28P01`. Each authenticated session has the RedDB
 user, role and tenant of that principal. A user that belongs to a tenant has to
 send `tenant` as a startup parameter next to `user`. `psql` and other clients
-built on `libpq` can't do that.
+built on `libpq` can't do that. If that user is deleted, disabled or changed,
+the connection ends with SQLSTATE `57P01`; see
+[Open connections](../security/tokens.md#open-connections).
 
 - **With no auth store configured**, the listener falls back to *trust* auth
   **for loopback binds only** (`127.0.0.1` / `::1` / `localhost`): any local
@@ -246,6 +248,9 @@ Supported read-only views:
 The translator handles simple equality filters on table/schema/column names and
 `COUNT(*)` probes. It is intentionally read-only and only runs for `SELECT` or
 `WITH` queries that reference the supported catalog relations.
+
+Every logged-in user can read these views, without a right on `red.*`. They
+list only the tables, columns and indexes that the user may read.
 
 ## Session state
 

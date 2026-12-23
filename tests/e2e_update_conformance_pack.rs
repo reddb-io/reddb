@@ -282,7 +282,10 @@ fn update_returning_obeys_rls_and_column_policy() {
             "UPDATE masked_accounts SET status = 'active' WHERE id = 1 RETURNING secret",
         )
     });
-    assert!(denied.contains("column:masked_accounts.secret"), "{denied}");
+    assert!(
+        denied.contains("column `secret` of `masked_accounts`"),
+        "{denied}"
+    );
     let unchanged = exec(&rt, "SELECT status FROM masked_accounts WHERE id = 1");
     assert_eq!(text_field(only_record(&unchanged), "status"), "old");
 }
@@ -343,11 +346,14 @@ fn insert_on_conflict_do_select_obeys_rls_and_column_policy() {
         .expect_err("proposed row violates RLS")
         .to_string()
         .contains("row-level security"));
-    for denied in [forbidden_column, forbidden_star] {
-        assert!(denied
+    for (denied, reason) in [
+        (forbidden_column, "column `secret` of `accounts`"),
+        (forbidden_star, "a column of `accounts`"),
+    ] {
+        let error = denied
             .expect_err("secret column cannot be selected")
-            .to_string()
-            .contains("accounts.secret"));
+            .to_string();
+        assert!(error.contains(reason), "{error}");
     }
     assert_eq!(
         int_field(only_record(&visible.expect("can read own account")), "id"),

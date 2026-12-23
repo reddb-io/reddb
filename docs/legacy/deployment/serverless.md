@@ -159,6 +159,10 @@ curl -X POST http://127.0.0.1:5000/tick \
 `/tick` is equivalent to `/serverless/reclaim` for serverless reclaim
 semantics.
 
+With `--require-auth`, these routes need a login: add
+`-H "Authorization: Bearer $TOKEN"`. Without it, anyone who can reach the server
+can call them.
+
 ### Dynamic read-only toggle
 
 Flip the writer gate without restarting:

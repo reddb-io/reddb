@@ -331,6 +331,11 @@ impl RedDBRuntime {
             let expr = parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?;
             (expr, Vec::new())
         };
+        // A plan shows the row count of a table and, after ANALYZE, how many
+        // rows hold a value. So it needs the privilege of the statement it
+        // describes. SQL `EXPLAIN`, HTTP and gRPC all come through here.
+        self.check_query_privilege(&expr)
+            .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
         let statement = query_expr_name(&expr);
         let mut planner = QueryPlanner::with_stats_provider(Arc::new(
             crate::storage::query::planner::stats_provider::CatalogStatsProvider::from_db(
@@ -659,6 +664,9 @@ impl RedDBRuntime {
         {
             return false;
         }
+        if self.check_whole_rows(collection).is_err() {
+            return false;
+        }
         // Search results serialize raw entities. Until the search response
         // applies column policies, do not return any part of a masked table
         // to a client (including fields used for scoring or expansion).
@@ -688,6 +696,7 @@ impl RedDBRuntime {
     }
 
     fn require_search_collection_visible(&self, collection: &str) -> RedDBResult<()> {
+        self.check_whole_rows(collection)?;
         if self.search_collection_visible(collection) {
             Ok(())
         } else {
@@ -719,12 +728,18 @@ impl RedDBRuntime {
         .limit(k);
         query.metric = Some(reddb_rql::ast::DistanceMetric::Cosine);
         query.threshold = Some(min_score);
-        super::query_exec::runtime_vector_matches(
+        let matches = super::query_exec::runtime_vector_matches(
             self,
             &query,
             vector,
             &mut crate::storage::query::unified::VectorQueryStats::default(),
-        )
+        )?;
+        if let Some(denied) = self.denied_columns(collection) {
+            for found in &matches {
+                denied.check_entity(&found.entity, None)?;
+            }
+        }
+        Ok(matches)
     }
 
     pub fn search_ivf(
@@ -741,6 +756,8 @@ impl RedDBRuntime {
             collection,
             crate::catalog::CollectionModel::Vector,
         )?;
+        let _row_policies =
+            self.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
         let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(collection)
@@ -839,6 +856,11 @@ impl RedDBRuntime {
                 entity: self.inner.db.snapshot().get(EntityId::new(result.id)),
             })
             .collect();
+        if let Some(denied) = self.denied_columns(collection) {
+            for entity in matches.iter().filter_map(|found| found.entity.as_ref()) {
+                denied.check_entity(entity, None)?;
+            }
+        }
         matches.sort_by(|left, right| {
             left.distance
                 .partial_cmp(&right.distance)
@@ -910,6 +932,7 @@ impl RedDBRuntime {
             ));
         }
 
+        let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections);
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
@@ -1051,6 +1074,7 @@ impl RedDBRuntime {
             ));
         }
 
+        let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections.clone());
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
@@ -1140,6 +1164,7 @@ impl RedDBRuntime {
         fuzzy: bool,
     ) -> RedDBResult<DslQueryResult> {
         let started = std::time::Instant::now();
+        let _row_policies = self.prepare_read_policies(collections.as_deref())?;
         let collection_scope = self.search_scope(collections);
         // A scope that the caller may not search at all (e.g. only system
         // collections for a non-admin) is empty, not "every collection":
@@ -1233,6 +1258,14 @@ impl RedDBRuntime {
         if !entity_visible_with_context(snap_ctx, entity) {
             return false;
         }
+        if let Some(denied) = self.denied_columns(collection) {
+            let manager = self.inner.db.snapshot().store().get_collection(collection);
+            let schema = manager.and_then(|manager| manager.column_schema());
+            let schema = schema.as_deref().map(Vec::as_slice);
+            if denied.check_entity(entity, schema).is_err() {
+                return false;
+            }
+        }
         self.search_entity_rls_allowed(collection, entity, rls_cache)
     }
 
@@ -1263,10 +1296,11 @@ impl RedDBRuntime {
         let kind = super::rls_injection::entity_policy_target_kind(self, collection, entity);
         let cache_key = format!("{}\0{}", collection, kind.as_ident());
         let filter = rls_cache.entry(cache_key).or_insert_with(|| {
-            if kind == PolicyTargetKind::Table {
-                return rls_policy_filter(self, collection, PolicyAction::Select);
-            }
-            rls_policy_filter_for_kind(self, collection, PolicyAction::Select, kind)
+            super::rls_injection::admitted(if kind == PolicyTargetKind::Table {
+                rls_policy_filter(self, collection, PolicyAction::Select)
+            } else {
+                rls_policy_filter_for_kind(self, collection, PolicyAction::Select, kind)
+            })
         });
         let Some(filter) = filter else {
             // RLS on but no policy matches this role/action → deny.
@@ -1365,6 +1399,7 @@ impl RedDBRuntime {
         let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
         let store = self.inner.db.snapshot().store();
+        let _row_policies = self.prepare_read_policies(input.collections.as_deref())?;
         let collection_scope = self.search_scope(input.collections);
         let allowed_collections: Option<BTreeSet<String>> =
             collection_scope.as_ref().map(|items| {
@@ -1466,6 +1501,9 @@ impl RedDBRuntime {
                     let Some(manager) = store.get_collection(collection_name) else {
                         continue;
                     };
+                    let denied = self.denied_columns(collection_name);
+                    let schema = denied.as_ref().and_then(|_| manager.column_schema());
+                    let schema = schema.as_deref().map(Vec::as_slice);
                     Self::visit_search_rows(&store, &manager, snap_ctx.as_ref(), |entity| {
                         if scored.contains_key(&entity.id.raw()) {
                             return true;
@@ -1480,6 +1518,13 @@ impl RedDBRuntime {
                             .filter(|t| entity_tokens.binary_search(t).is_ok())
                             .count();
                         if overlap == 0 {
+                            return true;
+                        }
+                        // The other steps ask `search_entity_allowed`.
+                        if denied
+                            .as_ref()
+                            .is_some_and(|denied| denied.check_entity(&entity, schema).is_err())
+                        {
                             return true;
                         }
                         let score =
@@ -1950,6 +1995,7 @@ impl RedDBRuntime {
         let cache_settings = self.ask_answer_cache_settings();
         let cache_mode = ask_cache_mode(&ask.cache)?;
         let source_dependencies = ask_source_dependencies(&ask_context);
+        let cache_caller = super::statement_frame::answer_cache_caller();
 
         let live_streaming = stream_emit.is_some();
         let mut attempt_provider = |provider_name: &str| -> RedDBResult<AskLlmAttempt> {
@@ -1995,11 +2041,7 @@ impl RedDBRuntime {
                         let key = crate::runtime::ai::answer_cache_key::derive_key(
                             crate::runtime::ai::answer_cache_key::Scope {
                                 tenant: scope.tenant.as_deref().unwrap_or(""),
-                                user: scope
-                                    .identity
-                                    .as_ref()
-                                    .map(|(user, _)| user.as_str())
-                                    .unwrap_or(""),
+                                user: &cache_caller,
                             },
                             crate::runtime::ai::answer_cache_key::Inputs {
                                 question,

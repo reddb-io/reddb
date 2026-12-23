@@ -935,6 +935,7 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<KvWatchRequest>,
     ) -> Result<Response<Self::KvWatchStream>, Status> {
+        let account = self.caller_account(&request);
         let req = request.into_inner();
         if req.collection.trim().is_empty() || req.key.trim().is_empty() {
             return Err(Status::invalid_argument("collection and key are required"));
@@ -956,20 +957,43 @@ impl RedDb for GrpcRuntime {
             req.from_lsn
         };
         let bundle = crate::runtime::execution_context::snapshot_bundle();
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        const BATCH: usize = 64;
+        let (tx, rx) = tokio::sync::mpsc::channel(BATCH);
         tokio::spawn(async move {
             loop {
-                let (events, scanned_through) =
+                // Wait for a slow client first. The changes are then sent
+                // right after the checks. Also ends when the client is gone.
+                let Ok(mut room) = tx.reserve_many(BATCH).await else {
+                    return;
+                };
+                // The right to read comes last: every change in the batch is
+                // older than this check. Row policies are part of the read.
+                let batch =
                     crate::runtime::execution_context::with_snapshot_bundle(&bundle, || {
-                        if prefix {
-                            runtime.kv_watch_batch_since_prefix(&collection, &key, cursor, 256)
+                        let batch = if prefix {
+                            runtime.kv_watch_batch_since_prefix(&collection, &key, cursor, BATCH)
                         } else {
-                            runtime.kv_watch_batch_since(&collection, &key, cursor, 256)
-                        }
+                            runtime.kv_watch_batch_since(&collection, &key, cursor, BATCH)
+                        }?;
+                        runtime
+                            .check_collection_privilege(
+                                reddb_rql::ast::PolicyAction::Select,
+                                &collection,
+                            )
+                            .map(|()| batch)
                     });
+                let (events, scanned_through) = match batch {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        if let Some(slot) = room.next() {
+                            slot.send(Err(to_status(error)));
+                        }
+                        return;
+                    }
+                };
+                let idle = scanned_through == cursor;
                 cursor = scanned_through;
-                let mut sent = false;
-                for event in events {
+                for (slot, event) in room.zip(events) {
                     let reply = KvWatchEvent {
                         key: event.key,
                         op: event.op.as_str().to_string(),
@@ -985,20 +1009,15 @@ impl RedDb for GrpcRuntime {
                         committed_at: event.committed_at,
                         dropped_event_count: event.dropped_event_count,
                     };
-                    if tx.send(Ok(reply)).await.is_err() {
-                        return;
-                    }
-                    sent = true;
+                    slot.send(Ok(reply));
                 }
-                if !sent {
+                if idle {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }
         });
 
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        )))
+        Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
     }
 
     async fn ready(&self, _request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
@@ -2405,14 +2424,16 @@ impl RedDb for GrpcRuntime {
         // WAIT and storage I/O must not park the async worker that drives
         // producer requests. Install request identity inside the blocking task.
         let result = grpc_spawn_blocking(&self.runtime, move || {
-            execute_grpc_query_request(
+            let result = execute_grpc_query_request(
                 &runtime,
                 &prepared_registry,
                 identity,
                 request.query,
                 request.params,
                 commit_policy,
-            )
+            )?;
+            refuse_open_transaction(&runtime)?;
+            Ok::<_, Status>(result)
         })
         .await??;
         Ok(Response::new(owned_query_reply(
@@ -2507,6 +2528,7 @@ impl RedDb for GrpcRuntime {
                 )?;
                 results.push(owned_query_reply(result, &no_filter, &no_filter));
             }
+            refuse_open_transaction(&runtime)?;
             Ok::<_, Status>(results)
         })
         .await??;
@@ -2553,10 +2575,13 @@ impl RedDb for GrpcRuntime {
         let result = grpc_spawn_blocking(&self.runtime, move || {
             let auth_enabled = runtime.auth_store().is_some_and(|store| store.is_enabled());
             let _identity = GrpcIdentityGuard::install(identity, auth_enabled);
-            QueryRequestExecutor::new(&runtime, &prepared_registry).execute(request)
+            let result = QueryRequestExecutor::new(&runtime, &prepared_registry)
+                .execute(request)
+                .map_err(grpc_query_request_error)?;
+            refuse_open_transaction(&runtime)?;
+            Ok::<_, Status>(result)
         })
-        .await?
-        .map_err(grpc_query_request_error)?;
+        .await??;
         let no_filter: Option<Vec<String>> = None;
         Ok(Response::new(owned_query_reply(
             result, &no_filter, &no_filter,
@@ -3749,16 +3774,17 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<GrpcWalStreamRequest>,
     ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
+        let account = self.caller_account(&request);
         let (rx, _, _) = start_wal_stream_sender(self, request.into_inner()).await?;
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        )))
+        Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
     }
 
     async fn stream_wal_bidi(
         &self,
         request: Request<tonic::Streaming<crate::grpc::proto::WalStreamBidiRequest>>,
     ) -> Result<Response<Self::StreamWalBidiStream>, Status> {
+        let account = self.caller_account(&request);
+        let mut acking_account = account.clone();
         let (authenticated_replica_id, inline_ack_allowed) = if self.auth_store.is_enabled() {
             let principal = authorized_principal(&request)?;
             let can_ack =
@@ -3796,7 +3822,11 @@ impl RedDb for GrpcRuntime {
                 return;
             };
             while let Ok(Some(frame)) = inbound.message().await {
-                if primary.is_demoted() {
+                if primary.is_demoted()
+                    || acking_account
+                        .as_mut()
+                        .is_some_and(|account| account.ended())
+                {
                     break;
                 }
                 let Some(ack) = frame.ack else {
@@ -3848,9 +3878,7 @@ impl RedDb for GrpcRuntime {
                 }
             }
         });
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        )))
+        Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
     }
 
     async fn pull_wal_records(
@@ -4561,6 +4589,8 @@ impl RedDb for GrpcRuntime {
         self.auth_store
             .delete_user_in_tenant(actor.tenant.as_deref(), &username)
             .map_err(|e| Status::not_found(e.to_string()))?;
+        // See `handle_auth_delete_user`.
+        self.runtime.invalidate_result_cache();
 
         let mut map = Map::new();
         map.insert("deleted".into(), JsonValue::Bool(true));
@@ -4913,23 +4943,32 @@ mod tests {
     use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
     use tokio_stream::StreamExt;
 
-    fn grpc_primary_with_wal(records: &[(u64, Vec<u8>)]) -> GrpcRuntime {
+    /// A primary that has sent `payloads`, and the position before them: when
+    /// a primary opens, it sends the rules of its vault.
+    fn grpc_primary_with_wal(payloads: &[Vec<u8>]) -> (GrpcRuntime, u64) {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary runtime");
         let primary = runtime.primary_replication().expect("primary replication");
-        for (lsn, data) in records {
-            primary.append_logical_record(*lsn, data.clone());
+        let service = RedDBGrpcServer::new(runtime).grpc_runtime();
+        let opened = primary.current_logical_lsn();
+        for (lsn, data) in numbered(opened, payloads) {
+            primary.append_logical_record(lsn, data);
         }
-        RedDBGrpcServer::new(runtime).grpc_runtime()
+        (service, opened)
     }
 
-    fn wal_stream_request(max_chunk_bytes: u32) -> GrpcWalStreamRequest {
+    /// `payloads` with the positions that follow `since_lsn`.
+    fn numbered(since_lsn: u64, payloads: &[Vec<u8>]) -> Vec<(u64, Vec<u8>)> {
+        (since_lsn + 1..).zip(payloads.iter().cloned()).collect()
+    }
+
+    fn wal_stream_request(since_lsn: u64, max_chunk_bytes: u32) -> GrpcWalStreamRequest {
         GrpcWalStreamRequest {
             version: WAL_STREAM_VERSION,
-            since_lsn: 0,
+            since_lsn,
             max_count: 10,
             replica_id: Some("binary-stream-test".to_string()),
             term: crate::replication::DEFAULT_REPLICATION_TERM,
@@ -4993,16 +5032,18 @@ mod tests {
                 }
             }
             assert_eq!(auth_store.needs_bootstrap(), !admitted, "{peer:?}");
+            let policies = auth_store.effective_policies(&crate::auth::UserId::platform("admin"));
+            assert_eq!(policies.len(), usize::from(admitted), "{peer:?}");
         }
     }
 
     #[tokio::test]
     async fn wal_pull_progresses_while_query_holds_the_only_bulk_slot() {
-        let service = grpc_primary_with_wal(&[]);
+        let (service, opened) = grpc_primary_with_wal(&[]);
         let queries = service.runtime.configure_execution_admission(2, 0, 100);
         let _writer = queries.acquire().await.expect("writer admission");
         let primary = service.runtime.primary_replication().expect("primary");
-        let mut request = wal_stream_request(1024);
+        let mut request = wal_stream_request(opened, 1024);
         request.await_data = true;
         request.await_timeout_ms = 5_000;
         let open = RedDb::stream_wal_records(&service, Request::new(request));
@@ -5013,7 +5054,7 @@ mod tests {
             _ = std::future::ready(()) => {}
         }
         assert_eq!(primary.wal_read_admission.active(), 0);
-        primary.append_logical_record(1, vec![0x42]);
+        primary.append_logical_record(opened + 1, vec![0x42]);
         let response = tokio::time::timeout(std::time::Duration::from_secs(2), open)
             .await
             .expect("a waiting writer must not stall replication")
@@ -5025,20 +5066,18 @@ mod tests {
             .expect("published chunk")
             .expect("read WAL");
         assert_eq!(first.records.len(), 1);
-        assert_eq!(first.records[0].lsn, 1);
+        assert_eq!(first.records[0].lsn, opened + 1);
         assert_eq!(first.records[0].data.as_ref(), &[0x42]);
     }
 
     #[tokio::test]
     async fn binary_wal_stream_is_byte_bounded_and_preserves_payloads() {
-        let expected = vec![
-            (1, vec![0x11; 600]),
-            (2, vec![0x22; 600]),
-            (3, vec![0x33; 600]),
-        ];
-        let service = grpc_primary_with_wal(&expected);
+        let payloads = [vec![0x11; 600], vec![0x22; 600], vec![0x33; 600]];
+        let (service, opened) = grpc_primary_with_wal(&payloads);
+        let expected = numbered(opened, &payloads);
 
-        let response = RedDb::stream_wal_records(&service, Request::new(wal_stream_request(1024)))
+        let request = Request::new(wal_stream_request(opened, 1024));
+        let response = RedDb::stream_wal_records(&service, request)
             .await
             .expect("binary WAL stream");
         let mut stream = response.into_inner();
@@ -5067,18 +5106,15 @@ mod tests {
 
     #[tokio::test]
     async fn binary_wal_stream_sends_a_record_larger_than_the_chunk_budget_alone() {
-        let expected = vec![
-            (1, vec![0x11; 64]),
-            (2, vec![0x55; 2048]),
-            (3, vec![0x33; 64]),
-        ];
-        let service = grpc_primary_with_wal(&expected);
+        let payloads = [vec![0x11; 64], vec![0x55; 2048], vec![0x33; 64]];
+        let (service, opened) = grpc_primary_with_wal(&payloads);
+        let expected = numbered(opened, &payloads);
 
-        let mut stream =
-            RedDb::stream_wal_records(&service, Request::new(wal_stream_request(1024)))
-                .await
-                .expect("open stream")
-                .into_inner();
+        let request = Request::new(wal_stream_request(opened, 1024));
+        let mut stream = RedDb::stream_wal_records(&service, request)
+            .await
+            .expect("open stream")
+            .into_inner();
         let mut chunks = Vec::new();
         while let Some(chunk) = stream.next().await {
             let records = chunk.expect("chunk").records;
@@ -5097,24 +5133,24 @@ mod tests {
     #[tokio::test]
     async fn binary_wal_stream_rejects_a_record_larger_than_a_grpc_message() {
         let oversized = crate::transport::grpc_wal_stream_budget() + 1;
-        let service = grpc_primary_with_wal(&[(1, vec![0x55; oversized])]);
+        let (service, opened) = grpc_primary_with_wal(&[vec![0x55; oversized]]);
 
-        let error =
-            match RedDb::stream_wal_records(&service, Request::new(wal_stream_request(1024))).await
-            {
-                Ok(_) => panic!("a record above the gRPC limit cannot be sent"),
-                Err(error) => error,
-            };
+        let request = Request::new(wal_stream_request(opened, 1024));
+        let error = match RedDb::stream_wal_records(&service, request).await {
+            Ok(_) => panic!("a record above the gRPC limit cannot be sent"),
+            Err(error) => error,
+        };
 
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-        assert!(error.message().contains("logical record at LSN 1"));
+        let record = format!("logical record at LSN {} ", opened + 1);
+        assert!(error.message().contains(&record), "{}", error.message());
         assert!(error.message().contains("REDDB_GRPC_MAX_MESSAGE_BYTES"));
     }
 
     #[tokio::test]
     async fn binary_wal_stream_rejects_an_unknown_protocol_version() {
-        let service = grpc_primary_with_wal(&[]);
-        let mut request = wal_stream_request(1024);
+        let (service, opened) = grpc_primary_with_wal(&[]);
+        let mut request = wal_stream_request(opened, 1024);
         request.version = WAL_STREAM_VERSION + 1;
 
         let error = match RedDb::stream_wal_records(&service, Request::new(request)).await {
@@ -5142,7 +5178,8 @@ mod tests {
         primary.enforce_retention_limits(0);
         let service = RedDBGrpcServer::new(runtime).grpc_runtime();
 
-        let response = RedDb::stream_wal_records(&service, Request::new(wal_stream_request(1024)))
+        let request = Request::new(wal_stream_request(0, 1024));
+        let response = RedDb::stream_wal_records(&service, request)
             .await
             .expect("rebootstrap stream");
         let chunks: Vec<_> = response
@@ -5303,29 +5340,34 @@ mod tests {
             oauth_validator: None,
         };
 
+        // A primary sends the rules of its vault when it opens.
+        let opened = primary.current_logical_lsn();
+
         // Seed 1 record while 0 streams are active (no-stream path).
-        let mut initial = [(1u64, vec![0xa1u8; 64])];
+        let mut initial = [(opened + 1, vec![0xa1u8; 64])];
         primary
             .try_append_logical_records_outbox_backed(&mut initial)
-            .expect("seed lsn 1");
-        primary.sync_durable_projections().expect("sync lsn 1");
+            .expect("seed the first record");
+        primary
+            .sync_durable_projections()
+            .expect("sync the first record");
 
         // Stale-term handshake (term 1 < primary term 7) must be fenced cleanly.
-        let stale_err =
-            match RedDb::stream_wal_records(&service, Request::new(wal_stream_request(0))).await {
-                Ok(_) => panic!("stale term must be fenced"),
-                Err(err) => err,
-            };
+        let stale = Request::new(wal_stream_request(opened, 0));
+        let stale_err = match RedDb::stream_wal_records(&service, stale).await {
+            Ok(_) => panic!("stale term must be fenced"),
+            Err(err) => err,
+        };
         assert_eq!(stale_err.code(), tonic::Code::FailedPrecondition);
 
-        // Open 2 concurrent streaming replicas starting at since_lsn = 0 in term 7.
-        let mut req_a = wal_stream_request(0);
+        // Open 2 concurrent streaming replicas before that record in term 7.
+        let mut req_a = wal_stream_request(opened, 0);
         req_a.term = 7;
         req_a.max_count = 16;
         req_a.replica_id = Some("r1".into());
         req_a.await_data = true;
         req_a.await_timeout_ms = 2_000;
-        let mut req_b = wal_stream_request(0);
+        let mut req_b = wal_stream_request(opened, 0);
         req_b.term = 7;
         req_b.max_count = 16;
         req_b.replica_id = Some("r2".into());
@@ -5347,7 +5389,7 @@ mod tests {
         first_a.partial_resync_count = first_b.partial_resync_count;
         assert_eq!(first_a.encode_to_vec(), first_b.encode_to_vec());
         assert_eq!(first_a.records.len(), 1);
-        assert_eq!(first_a.records[0].lsn, 1);
+        assert_eq!(first_a.records[0].lsn, opened + 1);
 
         // Publish live records while 2 streams are active -> single Vec -> Bytes
         // handoff shared across both replicas with identical pointer & wire bytes.
@@ -5355,7 +5397,7 @@ mod tests {
         let p2_ptr = p2.as_ptr();
         let p3 = vec![0xc3u8; 192];
         let p3_ptr = p3.as_ptr();
-        let mut live = [(2u64, p2), (3u64, p3)];
+        let mut live = [(opened + 2, p2), (opened + 3, p3)];
         primary
             .try_append_logical_records_outbox_backed(&mut live)
             .expect("append live batch");
@@ -5372,8 +5414,8 @@ mod tests {
         // Evict RAM ring and confirm a late-joining replica catches up cleanly
         // from the durable spool via `owned_vec_to_bounded_bytes`.
         primary.sync_durable_projections().expect("sync spool");
-        primary.wal_buffer.prune_through(3);
-        let spooled = read_wal_records_bounded(&primary, 0, 16, usize::MAX)
+        primary.wal_buffer.prune_through(opened + 3);
+        let spooled = read_wal_records_bounded(&primary, opened, 16, usize::MAX)
             .expect("spool catch-up after RAM eviction");
         assert_eq!(spooled.len(), 3);
         assert_eq!(spooled[1].1.as_ref(), &[0xb2u8; 192]);
@@ -5419,12 +5461,12 @@ mod tests {
 
     #[tokio::test]
     async fn persistent_binary_wal_stream_delivers_multiple_batches_without_reopening() {
-        let service = grpc_primary_with_wal(&[(1, vec![0x11; 32])]);
+        let (service, opened) = grpc_primary_with_wal(&[vec![0x11; 32]]);
         let primary = service
             .runtime
             .primary_replication()
             .expect("primary replication");
-        let mut request = wal_stream_request(4096);
+        let mut request = wal_stream_request(opened, 4096);
         request.await_data = true;
         request.await_timeout_ms = 5_000;
 
@@ -5439,26 +5481,26 @@ mod tests {
             .expect("first chunk present")
             .expect("first chunk ok");
         assert_eq!(first.records.len(), 1);
-        assert_eq!(first.records[0].lsn, 1);
+        assert_eq!(first.records[0].lsn, opened + 1);
 
         // Append two more batches while the same gRPC stream stays open.
-        primary.append_logical_record(2, vec![0x22; 32]);
+        primary.append_logical_record(opened + 2, vec![0x22; 32]);
         let second = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
             .expect("second chunk timely")
             .expect("second chunk present")
             .expect("second chunk ok");
         assert_eq!(second.records.len(), 1);
-        assert_eq!(second.records[0].lsn, 2);
+        assert_eq!(second.records[0].lsn, opened + 2);
 
-        primary.append_logical_record(3, vec![0x33; 32]);
+        primary.append_logical_record(opened + 3, vec![0x33; 32]);
         let third = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
             .expect("third chunk timely")
             .expect("third chunk present")
             .expect("third chunk ok");
         assert_eq!(third.records.len(), 1);
-        assert_eq!(third.records[0].lsn, 3);
+        assert_eq!(third.records[0].lsn, opened + 3);
 
         // Only the initial open counted as a partial resync, not every live batch.
         assert_eq!(primary.partial_resync_count(), 1);
@@ -5855,6 +5897,70 @@ mod tests {
             assert_eq!(code, tonic::Code::Ok);
         }
         assert!(runtime.db().store().get_collection("b146_g").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_plan_needs_the_rights_of_its_statement() {
+        use crate::auth::store::PrincipalRef;
+        use crate::auth::UserId;
+
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE TABLE pay (n INT, email TEXT)",
+            "INSERT INTO pay (n, email) VALUES (1, 'a@example.com')",
+            "CREATE TABLE side (n INT)",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let all = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
+        let side = r#"{"effect":"allow","actions":["*"],"resources":["table:side"]}"#;
+        let no_email = r#"{"effect":"deny","actions":["select"],"resources":["column:pay.email"]}"#;
+        for (user, statements) in [
+            ("free", all.to_string()),
+            ("outsider", side.to_string()),
+            ("partial", format!("{all},{no_email}")),
+        ] {
+            auth_store
+                .create_user(user, "p", Role::Write)
+                .expect("user");
+            let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
+            auth_store
+                .put_policy(crate::auth::policies::Policy::from_json_str(&policy).expect("policy"))
+                .expect("install policy");
+            auth_store
+                .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
+                .expect("attach policy");
+        }
+        auth_store
+            .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth_store));
+        let grpc = GrpcRuntime {
+            runtime,
+            auth_store,
+            prepared_registry: Arc::new(PreparedRegistry::new()),
+            oauth_validator: None,
+        };
+
+        for (user, sql, allowed) in [
+            ("free", "SELECT n FROM pay WHERE email = 'a'", true),
+            ("outsider", "SELECT n FROM pay", false),
+            ("outsider", "SELECT n FROM side", true),
+            ("partial", "SELECT n FROM pay WHERE email = 'a'", false),
+            ("partial", "SELECT n FROM pay WHERE n = 1", true),
+        ] {
+            let request = Request::new(QueryRequest {
+                query: sql.to_string(),
+                ..Default::default()
+            });
+            let plan = grpc.explain_query(request);
+            let code = run_as(UserId::platform(user), Role::Write, plan).await;
+            assert_eq!(code == tonic::Code::Ok, allowed, "{user}: {sql}: {code:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

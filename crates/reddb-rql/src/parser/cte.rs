@@ -71,6 +71,8 @@ impl<'a> Parser<'a> {
         // Parse CTEs (comma-separated)
         loop {
             let cte = self.parse_cte_definition(is_recursive)?;
+            // Filling in the parts counts each one where it is named.
+            self.chained_joins = 0;
             with_clause = with_clause.add(cte);
 
             // Check for more CTEs

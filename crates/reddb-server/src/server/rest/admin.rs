@@ -200,8 +200,7 @@ impl RedDBServer {
             if config(rt, CATALOG_KEY)? != before {
                 continue;
             }
-            store
-                .try_set_config_tree(CATALOG_KEY, &JsonValue::String(encoded))
+            rt.change_setting(CATALOG_KEY, &JsonValue::String(encoded))
                 .map_err(|_| config_error())?;
             drop(guard);
             rt.invalidate_result_cache();

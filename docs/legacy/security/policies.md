@@ -190,7 +190,7 @@ Field rules:
 | `user:create` | User | Create an auth user. |
 | `user:update` | User | Update non-credential user metadata. |
 | `user:disable` | User | Disable an auth user. |
-| `user:delete` | User | Delete an auth user and revoke sessions/API keys. |
+| `user:delete` | User | Delete an auth user with its grants, attached policies and groups, and revoke sessions/API keys. |
 | `user:password:change` | User | Change another auth user's password. |
 | `user:role:update` | User | Change an auth user's role. |
 | `user:*` | Wildcard | Every user lifecycle verb. |

@@ -24,6 +24,8 @@ use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -85,6 +87,10 @@ pub(crate) struct OpenEngine {
     pub(crate) runtime: Arc<RedDBRuntime>,
     pub(crate) prepared: Arc<PreparedRegistry>,
     rpc_prepared: RwLock<HashMap<u64, RpcPreparedMeta>>,
+    /// Most stack that one of `rpc_prepared` may need. An execution only sends
+    /// the number of its statement.
+    #[cfg(not(target_family = "wasm"))]
+    rpc_prepared_stack_bytes: AtomicUsize,
     primary_session: Mutex<EmbeddedRpcSession>,
     session_pool: Mutex<Vec<EmbeddedRpcSession>>,
     sql_tx_conn_id: u64,
@@ -151,6 +157,8 @@ impl OpenEngine {
             runtime,
             prepared: Arc::new(PreparedRegistry::new()),
             rpc_prepared: RwLock::new(HashMap::new()),
+            #[cfg(not(target_family = "wasm"))]
+            rpc_prepared_stack_bytes: AtomicUsize::new(0),
             primary_session: Mutex::new(primary_session),
             session_pool: Mutex::new(Vec::new()),
             sql_tx_conn_id,
@@ -189,6 +197,15 @@ impl OpenEngine {
         if self.is_persistent && !self.needs_checkpoint.load(Ordering::Relaxed) {
             self.needs_checkpoint.store(true, Ordering::Release);
         }
+    }
+
+    /// Whether the caller's thread has enough stack left to run `text`. A view
+    /// can hide any number of joins behind its name.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn fits_callers_stack(&self, text: &str) -> bool {
+        stack::has_sufficient_stack(stack::MAX_STATEMENT_STACK_BYTES)
+            || (!self.runtime.has_views()
+                && stack::has_sufficient_stack(stack::statement_stack_bytes(text)))
     }
 
     /// Execute a closure serialized on this handle's unified primary-session /
@@ -378,12 +395,14 @@ fn write_string_output(
 fn dispatch_rpc_call(handle: &ReddbHandle, request: &str) -> Result<String, (ReddbStatus, String)> {
     let engine = handle.get_engine()?;
     #[cfg(not(target_family = "wasm"))]
-    if !stack::has_sufficient_stack(stack::MIN_QUERY_INLINE_STACK_BYTES) {
+    if !(engine.fits_callers_stack(request)
+        && stack::has_sufficient_stack(engine.rpc_prepared_stack_bytes.load(Ordering::Relaxed)))
+    {
         let engine_cloned = Arc::clone(&engine);
         let request_owned = request.to_string();
         let (response, closed) = engine
             .stack_pool
-            .run(stack::MIN_QUERY_INLINE_STACK_BYTES, move || {
+            .run(stack::MAX_STATEMENT_STACK_BYTES, move || {
                 dispatch_rpc_on_engine(&engine_cloned, &request_owned)
             })
             .map_err(|err| (ReddbStatus::InternalError, err))??;
@@ -564,6 +583,10 @@ fn handle_rpc_prepare(engine: &OpenEngine, id: &JsonValue, params: Option<&JsonV
         .prepared
         .ddl_epoch(prepared.id)
         .unwrap_or_else(|| engine.runtime.ddl_epoch());
+    #[cfg(not(target_family = "wasm"))]
+    engine
+        .rpc_prepared_stack_bytes
+        .fetch_max(stack::statement_stack_bytes(sql), Ordering::Relaxed);
     if let Ok(mut table) = engine.rpc_prepared.write() {
         table.insert(
             raw_id,
@@ -951,12 +974,12 @@ pub unsafe extern "C" fn reddb_exec(
         };
 
         #[cfg(not(target_family = "wasm"))]
-        let affected = if !stack::has_sufficient_stack(stack::MIN_QUERY_INLINE_STACK_BYTES) {
+        let affected = if !engine.fits_callers_stack(sql) {
             let engine_cloned = Arc::clone(&engine);
             let sql_owned = sql.to_string();
             engine
                 .stack_pool
-                .run(stack::MIN_QUERY_INLINE_STACK_BYTES, move || {
+                .run(stack::MAX_STATEMENT_STACK_BYTES, move || {
                     exec_core(&engine_cloned, &sql_owned)
                 })
                 .map_err(|err| (ReddbStatus::InternalError, err))??
@@ -1146,6 +1169,40 @@ mod tests {
             })
             .expect("spawn small-stack caller");
         caller.join().expect("small-stack caller completes");
+    }
+
+    #[test]
+    fn a_statement_that_needs_more_stack_leaves_the_callers_thread() {
+        let engine = stack::run_with_lifecycle_stack(|| OpenEngine::open(None))
+            .expect("lifecycle thread")
+            .expect("engine");
+        let engine = Arc::new(engine);
+        let fits = |text: String| {
+            let engine = Arc::clone(&engine);
+            thread::Builder::new()
+                .stack_size(4 * 1024 * 1024)
+                .spawn(move || engine.fits_callers_stack(&text))
+                .expect("caller")
+                .join()
+                .expect("caller")
+        };
+        assert!(fits("SELECT id FROM t JOIN u ON t.id = u.id".into()));
+        assert!(!fits(format!(
+            "SELECT 1 FROM t{}",
+            " Cross Join t".repeat(256)
+        )));
+
+        let runtime = Arc::clone(&engine.runtime);
+        stack::run_with_lifecycle_stack(move || {
+            for sql in [
+                "CREATE TABLE t (id INTEGER)",
+                "CREATE VIEW v AS SELECT id FROM t",
+            ] {
+                runtime.execute_query(sql).expect(sql);
+            }
+        })
+        .expect("lifecycle thread");
+        assert!(!fits("SELECT id FROM v".into()));
     }
 
     #[test]

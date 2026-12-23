@@ -42,7 +42,8 @@ use super::auth::{build_auth_ok, pick_auth_method, validate_auth_response, AuthO
 use super::validate_minor_version;
 use reddb_wire::redwire::handshake::{
     build_auth_fail_payload, build_auth_ok_frame_from_payload, build_hello_ack_frame,
-    expect_auth_response_payload, parse_auth_response_oauth_jwt, Hello,
+    expect_auth_response_payload, parse_auth_response_bearer_token, parse_auth_response_oauth_jwt,
+    Hello,
 };
 use reddb_wire::redwire::{
     build_dispatch_reply_frame, build_error_frame_lossy, build_reply_frame,
@@ -57,12 +58,30 @@ enum QueryResponse {
 
 struct AuthedSession {
     username: String,
+    /// `false` only for the `anonymous` login method. The name cannot tell,
+    /// because a user can be called `anonymous` too.
+    authenticated: bool,
     role: Role,
     tenant: Option<String>,
     session_id: String,
     browser_login: Option<Arc<VerifiedBrowserCredential>>,
     read_only: bool,
-    _lease: Option<crate::auth::store::ConnectionLease>,
+    lease: Option<crate::auth::store::ConnectionLease>,
+}
+
+impl AuthedSession {
+    /// Who a wait on a queue runs as, with what is needed to see when that ends.
+    fn queue_caller(&self) -> crate::runtime::QueueCaller {
+        let logged_in = self.authenticated;
+        crate::runtime::QueueCaller {
+            auth_identity: logged_in.then(|| (self.username.clone(), self.role)),
+            auth_principal: logged_in
+                .then(|| crate::auth::UserId::from_parts(self.tenant.as_deref(), &self.username)),
+            tenant: self.tenant.clone(),
+            account: self.lease.as_ref().map(|lease| lease.account()),
+            browser_login: self.browser_login.clone(),
+        }
+    }
 }
 
 /// Fail-closed pre-dispatch gate for binary RedWire write opcodes on a
@@ -104,6 +123,9 @@ fn acquire_local_connection_lease(
     tenant: Option<&str>,
     username: &str,
 ) -> Result<Option<crate::auth::store::ConnectionLease>, String> {
+    if username.is_empty() {
+        return Err("authentication refused".to_string());
+    }
     let Some(store) = auth_store else {
         return Ok(None);
     };
@@ -154,7 +176,7 @@ fn redwire_operation_context(
     OperationContextFactory::build(OperationContextInput {
         request_id: Some(format!("redwire-{}-{correlation_id}", session.session_id)),
         connection_id: Some(connection_id),
-        principal: Some(session.username.clone()),
+        principal: session.authenticated.then(|| session.username.clone()),
         tenant: session.tenant.clone(),
         ..OperationContextInput::default()
     })
@@ -337,13 +359,13 @@ impl RedWireExecutionContextGuard {
         // NO installed identity — enforcement off. Installing the handshake's
         // `Read` role here would reject every anonymous write (issue #2149
         // review). The tenant install above still applies for RLS.
-        if ctx.audit_principal == "anonymous" {
-            crate::runtime::execution_context::clear_current_auth_identity();
-        } else {
+        if ctx.authenticated {
             crate::runtime::execution_context::set_current_auth_principal(
                 crate::auth::UserId::from_parts(ctx.tenant.as_deref(), &ctx.audit_principal),
                 role,
             );
+        } else {
+            crate::runtime::execution_context::clear_current_auth_identity();
         }
         Self {
             previous_connection_id,
@@ -1116,6 +1138,16 @@ async fn send_execution_error(
     .await
 }
 
+const ACCOUNT_ENDED: &str = "connection closed: the user was removed or changed";
+
+/// Completes when the connection's user is removed, disabled or changed.
+async fn account_ended(account: &mut Option<crate::auth::store::AccountWatch>) {
+    match account {
+        Some(account) => account.until_ended().await,
+        None => std::future::pending().await,
+    }
+}
+
 pub async fn handle_session<S>(
     mut stream: S,
     runtime: Arc<RedDBRuntime>,
@@ -1160,6 +1192,7 @@ where
     let authorized_mask =
         RedWireAuthorizedMask::precompute(&base_op_ctx, &RedWireAuthenticatedSessionPolicy);
     let session_cancellation = crate::runtime::query_budget::RequestCancellation::new();
+    let mut account = session.lease.as_ref().map(|lease| lease.account());
 
     // Single-task direct socket fast path (zero extra reader/writer Tokio tasks,
     // zero mpsc channel hops, zero per-frame OperationContext/catalog overhead)
@@ -1174,7 +1207,21 @@ where
         let mut direct_stream = tokio::io::BufReader::with_capacity(8192, stream);
         let mut direct_send_buf = crate::wire::adaptive_buf::AdaptiveWireSendBuf::new();
         loop {
-            let frame = match read_frame_async(&mut direct_stream).await {
+            // An open transaction holds locks, so it must not outlive its user.
+            let read = tokio::select! {
+                biased;
+                read = read_frame_async(&mut direct_stream) => read,
+                () = account_ended(&mut account) => {
+                    return write_frame_direct(
+                        direct_stream.get_mut(),
+                        &mut direct_send_buf,
+                        runtime.as_ref(),
+                        build_error_frame_lossy(0, ACCOUNT_ENDED),
+                    )
+                    .await;
+                }
+            };
+            let frame = match read {
                 Ok(frame) => frame,
                 Err(reddb_wire::redwire::RedWireIoError::Io(err))
                     if err.kind() == io::ErrorKind::UnexpectedEof =>
@@ -1183,6 +1230,15 @@ where
                 }
                 Err(err) => return Err(redwire_io_err(err)),
             };
+            if account.as_mut().is_some_and(|account| account.ended()) {
+                return write_frame_direct(
+                    direct_stream.get_mut(),
+                    &mut direct_send_buf,
+                    runtime.as_ref(),
+                    build_error_frame_lossy(frame.correlation_id, ACCOUNT_ENDED),
+                )
+                .await;
+            }
             if !authorized_mask.allows(frame.kind) {
                 let err_ctx =
                     redwire_operation_context(&session, connection.id(), frame.correlation_id);
@@ -1563,6 +1619,9 @@ where
                     Some(frame) => frame,
                     None => return Err(io::Error::other("redwire: inbound frame reader unavailable")),
                 },
+                () = account_ended(&mut account) => {
+                    return queue_send(&out_tx, build_error_frame_lossy(0, ACCOUNT_ENDED)).await;
+                }
             };
             match incoming {
                 Ok(frame) => frame,
@@ -1574,6 +1633,10 @@ where
                 Err(err) => return Err(redwire_io_err(err)),
             }
         };
+        if account.as_mut().is_some_and(|account| account.ended()) {
+            let refused = build_error_frame_lossy(frame.correlation_id, ACCOUNT_ENDED);
+            return queue_send(&out_tx, refused).await;
+        }
 
         if !authorized_mask.allows(frame.kind) {
             let err_ctx =
@@ -1895,7 +1958,7 @@ where
                     .await?;
                     continue;
                 }
-                let auth = if session.username == "anonymous" {
+                let auth = if !session.authenticated {
                     crate::auth::middleware::AuthResult::Anonymous
                 } else {
                     crate::auth::middleware::AuthResult::password_principal(
@@ -2417,12 +2480,7 @@ where
                 let out = out_tx.clone();
                 let queue_name = req.queue.clone();
                 let wait_ms = req.wait_ms;
-                let auth_identity = Some((session.username.clone(), session.role));
-                let auth_principal = Some(crate::auth::UserId::from_parts(
-                    session.tenant.as_deref(),
-                    &session.username,
-                ));
-                let tenant = session.tenant.clone();
+                let caller = session.queue_caller();
                 // Owned by the connection-scoped `JoinSet` so a client
                 // disconnect (frame loop return) aborts a still-parked
                 // wait and releases its registry slot promptly (#920).
@@ -2435,9 +2493,7 @@ where
                             &req.consumer,
                             req.count,
                             req.wait_ms,
-                            auth_identity,
-                            auth_principal,
-                            tenant,
+                            caller,
                         )
                         .await
                     {
@@ -2501,20 +2557,13 @@ where
                 let runtime_ref = Arc::clone(&runtime);
                 let out = out_tx.clone();
                 let subs = Arc::clone(&queue_subs);
-                let auth_identity = Some((session.username.clone(), session.role));
-                let auth_principal = Some(crate::auth::UserId::from_parts(
-                    session.tenant.as_deref(),
-                    &session.username,
-                ));
-                let tenant = session.tenant.clone();
+                let caller = session.queue_caller();
                 queue_wait_tasks.spawn(super::queue_stream::run_queue_subscribe_task(
                     runtime_ref,
                     out,
                     subs,
                     frame,
-                    auth_identity,
-                    auth_principal,
-                    tenant,
+                    caller,
                 ));
             }
             // Input-stream chunk (issue #764 / S5). A `StreamChunk`
@@ -2934,12 +2983,13 @@ where
                 stream.write_all(&ok).await?;
                 return Ok(Some(AuthedSession {
                     username: identity.username.clone(),
+                    authenticated: true,
                     role: identity.role,
                     tenant: identity.tenant.clone(),
                     browser_login: Some(Arc::new(login)),
                     session_id,
                     read_only: hello_msg.read_only,
-                    _lease: lease,
+                    lease,
                 }));
             }
         }
@@ -2981,12 +3031,13 @@ where
                 stream.write_all(&ok).await?;
                 return Ok(Some(AuthedSession {
                     username,
+                    authenticated: true,
                     role,
                     tenant,
                     browser_login: None,
                     session_id,
                     read_only: hello_msg.read_only,
-                    _lease: lease,
+                    lease,
                 }));
             }
             Err(reason) => {
@@ -3008,7 +3059,7 @@ where
             tenant,
             session_id,
         } => {
-            let lease =
+            let mut lease =
                 match acquire_local_connection_lease(auth_store, tenant.as_deref(), &username) {
                     Ok(lease) => lease,
                     Err(reason) => {
@@ -3016,6 +3067,10 @@ where
                         return Ok(None);
                     }
                 };
+            if let Some(lease) = lease.as_mut().filter(|_| chosen == "bearer") {
+                let token = parse_auth_response_bearer_token(auth_payload).unwrap_or_default();
+                lease.bind_bearer(&token);
+            }
             let ok_frame = build_auth_ok_frame_from_payload(
                 resp.correlation_id,
                 build_auth_ok(&session_id, &username, role, server_features),
@@ -3025,12 +3080,13 @@ where
             stream.write_all(&ok).await?;
             Ok(Some(AuthedSession {
                 username,
+                authenticated: chosen != "anonymous",
                 role,
                 tenant,
                 browser_login: None,
                 session_id,
                 read_only: hello_msg.read_only,
-                _lease: lease,
+                lease,
             }))
         }
         AuthOutcome::Refused(reason) => {
@@ -3202,12 +3258,13 @@ where
     stream.write_all(&ok).await?;
     Ok(Some(AuthedSession {
         username,
+        authenticated: true,
         role,
         tenant: user.and_then(|u| u.tenant_id),
         browser_login: None,
         session_id,
         read_only,
-        _lease: Some(lease),
+        lease: Some(lease),
     }))
 }
 
@@ -4135,7 +4192,6 @@ mod tests {
         let ctx = OperationContextFactory::build(OperationContextInput {
             request_id: Some("redwire-typed-tx".into()),
             connection_id: Some(77),
-            principal: Some("anonymous".into()),
             ..OperationContextInput::default()
         });
 
@@ -5201,6 +5257,253 @@ mod tests {
         }
     }
 
+    /// Logs in and returns the reply to one query in each loop of a session.
+    async fn login_and_query(
+        runtime: &Arc<RedDBRuntime>,
+        auth: Option<&Arc<AuthStore>>,
+        oauth: Option<&Arc<crate::auth::oauth::OAuthValidator>>,
+        method: &str,
+        response: Vec<u8>,
+        sql: &str,
+    ) -> Vec<Frame> {
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let session = handle_session(
+            server_io,
+            Arc::clone(runtime),
+            auth.cloned(),
+            oauth.cloned(),
+        );
+        let server = tokio::spawn(async move {
+            let _ = session.await;
+        });
+        client.write_all(&[1u8]).await.unwrap();
+        let hello = reddb_wire::redwire::build_client_hello_frame(1, [method], 0, None).unwrap();
+        client.write_all(&encode_frame(&hello)).await.unwrap();
+        let ack = read_frame_async(&mut client).await.unwrap();
+        assert_eq!(ack.kind, MessageKind::HelloAck);
+        let response = reddb_wire::redwire::build_auth_response_frame(2, response).unwrap();
+        client.write_all(&encode_frame(&response)).await.unwrap();
+        let login = read_frame_async(&mut client).await.unwrap();
+        if login.kind != MessageKind::AuthOk {
+            return vec![login];
+        }
+        let mut replies = Vec::new();
+        // `Get` moves the session from the single-task loop to the split loop.
+        let get = br#"{"collection":"open","id":"1"}"#.to_vec();
+        for (cid, kind, payload) in [
+            (3, MessageKind::QueryBinary, sql.as_bytes().to_vec()),
+            (4, MessageKind::Get, get),
+            (5, MessageKind::QueryBinary, sql.as_bytes().to_vec()),
+        ] {
+            let frame = Frame::new(kind, cid, payload);
+            client.write_all(&encode_frame(&frame)).await.unwrap();
+            let reply = read_frame_async(&mut client).await.unwrap();
+            if kind == MessageKind::QueryBinary {
+                replies.push(reply);
+            }
+        }
+        drop(client);
+        server.await.unwrap();
+        replies
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_logged_in_user_named_anonymous_runs_as_that_user() {
+        let auth = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        auth.put_policy(
+            crate::auth::policies::Policy::from_json_str(
+                r#"{"id":"open","version":1,"statements":[
+                {"effect":"allow","actions":["select"],"resources":["database:*","table:open"]}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("store policy");
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("anonymous")),
+            "open",
+        )
+        .expect("attach policy");
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE TABLE open (id INT, note TEXT)",
+            "INSERT INTO open (id, note) VALUES (1, 'free')",
+            "CREATE TABLE closed (id INT, note TEXT)",
+            "INSERT INTO closed (id, note) VALUES (1, 'canary')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        runtime.set_auth_store(Arc::clone(&auth));
+        let runtime = Arc::new(runtime);
+
+        // The name comes from the identity provider, so no local account with
+        // it has to exist.
+        let oauth = crate::auth::oauth::OAuthValidator::with_verifier(
+            crate::auth::oauth::OAuthConfig {
+                enabled: true,
+                issuer: "https://id.example.com".into(),
+                audience: "reddb".into(),
+                ..Default::default()
+            },
+            Box::new(|_, _, _| Ok(())),
+        );
+        oauth.set_jwks(vec![crate::auth::oauth::Jwk {
+            kid: "k1".into(),
+            alg: "RS256".into(),
+            key_bytes: Vec::new(),
+        }]);
+        let oauth = Arc::new(oauth);
+        let login = |name: &str| {
+            let part = |text: String| {
+                reddb_types::encoding::base64::Base64::Standard
+                    .encode(text)
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .replace('=', "")
+            };
+            let token = format!(
+                "{}.{}.{}",
+                part(r#"{"alg":"RS256","kid":"k1"}"#.into()),
+                part(format!(
+                    r#"{{"iss":"https://id.example.com","aud":"reddb","sub":"{name}","exp":{}}}"#,
+                    crate::auth::now_ms() / 1000 + 600
+                )),
+                part("signature".into()),
+            );
+            reddb_wire::redwire::handshake::build_auth_response_oauth_jwt_payload(&token)
+        };
+
+        for (sql, allowed) in [
+            ("SELECT note FROM open", true),
+            ("SELECT note FROM closed", false),
+            ("CREATE TABLE made_by_it (id INT)", false),
+            ("WITHIN TENANT 'acme' SELECT note FROM open", false),
+        ] {
+            let replies = login_and_query(
+                &runtime,
+                Some(&auth),
+                Some(&oauth),
+                "oauth-jwt",
+                login("anonymous"),
+                sql,
+            )
+            .await;
+            assert_eq!(replies.len(), 2, "{sql}: {replies:?}");
+            for reply in replies {
+                let body = String::from_utf8_lossy(&reply.payload);
+                assert_eq!(reply.kind != MessageKind::Error, allowed, "{sql}: {body}");
+                assert_eq!(body.contains("free"), allowed, "{sql}: {body}");
+            }
+        }
+        let refused = login_and_query(
+            &runtime,
+            Some(&auth),
+            Some(&oauth),
+            "oauth-jwt",
+            login(""),
+            "SELECT note FROM closed",
+        )
+        .await;
+        assert_eq!(refused[0].kind, MessageKind::AuthFail);
+
+        // Without login, a session without a user keeps working.
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        for sql in [
+            "CREATE TABLE open (id INT, note TEXT)",
+            "INSERT INTO open (id, note) VALUES (1, 'free')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let replies = login_and_query(
+            &Arc::new(runtime),
+            None,
+            None,
+            "anonymous",
+            b"{}".to_vec(),
+            "SELECT note FROM open",
+        )
+        .await;
+        assert_eq!(replies.len(), 2);
+        for reply in replies {
+            assert!(String::from_utf8_lossy(&reply.payload).contains("free"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redwire_closes_the_connections_of_a_changed_user() {
+        let auth = Arc::new(AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        runtime.set_auth_store(Arc::clone(&auth));
+        runtime.execute_query("CREATE TABLE kept (id INT)").unwrap();
+        fn revoke_keys(store: &AuthStore) {
+            for user in store.list_users() {
+                for key in user.api_keys {
+                    store.revoke_api_key(&key.key).unwrap();
+                }
+            }
+        }
+        let endings = crate::auth::store::LOGIN_ENDINGS
+            .into_iter()
+            .chain([("key revoked", revoke_keys as fn(&AuthStore))]);
+        // `Get` moves the session from the single-task loop to the split loop.
+        let cases = endings.flat_map(|ending| [(ending, false), (ending, true)]);
+        for ((ending, end_login), split) in cases {
+            let _ = auth.delete_user("alice");
+            auth.create_user("alice", "secret", Role::Write).unwrap();
+            let key = auth.create_api_key("alice", "app", Role::Write).unwrap();
+            let token = key.key;
+            let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+            let (rt, store) = (Arc::clone(&runtime), Arc::clone(&auth));
+            let server = tokio::spawn(async move {
+                let _ = handle_session(server_io, rt, Some(store), None).await;
+            });
+            client.write_all(&[1u8]).await.unwrap();
+            let hello =
+                reddb_wire::redwire::build_client_hello_frame(1, ["bearer"], 0, None).unwrap();
+            client.write_all(&encode_frame(&hello)).await.unwrap();
+            read_frame_async(&mut client).await.unwrap();
+            let bearer = reddb_wire::redwire::handshake::build_auth_response_bearer_payload(&token);
+            let bearer = reddb_wire::redwire::build_auth_response_frame(2, bearer).unwrap();
+            client.write_all(&encode_frame(&bearer)).await.unwrap();
+            let accepted = read_frame_async(&mut client).await.unwrap();
+            assert_eq!(accepted.kind, MessageKind::AuthOk);
+            if split {
+                let get = br#"{"collection":"missing","id":"1"}"#.to_vec();
+                let get = Frame::new(MessageKind::Get, 3, get);
+                client.write_all(&encode_frame(&get)).await.unwrap();
+                read_frame_async(&mut client).await.unwrap();
+            }
+            for sql in ["BEGIN", "INSERT INTO kept (id) VALUES (1)"] {
+                let query = Frame::new(MessageKind::Query, 4, sql.into());
+                client.write_all(&encode_frame(&query)).await.unwrap();
+                let reply = read_frame_async(&mut client).await.unwrap();
+                assert_eq!(reply.kind, MessageKind::Result, "{sql}");
+            }
+
+            end_login(&auth);
+            // The client sends nothing more, and the connection still ends.
+            let refused = read_frame_async(&mut client);
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(30), refused)
+                .await
+                .unwrap_or_else(|_| panic!("{ending}: the connection stays open"))
+                .unwrap();
+            assert_eq!(refused.kind, MessageKind::Error, "{ending}");
+            assert!(String::from_utf8_lossy(&refused.payload).contains(ACCOUNT_ENDED));
+            assert!(read_frame_async(&mut client).await.is_err(), "closed");
+            server.await.unwrap();
+            let kept = runtime.execute_query("SELECT id FROM kept").unwrap();
+            assert!(kept.result.records.is_empty(), "{ending}");
+        }
+    }
+
     /// Reviewer finding on #3270: RedWire SCRAM had no throttle at all.
     #[tokio::test]
     async fn redwire_scram_failures_ban_the_source_and_delay_the_account() {
@@ -5299,7 +5602,6 @@ mod tests {
         let ctx = OperationContextFactory::build(OperationContextInput {
             request_id: Some("redwire-7-0".to_string()),
             connection_id: Some(1),
-            principal: Some("anonymous".to_string()),
             ..OperationContextInput::default()
         });
         let mask = RedWireAuthorizedMask::precompute(&ctx, &RedWireAuthenticatedSessionPolicy);

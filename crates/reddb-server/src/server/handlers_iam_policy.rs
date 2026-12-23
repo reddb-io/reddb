@@ -335,7 +335,9 @@ impl RedDBServer {
         if dry_run {
             return response;
         }
-        store.set_enforcement_mode(parsed_mode);
+        if let Err(error) = store.try_set_enforcement_mode(parsed_mode) {
+            return json_error(500, error.to_string());
+        }
         self.warn_unsaved_accounts(response)
     }
 

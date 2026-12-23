@@ -466,6 +466,32 @@ role inline, skipping the vault lookup. Configure via
 `tls: { ca, cert, key }` options object documented in
 [`/clients/connection-strings`](../clients/connection-strings.md).
 
+## Open connections
+
+A RedWire or PostgreSQL connection, and an open gRPC stream, keeps the login it
+started with. The server ends it at once, with an error, when:
+
+- the user is deleted or disabled, or its `VALID UNTIL` time passes;
+- the user gets another password or role;
+- the API key that it logged in with is revoked or expires.
+
+A statement that is already running can finish. An open transaction is rolled
+back. If you delete a user and create it again with the same name, it has to log
+in again. Connection pools reconnect, so give them the new password before you
+change it on the server.
+
+Grants, policies and row policies don't end a connection. The next statement
+follows them, and so do the next message of an open queue wait and the next
+change of a gRPC `KvWatch`. Without the right to read, the wait or watch ends
+with an error.
+
+A session token, an OIDC token and a client certificate only count at login. The
+connection stays open when they expire, or after `POST /auth/logout`. To end the
+access of a user at once, delete or disable it.
+
+HTTP requests, including MCP over HTTP, and gRPC calls that aren't streams check
+the login every time.
+
 ## Where each method is checked
 
 | Surface | API key | Session | SCRAM | OAuth | HMAC | mTLS |

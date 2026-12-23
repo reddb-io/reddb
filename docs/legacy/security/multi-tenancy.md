@@ -409,7 +409,7 @@ vault access, and other admin operations.
 |-----------------|--------------------------------------|---------------------------|
 | Tables (SELECT/UPDATE/DELETE/INSERT) | ✓                              | ✓                         |
 | JOINs of tenant-scoped tables        | ✓                              | ✓                         |
-| Queue MESSAGES (LEN / POP / PEEK)    | ✓                              | ✓                         |
+| Queue MESSAGES ([every command](../data-models/queues.md#tenancy-and-row-policies)) | ✓ | ✓ |
 | Timeseries POINTS (SELECT)           | ✓ (`ON <ts>` form)             | ✓                         |
 | Graph NODES / EDGES (MATCH)          | ✓                              | ✗                         |
 | Vectors (SIMILAR / SEARCH)           | ✓ (post-filter)                | ✓                         |

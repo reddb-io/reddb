@@ -770,23 +770,40 @@ impl RedDBRuntime {
 
         let mut collections = store.list_collections();
         self.retain_graph_readable(&mut collections);
+        let _row_policies = self.prepare_read_policies(None)?;
 
         let node_labels =
             projection.and_then(|p| normalize_token_filter_list(p.node_labels.clone()));
         let node_types = projection.and_then(|p| normalize_token_filter_list(p.node_types.clone()));
         let edge_labels = projection.and_then(|p| normalize_edge_filters(p.edge_labels.clone()));
 
+        // A MATCH leaves out the properties that the caller may not read. The
+        // statement gate has refused a MATCH that names one of them.
+        let readable = |denied: &Option<super::authz::denied_columns::DeniedColumns>,
+                        properties: &HashMap<String, reddb_types::Value>| {
+            let mut properties = properties.clone();
+            if let Some(denied) = denied {
+                properties
+                    .retain(|name, value| denied.check_fields([(name.as_str(), &*value)]).is_ok());
+            }
+            properties
+        };
+
         // First pass — gather nodes.
         for collection in &collections {
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
+            let denied = collect_properties
+                .then(|| self.denied_columns(collection))
+                .flatten();
+            let mask = self.masking_plan_for_caller(collection);
             visit_graph_materialization_entities(
                 &store,
                 &manager,
                 snap_ctx.as_ref(),
                 GraphEntityKind::Node,
-                |entity| {
+                |mut entity| {
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
@@ -798,9 +815,18 @@ impl RedDBRuntime {
                     ) {
                         return Ok(());
                     }
-                    if !node_passes_rls(self, collection, role.as_deref(), &mut node_rls, &entity) {
+                    if !node_passes_rls(self, collection, role.as_deref(), &mut node_rls, &entity)?
+                    {
                         return Ok(());
                     }
+                    // Policies test the stored values, everything after them
+                    // only what the caller may see.
+                    if let Some(mask) = &mask {
+                        mask.mask_entity_in_place(&mut entity, None);
+                    }
+                    let EntityKind::GraphNode(ref node) = entity.kind else {
+                        return Ok(());
+                    };
                     let id_str = entity.logical_id().raw().to_string();
                     graph
                         .add_node_with_label(
@@ -812,7 +838,8 @@ impl RedDBRuntime {
                     allowed_nodes.insert(id_str.clone());
                     if collect_properties {
                         if let EntityData::Node(node_data) = &entity.data {
-                            node_properties.insert(id_str, node_data.properties.clone());
+                            node_properties
+                                .insert(id_str, readable(&denied, &node_data.properties));
                         }
                     }
                     Ok(())
@@ -827,21 +854,32 @@ impl RedDBRuntime {
             let Some(manager) = store.get_collection(collection) else {
                 continue;
             };
+            let denied = collect_properties
+                .then(|| self.denied_columns(collection))
+                .flatten();
+            let mask = self.masking_plan_for_caller(collection);
             visit_graph_materialization_entities(
                 &store,
                 &manager,
                 snap_ctx.as_ref(),
                 GraphEntityKind::Edge,
-                |entity| {
+                |mut entity| {
                     let EntityKind::GraphEdge(ref edge) = entity.kind else {
                         return Ok(());
                     };
                     if !matches_graph_edge_projection(&edge.label, edge_labels.as_ref()) {
                         return Ok(());
                     }
-                    if !edge_passes_rls(self, collection, role.as_deref(), &mut edge_rls, &entity) {
+                    if !edge_passes_rls(self, collection, role.as_deref(), &mut edge_rls, &entity)?
+                    {
                         return Ok(());
                     }
+                    if let Some(mask) = &mask {
+                        mask.mask_entity_in_place(&mut entity, None);
+                    }
+                    let EntityKind::GraphEdge(ref edge) = entity.kind else {
+                        return Ok(());
+                    };
                     let Some(from_node) = resolve_materialized_graph_endpoint(
                         &edge.from_node,
                         &allowed_nodes,
@@ -874,7 +912,7 @@ impl RedDBRuntime {
                         if let EntityData::Edge(edge_data) = &entity.data {
                             edge_properties.insert(
                                 (from_node.to_string(), edge_label, to_node.to_string()),
-                                edge_data.properties.clone(),
+                                readable(&denied, &edge_data.properties),
                             );
                         }
                     }

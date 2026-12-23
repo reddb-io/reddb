@@ -117,6 +117,40 @@ pub(crate) fn evaluate_scalar_function_with_db(
     args: &[Projection],
     source: &UnifiedRecord,
 ) -> Option<Value> {
+    try_evaluate_scalar_function_with_db(db, name, args, source).unwrap_or(Some(Value::Null))
+}
+
+/// The same, with the error of a function that the caller may not use.
+pub(crate) fn try_evaluate_scalar_function_with_db(
+    db: Option<&RedDB>,
+    name: &str,
+    args: &[Projection],
+    source: &UnifiedRecord,
+) -> crate::RedDBResult<Option<Value>> {
+    let function = name.split(':').next().unwrap_or(name);
+    match db {
+        Some(db) if super::super::function_access::is_checked(function) => {
+            // Evaluate each argument once, so the check and the function see
+            // the same values.
+            let resolved: Vec<Value> = (0..args.len())
+                .map(|i| resolve_scalar_arg(args, i, source).unwrap_or(Value::Null))
+                .collect();
+            super::super::expr_eval::try_dispatch_checked_function(
+                db,
+                &function.to_ascii_uppercase(),
+                &resolved,
+            )
+        }
+        _ => Ok(dispatch_scalar_function(db, name, args, source)),
+    }
+}
+
+fn dispatch_scalar_function(
+    db: Option<&RedDB>,
+    name: &str,
+    args: &[Projection],
+    source: &UnifiedRecord,
+) -> Option<Value> {
     let func_name = name.split(':').next().unwrap_or(name);
     if func_name.eq_ignore_ascii_case("CONFIG") {
         return evaluate_projection_config_function(db, args, source);

@@ -77,7 +77,7 @@ only checks policies on the surfaces that have been wired.
 |---|---:|---:|---|---|
 | SQL `SELECT table` | Yes, `select` on `table:<name>` plus `column:<table>.<column>` | Yes | Legacy GRANT/RBAC until first policy | Covers explicit projections and `SELECT *` expansion. |
 | SQL `FROM ANY` and `SELECT … WHERE …` without `FROM` | Yes, `select` on the source name and on every collection it reads | Yes | Legacy GRANT/RBAC until first policy | Returns only the rows a direct read of each collection would return. See [Reading across collections](#reading-across-collections). |
-| SQL `INSERT table` | Yes, `insert` on `table:<name>` plus target `column:<table>.<column>` | Tenancy auto-fill and RLS where applicable | Legacy GRANT/RBAC until first policy | Also covers `INSERT ... DOCUMENT/KV/NODE/EDGE/VECTOR` because those parse as inserts into a collection. |
+| SQL `INSERT table` | Yes, `insert` on `table:<name>` plus target `column:<table>.<column>` | Tenancy auto-fill and RLS where applicable | Legacy GRANT/RBAC until first policy | Also covers `INSERT ... DOCUMENT/KV/NODE/EDGE/VECTOR` because those parse as inserts into a collection. `ON CONFLICT DO UPDATE` also needs what an `UPDATE` of the same columns needs, and `select` if it has `RETURNING`, even if no row conflicts. |
 | SQL `UPDATE table` | Yes, `update` on `table:<name>` plus `SET` target `column:<table>.<column>` | Yes | Legacy GRANT/RBAC until first policy | Any denied target column blocks the update. Use RLS for row ownership checks. |
 | SQL `DELETE table` | Yes, `delete` on `table:<name>` | Yes | Legacy GRANT/RBAC until first policy | Use RLS for row ownership checks. |
 | SQL joins | Yes, `select` on `database:*` plus source table and column projection checks | Per-table RLS during execution | Legacy GRANT/RBAC until first policy | Join aliases resolve back to source tables for column denies. |
@@ -253,6 +253,39 @@ other columns with a policy on `column:<table>.<column>`.
 
 Versions that accepted the list for other privileges ignored it and granted the
 whole table. Review those grants and revoke the ones that open too much.
+
+### Masks on graphs, vectors and time series
+
+A mask works on the fields of these models too. Declare the field with
+`ALTER TABLE net ADD COLUMN email TEXT MASKED WITH EMAIL`. For a graph it then
+applies to nodes and edges, in `SELECT`, `MATCH` and the `GRAPH` commands. For
+a time series, a mask on the name of a tag hides that tag, also inside `tags`. A
+condition such as `WHERE m.email = '...'` compares with the masked value, so it
+finds nothing for a user without `UNMASK`.
+
+**The commands of key-value collections and queues don't apply masks yet.**
+`KV GET` and `QUEUE PEEK` show the stored value to every user who may run them,
+also when `SELECT` on the same collection shows the mask. Don't let a user run
+these commands on a collection with values that they must not see.
+
+### Masked columns in writes
+
+A user without `UNMASK` can write to a table with a `MASKED` column, and can
+set that column. A statement that would show its stored value is refused:
+
+- one that copies it to another column, as in `SET note = email`
+- one that chooses its rows by it: in the `WHERE` of `UPDATE`, `DELETE` or
+  `ON CONFLICT DO UPDATE`, in the `ON` of `MERGE`, or in `ORDER BY`. The number
+  of changed rows would tell whether a guess is right.
+
+An application that runs `UPDATE users SET active = false WHERE email = '...'`
+with a masked `email` needs the right to read it:
+`GRANT UNMASK (email) ON TABLE users TO app`. Selecting the row by another
+column, such as `id`, needs no such right. In a document, name the field:
+`body.id` works, but `body` and a function of `body` count as every field.
+
+If a masked column is `UNIQUE`, an `INSERT` that fails because of it still tells
+that the value exists.
 
 ### The first GRANT on a server
 

@@ -33,8 +33,9 @@ use reddb_types::Value;
 use reddb_wire::redwire::{
     build_auth_response_anonymous_payload, build_auth_response_bearer_payload,
     build_auth_response_frame, build_client_hello_frame, build_ping_frame, build_query_frame,
-    build_queue_wait_open_frame, read_frame_async, write_frame_async, Frame, MessageKind,
-    QueueWaitOpenRequest, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
+    build_queue_wait_open_frame, decode_queue_push_batch_event, encode_queue_subscribe,
+    read_frame_async, write_frame_async, BinaryQueuePayload, Frame, FrameBuilder, MessageKind,
+    QueueSubscribeRequest, QueueWaitOpenRequest, MAX_KNOWN_MINOR_VERSION, REDWIRE_MAGIC,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -1049,4 +1050,224 @@ async fn connection_close_mid_wait_releases_registry_slot() {
         released,
         "closing the connection must abort the parked wait and release its slot promptly"
     );
+}
+
+/// Open a subscription and wait until the server confirms it.
+async fn subscribe(stream: &mut TcpStream, consumer: &str, credits: u16) {
+    write_frame(stream, &queue_subscribe(consumer, credits)).await;
+    let ack = read_frame(stream).await;
+    assert_eq!(ack.kind, MessageKind::OpenAck, "{ack:?}");
+}
+
+fn queue_subscribe(consumer: &str, credits: u16) -> Frame {
+    let request = QueueSubscribeRequest {
+        queue: "jobs".to_string(),
+        group: "workers".to_string(),
+        consumer: consumer.to_string(),
+        prefetch_credits: credits.into(),
+        max_batch: 8,
+    };
+    FrameBuilder::request(900)
+        .kind(MessageKind::QueueSubscribe)
+        .stream_id(90)
+        .payload(encode_queue_subscribe(&request).expect("subscription"))
+        .build()
+        .expect("subscription frame")
+}
+
+/// The next frame ends the wait, and its text says why.
+async fn assert_ends_with(stream: &mut TcpStream, kind: MessageKind, reason: &str) {
+    let frame = read_frame(stream).await;
+    let body = String::from_utf8_lossy(&frame.payload).into_owned();
+    assert_eq!(frame.kind, kind, "{body}");
+    assert!(body.contains(reason), "{body}");
+}
+
+/// Exactly these messages are left for the other consumers of the group, and
+/// no refused delivery counted as an attempt.
+fn assert_left_for_others(runtime: &RedDBRuntime, expected: &[&str]) {
+    let left = runtime
+        .execute_query("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10")
+        .expect("read what is left")
+        .result
+        .records;
+    let payloads: Vec<String> = left.iter().map(|row| text(row, "payload")).collect();
+    assert_eq!(payloads, expected);
+    for row in &left {
+        assert_eq!(uint(row, "delivery_count"), 1);
+    }
+}
+
+/// The queue `jobs`, which alice may read, and her login.
+async fn start_server_with_reader() -> (ServerHandle, String) {
+    let server = start_auth_server().await;
+    for sql in [
+        "CREATE QUEUE jobs MAX_ATTEMPTS 50",
+        "QUEUE GROUP CREATE jobs workers",
+    ] {
+        server.runtime.execute_query(sql).expect(sql);
+    }
+    let store = server.auth_store.as_ref().expect("auth store");
+    attach_policy(
+        store,
+        UserId::platform("alice"),
+        "read-jobs",
+        r#"[{"effect":"allow","actions":["queue:read"],"resources":["queue:jobs"]}]"#,
+    );
+    let token = store.authenticate("alice", "p").expect("login").token;
+    (server, token)
+}
+
+/// `QUEUE READ ... WAIT` of alice, on its own thread because it blocks.
+async fn sql_wait_of_alice(server: &ServerHandle) -> thread::JoinHandle<Result<usize, String>> {
+    let started = wait_count(
+        &server.runtime.queue_telemetry_snapshot().wait_started,
+        "",
+        "jobs",
+    );
+    let runtime = Arc::clone(&server.runtime);
+    let waiting = thread::spawn(move || {
+        as_user("alice", Role::Write, || {
+            runtime
+                .execute_query("QUEUE READ jobs GROUP workers CONSUMER sql COUNT 1 WAIT 15000ms")
+                .map(|read| read.result.records.len())
+                .map_err(|error| error.to_string())
+        })
+    });
+    wait_for_waiters(&server.runtime, "", "jobs", started + 1).await;
+    waiting
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_waits_end_when_the_right_to_read_is_revoked() {
+    let (server, token) = start_server_with_reader().await;
+    let store = server.auth_store.as_ref().expect("auth store");
+    let push = |text: &str| {
+        let sql = format!("QUEUE PUSH jobs '{text}'");
+        server.runtime.execute_query(&sql).expect("push");
+    };
+
+    // The first message uses up the only credit of this subscription.
+    let mut without_credit = connect_and_handshake_bearer(server.addr, &token).await;
+    subscribe(&mut without_credit, "busy", 1).await;
+    push("before");
+    let delivery = read_frame(&mut without_credit).await;
+    assert_eq!(delivery.kind, MessageKind::QueueEventPush);
+
+    let mut subscribed = connect_and_handshake_bearer(server.addr, &token).await;
+    subscribe(&mut subscribed, "idle", 8).await;
+    let mut waiting = connect_and_handshake_bearer(server.addr, &token).await;
+    let open = queue_wait_open_with(1, 1, "jobs", "once", 1, 15_000);
+    write_frame(&mut waiting, &open).await;
+    wait_for_waiters(&server.runtime, "", "jobs", 1).await;
+    let sql = sql_wait_of_alice(&server).await;
+
+    store
+        .detach_policy(PrincipalRef::User(UserId::platform("alice")), "read-jobs")
+        .expect("take the right away");
+    push("after");
+
+    let denied = "denied by IAM policy";
+    for stream in [&mut subscribed, &mut waiting, &mut without_credit] {
+        assert_ends_with(stream, MessageKind::StreamError, denied).await;
+    }
+    let error = sql.join().expect("SQL wait").expect_err("no message");
+    assert!(error.contains(denied), "{error}");
+    assert_left_for_others(&server.runtime, &["after"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_waits_end_when_the_user_is_deleted() {
+    let (server, token) = start_server_with_reader().await;
+    let store = server.auth_store.as_ref().expect("auth store");
+    let mut subscribed = connect_and_handshake_bearer(server.addr, &token).await;
+    subscribe(&mut subscribed, "idle", 8).await;
+    let sql = sql_wait_of_alice(&server).await;
+
+    // The new alice has the same name and rights, but did not open the waits.
+    store.delete_user("alice").expect("delete alice");
+    store.create_user("alice", "new", Role::Write).unwrap();
+    store
+        .attach_policy(PrincipalRef::User(UserId::platform("alice")), "read-jobs")
+        .unwrap();
+    server
+        .runtime
+        .execute_query("QUEUE PUSH jobs 'after'")
+        .expect("push");
+
+    let changed = "the user was removed or changed";
+    assert_ends_with(&mut subscribed, MessageKind::Error, changed).await;
+    let error = sql.join().expect("SQL wait").expect_err("no message");
+    assert!(error.contains(changed), "{error}");
+    assert_left_for_others(&server.runtime, &["after"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_row_policy_hides_messages_from_an_open_subscription() {
+    let (server, token) = start_server_with_reader().await;
+    let mut subscribed = connect_and_handshake_bearer(server.addr, &token).await;
+    subscribe(&mut subscribed, "idle", 8).await;
+    for sql in [
+        "CREATE POLICY own ON MESSAGES OF jobs USING (payload.org = 'acme')",
+        "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY",
+        "QUEUE PUSH jobs {org: 'globex'}",
+        "QUEUE PUSH jobs {org: 'acme'}",
+    ] {
+        server.runtime.execute_query(sql).expect(sql);
+    }
+
+    let delivery = read_frame(&mut subscribed).await;
+    assert_eq!(delivery.kind, MessageKind::QueueEventPush, "{delivery:?}");
+    let messages = decode_queue_push_batch_event(&delivery.payload).expect("messages");
+    let payloads: Vec<String> = messages
+        .iter()
+        .map(|message| format!("{:?}", message.payload))
+        .collect();
+    assert_eq!(payloads.len(), 1, "{payloads:?}");
+    let BinaryQueuePayload::Json(json) = &messages[0].payload else {
+        panic!("{payloads:?}");
+    };
+    assert!(json.contains("acme"), "{json}");
+
+    let left = server
+        .runtime
+        .execute_query("QUEUE READ jobs GROUP workers CONSUMER other COUNT 10")
+        .expect("read what is left");
+    assert_eq!(left.result.records.len(), 1);
+    assert_eq!(uint(&left.result.records[0], "delivery_count"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_server_delivers_nothing_to_waits() {
+    let server = start_server().await;
+    for sql in ["CREATE QUEUE jobs", "QUEUE GROUP CREATE jobs workers"] {
+        server.runtime.execute_query(sql).expect(sql);
+    }
+    let mut subscribed = connect_and_handshake(server.addr).await;
+    subscribe(&mut subscribed, "idle", 8).await;
+    let mut waiting = connect_and_handshake(server.addr).await;
+    let open = queue_wait_open_with(1, 1, "jobs", "once", 1, 15_000);
+    write_frame(&mut waiting, &open).await;
+    wait_for_waiters(&server.runtime, "", "jobs", 1).await;
+
+    let gate = server.runtime.write_gate();
+    gate.set_read_only(true);
+    server.runtime.queue_wait_registry().notify("", "jobs");
+    for stream in [&mut subscribed, &mut waiting] {
+        assert_ends_with(stream, MessageKind::StreamError, "read_only").await;
+    }
+
+    // A message that is already there stays there too.
+    gate.set_read_only(false);
+    server
+        .runtime
+        .execute_query("QUEUE PUSH jobs 'kept'")
+        .expect("push");
+    gate.set_read_only(true);
+    write_frame(&mut waiting, &open).await;
+    assert_ends_with(&mut waiting, MessageKind::StreamError, "read_only").await;
+    write_frame(&mut subscribed, &queue_subscribe("idle", 8)).await;
+    assert_ends_with(&mut subscribed, MessageKind::StreamError, "read_only").await;
+    gate.set_read_only(false);
+    assert_left_for_others(&server.runtime, &["kept"]);
 }

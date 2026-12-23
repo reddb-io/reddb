@@ -555,7 +555,9 @@ impl RedDBRuntime {
         let has_persisted_result_cache = result_blob_cache.namespace_exists("runtime.result_cache")
             || result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
         let runtime = Self {
-            background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
+            background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::new(
+                options.background_work,
+            ))),
             inner: Arc::new(RuntimeInner {
                 legacy_uuid_conflicts: Default::default(),
                 functions: parking_lot::RwLock::new(
@@ -705,6 +707,7 @@ impl RedDBRuntime {
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
                 rls_enabled_count: std::sync::atomic::AtomicUsize::new(0),
+                rls_subquery_policies: std::sync::atomic::AtomicBool::new(false),
                 rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
                 masked_tables: parking_lot::RwLock::new(HashMap::new()),
                 masked_tables_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1086,6 +1089,7 @@ impl RedDBRuntime {
             }
         }
         runtime.recover_transactional_replication()?;
+        runtime.publish_all_table_rules()?;
         if options.mode.is_persistent() {
             runtime.heal_legacy_uuid_unique()?;
         }
@@ -1646,7 +1650,7 @@ impl RedDBRuntime {
                 });
             }
 
-            if backup_enabled {
+            if backup_enabled && runtime.db().options().background_work {
                 runtime.inner.backup_scheduler.set_interval(backup_interval);
                 let rt = runtime.clone();
                 runtime
@@ -1663,6 +1667,7 @@ impl RedDBRuntime {
                 .ec_registry
                 .load_from_config_store(runtime.inner.db.snapshot().store().as_ref());
             if !runtime.inner.db.snapshot().options().read_only
+                && runtime.inner.db.snapshot().options().background_work
                 && !runtime.inner.ec_registry.async_configs().is_empty()
             {
                 runtime.inner.ec_worker.start(
@@ -1689,7 +1694,9 @@ impl RedDBRuntime {
                     }
                 });
             if let (true, crate::replication::ReplicationRole::Replica { primary_addr }) = (
-                runtime.db().options().replica_loop_enabled && !runtime.db().options().read_only,
+                runtime.db().options().replica_loop_enabled
+                    && runtime.db().options().background_work
+                    && !runtime.db().options().read_only,
                 runtime.replication_role(),
             ) {
                 runtime.start_replica_loop(primary_addr);
@@ -1889,9 +1896,11 @@ impl RedDBRuntime {
     /// VIEW IF EXISTS v` against an unknown name).
     pub(crate) fn drop_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
+        let _publication = store.vault_publication_lock.lock();
         if store.get_collection(name).is_none() {
             return Ok(());
         }
+        self.publish_collection_drop(name)?;
         store
             .drop_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -2040,7 +2049,10 @@ impl RedDBRuntime {
     /// auto-encrypt/decrypt can reach the vault AES key.
     pub fn set_auth_store(&self, store: Arc<crate::auth::store::AuthStore>) {
         *store.credential_registry.write() = self.persistent_credential_registry();
-        *self.inner.auth_store.write() = Some(store);
+        *self.inner.auth_store.write() = Some(Arc::clone(&store));
+        if store.attach_runtime(WeakRuntime(Arc::downgrade(&self.inner))) {
+            self.start_access_rules(&store);
+        }
         self.inner
             .auth_store_present
             .store(true, std::sync::atomic::Ordering::Release);

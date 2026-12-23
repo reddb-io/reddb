@@ -84,11 +84,17 @@ fn open_local_runtime_with_read_only(
     flags: &HashMap<String, FlagValue>,
     read_only: bool,
 ) -> Result<reddb::RedDBRuntime, String> {
+    open_local_runtime_with(flags, |options| options.with_read_only(read_only))
+}
+
+fn open_local_runtime_with(
+    flags: &HashMap<String, FlagValue>,
+    configure: impl FnOnce(reddb::api::RedDBOptions) -> reddb::api::RedDBOptions,
+) -> Result<reddb::RedDBRuntime, String> {
     match flag_string(flags, "path") {
         Some(path) if !path.is_empty() => {
             let storage_profile = resolve_storage_profile(flags, "local")?;
-            let options = reddb::api::RedDBOptions::persistent(&path)
-                .with_read_only(read_only)
+            let options = configure(reddb::api::RedDBOptions::persistent(&path))
                 .with_storage_profile(storage_profile)
                 .map_err(|e| format!("storage profile: {e}"))?;
             let options = if flag_bool(flags, "bounded-disk-residency") {
@@ -2260,6 +2266,10 @@ fn run_cli() {
             std::process::exit(run_recover_paged_wal_command(&result.flags));
         }
 
+        "repair-secrets" => {
+            std::process::exit(run_repair_secrets_command(&result.flags));
+        }
+
         "scrub-paged-trees" => {
             std::process::exit(run_scrub_paged_trees_command(&result.flags));
         }
@@ -3655,6 +3665,93 @@ fn run_compact_command(flags: &HashMap<String, FlagValue>) -> i32 {
     }
 }
 
+/// Check how secrets and passwords are stored.
+/// With a destination, write a repaired copy of the database there.
+fn run_repair_secrets_command(flags: &HashMap<String, FlagValue>) -> i32 {
+    let json_mode = wants_json(flags);
+    let destination = flag_string(flags, "destination-dir").filter(|value| !value.is_empty());
+    let open = |path: &std::path::Path, read_only: bool| {
+        let mut flags = flags.clone();
+        flags.insert(
+            "path".to_string(),
+            FlagValue::Str(path.to_string_lossy().into_owned()),
+        );
+        // Nothing may remove a row while the command counts or copies it.
+        open_local_runtime_with(&flags, |options| {
+            options
+                .with_read_only(read_only)
+                .with_background_work(false)
+        })
+    };
+    let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let source = flag_string(flags, "source")
+            .filter(|value| !value.is_empty())
+            .ok_or("--source is required")?;
+        let source = std::path::Path::new(&source);
+        if !source.is_file() {
+            return Err(format!("{} is not a file", source.display()).into());
+        }
+        let Some(destination) = &destination else {
+            return Ok(open(source, true)?.plaintext_secret_report()?);
+        };
+        reddb_server::runtime::repair_secrets::repair_plaintext_secrets(
+            source,
+            std::path::Path::new(destination),
+            &|path, read_only| {
+                let rt = open(path, read_only)?;
+                if !read_only {
+                    if let Some(auth) = attach_cli_vault(&rt, false)? {
+                        auth.ensure_vault_secret_key();
+                    }
+                }
+                Ok(rt)
+            },
+        )
+    })();
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            if json_mode {
+                json_error("repair-secrets", &error.to_string());
+            }
+            eprintln!("repair-secrets: {error}");
+            return 1;
+        }
+    };
+    if json_mode {
+        json_ok("repair-secrets", &report.machine_json());
+        return i32::from(!report.is_clean());
+    }
+    let state = if destination.is_some() {
+        "repaired"
+    } else {
+        "readable"
+    };
+    println!(
+        "{} rows with readable secrets or passwords in {} collections",
+        report.rows.values().sum::<u64>(),
+        report.rows.len()
+    );
+    for (collection, rows) in &report.rows {
+        println!("  {collection}: {rows} {state}");
+    }
+    for (collection, rows) in &report.unknown {
+        println!("  {collection}: {rows} not repaired, check these rows yourself");
+    }
+    for file in &report.files {
+        println!("  {} still contains a readable secret", file.display());
+    }
+    match destination {
+        Some(destination) => println!(
+            "The repaired database is in {destination}. The old folder, its replicas and \
+             its backups still contain the readable values: replace and delete them."
+        ),
+        None if report.rows.is_empty() => {}
+        None => println!("Nothing was changed. Add --destination-dir to write a repaired copy."),
+    }
+    i32::from(!report.is_clean())
+}
+
 fn run_recover_paged_wal_command(flags: &HashMap<String, FlagValue>) -> i32 {
     let json_mode = wants_json(flags);
     let result = (|| {
@@ -4543,6 +4640,7 @@ fn build_completion_tree() -> Vec<(String, Vec<(String, Vec<String>)>)> {
         ("salvage".to_string(), vec![]),
         ("compact".to_string(), vec![]),
         ("recover-paged-wal".to_string(), vec![]),
+        ("repair-secrets".to_string(), vec![]),
         ("scrub-paged-trees".to_string(), vec![]),
         ("scrub-paged".to_string(), vec![]),
         ("salvage-paged-indexes".to_string(), vec![]),

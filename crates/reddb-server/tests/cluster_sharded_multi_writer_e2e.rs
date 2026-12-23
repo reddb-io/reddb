@@ -648,6 +648,45 @@ async fn b103_send_sql(
         .expect("read SQL response")
 }
 
+/// The `id` of every row in the answer. `Query` replies with a summary only,
+/// so this sends the frame whose reply carries the rows.
+async fn b103_select_ids(
+    stream: &mut tokio::net::TcpStream,
+    correlation_id: u64,
+    sql: &str,
+) -> Vec<i64> {
+    let payload =
+        reddb_wire::query_with_params::encode_query_with_params(sql, &[]).expect("encode SELECT");
+    let frame = reddb_wire::redwire::build_query_with_params_frame(correlation_id, payload)
+        .expect("build SELECT frame");
+    reddb_wire::redwire::write_frame_async(stream, &frame)
+        .await
+        .expect("send SELECT frame");
+    let reply = reddb_wire::redwire::read_frame_async(stream)
+        .await
+        .expect("read SELECT response");
+    let text = String::from_utf8_lossy(&reply.payload);
+    assert_eq!(
+        reply.kind,
+        reddb_wire::redwire::MessageKind::Result,
+        "{sql}: {text}"
+    );
+    let answer: serde_json::Value = serde_json::from_str(&text).expect("SELECT answer");
+    let mut ids: Vec<i64> = answer["result"]["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no rows field, {sql}: {text}"))
+        .iter()
+        .map(|record| {
+            let id = &record["values"]["id"];
+            id.as_i64()
+                .or_else(|| id.as_f64().map(|id| id as i64))
+                .unwrap_or_else(|| panic!("row without id, {sql}: {text}"))
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies() {
     use reddb_wire::redwire::MessageKind;
@@ -715,12 +754,30 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         &nodes[0].coordinator,
         "b103_tenant_events",
         "node-2",
-        3000,
-        1,
-    )[0];
+        3_000_000,
+        3,
+    );
     let rls_local = keys_owned_by(&nodes[0].coordinator, "b103_rls_events", "node-1", 4000, 1)[0];
-    let rls_remote = keys_owned_by(&nodes[0].coordinator, "b103_rls_events", "node-2", 5000, 1)[0];
+    let rls_remote = keys_owned_by(
+        &nodes[0].coordinator,
+        "b103_rls_events",
+        "node-2",
+        5_000_000,
+        2,
+    );
 
+    for node in &nodes {
+        node.runtime
+            .auth_store()
+            .expect("runtime auth store")
+            .create_user_in_tenant(
+                Some("globex"),
+                "b103_other_tenant",
+                "b98-test-password",
+                reddb_server::auth::Role::Read,
+            )
+            .expect("create other tenant's user");
+    }
     let auth = nodes[0].runtime.auth_store().expect("runtime auth store");
     let reader_token = auth
         .authenticate("b98_reader", "b98-test-password")
@@ -734,6 +791,10 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
         .authenticate_in_tenant(Some("acme"), "b98_tenant_writer", "b98-test-password")
         .expect("tenant login")
         .token;
+    let other_token = auth
+        .authenticate_in_tenant(Some("globex"), "b103_other_tenant", "b98-test-password")
+        .expect("other tenant login")
+        .token;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -746,6 +807,7 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     let mut reader = b98_connect_bearer(addr, &reader_token).await;
     let mut writer = b98_connect_bearer(addr, &writer_token).await;
     let mut tenant_writer = b98_connect_bearer(addr, &tenant_token).await;
+    let mut other_tenant = b98_connect_bearer(addr, &other_token).await;
 
     for (cid, key) in [
         (10, local[0]),
@@ -796,36 +858,159 @@ async fn b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies()
     )
     .await;
     assert_eq!(tenant_allowed.kind, MessageKind::Result);
-    for sql in [
-        format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({tenant_remote}, 'globex', 7)"),
-        format!("SELECT id FROM b103_tenant_events WHERE id={tenant_remote}"),
+    // The statement reaches the other node with the user's own identity,
+    // so that node applies the tenant and row policy checks. Without a shared
+    // secret the statement is refused before it leaves:
+    // `b118b_verified_forward_identity_preserves_rls_masking_and_fails_closed_unauth`.
+    let [foreign, own, refused] = tenant_remote[..] else {
+        panic!("three remote tenant keys expected");
+    };
+    let owner = nodes[1].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &owner,
+            &format!(
+                "INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({foreign}, 'globex', 7)"
+            ),
+        )
+        .expect("store another tenant's row on its owner");
+    })
+    .await
+    .expect("join other tenant's row");
+
+    let reply = b103_send_sql(
+        &mut tenant_writer,
+        31,
+        &format!(
+            "INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({refused}, 'globex', 7)"
+        ),
+    )
+    .await;
+    assert_eq!(reply.kind, MessageKind::Error);
+    let text = String::from_utf8_lossy(&reply.payload).into_owned();
+    assert!(
+        text.contains("INSERT tenant discriminator 'tenant_id' must match active tenant 'acme'"),
+        "unexpected tenant denial: {text}"
+    );
+
+    let reply = b103_send_sql(
+        &mut tenant_writer,
+        32,
+        &format!("INSERT INTO b103_tenant_events (id, tenant_id, v) VALUES ({own}, 'acme', 7)"),
+    )
+    .await;
+    assert_eq!(
+        reply.kind,
+        MessageKind::Result,
+        "own row on another node: {}",
+        String::from_utf8_lossy(&reply.payload)
+    );
+
+    // Its own rows must show, or an empty answer would prove nothing.
+    for (cid, filter, expected) in [
+        (33, format!("WHERE id = {own}"), vec![own]),
+        (34, format!("WHERE id = {foreign}"), vec![]),
+        (35, String::new(), vec![tenant_local, own]),
+        (36, "WHERE v = 7".to_string(), vec![tenant_local, own]),
+        (37, "WHERE tenant_id = 'globex'".to_string(), vec![]),
     ] {
-        let reply = b103_send_sql(&mut tenant_writer, 31, &sql).await;
-        assert_eq!(reply.kind, MessageKind::Error, "remote tenant query: {sql}");
-        assert!(
-            String::from_utf8_lossy(&reply.payload).contains("protected collection"),
-            "unexpected tenant denial for {sql}: {}",
-            String::from_utf8_lossy(&reply.payload)
+        let sql = format!("SELECT id FROM b103_tenant_events {filter}");
+        assert_eq!(
+            b103_select_ids(&mut tenant_writer, cid, &sql).await,
+            expected,
+            "{sql}"
         );
     }
 
-    let rls_allowed = b103_send_sql(
-        &mut writer,
-        40,
-        &format!("INSERT INTO b103_rls_events (id, v) VALUES ({rls_local}, 7)"),
-    )
-    .await;
-    assert_eq!(rls_allowed.kind, MessageKind::Result);
-    for sql in [
-        format!("INSERT INTO b103_rls_events (id, v) VALUES ({rls_remote}, 99)"),
-        format!("SELECT id FROM b103_rls_events WHERE id={rls_remote}"),
+    // Changes to the other tenant's row may be refused or hit nothing.
+    for (cid, sql) in [
+        (
+            38,
+            format!("UPDATE b103_tenant_events SET v = 99 WHERE id = {foreign}"),
+        ),
+        (
+            39,
+            format!("DELETE FROM b103_tenant_events WHERE id = {foreign}"),
+        ),
     ] {
-        let reply = b103_send_sql(&mut writer, 41, &sql).await;
-        assert_eq!(reply.kind, MessageKind::Error, "remote RLS query: {sql}");
+        b103_send_sql(&mut tenant_writer, cid, &sql).await;
+    }
+    let sql = format!("SELECT id FROM b103_tenant_events WHERE id = {foreign} AND v = 7");
+    assert_eq!(
+        b103_select_ids(&mut other_tenant, 45, &sql).await,
+        [foreign],
+        "another tenant's row was changed or deleted"
+    );
+    let stored = |node: &LiveClusterNode, table: &str, key: i64| {
+        let mut found = Vec::new();
+        node.runtime
+            .db()
+            .store()
+            .get_collection(table)
+            .expect("collection on every node")
+            .scan_for_each(None, |entity| {
+                if let Some(row) = entity.data.as_row() {
+                    if val_as_i64(row.get_field("id")) == Some(key) {
+                        found.push(val_as_i64(row.get_field("v")));
+                    }
+                }
+                true
+            });
+        found
+    };
+    assert_eq!(
+        stored(&nodes[1], "b103_tenant_events", foreign),
+        [Some(7)],
+        "another tenant's row changed"
+    );
+    assert_eq!(stored(&nodes[1], "b103_tenant_events", own), [Some(7)]);
+    for node in &nodes {
         assert!(
-            String::from_utf8_lossy(&reply.payload).contains("protected collection"),
-            "unexpected RLS denial for {sql}: {}",
-            String::from_utf8_lossy(&reply.payload)
+            stored(node, "b103_tenant_events", refused).is_empty(),
+            "{} stored a refused row",
+            node.node_id
+        );
+    }
+
+    let [rls_refused, rls_other] = rls_remote[..] else {
+        panic!("two remote policy keys expected");
+    };
+    for (cid, key, v, allowed) in [
+        (40, rls_local, 7, true),
+        (41, rls_other, 7, true),
+        (42, rls_refused, 99, false),
+    ] {
+        let sql = format!("INSERT INTO b103_rls_events (id, v) VALUES ({key}, {v})");
+        let reply = b103_send_sql(&mut writer, cid, &sql).await;
+        let text = String::from_utf8_lossy(&reply.payload).into_owned();
+        if allowed {
+            assert_eq!(reply.kind, MessageKind::Result, "{sql}: {text}");
+        } else {
+            assert_eq!(reply.kind, MessageKind::Error, "{sql}: {text}");
+            assert!(
+                text.contains("row-level security"),
+                "unexpected RLS denial: {text}"
+            );
+        }
+    }
+    for node in &nodes {
+        assert!(
+            stored(node, "b103_rls_events", rls_refused).is_empty(),
+            "{} stored a row its policy refuses",
+            node.node_id
+        );
+    }
+    assert_eq!(stored(&nodes[1], "b103_rls_events", rls_other), [Some(7)]);
+    // No policy allows SELECT, so no row shows, wherever it is stored.
+    for (cid, filter) in [
+        (43, format!("WHERE id = {rls_local}")),
+        (44, format!("WHERE id = {rls_other}")),
+        (46, String::new()),
+    ] {
+        let sql = format!("SELECT id FROM b103_rls_events {filter}");
+        assert!(
+            b103_select_ids(&mut writer, cid, &sql).await.is_empty(),
+            "{sql}"
         );
     }
 

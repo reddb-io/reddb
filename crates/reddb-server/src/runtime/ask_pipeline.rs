@@ -484,6 +484,8 @@ pub fn text_search_bm25_scoped(
     }
 
     let _scope_guard = AskScopeGuard::install(runtime, scope);
+    let _row_policies =
+        crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
     let store = runtime.inner.db.snapshot().store();
@@ -871,6 +873,8 @@ pub fn vector_search_scoped(
     let per_collection = top_k.max(1);
     let mut hits: Vec<VectorHit> = Vec::new();
     let _scope_guard = AskScopeGuard::install(runtime, scope);
+    let _row_policies =
+        crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
     let store = runtime.inner.db.snapshot().store();
@@ -1063,6 +1067,8 @@ pub fn filter_values(
     let store = runtime.inner.db.snapshot().store();
     let mut out: Vec<FilteredRow> = Vec::new();
     let _scope_guard = AskScopeGuard::install(runtime, scope);
+    let _row_policies =
+        crate::runtime::rls_injection::admitted(runtime.prepare_read_policies(None));
     let snap_ctx = crate::runtime::impl_core::capture_current_snapshot();
     let mut rls_cache: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
 
@@ -1078,6 +1084,16 @@ pub fn filter_values(
         let Some(manager) = store.get_collection(collection) else {
             continue;
         };
+        // A match tells the caller what a column holds. A masked or denied
+        // column takes no part in it, as in every other search.
+        if runtime.has_active_masking_for(collection) {
+            continue;
+        }
+        let Ok(denied) = runtime.check_whole_rows(collection) else {
+            continue;
+        };
+        let schema = denied.as_ref().and_then(|_| manager.column_schema());
+        let schema = schema.as_deref().map(Vec::as_slice);
         let hint_columns: &[String] = candidates
             .columns_by_collection
             .get(collection)
@@ -1089,6 +1105,12 @@ pub fn filter_values(
                 continue;
             }
             if let Some(hit) = literal_match_in_entity(&entity, &tokens.literals, hint_columns) {
+                if denied
+                    .as_ref()
+                    .is_some_and(|denied| denied.check_entity(&entity, schema).is_err())
+                {
+                    continue;
+                }
                 out.push(FilteredRow {
                     collection: collection.clone(),
                     entity,

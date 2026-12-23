@@ -61,7 +61,7 @@ pub(super) struct PgAuthContext {
     pub(super) username: String,
     pub(super) role: Role,
     pub(super) tenant: Option<String>,
-    pub(super) _lease: crate::auth::store::ConnectionLease,
+    pub(super) lease: crate::auth::store::ConnectionLease,
 }
 
 #[derive(Debug, Clone)]
@@ -725,6 +725,28 @@ where
         .await
 }
 
+/// Completes when the connection's user is removed, disabled or changed.
+async fn account_ended(account: &mut Option<crate::auth::store::AccountWatch>) {
+    match account {
+        Some(account) => account.until_ended().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn refuse_ended_account<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(), PgWireError> {
+    write_frame(
+        stream,
+        &BackendMessage::ErrorResponse {
+            severity: "FATAL".into(),
+            code: "57P01".into(),
+            message: "terminating connection: the user was removed or changed".into(),
+        },
+    )
+    .await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 async fn run_commands<S>(
     stream: S,
     runtime: Arc<RedDBRuntime>,
@@ -747,6 +769,7 @@ where
     let mut discard_until_sync = false;
     let mut snapshot = super::replication::SyncSnapshot::default();
     let notification_signal = SESSION.with(Session::notification_signal);
+    let mut account = auth_context.as_ref().map(|context| context.lease.account());
     // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
     // autocommit statements release their transaction permit immediately after
     // completing so idle sessions never occupy transaction admission capacity.
@@ -779,19 +802,32 @@ where
                         read_frame_after_tag(&mut stream, tag[0]).await
                     }
                     _ = notification_signal.notified() => continue,
+                    () = account_ended(&mut account) => {
+                        return refuse_ended_account(&mut stream).await;
+                    }
                 }
             }
         } else {
             if !input_buffered {
                 stream.flush().await?;
             }
-            read_frame(&mut stream).await
+            // An open transaction holds locks, so it must not outlive its user.
+            tokio::select! {
+                biased;
+                frame = read_frame(&mut stream) => frame,
+                () = account_ended(&mut account) => {
+                    return refuse_ended_account(&mut stream).await;
+                }
+            }
         };
         let frame = match frame {
             Ok(f) => f,
             Err(PgWireError::Eof) => return Ok(()),
             Err(e) => return Err(e),
         };
+        if account.as_mut().is_some_and(|account| account.ended()) {
+            return refuse_ended_account(&mut stream).await;
+        }
         // After an extended-query error, Sync starts the next batch.
         if discard_until_sync
             && !matches!(&frame, FrontendMessage::Sync | FrontendMessage::Terminate)
@@ -908,14 +944,17 @@ where
                         .await?;
                         continue;
                     }
-                    super::replication::output::start(
-                        &mut stream,
-                        &runtime,
-                        auth_context.as_ref(),
-                        db,
-                        &sql,
-                    )
-                    .await?;
+                    tokio::select! {
+                        streamed = super::replication::output::start(
+                            &mut stream,
+                            &runtime,
+                            auth_context.as_ref(),
+                            db,
+                            &sql,
+                        ) => streamed?,
+                        // The stream can stop inside a message: just close.
+                        () = account_ended(&mut account) => return Ok(()),
+                    }
                     write_frame(
                         &mut stream,
                         &BackendMessage::ReadyForQuery(transaction_status()),
@@ -1870,7 +1909,9 @@ fn execute_pg_query_result(
         }
     }
     if params.is_empty() {
-        return match translate_pg_catalog_query(runtime, sql) {
+        let catalog =
+            execute_with_pg_auth_context(auth_context, || translate_pg_catalog_query(runtime, sql));
+        return match catalog {
             Ok(Some(result)) => runtime
                 .own_query_result(crate::runtime::RuntimeQueryResult {
                     query: sql.to_string(),
@@ -2336,7 +2377,7 @@ where
         username: session.username,
         role: session.role,
         tenant: session.tenant_id,
-        _lease: lease,
+        lease,
     })))
 }
 
@@ -4733,6 +4774,53 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pgwire_closes_the_connections_of_a_changed_user() {
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        runtime.set_auth_store(Arc::clone(&auth));
+        runtime.execute_query("CREATE TABLE kept (id INT)").unwrap();
+        let cases = crate::auth::store::LOGIN_ENDINGS
+            .into_iter()
+            .flat_map(|ending| [(ending, false), (ending, true)]);
+        for ((ending, end_login), in_transaction) in cases {
+            let _ = auth.delete_user("alice");
+            auth.create_user("alice", "secret", Role::Write).unwrap();
+            let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+            let rt = Arc::clone(&runtime);
+            let server = tokio::spawn(async move {
+                let config = Arc::new(PgWireConfig::default());
+                let _ = handle_connection(server_io, rt, config, None, Default::default()).await;
+            });
+            write_startup_params(&mut client, &[("user", "alice")]).await;
+            read_backend_frame(&mut client).await;
+            write_frontend_frame(&mut client, b'p', cstring_body("secret")).await;
+            read_until_ready(&mut client).await;
+            if in_transaction {
+                for sql in ["BEGIN", "INSERT INTO kept (id) VALUES (1)"] {
+                    write_frontend_frame(&mut client, b'Q', cstring_body(sql)).await;
+                    let replies = read_until_ready(&mut client).await;
+                    assert!(replies.iter().all(|(tag, _)| *tag != b'E'), "{sql}");
+                }
+            }
+            end_login(&auth);
+            // The client sends nothing more, and the connection still ends.
+            let refused = read_backend_frame(&mut client);
+            let (tag, body) = tokio::time::timeout(std::time::Duration::from_secs(30), refused)
+                .await
+                .unwrap_or_else(|_| panic!("{ending}: the connection stays open"));
+            assert_eq!(tag, b'E', "{ending}");
+            assert!(String::from_utf8_lossy(&body).contains("57P01"));
+            server.await.unwrap();
+            let kept = runtime.execute_query("SELECT id FROM kept").unwrap();
+            assert!(kept.result.records.is_empty(), "{ending}");
+        }
+    }
+
     #[tokio::test]
     async fn pgwire_password_auth_installs_statement_identity() {
         let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
@@ -4781,6 +4869,136 @@ mod tests {
 
         write_frontend_frame(&mut client_io, b'X', Vec::new()).await;
         server.await.unwrap();
+    }
+
+    /// Drivers read these views for every user, most of them with the extended
+    /// protocol. Both protocols answer, and name only what the user may read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalog_views_name_only_what_the_user_may_read() {
+        const VIEWS: [(&str, &str); 6] = [
+            ("pg_catalog.pg_tables", "shown"),
+            ("information_schema.tables", "shown"),
+            ("information_schema.columns", "shown_note"),
+            ("pg_catalog.pg_indexes", "shown_index"),
+            ("pg_catalog.pg_class", "shown_index"),
+            ("pg_catalog.pg_attribute", "shown_note"),
+        ];
+        const HAS_COLUMN: &str = "SELECT count(*) FROM INFORMATION_SCHEMA.columns \
+            WHERE table_schema = CURRENT_SCHEMA() AND table_name = $1 AND column_name = $2";
+
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+        for sql in [
+            "CREATE TABLE shown (id INTEGER PRIMARY KEY, shown_note TEXT, denied_note TEXT)",
+            "CREATE INDEX shown_index ON shown (shown_note) USING HASH",
+            "CREATE TABLE hidden (id INTEGER PRIMARY KEY, hidden_note TEXT)",
+            "CREATE INDEX hidden_index ON hidden (hidden_note) USING HASH",
+            // pg_class counts the rows of such a table with a query of its own.
+            "CREATE POLICY every_row ON shown FOR SELECT USING (id > 0)",
+            "ALTER TABLE shown ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        auth.create_user("reader", "secret", Role::Write).unwrap();
+        for (user, role) in [("stranger", Role::Write), ("chief", Role::Admin)] {
+            auth.create_user_in_tenant(Some("acme"), user, "secret", role)
+                .unwrap();
+        }
+        auth.put_policy(
+            crate::auth::policies::Policy::from_json_str(
+                r#"{"id":"one-table","version":1,"statements":[
+                {"effect":"allow","actions":["select"],"resources":["table:shown"]},
+                {"effect":"deny","actions":["select"],"resources":["column:shown.denied_note"]}]}"#,
+            )
+            .expect("policy"),
+        )
+        .expect("install policy");
+        auth.attach_policy(
+            crate::auth::store::PrincipalRef::User(UserId::platform("reader")),
+            "one-table",
+        )
+        .expect("attach policy");
+        auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+
+        for (user, tenant, reads) in [
+            ("reader", None, true),
+            ("stranger", Some("acme"), false),
+            ("chief", Some("acme"), false),
+        ] {
+            let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+            let rt = Arc::clone(&runtime);
+            let server = tokio::spawn(async move {
+                let config = Arc::new(PgWireConfig::default());
+                let _ = handle_connection(server_io, rt, config, None, Default::default()).await;
+            });
+            let mut startup = vec![("user", user)];
+            startup.extend(tenant.map(|tenant| ("tenant", tenant)));
+            write_startup_params(&mut client, &startup).await;
+            read_backend_frame(&mut client).await;
+            write_frontend_frame(&mut client, b'p', cstring_body("secret")).await;
+            read_until_ready(&mut client).await;
+
+            for extended in [false, true] {
+                for (view, name) in VIEWS {
+                    let sql = format!("SELECT * FROM {view}");
+                    let seen = read_as_text(&mut client, &sql, extended, &[]).await;
+                    let case = format!("{user}, extended: {extended}, {view}: {seen:?}");
+                    let seen = seen.unwrap_or_else(|| panic!("{case}"));
+                    assert_eq!(seen.contains(name), reads, "{case}");
+                    assert!(!seen.contains("hidden"), "{case}");
+                    assert!(!seen.contains("denied_note"), "{case}");
+                }
+                // Names nothing of a user: every login gets the schema.
+                let sql = "SELECT nspname FROM pg_catalog.pg_namespace";
+                let seen = read_as_text(&mut client, sql, extended, &[]).await;
+                assert!(seen.is_some_and(|seen| seen.contains("red")), "{user}");
+            }
+            for (table, column, there) in [
+                ("shown", "shown_note", reads),
+                ("hidden", "hidden_note", false),
+            ] {
+                let seen = read_as_text(&mut client, HAS_COLUMN, true, &[table, column]).await;
+                let count = if there { "1" } else { "0" };
+                assert_eq!(seen.as_deref(), Some(count), "{user}: {table}.{column}");
+            }
+            write_frontend_frame(&mut client, b'X', Vec::new()).await;
+            server.await.unwrap();
+        }
+    }
+
+    /// The cells of a result as one text, or `None` when the server refused.
+    async fn read_as_text<S: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut S,
+        sql: &str,
+        extended: bool,
+        params: &[&str],
+    ) -> Option<String> {
+        if extended {
+            let params: Vec<_> = params.iter().map(|value| Some(value.as_bytes())).collect();
+            write_frontend_frame(client, b'P', parse_body("", sql, &[])).await;
+            write_frontend_frame(client, b'B', bind_body("", "", &[], &params, &[])).await;
+            write_frontend_frame(client, b'E', execute_body("", 0)).await;
+            write_frontend_frame(client, b'S', Vec::new()).await;
+        } else {
+            write_frontend_frame(client, b'Q', cstring_body(sql)).await;
+        }
+        let frames = read_until_ready(client).await;
+        if frames.iter().any(|(tag, _)| *tag == b'E') {
+            return None;
+        }
+        let cells = frames
+            .iter()
+            .filter(|(tag, _)| *tag == b'D')
+            .flat_map(|(_, body)| decode_data_row(body))
+            .flatten()
+            .map(|cell| String::from_utf8_lossy(&cell).into_owned())
+            .collect::<Vec<_>>();
+        Some(cells.join(" "))
     }
 
     #[tokio::test]

@@ -130,7 +130,9 @@ FROM   chat_turns;
 serialisation (`LogisticRegression::to_json()`), so you can train
 models in any Rust harness, smoke-test them, and ship the JSON to
 production without a side-car service. `MODEL_DROP(name)` archives
-every version when you're done.
+every version when you're done. On a server with login, both need a
+user with write access; where policies are in force, the `alter` or `drop`
+action on `collection:<model name>`.
 
 ## What you get for free
 

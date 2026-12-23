@@ -1,3 +1,4 @@
+use super::join_own_columns::{self, OwnColumn};
 use super::*;
 use crate::storage::query::unified::{
     sys_key_collection, sys_key_created_at, sys_key_rcollection, sys_key_updated_at,
@@ -14,6 +15,7 @@ pub(super) use reddb_engine::query::records::{
     runtime_table_record_with_col_indices, set_runtime_entity_metadata,
 };
 use reddb_rql::sql_lowering::effective_table_projections;
+use std::rc::Rc;
 
 pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str) {
     let prev_rcollection = record.get("rcollection").cloned();
@@ -582,10 +584,7 @@ pub(super) fn resolve_runtime_vector_source(
                 ))),
             }
         }
-        VectorSource::Text(text) => {
-            eprintln!("DEBUG resolve_runtime_vector_source Text({text:?})");
-            embed_runtime_vector_text(runtime, text)
-        }
+        VectorSource::Text(text) => embed_runtime_vector_text(runtime, text),
         VectorSource::Subquery(expr) => resolve_runtime_vector_subquery(runtime, expr.as_ref()),
     }
 }
@@ -1251,6 +1250,7 @@ pub(super) struct JoinRecordMerger<'a> {
     select_all_only: bool,
     prefixed_cache: HashMap<Arc<str>, Arc<str>>,
     columnar_plan: Option<ColumnarJoinPlan>,
+    own: Rc<[OwnColumn]>,
 }
 
 struct ColumnarJoinPlan {
@@ -1276,6 +1276,7 @@ impl<'a> JoinRecordMerger<'a> {
             select_all_only,
             prefixed_cache: HashMap::new(),
             columnar_plan: None,
+            own: join_own_columns::current(),
         }
     }
 
@@ -1360,7 +1361,7 @@ impl<'a> JoinRecordMerger<'a> {
         left: Option<&UnifiedRecord>,
         right: Option<&UnifiedRecord>,
     ) -> UnifiedRecord {
-        if self.select_all_only {
+        if self.select_all_only && self.own.is_empty() {
             if let (Some(l), Some(r)) = (left, right) {
                 if Self::can_use_columnar(l) && Self::can_use_columnar(r) {
                     let l_ptr = (l.columns().as_ptr(), l.columns().len());
@@ -1429,6 +1430,10 @@ impl<'a> JoinRecordMerger<'a> {
                     }
                 }
             }
+            for (name, value) in join_own_columns::named(&self.own, self.left_table_alias, &merged)
+            {
+                merged.set(&name, value);
+            }
         } else if !self.left_table_alias.is_empty() {
             merged.set(
                 &format!("{JOIN_ABSENT_RELATION}{}", self.left_table_alias),
@@ -1451,6 +1456,11 @@ impl<'a> JoinRecordMerger<'a> {
                     }
                 } else {
                     merged.set_arc(Arc::clone(key), value.clone());
+                }
+            }
+            if let Some(prefix) = self.right_prefix {
+                for (name, value) in join_own_columns::named(&self.own, prefix, right_record) {
+                    merged.set(&name, value);
                 }
             }
 

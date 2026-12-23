@@ -288,10 +288,11 @@ mod tests {
             (
                 "runtime/impl_queue.rs",
                 include_str!("../../runtime/impl_queue.rs"),
-                9,
+                10,
                 "maintenance: red.queue.meta bookkeeping (config, groups, acks, \
-                 pending, gauge counts, also on disk since #3628) — queue \
-                 message bodies are read through scan. \
+                 pending, gauge counts, also on disk since #3628, and the old \
+                 entries that a replica replaces) — queue message bodies are \
+                 read through scan. \
                  TODO(#2138 follow-up): QUEUE PENDING projects meta rows to clients",
             ),
             (

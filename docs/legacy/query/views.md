@@ -159,12 +159,17 @@ SET TENANT 'acme';
 SELECT * FROM recent_orders;   -- only 'acme' orders
 ```
 
+A regular view gives no rights of its own. To read it, a user needs the right to
+read its tables, and can then read those tables directly too. So a view does not
+hide a column. Use a [column policy or a mask](../security/permissions.md) for
+that.
+
 ## When to use which
 
 | Need | Choose |
 |------|--------|
 | Logical rename / projection of columns | Regular view |
-| Hide columns from clients | Regular view |
+| Hide columns from clients | A [column policy or a mask](../security/permissions.md) |
 | Precompute an expensive aggregate | Materialized view |
 | Refresh cached dashboards at fixed intervals | Materialized view with `REFRESH EVERY` |
 | Always-fresh reads | Regular view |

@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::catalog::CollectionModel;
+use crate::replication::cdc::ChangeOperation;
 use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditFieldEscaper, Outcome};
 use crate::runtime::ddl::polymorphic_resolver;
 use reddb_engine::catalog::ddl::declared_column_contract_from_ddl;
@@ -222,6 +223,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
+        self.refuse_name_of_a_view(&query.name)?;
 
         // Build and validate the contract before mutating storage so invalid
         // SQL types / duplicate columns do not leave partial side effects.
@@ -331,6 +333,7 @@ impl RedDBRuntime {
                     &crate::serde_json::Value::String(spec),
                 )?;
                 store.set_collection_async_window_ms(&query.name, Some(effective_ms));
+                self.definition_changed(&query.name);
             }
         }
         drop(publication);
@@ -421,6 +424,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
+        self.refuse_name_of_a_view(&query.name)?;
 
         if query.collection_model == CollectionModel::VAULT {
             self.reject_vault_transaction()?;
@@ -709,6 +713,9 @@ impl RedDBRuntime {
             if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
                 contract.declared_model = crate::catalog::CollectionModel::LEDGER;
                 contract.append_only = true;
+                // A replica that gets the CREATE again after a restart must see
+                // that it already has a later definition.
+                contract.version = contract.version.saturating_add(1);
                 self.inner
                     .db
                     .snapshot()
@@ -735,6 +742,7 @@ impl RedDBRuntime {
                 &query.allowed_signers,
                 &actor,
             )?;
+            self.definition_changed(&query.name);
         }
         Ok(result)
     }
@@ -768,9 +776,10 @@ impl RedDBRuntime {
                 schema: None,
             }),
         );
-        store
+        let genesis = store
             .insert_auto(name, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.publish_rows(ChangeOperation::Insert, name, &[genesis])?;
         // #524: prime the in-memory tip cache so the chain-tip endpoint and
         // subsequent INSERTs don't have to scan the collection to find genesis.
         if let Some(tip) = blockchain_kind::try_chain_tip_full(&store, name)? {
@@ -813,6 +822,7 @@ impl RedDBRuntime {
                 query.name
             )));
         }
+        self.refuse_name_of_a_view(&query.name)?;
 
         store
             .create_collection(&query.name)
@@ -905,6 +915,7 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.check_masked_source_stays(&query.name)?;
         // Canonical lock order across DDL and DML: topology_lock -> vault_publication_lock.
         let topology_lock = self.inner.index_store.collection_topology_lock(&query.name);
         let _topology_guard = topology_lock.write();
@@ -953,6 +964,7 @@ impl RedDBRuntime {
             &query.name,
             final_count,
         )?;
+        self.publish_collection_drop(&query.name)?;
 
         let orphaned_indices: Vec<String> = self
             .inner
@@ -1096,6 +1108,7 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.check_masked_source_stays(&query.name)?;
         if query.model.is_none() {
             if let Some(kind) = self.sketch_kind_for(&query.name) {
                 let cmd = match kind {
@@ -1257,8 +1270,24 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         self.check_legacy_uuid_writable(&query.name)?;
+        self.check_masked_column_stays(query)?;
         let ddl_store = self.db().store();
         let _publication = ddl_store.vault_publication_lock.lock();
+        let altered = self.alter_table_locked(raw_query, query);
+        // Also after an error: an earlier operation may have changed a rule.
+        let published = if ddl_store.get_collection(&query.name).is_some() {
+            self.publish_definition(&query.name)
+        } else {
+            Ok(())
+        };
+        altered.and_then(|result| published.map(|()| result))
+    }
+
+    fn alter_table_locked(
+        &self,
+        raw_query: &str,
+        query: &AlterTableQuery,
+    ) -> RedDBResult<RuntimeQueryResult> {
         if self.participates_in_foreign_key(&query.name) {
             for op in &query.operations {
                 match op {
@@ -1864,11 +1893,13 @@ impl RedDBRuntime {
         contract.version = contract.version.saturating_add(1);
         contract.updated_at_unix_ms = current_unix_ms();
         if let Some(rows) = row_backfill.filter(|rows| !rows.replacements.is_empty()) {
+            let changed: Vec<_> = rows.replacements.iter().map(|(_, row, _)| row.id).collect();
             self.inner
                 .db
                 .snapshot()
                 .save_sql_alter_with_row_backfill(contract, rows)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            self.publish_rows(ChangeOperation::Update, &query.name, &changed)?;
         } else {
             self.inner
                 .db
@@ -2031,7 +2062,7 @@ impl RedDBRuntime {
         query: &CreateVcsRefQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        let connection_id = crate::runtime::impl_core::current_connection_id();
+        let connection_id = crate::runtime::request_connection::lasting_connection_id();
         match query.kind {
             VcsRefKind::Branch => {
                 self.vcs_branch_create(crate::application::vcs::CreateBranchInput {
@@ -3000,6 +3031,7 @@ impl RedDBRuntime {
         if is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.check_masked_source_stays(name)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
@@ -3080,12 +3112,14 @@ impl RedDBRuntime {
         }
 
         if actual == CollectionModel::Queue {
-            return self.execute_queue_command(
-                raw_query,
-                &QueueCommand::Purge {
-                    queue: query.name.clone(),
-                },
-            );
+            let purge = QueueCommand::Purge {
+                queue: query.name.clone(),
+            };
+            // As for a table, TRUNCATE has a permission of its own and removes
+            // every message, whatever the row policies say.
+            return super::queue_policies::as_server(|| {
+                self.execute_queue_command(raw_query, &purge)
+            });
         }
 
         // Count before wiping so we can emit the aggregated truncate event.
@@ -3109,7 +3143,7 @@ impl RedDBRuntime {
         ))
     }
 
-    fn truncate_collection_entities(&self, name: &str) -> RedDBResult<u64> {
+    pub(super) fn truncate_collection_entities(&self, name: &str) -> RedDBResult<u64> {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(name)?;
@@ -3144,9 +3178,7 @@ impl RedDBRuntime {
             return Ok(0);
         }
 
-        let deleted_ids = store
-            .delete_batch(name, &ids)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let deleted_ids = self.delete_all_rows(name, &ids)?;
         for id in &deleted_ids {
             store.context_index().remove_entity(*id);
         }
@@ -3175,6 +3207,7 @@ impl RedDBRuntime {
             name,
             final_count,
         )?;
+        self.publish_collection_drop(name)?;
 
         let topology_lock = self.inner.index_store.collection_topology_lock(name);
         let _topology_guard = topology_lock.write();

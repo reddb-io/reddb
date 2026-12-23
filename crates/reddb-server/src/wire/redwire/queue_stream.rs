@@ -27,9 +27,12 @@ use reddb_wire::redwire::{
 
 use super::output_stream::FrameTx;
 use super::queue_wait as qw;
-use crate::auth::{Role, UserId};
 use crate::runtime::queue_wait_registry::WaitOutcome;
-use crate::runtime::RedDBRuntime;
+use crate::runtime::{QueueCaller, RedDBRuntime};
+
+/// How long an idle subscription waits before it checks again what it may read.
+/// Every delivery checks that first, however short the wait was.
+const IDLE_RECHECK: Duration = Duration::from_secs(5);
 
 /// Per-subscription shared credit & cancellation control block.
 pub(crate) struct QueueSubscriptionState {
@@ -328,15 +331,12 @@ pub(crate) fn run_queue_ack(
 }
 
 /// Spawn a persistent credit-based push/prefetch consumer task on `queue_wait_tasks`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_queue_subscribe_task(
     runtime: Arc<RedDBRuntime>,
     out_tx: FrameTx,
     subs: Arc<QueueSubscriptionRegistry>,
     frame: Frame,
-    auth_identity: Option<(String, Role)>,
-    auth_principal: Option<UserId>,
-    tenant: Option<String>,
+    caller: QueueCaller,
 ) {
     let corr_id = frame.correlation_id;
     let sid = frame.stream_id;
@@ -373,9 +373,7 @@ pub(crate) async fn run_queue_subscribe_task(
             &req.group,
             &req.consumer,
             usize::from(req.max_batch),
-            auth_identity.clone(),
-            auth_principal.clone(),
-            tenant.clone(),
+            caller.clone(),
         )
         .await
     {
@@ -425,6 +423,15 @@ pub(crate) async fn run_queue_subscribe_task(
     #[cfg(target_family = "wasm")]
     let is_clustered = false;
     let mut consecutive_empty: u32 = 0;
+    // The error ends the subscription, and the client sees why.
+    let fail = |err: crate::RedDBError| {
+        qw::build_queue_wait_error_frame(
+            corr_id,
+            sid,
+            qw::WAIT_FAILED_CODE,
+            &crate::api::client_facing_message(&err),
+        )
+    };
 
     loop {
         if state.is_cancelled() || registry.is_cancelled() {
@@ -442,9 +449,28 @@ pub(crate) async fn run_queue_subscribe_task(
                 continue;
             }
             tokio::select! {
-                _ = &mut credit_fut => continue,
+                _ = &mut credit_fut => {}
                 _ = &mut cancel_fut => break,
+                // In a cluster the owner of the queue checks each delivery.
+                _ = tokio::time::sleep(IDLE_RECHECK), if !is_clustered => {
+                    let allowed = runtime
+                        .redwire_queue_subscribe_check(
+                            &req.queue,
+                            &resolved_group,
+                            &req.consumer,
+                            caller.clone(),
+                        )
+                        .await;
+                    if let Err(err) = allowed {
+                        if let Ok(ef) = fail(err) {
+                            let _ = out_tx.send_frame(ef).await;
+                        }
+                        subs.remove(sid);
+                        return;
+                    }
+                }
             }
+            continue;
         }
 
         // Snapshot wake generation BEFORE probing so concurrent pushes never miss a wake.
@@ -456,20 +482,13 @@ pub(crate) async fn run_queue_subscribe_task(
                 &resolved_group,
                 &req.consumer,
                 claim_limit,
-                auth_identity.clone(),
-                auth_principal.clone(),
-                tenant.clone(),
+                caller.clone(),
             )
             .await
         {
             Ok(pair) => pair,
             Err(err) => {
-                if let Ok(ef) = qw::build_queue_wait_error_frame(
-                    corr_id,
-                    sid,
-                    qw::WAIT_FAILED_CODE,
-                    &crate::api::client_facing_message(&err),
-                ) {
+                if let Ok(ef) = fail(err) {
                     let _ = out_tx.send_frame(ef).await;
                 }
                 subs.remove(sid);
@@ -518,7 +537,7 @@ pub(crate) async fn run_queue_subscribe_task(
         let max_park = if is_clustered {
             crate::runtime::impl_queue::clustered_wait_poll_interval(consecutive_empty)
         } else {
-            Duration::from_secs(5)
+            IDLE_RECHECK
         };
         consecutive_empty = consecutive_empty.saturating_add(1);
         let park_horizon = match next_available_at_ns {

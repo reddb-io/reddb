@@ -16,7 +16,7 @@ const OUTBOX_KEY: &str = "replication.transaction_outbox";
 const OUTBOX_BINARY_MAGIC: &[u8; 4] = b"RBO1";
 // Members are hex-encoded inside the envelope and again by the JSON stream.
 // Leave room below the default 32 MiB gRPC message bound for both expansions.
-const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PENDING_RECORDS: usize = 65_536;
 
 /// In-memory index of durable primary outbox rows eliminating per-commit full
@@ -1792,6 +1792,13 @@ impl RedDBRuntime {
 
         let (first_lsn, last, outbox_id, durable_records, retired_deletes, pending_wal) = {
             let _storage = store.vault_publication_lock.lock();
+            forget_outdated_rows(&store, &mut records)?;
+            if records.is_empty() {
+                store
+                    .append_deferred_store_wal_actions(actions)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                return Ok(0);
+            }
             let _publication = self.inner.logical_publication.lock();
             let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
             if outbox_xid != 0 {
@@ -2036,7 +2043,7 @@ impl RedDBRuntime {
         Ok(last)
     }
 
-    fn persist_logical_outbox(
+    pub(super) fn persist_logical_outbox(
         &self,
         mut records: Vec<ChangeRecord>,
         outbox_xid: u64,
@@ -2044,6 +2051,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
+        forget_outdated_rows(&store, &mut records)?;
         if records.is_empty() {
             return store
                 .append_deferred_store_wal_actions(actions)
@@ -2258,6 +2266,40 @@ impl RedDBRuntime {
         self.persist_logical_outbox(vec![envelope], 0, DeferredStoreWalActions::default())?;
         self.recover_transactional_replication()?;
         Ok(())
+    }
+
+    pub(super) fn publish_access_records(&self, records: Vec<ChangeRecord>) -> RedDBResult<()> {
+        let envelopes = records.iter().map(Self::catalog_envelope);
+        let envelopes = envelopes.collect::<RedDBResult<Vec<_>>>()?;
+        self.persist_logical_outbox(envelopes, 0, DeferredStoreWalActions::default())?;
+        self.recover_transactional_replication()
+    }
+
+    /// A catalog record travels alone in a transaction envelope.
+    pub(super) fn catalog_envelope(record: &ChangeRecord) -> RedDBResult<ChangeRecord> {
+        let member = record.encode_compact();
+        if member.len() > crate::transport::max_replicated_entity_bytes() {
+            return Err(RedDBError::InvalidOperation(format!(
+                "{} exceeds replication size limit",
+                record.operation.as_wire_str()
+            )));
+        }
+        let mut envelope =
+            ChangeRecord::for_transaction(0, record.timestamp, Vec::new()).with_term(record.term);
+        envelope.refresh_records = Some(vec![member]);
+        envelope.metadata = Some(record.operation.as_wire_str().into());
+        Ok(envelope)
+    }
+
+    /// Add a change that is only stored while its transaction commits.
+    pub(super) fn stage_commit_record(
+        &self,
+        connection_id: u64,
+        xid: u64,
+        record: ChangeRecord,
+    ) -> RedDBResult<()> {
+        let mut pending = self.inner.pending_logical_records.lock();
+        pending.entry(connection_id).or_default().push(xid, record)
     }
 
     fn create_replicated_catalog(
@@ -2640,6 +2682,41 @@ impl RedDBRuntime {
     }
 }
 
+/// Rows can still wait to be sent when their collection is dropped, or when the
+/// view they belong to gets another definition, for example in an open
+/// transaction. Sent after that, they would bring back the collection or the
+/// old rows on the replicas. The caller holds the publication lock.
+fn forget_outdated_rows(store: &UnifiedStore, records: &mut Vec<ChangeRecord>) -> RedDBResult<()> {
+    use super::continuous_materialized_view::{load, of_refresh};
+    let is_current = |record: &ChangeRecord| -> RedDBResult<bool> {
+        if !matches!(
+            record.operation,
+            ChangeOperation::Insert
+                | ChangeOperation::Update
+                | ChangeOperation::Delete
+                | ChangeOperation::Refresh
+        ) {
+            return Ok(true);
+        }
+        if store.get_collection(&record.collection).is_none() {
+            return Ok(false);
+        }
+        if record.operation != ChangeOperation::Refresh {
+            return Ok(true);
+        }
+        let view = of_refresh(record)?;
+        Ok(view.is_none() || view == load(store, &record.collection)?)
+    };
+    let mut result = Ok(());
+    records.retain(|record| {
+        is_current(record).unwrap_or_else(|error| {
+            result = Err(error);
+            false
+        })
+    });
+    result
+}
+
 fn replication_crash_point(point: &str) {
     #[cfg(debug_assertions)]
     if std::env::var("REDDB_TRANSACTION_REPLICATION_CRASH_AT")
@@ -2887,7 +2964,18 @@ mod receipt_tests {
             let crashed = directory.path().join("crashed");
             b406_copy(&files, &crashed);
             let restarted = b406_open_primary(&crashed.join("fence.rdb"));
-            assert_eq!(b406_published(&restarted, base), [base + 1, base + 2]);
+            assert_eq!(b406_published(&restarted, base)[..2], [base + 1, base + 2]);
+            // A start only adds the definition of the vault.
+            let primary = restarted.primary_replication().unwrap();
+            let spool = primary.logical_wal_spool.as_ref().unwrap();
+            for (_, record) in spool.read_since(base + 2, 10).unwrap() {
+                let envelope = ChangeRecord::decode(&record).unwrap();
+                let members = envelope.refresh_records.unwrap();
+                assert_eq!(members.len(), 1);
+                let record = ChangeRecord::decode(&members[0]).unwrap();
+                let added = (record.operation, record.collection.as_str());
+                assert_eq!(added, (ChangeOperation::AccessRules, "red.vault"));
+            }
 
             if earlier_fails {
                 rt.abort_staged_primary_outbox(earlier, "injected");
@@ -3684,6 +3772,18 @@ mod receipt_tests {
         cursor
     }
 
+    /// Every start of a primary sends the rules of its vault again.
+    fn assert_only_vault_rules(records: &[ChangeRecord]) {
+        let [record] = records else {
+            panic!("{records:?}");
+        };
+        let members = record.refresh_records.as_ref().expect("members");
+        let member = ChangeRecord::decode(&members[0]).expect("member");
+        assert_eq!(members.len(), 1);
+        assert_eq!(member.operation, ChangeOperation::AccessRules);
+        assert_eq!(member.collection, "red.vault");
+    }
+
     fn assert_last_document_rejected(last: &str, expected_error: &str, unique: bool) {
         let dir = tempfile::tempdir().unwrap();
         let primary_path = dir.path().join("primary.rdb");
@@ -3708,13 +3808,8 @@ mod receipt_tests {
         }
         let primary = b91_open_primary(&primary_path);
         let replica = b91_open_replica(&replica_path);
-        assert_eq!(
-            primary.primary_replication().unwrap().current_logical_lsn(),
-            cursor
-        );
-        let (end, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
-        assert_eq!(end, cursor);
-        assert!(records.is_empty());
+        let (_, records) = b91_apply_spool_to_replica(&primary, &replica, cursor);
+        assert_only_vault_rules(&records);
         assert_documents(&primary, 0);
         assert_documents(&replica, 0);
     }
@@ -3768,10 +3863,8 @@ mod receipt_tests {
         }
         let primary = b91_open_primary(&primary_path);
         let replica = b91_open_replica(&replica_path);
-        assert_eq!(
-            primary.primary_replication().unwrap().current_logical_lsn(),
-            cursor + 1
-        );
+        let (_, records) = b91_apply_spool_to_replica(&primary, &replica, cursor + 1);
+        assert_only_vault_rules(&records);
         assert_documents(&primary, 100);
         assert_documents(&replica, 100);
     }

@@ -30,6 +30,7 @@ impl RedDBRuntime {
         if crate::runtime::is_system_schema_name(name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        self.refuse_name_of_a_view(name)?;
         self.db()
             .store()
             .create_collection(name)
@@ -40,7 +41,8 @@ impl RedDBRuntime {
         }
         self.db()
             .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.publish_definition(name)
     }
 
     /// Run `DROP COLLECTION` for a collection of any model, so authorization,

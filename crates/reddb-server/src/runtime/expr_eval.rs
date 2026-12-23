@@ -16,6 +16,8 @@
 //! - `Projection::Expression` once the planner flips from Filter
 //!   to Expr for scalar projection bodies.
 
+use super::authz::privilege::semantic_cache_scope;
+use super::function_access::{check_function_access, is_checked};
 use super::join_filter::resolve_runtime_field;
 use std::collections::{HashMap, HashSet};
 
@@ -143,9 +145,7 @@ pub(super) fn try_evaluate_projection_function(
             return try_evaluate_runtime_expr_with_db(db, &expression, source, None, None);
         }
     }
-    Ok(super::join_filter::evaluate_scalar_function_with_db(
-        db, name, arguments, source,
-    ))
+    super::join_filter::try_evaluate_scalar_function_with_db(db, name, arguments, source)
 }
 
 fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
@@ -279,6 +279,9 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
                 .map_err(|message| crate::RedDBError::Query(message.into()));
         }
+        if let (Some(db), true) = (self.db, is_checked(name)) {
+            return try_dispatch_checked_function(db, name, args);
+        }
         if let Some(function) = ConditionalFunction::from_name(name) {
             return function.evaluate(args).map(Some).ok_or_else(|| {
                 let argument_types: Vec<_> = args.iter().map(Value::data_type).collect();
@@ -336,10 +339,8 @@ fn try_evaluate_runtime_kv_function(
         return Ok(None);
     };
     if let Some(db) = db {
-        if super::execution_context::kv_read_permitted(&collection, &key) {
-            if let Some(value) = try_lookup_latest_kv_value(db, &collection, &key)? {
-                return Ok(Some(value));
-            }
+        if let Some(value) = try_kv_function_value(db, &collection, &key)? {
+            return Ok(Some(value));
         }
     }
     match args.get(2) {
@@ -396,6 +397,9 @@ impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeE
         }
     }
     fn evaluate_function(&self, name: &str, args: &[Value]) -> Option<Value> {
+        if let (Some(db), true) = (self.db, is_checked(name)) {
+            return try_dispatch_checked_function(db, name, args).unwrap_or(Some(Value::Null));
+        }
         // ML and semantic-cache scalars live on the `RedDB` handle
         // (model registry, shared cache). Route them before the
         // db-less builtin dispatcher so the values land with full
@@ -475,6 +479,54 @@ impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeE
         }
         // The shared walk has already uppercased the function name.
         dispatch_builtin_function(name, args)
+    }
+}
+
+/// Run a function that reads or changes what an argument names, if the caller
+/// may. Every call of a checked function must come through here.
+pub(super) fn try_dispatch_checked_function(
+    db: &RedDB,
+    name: &str,
+    args: &[Value],
+) -> crate::RedDBResult<Option<Value>> {
+    check_function_access(db, name, args)?;
+    Ok(match name {
+        "TS_ADAPTIVE_WINDOW" => dispatch_ts_adaptive_function(db, name, args),
+        "MODEL_REGISTER" | "MODEL_DROP" => dispatch_model_function(db, name, args),
+        name if name.starts_with("CA_") => dispatch_ca_function(db, name, args),
+        name => dispatch_hypertable_retention(db, name, args),
+    })
+}
+
+pub(super) fn kv_function_value(db: &RedDB, collection: &str, key: &str) -> Option<Value> {
+    try_kv_function_value(db, collection, key).ok().flatten()
+}
+
+/// The value of `KV(collection, key)` for the user who runs the statement.
+fn try_kv_function_value(
+    db: &RedDB,
+    collection: &str,
+    key: &str,
+) -> crate::RedDBResult<Option<Value>> {
+    use super::execution_context::{
+        begin_universal_source_read, kv_read_permitted, row_policies_limit_caller,
+    };
+
+    // #1743 — `KV('red.config', …)` is the same leak surface as `$config`, so
+    // it needs `config:read`. Other collections need SELECT.
+    if !kv_read_permitted(collection, key) {
+        return Ok(None);
+    }
+    if crate::storage::UnifiedStore::canonical_collection(collection) == "red.config" {
+        return try_lookup_latest_kv_value(db, collection, key);
+    }
+    match begin_universal_source_read() {
+        // Lowercase for the reason given in `try_lookup_latest_kv_value`.
+        Some(runtime) => {
+            super::kv_read::sql_function_value(&runtime, collection, &key.to_ascii_lowercase())
+        }
+        None if !row_policies_limit_caller() => try_lookup_latest_kv_value(db, collection, key),
+        None => Ok(None),
     }
 }
 
@@ -564,13 +616,8 @@ fn evaluate_runtime_kv_function(
     let collection = expr_path_text(args.first()?)?;
     let key = expr_path_text(args.get(1)?)?;
     if let Some(db) = db {
-        // #1743 — `KV('red.config', …)` is the same leak surface as `$config`;
-        // gate config-collection reads on `config:read`. Other collections are
-        // unaffected.
-        if crate::runtime::impl_core::kv_read_permitted(&collection, &key) {
-            if let Some(value) = lookup_latest_kv_value(db, &collection, &key) {
-                return Some(value);
-            }
+        if let Some(value) = kv_function_value(db, &collection, &key) {
+            return Some(value);
         }
     }
     args.get(2)
@@ -695,15 +742,15 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
             }
         }
         "SEMANTIC_CACHE_GET" => {
-            let _ns = args.first()?;
+            let scope = semantic_cache_scope(args.first()?);
             let embedding = feature_vector_from_value(args.get(1)?)?;
-            Some(match db.semantic_cache().lookup(&embedding) {
+            Some(match db.semantic_cache().lookup(&scope, &embedding) {
                 Some(resp) => Value::text(resp),
                 None => Value::Null,
             })
         }
         "SEMANTIC_CACHE_PUT" => {
-            let _ns = args.first()?;
+            let scope = semantic_cache_scope(args.first()?);
             let prompt = match args.get(1)? {
                 Value::Text(s) => s.to_string(),
                 other => format!("{:?}", other),
@@ -714,7 +761,7 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
             };
             let embedding = feature_vector_from_value(args.get(3)?)?;
             db.semantic_cache()
-                .insert(prompt, response, embedding, None);
+                .insert(scope, prompt, response, embedding, None);
             Some(Value::Boolean(true))
         }
         "EMBED" => {

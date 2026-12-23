@@ -226,14 +226,80 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
     visit(filter, &columns);
 }
 
+/// Whether `field` is a field inside an object: `deep.org` arrives as the
+/// column `org` of a table `deep`. A name before the dot that stands for the
+/// row itself is none, so `body.org` of a document is its field `org`. The
+/// internal number of the row is never one of those fields.
+pub(crate) fn names_nested_field(db: &RedDB, table: &str, alias: &str, field: &FieldRef) -> bool {
+    use crate::catalog::CollectionModel;
+    let FieldRef::TableColumn {
+        table: before_dot,
+        column,
+    } = field
+    else {
+        return false;
+    };
+    if before_dot.is_empty() || runtime_table_context_matches(before_dot, Some(table), Some(alias))
+    {
+        return false;
+    }
+    let whole_row = match db
+        .collection_contract_arc(table)
+        .map(|contract| contract.declared_model)
+    {
+        Some(CollectionModel::Document) => "body",
+        Some(CollectionModel::TimeSeries(_)) => "tags",
+        Some(CollectionModel::Graph(_)) => "properties",
+        // `FROM any` reads every collection and has no index.
+        None if is_universal_query_source(table) => return false,
+        _ => return true,
+    };
+    before_dot != whole_row || matches!(column.as_str(), "rid" | "entity_id")
+}
+
+/// Keep every shortcut away from the conditions on a field inside an object.
+///
+/// An index, the bounds of a segment and the lookup by `rid` go by the name
+/// after the dot. They would take a top-level `org` for `deep.org`, and rows
+/// would be missing. No shortcut looks inside a `NOT`, and two of them leave a
+/// condition as it is. The other conditions of an `AND` keep their index.
+pub(crate) fn hide_nested_fields(db: &RedDB, table: &str, alias: &str, filter: &mut Filter) {
+    let nested = |field: &FieldRef| names_nested_field(db, table, alias, field);
+    let nested_place = |expr: &Expr| {
+        matches!(expr, Expr::FunctionCall { name, args, .. }
+            if (name.eq_ignore_ascii_case("HAVERSINE")
+                || name.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("GEO_")))
+                && matches!(args.first(), Some(Expr::Column { field, .. }) if nested(field)))
+    };
+    let hide = match &*filter {
+        Filter::Compare { field, .. }
+        | Filter::In { field, .. }
+        | Filter::Between { field, .. }
+        | Filter::IsNull(field)
+        | Filter::IsNotNull(field)
+        | Filter::Like { field, .. }
+        | Filter::StartsWith { field, .. }
+        | Filter::EndsWith { field, .. }
+        | Filter::Contains { field, .. } => nested(field),
+        Filter::CompareFields { left, right, .. } => nested(left) || nested(right),
+        // `GEO_DISTANCE(deep.place, ...)` has an index of its own kind.
+        Filter::CompareExpr { lhs, rhs, .. } => nested_place(lhs) || nested_place(rhs),
+        Filter::And(..) | Filter::Or(..) | Filter::Not(_) => false,
+    };
+    if hide {
+        let condition = std::mem::replace(filter, Filter::IsNull(FieldRef::column("", "")));
+        *filter = Filter::Not(Box::new(Filter::Not(Box::new(condition))));
+    } else if let Filter::And(left, right) | Filter::Or(left, right) = filter {
+        hide_nested_fields(db, table, alias, left);
+        hide_nested_fields(db, table, alias, right);
+    }
+}
+
 pub(crate) fn bound_table_filter(db: &RedDB, query: &TableQuery) -> Option<Filter> {
     let mut filter = effective_table_filter(query)?;
-    bind_typed_filter(
-        db,
-        &query.table,
-        query.alias.as_deref().unwrap_or(&query.table),
-        &mut filter,
-    );
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    bind_typed_filter(db, &query.table, alias, &mut filter);
+    hide_nested_fields(db, &query.table, alias, &mut filter);
     Some(filter)
 }
 
@@ -719,6 +785,16 @@ pub(crate) fn resolve_entity_document_path(
     let (root, tail) = segments.split_first()?;
 
     if let Some(row) = entity.data.as_row() {
+        // A document keeps its fields in `body`. Read them in the order SELECT
+        // does: a name that contains the dots, then the path below its root.
+        if let Some(Value::Json(bytes)) = row.get_field("body").filter(|_| root != "body") {
+            if let Some(value) = crate::document_body::read_body_field(bytes, path) {
+                return Some(value);
+            }
+            if let Some(value) = crate::document_body::read_body_field(bytes, root) {
+                return resolve_runtime_document_path_from_value(&value, tail);
+            }
+        }
         if let Some(value) = row.get_field(root) {
             if tail.is_empty() {
                 return Some(value.clone());
@@ -757,6 +833,16 @@ pub(crate) fn resolve_entity_document_path(
             return Some(root_value);
         }
         return resolve_runtime_document_path_from_value(&root_value, tail);
+    }
+
+    if let EntityData::QueueMessage(ref message) = entity.data {
+        if root != "payload" {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some(message.payload.clone());
+        }
+        return resolve_runtime_document_path_from_value(&message.payload, tail);
     }
 
     None

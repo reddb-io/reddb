@@ -1011,7 +1011,12 @@ fn entity_row_snapshot(entity: &crate::storage::UnifiedEntity) -> Option<Vec<(St
             if snapshot.is_empty() {
                 return None;
             }
-            let tenant = row.get_field("tenant_id").cloned().unwrap_or(Value::Null);
+            // A column of that name keeps its own value.
+            let tenant = match row.get_field("tenant") {
+                Some(own) => own,
+                None => row.get_field("tenant_id").unwrap_or(&Value::Null),
+            }
+            .clone();
             let kind = match row_item_kind(entity) {
                 Some(RowItemKind::Kv) => "kv",
                 Some(RowItemKind::Document) => "document",

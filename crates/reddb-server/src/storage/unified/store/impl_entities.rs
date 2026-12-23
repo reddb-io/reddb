@@ -88,6 +88,7 @@ impl UnifiedStore {
         metadata: Metadata,
     ) -> Result<(), StoreError> {
         assert!(matches!(entity.data, EntityData::Row(_)));
+        super::secret_guard::ensure_protected(collection, &entity)?;
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.into()))?;
@@ -1120,6 +1121,7 @@ impl UnifiedStore {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
         self.ensure_entity_format_supported(&entity)?;
+        super::secret_guard::ensure_protected(collection, &entity)?;
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
@@ -1231,6 +1233,7 @@ impl UnifiedStore {
         let collection = Self::canonical_collection(collection);
         for entity in &entities {
             self.ensure_entity_format_supported(entity)?;
+            super::secret_guard::ensure_protected(collection, entity)?;
         }
         if collection.starts_with("red.") {
             for entity in &mut entities {
@@ -1564,10 +1567,11 @@ impl UnifiedStore {
         entities: Vec<UnifiedEntity>,
         pre_serialized: Option<Vec<Vec<u8>>>,
     ) -> Result<(Vec<EntityId>, Option<StoreWalAction>), StoreError> {
+        let collection = Self::canonical_collection(collection);
         for entity in &entities {
             self.ensure_entity_format_supported(entity)?;
+            super::secret_guard::ensure_protected(collection, entity)?;
         }
-        let collection = Self::canonical_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
@@ -1620,10 +1624,11 @@ impl UnifiedStore {
         ),
         StoreError,
     > {
+        let collection = Self::canonical_collection(collection);
         for entity in &entities {
             self.ensure_entity_format_supported(entity)?;
+            super::secret_guard::ensure_protected(collection, entity)?;
         }
-        let collection = Self::canonical_collection(collection);
         let publication = self.lock_publication_for_collection(collection);
         let ids = manager.bulk_insert_preserving_sequence(entities)?;
         let immutable_base = self.immutable_paged_base()?;
@@ -1812,6 +1817,7 @@ impl UnifiedStore {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
         self.ensure_entity_format_supported(&entity)?;
+        super::secret_guard::ensure_protected(collection, &entity)?;
         // Include the WAL append in the checkpoint publication fence.
         let mut publication = Some(self.lock_publication_for_collection(collection));
         let manager = self.get_or_create_collection(collection);
@@ -1983,6 +1989,7 @@ impl UnifiedStore {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
         self.ensure_entity_format_supported(&entity)?;
+        super::secret_guard::ensure_protected(collection, &entity)?;
         let _publication = self.vault_publication_lock.lock();
         let manager = self.get_or_create_collection(collection);
         let mut entity = entity;
@@ -2417,6 +2424,7 @@ impl UnifiedStore {
     {
         super::config_keys::validate_config_entity(collection, &new_version)?;
         self.ensure_entity_replicable(&new_version)?;
+        super::secret_guard::ensure_update_protected(collection, &old_version, &new_version)?;
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;

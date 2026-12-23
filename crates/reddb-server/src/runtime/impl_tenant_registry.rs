@@ -143,69 +143,69 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let descriptors = crate::runtime::continuous_materialized_view::load_all(store.as_ref())?;
         for descriptor in descriptors {
-            let parsed = match reddb_rql::parser::parse(&descriptor.source_sql) {
-                Ok(qc) => qc,
-                Err(err) => {
+            match self.load_materialized_view(&descriptor) {
+                Err(RedDBError::Query(detail)) => {
                     crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
                         collection:
                             crate::runtime::continuous_materialized_view::CATALOG_COLLECTION
                                 .to_string(),
-                        detail: format!(
-                            "failed to re-parse materialized-view source for {}: {err}",
-                            descriptor.name
-                        ),
+                        detail,
                     }
                     .emit_global();
-                    continue;
                 }
-            };
-            let reddb_rql::ast::QueryExpr::CreateView(create) = parsed.query else {
-                crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
-                    collection: crate::runtime::continuous_materialized_view::CATALOG_COLLECTION
-                        .to_string(),
-                    detail: format!(
-                        "materialized-view source for {} did not re-parse as CREATE VIEW",
-                        descriptor.name
-                    ),
-                }
-                .emit_global();
-                continue;
-            };
-            // Populate in-memory view registry.
-            let view_name = create.name.clone();
-            self.inner
-                .views
-                .write()
-                .insert(view_name.clone(), Arc::new(create));
-            // Materialized cache slot (data empty until next REFRESH).
-            use crate::storage::cache::result::{MaterializedViewDef, RefreshPolicy};
-            let refresh = match descriptor.refresh_every_ms {
-                Some(ms) => RefreshPolicy::Periodic(std::time::Duration::from_millis(ms)),
-                None => RefreshPolicy::Manual,
-            };
-            let def = MaterializedViewDef {
-                name: view_name.clone(),
-                query: format!("<parsed view {}>", view_name),
-                dependencies: descriptor.source_collections.clone(),
-                refresh,
-                retention_duration_ms: descriptor.retention_duration_ms,
-            };
-            self.inner.materialized_views.write().register(def);
-            if let Err(err) = self.ensure_materialized_view_backing(&view_name) {
-                crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
-                    collection: crate::runtime::continuous_materialized_view::CATALOG_COLLECTION
-                        .to_string(),
-                    detail: format!(
-                        "failed to rehydrate backing collection for materialized view {view_name}: {err}"
-                    ),
-                }
-                .emit_global();
+                loaded => loaded?,
             }
         }
         // A rehydrated view shape may differ from any plans the cache
         // bootstrapped before this method ran — flush to be safe.
         self.invalidate_plan_cache();
         Ok(())
+    }
+
+    /// Put a stored view definition in the in-memory registries. One that
+    /// cannot be used is a `Query` error.
+    pub(super) fn load_materialized_view(
+        &self,
+        descriptor: &crate::runtime::continuous_materialized_view::MaterializedViewDescriptor,
+    ) -> RedDBResult<()> {
+        let parsed = reddb_rql::parser::parse(&descriptor.source_sql).map_err(|err| {
+            RedDBError::Query(format!(
+                "failed to re-parse materialized-view source for {}: {err}",
+                descriptor.name
+            ))
+        })?;
+        let reddb_rql::ast::QueryExpr::CreateView(create) = parsed.query else {
+            return Err(RedDBError::Query(format!(
+                "materialized-view source for {} did not re-parse as CREATE VIEW",
+                descriptor.name
+            )));
+        };
+        // Populate in-memory view registry.
+        let view_name = create.name.clone();
+        self.inner
+            .views
+            .write()
+            .insert(view_name.clone(), Arc::new(create));
+        // Materialized cache slot (data empty until next REFRESH).
+        use crate::storage::cache::result::{MaterializedViewDef, RefreshPolicy};
+        let refresh = match descriptor.refresh_every_ms {
+            Some(ms) => RefreshPolicy::Periodic(std::time::Duration::from_millis(ms)),
+            None => RefreshPolicy::Manual,
+        };
+        let def = MaterializedViewDef {
+            name: view_name.clone(),
+            query: format!("<parsed view {}>", view_name),
+            dependencies: descriptor.source_collections.clone(),
+            refresh,
+            retention_duration_ms: descriptor.retention_duration_ms,
+        };
+        self.inner.materialized_views.write().register(def);
+        self.ensure_materialized_view_backing(&view_name)
+            .map_err(|err| {
+                RedDBError::Query(format!(
+                    "failed to rehydrate backing collection for materialized view {view_name}: {err}"
+                ))
+            })
     }
 
     pub(crate) fn rehydrate_declared_column_schemas(&self) {
@@ -219,7 +219,17 @@ impl RedDBRuntime {
             let Some(manager) = store.get_collection(&contract.name) else {
                 continue;
             };
-            manager.set_column_schema_if_empty(columns);
+            manager.set_column_schema_if_empty(columns.clone());
+            let unnamed = manager.name_positional_rows(&columns);
+            if unnamed > 0 {
+                // Printed: this runs before the server has set up its log.
+                eprintln!(
+                    "warning: {unnamed} rows of {} from an old version have no column names and \
+                     stay without them, so queries can miss them or read the wrong column; check \
+                     these rows and insert them again with column names",
+                    contract.name
+                );
+            }
             manager.compact_recovered_rows();
         }
     }
@@ -498,7 +508,7 @@ impl RedDBRuntime {
 
     /// Drop the auto-generated tenant index, if one exists. Called from
     /// `unregister_tenant_table` so DISABLE TENANCY / DROP TABLE clean up.
-    fn drop_tenant_index(&self, table: &str) {
+    pub(super) fn drop_tenant_index(&self, table: &str) {
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
         let _topology_guard = topology_lock.write();
         let index_name = format!("__tenant_idx_{table}");

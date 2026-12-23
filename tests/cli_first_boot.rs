@@ -1250,7 +1250,11 @@ fn http_post(addr: &str, path: &str, token: Option<&str>, body: &str) -> (u16, S
 }
 
 fn customer_login(addr: &str) -> String {
-    let body = format!(r#"{{"username":"admin","password":"{CUSTOMER_PASSWORD}"}}"#);
+    login(addr, "admin", CUSTOMER_PASSWORD)
+}
+
+fn login(addr: &str, username: &str, password: &str) -> String {
+    let body = serde_json::json!({ "username": username, "password": password }).to_string();
     let (status, text) = http_post(addr, "/auth/login", None, &body);
     assert_eq!(status, 200, "login: {text}");
     let value: serde_json::Value = serde_json::from_str(&text).expect("login json");
@@ -1425,6 +1429,107 @@ fn no_create_if_missing_reopens_existing_store_with_its_data() {
         rows.contains("kept-across-restart"),
         "reopened store must keep its data; got {rows}"
     );
+}
+
+/// Each of these ways to create the first admin gives it the same rights: before
+/// and after the first `GRANT`, after `REVOKE`, and after a restart. Until the
+/// first `GRANT`, other users keep the access of their role.
+#[test]
+fn first_admin_has_the_same_rights_from_bootstrap_and_environment() {
+    const PASSWORD: &str = "first-admin-secret";
+
+    for way in ["http", "env", "production"] {
+        let dir = support::temp_data_dir(&format!("first-admin-{way}"));
+        let db_path = dir.join("data.rdb");
+        let http_addr = format!("127.0.0.1:{}", free_port());
+        let mut args = vec![
+            "server",
+            "--path",
+            db_path.to_str().unwrap(),
+            "--http",
+            "--http-bind",
+            &http_addr,
+        ];
+        let mut envs = vec![
+            ("REDDB_VAULT", "true"),
+            ("REDDB_REQUIRE_AUTH", "true"),
+            ("REDDB_VAULT_PASSPHRASE", TEST_VAULT_PASSPHRASE),
+        ];
+        if way == "http" {
+            args.extend(["--storage-packaging", "operational-directory"]);
+        } else {
+            envs.extend([("REDDB_USERNAME", "root"), ("REDDB_PASSWORD", PASSWORD)]);
+        }
+        if way == "production" {
+            envs.push(("REDDB_BOOTSTRAP_PRESET", "production"));
+        }
+        let boot = |name: &str| {
+            let mut server = spawn_server_with_envs(&args, &dir.join(name), &envs);
+            assert!(
+                wait_until_http_ready(&mut server, &http_addr, Duration::from_secs(60)),
+                "{way} {name}: must serve; stderr:\n{}",
+                server.stderr()
+            );
+            server
+        };
+        let run = |token: &str, sql: &str| {
+            let body = serde_json::json!({ "query": sql }).to_string();
+            http_post(&http_addr, "/query", Some(token), &body)
+        };
+        let check_admin = |step: &str| {
+            let token = login(&http_addr, "root", PASSWORD);
+            for sql in [
+                "INSERT INTO items (id) VALUES (1)".to_string(),
+                "SELECT id FROM items".to_string(),
+                format!("CREATE TABLE t_{step} (id INTEGER)"),
+                "SET CONFIG runtime.result_cache.enabled = false".to_string(),
+                "SHOW POLICIES".to_string(),
+            ] {
+                let (status, text) = run(&token, &sql);
+                assert_eq!(status, 200, "{way} {step}: {sql}: {text}");
+            }
+        };
+        let writer_may_insert = || {
+            let token = login(&http_addr, "writer", PASSWORD);
+            run(&token, "INSERT INTO items (id) VALUES (2)").0 == 200
+        };
+
+        let server = boot("first.stderr");
+        if way == "http" {
+            let body = serde_json::json!({ "username": "root", "password": PASSWORD }).to_string();
+            let (status, text) = http_post(&http_addr, "/auth/bootstrap", None, &body);
+            assert_eq!(status, 200, "{text}");
+        }
+        let token = login(&http_addr, "root", PASSWORD);
+        let body =
+            serde_json::json!({ "username": "writer", "password": PASSWORD, "role": "write" });
+        let (status, text) = http_post(&http_addr, "/auth/users", Some(&token), &body.to_string());
+        assert_eq!(status, 201, "{way}: {text}");
+        query(&http_addr, &token, "CREATE TABLE items (id INTEGER)");
+        check_admin("created");
+        // The production preset checks policies from the start.
+        let role_decides = way != "production";
+        assert_eq!(writer_may_insert(), role_decides, "{way}: first start");
+        drop(server);
+
+        let server = boot("second.stderr");
+        check_admin("restarted");
+        assert_eq!(writer_may_insert(), role_decides, "{way}: restart");
+        let token = login(&http_addr, "root", PASSWORD);
+        query(&http_addr, &token, "GRANT SELECT ON TABLE items TO writer");
+        check_admin("granted");
+        assert!(!writer_may_insert(), "{way}: only SELECT was granted");
+        query(
+            &http_addr,
+            &token,
+            "REVOKE SELECT ON TABLE items FROM writer",
+        );
+        check_admin("revoked");
+        drop(server);
+
+        let _server = boot("third.stderr");
+        check_admin("restarted_again");
+    }
 }
 
 /// A server with login off still accepts new accounts, so it must say that they

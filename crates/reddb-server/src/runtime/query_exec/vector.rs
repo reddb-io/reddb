@@ -58,7 +58,11 @@ pub(crate) fn execute_runtime_canonical_vector_node(
             input_rows = stats.candidates_examined - before;
             Ok(matches
                 .into_iter()
-                .map(runtime_vector_record_from_match)
+                .map(|found| {
+                    let mut record = runtime_vector_record_from_match(found);
+                    crate::runtime::masking::mask_record_in_place(&query.collection, &mut record);
+                    record
+                })
                 .collect())
         }
         "metadata_filter" => {
@@ -142,6 +146,8 @@ pub(crate) fn runtime_vector_matches(
     validate_vector_query_shape(db, query, vector)?;
     let metric = runtime_vector_metric(db, query);
     let rls_enabled = runtime.is_rls_enabled(&query.collection);
+    let _row_policies =
+        runtime.prepare_row_policies(&query.collection, &[reddb_rql::ast::PolicyAction::Select])?;
     let mut rls_cache = HashMap::new();
     let manager = db
         .store()

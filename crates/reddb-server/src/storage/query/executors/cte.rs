@@ -577,6 +577,7 @@ pub fn split_union_parts(query: &QueryExpr) -> Option<(QueryExpr, QueryExpr)> {
 
 /// Inline an ordinary CTE and preserve the anchor and term of recursive ones.
 pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
+    crate::storage::query::nesting::check_with_parts(&query).map_err(ExecutionError::new)?;
     let Some(with_clause) = query.with_clause else {
         return Ok(query.query);
     };

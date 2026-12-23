@@ -430,6 +430,15 @@ curl -X POST http://127.0.0.1:5000/query \
   }'
 ```
 
+### Transactions
+
+Every HTTP request has its own connection to the database, so a transaction
+cannot continue in the next request. `POST /query` runs one statement and
+answers `BEGIN` with status 400 and the code `transaction_left_open`. Send
+`BEGIN`, the statements and `COMMIT` in one JSON-RPC batch to `POST /mcp` or in
+one gRPC `BatchQuery` call, or use RedWire or the PostgreSQL port. An advisory
+lock is released when its request ends.
+
 ### Exact numeric body representation
 
 RedDB has three numeric body classes on JSON transports:

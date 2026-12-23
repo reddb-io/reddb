@@ -199,12 +199,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_set_query(&mut self) -> Result<QueryExpr, ParseError> {
+        let above = self.chained_joins;
         let mut first = self.parse_select_query_inner()?;
         if self.select_set_operator().is_none() {
             self.bind_select_order(&mut first)?;
             return Ok(first);
         }
-        self.parse_select_set_tail(first)
+        self.parse_select_set_tail(first, above)
     }
 
     fn bind_select_order(&self, query: &mut QueryExpr) -> Result<(), ParseError> {
@@ -238,7 +239,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_select_set_tail(&mut self, first: QueryExpr) -> Result<QueryExpr, ParseError> {
+    /// `above` is the number of chained joins before `first`.
+    fn parse_select_set_tail(
+        &mut self,
+        first: QueryExpr,
+        above: usize,
+    ) -> Result<QueryExpr, ParseError> {
         use crate::ast::SqlSetOperator;
         // Each operator adds a layer to the tree that the planner walks.
         const MAX_SET_OPERATORS: usize = 64;
@@ -247,6 +253,8 @@ impl<'a> Parser<'a> {
         self.take_set_output_clauses(&mut intersect_term, &mut output)?;
         let mut lower_precedence: Option<(QueryExpr, SqlSetOperator)> = None;
         let mut operators = 0;
+        // The operands stand next to each other, so only the longest one counts.
+        let mut longest = self.chained_joins;
         while let Some(operator) = self.select_set_operator() {
             if !output.order_by.is_empty()
                 || output.limit.is_some()
@@ -266,6 +274,7 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
+            self.chained_joins = above;
             self.advance()?;
             let all = self.consume(&Token::All)?;
             if !all {
@@ -288,6 +297,9 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
+            longest = longest.max(self.chained_joins);
+            self.chained_joins = longest + 2 * operators;
+            self.check_chained_joins()?;
             if matches!(operator, SqlSetOperator::Intersect { .. }) {
                 intersect_term =
                     Self::build_set_query(intersect_term, right, SqlSetOperator::Intersect { all });

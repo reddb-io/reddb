@@ -16,7 +16,7 @@ use super::*;
 use crate::auth::policies::{Decision, EvalContext, ResourceRef};
 use crate::auth::store::SimCtx;
 use crate::auth::unsaved_accounts::unsaved_change_warning;
-use crate::auth::{AuthError, AuthStore, Role, UserId};
+use crate::auth::{ApiKey, AuthError, AuthStore, Role, User, UserId};
 use std::collections::BTreeSet;
 
 /// Resolved caller for an admin-only auth endpoint.
@@ -30,6 +30,124 @@ impl AuthCaller {
     fn is_platform_admin(&self) -> bool {
         self.id.tenant.is_none() && self.role.can_admin()
     }
+}
+
+/// Who asks for an account call. The HTTP routes and the MCP tools share the
+/// rules below, so neither can reach further than the other.
+pub(crate) enum AccountCaller {
+    /// The operator of an embedded server, such as `red mcp` over stdio.
+    Operator,
+    /// A request over the network, with the caller behind its token.
+    Request(Option<AuthCaller>),
+}
+
+/// The HTTP status and message of a refused account call.
+pub(crate) type AccountRefusal = (u16, String);
+
+/// Create a user.
+///
+/// Tenant scoping rules:
+///   * Platform admin (`tenant_id = None`, role `Admin`): may create a user
+///     under any tenant. The requested tenant is honored verbatim; absent =
+///     platform user.
+///   * Tenant-scoped admin: the tenant is **forced** to the caller's own, even
+///     when the request names another one.
+pub(crate) fn create_user_for(
+    auth_store: &AuthStore,
+    caller: &AccountCaller,
+    tenant: Option<String>,
+    username: &str,
+    password: &str,
+    role: Role,
+) -> Result<User, AccountRefusal> {
+    let tenant = match caller {
+        AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
+        AccountCaller::Request(Some(c)) if c.role.can_admin() => c.id.tenant.clone(),
+        AccountCaller::Request(Some(_)) => {
+            return Err((403, "admin role required to create users".to_string()));
+        }
+        // Principal lifecycle is never an anonymous operation once the auth
+        // store is enabled: `require_auth=false` only relaxes *data* access,
+        // it must not let an unauthenticated caller mint an admin.
+        AccountCaller::Request(None) if auth_store.is_enabled() => {
+            return Err((401, "authentication required".to_string()));
+        }
+        AccountCaller::Request(None) | AccountCaller::Operator => tenant,
+    };
+    let target = UserId::from_parts(tenant.as_deref(), username);
+    if let AccountCaller::Request(Some(c)) = caller {
+        if !auth_store.check_user_lifecycle_authz(&c.id, c.role, "user:create", &target) {
+            return Err((403, format!("policy denied user:create on user:{target}")));
+        }
+    }
+    let user = auth_store
+        .create_user_in_tenant(tenant.as_deref(), username, password, role)
+        .map_err(|err| (409, err.to_string()))?;
+    tracing::info!(
+        target: "reddb::http_auth",
+        principal = %target,
+        "create_user ok"
+    );
+    Ok(user)
+}
+
+/// Create an API key. The caller must be the target user (and may not request
+/// a role above their own), or an admin of the target's tenant (a platform
+/// admin may target any tenant).
+pub(crate) fn create_api_key_for(
+    auth_store: &AuthStore,
+    caller: &AccountCaller,
+    tenant: Option<String>,
+    username: &str,
+    name: &str,
+    role: Role,
+    expires_at: Option<u128>,
+) -> Result<ApiKey, AccountRefusal> {
+    let tenant = match caller {
+        AccountCaller::Operator => tenant,
+        AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
+        // Tenant-scoped admin: clamp to their own tenant.
+        AccountCaller::Request(Some(c)) if c.role.can_admin() => c.id.tenant.clone(),
+        AccountCaller::Request(Some(c)) => {
+            // Self-service only: same principal, role capped at the caller's.
+            if UserId::from_parts(c.id.tenant.as_deref(), username) != c.id {
+                return Err((
+                    403,
+                    "admin role required to create API keys for other users".to_string(),
+                ));
+            }
+            if role > c.role {
+                return Err((
+                    403,
+                    "API key role cannot exceed the caller's role".to_string(),
+                ));
+            }
+            c.id.tenant.clone()
+        }
+        AccountCaller::Request(None) if auth_store.is_enabled() => {
+            return Err((401, "authentication required".to_string()));
+        }
+        // Auth store present but disabled: legacy open posture.
+        AccountCaller::Request(None) => None,
+    };
+    auth_store
+        .create_api_key_in_tenant_expiring(tenant.as_deref(), username, name, role, expires_at)
+        .map_err(|err| (400, err.to_string()))
+}
+
+/// List users (password hashes are redacted). Only a platform admin chooses
+/// the tenant; every other caller sees their own.
+pub(crate) fn list_users_for(
+    auth_store: &AuthStore,
+    caller: &AccountCaller,
+    tenant: Option<Option<&str>>,
+) -> Vec<User> {
+    auth_store.list_users_scoped(match caller {
+        AccountCaller::Operator => tenant,
+        AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
+        AccountCaller::Request(Some(c)) => Some(c.id.tenant.as_deref()),
+        AccountCaller::Request(None) => None,
+    })
 }
 
 /// Look up the caller behind an `Authorization: Bearer ...` header.
@@ -428,14 +546,7 @@ impl RedDBServer {
     /// Body: `{ "username": "alice", "password": "pass",
     ///          "role": "write", "tenant_id": "acme" }`
     ///
-    /// Tenant scoping rules:
-    ///   * Platform admin (`tenant_id = None`, role `Admin`): may
-    ///     create a user under any tenant. The body's `tenant_id` (if
-    ///     any) is honored verbatim; absent = platform user.
-    ///   * Tenant-scoped admin: the body's `tenant_id` is **forced**
-    ///     to the caller's own tenant. Cross-tenant creation is
-    ///     forbidden — even when the caller specifies another tenant
-    ///     in the body, it's silently overridden.
+    /// See [`create_user_for`] for the tenant a caller may create users in.
     pub(crate) fn handle_auth_create_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -471,54 +582,14 @@ impl RedDBServer {
             }
         };
 
-        // Resolve the target tenant. Path override (e.g. POST
-        // /auth/tenants/:tenant/users) wins over the body field; the
-        // caller's scope then clamps a tenant-scoped admin.
-        let body_tenant = json_string_field(&payload, "tenant_id");
-        let mut target_tenant = tenant_path_override.map(|s| s.to_string()).or(body_tenant);
-
-        let caller = resolve_auth_caller(self, headers);
-        match &caller {
-            Some(c) if c.is_platform_admin() => {
-                // Platform admin: honor whatever they asked for.
-            }
-            Some(c) if c.role.can_admin() => {
-                // Tenant-scoped admin: clamp to their tenant.
-                target_tenant = c.id.tenant.clone();
-            }
-            Some(_) => {
-                return json_error(403, "admin role required to create users");
-            }
-            None => {
-                // No bearer present. Principal lifecycle is never an
-                // anonymous operation once the auth store is enabled —
-                // `require_auth=false` only relaxes *data* access, it must
-                // not let an unauthenticated caller mint an admin.
-                if auth_store.is_enabled() {
-                    return json_error(401, "authentication required");
-                }
-            }
-        }
-
-        let target_id = UserId::from_parts(target_tenant.as_deref(), &username);
-        if let Some(response) = authorize_user_lifecycle_mutation(
-            auth_store,
-            caller.as_ref(),
-            "user:create",
-            &target_id,
-        ) {
-            return response;
-        }
-
-        match auth_store.create_user_in_tenant(target_tenant.as_deref(), &username, &password, role)
-        {
+        // Path override (e.g. POST /auth/tenants/:tenant/users) wins over the
+        // body field; the caller's scope then clamps a tenant-scoped admin.
+        let tenant = tenant_path_override
+            .map(|s| s.to_string())
+            .or_else(|| json_string_field(&payload, "tenant_id"));
+        let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
+        match create_user_for(auth_store, &caller, tenant, &username, &password, role) {
             Ok(user) => {
-                let principal = UserId::from_parts(user.tenant_id.as_deref(), &user.username);
-                tracing::info!(
-                    target: "reddb::http_auth",
-                    principal = %principal,
-                    "create_user ok"
-                );
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
                 object.insert(
@@ -532,7 +603,7 @@ impl RedDBServer {
                 object.insert("enabled".to_string(), JsonValue::Bool(user.enabled));
                 json_response(201, JsonValue::Object(object))
             }
-            Err(err) => json_error(409, err.to_string()),
+            Err((status, message)) => json_error(status, message),
         }
     }
 
@@ -554,24 +625,14 @@ impl RedDBServer {
             None => return json_error(501, "authentication is not configured"),
         };
 
-        let caller = resolve_auth_caller(self, headers);
-        let tenant_filter: Option<Option<&str>> = match &caller {
-            Some(c) if c.is_platform_admin() => {
-                // Platform admin: optional ?tenant= filter.
-                match query.get("tenant").map(|s| s.as_str()) {
-                    None => None,           // all tenants
-                    Some("") => Some(None), // platform only
-                    Some(t) => Some(Some(t)),
-                }
-            }
-            Some(c) => {
-                // Tenant-scoped: clamp to caller's tenant.
-                Some(c.id.tenant.as_deref())
-            }
-            None => None,
+        // Optional ?tenant= filter of a platform admin.
+        let tenant = match query.get("tenant").map(|s| s.as_str()) {
+            None => None,           // all tenants
+            Some("") => Some(None), // platform only
+            Some(t) => Some(Some(t)),
         };
-
-        let users = auth_store.list_users_scoped(tenant_filter);
+        let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
+        let users = list_users_for(auth_store, &caller, tenant);
         let user_values: Vec<JsonValue> = users
             .iter()
             .map(|u| {
@@ -677,6 +738,9 @@ impl RedDBServer {
         }
         match auth_store.delete_user_in_tenant(target_tenant.as_deref(), username) {
             Ok(()) => {
+                // A cached result returns without a permission check, and a new
+                // user can take this name.
+                self.runtime.invalidate_result_cache();
                 tracing::info!(
                     target: "reddb::http_auth",
                     principal = %principal,
@@ -694,9 +758,7 @@ impl RedDBServer {
     /// Body: `{ "username": "alice", "name": "ci-deploy", "role": "write",
     ///          "tenant_id": "acme" }`
     ///
-    /// Authorization: the caller must be the target user (and may not
-    /// request a role above their own), or an admin of the target's tenant
-    /// (a platform admin may target any tenant via `tenant_id`).
+    /// See [`create_api_key_for`] for who may create a key for whom.
     pub(crate) fn handle_auth_create_api_key(
         &self,
         headers: &BTreeMap<String, String>,
@@ -736,60 +798,11 @@ impl RedDBServer {
             },
         };
 
-        let caller = match resolve_auth_caller(self, headers) {
-            Some(caller) => caller,
-            None => {
-                if auth_store.is_enabled() {
-                    return json_error(401, "authentication required");
-                }
-                // Auth store present but disabled: legacy open posture.
-                return self
-                    .create_api_key_response(auth_store, None, &username, &name, role, expires_at);
-            }
-        };
-
-        let body_tenant = json_string_field(&payload, "tenant_id");
-        let target_tenant: Option<String> = if caller.is_platform_admin() {
-            body_tenant
-        } else if caller.role.can_admin() {
-            // Tenant-scoped admin: clamp to their own tenant.
-            caller.id.tenant.clone()
-        } else {
-            // Self-service only: same principal, role capped at the caller's.
-            let target = UserId::from_parts(caller.id.tenant.as_deref(), &username);
-            if target != caller.id {
-                return json_error(
-                    403,
-                    "admin role required to create API keys for other users",
-                );
-            }
-            if role > caller.role {
-                return json_error(403, "API key role cannot exceed the caller's role");
-            }
-            caller.id.tenant.clone()
-        };
-
-        self.create_api_key_response(
-            auth_store,
-            target_tenant.as_deref(),
-            &username,
-            &name,
-            role,
-            expires_at,
-        )
-    }
-
-    fn create_api_key_response(
-        &self,
-        auth_store: &AuthStore,
-        tenant: Option<&str>,
-        username: &str,
-        name: &str,
-        role: crate::auth::Role,
-        expires_at: Option<u128>,
-    ) -> HttpResponse {
-        match auth_store.create_api_key_in_tenant_expiring(tenant, username, name, role, expires_at)
-        {
+        let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
+        let tenant = json_string_field(&payload, "tenant_id");
+        match create_api_key_for(
+            auth_store, &caller, tenant, &username, &name, role, expires_at,
+        ) {
             Ok(api_key) => {
                 let mut object = Map::new();
                 object.insert("ok".to_string(), JsonValue::Bool(true));
@@ -814,7 +827,7 @@ impl RedDBServer {
                 );
                 json_response(201, JsonValue::Object(object))
             }
-            Err(err) => json_error(400, err.to_string()),
+            Err((status, message)) => json_error(status, message),
         }
     }
 

@@ -333,34 +333,51 @@ routes, `POST /config`, `/v1/config/red.config/…`, the MCP config tools,
 `POST /ai/credentials` and the local AI model registry) applies the same
 permissions, key by key: under IAM the `config:write` capability, otherwise
 a write role, and an **admin** for the `auth`, `ai`, `backup`, `wal`,
-`secret`, `iam`, `acl` and `replication` namespaces (the namespace key and
-everything under it, in any case). Keys must be dot-separated segments
+`secret`, `iam`, `acl`, `policy`, `replication`, `routing`, `grpc`, `redwire`,
+`logging` and `durability` namespaces (the namespace key and everything under
+it, in any case) and for `storage.time_series.max_series_per_collection`. These
+apply to every tenant, so a user of a tenant can never write them, not even as
+its admin. To choose the durability of one table, use its own option,
+`WITH (durability = '...')`. Keys must be dot-separated segments
 without spaces or `/`. HTTP writes are recorded in the control-event ledger
 with the actor, one `config.write` event per key.
 
 Reads (`SHOW CONFIG`, `GET /config`, `GET /config/{key}`, `GET`/`LIST
 CONFIG red.config`) need `config:read` under IAM, and show `<redacted>` in
-place of the values in those sensitive namespaces to anyone but an admin.
+place of the values in the sensitive namespaces `auth`, `ai`, `backup`, `wal`,
+`secret`, `iam`, `acl` and `replication` to anyone but an admin.
 The inline SQL resolvers (`CONFIG('key')`, `$config.key`,
 `KV('red.config', 'key')`) follow the same rule: for a non-admin a key in a
 sensitive namespace resolves to `NULL`.
+
+Next to the settings, `red.config` holds state the engine keeps for itself,
+such as which tables have row security or tenancy, partitions, sequences, the
+ranking and analytics registries, the first-boot record, and how far
+replication and backups have progressed. No config write path changes those
+keys, not even for an admin: use the statement that owns them, for example
+`ALTER TABLE`. Settings such as `replication.replica_id` and `timeline.id` stay
+yours to change. The keys that name collections and the first-boot record are
+visible only to an admin outside any tenant; every other caller gets a listing
+without them. The same admin is needed to set `rest.resources`.
 
 `red.config` is a system collection, not a KV or row collection. The generic
 collection surfaces (`/collections/red.config/…` rows, entities, scan, kvs,
 bulk and watch, `/v1/kv/red.config/…`, `KV PUT/GET/LIST/DELETE`) and SQL
 (`SELECT … FROM red.config`, joins and subqueries included) never write it,
-and serve it only to an admin. Search (`/search`, `/text/search`,
+and serve it only to an admin outside any tenant. An admin of a tenant uses
+`SHOW CONFIG` or `GET /config`. Search (`/search`, `/text/search`,
 `/multimodal/search`, `/hybrid/search`, `/context`, similarity and IVF
 search, `SEARCH` commands, ASK retrieval and `SELECT … FROM any`) never reads
-or scores `red.config` or any other system collection (`red`, `red.*`) for a
-non-admin.
+or scores `red.config` or any other system collection (`red`, `red.*`) for
+anyone else.
 
 On a server with auth enabled but login not required (`--auth` without
-`--require-auth`), a request without credentials gets no more than an
-authenticated non-admin: sensitive values resolve to `NULL` or show
-`<redacted>`, system collections are not readable or searchable, and it writes
-no config at all. Only embedded/library use and a server with auth entirely
-off skip these checks; such a server has no access protection at all.
+`--require-auth`), sensitive values resolve to `NULL` or show `<redacted>` for
+a request without a login, system collections are not readable or searchable,
+and it writes no config at all. What else it can do is in
+[Login on, but not required](../security/overview.md#login-on-but-not-required).
+Only embedded/library use and a server with auth entirely off skip these
+checks; such a server has no access protection at all.
 
 The retired `red_config` name is reserved: every API refuses it
 and no collection can be created with it (in any case). Stores still holding

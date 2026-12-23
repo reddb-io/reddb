@@ -896,6 +896,36 @@ pub(super) fn catalog_collection_visible(
         .is_ok()
 }
 
+/// The rows of `red.collections`, `red.columns` and `red.indices` about what
+/// the caller may read. Unlike the views, these ask for no right on the view
+/// and for no tenant: drivers read the PostgreSQL catalog for every user.
+impl RedDBRuntime {
+    pub(crate) fn collections_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
+        catalog_views::collections_snapshot(
+            self,
+            super::execution_context::current_tenant().as_deref(),
+            None,
+            &TableQuery::new(COLLECTIONS_INTERNAL),
+        )
+    }
+
+    pub(crate) fn columns_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
+        // The columns of a document collection are read from its rows.
+        let (snapshot, _retention) = self.native_read_snapshot()?;
+        let _snapshot = super::execution_context::CurrentSnapshotGuard::install(snapshot);
+        catalog_views::columns_snapshot(self, &self.ai_scope(), None)
+    }
+
+    pub(crate) fn indexes_for_caller(&self) -> RedDBResult<Vec<UnifiedRecord>> {
+        let visible = (!self.caller_is_platform_admin()).then(|| {
+            let mut names = self.db().store().list_collections();
+            self.retain_listable(&mut names, |name| Some(name.as_str()));
+            names.into_iter().collect::<HashSet<_>>()
+        });
+        catalog_views::indices_snapshot(self, visible.as_ref())
+    }
+}
+
 pub(super) fn red_query(
     runtime: &RedDBRuntime,
     virtual_name: &str,

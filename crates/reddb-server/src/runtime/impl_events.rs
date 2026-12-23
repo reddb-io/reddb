@@ -50,7 +50,7 @@ impl RedDBRuntime {
                 self,
                 &query.collection,
                 reddb_rql::ast::PolicyAction::Select,
-            ) {
+            )? {
                 Some(filter) => Some(filter),
                 None => return Ok(backfill_result(raw_query, 0, 0, 0, &query.target_queue)),
             }
@@ -102,6 +102,11 @@ impl RedDBRuntime {
             let (event_id, payload) = crate::runtime::mutation::backfill_event_payload(
                 &query.collection,
                 entity.id.raw(),
+                crate::runtime::mutation::event_item_kind_for_entity(
+                    self,
+                    &query.collection,
+                    &entity,
+                ),
                 &after,
                 &subscription_id,
                 subscription.redact_fields.as_slice(),

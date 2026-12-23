@@ -7247,6 +7247,104 @@ fn dos_limit_no_panic_on_pathological_input() {
     ));
 }
 
+/// Parse on a thread that also holds the frames of a debug build.
+fn parse_on_large_stack(sql: String) -> Result<(), String> {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || super::parse(&sql).map(drop).map_err(|error| error.message))
+        .expect("parser thread")
+        .join()
+        .expect("parser")
+}
+
+#[test]
+fn joins_are_limited_along_one_way_through_the_query() {
+    const MAX: usize = crate::limits::MAX_CHAINED_JOINS;
+    let joins = |count: usize, join: &str| -> String {
+        (0..count)
+            .map(|n| join.replace("{n}", &n.to_string()))
+            .collect()
+    };
+    let on = " JOIN t j{n} ON t.id = j{n}.id";
+    let cross = " CROSS JOIN t j{n}";
+    let unions = |count: usize, first: &str| {
+        format!("{first}{}", " UNION ALL SELECT id FROM t".repeat(count))
+    };
+    let select = |count: usize| format!("SELECT * FROM t{}", joins(count, cross));
+    let half = MAX / 2;
+
+    for (name, allowed, refused) in [
+        (
+            "ON",
+            format!("SELECT * FROM t{}", joins(MAX, on)),
+            format!("SELECT * FROM t{}", joins(MAX + 1, on)),
+        ),
+        ("CROSS", select(MAX), select(MAX + 1)),
+        (
+            "below a subquery in FROM",
+            format!("SELECT * FROM ({}) s{}", select(half), joins(half, cross)),
+            format!(
+                "SELECT * FROM ({}) s{}",
+                select(half),
+                joins(half + 1, cross)
+            ),
+        ),
+        (
+            "in LATERAL",
+            format!(
+                "SELECT * FROM t{} CROSS JOIN LATERAL ({}) s",
+                joins(half - 1, cross),
+                select(half)
+            ),
+            format!(
+                "SELECT * FROM t{} CROSS JOIN LATERAL ({}) s",
+                joins(half, cross),
+                select(half)
+            ),
+        ),
+        (
+            "around set operations",
+            format!(
+                "SELECT * FROM ({}) s{}",
+                unions(32, "SELECT id FROM t"),
+                joins(MAX - 64, cross)
+            ),
+            format!(
+                "SELECT * FROM ({}) s{}",
+                unions(32, "SELECT id FROM t"),
+                joins(MAX - 63, cross)
+            ),
+        ),
+        (
+            "nested set operations",
+            unions(
+                64,
+                &format!("SELECT * FROM ({}) s", unions(64, "SELECT id FROM t")),
+            ),
+            unions(
+                64,
+                &format!(
+                    "SELECT * FROM ({}) s CROSS JOIN t",
+                    unions(64, "SELECT id FROM t")
+                ),
+            ),
+        ),
+    ] {
+        parse_on_large_stack(allowed).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let error = parse_on_large_stack(refused).expect_err(name);
+        assert!(error.contains("at most 256 joins"), "{name}: {error}");
+    }
+
+    // Parts that stand next to each other don't add up.
+    let wide = select(200);
+    for sql in [
+        format!("{wide} UNION ALL {wide} UNION ALL {wide}"),
+        format!("WITH a AS ({wide}), b AS ({wide}) {wide}"),
+    ] {
+        parse_on_large_stack(sql.clone()).unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
 #[test]
 fn dos_limit_chained_not_in_where_does_not_overflow_stack() {
     // Regression test for issue #91. Before the fix,

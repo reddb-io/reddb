@@ -566,12 +566,22 @@ where
             }
         };
     let bundle = crate::runtime::execution_context::snapshot_bundle();
+    let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _connection = crate::runtime::request_connection::RequestConnection::enter(&runtime);
         crate::runtime::execution_context::with_snapshot_bundle(&bundle, f)
     })
     .await
     .map_err(|error| Status::internal(format!("engine execution task failed: {error}")))
+}
+
+/// Call this after the last statement of a gRPC call, inside
+/// [`grpc_spawn_blocking`].
+fn refuse_open_transaction(runtime: &RedDBRuntime) -> Result<(), Status> {
+    runtime
+        .refuse_open_transaction()
+        .map_err(|error| Status::failed_precondition(error.to_string()))
 }
 
 fn execute_grpc_query_request(
@@ -1201,6 +1211,55 @@ mod grpc_query_value_tests {
         .expect_err("kill switch must reject execute");
         assert_eq!(execute_error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(execute_error.message(), "prepared statements disabled");
+    }
+
+    #[tokio::test]
+    async fn a_grpc_transaction_must_end_in_its_call() {
+        let runtime =
+            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE orders (id INTEGER)")
+            .expect("create table");
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let query = |sql: &str| {
+            Request::new(QueryRequest {
+                query: sql.to_string(),
+                entity_types: Vec::new(),
+                capabilities: Vec::new(),
+                params: Vec::new(),
+            })
+        };
+        let batch = |queries: &[&str]| {
+            Request::new(BatchQueryRequest {
+                queries: queries.iter().map(|sql| sql.to_string()).collect(),
+            })
+        };
+        let rows = || {
+            let result = runtime.execute_query("SELECT id FROM orders");
+            result.expect("orders").result.records.len()
+        };
+
+        let error = RedDb::query(&service, query("BEGIN"))
+            .await
+            .expect_err("BEGIN alone");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("BatchQuery"), "{error}");
+        let insert = "INSERT INTO orders (id) VALUES (1)";
+        RedDb::query(&service, query(insert)).await.expect("insert");
+        // There is no transaction to end, whatever this answers.
+        let _ = RedDb::query(&service, query("ROLLBACK")).await;
+        assert_eq!(rows(), 1, "saved outside the refused transaction");
+
+        let error = RedDb::batch_query(&service, batch(&["BEGIN", insert]))
+            .await
+            .expect_err("batch without COMMIT");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(rows(), 1, "rolled back");
+
+        RedDb::batch_query(&service, batch(&["BEGIN", insert, "COMMIT"]))
+            .await
+            .expect("complete batch");
+        assert_eq!(rows(), 2);
     }
 
     #[tokio::test]

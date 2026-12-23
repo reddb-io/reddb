@@ -73,6 +73,7 @@ pub use limits::ParserLimits;
 
 use crate::ast::{Expr, InsertQuery, QueryExpr, QueryWithCte, Span};
 use crate::lexer::{Lexer, Position, Spanned, Token};
+use crate::limits::MAX_CHAINED_JOINS;
 use limits::DepthCounter;
 use reddb_types::types::Value;
 
@@ -143,6 +144,9 @@ pub struct Parser<'a> {
     /// descent point should bracket itself with [`enter_depth`] /
     /// [`exit_depth`] (see `parse_expr_prec`).
     pub(crate) depth: DepthCounter,
+    /// Joins and set operations on the way to the current token, against
+    /// [`MAX_CHAINED_JOINS`].
+    pub(crate) chained_joins: usize,
     /// Tracks placeholder style used so far in this statement.
     /// Mixing `$N` and `?` in one statement is a parse error
     /// (PRD #351 / issue #354).
@@ -196,6 +200,7 @@ impl<'a> Parser<'a> {
             insert_rows: None,
             current,
             depth: DepthCounter::new(limits.max_depth),
+            chained_joins: 0,
             placeholder_mode: PlaceholderMode::None,
             question_count: 0,
             tokens_consumed: 0,
@@ -227,6 +232,19 @@ impl<'a> Parser<'a> {
         if self.depth.depth > 0 {
             self.depth.depth -= 1;
         }
+    }
+
+    /// Refuse a query before a chain of joins takes too much stack.
+    pub(crate) fn check_chained_joins(&self) -> Result<(), ParseError> {
+        if self.chained_joins <= MAX_CHAINED_JOINS {
+            return Ok(());
+        }
+        Err(ParseError {
+            message: format!(
+                "a query can chain at most {MAX_CHAINED_JOINS} joins; UNION, INTERSECT and EXCEPT count as two"
+            ),
+            ..ParseError::depth_limit("max_chained_joins", MAX_CHAINED_JOINS, self.position())
+        })
     }
 
     /// Get current position

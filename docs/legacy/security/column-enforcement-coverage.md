@@ -18,7 +18,7 @@ operation, explicit column denies win for the projected or written fields.
 | Document JSON-path projection | Complete | `column:docs.body.secret`, `column:docs.body.nested.secret`, `column:docs.*` | Covers nested path projection, base document column projection, and wildcard document projection. |
 | Vector search result content | Complete | `table:embeddings`, `column:embeddings.content` | Applies to SQL `VECTOR SEARCH` result `content` projection. |
 | Timeseries `SELECT` fields | Complete | `table:metrics`, `column:metrics.tags` | Applies to projected timeseries fields such as `tags`. |
-| Graph `MATCH ... RETURN` properties | Complete | `table:graph`, `column:graph.secret` | Uses the global graph-property namespace `column:graph.<property>`. |
+| Graph `MATCH` properties | Complete | `table:graph`, `column:graph.secret`, `column:social.secret` | `column:graph.<property>` covers every graph, `column:<graph>.<property>` a single one. A `MATCH` that returns or tests the property is refused. `RETURN m` leaves it out. |
 
 ## Decision rules
 
@@ -27,9 +27,39 @@ operation, explicit column denies win for the projected or written fields.
 - `SELECT *` expands to visible source columns before the result is returned; a
   deny on any expanded column blocks the query instead of silently dropping it.
 - Joins resolve aliases back to source tables before checking `column:<table>.<column>`.
-- JSON document paths use `column:<table>.<json-column>.<path>`.
+- JSON document paths use `column:<table>.<json-column>.<path>`. For a document
+  collection, `column:docs.body.email` and `column:docs.email` mean the same
+  field.
+- A deny on a nested field also covers the object that holds it. With
+  `column:profiles.body.payment.card_number` denied, `payment` is refused and
+  `payment.brand` is not.
+- A deny also covers every generated column that is computed from the column,
+  `STORED` or `VIRTUAL`. To let someone read only the derived value, allow it by
+  its own name, for example `column:pay.last4`.
 - Tenant-qualified policies continue to resolve through the same tenant context
   used by table policies.
+
+## Reads that return whole rows
+
+A read that names no columns returns every field, so a deny on one of them
+refuses the read. Name the columns you need in a `SELECT` instead.
+
+- The collection scan over HTTP, gRPC and MCP, a single row over HTTP, version
+  diffs and the log query return an error. It doesn't name the column, because
+  the reader may not know that it exists.
+- `SELECT *`, `SELECT body`, a function of `body` and `RETURNING *` return the
+  same error. `COUNT(*)` works.
+- Search, ASK and `FROM any` leave the collection out of their results.
+- A write over HTTP, gRPC or MCP still works, but its reply leaves out the
+  changed row.
+- KV commands and routes don't check column policies. To protect the values of a
+  key-value collection, deny the whole collection.
+
+A deny on one collection, such as `column:docs.email`, always refuses its whole
+rows. A deny with a pattern, such as `column:*.email`, refuses them only if a row
+holds that field. To find out, `SELECT *` and `SELECT body` may read the whole
+collection first. The time limit for queries still applies. For large
+collections, name the collection in the policy, as in `column:docs.email`.
 
 ## Canonical sensitive-field denies
 
@@ -85,8 +115,8 @@ Write-side deny for protected fields:
 
 ## Still separate from column enforcement
 
-Column enforcement does not replace model-level IAM hooks or RLS. DDL, direct
-HTTP collection endpoints, queue-specific commands, graph analytics jobs, and
+Column enforcement does not replace model-level IAM hooks or RLS. DDL, KV
+commands by key, queue-specific commands, graph analytics jobs, and
 vector-specific resource verbs may still rely on their documented role gates or
 model-specific controls. Use the [Permissioning Handbook](permissions.md) for
 the broader authorization map.
