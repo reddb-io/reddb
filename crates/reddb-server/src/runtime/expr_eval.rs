@@ -3077,7 +3077,7 @@ mod b167a_tests {
             auth: Some(("reader".to_owned(), Role::Write)),
             auth_principal: Some(UserId::platform("reader")),
             tenant: None,
-            peer: None,
+            peer: Default::default(),
         };
         with_snapshot_bundle(&bundle, || assert_eq!(select(&rt, NEW), Value::Null));
     }
