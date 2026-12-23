@@ -2,6 +2,7 @@
 //! epoch and are never copied by merge or replayed when moving HEAD.
 use super::execution_context::{capture_current_snapshot, CurrentSnapshotGuard};
 use super::RedDBRuntime;
+use crate::replication::cdc::ChangeOperation;
 use crate::storage::unified::store::RowPublication;
 use crate::storage::{EntityId, UnifiedEntity, UnifiedStore};
 use crate::{RedDBError, RedDBResult};
@@ -11,9 +12,25 @@ use std::cell::RefCell;
 const EPOCH: &str = "_vcs_queue_epoch";
 const META: &str = super::queue_storage_index::META_COLLECTION;
 
+/// What an operation does with the messages of a queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Read,
+    Write,
+    /// Takes messages for the caller. They are taken once the operation is
+    /// stored, so the caller gets them also when the replicas must wait.
+    Deliver,
+}
+
+/// Rows that an operation stored (`Insert`) or removed (`Delete`).
+pub(super) type Changes = Vec<(ChangeOperation, String, EntityId)>;
+
 struct Scope {
     runtime: RedDBRuntime,
     error: Option<String>,
+    /// Replicas follow the default branch only.
+    default_branch: bool,
+    changes: Changes,
 }
 
 thread_local! {
@@ -47,12 +64,39 @@ pub(super) fn record_error(error: impl std::fmt::Display) {
     });
 }
 
+/// Notes a stored or removed row for the replicas. They get all rows of an
+/// operation together after it is stored, so a refused one sends nothing.
+/// Returns false outside a versioned operation: there the caller sends the row.
+pub(super) fn record_change(
+    store: &UnifiedStore,
+    operation: ChangeOperation,
+    collection: &str,
+    id: EntityId,
+) -> bool {
+    SCOPE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(scope) = slot
+            .as_mut()
+            .filter(|scope| std::ptr::eq(scope.runtime.db().store().as_ref(), store))
+        else {
+            return false;
+        };
+        // A message that was pushed on another branch is still sent, because a
+        // later MERGE sends nothing. Leases and removals stay on their branch.
+        if scope.default_branch || (operation == ChangeOperation::Insert && collection != META) {
+            scope.changes.push((operation, collection.to_owned(), id));
+        }
+        true
+    })
+}
+
 pub(super) fn with_operation<T>(
     runtime: &RedDBRuntime,
     collections: &[&str],
-    write: bool,
+    access: Access,
     run: impl FnOnce() -> RedDBResult<T>,
 ) -> RedDBResult<T> {
+    let write = access != Access::Read;
     let mut versioned = None;
     for collection in collections {
         if runtime.vcs_is_versioned(collection)? {
@@ -61,6 +105,7 @@ pub(super) fn with_operation<T>(
         }
     }
     let Some(collection) = versioned else {
+        let _operation = super::queue_transactions::Operation::begin(runtime);
         return run();
     };
     let store = runtime.db().store();
@@ -70,6 +115,8 @@ pub(super) fn with_operation<T>(
     } else {
         runtime.native_read_snapshot()?
     };
+    let default_branch = write && runtime.vcs_on_default_branch()?;
+    let mut changes = Changes::new();
     let execute = || {
         snapshot.own_xids = runtime.own_transaction_xids();
         let _snapshot = CurrentSnapshotGuard::install(snapshot);
@@ -77,28 +124,57 @@ pub(super) fn with_operation<T>(
             slot.replace(Some(Scope {
                 runtime: runtime.clone(),
                 error: None,
+                default_branch,
+                changes: Changes::new(),
             }))
         }));
         let result = run();
-        let error = SCOPE.with(|slot| {
+        let (error, stored) = SCOPE.with(|slot| {
             slot.borrow_mut()
                 .as_mut()
-                .and_then(|scope| scope.error.take())
+                .map(|scope| (scope.error.take(), std::mem::take(&mut scope.changes)))
+                .unwrap_or_default()
         });
-        match error {
-            Some(error) => Err(RedDBError::Internal(error)),
-            None => result,
+        if let Some(error) = error {
+            return Err(RedDBError::Internal(error));
         }
+        let value = result?;
+        if runtime.current_xid().is_some() {
+            // COMMIT sends them, together with the removals of `retire`.
+            runtime.send_queue_changes(stored)?;
+        } else {
+            changes = stored;
+        }
+        Ok(value)
     };
-    if write {
-        runtime.with_versioned_graph_insert(execute)
+    let value = if write {
+        runtime.with_versioned_graph_insert(execute)?
     } else {
-        execute()
+        execute()?
+    };
+    // Still under the publication lock, so that a later operation cannot reach
+    // the replicas before this one.
+    if let Err(error) = runtime.send_queue_changes(changes) {
+        if access != Access::Deliver {
+            return Err(error);
+        }
+        tracing::warn!(error = %error, "taken queue messages are not in the replication log yet");
     }
+    Ok(value)
 }
 
-fn operational(row: &crate::storage::unified::entity::RowData) -> bool {
+pub(super) fn operational(row: &crate::storage::unified::entity::RowData) -> bool {
     matches!(row.get_field("kind"), Some(Value::Text(kind)) if !matches!(kind.as_ref(), "queue_config" | "queue_group"))
+}
+
+/// Push keys follow the snapshot of the reader: two transactions with the same
+/// key conflict at COMMIT.
+fn is_delivery(entity: &UnifiedEntity) -> bool {
+    entity.data.as_row().is_some_and(|row| {
+        operational(row)
+            && row.get_field(EPOCH).is_none()
+            && !matches!(row.get_field("kind"), Some(Value::Text(kind)) if kind.as_ref() == super::impl_queue::KIND_QUEUE_PUSH_DEDUP)
+    })
 }
 
 pub(super) fn metadata_visible(entity: &UnifiedEntity) -> bool {
@@ -124,9 +200,15 @@ pub(super) fn metadata_rows(
     let Some(manager) = store.get_collection(META) else {
         return Ok(Vec::new());
     };
+    let deliveries = super::queue_transactions::Deliveries::current(store);
     let mut rows = Vec::new();
     manager.try_for_each_entity(usize::MAX, |entity| {
-        if metadata_visible(entity) {
+        let visible = if deliveries.decide(entity) && is_delivery(entity) {
+            deliveries.count(entity)
+        } else {
+            metadata_visible(entity)
+        };
+        if visible {
             if let Some(row) = entity.data.as_row().filter(|row| predicate(row)) {
                 rows.push((entity.id, row.clone()));
             }
@@ -226,13 +308,15 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
             previous,
             epoch,
         );
+    } else {
+        record_change(store, ChangeOperation::Delete, collection, id);
     }
     Ok(true)
 }
 
 pub(super) fn delete_metadata(store: &UnifiedStore, id: EntityId) -> RedDBResult<()> {
     let result = (|| {
-        if !retire(store, META, id)? {
+        if !retire(store, META, id)? && !super::queue_transactions::remove(store, id)? {
             store.delete(META, id)?;
         }
         Ok(())

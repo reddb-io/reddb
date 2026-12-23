@@ -57,7 +57,8 @@ offers SCRAM-SHA-256-PLUS. A client can require that channel binding. For a
 server with an existing IAM user and a certificate valid for the connection host:
 
 ```sh
-REDDB_PG_AUTH_METHOD=scram-sha-256 red server --require-auth --pg-bind 127.0.0.1:5432 \
+REDDB_PG_AUTH_METHOD=scram-sha-256 red server --vault --require-auth --path ./local.rdb \
+  --pg-bind 127.0.0.1:5432 \
   --wire-tls-cert server.crt --wire-tls-key server.key
 psql 'postgres://alice@localhost:5432/reddb?sslmode=verify-full&sslrootcert=root.crt&channel_binding=require'
 ```

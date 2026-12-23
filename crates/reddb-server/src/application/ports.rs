@@ -50,6 +50,10 @@ use crate::RedDBResult;
 use crate::{PhysicalAnalyticsJob, PhysicalGraphProjection, PhysicalIndexState};
 
 pub trait RuntimeEntityPort {
+    /// Whether a client may write here without SQL. Not in a cluster (B-635).
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        Ok(())
+    }
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput>;
     fn create_rows_batch(
         &self,
@@ -139,6 +143,10 @@ pub trait RuntimeSchemaPort {
 }
 
 pub trait RuntimeTreePort {
+    /// Whether a client may write here without SQL. Not in a cluster (B-635).
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        Ok(())
+    }
     fn create_tree(&self, input: CreateTreeInput) -> RedDBResult<RuntimeQueryResult>;
     fn drop_tree(&self, input: DropTreeInput) -> RedDBResult<RuntimeQueryResult>;
     fn insert_tree_node(&self, input: InsertTreeNodeInput) -> RedDBResult<RuntimeQueryResult>;

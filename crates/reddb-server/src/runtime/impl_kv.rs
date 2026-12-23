@@ -296,6 +296,10 @@ impl<'a> KvAtomicOps<'a> {
         };
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _rmw_guard = rmw_lock.lock();
+        let _latest = (!vault_model)
+            .then(|| self.read_latest())
+            .transpose()?
+            .flatten();
         let vault_store = self.runtime.inner.db.snapshot().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -547,6 +551,11 @@ impl<'a> KvAtomicOps<'a> {
         let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
+        let _latest = lock
+            .is_some()
+            .then(|| self.read_latest())
+            .transpose()?
+            .flatten();
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -868,6 +877,7 @@ impl<'a> KvAtomicOps<'a> {
         by: i64,
         ttl_ms: Option<u64>,
     ) -> RedDBResult<i64> {
+        let _latest = self.read_latest()?;
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -1009,6 +1019,7 @@ impl<'a> KvAtomicOps<'a> {
         if deltas.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        let _latest = self.read_latest()?;
         let db = self.runtime.db();
         let store = db.store();
         let topology = self
@@ -1170,6 +1181,7 @@ impl<'a> KvAtomicOps<'a> {
         )?;
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         let _rmw_guard = rmw_lock.lock();
+        let _latest = self.read_latest()?;
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let in_txn = self.runtime.current_xid().is_some();
@@ -1514,6 +1526,29 @@ impl<'a> KvAtomicOps<'a> {
         Ok(resolver
             .record(key)?
             .and_then(|record| record.value.map(|value| (value, record.id))))
+    }
+
+    /// The caller holds the lock of its key. A command outside of a transaction
+    /// took its view before it waited for that lock. Until the guard is dropped
+    /// it reads what the writer before it stored.
+    fn read_latest(&self) -> RedDBResult<Option<super::execution_context::CurrentSnapshotGuard>> {
+        // Without a statement view, each read takes a new one.
+        let Some(mut view) = super::impl_core::capture_current_snapshot() else {
+            return Ok(None);
+        };
+        if self.runtime.current_xid().is_some()
+            || view.serializable_reader.is_some()
+            || !view.own_xids.is_empty()
+        {
+            return Ok(None);
+        }
+        view.snapshot = view.manager.fresh_read_snapshot();
+        if view.branch.is_some() {
+            view.branch = self.runtime.vcs_branch_read_view(&view.snapshot, None)?;
+        }
+        Ok(Some(
+            super::execution_context::CurrentSnapshotGuard::install(view),
+        ))
     }
 
     /// Whether `collection` retains MVCC history (opted into versioning).

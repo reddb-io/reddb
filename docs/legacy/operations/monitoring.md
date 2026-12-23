@@ -75,6 +75,34 @@ scrape_configs:
       - targets: ['127.0.0.1:5000']
 ```
 
+#### Prometheus with a login
+
+If your server requires a login, create an API key of an administrator without a tenant. Send
+the token from your login:
+
+```bash
+curl -X POST http://127.0.0.1:5000/auth/api-keys \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"username": "admin", "name": "prometheus", "role": "admin"}'
+```
+
+Store the `key` from the answer in a file that only Prometheus can read. **The key has all
+rights of an administrator.** A key with the role `read` gets `401` here.
+
+```yaml
+scrape_configs:
+  - job_name: reddb
+    metrics_path: /metrics
+    authorization:
+      credentials_file: /etc/prometheus/reddb-key
+    static_configs:
+      - targets: ['127.0.0.1:5000']
+```
+
+**If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset.** Otherwise
+`/metrics`, `/admin/status` and `/admin/audit` answer `401`,
+[even with the right token](../reference/limitations.md#known-issues).
+
 Useful alerts:
 
 ```prometheus

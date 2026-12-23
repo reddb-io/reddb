@@ -11221,7 +11221,8 @@ mod bounded_wal_replay_tests {
         let mut opts = crate::RedDBOptions::persistent(&db_path);
         opts.durability_mode = DurabilityMode::WalDurableGrouped;
         opts.wal_lanes = Some(4);
-        let rt = Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect("open runtime"));
+        let mut rt =
+            Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect("open runtime"));
 
         let tables = ["b106_orders", "b106_payments", "b106_ledger", "b106_events"];
         const SEED_ROWS: i64 = 16;
@@ -11304,6 +11305,11 @@ mod bounded_wal_replay_tests {
             ckpt_runs.load(Ordering::Relaxed) >= 1,
             "expected at least one concurrent checkpoint during multi-collection writes"
         );
+        // The background cleanup of old versions writes to the WAL as well, also
+        // between the last checkpoint and the drop.
+        Arc::get_mut(&mut rt)
+            .expect("no thread uses the runtime any more")
+            .stop_background_tasks_for_test();
         rt.flush().expect("final checkpoint");
         drop(rt);
 

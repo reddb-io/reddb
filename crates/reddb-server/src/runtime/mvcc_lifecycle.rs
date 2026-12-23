@@ -1441,6 +1441,7 @@ impl RedDBRuntime {
     /// side effects. Physical reclamation is left for VACUUM so old
     /// snapshots can still resolve the pre-delete row version.
     pub(crate) fn finalize_pending_tombstones(&self, conn_id: u64) {
+        self.keep_queue_changes(conn_id);
         let Some(pending) = self.inner.pending_tombstones.write().remove(&conn_id) else {
             return;
         };
@@ -1475,6 +1476,7 @@ impl RedDBRuntime {
     /// active snapshot, so this case is only reachable via external
     /// storage corruption.
     pub(crate) fn revive_pending_tombstones(&self, conn_id: u64) {
+        self.undo_queue_changes(conn_id, 0);
         let Some(pending) = self.inner.pending_tombstones.write().remove(&conn_id) else {
             return;
         };
@@ -1613,6 +1615,7 @@ impl RedDBRuntime {
     ///
     /// Returns the number of tuples whose `xmax` was wiped back to 0.
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
+        self.undo_queue_changes(conn_id, stamper_xid);
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut guard = self.inner.pending_tombstones.write();

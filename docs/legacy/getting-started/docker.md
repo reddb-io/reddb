@@ -159,6 +159,7 @@ services:
       REDDB_STORAGE_PACKAGING: single-file
       REDDB_REPLICA_COUNT: "0"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets:
       - reddb_certificate
@@ -187,13 +188,15 @@ The compose file mounts `./secrets/reddb_certificate.txt` at
 mode `0400`). The cert never lands on disk inside the container, never
 appears in `docker inspect`, and never gets baked into the image.
 
-Verify the vault is unsealed:
+Check that the vault is open. Log in with the administrator that you created:
 
 ```bash
-curl -s http://127.0.0.1:5000/admin/status \
-  -H "Authorization: Bearer $RED_ADMIN_TOKEN" | jq '.vault'
-# {"state":"unsealed","backend":"page-2-3","cipher":"aes-256-gcm"}
+curl -s http://127.0.0.1:5000/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username": "admin", "password": "<password>"}'
 ```
+
+If the answer has a `token`, the vault is open.
 
 ---
 
@@ -217,9 +220,10 @@ production rather than `:latest`.
       - "55055:55055"     # gRPC API / replica control plane
 ```
 
-Three standard container transports. PG wire (`--pg-bind`) and a separate
+Three standard container transports. PG wire (`--pg-bind`) and an additional
 admin port (via `RED_ADMIN_BIND`) are off by default; turn them on if you need
-them.
+them. `/admin/*` and `/metrics` also stay reachable on port 5000, so block them
+in your proxy.
 
 ```yaml
     volumes:
@@ -232,6 +236,7 @@ volume = total data loss unless you have a [backup](../operations/backup.md).
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
@@ -251,6 +256,7 @@ Names the secret bindings. Each named secret in this list is mounted at
 ```yaml
     environment:
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
 ```
 
@@ -389,6 +395,7 @@ services:
       REDDB_STORAGE_PACKAGING: operational-directory
       REDDB_REPLICA_COUNT: "1"
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets: [ reddb_certificate ]
 
@@ -405,6 +412,7 @@ services:
       REDDB_REPLICA_COUNT: "1"
       REDDB_PRIMARY_ADDR: http://primary:55055
       REDDB_VAULT: "true"
+      REDDB_REQUIRE_AUTH: "true"
       REDDB_CERTIFICATE_FILE: /run/secrets/reddb_certificate
     secrets: [ reddb_certificate ]
     depends_on:

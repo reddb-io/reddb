@@ -133,7 +133,7 @@ a subquery in `ON` or `WHERE`.
 | `CREATE SCHEMA` / `DROP SCHEMA` | `CREATE SCHEMA tenant_a` | supported |
 | `CREATE SEQUENCE` / `DROP SEQUENCE` | `CREATE SEQUENCE order_ids START WITH 100` | supported |
 | `CREATE SERVER` / `CREATE FOREIGN TABLE` | `CREATE SERVER pg FOREIGN DATA WRAPPER postgres OPTIONS (host 'db')` | partial |
-| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | supported |
+| `COPY <table> FROM 'path'` | `COPY users FROM '/tmp/users.csv' WITH (FORMAT csv, HEADER true)` | [don't use it for now](limitations.md#known-issues) |
 | `VACUUM [FULL] [table]` | `VACUUM FULL users` | supported |
 | `ANALYZE [table]` | `ANALYZE users` | supported |
 

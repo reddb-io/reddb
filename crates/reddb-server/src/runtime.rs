@@ -1539,6 +1539,10 @@ struct RuntimeInner {
     /// removes the uncommitted metadata row so later producer retries enqueue
     /// normally.
     pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<(String, String, EntityId)>>>,
+    /// Per-connection changes to queue deliveries, each with its transaction
+    /// or savepoint. ROLLBACK undoes them, the newest first.
+    pending_queue_changes:
+        parking_lot::RwLock<HashMap<u64, Vec<(u64, queue_transactions::QueueChange)>>>,
     pending_kv_watch_events:
         parking_lot::RwLock<HashMap<u64, Vec<(u64, crate::replication::cdc::KvWatchEvent)>>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
@@ -1585,6 +1589,7 @@ struct RuntimeInner {
     /// (`LogicalChangeApplier`) reaches into the store directly and
     /// bypasses the gate by construction.
     write_gate: Arc<crate::runtime::write_gate::WriteGate>,
+    commit_settings: crate::replication::commit_policy::CommitSettings,
     /// Process lifecycle state machine (PLAN.md Phase 1 — Lifecycle
     /// Contract). Drives `/health/live`, `/health/ready`,
     /// `/health/startup`, and `POST /admin/shutdown` so any
@@ -2323,6 +2328,7 @@ mod queue_policies;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
+mod queue_transactions;
 pub(crate) mod queue_wait_registry;
 pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;

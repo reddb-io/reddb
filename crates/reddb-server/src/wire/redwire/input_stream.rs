@@ -116,7 +116,9 @@ impl InputStreamState {
     /// the post-commit CDC LSN. On failure nothing in this chunk
     /// commits — `committed_rid` (and therefore `recoverable_rid`)
     /// stays at the last good commit, so chunks `1..N-1` remain
-    /// durable (AC #3).
+    /// durable (AC #3). When the commit policy asks for replicas that have
+    /// not confirmed the chunk, it is an error too, but the chunk is stored
+    /// and `committed_rid` includes it.
     pub fn commit_chunk(
         &mut self,
         runtime: &RedDBRuntime,
@@ -147,12 +149,28 @@ impl InputStreamState {
             &positional,
         )
         .map_err(|message| ("invalid_row".to_string(), message))?;
-        match runtime.execute_query(&sql) {
+        // Refuse a policy that this server cannot meet before anything is stored.
+        runtime
+            .validated_request_commit_policy(None)
+            .map_err(|err| ("chunk_commit_failed".to_string(), err.to_string()))?;
+        // A transaction that the client opened after this stream waits at COMMIT.
+        let policy = match runtime.current_xid() {
+            Some(_) => None,
+            None => runtime.policy_to_wait_for(),
+        };
+        let (result, lsn) = runtime.with_commit_lsn(|| runtime.execute_client_query(&sql));
+        match result {
             Ok(_) => {
                 self.row_count += rows.len() as u64;
                 self.committed_rid = runtime.cdc_current_lsn();
                 self.chunk_count += 1;
-                Ok(())
+                let Some(policy) = policy else {
+                    return Ok(());
+                };
+                runtime
+                    .enforce_commit_policy_for_policy(lsn, policy)
+                    .map(|_| ())
+                    .map_err(|err| ("commit_uncertain".to_string(), err.to_string()))
             }
             Err(err) => Err(("chunk_commit_failed".to_string(), err.to_string())),
         }

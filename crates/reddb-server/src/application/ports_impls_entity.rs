@@ -2301,6 +2301,10 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
 }
 
 impl RuntimeEntityPort for RedDBRuntime {
+    fn check_direct_write(&self) -> RedDBResult<()> {
+        RedDBRuntime::check_direct_write(self)
+    }
+
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_columns(

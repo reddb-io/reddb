@@ -2582,7 +2582,7 @@ impl RedDBRuntime {
                     )
                     .map_err(RedDBError::Internal)?
             };
-            if let Some(analyzed) =
+            if let Ok(Some(analyzed)) =
                 crate::storage::query::planner::stats_catalog::analyze_collection(
                     &store,
                     &query.table,
@@ -2710,7 +2710,7 @@ impl RedDBRuntime {
         let total_count = entity_fields.len();
         drop(entity_fields);
 
-        if let Some(analyzed) =
+        if let Ok(Some(analyzed)) =
             crate::storage::query::planner::stats_catalog::analyze_collection(&store, &query.table)
         {
             crate::storage::query::planner::stats_catalog::persist_table_stats(&store, &analyzed);
@@ -3118,7 +3118,9 @@ impl RedDBRuntime {
             // As for a table, TRUNCATE has a permission of its own and removes
             // every message, whatever the row policies say.
             return super::queue_policies::as_server(|| {
-                self.execute_queue_command(raw_query, &purge)
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.execute_queue_command(raw_query, &purge)
+                })
             });
         }
 
