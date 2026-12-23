@@ -548,6 +548,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   DELETE FROM docs WHERE body.deep.org NOT IN ('globex', 'umbra');
   ```
 
+  Use this form only if your documents don't have their own field called `body`.
+
   In our tests, `SELECT`, `UPDATE` and `DELETE` then used the right documents with all of
   these conditions. **Running a `SELECT` with `deep.org` first is not a safe check:** it
   shows the right documents, and the `DELETE` still removes all of them. Fields at the
