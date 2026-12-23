@@ -13,7 +13,8 @@ fn names(runtime: &RedDBRuntime, call: &str) -> Vec<String> {
     let Value::Array(items) = scalar(runtime, call) else {
         panic!("{call} is not a list");
     };
-    let mut names: Vec<String> = items.iter().map(Value::display_string).collect();
+    let name = |item: &Value| item.as_text().expect("a name").to_string();
+    let mut names: Vec<String> = items.iter().map(name).collect();
     names.sort();
     names
 }
