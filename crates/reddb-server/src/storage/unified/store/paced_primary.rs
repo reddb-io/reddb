@@ -876,7 +876,7 @@ impl PreparedCollection {
 
         let key_index = if can_reuse_key_index {
             if !postings.is_empty() {
-                let _ = postings.apply(false)?;
+                let _ = postings.apply()?;
             }
             self.key_index
                 .as_ref()
@@ -2009,7 +2009,7 @@ impl UnifiedStore {
         }
         if let Some(postings) = postings {
             if !postings.is_empty() {
-                let _ = postings.apply(false)?;
+                let _ = postings.apply()?;
                 for index_tree in touched_posting_trees {
                     self.retire_btree(index_tree);
                 }
