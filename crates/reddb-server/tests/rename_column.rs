@@ -22,6 +22,7 @@ fn read(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<String> {
         .map(|record| {
             let values = columns.iter().map(|column| match record.get(column) {
                 None | Some(Value::Null) => "-".to_string(),
+                Some(Value::Text(text)) => text.to_string(),
                 Some(value) => value.display_string(),
             });
             values.collect::<Vec<_>>().join(" ")
