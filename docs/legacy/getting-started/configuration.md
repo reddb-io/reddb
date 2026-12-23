@@ -393,9 +393,9 @@ For any setting, RedDB checks in order:
 
 **When the server starts, a setting stored in the database wins over the config file**
 (`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file only fills in settings
-that are not stored yet. Use `SET CONFIG` to change a stored one. There is one exception: if
-you change a `logging.*` setting in the file while the server runs, the new value replaces the
-stored one.
+that are not stored yet, and a new database stores its own default for most settings at its
+first start. **So don't use the file for backups, the log or the durability.**
+[See what to use instead](../reference/limitations.md#known-issues).
 
 ### AI & LLM (`ai.*` inside `red.config`)
 

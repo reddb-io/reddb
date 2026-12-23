@@ -147,7 +147,7 @@ impl InputStreamState {
             &positional,
         )
         .map_err(|message| ("invalid_row".to_string(), message))?;
-        match runtime.execute_query(&sql) {
+        match runtime.execute_client_query(&sql) {
             Ok(_) => {
                 self.row_count += rows.len() as u64;
                 self.committed_rid = runtime.cdc_current_lsn();

@@ -203,8 +203,8 @@ Initial config comes from three layers:
 - Optional `REDDB_CONFIG_FILE`, mounted by Compose/Helm at
   `/etc/reddb/config.json`, written only when a key is absent.
 
-This means an operator can ship initial config with the container without
-overwriting later `SET CONFIG` changes.
+The built-in defaults are written first, so **the file doesn't set most settings**. Don't use it
+for backups, the log or the durability: [see what to use instead](../reference/limitations.md#known-issues).
 
 ## Policy-First Bootstrap
 

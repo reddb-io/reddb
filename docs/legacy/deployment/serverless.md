@@ -36,7 +36,7 @@ can see exactly where the boot budget was spent.
 | `RED_BACKUP_ON_SHUTDOWN` | `true` to take a final backup on SIGTERM before exit. |
 | `RED_LEASE_REQUIRED` | `true` to demand a CAS-backed writer lease. Multi-replica deployments must set this. |
 | `REDDB_HTTP_BIND_ADDR` | data-plane bind, e.g. `0.0.0.0:5000`. |
-| `RED_ADMIN_BIND` (opt) | dedicated `/admin/*` listener; pairs with `RED_METRICS_BIND` for split surfaces. |
+| `RED_ADMIN_BIND`, `RED_METRICS_BIND` (opt) | an additional address for `/admin/*`, and one for `/metrics`. See [Server surfaces](#server-surfaces). |
 
 Sensitive values support the `_FILE` companion convention (e.g.
 `RED_S3_SECRET_KEY_FILE=/run/secrets/s3-secret`). See
@@ -96,8 +96,8 @@ the engine keeps serving in-flight work.
 
 ## Server surfaces
 
-Three logical surfaces live on the HTTP transport. Operators can
-pin each to its own listener:
+Three logical surfaces live on the HTTP transport. The public address
+serves all of them:
 
 - **Public** (`/collections/*`, `/query`, `/auth/*`) — the data
   plane that customer traffic hits.
@@ -108,13 +108,15 @@ pin each to its own listener:
 
 ```bash
 export REDDB_HTTP_BIND_ADDR=0.0.0.0:5000      # public
-export RED_ADMIN_BIND=127.0.0.1:55555        # admin (loopback, behind ingress)
-export RED_METRICS_BIND=0.0.0.0:9090         # scrape target
+export RED_ADMIN_BIND=127.0.0.1:55555        # additional address for admin
+export RED_METRICS_BIND=0.0.0.0:9090         # additional address for metrics
 ```
 
-`ServerSurface::AdminOnly` and `ServerSurface::MetricsOnly` listeners
-serve **only** the routes that belong to them, so an exposed metrics
-port can't be tricked into accepting writes.
+`RED_ADMIN_BIND` and `RED_METRICS_BIND` add an address. **`/admin/*` and
+`/metrics` also stay reachable on the public one, so block them in your
+proxy.** An additional address serves only a part of the routes: `/query` and
+`/collections/*` answer `404` there. Without these variables, no additional
+address opens.
 
 ## Operations
 
@@ -191,6 +193,7 @@ that maps the same gates onto exit codes.
 | Signal | Behavior |
 |--------|----------|
 | `SIGTERM` | Drain in-flight requests, take final backup if `RED_BACKUP_ON_SHUTDOWN=true`, release writer lease, exit `0`. |
+| `POST /admin/shutdown` | Leaves the process running on purpose. Send `SIGTERM` to end it. |
 | `SIGINT` | Same as SIGTERM; intended for local dev. |
 | `SIGHUP` | The server keeps running and writes an audit event. It loads no new storage credentials and no new TLS certificate: these need a restart. |
 

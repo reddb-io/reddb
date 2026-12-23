@@ -8688,7 +8688,12 @@ impl LiveClusterCoordinator {
                     return Ok(Some(res));
                 }
 
-                let operation = if in_transaction {
+                // A transaction in READ COMMITTED has no common snapshot, so its
+                // owner can answer a read by key, as it does for a whole table.
+                let snapshot_read = (!is_write)
+                    .then(|| Self::active_cluster_snapshot_isolation(runtime))
+                    .flatten();
+                let operation = if in_transaction && (is_write || snapshot_read.is_some()) {
                     RequestOperation::Transaction
                 } else {
                     RequestOperation::SafePointOp
@@ -8760,6 +8765,17 @@ impl LiveClusterCoordinator {
                         let catalog = self.catalog.read();
                         catalog.plan_route(&self.local_identity, &routed, &policy)
                     };
+                    let elsewhere = matches!(
+                        decision,
+                        RouteDecision::Forward { .. } | RouteDecision::Redirect { .. }
+                    );
+                    if let Some(isolation) = snapshot_read.filter(|_| elsewhere && !local_only) {
+                        return Err(self.reject_cluster_snapshot_read(
+                            connection_id,
+                            isolation,
+                            &collection,
+                        ));
+                    }
 
                     let step = match decision {
                         RouteDecision::Local { range_id, epoch } => {
@@ -8841,17 +8857,6 @@ impl LiveClusterCoordinator {
                             res
                         }
                         RouteDecision::Forward { ref hint } => {
-                            if !is_write && !local_only {
-                                if let Some(isolation) =
-                                    Self::active_cluster_snapshot_isolation(runtime)
-                                {
-                                    return Err(self.reject_cluster_snapshot_read(
-                                        connection_id,
-                                        isolation,
-                                        &collection,
-                                    ));
-                                }
-                            }
                             let forwarded = if is_eligible_single_key_read {
                                 if let Some(sf_key) =
                                     build_sf_key(hint.range_id().value(), hint.epoch().value())
@@ -9290,6 +9295,33 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// Whether the connection is in a transaction that no error has ended.
+    pub(crate) fn in_usable_transaction(&self, runtime: &RedDBRuntime) -> bool {
+        runtime.transaction_characteristics().is_some()
+            && !self
+                .txn_aborted
+                .lock()
+                .contains(&crate::runtime::execution_context::current_connection_id())
+    }
+
+    /// Whether this server has a complete copy of `collection`. A name without
+    /// a placement can be a view over other collections, so it doesn't count.
+    pub(crate) fn has_copy_of_every_range(&self, collection: &str) -> bool {
+        let Ok(id) = CollectionId::new(collection) else {
+            return false;
+        };
+        let catalog = self.catalog.read();
+        let mut ranges = catalog.ranges_for(&id).peekable();
+        ranges.peek().is_some()
+            && ranges.all(|range| {
+                matches!(
+                    range.role_of(&self.local_identity),
+                    RangeRole::Owner | RangeRole::Replica
+                )
+            })
+            && !self.collection_install_incomplete(collection)
+    }
+
     /// Pre-execution fail-closed rejection for `REPEATABLE READ` / `SERIALIZABLE`
     /// reads that require scanning or forwarding to remote cluster owners without
     /// a distributed MVCC snapshot cut (`B-109b`). Transitions the transaction to
@@ -9306,7 +9338,7 @@ impl LiveClusterCoordinator {
         };
         self.txn_aborted.lock().insert(connection_id);
         RedDBError::InvalidOperation(format!(
-            "unsupported in cluster transaction: {label} read on distributed collection `{collection}` across remote/sharded owners requires a distributed MVCC snapshot cut; use READ COMMITTED or autocommit"
+            "unsupported in a cluster: a {label} transaction can't read `{collection}` here, because the rows are on more than one server. Read it outside a transaction, or start the transaction with BEGIN ISOLATION LEVEL READ COMMITTED (a plain BEGIN uses REPEATABLE READ)"
         ))
     }
 
