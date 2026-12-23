@@ -43,7 +43,7 @@ use reddb_grpc_proto::supervisor::{
     ClusterForwardRequest, ClusterMetricsWrite, ClusterPeerEndpoint, ClusterRangeBatchReply,
     ClusterRangeBatchRequest, ClusterRangeStreamAck, ClusterRangeStreamFrame,
     ClusterTopologyMirror, ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest,
-    RangeWatermark,
+    RangeWatermark, SupervisorControlPlaneReply,
 };
 use reddb_rql::ast::{
     BinOp, CompareOp, Expr, Filter, InsertEntityType, InsertQuery, KvCommand, Projection,
@@ -104,6 +104,7 @@ use crate::storage::unified::store::RangeCursor;
 use crate::storage::{EntityId, UnifiedStore};
 
 mod batch_insert;
+mod definitions;
 pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skipped_row};
 #[cfg(test)]
 pub(crate) mod deterministic_sim;
@@ -116,6 +117,7 @@ mod repair_slots;
 mod snapshot_batches;
 mod snapshot_installs;
 mod wal_recovery;
+use definitions::{definition_change, DefinitionChange, Definitions};
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
@@ -1599,6 +1601,24 @@ pub enum ClusterCatalogEvent {
         ranges: Vec<WireRangeOwnership>,
         #[serde(default)]
         time_bucket_ns: Option<u64>,
+        /// The `CREATE` statement. Older servers ignore it and still learn the
+        /// placement. Empty for a table that its first row made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<String>,
+    },
+    /// A table that already has a placement was created again, or dropped when
+    /// there is no `definition`. Older servers skip this entry.
+    DefineCollection {
+        collection: String,
+        shard_column: String,
+        definition: Option<String>,
+    },
+    /// An `ALTER` or an index. Older servers skip this entry.
+    ChangeDefinition {
+        collection: String,
+        statement: String,
+        /// Tells one entry that was committed twice from two equal statements.
+        id: u64,
     },
     UpdateRange {
         range: WireRangeOwnership,
@@ -2736,6 +2756,7 @@ pub struct LiveClusterCoordinator {
     /// collection/hypertable/timeseries so online `join_member` nodes automatically
     /// receive schema definitions before backfill.
     known_ddl_sqls: RwLock<BTreeMap<String, (String, String)>>,
+    definitions: Definitions,
     peers: RwLock<BTreeMap<String, ClusterPeerInfo>>,
     failure_domains: FailureDomains,
     managed: managed::Reconciliation,
@@ -2898,6 +2919,7 @@ impl LiveClusterCoordinator {
             shard_columns: RwLock::new(BTreeMap::new()),
             hypertable_time_buckets: RwLock::new(BTreeMap::new()),
             known_ddl_sqls: RwLock::new(BTreeMap::new()),
+            definitions: Definitions::default(),
             peers: RwLock::new(peer_map),
             failure_domains: FailureDomains::from_env(),
             managed: managed::Reconciliation::default(),
@@ -3047,6 +3069,7 @@ impl LiveClusterCoordinator {
     ) -> Result<(), String> {
         if let Some(path) = runtime.db().options().data_path.as_deref() {
             self.snapshot_installs.load(path)?;
+            self.definitions.load(path)?;
             self.restore_handoff_fences(path)?;
         }
         let tag = self.config.entity_id_node_tag();
@@ -3092,6 +3115,9 @@ impl LiveClusterCoordinator {
                 )?;
             }
         }
+        // Rows can come in from here on. A failure is reported again to the
+        // first request for that table.
+        let _ = self.ensure_defined(None);
         runtime.attach_cluster_coordinator(Arc::clone(self));
         Ok(())
     }
@@ -3549,7 +3575,20 @@ impl LiveClusterCoordinator {
                 shard_key_mode,
                 ranges,
                 time_bucket_ns,
+                definition,
             } => {
+                // Two servers can create the same table at once. The first
+                // entry counts, for the definition as for the placement.
+                let id = CollectionId::new(&collection);
+                let first = id
+                    .as_ref()
+                    .is_ok_and(|id| self.catalog.read().ranges_for(id).next().is_none());
+                if let Some(sql) = definition.filter(|_| first) {
+                    self.known_ddl_sqls
+                        .write()
+                        .insert(collection.clone(), (sql.clone(), shard_column.clone()));
+                    self.definitions.replace(&collection, Some(sql));
+                }
                 self.shard_columns
                     .write()
                     .insert(collection.clone(), shard_column);
@@ -3577,6 +3616,31 @@ impl LiveClusterCoordinator {
                 drop(catalog);
                 self.invalidate_bloom_collection(&collection);
             }
+            ClusterCatalogEvent::DefineCollection {
+                collection,
+                shard_column,
+                definition,
+            } => {
+                let mut known = self.known_ddl_sqls.write();
+                match &definition {
+                    Some(sql) => {
+                        known.insert(collection.clone(), (sql.clone(), shard_column.clone()));
+                        self.shard_columns
+                            .write()
+                            .insert(collection.clone(), shard_column);
+                    }
+                    None => {
+                        known.remove(&collection);
+                    }
+                }
+                drop(known);
+                self.definitions.replace(&collection, definition);
+            }
+            ClusterCatalogEvent::ChangeDefinition {
+                collection,
+                statement,
+                id,
+            } => self.definitions.extend(&collection, statement, id),
             ClusterCatalogEvent::UpdateRange { range } => {
                 self.apply_range_updates_batch(vec![range], false, evictions);
             }
@@ -4450,7 +4514,7 @@ impl LiveClusterCoordinator {
         collection: &str,
         shard_column: &str,
     ) -> RedDBResult<()> {
-        self.ensure_collection_placed_with_options(collection, shard_column, None)
+        self.ensure_collection_placed_with_options(collection, shard_column, None, None)
             .await
     }
 
@@ -4459,6 +4523,7 @@ impl LiveClusterCoordinator {
         collection: &str,
         shard_column: &str,
         time_bucket_ns: Option<u64>,
+        definition: Option<&str>,
     ) -> RedDBResult<()> {
         self.sync_from_supervisor_log();
         let coll_id = CollectionId::new(collection)
@@ -4474,7 +4539,20 @@ impl LiveClusterCoordinator {
                     .entry(collection.to_string())
                     .or_insert(interval);
             }
-            return Ok(());
+            // The placement outlives a DROP, so only the definition is new. A
+            // table without a DROP in the log exists on other servers, possibly
+            // with other rules: older versions and first rows made it there.
+            return match definition.filter(|_| self.definitions.is_dropped(collection)) {
+                Some(sql) => {
+                    self.log_definition(ClusterCatalogEvent::DefineCollection {
+                        collection: collection.to_string(),
+                        shard_column: shard_column.to_string(),
+                        definition: Some(sql.to_string()),
+                    })
+                    .await
+                }
+                None => Ok(()),
+            };
         }
 
         let data_peers: Vec<ClusterPeerInfo> = self
@@ -4558,41 +4636,17 @@ impl LiveClusterCoordinator {
             shard_key_mode: "hash".to_string(),
             ranges: wire_ranges,
             time_bucket_ns,
+            definition: definition.map(str::to_string),
         };
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize catalog event: {err}")))?;
 
-        // An election in the middle of a proposal is over soon. The new leader
-        // may still commit the first attempt, so look for it before the next
-        // one. If both are committed, the second changes nothing: its ranges
-        // have the same version. Only the placement is repeated here, never the
-        // statement: a CREATE has run on this node, an INSERT has not started.
-        let give_up = tokio::time::Instant::now() + self.supervisor.leader_change_wait();
-        let propose = || {
-            self.supervisor.propose_to_leader(
-                DurableControlPlaneKind::OwnershipTransition,
-                payload.clone(),
-            )
+        // Only the placement is repeated here, never the statement: a CREATE has
+        // run on this node, an INSERT has not started.
+        let placed = || self.catalog.read().ranges_for(&coll_id).next().is_some();
+        let Some(reply) = self.propose_until_leader(&payload, placed).await? else {
+            return Ok(());
         };
-        let mut reply = propose()
-            .await
-            .map_err(|err| RedDBError::Internal(format!("propose collection placement: {err}")))?;
-        while !reply.committed
-            && crate::replication::supervisor::leader_changed(&reply.error)
-            && tokio::time::Instant::now() < give_up
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            self.sync_from_supervisor_log();
-            if self.catalog.read().ranges_for(&coll_id).next().is_some() {
-                return Ok(());
-            }
-            match tokio::time::timeout_at(give_up, propose()).await {
-                Ok(Ok(next)) => reply = next,
-                // No leader is known yet.
-                Ok(Err(_)) => {}
-                Err(_) => break,
-            }
-        }
         if !reply.committed {
             return Err(RedDBError::Internal(format!(
                 "collection placement not committed by supervisor quorum: {}",
@@ -4613,6 +4667,44 @@ impl LiveClusterCoordinator {
         // Fallback: apply directly if we received committed ack from leader.
         self.apply_catalog_event(event);
         Ok(())
+    }
+
+    /// Propose a change of the catalog. An election in the middle of a proposal
+    /// is over soon. The new leader may still commit the first attempt, so look
+    /// for it with `done` before the next one. If both are committed, the second
+    /// changes nothing. `None` means that `done` found an earlier attempt.
+    async fn propose_until_leader(
+        &self,
+        payload: &[u8],
+        done: impl Fn() -> bool,
+    ) -> RedDBResult<Option<SupervisorControlPlaneReply>> {
+        let give_up = tokio::time::Instant::now() + self.supervisor.leader_change_wait();
+        let propose = || {
+            self.supervisor.propose_to_leader(
+                DurableControlPlaneKind::OwnershipTransition,
+                payload.to_vec(),
+            )
+        };
+        let mut reply = propose()
+            .await
+            .map_err(|err| RedDBError::Internal(format!("propose catalog change: {err}")))?;
+        while !reply.committed
+            && crate::replication::supervisor::leader_changed(&reply.error)
+            && tokio::time::Instant::now() < give_up
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.sync_from_supervisor_log();
+            if done() {
+                return Ok(None);
+            }
+            match tokio::time::timeout_at(give_up, propose()).await {
+                Ok(Ok(next)) => reply = next,
+                // No leader is known yet.
+                Ok(Err(_)) => {}
+                Err(_) => break,
+            }
+        }
+        Ok(Some(reply))
     }
 
     /// Automatic per-range hot-mirror failover invoked by the Supervisor leader
@@ -8410,6 +8502,21 @@ impl LiveClusterCoordinator {
         if !local_only {
             self.wait_for_admission(deadline)?;
         }
+        // A DROP must also work for a table that this server can't make.
+        let table = match &classified {
+            ClusterStatement::SingleKeyOp { collection, .. }
+            | ClusterStatement::MultiRowInsert { collection, .. }
+            | ClusterStatement::ScatterRead { collection, .. }
+            | ClusterStatement::ScatterWrite { collection, .. } => Some(collection.as_str()),
+            _ => None,
+        };
+        self.ensure_defined(table)?;
+        if let Some(statement) = parsed_expr
+            .as_ref()
+            .filter(|_| table.is_some() || matches!(classified, ClusterStatement::LocalOnly))
+        {
+            self.ensure_tables_defined(statement)?;
+        }
 
         match classified {
             ClusterStatement::LocalOnly => {
@@ -8501,19 +8608,40 @@ impl LiveClusterCoordinator {
                 if in_transaction {
                     return Err(self.reject_cluster_txn_write(connection_id, "DDL", &collection));
                 }
+                // `IF NOT EXISTS` leaves an existing table as it is, whatever
+                // the rest of the statement says.
+                let existed =
+                    is_create && runtime.db().store().get_collection(&collection).is_some();
                 let res = {
                     let _guard = LocalExecGuard::enter();
                     runtime.execute_query_with_params(sql, params)?
                 };
                 if !local_only {
                     if is_create {
-                        self.block_on_cluster(self.broadcast_ddl_and_place(
-                            &collection,
-                            sql,
-                            &shard_column,
-                            time_bucket_ns,
-                        ))??;
+                        let created = self
+                            .block_on_cluster(self.broadcast_ddl_and_place(
+                                &collection,
+                                sql,
+                                &shard_column,
+                                time_bucket_ns,
+                                existed,
+                            ))
+                            .and_then(|created| created);
+                        if let Err(error) = created {
+                            if !existed {
+                                self.undo_create(&collection);
+                            }
+                            return Err(error);
+                        }
                     } else {
+                        // After an error here, the statement still goes to the
+                        // servers that can be reached.
+                        let logged = match parsed_expr.as_ref().and_then(definition_change) {
+                            Some(change) if !collection.is_empty() => self
+                                .block_on_cluster(self.log_change(&collection, change, sql))
+                                .and_then(|logged| logged),
+                            _ => Ok(()),
+                        };
                         let broadcast_sql = if !params.is_empty() {
                             if let Some(QueryExpr::SetConfig { key, value }) = parsed_expr.as_ref()
                             {
@@ -8542,6 +8670,7 @@ impl LiveClusterCoordinator {
                             &broadcast_sql,
                             strict_peers,
                         ))??;
+                        logged?;
                     }
                 }
                 Ok(Some(res))
@@ -13486,16 +13615,24 @@ impl LiveClusterCoordinator {
         sql: &str,
         shard_column: &str,
         time_bucket_ns: Option<u64>,
+        existed: bool,
     ) -> RedDBResult<()> {
-        self.known_ddl_sqls.write().insert(
-            collection.to_string(),
-            (sql.to_string(), shard_column.to_string()),
-        );
-        // 1. Place collection ranges across the cluster in the control-plane log.
-        self.ensure_collection_placed_with_options(collection, shard_column, time_bucket_ns)
-            .await?;
+        // 1. Write placement and definition to the control-plane log. When this
+        // returns, a majority has both on disk.
+        self.ensure_collection_placed_with_options(
+            collection,
+            shard_column,
+            time_bucket_ns,
+            (!existed).then_some(sql),
+        )
+        .await?;
+        self.known_ddl_sqls
+            .write()
+            .entry(collection.to_string())
+            .or_insert_with(|| (sql.to_string(), shard_column.to_string()));
 
-        // 2. Replicate DDL schema idempotently to all remote data peers.
+        // 2. Send it to the other servers now. One that cannot be reached makes
+        // the table from the log before it takes rows for it.
         let remote_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
@@ -13737,6 +13874,7 @@ impl LiveClusterCoordinator {
         }
         self.sync_from_supervisor_log();
         self.wait_for_admission(None)?;
+        self.ensure_defined(Some(&collection))?;
         let runtime = self.runtime_ref()?;
         runtime.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &collection)?;
         let caller_context = crate::runtime::execution_context::snapshot_bundle();
@@ -14270,6 +14408,7 @@ impl LiveClusterCoordinator {
         forwarded: bool,
     ) -> RedDBResult<u64> {
         self.sync_from_supervisor_log();
+        self.ensure_defined(Some(collection))?;
         let id = CollectionId::new(collection)
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
         let key = metrics_shard_key(&write.tenant, &write.namespace);
@@ -14867,7 +15006,11 @@ impl LiveClusterCoordinator {
     ) -> ClusterRangeBatchReply {
         let _write = self.track_write();
         self.sync_from_supervisor_log();
-        let runtime = match self.runtime_ref() {
+        let runtime = match self
+            .ensure_defined(Some(&req.collection))
+            .and_then(|()| self.require_known_table(&req.collection))
+            .and_then(|()| self.runtime_ref())
+        {
             Ok(rt) => rt,
             Err(err) => {
                 return ClusterRangeBatchReply {
@@ -15505,7 +15648,14 @@ impl LiveClusterCoordinator {
         }
         let _write = self.track_write();
         self.sync_from_supervisor_log();
-        let runtime = match self.runtime_ref() {
+        let runtime = match frames
+            .iter()
+            .try_for_each(|frame| {
+                self.ensure_defined(Some(&frame.collection))?;
+                self.require_known_table(&frame.collection)
+            })
+            .and_then(|()| self.runtime_ref())
+        {
             Ok(rt) => rt,
             Err(err) => {
                 let msg = err.to_string();
@@ -16157,6 +16307,9 @@ impl LiveClusterCoordinator {
                 };
             }
         };
+        // The log may bring the same table at this moment.
+        let _ = self.ensure_defined(None);
+        let _alone = self.definitions.installing();
         let _guard = LocalExecGuard::enter();
         match runtime.execute_query_with_params(&req.sql, &[]) {
             Ok(_) => {
@@ -23616,6 +23769,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: vec![WireRangeOwnership::from_range(&healthy)],
             time_bucket_ns: None,
+            definition: None,
         });
         assert!(!coord.catalog_has_degraded_ranges());
         assert!(!coord.checkpoint_recovery_pending());
@@ -23641,6 +23795,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: vec![WireRangeOwnership::from_range(&rf1)],
             time_bucket_ns: None,
+            definition: None,
         });
         assert!(!coord.catalog_has_degraded_ranges());
 
@@ -24369,6 +24524,7 @@ mod tests {
                 WireRangeOwnership::from_range(&r1),
             ],
             time_bucket_ns: None,
+            definition: None,
         });
 
         (coord, r0, r1)
@@ -26067,6 +26223,7 @@ mod tests {
                 WireRangeOwnership::from_range(&r1),
             ],
             time_bucket_ns: None,
+            definition: None,
         });
 
         runtime
@@ -27477,6 +27634,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: vec![WireRangeOwnership::from_range(&range)],
             time_bucket_ns: None,
+            definition: None,
         };
         for coord in &coords {
             coord.apply_catalog_event(event.clone());
@@ -27840,6 +27998,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: make_ranges(name),
                 time_bucket_ns: None,
+                definition: None,
             };
             for coord in &coords {
                 coord.apply_catalog_event(event.clone());
@@ -28075,6 +28234,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: vec![WireRangeOwnership::from_range(&range)],
             time_bucket_ns: None,
+            definition: None,
         };
         for coord in &coords {
             coord.apply_catalog_event(event.clone());
@@ -28279,6 +28439,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges,
             time_bucket_ns: None,
+            definition: None,
         };
         for coord in &coords {
             coord.apply_catalog_event(event.clone());
@@ -28617,6 +28778,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: vec![WireRangeOwnership::from_range(&initial_range)],
             time_bucket_ns: None,
+            definition: None,
         });
         {
             let _guard = LocalExecGuard::enter();
@@ -28799,6 +28961,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: vec![WireRangeOwnership::from_range(&range)],
             time_bucket_ns: None,
+            definition: None,
         };
         for coord in &coords {
             coord.apply_catalog_event(event.clone());
@@ -29288,6 +29451,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: vec![WireRangeOwnership::from_range(&solo_range)],
             time_bucket_ns: None,
+            definition: None,
         });
 
         // 3. Live 3-node RF=3 cluster with 3 disjoint ranges owned by n1, n2, n3.
@@ -29397,6 +29561,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges: ranges3,
             time_bucket_ns: None,
+            definition: None,
         };
         for coord in &coords3 {
             coord.apply_catalog_event(establish3.clone());
@@ -30156,6 +30321,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges,
             time_bucket_ns: None,
+            definition: None,
         };
         for coord in &coords {
             coord.apply_catalog_event(event.clone());
@@ -30820,6 +30986,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: make_rf3_ranges(table),
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in &coords3 {
                 c.apply_catalog_event(ev.clone());
@@ -31256,6 +31423,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges,
             time_bucket_ns: None,
+            definition: None,
         };
         for c in &coords {
             c.apply_catalog_event(ev.clone());
@@ -31661,6 +31829,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: make_rf3_ranges(coll),
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in &coords {
                 c.apply_catalog_event(ev.clone());
@@ -32223,6 +32392,7 @@ mod tests {
             shard_key_mode: "hash".into(),
             ranges,
             time_bucket_ns: None,
+            definition: None,
         };
         for c in &coords {
             c.apply_catalog_event(ev.clone());
@@ -32486,6 +32656,7 @@ mod tests {
                 WireRangeOwnership::from_range(&upper_doc),
             ],
             time_bucket_ns: None,
+            definition: None,
         });
 
         let assert_no_private_leak = |res: &RuntimeQueryResult, expected_cols: &[&str]| {
@@ -32767,6 +32938,7 @@ mod tests {
                     shard_key_mode: "hash".into(),
                     ranges,
                     time_bucket_ns: None,
+                    definition: None,
                 };
                 for c in &coords {
                     c.apply_catalog_event(ev.clone());
@@ -33171,6 +33343,7 @@ mod tests {
                     shard_key_mode: "hash".into(),
                     ranges,
                     time_bucket_ns: None,
+                    definition: None,
                 };
                 for c in &coords {
                     c.apply_catalog_event(ev.clone());
@@ -33579,6 +33752,7 @@ mod tests {
                     shard_key_mode: "hash".into(),
                     ranges,
                     time_bucket_ns: None,
+                    definition: None,
                 };
                 for c in &coords {
                     c.apply_catalog_event(ev.clone());
@@ -34003,6 +34177,7 @@ mod tests {
             shard_key_mode: String::new(),
             time_bucket_ns: None,
             ranges: vec![owned_wire, mirror_wire.clone()],
+            definition: None,
         });
         assert!(coord.runtime.set(rt.clone()).is_ok());
 
@@ -34140,6 +34315,7 @@ mod tests {
             shard_key_mode: String::new(),
             time_bucket_ns: None,
             ranges: ranges.clone(),
+            definition: None,
         });
 
         let cut_epoch1 = coord.owned_range_cuts_now(&coll);
@@ -34452,6 +34628,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges,
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in &coords {
                 c.apply_catalog_event(ev.clone());
@@ -34752,6 +34929,7 @@ mod tests {
                         shard_key_mode: "hash".into(),
                         ranges,
                         time_bucket_ns: None,
+                        definition: None,
                     };
                     for c in &coords {
                         c.apply_catalog_event(ev.clone());
@@ -35087,6 +35265,7 @@ mod tests {
                         shard_key_mode: "hash".into(),
                         ranges,
                         time_bucket_ns: None,
+                        definition: None,
                     };
                     for c in &coords {
                         c.apply_catalog_event(ev.clone());
@@ -35537,6 +35716,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges,
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in &coords {
                 c.apply_catalog_event(ev.clone());
@@ -35913,6 +36093,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("bench_docs"),
                 time_bucket_ns: None,
+                definition: None,
             };
             let tbl_ev = ClusterCatalogEvent::EstablishCollection {
                 collection: "bench_tbl".into(),
@@ -35920,6 +36101,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("bench_tbl"),
                 time_bucket_ns: None,
+                definition: None,
             };
             let apply_catalog = |c: &Arc<LiveClusterCoordinator>| {
                 c.apply_catalog_event(doc_ev.clone());
@@ -36578,6 +36760,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges,
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in coords.iter().flatten() {
                 c.apply_catalog_event(ev.clone());
@@ -36953,6 +37136,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("bench_docs"),
                 time_bucket_ns: None,
+                definition: None,
             };
             let tbl_ev = ClusterCatalogEvent::EstablishCollection {
                 collection: "bench_tbl".into(),
@@ -36960,6 +37144,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("bench_tbl"),
                 time_bucket_ns: None,
+                definition: None,
             };
             let apply_catalog = |c: &Arc<LiveClusterCoordinator>| {
                 c.apply_catalog_event(doc_ev.clone());
@@ -37580,6 +37765,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("bench_docs"),
                 time_bucket_ns: None,
+                definition: None,
             };
             let tbl_ev = ClusterCatalogEvent::EstablishCollection {
                 collection: "bench_tbl".into(),
@@ -37587,6 +37773,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("bench_tbl"),
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in &coords {
                 c.apply_catalog_event(doc_ev.clone());
@@ -38009,6 +38196,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("b113_tbl"),
                 time_bucket_ns: None,
+                definition: None,
             };
             let doc_ev = ClusterCatalogEvent::EstablishCollection {
                 collection: "b113_docs".into(),
@@ -38016,6 +38204,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges: build_6_ranges("b113_docs"),
                 time_bucket_ns: None,
+                definition: None,
             };
             for coord in &coords {
                 coord.apply_catalog_event(tbl_ev.clone());
@@ -38338,6 +38527,7 @@ mod tests {
                     shard_key_mode: "hash".into(),
                     ranges,
                     time_bucket_ns: None,
+                    definition: None,
                 };
                 for c in &coords {
                     c.apply_catalog_event(ev.clone());
@@ -38645,6 +38835,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges,
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in &coords {
                 c.apply_catalog_event(ev.clone());
@@ -39096,6 +39287,7 @@ mod tests {
                 shard_key_mode: "hash".into(),
                 ranges,
                 time_bucket_ns: None,
+                definition: None,
             };
             for c in &coords {
                 c.apply_catalog_event(ev.clone());
@@ -39488,6 +39680,7 @@ mod tests {
                     shard_key_mode: "hash".into(),
                     ranges: uranges,
                     time_bucket_ns: None,
+                    definition: None,
                 });
                 set_current_auth_principal(
                     crate::auth::UserId::scoped("acme", "alice"),

@@ -153,10 +153,7 @@ pub(in crate::runtime) fn collect_nested_read_tables(
 
 /// [`collect_nested_read_tables`] that also reports reads of the universal
 /// source under its canonical name, `any`.
-pub(in crate::runtime) fn collect_nested_reads(
-    expr: &reddb_rql::ast::QueryExpr,
-    out: &mut Vec<String>,
-) {
+pub(crate) fn collect_nested_reads(expr: &reddb_rql::ast::QueryExpr, out: &mut Vec<String>) {
     use reddb_rql::ast::{QueryExpr, TableSource, VectorSource};
 
     fn push_table(name: &str, out: &mut Vec<String>) {

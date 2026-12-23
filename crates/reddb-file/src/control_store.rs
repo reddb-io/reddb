@@ -818,6 +818,21 @@ pub fn load_range_handoffs(data_path: &Path) -> RdbFileResult<PendingRangeHandof
     load_range_fences(data_path, "range-handoffs.json")
 }
 
+/// Tables that a cluster member is creating from the cluster log. One that is
+/// still listed at a start may be incomplete.
+pub type UnfinishedDefinitions = std::collections::BTreeSet<String>;
+
+pub fn load_definition_installs(data_path: &Path) -> RdbFileResult<UnfinishedDefinitions> {
+    load_range_fences(data_path, "definition-installs.json")
+}
+
+pub fn persist_definition_installs(
+    data_path: &Path,
+    unfinished: &UnfinishedDefinitions,
+) -> RdbFileResult<()> {
+    persist_range_fences(data_path, "definition-installs.json", unfinished)
+}
+
 fn load_range_fences<T: serde::de::DeserializeOwned + Default>(
     data_path: &Path,
     name: &str,

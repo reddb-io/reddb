@@ -334,7 +334,7 @@ pub(crate) fn collect_table_refs(expr: &QueryExpr) -> Vec<String> {
 
 /// Whether the statement reads the universal source (`FROM any`), directly,
 /// in a join or in a subquery.
-pub(super) fn reads_universal_source(expr: &QueryExpr) -> bool {
+pub(crate) fn reads_universal_source(expr: &QueryExpr) -> bool {
     let mut scopes = HashSet::new();
     collect_query_expr_result_cache_scopes(&mut scopes, expr);
     if scopes.contains(UNIVERSAL_SOURCE_MARK) {

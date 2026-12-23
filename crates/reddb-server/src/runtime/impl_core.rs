@@ -51,8 +51,8 @@ pub(crate) use super::impl_config_secret::{
 pub(super) use super::impl_core_outer_scope::{
     first_column_values, query_references_outer_scope, OuterScope,
 };
-pub(crate) use super::impl_core_result_cache_scopes::collect_table_refs;
 pub(super) use super::impl_core_result_cache_scopes::query_expr_result_cache_scopes;
+pub(crate) use super::impl_core_result_cache_scopes::{collect_table_refs, reads_universal_source};
 
 // Bootstrap / constructor / handle accessors moved to `super::impl_lifecycle`,
 // telemetry / gates / limits / shutdown to `super::impl_telemetry_accessors`,
