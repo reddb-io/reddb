@@ -12,6 +12,8 @@
 //! and `WireValue` live here: the orphan rule pins `From`/`TryFrom` impls
 //! that mention `WireValue` to this, its home crate (ADR 0052, #1061).
 
+use std::fmt::{self, Write as _};
+
 use reddb_types::Value;
 
 // Message type constants.
@@ -67,16 +69,21 @@ impl From<&Value> for WireValue {
     fn from(value: &Value) -> Self {
         match value {
             Value::Null => WireValue::Null,
-            Value::Integer(n) => WireValue::I64(*n),
-            Value::UnsignedInteger(n) => WireValue::U64(*n),
+            Value::UnsignedInteger(n) | Value::Phone(n) => WireValue::U64(*n),
+            Value::PageRef(n) => WireValue::U64(u64::from(*n)),
             Value::Float(f) => WireValue::F64(*f),
-            Value::Text(s) => WireValue::Text(s.to_string()),
-            Value::Cron(value) => WireValue::Text(value.to_string()),
-            Value::Temperature(temperature) => WireValue::Text(temperature.to_string()),
+            Value::Latitude(n) | Value::Longitude(n) => WireValue::F64(degrees(*n)),
             Value::Blob(bytes) => WireValue::Bytes(bytes.clone()),
             Value::Boolean(b) => WireValue::Bool(*b),
             Value::Timestamp(t) => WireValue::Timestamp(*t as u64),
-            _ => WireValue::Null,
+            _ => match signed_integer(value) {
+                Some(n) => WireValue::I64(n),
+                None => {
+                    let mut text = String::new();
+                    write_text(&mut text, value).expect("writing to a String cannot fail");
+                    WireValue::Text(text)
+                }
+            },
         }
     }
 }
@@ -84,19 +91,167 @@ impl From<&Value> for WireValue {
 impl From<Value> for WireValue {
     fn from(value: Value) -> Self {
         match value {
-            Value::Null => WireValue::Null,
-            Value::Integer(n) => WireValue::I64(n),
-            Value::UnsignedInteger(n) => WireValue::U64(n),
-            Value::Float(f) => WireValue::F64(f),
-            Value::Text(s) => WireValue::Text(s.to_string()),
-            Value::Cron(value) => WireValue::Text(value.to_string()),
-            Value::Temperature(temperature) => WireValue::Text(temperature.to_string()),
             Value::Blob(bytes) => WireValue::Bytes(bytes),
-            Value::Boolean(b) => WireValue::Bool(b),
-            Value::Timestamp(t) => WireValue::Timestamp(t as u64),
-            _ => WireValue::Null,
+            value => WireValue::from(&value),
         }
     }
+}
+
+/// The types that the JSON answer writes as a signed integer.
+#[inline]
+fn signed_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(n) | Value::BigInt(n) | Value::Duration(n) | Value::TimestampMs(n) => {
+            Some(*n)
+        }
+        Value::Date(days) => Some(i64::from(*days)),
+        Value::Time(milliseconds) => Some(i64::from(*milliseconds)),
+        Value::EnumValue(index) => Some(i64::from(*index)),
+        Value::Port(port) => Some(i64::from(*port)),
+        _ => None,
+    }
+}
+
+fn degrees(microdegrees: i32) -> f64 {
+    f64::from(microdegrees) / 1_000_000.0
+}
+
+/// Write a value that has no tag of its own as text, as the JSON answer shows
+/// it. Lists and objects are JSON.
+///
+/// Every type is named here. A new one must not compile before somebody has
+/// decided whether an answer may show it.
+fn write_text(out: &mut impl fmt::Write, value: &Value) -> fmt::Result {
+    match value {
+        Value::Secret(_) | Value::Password(_) => out.write_str("***"),
+        Value::Text(text) => out.write_str(text),
+        Value::Email(text)
+        | Value::Url(text)
+        | Value::NodeRef(text)
+        | Value::EdgeRef(text)
+        | Value::AssetCode(text)
+        | Value::TableRef(text)
+        | Value::DecimalText(text) => out.write_str(text),
+        Value::Decimal(_) => out.write_str(&value.display_string()),
+        Value::Cron(cron) => out.write_str(cron.as_str()),
+        Value::Temperature(temperature) => write!(out, "{temperature}"),
+        Value::Blob(bytes) => write_hex(out, bytes),
+        Value::Uuid(bytes) => write_hex(out, bytes),
+        Value::Array(_) => write_json(out, value),
+        Value::Vector(numbers) => {
+            out.write_char('[')?;
+            for (index, number) in numbers.iter().enumerate() {
+                if index > 0 {
+                    out.write_char(',')?;
+                }
+                // Without the sign of `-0`, as in JSON.
+                let number = if *number == 0.0 { 0.0 } else { *number };
+                write!(out, "{}", f64::from(number))?;
+            }
+            out.write_char(']')
+        }
+        Value::Null
+        | Value::Integer(_)
+        | Value::UnsignedInteger(_)
+        | Value::Float(_)
+        | Value::Boolean(_)
+        | Value::Timestamp(_)
+        | Value::Duration(_)
+        | Value::IpAddr(_)
+        | Value::MacAddr(_)
+        | Value::Json(_)
+        | Value::VectorRef(..)
+        | Value::RowRef(..)
+        | Value::Color(_)
+        | Value::Phone(_)
+        | Value::Semver(_)
+        | Value::Cidr(..)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::EnumValue(_)
+        | Value::TimestampMs(_)
+        | Value::Ipv4(_)
+        | Value::Ipv6(_)
+        | Value::Subnet(..)
+        | Value::Port(_)
+        | Value::Latitude(_)
+        | Value::Longitude(_)
+        | Value::GeoPoint(..)
+        | Value::Country2(_)
+        | Value::Country3(_)
+        | Value::Lang2(_)
+        | Value::Lang5(_)
+        | Value::Currency(_)
+        | Value::Money(_)
+        | Value::ColorAlpha(_)
+        | Value::BigInt(_)
+        | Value::KeyRef(_)
+        | Value::DocRef(..)
+        | Value::PageRef(_) => match value.to_json() {
+            reddb_types::json::Value::String(text) => out.write_str(&text),
+            json => out.write_str(&json.to_string_compact()),
+        },
+    }
+}
+
+/// The items of a list. JSON has no number for `NaN` and the infinities.
+fn write_json(out: &mut impl fmt::Write, value: &Value) -> fmt::Result {
+    match value {
+        Value::Array(items) => {
+            out.write_char('[')?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.write_char(',')?;
+                }
+                write_json(out, item)?;
+            }
+            out.write_char(']')
+        }
+        Value::Float(number) if number.is_nan() => out.write_str(r#"{"$float":"NaN"}"#),
+        Value::Float(number) if number.is_infinite() => {
+            let sign = if *number < 0.0 { "-" } else { "" };
+            write!(out, r#"{{"$float":"{sign}Infinity"}}"#)
+        }
+        value => out.write_str(&value.to_json().to_string_compact()),
+    }
+}
+
+fn write_hex(out: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        out.write_char(char::from(DIGITS[usize::from(byte >> 4)]))?;
+        out.write_char(char::from(DIGITS[usize::from(byte & 0x0f)]))?;
+    }
+    Ok(())
+}
+
+/// Counts bytes without storing them.
+struct TextLength(usize);
+
+impl fmt::Write for TextLength {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 += text.len();
+        Ok(())
+    }
+}
+
+struct TextBytes<'a>(&'a mut Vec<u8>);
+
+impl fmt::Write for TextBytes<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// A text value whose length is known only after `write` has run.
+fn encode_text(buf: &mut Vec<u8>, write: impl FnOnce(&mut TextBytes<'_>) -> fmt::Result) {
+    buf.push(VAL_TEXT);
+    let start = buf.len() + 4;
+    buf.extend_from_slice(&[0; 4]);
+    write(&mut TextBytes(buf)).expect("writing to a buffer cannot fail");
+    let length = (buf.len() - start) as u32;
+    buf[start - 4..start].copy_from_slice(&length.to_le_bytes());
 }
 
 impl TryFrom<WireValue> for Value {
@@ -196,7 +351,9 @@ pub fn build_legacy_cursor_batch_frame(payload: &[u8]) -> Vec<u8> {
 #[inline]
 pub fn encode_value(buf: &mut Vec<u8>, value: &WireValue) {
     match value {
-        WireValue::Null | WireValue::Bytes(_) => buf.push(VAL_NULL),
+        WireValue::Null => buf.push(VAL_NULL),
+        // This format has no tag for bytes. JSON has none either.
+        WireValue::Bytes(bytes) => encode_text(buf, |out| write_hex(out, bytes)),
         WireValue::I64(n) => {
             buf.push(VAL_I64);
             buf.extend_from_slice(&n.to_le_bytes());
@@ -223,38 +380,55 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &WireValue) {
 }
 
 /// Encode borrowed engine values without constructing owned WireValue text/blob
-/// copies. Unsupported variants (including Blob) retain the legacy Null tag.
+/// copies. Types without a tag of their own are written as the JSON answer shows
+/// them. Installed clients refuse a tag that they don't know.
 #[inline]
 pub fn encode_native_value(buf: &mut Vec<u8>, value: &Value) {
     match value {
+        Value::Null => buf.push(VAL_NULL),
         Value::Text(text) => {
             buf.push(VAL_TEXT);
             buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
             buf.extend_from_slice(text.as_bytes());
         }
-        Value::Cron(value) => encode_value(buf, &WireValue::Text(value.to_string())),
-        Value::Temperature(temperature) => {
-            encode_value(buf, &WireValue::Text(temperature.to_string()))
+        Value::UnsignedInteger(value) | Value::Phone(value) => {
+            encode_value(buf, &WireValue::U64(*value))
         }
-        Value::Integer(value) => encode_value(buf, &WireValue::I64(*value)),
-        Value::UnsignedInteger(value) => encode_value(buf, &WireValue::U64(*value)),
+        Value::PageRef(value) => encode_value(buf, &WireValue::U64(u64::from(*value))),
         Value::Float(value) => encode_value(buf, &WireValue::F64(*value)),
+        Value::Latitude(value) | Value::Longitude(value) => {
+            encode_value(buf, &WireValue::F64(degrees(*value)))
+        }
         Value::Boolean(value) => encode_value(buf, &WireValue::Bool(*value)),
         Value::Timestamp(value) => encode_value(buf, &WireValue::Timestamp(*value as u64)),
-        _ => buf.push(VAL_NULL),
+        _ => match signed_integer(value) {
+            Some(value) => encode_value(buf, &WireValue::I64(value)),
+            None => encode_text(buf, |out| write_text(out, value)),
+        },
     }
 }
 
-/// Exact encoded length without allocating or traversing text contents.
+/// The exact length of what [`encode_native_value`] writes.
 #[inline]
 pub fn native_value_encoded_len(value: &Value) -> usize {
     match value {
+        Value::Null => 1,
         Value::Text(text) => 5 + text.len(),
-        Value::Cron(value) => 5 + value.as_str().len(),
-        Value::Temperature(temperature) => 5 + temperature.to_string().len(),
-        Value::Integer(_) | Value::UnsignedInteger(_) | Value::Float(_) | Value::Timestamp(_) => 9,
+        Value::Blob(bytes) => 5 + 2 * bytes.len(),
+        Value::UnsignedInteger(_)
+        | Value::Phone(_)
+        | Value::PageRef(_)
+        | Value::Float(_)
+        | Value::Latitude(_)
+        | Value::Longitude(_)
+        | Value::Timestamp(_) => 9,
         Value::Boolean(_) => 2,
-        _ => 1,
+        _ if signed_integer(value).is_some() => 9,
+        _ => {
+            let mut length = TextLength(5);
+            write_text(&mut length, value).expect("counting cannot fail");
+            length.0
+        }
     }
 }
 
@@ -410,6 +584,127 @@ mod tests {
             assert_eq!(actual.len(), native_value_encoded_len(&value));
             assert_eq!(actual.len(), actual.capacity());
         }
+    }
+
+    /// What the JSON answer shows, as a value of this format.
+    fn shown(value: &Value) -> WireValue {
+        use reddb_types::json::Value as Json;
+        match value.to_json() {
+            Json::Null => WireValue::Null,
+            Json::Bool(value) => WireValue::Bool(value),
+            Json::Integer(number) => WireValue::I64(number),
+            Json::Number(number) => WireValue::F64(number),
+            Json::String(text) => WireValue::Text(text),
+            json => {
+                let tagged = |tag: &str| Some(json.get(tag)?.as_str()?.to_string());
+                if let Some(number) = tagged("$int") {
+                    WireValue::I64(number.parse().expect("integer"))
+                } else if let Some(number) = tagged("$uint") {
+                    WireValue::U64(number.parse().expect("integer"))
+                } else {
+                    let json = || json.to_string_compact();
+                    WireValue::Text(tagged("$decimal").unwrap_or_else(json))
+                }
+            }
+        }
+    }
+
+    /// B-658: types without a tag of their own came back as NULL.
+    #[test]
+    fn every_type_has_the_value_of_the_json_answer() {
+        let values = [
+            Value::Null,
+            Value::Integer(-42),
+            Value::UnsignedInteger(u64::MAX),
+            Value::Float(1.5),
+            Value::text("hello"),
+            Value::Blob(vec![0x00, 0xff]),
+            Value::Boolean(true),
+            Value::Timestamp(1_700_000_000),
+            Value::Duration(-500),
+            Value::IpAddr(std::net::Ipv6Addr::LOCALHOST.into()),
+            Value::MacAddr([0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e]),
+            Value::Vector(vec![1.5, -2.0, 0.1, -0.0]),
+            Value::Vector(vec![]),
+            Value::Json(br#"{"nested": [1, 2.5], "text": "ok"}"#.to_vec()),
+            Value::Json(b"\"only text\"".to_vec()),
+            Value::Uuid([7; 16]),
+            Value::NodeRef("node:1".into()),
+            Value::EdgeRef("edge:1".into()),
+            Value::VectorRef("embeddings".into(), 7),
+            Value::RowRef("users".into(), 8),
+            Value::Color([0x12, 0xab, 0xff]),
+            Value::Email("a@b.test".into()),
+            Value::Url("https://example.test".into()),
+            Value::Phone(55_119_999),
+            Value::Semver(1_002_003),
+            Value::Cidr(0xc0a8_0100, 24),
+            Value::Date(-20_000),
+            Value::Time(3_723_000),
+            Value::Decimal(1_234_567),
+            Value::DecimalText("3.141592653589793238462643383279".into()),
+            Value::EnumValue(3),
+            Value::Array(vec![
+                Value::text("a \"quote\""),
+                Value::Null,
+                Value::Array(vec![Value::BigInt(i64::MAX), Value::Float(0.5)]),
+            ]),
+            Value::TimestampMs(1_700_000_000_123),
+            Value::Ipv4(0x7f00_0001),
+            Value::Ipv6(std::net::Ipv6Addr::LOCALHOST.octets()),
+            Value::Subnet(0x0a00_0000, 0xff00_0000),
+            Value::Port(5432),
+            Value::Latitude(12_345_678),
+            Value::Longitude(-87_654_321),
+            Value::GeoPoint(12_345_678, -87_654_321),
+            Value::Country2(*b"BR"),
+            Value::Country3(*b"BRA"),
+            Value::Lang2(*b"pt"),
+            Value::Lang5(*b"pt-BR"),
+            Value::Currency(*b"BRL"),
+            Value::AssetCode("BTC".into()),
+            Value::money("BRL", 12_345, 2),
+            Value::ColorAlpha([0x12, 0xab, 0xff, 0x80]),
+            Value::BigInt(i64::MIN),
+            Value::BigInt(8),
+            Value::key_ref("settings", "theme"),
+            Value::DocRef("profiles".into(), 9),
+            Value::TableRef("users".into()),
+            Value::PageRef(17),
+            Value::Secret(b"hidden".to_vec()),
+            Value::Password("hidden".into()),
+            Value::Array(vec![Value::Password("hidden".into())]),
+        ];
+        for value in values {
+            let mut bytes = Vec::new();
+            encode_native_value(&mut bytes, &value);
+            assert_eq!(bytes.len(), native_value_encoded_len(&value), "{value:?}");
+            assert!(!bytes.windows(6).any(|part| part == b"hidden"), "{value:?}");
+            let mut position = 0;
+            let decoded = match try_decode_value(&bytes, &mut position).expect("decode") {
+                WireValue::U64(number) if i64::try_from(number).is_ok() => {
+                    WireValue::I64(number as i64)
+                }
+                decoded => decoded,
+            };
+            assert_eq!(position, bytes.len(), "{value:?}");
+            assert_eq!(decoded, shown(&value), "{value:?}");
+
+            // Cursors convert each value first.
+            let mut converted = Vec::new();
+            encode_value(&mut converted, &WireValue::from(&value));
+            assert_eq!(converted, bytes, "{value:?}");
+        }
+
+        let mut bytes = Vec::new();
+        let list = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Value::Float);
+        encode_native_value(&mut bytes, &Value::Array(list.to_vec()));
+        assert_eq!(
+            try_decode_value(&bytes, &mut 0),
+            Ok(WireValue::Text(
+                r#"[{"$float":"NaN"},{"$float":"Infinity"},{"$float":"-Infinity"}]"#.into()
+            ))
+        );
     }
 
     // Pins the WireValue<->Value field mapping re-homed here from
