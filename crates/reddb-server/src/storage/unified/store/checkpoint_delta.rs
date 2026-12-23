@@ -330,9 +330,10 @@ pub(super) fn delta_fits(changed: usize, indexes: usize) -> bool {
         && changed.saturating_mul(indexes) <= POSTING_CHANGES_MAX
 }
 
-/// Rows maintenance may change in one large collection between two
+/// Rows maintenance may always change in one large collection between two
 /// checkpoints. Each of them costs the checkpoint about half a millisecond
-/// with the writers waiting, so this is also what maintenance adds to it.
+/// with the writers waiting. Where statements change more rows than this, the
+/// share follows them: see `maintenance_allowance`.
 pub(crate) const MAINTENANCE_ROWS_PER_CHECKPOINT: usize = 2_048;
 /// A collection up to this size is not paced: copying it whole costs a
 /// checkpoint about what a full delta does.
@@ -1417,6 +1418,9 @@ impl Drop for VolumeCheckpointTrigger<'_> {
 pub(in crate::storage::unified) struct MaintenanceSpend {
     since: std::time::Instant,
     rows: usize,
+    /// What the segments recorded for those rows: nothing for a row removed
+    /// from the base, up to two mutations for one marked or in memory.
+    mutations: u64,
     reported: bool,
 }
 
@@ -1433,10 +1437,24 @@ impl UnifiedStore {
     /// of the next delta and leaves the rest for after the checkpoint.
     ///
     /// It is not held back where that buys nothing: on a small collection, and
-    /// once statements alone have changed more rows than a delta takes. The
-    /// share is also a ceiling on what retention and reclaim keep up with in a
-    /// large collection, until a delta removes rows in batches.
+    /// once statements alone have changed more rows than a delta takes.
+    ///
+    /// The share follows the statements. An `UPDATE` changes two rows, the old
+    /// version and the new one, and leaves one to reclaim. With a fixed share
+    /// the reclaim of a large collection fell behind steady updates for good:
+    /// after 830,000 updates of 100,000 rows, 594,000 old versions were left
+    /// (B-516). What maintenance changed counts towards the next checkpoint by
+    /// volume (`collection_outgrowing_its_delta`), so a delta does not grow.
     pub(crate) fn maintenance_allowance(&self, collection: &str) -> usize {
+        self.maintenance_allowance_up_to(collection, usize::MAX)
+    }
+
+    /// [`Self::maintenance_allowance`], or `wanted` where it is more.
+    ///
+    /// Counting the rows of the next delta reads all of them, thousands on a
+    /// busy collection. Reclaim asks at every turn with the publication fence
+    /// held, so it is told from a bound where that is enough.
+    pub(crate) fn maintenance_allowance_up_to(&self, collection: &str, wanted: usize) -> usize {
         if self.pager.is_none() {
             return usize::MAX;
         }
@@ -1447,27 +1465,63 @@ impl UnifiedStore {
         if manager.count() as u64 <= MAINTENANCE_PACED_FROM_ROWS {
             return usize::MAX;
         }
+        // Writers wait once the rows changed behind a checkpoint in progress
+        // come near what the next delta takes: that room is for statements.
+        if self.volume_deltas.is_in_flight(collection) {
+            return 0;
+        }
         // With no baseline, or one the journal no longer reaches, the next
         // checkpoint copies the collection whatever maintenance does now.
         // Maintenance stops at its share, so it is not what got it there.
-        let Some(pending) = self.checkpoint_pending_rows(collection, &manager) else {
+        let Some(pending_at_most) = self.checkpoint_pending_rows_at_most(collection, &manager)
+        else {
             return usize::MAX;
         };
         let mut all = self.maintenance_spent.lock();
-        if all
-            .get(collection)
-            .is_some_and(|period| period.since.elapsed() >= MAINTENANCE_PERIOD_MAX)
+        if let Some(period) = all
+            .get_mut(collection)
+            .filter(|period| period.since.elapsed() >= MAINTENANCE_PERIOD_MAX)
         {
-            all.remove(collection);
+            // Its mutations stay: they are in the journal until a checkpoint.
+            period.since = std::time::Instant::now();
+            period.rows = 0;
+            period.reported = false;
         }
-        let spent = all.get(collection).map_or(0, |period| period.rows);
-        let delta = (crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
-            - STATEMENT_ROWS_RESERVED)
-            .saturating_sub(pending);
-        let allowance = MAINTENANCE_ROWS_PER_CHECKPOINT
-            .saturating_sub(spent)
-            .min(delta)
-            .max(MAINTENANCE_ROWS_FLOOR.saturating_sub(spent));
+        let (spent, maintained) = all
+            .get(collection)
+            .map_or((0, 0), |period| (period.rows, period.mutations));
+        // As many rows as statements changed: never fewer than the versions
+        // they left. What maintenance changed itself does not count, or the
+        // share would follow its own work. It stops where a checkpoint by
+        // volume is due, well before writers wait for one.
+        let by_statements = self
+            .checkpoint_mutations(collection, &manager)
+            .saturating_sub(maintained);
+        let following = usize::try_from(by_statements)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(spent);
+        let share = |pending: usize| {
+            let delta = (crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+                - STATEMENT_ROWS_RESERVED)
+                .saturating_sub(pending);
+            MAINTENANCE_ROWS_PER_CHECKPOINT
+                .saturating_sub(spent)
+                .max(following.min(DELTA_CHECKPOINT_ROWS.saturating_sub(pending)))
+                .min(delta)
+                .max(MAINTENANCE_ROWS_FLOOR.saturating_sub(spent))
+        };
+        let allowance = if share(pending_at_most) >= wanted {
+            wanted
+        } else if share(0) == 0
+            && pending_at_most <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+        {
+            0
+        } else {
+            let Some(pending) = self.checkpoint_pending_rows(collection, &manager) else {
+                return usize::MAX;
+            };
+            share(pending).min(wanted)
+        };
         if allowance == 0 {
             if let Some(period) = all.get_mut(collection).filter(|period| !period.reported) {
                 period.reported = true;
@@ -1569,8 +1623,16 @@ impl UnifiedStore {
                         handed_off: false,
                     });
             }
-            // Mutations first: cheap, and an upper bound on the rows.
-            let mutations = self.checkpoint_mutations(&name, &manager);
+            // Mutations first: cheap, and an upper bound on the rows. The
+            // journal does not have the rows maintenance removed from the base.
+            let maintained = self
+                .maintenance_spent
+                .lock()
+                .get(&name)
+                .map_or(0, |period| period.rows);
+            let mutations = self
+                .checkpoint_mutations(&name, &manager)
+                .saturating_add(maintained as u64);
             let resident_limit = self.config.resident_memory_bytes_max;
             let server_off_lock_headroom =
                 resident_limit.is_some_and(|limit| limit > 512 * 1024 * 1024);
@@ -1995,6 +2057,13 @@ impl UnifiedStore {
             .sum()
     }
 
+    /// [`Self::checkpoint_mutations`] of a collection by name.
+    pub(crate) fn mutations_since_checkpoint(&self, collection: &str) -> u64 {
+        let collection = Self::canonical_collection(collection);
+        self.get_collection(collection)
+            .map_or(0, |manager| self.checkpoint_mutations(collection, &manager))
+    }
+
     /// Note a checkpoint taken for volume. Returns the seconds since the
     /// previous one when they are close together and no warning went out in
     /// the last minute.
@@ -2015,20 +2084,50 @@ impl UnifiedStore {
     }
 
     /// Record `rows` changed by maintenance against the collection's period.
-    pub(crate) fn charge_maintenance(&self, collection: &str, rows: usize) {
+    /// `before` is `mutations_since_checkpoint` from before it changed them.
+    pub(crate) fn charge_maintenance(&self, collection: &str, rows: usize, before: u64) {
         if rows == 0 || self.pager.is_none() {
             return;
         }
         let collection = Self::canonical_collection(collection);
+        let mutations = self
+            .mutations_since_checkpoint(collection)
+            .saturating_sub(before);
         let mut all = self.maintenance_spent.lock();
         let period = all
             .entry(collection.to_string())
             .or_insert_with(|| MaintenanceSpend {
                 since: std::time::Instant::now(),
                 rows: 0,
+                mutations: 0,
                 reported: false,
             });
         period.rows = period.rows.saturating_add(rows);
+        period.mutations = period.mutations.saturating_add(mutations);
+    }
+
+    /// At least [`Self::checkpoint_pending_rows`], without reading the rows: a
+    /// row changed twice counts twice. `None` without a baseline.
+    fn checkpoint_pending_rows_at_most(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+    ) -> Option<usize> {
+        let deferred = {
+            let versions = self.checkpoint_versions.read();
+            let previous = versions.get(collection)?;
+            if !previous.manager.ptr_eq(&Arc::downgrade(manager)) {
+                return None;
+            }
+            previous.deferred_rows.as_ref()?.len()
+        };
+        let mutations =
+            usize::try_from(self.checkpoint_mutations(collection, manager)).unwrap_or(usize::MAX);
+        Some(
+            mutations
+                .saturating_add(deferred)
+                .saturating_add(manager.backing_removed_count()),
+        )
     }
 
     /// Distinct rows the next checkpoint's delta already has to write for
@@ -3289,6 +3388,63 @@ mod reader_deferral_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reclaim is told its share from the bound while the bound allows it: one
+    /// below the rows of the delta would let it outgrow the delta (B-516).
+    #[test]
+    fn the_bound_on_pending_rows_is_never_below_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("pending.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_memory_budget(64 * 1024 * 1024),
+        )
+        .unwrap();
+        rt.stop_background_tasks_for_test();
+        let run = |sql: &str| rt.execute_query(sql).map(|_| ()).unwrap();
+        let store = rt.db().store();
+        let pending = || {
+            let manager = store.get_collection("pending").unwrap();
+            let rows = store.checkpoint_pending_rows("pending", &manager).unwrap();
+            let bound = store
+                .checkpoint_pending_rows_at_most("pending", &manager)
+                .unwrap();
+            assert!(rows <= bound, "{rows} rows, bound {bound}");
+            rows
+        };
+        run("CREATE TABLE pending (id INTEGER PRIMARY KEY, n INTEGER)");
+        let values: Vec<_> = (0..400).map(|id| format!("({id}, 0)")).collect();
+        run(&format!(
+            "INSERT INTO pending (id, n) VALUES {}",
+            values.join(",")
+        ));
+        rt.checkpoint().unwrap();
+        assert_eq!(pending(), 0);
+        for _ in 0..2 {
+            run("UPDATE pending SET n = n + 1 WHERE id < 100");
+            assert!(pending() >= 200);
+        }
+        run("DELETE FROM pending WHERE id >= 300");
+        run("INSERT INTO pending (id, n) VALUES (400, 0)");
+        pending();
+        let mut cursor = store.mvcc_reclaim_cursor("pending".into()).unwrap();
+        let mut reclaimed = 0;
+        while !cursor.finished() {
+            reclaimed += store
+                .reclaim_mvcc_tick(
+                    &mut cursor,
+                    &rt.snapshot_manager(),
+                    rt.mvcc_vacuum_cutoff_xid(),
+                    64,
+                    64,
+                )
+                .unwrap();
+            pending();
+        }
+        assert_eq!(reclaimed, 300);
+        rt.checkpoint().unwrap();
+        assert_eq!(pending(), 0);
+    }
 
     #[test]
     fn b129_vector_metadata_paces_at_distinct_row_limit() {

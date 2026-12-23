@@ -1163,6 +1163,14 @@ impl SegmentManager {
             .unwrap_or_default()
     }
 
+    /// How many rows [`Self::backing_removed_rows`] lists.
+    pub fn backing_removed_count(&self) -> usize {
+        self.backing
+            .read()
+            .as_ref()
+            .map_or(0, |base| base.removed.len())
+    }
+
     pub fn checkpoint_backing_view(
         &self,
         max_removed: usize,
