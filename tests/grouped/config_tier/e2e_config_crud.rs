@@ -228,3 +228,26 @@ fn config_history_is_bounded() {
     assert_eq!(integer(&history.result.records[0], "version"), 3);
     assert_eq!(integer(&history.result.records[15], "version"), 18);
 }
+
+/// The quotes would become part of the name, so the setting would not change.
+#[test]
+fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
+    let rt = rt();
+    rt.execute_query("SET CONFIG app.color = 'blue'")
+        .expect("set");
+    for statement in [
+        "PUT CONFIG red.config 'app.color' = 'red'",
+        "ROTATE CONFIG red.config 'app.color' = 'red'",
+    ] {
+        let error = rt.execute_query(statement).expect_err(statement);
+        let error = error.to_string();
+        assert!(error.contains("SET CONFIG app.color"), "{error}");
+    }
+    let shown = rt.execute_query("SHOW CONFIG app.color").expect("show");
+    let shown = format!("{:?}", shown.result.records);
+    assert!(shown.contains("blue"), "{shown}");
+
+    // A collection of an application keeps such names.
+    rt.execute_query("PUT CONFIG app_settings 'theme' = 'dark'")
+        .expect("put");
+}
