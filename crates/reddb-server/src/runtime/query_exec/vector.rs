@@ -2152,9 +2152,29 @@ mod b234_vector_cache_snapshot_tests {
     /// B-288: whatever is written between two searches, both modes find what a
     /// full scan finds. So does a statement that started before the writes.
     #[test]
-    fn b288_random_writes_match_a_full_scan() {
+    fn b288_random_writes_match_a_full_scan_1() {
+        random_writes_match_a_full_scan(0..4);
+    }
+
+    #[test]
+    fn b288_random_writes_match_a_full_scan_2() {
+        random_writes_match_a_full_scan(4..8);
+    }
+
+    #[test]
+    fn b288_random_writes_match_a_full_scan_3() {
+        random_writes_match_a_full_scan(8..12);
+    }
+
+    #[test]
+    fn b288_random_writes_match_a_full_scan_4() {
+        random_writes_match_a_full_scan(12..16);
+    }
+
+    // Four tests, so that each stays inside the time limit of one test.
+    fn random_writes_match_a_full_scan(cases: std::ops::Range<u64>) {
         let _lock = vector_sq8_override_lock();
-        for case in 0..16u64 {
+        for case in cases {
             let (paged, policy) = (case % 2 == 0, case % 4 >= 2);
             let mut random = Random(case * 7919 + 1);
             let (dir, mut rt) = database(paged);
