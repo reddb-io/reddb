@@ -1214,7 +1214,6 @@ impl<P: PageStore> BTree<P> {
     /// - `Ok(Err(e))`: `visit` returned an error (propagated without fallback).
     /// - `Err(err)`: storage, page-proof, or corruption error (propagated
     ///   without fallback).
-    #[cfg(feature = "full")]
     pub(crate) fn try_visit_keys_from_borrowed<E>(
         &self,
         seek_key: &[u8],
