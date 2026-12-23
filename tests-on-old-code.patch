@@ -1,0 +1,103 @@
+diff --git a/crates/reddb-server/tests/checkpoint_hidden_rows.rs b/crates/reddb-server/tests/checkpoint_hidden_rows.rs
+index ad701aad0..41044e385 100644
+--- a/crates/reddb-server/tests/checkpoint_hidden_rows.rs
++++ b/crates/reddb-server/tests/checkpoint_hidden_rows.rs
+@@ -1,6 +1,7 @@
+ //! A row the checkpoint leaves out, because its transaction is open or rolled
+-//! back, does not turn a delta into a copy of the collection (B-169). A
+-//! committed row without a WAL proof still does.
++//! back, does not turn a delta into a copy of the collection (B-169). Neither
++//! does a row that is published as it is (B-538). A committed row without a WAL
++//! proof still does.
+ 
+ use std::io::Write;
+ use std::sync::{Mutex, MutexGuard};
+@@ -208,6 +209,88 @@ fn a_rolled_back_row_does_not_copy_the_collection() {
+     assert_eq!(notes(&open(&path), 1, all), committed);
+ }
+ 
++/// The old version of a row that an open transaction replaces is still
++/// published as it was (B-538).
++#[test]
++fn one_row_replaced_by_an_open_transaction_does_not_copy_the_collection() {
++    let _turn = captured();
++    let dir = tempfile::tempdir().expect("fixture directory");
++    let path = dir.path().join("replaced.rdb");
++    let runtime = published_table(&path);
++    let all = "SELECT content FROM c";
++    let committed = notes(&runtime, 1, all);
++    run(&runtime, 2, "BEGIN");
++    run(
++        &runtime,
++        2,
++        "UPDATE c SET content = 'replaced' WHERE id = 5",
++    );
++    let writer = notes(&runtime, 2, all);
++    assert!(writer.iter().any(|note| note == "replaced"));
++
++    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
++    assert_eq!(notes(&runtime, 1, all), committed);
++    assert_eq!(notes(&runtime, 2, all), writer);
++
++    // Both versions must reach the next delta once the change is committed.
++    run(&runtime, 2, "COMMIT");
++    assert_eq!(notes(&runtime, 1, all), writer);
++    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
++    close_and_scrub(runtime, &path);
++    assert_eq!(notes(&open(&path), 1, all), writer);
++}
++
++/// Maintenance loads a row from disk to remove it, and leaves it alone when a
++/// statement is reading the collection. Nothing about the row changed (B-538).
++#[test]
++fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
++    let _turn = captured();
++    let dir = tempfile::tempdir().expect("fixture directory");
++    let path = dir.path().join("walked.rdb");
++    let runtime = published_table(&path);
++    let all = "SELECT content FROM c";
++    let committed = notes(&runtime, 1, all);
++    let manager = runtime
++        .db()
++        .store()
++        .get_collection("c")
++        .expect("collection");
++    let mut ids = Vec::new();
++    manager
++        .try_for_each_entity(usize::MAX, |entity| {
++            ids.push(entity.id);
++            true
++        })
++        .expect("row ids");
++    let on_disk = ids.into_iter().min().expect("a published row");
++    assert!(manager.get_with(on_disk, |_| ()).is_none(), "not on disk");
++
++    let mut asked = false;
++    manager
++        .try_for_each_entity(usize::MAX, |_| {
++            // Part-way through the walk, on another thread as maintenance is.
++            if !std::mem::replace(&mut asked, true) {
++                let wait = std::time::Duration::from_millis(5);
++                let removed = std::thread::scope(|scope| {
++                    scope
++                        .spawn(|| manager.delete_batch_between_walks(&[on_disk], wait))
++                        .join()
++                        .expect("maintenance")
++                });
++                assert!(removed.expect("removal").is_empty(), "nothing was walking");
++            }
++            true
++        })
++        .expect("walk");
++    assert!(asked);
++    assert!(manager.get_with(on_disk, |_| ()).is_some(), "not loaded");
++
++    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
++    assert_eq!(notes(&runtime, 1, all), committed);
++    close_and_scrub(runtime, &path);
++    assert_eq!(notes(&open(&path), 1, all), committed);
++}
++
+ /// Vectors keep no WAL proof today, which makes them the committed rows that
+ /// must still be refused. If they gain one, this needs another such row.
+ #[test]
