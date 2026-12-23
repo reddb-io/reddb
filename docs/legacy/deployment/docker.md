@@ -395,7 +395,7 @@ Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
 [Known Issues](../reference/limitations.md#known-issues).
 
 For runtime config, env overrides for matrix keys such as
-`REDDB_RUNTIME_RESULT_CACHE_ENABLED` win for the current boot and are not persisted. The
+`REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted. The
 mounted config file writes missing keys into `red.config` with write-if-absent
 semantics. Existing rows from a prior boot, `SET CONFIG`, or boot defaults are
 not overwritten.
