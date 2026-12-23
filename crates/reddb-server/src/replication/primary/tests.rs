@@ -1077,6 +1077,63 @@ fn a_cleanup_waits_for_a_late_replica_and_keeps_its_place() {
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
 }
 
+/// B-611: replica `lost` must be rebuilt. While it gets its snapshot, the
+/// primary keeps everything that follows the snapshot, also after a restart.
+#[test]
+fn a_cleanup_keeps_what_follows_the_snapshot_of_a_rebuilt_replica() {
+    use crate::storage::unified::UnifiedStore;
+
+    let directory = tempfile::tempdir().expect("folder");
+    let path = directory.path().join("data.rdb");
+    let config = crate::replication::ReplicationConfig::primary()
+        .with_slot_retention_max_lag_lsn(1_000)
+        .with_slot_idle_timeout_ms(0);
+    let open = || {
+        let store = Arc::new(UnifiedStore::open(&path).expect("store"));
+        PrimaryReplication::new_with_store(Some(&path), &config, store).expect("primary")
+    };
+    let append = |primary: &PrimaryReplication, lsns: std::ops::RangeInclusive<u64>| {
+        let mut records: Vec<_> = lsns.map(|lsn| (lsn, vec![7; 8])).collect();
+        primary
+            .try_append_logical_records(&mut records)
+            .expect("append");
+    };
+    let token = "snapshot:lost:6000:fixture:nonce";
+    {
+        let primary = open();
+        primary.register_replica("fast".to_string());
+        primary.register_replica("lost".to_string());
+        append(&primary, 1..=6_000);
+        primary.ack_replica_lsn("fast", 6_000, 6_000);
+        let lost = primary.enforce_retention_limits(0);
+        assert_eq!(lost.len(), 1, "only `lost` is behind");
+        assert!(primary
+            .record_replica_rebootstrap_snapshot(
+                "lost",
+                token,
+                reddb_file::TimelineId::initial(),
+                6_000,
+                false,
+            )
+            .expect("snapshot"));
+
+        append(&primary, 6_001..=9_000);
+        primary.ack_replica_lsn("fast", 9_000, 9_000);
+        let pruned = primary.maybe_prune_logical_wal_spool(&[]).expect("cleanup");
+        assert_eq!(pruned, Some(6_000 - 1_024));
+    }
+    let primary = open();
+    assert_eq!(primary.retention_floor_lsn(), Some(6_000));
+    assert!(primary
+        .accept_replica_rebootstrap_snapshot("lost", Some(token), 6_000)
+        .expect("the replica is back"));
+    let spool = primary.logical_wal_spool.as_ref().expect("spool");
+    let oldest = spool.oldest_lsn().expect("oldest record");
+    assert_eq!(primary.slot_rebootstrap_reason("lost", 6_000, oldest), None);
+    assert_eq!(primary.retention_floor_lsn(), Some(6_000));
+    assert!(primary.rebuild_pins.lock().is_empty());
+}
+
 fn b554_send(primary: &PrimaryReplication, lsns: &[u64]) -> io::Result<()> {
     let mut records: Vec<_> = lsns.iter().map(|&lsn| (lsn, vec![lsn as u8])).collect();
     primary.try_append_logical_records_outbox_backed(&mut records)
