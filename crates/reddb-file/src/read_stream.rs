@@ -15,19 +15,18 @@
 //!    lookups pay zero wasted prefetch I/O.
 //! 2. **`combine_distance` (pages, capped at [`MAX_COMBINE_BYTES`] = 128 KiB):**
 //!    How many physically contiguous pages to coalesce into a single batched
-//!    `IORING_OP_READ` / `preadv` / `IORING_OP_FADVISE` / `posix_fadvise`
-//!    request. Keeping `combine_distance` decoupled from `readahead_distance`
+//!    `IORING_OP_READ` / `preadv` / `posix_fadvise` request. Keeping
+//!    `combine_distance` decoupled from `readahead_distance`
 //!    lets fragmented B-tree leaf chains still prefetch multiple independent
-//!    leaves in one `io_uring_enter` syscall while contiguous runs merge into
-//!    large sequential DMA transfers.
+//!    leaves while contiguous runs merge into large sequential DMA transfers.
 //!
 //! ## Portability & Safety
 //!
 //! - **Linux (`x86_64`, `aarch64`):** Probes a pure-Rust, zero-dependency
 //!   `io_uring` ring (`SYS_io_uring_setup = 425`, `SYS_io_uring_enter = 426`,
-//!   `IORING_OP_READ = 22`, `IORING_OP_FADVISE = 24`) with automatic fallback
-//!   to `preadv` + `posix_fadvise(POSIX_FADV_WILLNEED)` under Docker seccomp
-//!   (`EPERM`), older kernels (`ENOSYS`), or `REDDB_READ_IO_URING=0|false|off`.
+//!   `IORING_OP_READ = 22`) with automatic fallback to `preadv` under Docker
+//!   seccomp (`EPERM`), older kernels (`ENOSYS`), or
+//!   `REDDB_READ_IO_URING=0|false|off`. Hints are `posix_fadvise(POSIX_FADV_WILLNEED)`.
 //! - **macOS / BSD:** Uses `pread` / `preadv` and `fcntl(F_RDADVISE)`.
 //! - **Windows / WASI / ESP32 `nano` (`--no-default-features`):** Compiles
 //!   cleanly with zero external crates; reads fall back to portable positional
@@ -51,7 +50,7 @@ pub const DEFAULT_STREAM_PAGE_SIZE: usize = 16 * 1024;
 /// Active OS I/O backend chosen by [`ReadStreamExecutor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadStreamBackendKind {
-    /// Linux `io_uring` batched `IORING_OP_READ` / `IORING_OP_FADVISE`.
+    /// Linux `io_uring` batched `IORING_OP_READ`, with `posix_fadvise` hints.
     IoUring,
     /// POSIX `preadv` + `posix_fadvise(POSIX_FADV_WILLNEED)` / macOS `F_RDADVISE`.
     PosixPreadvFadvise,
@@ -208,11 +207,11 @@ pub struct ReadStreamSnapshot {
     pub io_uring_batches: u64,
     /// Batches executed via `preadv` / `posix_fadvise` / portable fallback.
     pub fallback_batches: u64,
-    /// Total SQEs submitted to Linux `io_uring` (`IORING_OP_READ` + `IORING_OP_FADVISE`).
+    /// Total SQEs submitted to Linux `io_uring` (`IORING_OP_READ`).
     pub io_uring_submissions: u64,
     /// Total CQEs completed by Linux `io_uring`.
     pub io_uring_completions: u64,
-    /// Total times `io_uring` was unavailable or fell back to `preadv`/`fadvise`/portable.
+    /// Total batched reads that `io_uring` could not serve (`preadv` or portable instead).
     pub io_uring_fallbacks: u64,
     /// Total coalesced read runs executed via POSIX `preadv` (or portable positional read).
     pub preadv_hits: u64,
@@ -266,8 +265,8 @@ impl ReadStreamCounters {
                 .fetch_add(run_count, Ordering::Relaxed);
         } else {
             self.fallback_batches.fetch_add(1, Ordering::Relaxed);
-            self.io_uring_fallbacks.fetch_add(1, Ordering::Relaxed);
             if is_read {
+                self.io_uring_fallbacks.fetch_add(1, Ordering::Relaxed);
                 self.preadv_hits.fetch_add(run_count, Ordering::Relaxed);
             } else {
                 self.fadvise_hits.fetch_add(run_count, Ordering::Relaxed);
@@ -469,7 +468,7 @@ impl ReadStreamPlanner {
 }
 
 // ---------------------------------------------------------------------------
-// Linux zero-dependency `io_uring` batched READ / FADVISE backend
+// Linux zero-dependency `io_uring` batched READ backend
 // ---------------------------------------------------------------------------
 
 #[cfg(all(
@@ -497,9 +496,6 @@ mod linux_uring {
     // `enum io_uring_op` (frozen Linux UAPI)
     const IORING_OP_NOP: u8 = 0;
     const IORING_OP_READ: u8 = 22;
-    const IORING_OP_FADVISE: u8 = 24;
-
-    const POSIX_FADV_WILLNEED: u32 = 3;
 
     const RING_ENTRIES: u32 = 64;
 
@@ -823,34 +819,6 @@ mod linux_uring {
             Ok(results)
         }
 
-        pub(super) fn prefetch_runs(
-            &mut self,
-            fd: RawFd,
-            runs: &[ContiguousRun],
-            page_size: usize,
-        ) -> Result<(), io::Error> {
-            let sqes: Vec<IoUringSqe> = runs
-                .iter()
-                .enumerate()
-                .map(|(idx, run)| IoUringSqe {
-                    opcode: IORING_OP_FADVISE,
-                    fd,
-                    off: run.byte_offset(page_size),
-                    len: run.byte_len(page_size).min(u32::MAX as usize) as u32,
-                    op_flags: POSIX_FADV_WILLNEED,
-                    user_data: idx as u64,
-                    ..IoUringSqe::default()
-                })
-                .collect();
-            let cqes = self.submit_and_wait(&sqes)?;
-            for (_, res) in cqes {
-                if res == -libc::EINVAL || res == -libc::ENOSYS || res == -libc::EOPNOTSUPP {
-                    return Err(io::Error::from_raw_os_error(-res));
-                }
-            }
-            Ok(())
-        }
-
         pub(super) fn read_runs(
             &mut self,
             fd: RawFd,
@@ -987,10 +955,10 @@ impl ReadStreamExecutor {
 
     /// Issue best-effort asynchronous OS read-ahead hints for `runs`.
     ///
-    /// On Linux with `io_uring`, all runs are submitted in a single
-    /// `io_uring_enter` batch of `IORING_OP_FADVISE(POSIX_FADV_WILLNEED)` SQEs;
-    /// otherwise falls back cleanly to coalesced `posix_fadvise` (Linux),
-    /// `fcntl(F_RDADVISE)` (macOS), or a no-op (Windows/WASI/ESP32 `nano`).
+    /// Uses coalesced `posix_fadvise` (Linux), `fcntl(F_RDADVISE)` (macOS), or a
+    /// no-op (Windows/WASI/ESP32 `nano`). Not `io_uring`: the kernel hands
+    /// `POSIX_FADV_WILLNEED` to a worker thread there, and waiting for its answer
+    /// costs more than the call itself.
     #[cfg(not(target_os = "espidf"))]
     pub fn prefetch_runs(
         &mut self,
@@ -1000,27 +968,6 @@ impl ReadStreamExecutor {
     ) -> io::Result<()> {
         if runs.is_empty() {
             return Ok(());
-        }
-
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            if let Some(ref mut ring) = self.uring {
-                match ring.prefetch_runs(fd, runs, page_size) {
-                    Ok(()) => {
-                        self.counters.record_runs(runs, false, true);
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        // Disable io_uring on unsupported kernel opcode and fall back cleanly.
-                        self.uring = None;
-                    }
-                }
-            }
         }
 
         #[cfg(target_os = "linux")]
@@ -1332,11 +1279,12 @@ mod tests {
         assert!(snap.io_uring_batches + snap.fallback_batches >= 2);
         match snap.backend {
             Some(ReadStreamBackendKind::IoUring) => {
-                assert_eq!(snap.io_uring_submissions, 6);
-                assert_eq!(snap.io_uring_completions, 6);
+                assert_eq!(snap.io_uring_submissions, 3);
+                assert_eq!(snap.io_uring_completions, 3);
+                assert_eq!(snap.fadvise_hits, 3);
             }
             Some(ReadStreamBackendKind::PosixPreadvFadvise | ReadStreamBackendKind::Portable) => {
-                assert_eq!(snap.io_uring_fallbacks, 2);
+                assert_eq!(snap.io_uring_fallbacks, 1);
                 assert_eq!(snap.fadvise_hits, 3);
                 assert_eq!(snap.preadv_hits, 3);
             }

@@ -2864,6 +2864,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
     }
 
+    /// Whether reading this page needs no storage. Never waits; see
+    /// [`super::page_cache::PageCache::contains_now`].
+    pub fn page_is_cached(&self, page_id: u32) -> bool {
+        self.cache.contains_now(page_id)
+    }
+
     /// Preallocated page-cache slots — the sizing this process derived from
     /// its page-cache budget share.
     pub fn cache_capacity(&self) -> usize {
