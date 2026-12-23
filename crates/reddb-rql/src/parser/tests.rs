@@ -1205,9 +1205,6 @@ fn test_parse_where_not_in() {
 fn not_between_is_the_negation_of_between() {
     for (infix, prefix) in [
         ("a NOT BETWEEN 1 AND 3", "NOT (a BETWEEN 1 AND 3)"),
-        ("a NOT BETWEEN low AND high", "NOT (a BETWEEN low AND high)"),
-        ("a NOT BETWEEN 1 AND high", "NOT (a BETWEEN 1 AND high)"),
-        ("a + 1 NOT BETWEEN 1 AND 3", "NOT (a + 1 BETWEEN 1 AND 3)"),
         (
             "a NOT BETWEEN 1 AND 3 AND b = 2",
             "NOT (a BETWEEN 1 AND 3) AND b = 2",

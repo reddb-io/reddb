@@ -5742,6 +5742,29 @@ fn not_between_selects_what_between_leaves_out() {
             "{condition}"
         );
     }
+    // Both spellings give the same rows, also without a value.
+    run("CREATE TABLE gaps (id INT, n INT, low INT, high INT)");
+    run("INSERT INTO gaps (id, n, low, high) VALUES (1, 5, 1, 9), (2, 15, 1, 9), (3, NULL, 1, 9), (4, 5, NULL, 9), (5, 15, NULL, 9), (6, 5, 1, NULL), (7, 0, 1, NULL)");
+    for (value, bounds) in [
+        ("n", "1 AND 9"),
+        ("n", "low AND high"),
+        ("n", "1 AND high"),
+        ("n + 1", "1 AND 9"),
+    ] {
+        assert_eq!(
+            ids(&format!(
+                "SELECT id FROM gaps WHERE {value} NOT BETWEEN {bounds} ORDER BY id"
+            )),
+            ids(&format!(
+                "SELECT id FROM gaps WHERE NOT ({value} BETWEEN {bounds}) ORDER BY id"
+            )),
+            "{value} NOT BETWEEN {bounds}"
+        );
+    }
+    assert_eq!(
+        ids("SELECT id FROM gaps WHERE n NOT BETWEEN 1 AND 9 ORDER BY id"),
+        [2, 3, 5, 7]
+    );
     run("CREATE INDEX stock_n ON stock (n) USING BTREE");
     assert_eq!(
         ids("SELECT id FROM stock WHERE n NOT BETWEEN 10 AND 30 ORDER BY id"),
