@@ -362,14 +362,15 @@ fn queue_move_takes_messages_that_are_only_on_disk() {
     let path = directory.path().join("queues.rdb");
     let rt = open(&path, false);
     for kind in ["work", "fanout", "versioned"] {
-        fill(&rt, kind, kind);
+        fill(&rt, &format!("q_{kind}"), kind);
     }
     rt.checkpoint().expect("checkpoint");
     let rt = restart(rt, &path, false);
     for kind in ["work", "fanout", "versioned"] {
-        exec(&rt, &format!("QUEUE MOVE FROM {kind} TO {kind}_to LIMIT 2"));
-        assert_eq!(messages(&rt, kind), ["m2", "m3"], "{kind}");
-        assert_eq!(messages(&rt, &format!("{kind}_to")), ["m0", "m1"], "{kind}");
+        let name = format!("q_{kind}");
+        exec(&rt, &format!("QUEUE MOVE FROM {name} TO {name}_to LIMIT 2"));
+        assert_eq!(messages(&rt, &name), ["m2", "m3"], "{kind}");
+        assert_eq!(messages(&rt, &format!("{name}_to")), ["m0", "m1"], "{kind}");
     }
     rt.graceful_shutdown(false).expect("shutdown");
 }
@@ -382,7 +383,7 @@ fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("queues.rdb");
         let mut rt = open(&path, false);
-        for name in ["both", "pop", "read", "moved"] {
+        for name in ["q_both", "q_pop", "q_read", "q_moved"] {
             fill(&rt, name, "work");
         }
         if on_disk {
@@ -405,30 +406,30 @@ fn a_queue_message_goes_to_one_consumer_while_a_transaction_is_open() {
             set_current_connection_id(8302);
         };
 
-        first("both");
+        first("q_both");
         exec(&rt, "BEGIN");
-        assert_eq!(payloads(&rt, "QUEUE POP both COUNT 4"), ["m2", "m3"]);
+        assert_eq!(payloads(&rt, "QUEUE POP q_both COUNT 4"), ["m2", "m3"]);
         exec(&rt, "ROLLBACK");
         end_first("ROLLBACK");
-        assert_eq!(messages(&rt, "both"), ["m0", "m1", "m2", "m3"]);
+        assert_eq!(messages(&rt, "q_both"), ["m0", "m1", "m2", "m3"]);
 
-        first("pop");
-        assert_eq!(payloads(&rt, "QUEUE POP pop COUNT 4"), ["m2", "m3"]);
+        first("q_pop");
+        assert_eq!(payloads(&rt, "QUEUE POP q_pop COUNT 4"), ["m2", "m3"]);
         end_first("COMMIT");
-        assert_eq!(length(&rt, "pop"), 0);
+        assert_eq!(length(&rt, "q_pop"), 0);
 
-        let read = "QUEUE READ read GROUP workers CONSUMER c COUNT 4";
-        first("read");
+        let read = "QUEUE READ q_read GROUP workers CONSUMER c COUNT 4";
+        first("q_read");
         assert_eq!(payloads(&rt, read), ["m2", "m3"]);
         assert!(payloads(&rt, read).is_empty());
         end_first("ROLLBACK");
         assert_eq!(payloads(&rt, read), ["m0", "m1"]);
 
-        first("moved");
-        exec(&rt, "QUEUE MOVE FROM moved TO moved_to LIMIT 4");
-        assert_eq!(messages(&rt, "moved_to"), ["m2", "m3"]);
+        first("q_moved");
+        exec(&rt, "QUEUE MOVE FROM q_moved TO q_moved_to LIMIT 4");
+        assert_eq!(messages(&rt, "q_moved_to"), ["m2", "m3"]);
         end_first("ROLLBACK");
-        assert_eq!(messages(&rt, "moved"), ["m0", "m1"]);
+        assert_eq!(messages(&rt, "q_moved"), ["m0", "m1"]);
 
         clear_current_connection_id();
         rt.graceful_shutdown(false).expect("shutdown");
@@ -623,9 +624,9 @@ fn rollback_puts_deliveries_back(primary: bool) {
             exec(&rt, "BEGIN");
             match *end {
                 "savepoint" => {
-                    exec(&rt, "SAVEPOINT first");
+                    exec(&rt, "SAVEPOINT s1");
                     change_deliveries(&rt, way, name, taken);
-                    exec(&rt, "ROLLBACK TO first");
+                    exec(&rt, "ROLLBACK TO s1");
                     exec(&rt, "COMMIT");
                 }
                 "rollback" => {
@@ -737,7 +738,9 @@ fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
             set_current_connection_id(connection.id());
             exec(&rt, "BEGIN");
             change_deliveries(&rt, way, name, taken);
-            assert_eq!(in_work(&rt, name), 0, "{name}");
+            // QUEUE PENDING lists a message until its retry delay is over.
+            let delayed = usize::from(*way == "nack_delay");
+            assert_eq!(in_work(&rt, name), delayed, "{name}");
 
             set_current_connection_id(8502);
             assert_eq!(in_work(&rt, name), 1, "{name}");
@@ -755,7 +758,7 @@ fn a_queue_delivery_that_a_transaction_ends_stays_in_work_until_commit() {
                 &[]
             };
             assert_eq!(payloads(&rt, &read), again, "{name}");
-            let working = usize::from(*end != "COMMIT" || *way == "nack");
+            let working = usize::from(*end != "COMMIT" || *way != "ack");
             assert_eq!(in_work(&rt, name), working, "{name}");
         }
         clear_current_connection_id();
