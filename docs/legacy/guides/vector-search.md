@@ -50,10 +50,12 @@ For production, use bulk insert:
 ```bash
 curl -X POST http://127.0.0.1:5000/collections/articles/bulk/vectors \
   -H 'content-type: application/json' \
-  -d '[
-    {"dense": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], "content": "Doc 1", "metadata": {"cat": "a"}},
-    {"dense": [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], "content": "Doc 2", "metadata": {"cat": "b"}}
-  ]'
+  -d '{
+    "items": [
+      {"dense": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], "content": "Doc 1", "metadata": {"cat": "a"}},
+      {"dense": [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], "content": "Doc 2", "metadata": {"cat": "b"}}
+    ]
+  }'
 ```
 
 ## 4. Search
