@@ -182,3 +182,109 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
     let last = run(&runtime, "SELECT MAX(id) AS v FROM s");
     assert_eq!(last[0].to_string(), "32767");
 }
+
+const MANY: usize = 5_000;
+
+/// A table and a collection of documents where only the last row overflows.
+fn many() -> RedDBRuntime {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in [
+        "CREATE TABLE many (id INT PRIMARY KEY, a BIGINT, v BIGINT)",
+        "CREATE INDEX many_a ON many (a) USING BTREE",
+        "CREATE TABLE copied (id INT, v BIGINT)",
+        "CREATE DOCUMENT docs",
+    ] {
+        run(&runtime, sql);
+    }
+    let ids: Vec<usize> = (0..MANY).collect();
+    for part in ids.chunks(1_000) {
+        let value = |id: usize| match id + 1 {
+            MANY => i64::MAX,
+            _ => id as i64,
+        };
+        let rows: Vec<_> = part
+            .iter()
+            .map(|&id| format!("({id}, {}, 0)", value(id)))
+            .collect();
+        let documents: Vec<_> = part
+            .iter()
+            .map(|&id| format!("({{\"id\": {id}, \"a\": {}, \"v\": 0}})", value(id)))
+            .collect();
+        for sql in [
+            format!("INSERT INTO many (id, a, v) VALUES {}", rows.join(", ")),
+            format!("INSERT INTO docs DOCUMENT VALUES {}", documents.join(", ")),
+        ] {
+            run(&runtime, &sql);
+        }
+    }
+    runtime
+}
+
+fn everything(runtime: &RedDBRuntime) -> Vec<String> {
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT id, a, v FROM many",
+        "SELECT id, a, v FROM docs",
+        "SELECT id, v FROM copied",
+    ] {
+        let result = runtime.execute_query(sql).expect(sql).result;
+        rows.extend(result.records.iter().map(|row| {
+            let values = ["id", "a", "v"].map(|name| row.get(name).cloned());
+            format!("{sql}: {values:?}")
+        }));
+    }
+    rows.sort();
+    rows
+}
+
+const LAST_ROW_FAILS: &[&str] = &[
+    "UPDATE many SET v = a + 1",
+    "UPDATE many SET a = a + 1",
+    "UPDATE many SET a += 1",
+    "UPDATE many SET v = a + 1 WHERE id >= 10",
+    "UPDATE docs SET v = a + 1",
+    "INSERT INTO copied (id, v) SELECT id, a + 1 FROM many",
+    "INSERT INTO many (id, a) VALUES (0, 1), (4999, 1)      ON CONFLICT (id) DO UPDATE SET a = a + excluded.a",
+];
+
+/// An `UPDATE` of more than 2,048 rows is written in parts.
+#[test]
+fn an_overflow_in_the_last_of_many_rows_changes_nothing() {
+    let runtime = many();
+    let before = everything(&runtime);
+    assert_eq!(before.len(), 2 * MANY);
+    for sql in LAST_ROW_FAILS {
+        let error = refused(&runtime, sql);
+        assert!(error.contains("numeric overflow"), "{sql}: {error}");
+        assert!(everything(&runtime) == before, "{sql} changed rows");
+    }
+    // Without the last row, the same statements work.
+    run(&runtime, "UPDATE many SET v = a + 1 WHERE id < 4999");
+    let changed = run(&runtime, "SELECT COUNT(*) AS v FROM many WHERE v > 0");
+    assert_eq!(changed, [Value::Integer(MANY as i64 - 1)]);
+}
+
+#[test]
+fn a_transaction_goes_on_after_an_overflow_as_after_every_error() {
+    // What still works after `failing`, and which rows are there at the end.
+    let after = |runtime: &RedDBRuntime, failing: &str| {
+        run(runtime, "BEGIN");
+        run(runtime, "INSERT INTO copied (id, v) VALUES (-1, 7)");
+        refused(runtime, failing);
+        let next = [
+            "SELECT id AS v FROM copied",
+            "INSERT INTO copied (id, v) VALUES (-2, 8)",
+            "COMMIT",
+        ]
+        .map(|sql| runtime.execute_query(sql).is_ok());
+        let _ = runtime.execute_query("ROLLBACK");
+        let rows = everything(runtime);
+        let _ = runtime.execute_query("DELETE FROM copied");
+        (next, rows)
+    };
+    let runtime = many();
+    let expected = after(&runtime, "UPDATE many SET v = a / 0");
+    for sql in LAST_ROW_FAILS {
+        assert!(after(&runtime, sql) == expected, "{sql}");
+    }
+}
