@@ -1274,8 +1274,14 @@ impl PrimaryQueueStore {
 
     fn ensure_dlq(&self, target: &str) -> Result<()> {
         let store = self.store();
-        if store.get_collection(target).is_none() {
-            store.create_collection(target).map_err(queue_error)?;
+        if store.get_collection(target).is_none()
+            && super::ddl::polymorphic_resolver::create_if_missing(
+                &self.runtime.db(),
+                target,
+                crate::catalog::CollectionModel::Queue,
+            )
+            .map_err(queue_error)?
+        {
             super::queue_storage_index::prepare_queue(&self.runtime, target)
                 .map_err(queue_error)?;
         }
