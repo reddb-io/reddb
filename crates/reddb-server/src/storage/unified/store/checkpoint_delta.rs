@@ -2358,6 +2358,10 @@ impl UnifiedStore {
     /// would write them. Such a row counts as changed and has no WAL record:
     /// one that maintenance loaded from disk and then could not remove, or one
     /// that only an open transaction deleted or replaced. Publication skips it.
+    ///
+    /// Nothing is lost if such a row changes after this check: publication
+    /// reads every changed row again under the publication lock, and writes it
+    /// from its WAL record or refuses the delta.
     fn published_as_they_are(
         &self,
         collection: &str,
