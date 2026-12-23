@@ -601,7 +601,7 @@ impl RedDB {
             return Ok(());
         }
         if !self.paged_mode {
-            return Err("adding a default to existing rows requires paged storage".into());
+            return Err("changing the existing rows requires paged storage".into());
         }
         let mut metadata = self.load_or_bootstrap_physical_metadata(false)?;
         let existing = metadata
