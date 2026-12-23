@@ -414,6 +414,30 @@ when `id` has a `BTREE` or `UNIQUE` index.
   - `GROUP BY` and `DISTINCT` keep `7` and `7.0` apart in a `DECIMAL_TEXT` column.
     `DECIMAL`, `NUMERIC` and `MONEY` are right.
   - A window function with `ORDER BY` on a `MONEY` column doesn't sort it.
+- **A `DELETE` can remove every document when its condition uses a field inside an
+  object. The documents are lost** (measured in v1.62.23). In a document collection,
+  `DELETE` and `UPDATE` read such a field as empty, but `SELECT` reads it correctly. For
+  documents like `{"deep": {"org": "globex"}}`, this statement deletes **all** documents,
+  also those of `globex` and `umbra`:
+
+  ```sql
+  DELETE FROM docs WHERE deep.org NOT IN ('globex', 'umbra');
+  ```
+
+  `NOT (deep.org = 'globex')`, `NOT LIKE` and `IS NULL` do the same, and an `UPDATE` with
+  these conditions changes every document. With `=`, `<>`, `IN`, `LIKE` and `IS NOT NULL`,
+  nothing is deleted or changed, and there is no error.
+
+  **Write `body.` in front of the field:**
+
+  ```sql
+  DELETE FROM docs WHERE body.deep.org NOT IN ('globex', 'umbra');
+  ```
+
+  In our tests, `SELECT`, `UPDATE` and `DELETE` then used the right documents with all of
+  these conditions. **Running a `SELECT` with `deep.org` first is not a safe check:** it
+  shows the right documents, and the `DELETE` still removes all of them. Fields at the
+  top level of a document aren't affected, and neither are JSON columns in tables.
 - **Up to v1.62.23, a `DELETE` can delete every row when it chooses its rows with a
   `JOIN` that has a subquery in its `WHERE`** (measured in v1.62.6 to v1.62.23). The
   subquery never runs, and there is no error. This statement deletes every user with
