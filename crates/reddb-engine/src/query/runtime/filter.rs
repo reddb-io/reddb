@@ -1,7 +1,9 @@
 //! Canonical WHERE traversal. The host owns expression effects and secret admission.
 use super::field_resolution::*;
 use super::is_universal_entity_source;
-use super::values::{literal_beside_number, runtime_value_text, table_column_name};
+use super::values::{
+    literal_beside_number, runtime_value_text, runtime_value_text_cow, table_column_name,
+};
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
 use reddb_types::{json::Value as JsonValue, Value};
@@ -325,13 +327,32 @@ pub fn evaluate_metadata_field_in(
     Some(false)
 }
 
-pub(in crate::query) fn evaluate_ilike(args: &[Value]) -> Option<Value> {
-    let [text, pattern] = args else { return None };
-    if text.is_null() || pattern.is_null() {
+/// Text conditions as functions, for the places that evaluate a condition as an
+/// expression. They compare like the typed filters above, and NULL gives NULL.
+pub(in crate::query) fn evaluate_text_predicate(name: &str, args: &[Value]) -> Option<Value> {
+    let [value, pattern] = args else { return None };
+    if value.is_null() || pattern.is_null() {
         return Some(Value::Null);
     }
-    let text: Vec<_> = text.as_text()?.to_lowercase().chars().collect();
-    let pattern = pattern.as_text()?.to_lowercase();
+    let (Some(value), Some(pattern)) = (
+        runtime_value_text_cow(value),
+        runtime_value_text_cow(pattern),
+    ) else {
+        return Some(Value::Boolean(false));
+    };
+    let matched = match name {
+        "LIKE" => like_matches(&value, &pattern),
+        "ILIKE" => ilike_matches(&value, &pattern)?,
+        "STARTS_WITH" => value.starts_with(pattern.as_ref()),
+        "ENDS_WITH" => value.ends_with(pattern.as_ref()),
+        _ => return None,
+    };
+    Some(Value::Boolean(matched))
+}
+
+fn ilike_matches(text: &str, pattern: &str) -> Option<bool> {
+    let text: Vec<_> = text.to_lowercase().chars().collect();
+    let pattern = pattern.to_lowercase();
     #[derive(PartialEq)]
     enum Pattern {
         Literal(char),
@@ -369,7 +390,7 @@ pub(in crate::query) fn evaluate_ilike(args: &[Value]) -> Option<Value> {
             }
             _ => {
                 let Some((matched, resume)) = &mut wildcard else {
-                    return Some(Value::Boolean(false));
+                    return Some(false);
                 };
                 *matched += 1;
                 text_index = *matched;
@@ -377,11 +398,11 @@ pub(in crate::query) fn evaluate_ilike(args: &[Value]) -> Option<Value> {
             }
         }
     }
-    Some(Value::Boolean(
+    Some(
         parts[pattern_index..]
             .iter()
             .all(|part| *part == Pattern::Many),
-    ))
+    )
 }
 
 pub fn like_matches(value: &str, pattern: &str) -> bool {
@@ -401,13 +422,21 @@ pub fn like_matches_bytes(value: &[u8], pattern: &[u8]) -> bool {
     let (mut star_vi, mut star_pi) = (usize::MAX, usize::MAX);
 
     while vi < value.len() {
-        if pi < pattern.len() && (pattern[pi] == b'_' || pattern[pi] == value[vi]) {
-            vi += 1;
-            pi += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'%' {
+        if pi < pattern.len() && pattern[pi] == b'%' {
             // Record position right after `%`; the `%` matches empty for now.
+            // Checked first, because the value can contain a `%` too.
             star_vi = vi;
             star_pi = pi;
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'_' {
+            // One character, which can take several bytes in UTF-8.
+            vi += 1;
+            while vi < value.len() && value[vi] & 0xC0 == 0x80 {
+                vi += 1;
+            }
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == value[vi] {
+            vi += 1;
             pi += 1;
         } else if star_pi != usize::MAX {
             // Backtrack: the `%` consumes one more value character.

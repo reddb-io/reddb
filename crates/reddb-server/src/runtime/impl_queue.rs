@@ -14,6 +14,7 @@ use crate::storage::queue::QueueMode;
 use crate::storage::unified::entity::{QueueMessageData, RowData};
 use crate::storage::unified::{Metadata, MetadataValue, UnifiedStore};
 use crate::telemetry::operator_event::OperatorEvent;
+use reddb_engine::query::runtime::filter::like_matches;
 
 use super::*;
 
@@ -4518,7 +4519,7 @@ fn queue_message_matches_filter(message: &QueueMessageView, dlq: bool, filter: &
                     && queue_compare_values(&candidate, high, CompareOp::Le)
             }),
         Filter::Like { field, pattern } => queue_filter_text(message, dlq, field)
-            .is_some_and(|value| queue_like_matches(&value, pattern)),
+            .is_some_and(|value| like_matches(&value, pattern)),
         Filter::StartsWith { field, prefix } => {
             queue_filter_text(message, dlq, field).is_some_and(|value| value.starts_with(prefix))
         }
@@ -4626,21 +4627,6 @@ fn queue_value_number(value: &Value) -> Option<f64> {
         Value::Float(value) => Some(*value),
         Value::Text(value) => value.parse().ok(),
         _ => None,
-    }
-}
-
-fn queue_like_matches(value: &str, pattern: &str) -> bool {
-    if pattern == "%" {
-        return true;
-    }
-    let starts_wild = pattern.starts_with('%');
-    let ends_wild = pattern.ends_with('%');
-    let needle = pattern.trim_matches('%');
-    match (starts_wild, ends_wild) {
-        (true, true) => value.contains(needle),
-        (true, false) => value.ends_with(needle),
-        (false, true) => value.starts_with(needle),
-        (false, false) => value == needle,
     }
 }
 

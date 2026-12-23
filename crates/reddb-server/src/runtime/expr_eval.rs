@@ -266,6 +266,15 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             .map(Some)
             .map_err(crate::RedDBError::Query);
         }
+        if name == "REGEXP_LIKE" {
+            use crate::storage::query::evaluator::EvalError;
+            return match reddb_engine::query::runtime::text::regexp_like(args) {
+                Ok(Some(value)) => Ok(Some(value)),
+                Ok(None) => Err(EvalError::RegexArgumentType),
+                Err(_) => Err(EvalError::InvalidRegularExpression),
+            }
+            .map_err(|error| crate::RedDBError::Query(error.to_string()));
+        }
         if matches!(name, "CHR" | "SPLIT_PART") {
             return reddb_engine::query::runtime::text::postgres_text_function(name, args)
                 .map_err(|message| crate::RedDBError::Query(message.into()));

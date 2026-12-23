@@ -7,7 +7,7 @@ use super::{
 use crate::storage::engine::graph_store::{GraphStore, Namespace, StoredNode};
 use crate::storage::engine::graph_table_index::GraphTableIndex;
 use crate::storage::query::evaluator;
-use reddb_engine::query::runtime::filter::evaluate_filter_truth;
+use reddb_engine::query::runtime::filter::{evaluate_filter_truth, like_matches};
 use reddb_rql::ast::{
     CompareOp, EdgeDirection, EdgePattern, Expr, FieldRef, Filter, GraphPattern, GraphQuery,
     JoinQuery, JoinType, NodePattern, NodeSelector, PathQuery, Projection, QueryExpr, TableQuery,
@@ -948,7 +948,7 @@ impl UnifiedExecutor {
                 None => false,
             },
             Filter::Like { field, pattern } => match self.get_field_value(field, matched) {
-                Some(Value::Text(s)) => self.match_like(&s, pattern),
+                Some(Value::Text(s)) => like_matches(&s, pattern),
                 _ => false,
             },
             Filter::StartsWith { field, prefix } => match self.get_field_value(field, matched) {
@@ -963,24 +963,6 @@ impl UnifiedExecutor {
                 Some(Value::Text(s)) => s.contains(substring),
                 _ => false,
             },
-        }
-    }
-
-    /// Simple LIKE pattern matching (% and _ wildcards)
-    fn match_like(&self, text: &str, pattern: &str) -> bool {
-        // Simple implementation: convert % to .* and _ to .
-        let regex_pattern = pattern.replace('%', ".*").replace('_', ".");
-
-        // Basic match without regex (for simplicity)
-        if pattern.starts_with('%') && pattern.ends_with('%') {
-            let inner = &pattern[1..pattern.len() - 1];
-            text.contains(inner)
-        } else if let Some(suffix) = pattern.strip_prefix('%') {
-            text.ends_with(suffix)
-        } else if let Some(prefix) = pattern.strip_suffix('%') {
-            text.starts_with(prefix)
-        } else {
-            text == pattern || regex_pattern == text
         }
     }
 

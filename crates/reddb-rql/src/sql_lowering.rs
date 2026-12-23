@@ -111,7 +111,15 @@ pub fn is_sql_temporal_function(name: &str) -> bool {
 pub fn function_args_to_projections(name: &str, args: &[Expr]) -> Option<Vec<Projection>> {
     if matches!(
         name.to_ascii_uppercase().as_str(),
-        "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" | "ILIKE" | "TS_ADAPTIVE_WINDOW"
+        "ASCII"
+            | "CHR"
+            | "TRANSLATE"
+            | "SPLIT_PART"
+            | "LIKE"
+            | "ILIKE"
+            | "STARTS_WITH"
+            | "ENDS_WITH"
+            | "TS_ADAPTIVE_WINDOW"
     ) || reddb_types::sql_array::is_array_function(name)
         || array_agg_order(name).is_some()
         || is_sql_json_function(name)
@@ -945,7 +953,7 @@ pub fn boolean_column_test(filter: &Filter) -> Option<(&Expr, bool)> {
         Expr::FunctionCall { name, .. }
             if matches!(
                 name.as_str(),
-                "ILIKE" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP"
+                "LIKE" | "ILIKE" | "REGEXP_LIKE" | "__SQL_CONTAINED_BY" | "__SQL_ARRAY_OVERLAP"
             ) =>
         {
             Some((lhs, *expected))
@@ -1622,22 +1630,6 @@ fn try_specialized_compare_filter(lhs: &Expr, op: BinOp, rhs: &Expr) -> Option<F
     ) {
         match lhs {
             Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("LIKE") => {
-                if matches!(
-                    args.as_slice(),
-                    [
-                        _,
-                        Expr::Literal {
-                            value: Value::Null,
-                            ..
-                        }
-                    ]
-                ) {
-                    return Some(Filter::CompareExpr {
-                        lhs: Expr::lit(Value::Null),
-                        op: CompareOp::Eq,
-                        rhs: Expr::lit(Value::Boolean(true)),
-                    });
-                }
                 return string_predicate_from_function_call(name, args);
             }
             // Parameterized `col BETWEEN $1 AND $2` and `col IN ($1, $2)` are

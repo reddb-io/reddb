@@ -856,13 +856,16 @@ fn eval_function(
             },
         );
     }
-    if sql_name == "ILIKE" {
-        return super::runtime::filter::evaluate_ilike(&arg_values).ok_or_else(|| {
-            EvalError::UnknownFunction {
+    if matches!(
+        sql_name.as_str(),
+        "LIKE" | "ILIKE" | "STARTS_WITH" | "ENDS_WITH"
+    ) {
+        return super::runtime::filter::evaluate_text_predicate(&sql_name, &arg_values).ok_or_else(
+            || EvalError::UnknownFunction {
                 name: name.into(),
                 args: arg_values.iter().map(Value::data_type).collect(),
-            }
-        });
+            },
+        );
     }
     if sql_name == "HLL_COUNT" {
         return match arg_values.as_slice() {
@@ -1021,11 +1024,12 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
                 args: vec![other.data_type()],
             }),
         },
-        "STARTS_WITH" | "STRPOS" => super::runtime::text::postgres_text_search(name, args)
-            .ok_or_else(|| EvalError::UnknownFunction {
+        "STRPOS" => super::runtime::text::postgres_text_search(name, args).ok_or_else(|| {
+            EvalError::UnknownFunction {
                 name: name.into(),
                 args: args.iter().map(Value::data_type).collect(),
-            }),
+            }
+        }),
         "ASCII" | "CHR" | "TRANSLATE" | "SPLIT_PART" => {
             super::runtime::text::postgres_text_function(name, args)
                 .map_err(EvalError::InvalidTextFunctionArgument)?
