@@ -1154,9 +1154,9 @@ next one to be issued.
 ## 14. Cross-references
 
 - [Encryption at Rest](./encryption.md) — pager-level encryption status, infrastructure-level recommendations (LUKS, KMS, bucket encryption).
-- [Transport TLS](./transport-tls.md) — in-flight encryption posture across HTTP / gRPC / RedWire: cert flags, mTLS, OAuth/JWT.
+- [Transport TLS](./transport-tls.md) — in-flight encryption posture across HTTP / gRPC / RedWire: cert flags and client certificates.
 - [Auth & Security Overview](./overview.md) — RBAC, RLS, multi-tenancy.
-- [Auth Methods, Tokens & Keys](./tokens.md) — API keys, session tokens, SCRAM, OAuth, HMAC, mTLS.
+- [Auth Methods, Tokens & Keys](./tokens.md) — API keys, session tokens, SCRAM.
 - [Multi-Tenancy](./multi-tenancy.md) — `SET TENANT`, `TENANT BY (col)`, auto-RLS.
 - [Secret Inventory & Operations](../operations/secrets.md) — every secret in the stack, rotation matrix, incident response.
 - [Docker Quickstart & Production](../getting-started/docker.md) — copy-pasteable Docker patterns.

@@ -3,8 +3,8 @@
 RedDB includes a built-in authentication and authorization system. The
 canonical authorization mechanism is **JSON policies** (IAM-style; see
 [Policies](policies.md) and the [Permissioning Handbook](permissions.md)).
-API keys, session tokens, mTLS, OAuth/OIDC,
-SCRAM, and HMAC handle authentication; an encrypted vault protects secrets
+API keys, session tokens and SCRAM
+handle authentication; an encrypted vault protects secrets
 at rest. The legacy three-role RBAC model (`read` / `write` / `admin`)
 remains as a fast-path fallback for clusters that have never created a
 policy — the moment any policy is defined, evaluation switches to
@@ -141,10 +141,10 @@ policies for any production deployment.
 |:-------|:-------|:------------|
 | API Key | `Authorization: Bearer <key>` | Optional expiration (`expires_in_secs`) |
 | Session Token | `Authorization: Bearer <token>` | Valid until `expires_at` or earlier invalidation |
-| Client Certificate (mTLS) | TLS handshake | Per-connection |
-| OAuth / OIDC JWT | `Authorization: Bearer <jwt>` | Token lifetime |
 | SCRAM-SHA-256 | RedWire handshake / PG SASL | Per-connection |
-| HMAC-signed request | `X-RedDB-Key-Id` + `-Timestamp` + `-Nonce` + `-Signature` | Per-request, ±5 min window, single-use nonce |
+
+An embedding Rust program can also accept [OAuth / OIDC tokens](#oauth--oidc). A
+[client certificate](#client-certificates) protects the connection, but isn't a login.
 
 ## Transport posture
 
@@ -154,39 +154,28 @@ surface each transport exposes; the canonical reference (with flags,
 env vars, and reverse-proxy patterns) is
 [Transport TLS](transport-tls.md).
 
-| Transport | TLS termination | mTLS | OAuth-JWT | Bearer | SCRAM | HMAC-signed | Replay-resistant |
-|-----------|-----------------|------|-----------|--------|-------|-------------|------------------|
-| RedWire (`red://`, `reds://`)  | tokio-rustls + ALPN `redwire/1`  | no | programmatic auth path | yes | yes | no  | yes (SCRAM nonce) |
-| HTTP (`http://`, `https://`)   | rustls in the HTTP server        | yes | programmatic auth path | yes | no  | yes | yes (HMAC ts skew) |
-| gRPC                           | tonic `ServerTlsConfig`          | yes | programmatic auth path | yes | no | no | application-level |
-| PG wire                        | per-protocol `SSLRequest` upgrade| yes | no  | no  | yes | no  | n/a |
-| Embedded (`red:///path`)       | n/a (no socket)                  | n/a | n/a | n/a | n/a | n/a | n/a |
+| Transport | TLS termination | Can require a client certificate | Bearer | SCRAM |
+|-----------|-----------------|------|--------|-------|
+| RedWire (`red://`, `reds://`)  | tokio-rustls + ALPN `redwire/1`  | no | yes | yes |
+| HTTP (`http://`, `https://`)   | rustls in the HTTP server        | yes | yes | no  |
+| gRPC                           | tonic `ServerTlsConfig`          | yes | yes | no |
+| PG wire                        | per-protocol `SSLRequest` upgrade| no | no  | yes |
+| Embedded (`red:///path`)       | n/a (no socket)                  | n/a | n/a | n/a |
 
 See [Transport TLS](transport-tls.md) for the full matrix, HTTP/RedWire CLI
-flags, gRPC TLS env settings, `*_FILE` secret companions, mTLS deployment,
-OAuth configuration, and reverse-proxy patterns.
+flags, gRPC TLS env settings, client certificates, and reverse-proxy patterns.
 
-### mTLS client certificates
+### Client certificates
 
-Enable the cert authenticator via `AuthConfig.cert`. Two modes map
-the certificate to a RedDB identity:
-
-- **`CommonName`** — the subject's CN is looked up against the user
-  registry
-- **`SanRfc822Name`** — the certificate's `subjectAltName rfc822Name`
-  extension is used as the username
-
-Optional OID-to-role mapping lets custom X.509 extensions carry the
-caller's RedDB role directly, avoiding a user-registry lookup.
+HTTPS and gRPC can require a certificate from your own CA. It decides who can connect,
+not who the user is: each request still needs a token. See
+[Client certificate (mTLS)](tokens.md#client-certificate-mtls).
 
 ### OAuth / OIDC
 
-Enable the OAuth validator via `AuthConfig.oauth`. The validator
-accepts a pluggable `JwtVerifier` closure so you pick the signing
-algorithm and key source (JWKS, shared secret, HSM). Validates the
-standard `iss`, `aud`, `exp`, and `nbf` claims and maps a claim
-(default `preferred_username`) onto a RedDB identity. The same
-validator path is used by HTTP, gRPC, and the RedWire handshake.
+`red server` has no setting for tokens of an identity provider. A Rust program that embeds
+the server can validate them. See
+[OAuth in your own Rust program](transport-tls.md#oauth-in-your-own-rust-program).
 
 ### SCRAM-SHA-256
 
@@ -197,15 +186,6 @@ does not enable SCRAM on the listener by itself.
 
 See [password rotation](../operations/secrets.md#change-a-password) and
 [SCRAM connections](tokens.md#scram-sha-256).
-
-### HMAC-signed requests
-
-Tamper-evident, replay-protected request signing for cross-org
-webhooks and high-trust automation. Canonical string is
-`{method}\n{path}\n{timestamp}\n{nonce}\n{sha256(body)}`, signed
-with the shared secret minted at API-key creation. Nonces are
-remembered server-side for the validity window (±5 min default).
-Details: [`tokens.md`](tokens.md#hmac-signed-requests).
 
 ### Row-level security & tenancy
 
@@ -221,10 +201,9 @@ Per-row authorization on top of authentication:
 - **RBAC**: Role-based access control (admin, write, read)
 - **API Keys**: Persistent tokens for service accounts
 - **Session Tokens**: Time-limited tokens from login
-- **mTLS**: Client certificate authentication (CN / SAN / OID roles)
-- **OAuth / OIDC**: JWT bearer-token validation with pluggable verifier
+- **Client certificates**: HTTPS and gRPC can require one for each connection, in addition to the login
+- **OAuth / OIDC**: JWT validation, for Rust programs that embed the server
 - **SCRAM-SHA-256**: RFC 5802 challenge/response in RedWire + PG wire
-- **HMAC-signed requests**: timestamped + nonce-protected request signatures
 - **Row-Level Security**: Per-row predicates via CREATE POLICY
 - **Multi-Tenancy**: Declarative `TENANT BY` + session tenant handle
 - **Encrypted Vault / Secret values**: Auth secrets and `Secret` values use the vault/secret encryption pipeline when configured
