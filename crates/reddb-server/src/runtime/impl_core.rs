@@ -3835,9 +3835,21 @@ impl RedDBRuntime {
         frame: &dyn super::statement_frame::ReadFrame,
     ) -> RedDBResult<QueryExpr> {
         match expr {
-            QueryExpr::Table(table) => self
-                .resolve_table_expr_subqueries(table, frame)
-                .map(QueryExpr::Table),
+            QueryExpr::Table(table) => {
+                let table = self.resolve_table_expr_subqueries(table, frame)?;
+                let mut has_exists = false;
+                super::having_exists::visit_exists(table.where_expr.as_ref(), |_| {
+                    has_exists = true;
+                });
+                // The scan of a nested SELECT has no EXISTS and would keep no row.
+                if has_exists {
+                    return Err(RedDBError::Query(
+                        "NOT_YET_SUPPORTED: EXISTS in the WHERE of a nested SELECT; use IN (SELECT ...) there"
+                            .to_string(),
+                    ));
+                }
+                Ok(QueryExpr::Table(table))
+            }
             QueryExpr::Join(mut join) => {
                 join.left = Box::new(self.resolve_select_expr_subqueries(*join.left, frame)?);
                 join.right = Box::new(self.resolve_select_expr_subqueries(*join.right, frame)?);
