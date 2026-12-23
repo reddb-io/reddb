@@ -6883,7 +6883,15 @@ mod tests {
         ] {
             let show = || {
                 let answer = runtime.execute_query(read).expect("read");
-                format!("{:?}", answer.result.records)
+                let mut fields: Vec<_> = answer
+                    .result
+                    .records
+                    .iter()
+                    .flat_map(|record| record.iter_fields())
+                    .map(|(name, value)| format!("{name} = {value}"))
+                    .collect();
+                fields.sort();
+                fields.join(", ")
             };
             let before = show();
             let during = std::thread::scope(|scope| {
@@ -6895,14 +6903,11 @@ mod tests {
                     crate::runtime::mvcc::clear_current_connection_id();
                 });
                 let (answer, answers) = std::sync::mpsc::channel();
-                scope.spawn(move || {
+                scope.spawn(|| {
+                    let answer = answer;
                     crate::runtime::mvcc::set_current_connection_id(6641);
                     for _ in 0..50 {
-                        let answered = answer.send(format!(
-                            "{:?}",
-                            runtime.execute_query(read).expect("read").result.records
-                        ));
-                        if answered.is_err() {
+                        if answer.send(show()).is_err() {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(10));
@@ -6925,14 +6930,14 @@ mod tests {
             seen.push((
                 what,
                 match during {
-                    None => "waits",
-                    Some(during) if during == before => "before",
-                    Some(during) if during == after => "after",
-                    Some(_) => "something else",
+                    None => "waits".to_string(),
+                    Some(during) if during == before => "before".to_string(),
+                    Some(during) if during == after => "after".to_string(),
+                    Some(during) => format!("before {before}, during {during}, after {after}"),
                 },
             ));
         }
-        assert_eq!(seen, [("to", "find")]);
+        assert_eq!(seen, [("to", "find".to_string())]);
     }
 
     #[test]
