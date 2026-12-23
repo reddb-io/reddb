@@ -7296,6 +7296,11 @@ mod tests {
             let rt = open();
             rt.execute_query(B143_CREATE).unwrap();
             assert!(rt.db().turbo_state("emb").is_some());
+            // A thread of the new collection writes a marker of its own. Count
+            // only the writes of the statements.
+            for worker in rt.db().turbo_rebuild_workers.lock().drain(..) {
+                worker.join().unwrap();
+            }
             let store = rt.db().store();
             let waits = |statements: &[String]| {
                 let before = store.wal_fsync_count();
