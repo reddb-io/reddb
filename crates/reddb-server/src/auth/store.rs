@@ -3212,6 +3212,7 @@ impl AuthStore {
             idx.remove(key);
         }
 
+        drop(users); // release lock before vault I/O
         self.persist_to_vault();
         Ok(())
     }
@@ -7086,6 +7087,53 @@ mod tests {
         drop(store);
         drop(pager);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn revoking_a_key_with_a_vault_returns_and_survives_a_reopen() {
+        use crate::storage::engine::pager::PagerConfig;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("temp directory");
+        let pager = Arc::new(
+            Pager::open(directory.path().join("test.rdb"), PagerConfig::default()).expect("pager"),
+        );
+        let config = AuthConfig {
+            vault_enabled: true,
+            ..test_config()
+        };
+        let open = || {
+            AuthStore::with_vault_passphrase(config.clone(), Arc::clone(&pager), "test passphrase")
+                .expect("vault store")
+        };
+
+        let store = Arc::new(open());
+        store
+            .create_user("reader", "secret", Role::Read)
+            .expect("user");
+        let revoked = store
+            .create_api_key("reader", "old", Role::Read)
+            .expect("old key");
+        let kept = store
+            .create_api_key("reader", "current", Role::Read)
+            .expect("current key");
+
+        // The save after a revoke reads the users again, so it must not run
+        // under the users lock. A thread keeps a hang from blocking the suite.
+        let (done, finished) = std::sync::mpsc::channel();
+        let (revoking, key) = (Arc::clone(&store), revoked.key.clone());
+        std::thread::spawn(move || {
+            let _ = done.send(revoking.revoke_api_key(&key));
+        });
+        finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the revoke must return")
+            .expect("the revoke must succeed");
+
+        for store in [store, Arc::new(open())] {
+            assert!(store.validate_token(&revoked.key).is_none());
+            assert!(store.validate_token(&kept.key).is_some());
+        }
     }
 
     #[test]
