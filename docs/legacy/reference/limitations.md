@@ -421,9 +421,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **Will you need a replica later?** Then create the database with `--role primary` from the
   beginning. To move an existing database to a primary:
 
-  1. Start a server with `--role primary` and an empty folder, but no replica yet. Create
-     the tables and indexes there. `red dump` contains only the rows of tables, documents
-     and keys, so also follow the steps for
+  1. Start a server with `--role primary` and an empty folder, but no replica yet.
+     `red dump` contains only tables, documents and keys, so also follow the steps for
      [everything else](../operations/cli-logical-export.md#move-tables-to-a-new-database),
      such as users and rights.
   2. Stop both servers. Export the rows and import your own into the folder of the new
@@ -440,7 +439,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
      as a primary either.
   3. Start the new server with `--role primary`, and compare the number of rows in each
      table with the old database. **With tenancy or a row policy, the administrator can see
-     0 rows, although they are all there.** Then compare them as in step 5 of
+     0 rows, although they are all there.** Then compare them as in step 4 of
      [Move tables to a new database](../operations/cli-logical-export.md#move-tables-to-a-new-database).
   4. **Only now start the replicas, each with an empty folder.** A replica that was connected
      before the import doesn't get the imported rows, and there is no error. First read
@@ -775,46 +774,6 @@ when `id` has a `BTREE` or `UNIQUE` index.
   2. Remove the rows or documents that you don't want to keep.
   3. Drop the index with `DROP INDEX tokens_key ON tokens`, and create it again with
      quotes. While there are duplicates, this gives an error that names two of the rows.
-- **`red restore` reports success when the tables don't exist, but the new tables have
-  no constraints** (measured in v1.62.23, not fixed in v1.62.24). They
-  have no primary key, no `UNIQUE`, no `NOT NULL`, no defaults, no indexes and no column
-  types. They accept duplicates, compare dates as text, and `SUM` on a `DECIMAL` column
-  returns `NULL`.
-
-  **Create the tables and indexes before the import.** If you already imported without
-  them, [these steps](../operations/cli-logical-export.md#export-and-import-rows) correct
-  it.
-- **After `red restore` into a new file, the first start with a login fails** (measured in
-  v1.62.23, not fixed in v1.62.24). The server stops with `persistent database is marked
-  bootstrapped but its authentication state is empty`. The rows are in the file, but you
-  can't create an administrator for it.
-
-  Start the new server and create the administrator **before** the import, and import only
-  your own rows. [These steps](../operations/cli-logical-export.md#if-the-new-database-uses-a-login)
-  also help if you already have the error.
-- **After `red restore`, `SERIAL` and identity columns start at 1 again** (measured in
-  v1.62.23, not fixed in v1.62.24). This also happens when you create the tables first,
-  and there is no error. In a table without a primary key, a new row can get an `id` that
-  already exists. With a primary key, such an `INSERT` fails.
-
-  Before the import,
-  [move the numbers forward](../operations/cli-logical-export.md#move-serial-and-identity-numbers-forward).
-- **`red restore` refuses every row of a table with `GENERATED ALWAYS AS IDENTITY` or
-  `timestamps = true`** (measured in v1.62.23, not fixed in v1.62.24). It lists an error
-  for each row and ends with exit code 1. Before the import,
-  [change the table definition](../operations/cli-logical-export.md#change-the-table-definitions).
-- **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies** (measured in
-  v1.62.23, not fixed in v1.62.24). If you use its answer to create a table in another
-  database, bring them back yourself before users can reach it. Follow
-  [these steps](../operations/cli-logical-export.md#move-tables-to-a-new-database).
-
-  It also returns the default of a `DATE` column without quotes, as in
-  `DEFAULT = 2025-01-01`. That statement gives a syntax error. Write
-  `DEFAULT = '2025-01-01'`.
-
-  Options such as `TTL`, `append_only`, `VERSIONED`, partitions and events are missing
-  too, and a `VIRTUAL` column is shown as `STORED`. See
-  [the full list](../operations/cli-logical-export.md#change-the-table-definitions).
 - **`UPDATE ... WHERE id NOT IN (SELECT ...)` changes every row, and
   `UPDATE ... WHERE id IN (SELECT ...)` changes none** (measured in v1.62.23).
   There is no error. `SELECT` and `DELETE` run the inner `SELECT`. Until the fix,
