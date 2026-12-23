@@ -59,8 +59,12 @@ restricted to the service account. Before the next restart, import that file
 into your secret store and mount the secret as `REDDB_CERTIFICATE_FILE`.
 
 ```bash
-REDDB_CERTIFICATE_FILE=/run/secrets/reddb_certificate
+REDDB_CERTIFICATE_FILE=/run/secrets/reddb_certificate \
+  red server --path /data/reddb.rdb --http --http-bind 0.0.0.0:5000 --vault --require-auth
 ```
+
+**Start an existing database with the same login options every time:
+`--vault --require-auth`.**
 
 Re-booting the same database is idempotent. When `system.bootstrap.completed`
 is present, the server skips the preset or manifest, does not create another
@@ -72,12 +76,14 @@ For manifest-driven first boot, replace the preset credentials with a mounted
 manifest:
 
 ```bash
+export REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate
 red server \
   --path /data/reddb.rdb \
   --vault true \
-  --bootstrap-manifest /run/secrets/reddb-bootstrap-manifest.json \
-  --bootstrap-cert-out /run/reddb/bootstrap/certificate
+  --bootstrap-manifest /run/secrets/reddb-bootstrap-manifest.json
 ```
+
+With a manifest, set the path of the certificate with the variable, as shown here.
 
 The manifest path is read only while applying the first boot. After the
 completion marker is durable, a restart can run with the same manifest still
@@ -104,7 +110,9 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 | `simple` (default) | None | — | No (auth knobs stay as configured) | None |
 | `production` | One first admin from `--bootstrap-admin` / `REDDB_USERNAME` (+ password) | Yes, attached to the admin | Yes | `system.bootstrap.first-admin-allow-all` |
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
-| `regulated` | None | — | Yes | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
+| `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
+
+`regulated` doesn't turn on the login.
 
 Admin credentials are supplied per preset:
 
@@ -203,8 +211,8 @@ Initial config comes from three layers:
 - Optional `REDDB_CONFIG_FILE`, mounted by Compose/Helm at
   `/etc/reddb/config.json`, written only when a key is absent.
 
-This means an operator can ship initial config with the container without
-overwriting later `SET CONFIG` changes.
+The built-in defaults are written first, so **the file doesn't set most settings**. Don't use it
+for backups, the log or the durability: [see what to use instead](../reference/limitations.md#known-issues).
 
 ## Policy-First Bootstrap
 

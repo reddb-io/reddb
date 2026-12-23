@@ -10,10 +10,12 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 mod fields;
+mod room;
 use fields::{
     push_native_string, push_native_string_list, read_flagged_string, read_flagged_u128,
     read_flagged_u64, read_native_string, read_native_string_list, read_u128, read_u32, read_u64,
 };
+pub use room::*;
 mod reference_frame;
 pub use reference_frame::{encode_native_record_with_names, encode_native_record_with_names_into};
 mod snapshot_names;
@@ -1142,11 +1144,13 @@ pub fn native_store_page_checksum(data: &[u8]) -> u64 {
     hasher.finalize() as u64
 }
 
+/// The first roots that fit in one page, with their number.
 pub fn encode_native_collection_roots_page(roots: &BTreeMap<String, u64>) -> Vec<u8> {
+    let entries = native_collection_roots_page_entries(roots);
     let mut data = Vec::with_capacity(1024);
     data.extend_from_slice(NATIVE_COLLECTION_ROOTS_MAGIC);
-    data.extend_from_slice(&(roots.len() as u32).to_le_bytes());
-    for (collection, root) in roots {
+    data.extend_from_slice(&(entries as u32).to_le_bytes());
+    for (collection, root) in roots.iter().take(entries) {
         data.extend_from_slice(&(collection.len() as u32).to_le_bytes());
         data.extend_from_slice(collection.as_bytes());
         data.extend_from_slice(&root.to_le_bytes());
@@ -1913,6 +1917,7 @@ pub fn decode_native_blob_page(content: &[u8]) -> RdbFileResult<(u32, Vec<u8>)> 
     ))
 }
 
+/// The caller lists only what fits in `NATIVE_VECTOR_ARTIFACT_STORE_ENTRY_CAPACITY`.
 pub fn encode_native_vector_artifact_store_page(
     summaries: &[NativeVectorArtifactPageSummary],
 ) -> Vec<u8> {

@@ -57,8 +57,8 @@ red server \
 
 ```bash
 # First boot from a mounted manifest, with no secrets on argv
-red server \
-  --path /data/reddb.rdb \
+REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
+red server --path /data/reddb.rdb --vault \
   --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
@@ -393,9 +393,9 @@ For any setting, RedDB checks in order:
 
 **When the server starts, a setting stored in the database wins over the config file**
 (`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file only fills in settings
-that are not stored yet. Use `SET CONFIG` to change a stored one. There is one exception: if
-you change a `logging.*` setting in the file while the server runs, the new value replaces the
-stored one.
+that are not stored yet, and a new database stores its own default for most settings at its
+first start. **So don't use the file for backups, the log or the durability.**
+[See what to use instead](../reference/limitations.md#known-issues).
 
 ### AI & LLM (`ai.*` inside `red.config`)
 
@@ -486,11 +486,13 @@ For a container environment override, set
 
 ### Auth (`auth.*`)
 
+To require a login, [create the first user](../deployment/first-boot.md) and start the server with
+`--vault --require-auth`. Start an existing database with the same
+login options every time: `--vault --require-auth`.
+
 | Key | Default | Description |
 |:----|:--------|:------------|
-| `auth.enabled` | `false` | Enable authentication |
 | `auth.session_ttl_secs` | `3600` | Session token lifetime, 60 s to 30 days (`REDDB_AUTH_SESSION_TTL_SECS`) |
-| `auth.require_auth` | `false` | Require auth for all operations |
 | `auth.login.*` | see below | Login rate limit, source bans and account delay |
 
 Every `auth.*` key is admin-only. The login-protection keys and

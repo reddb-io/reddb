@@ -25,5 +25,10 @@ FROM services
 WHERE host =
   CAST('192.0.2.15' AS IPADDR);</code></pre>
 
+<h2 id="quoted-names">Column names that are SQL words</h2>
+<p>Some column names are also SQL words, such as <code>path</code>, <code>level</code>, <code>key</code>, <code>data</code> or <code>group</code>. <strong>Write such a column name in double quotes everywhere, in <code>CREATE TABLE</code> and in every <code>INSERT</code>.</strong></p>
+<pre><code class="language-sql">CREATE TABLE files (id INT PRIMARY KEY, "path" TEXT, "level" INT);
+INSERT INTO files (id, "path", "level") VALUES (1, '/a', 1);</code></pre>
+
 <h2 id="changes">Keep a history of changes</h2>
 <p>Update a row when readers need only its current state. To preserve every change, add a row per event to an <code>APPEND ONLY</code> table with fixed columns or write to a <a href="{{page:collections/streams}}">stream</a>. For hash-chained records, see the <a href="{{page:collections/catalog}}#expiration">ledger profile</a>.</p>

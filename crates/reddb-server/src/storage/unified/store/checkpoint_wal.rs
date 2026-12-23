@@ -115,6 +115,7 @@ pub(super) struct CheckpointWalBatch {
 }
 
 impl CheckpointWalBatch {
+    #[cfg(test)]
     pub(super) fn encode(
         tx_id: u64,
         actions: &[Vec<u8>],

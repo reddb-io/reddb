@@ -37,6 +37,7 @@
   - [DDL](/query/ddl.md)
   - [CREATE TABLE](/query/create-table.md)
   - [CREATE INDEX](/query/create-index.md)
+  - [Make Queries Fast](/query/make-queries-fast.md)
   - [Transactions & MVCC](/query/transactions.md)
   - [Views & Materialized Views](/query/views.md)
   - [Partitioning](/query/partitioning.md)

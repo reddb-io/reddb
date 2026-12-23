@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
-use super::metadata::{Metadata, MetadataFilter, MetadataStorage};
+use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataStorage};
 use super::segment_graph_index::SegmentGraphIndex;
 use super::segment_key_lookup::SegmentKeyLookup;
 use super::segment_unique_key::SegmentUniqueKey;
@@ -755,6 +755,10 @@ impl GrowingSegment {
             bounds.1 = bounds.1.max(self.row_count.max_xid);
         }
         self.published_count = (self.row_count.rows, blocked);
+    }
+
+    pub(crate) fn metadata_fields(&self, id: EntityId) -> Option<&MetadataFields> {
+        self.metadata.fields(id)
     }
 
     pub(crate) fn has_entity_metadata(&self) -> bool {

@@ -98,11 +98,13 @@ red server --path ./data/reddb.rdb --wire-bind 127.0.0.1:5050
 # HTTP-only server
 red server --http --bind 0.0.0.0:5000
 
-# Primary mode with vault
-red server --path ./data/primary.rdb --role primary --vault --grpc-bind 0.0.0.0:55055 --http-bind 0.0.0.0:5000
+# Primary mode with a login, for a database that already has users
+red server --path ./data/primary.rdb --role primary --vault --require-auth --grpc-bind 0.0.0.0:55055 --http-bind 0.0.0.0:5000
 
 # First boot from mounted files, with no secrets on argv
-red server --path /data/reddb.rdb --bootstrap-manifest /etc/reddb/bootstrap.json
+REDDB_BOOTSTRAP_CERT_OUT=/run/reddb/bootstrap/certificate \
+red server --path /data/reddb.rdb --vault \
+  --bootstrap-manifest /etc/reddb/bootstrap.json
 ```
 
 ### Requiring existing data
