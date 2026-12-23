@@ -33,8 +33,11 @@ Hash table index. O(1) exact-match lookups, significantly faster than B-tree for
 
 ```sql
 CREATE INDEX idx_email ON users (email) USING HASH
-CREATE UNIQUE INDEX idx_api_key ON tokens (key) USING HASH
+CREATE UNIQUE INDEX idx_api_key ON tokens ("key") USING HASH
 ```
+
+Put names like `key` in quotes. Without them, the `UNIQUE` index
+[accepts duplicates](/reference/limitations.md#known-issues).
 
 **Best for:** `WHERE col = value` queries, primary key lookups, unique constraints.
 **Complexity:** O(1) average lookup.
