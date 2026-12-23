@@ -259,14 +259,21 @@ when `id` has a `BTREE` or `UNIQUE` index.
   table instead, or put the view in a subquery:
   `SELECT * FROM (SELECT * FROM v) q WHERE z = $1`. Without parameters, a comment
   at the end of the statement also works.
-- **`LIMIT` can return too few rows, or none** (measured in v1.62.23). There is no
-  error. It happens when a query has a `LIMIT` without `ORDER BY`, at least two
-  conditions use an index, and there is one more condition:
-  `SELECT id FROM t WHERE a > 1 AND b < 2990 AND c = 3 LIMIT 10` with an index on
-  `a` and one on `b`. With a two-column index made by `CREATE INDEX CONCURRENTLY`,
-  one more condition is enough, and a `SELECT`, `UPDATE` or `DELETE` can stop after
-  200,000 rows. Until the fix, add `ORDER BY`, such as `ORDER BY id LIMIT 10`, and
-  use `CREATE INDEX` without `CONCURRENTLY` for two or more columns.
+- **Up to v1.62.23, `LIMIT` can return too few rows, or none.** There is no error,
+  and it only happens without `ORDER BY`. There are two cases:
+  - After a `DELETE`, the deleted rows can still count towards the `LIMIT`
+    (v1.61.0 to v1.62.23). `SELECT id FROM jobs WHERE n >= 0 LIMIT 10` with a
+    `BTREE` or `UNIQUE` index on `n` can then return nothing, although rows are
+    left. It doesn't happen every time.
+  - At least two conditions use an index and there is one more condition
+    (measured in v1.51.1 to v1.62.23):
+    `SELECT id FROM t WHERE a > 1 AND b < 2990 AND c = 3 LIMIT 10` with an index
+    on `a` and one on `b`. With a two-column index made by
+    `CREATE INDEX CONCURRENTLY`, one more condition is enough, and a `SELECT`,
+    `UPDATE` or `DELETE` can stop after 200,000 rows.
+
+  Until you upgrade, add `ORDER BY`, such as `ORDER BY id LIMIT 10`, and use
+  `CREATE INDEX` without `CONCURRENTLY` for two or more columns.
 - **The server can stop while several connections read at the same time**
   (v1.62.21 to v1.62.23). It ends with `query buffer released once` in the log.
   The cause is a wrong check in the memory accounting, not a memory error. It

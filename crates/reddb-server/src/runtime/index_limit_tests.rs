@@ -225,3 +225,26 @@ fn b410_limit_skips_rows_of_an_open_transaction() {
         clear_current_connection_id();
     }
 }
+
+/// The index can still list deleted rows. They must not use up the `LIMIT`.
+#[test]
+fn b410_deleted_rows_do_not_use_up_the_limit() {
+    for on_disk in [false, true] {
+        let directory = tempfile::tempdir().expect("directory");
+        let runtime = open(&directory.path().join("deleted.rdb"), on_disk);
+        create(&runtime, "never_updated", &["btree a"]);
+        create(&runtime, "updated", &["btree a"]);
+        run(&runtime, "UPDATE updated SET e = 9 WHERE id = 399");
+        for table in ["never_updated", "updated"] {
+            run(&runtime, &format!("DELETE FROM {table} WHERE id < 200"));
+            for (condition, right) in [("a >= 0", 10), ("a BETWEEN 195 AND 202", 3)] {
+                let sql = format!("SELECT id FROM {table} WHERE {condition} LIMIT 10");
+                assert_eq!(
+                    ids(&runtime, &sql).len(),
+                    right,
+                    "on disk: {on_disk}: {sql}"
+                );
+            }
+        }
+    }
+}
