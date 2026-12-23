@@ -43,7 +43,7 @@ Tracked in the [12-week TS/CH parity plan](../../../.claude/plans/eu-recebi-esta
 | T64 bit-packing + zstd fallback | Shipped (A4) |
 | Chunks (open/sealed, bloom, zone maps) | Shipped |
 | Hypertables (chunking + router) | Registry shipped (A1); SQL DDL next sprint |
-| Automatic deletion of old rows | Time series: yes. Hypertables: no, [use `DELETE`](../data-models/partition-ttl.md) |
+| Automatic deletion of old rows | Yes, for time series and [hypertables](../data-models/partition-ttl.md) |
 | Continuous aggregates         | Engine shipped (A2); SQL wiring next |
 | List of chunks                | `HYPERTABLE_SHOW_CHUNKS` |
 

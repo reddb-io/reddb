@@ -2904,7 +2904,8 @@ impl RedDBRuntime {
         self.stamp_vcs_creation(collection, &mut entity)?;
 
         let db = self.inner.db.snapshot();
-        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
+        let _listed =
+            crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
         let store = db.store();
         let id = store
             .insert_auto(collection, entity)

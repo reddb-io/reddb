@@ -147,7 +147,7 @@ Model-specific invariants enforced by the runtime:
 - **`Graph` edge cascade**: when a `GraphNode` expires, the sweeper cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate.
 - **`Table(Ledger)` rejects TTL/retention**: both collection-level `WITH TTL` at DDL time and per-row `WITH TTL` / `WITH EXPIRES AT` at DML time fail with `InvalidOperation` because deleting a middle block would break the cryptographic hash chain.
 - **`TimeSeries` & `Stream`**: a time series deletes expired points in the background, and streams sweep expired entries by retention window.
-- **`Hypertable`**: with `CREATE HYPERTABLE … RETENTION`, rows are deleted in the background, counted from their insertion. A `TTL` deletes nothing. See [Expiry and Retention](../data-models/partition-ttl.md).
+- **`Hypertable`**: with `CREATE HYPERTABLE … RETENTION`, rows are deleted in the background, counted from their insertion. A `TTL` deletes whole chunks, by the time column. See [Expiry and Retention](../data-models/partition-ttl.md).
 - **Cluster mode (Range-Owner-only sweeps)**: only the current range owner executes TTL sweeps and stream retention pruning, replicating the resulting deletes/truncations to hot mirrors. Mirrors never sweep independently.
 
 ## AI policy options

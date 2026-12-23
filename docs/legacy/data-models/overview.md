@@ -183,7 +183,7 @@ Use this as the fast decision tree:
 - Need embedding similarity or semantic retrieval (standard HNSW/IVF or TurboQuant): use **Vectors**.
 - Need Prometheus/Grafana-compatible operational telemetry: use **Metrics** (`TimeSeries(Metrics)`); this is separate from the Analytics v0 descriptor catalog.
 - Need timestamp-first metrics with retention and downsampling: use **Time-Series** (`TimeSeries(Standard)`).
-- Need automatic chunk partitioning by time: use **Hypertables**. [Set `RETENTION` to delete old rows](./partition-ttl.md).
+- Need automatic chunk partitioning by time: use **Hypertables**. [Set a `TTL` to delete old rows](./partition-ttl.md).
 - Need pre-aggregated dashboards with incremental refresh: use **Continuous Aggregates**.
 - Need named measures, KPI/SLI roles, or SLO objectives over existing data: use **Analytics v0** metric descriptors.
 - Need job processing, retries, DLQ, or consumer groups: use **Queues & Deques**.

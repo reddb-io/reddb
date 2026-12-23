@@ -63,6 +63,15 @@ fn runtime(policies: &[&str]) -> RedDBRuntime {
             Role::Write,
             format!("{all},{}", allow(r#""alter","drop""#, r#""collection:*""#)),
         ),
+        (
+            "designer",
+            Role::Write,
+            format!(
+                "{},{}",
+                allow(r#""select","insert","update""#, r#""database:*","table:*""#),
+                allow(r#""alter","drop""#, r#""collection:*""#)
+            ),
+        ),
     ] {
         store.create_user(user, "p", role).expect("user");
         let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
@@ -322,8 +331,8 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
     let runtime = runtime(&[]);
     let changes = [
         "SELECT HYPERTABLE_SET_TTL('readings', '1s') AS v",
-        "SELECT HYPERTABLE_SWEEP_EXPIRED('readings', 9000000000000000000) AS v",
-        "SELECT HYPERTABLE_SWEEP_ALL_EXPIRED(9000000000000000000) AS v",
+        "SELECT HYPERTABLE_SWEEP_EXPIRED('readings', 1700000000000000000) AS v",
+        "SELECT HYPERTABLE_SWEEP_ALL_EXPIRED(1700000000000000000) AS v",
         "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('readings', 9000000000000000000) AS v",
         "SELECT MODEL_REGISTER('m', 'logreg', '{}') AS v",
         "SELECT MODEL_DROP('m') AS v",
@@ -335,6 +344,11 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
             let error = run(&runtime, user, sql).expect_err(sql);
             assert!(error.contains("permission denied"), "{sql}: {error}");
         }
+    }
+    // To alter the table is not enough where rows go.
+    for sql in &changes[..4] {
+        let error = run(&runtime, "designer", sql).expect_err(sql);
+        assert!(error.contains("permission denied"), "{sql}: {error}");
     }
     assert_eq!(
         scalar(&runtime, "HYPERTABLE_GET_TTL('readings')"),
@@ -351,5 +365,7 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
     for sql in changes {
         run(&runtime, "owner", sql).expect(sql);
     }
+    let without = "SELECT HYPERTABLE_SET_TTL('readings', NULL) AS v";
+    run(&runtime, "designer", without).expect(without);
     assert_eq!(scalar(&runtime, "CA_STATE('total')"), Value::Null);
 }

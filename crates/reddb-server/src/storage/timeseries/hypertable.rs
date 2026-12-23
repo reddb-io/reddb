@@ -358,6 +358,10 @@ pub struct HypertableRegistry {
     /// Set by `AllocatorPressure` when working-set quarters < 4 so derived
     /// clock proofs stay shed until memory pressure subsides.
     clock_proof_pressure_shed: Arc<AtomicBool>,
+    /// Grows with each [`Self::watch_listings`].
+    watches: Arc<AtomicU64>,
+    /// Grows when the stored settings of the chunk expiry change.
+    expiry_settings: Arc<AtomicU64>,
 }
 
 const CLOCK_PROOF_UNINIT: u8 = 0;
@@ -512,6 +516,18 @@ struct RegistryInner {
     projection_seals: BTreeMap<String, reddb_file::physical_metadata::ProjectionSeal>,
     /// The hypertables with a row whose time no chunk can hold.
     rows_without_chunk: BTreeSet<String>,
+    /// The chunks that got rows since [`HypertableRegistry::watch_listings`].
+    listed: BTreeMap<String, BTreeSet<u64>>,
+}
+
+fn chunks_of<'a>(
+    chunks: &'a BTreeMap<(String, u64), ChunkMeta>,
+    hypertable: &'a str,
+) -> impl Iterator<Item = &'a ChunkMeta> {
+    chunks
+        .range((hypertable.to_string(), 0)..)
+        .take_while(move |((name, _), _)| name == hypertable)
+        .map(|(_, chunk)| chunk)
 }
 
 /// A process-local proof of which rows produced these exact immutable blocks.
@@ -627,6 +643,9 @@ impl HypertableRegistry {
             start_ns: start,
         };
         let key = (spec.name.clone(), start);
+        if let Some(listed) = guard.listed.get_mut(hypertable) {
+            listed.insert(start);
+        }
         let meta = guard
             .chunks
             .entry(key)
@@ -643,7 +662,7 @@ impl HypertableRegistry {
         spec: &HypertableSpec,
         rows: impl IntoIterator<Item = &'a UnifiedEntity>,
         schema: Option<&[String]>,
-    ) {
+    ) -> StoredChunks {
         let mut found = StoredChunks::default();
         for row in rows {
             found.add(spec, row, schema);
@@ -652,6 +671,7 @@ impl HypertableRegistry {
             chunk.rows = 0;
         }
         self.add_stored_chunks(&spec.name, &found);
+        found
     }
 
     /// Add the chunks of rows that are in the storage. The rows of a chunk that
@@ -668,6 +688,9 @@ impl HypertableRegistry {
                 spec.chunks_complete = false;
                 inner.rows_without_chunk.insert(hypertable.to_string());
             }
+        }
+        if let Some(listed) = inner.listed.get_mut(hypertable) {
+            listed.extend(found.chunks.keys());
         }
         let mut changed = false;
         for (&start_ns, stored) in &found.chunks {
@@ -707,6 +730,89 @@ impl HypertableRegistry {
         if let Some(spec) = guard.specs.get_mut(hypertable) {
             spec.chunks_complete = true;
         }
+    }
+
+    /// Remember from now on which chunks get rows, for
+    /// [`Self::remove_empty_chunks`].
+    pub(crate) fn watch_listings(&self, hypertable: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.listed.insert(hypertable.to_string(), BTreeSet::new());
+        self.watches.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whoever lists a chunk before storing its rows compares this afterwards.
+    /// If it grew, the chunk can be off the list again.
+    pub(crate) fn watches(&self) -> u64 {
+        self.watches.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn expiry_settings_changed(&self) {
+        self.expiry_settings.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn expiry_settings_version(&self) -> u64 {
+        self.expiry_settings.load(Ordering::Acquire)
+    }
+
+    /// The time before which every chunk ends whose last row is not after
+    /// `cutoff_ns`. The chunk that also has a later row keeps all its rows.
+    pub(crate) fn expired_before(&self, hypertable: &str, cutoff_ns: u64) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        chunks_of(&guard.chunks, hypertable)
+            .find(|chunk| chunk.id.start_ns <= cutoff_ns && cutoff_ns < chunk.max_ts_ns)
+            .map_or(cutoff_ns.saturating_add(1), |chunk| chunk.id.start_ns)
+    }
+
+    /// How many chunks have only rows before `before_ns`, and how many rows
+    /// these are about.
+    pub(crate) fn chunks_before(&self, hypertable: &str, before_ns: u64) -> (u64, u64) {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        chunks_of(&guard.chunks, hypertable)
+            .filter(|chunk| chunk.max_ts_ns < before_ns)
+            .fold((0, 0), |(chunks, rows), chunk| {
+                (chunks + 1, rows + chunk.row_count)
+            })
+    }
+
+    /// Take the chunks before `before_ns` off the list that have no row.
+    /// `occupied` are the chunks of the rows that a pass over the whole table
+    /// saw. [`Self::watch_listings`] has to come before that pass, because it
+    /// can miss a row that is stored meanwhile. Returns how many went.
+    pub(crate) fn remove_empty_chunks(
+        &self,
+        hypertable: &str,
+        before_ns: u64,
+        occupied: &BTreeSet<u64>,
+    ) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = &mut *guard;
+        let Some(listed) = inner.listed.remove(hypertable) else {
+            return 0;
+        };
+        // Compaction merges chunks, so one can cover several of these starts.
+        let has_row = |chunk: &ChunkMeta, starts: &BTreeSet<u64>| {
+            let end_ns = chunk.end_ns_exclusive.max(chunk.id.start_ns);
+            starts.range(chunk.id.start_ns..end_ns).next().is_some()
+        };
+        let empty: Vec<u64> = chunks_of(&inner.chunks, hypertable)
+            .filter(|chunk| chunk.max_ts_ns < before_ns)
+            .filter(|chunk| !has_row(chunk, occupied) && !has_row(chunk, &listed))
+            .map(|chunk| chunk.id.start_ns)
+            .collect();
+        for start_ns in &empty {
+            let key = (hypertable.to_string(), *start_ns);
+            inner.chunks.remove(&key);
+            if let Some(block) = inner.columnar_blocks.remove(&key) {
+                if block.evict_clock_proof_and_account(&self.clock_proof_bytes) > 0 {
+                    record_ts_clock_proof_evicted(1);
+                }
+            }
+        }
+        if !empty.is_empty() {
+            inner.projection_seals.remove(hypertable);
+            inner.sql_projections.remove(hypertable);
+        }
+        empty.len() as u64
     }
 
     /// Return every chunk for `hypertable`, oldest-first.

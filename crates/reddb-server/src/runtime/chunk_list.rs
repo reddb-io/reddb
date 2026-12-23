@@ -3,24 +3,50 @@
 //! that is missing there hides its rows.
 
 use super::RedDBRuntime;
-use crate::storage::timeseries::hypertable::StoredChunks;
+use crate::storage::timeseries::hypertable::{HypertableRegistry, StoredChunks};
 use crate::storage::{RedDB, StoreError, UnifiedEntity};
 
-/// Call this before `rows` are stored in `collection`.
+/// The chunks of rows that are being stored. Until they are, the expiry can
+/// find a chunk empty and take it off the list, so this lists it again.
+pub(crate) struct ListedChunks {
+    registry: HypertableRegistry,
+    collection: String,
+    chunks: StoredChunks,
+    watches: u64,
+}
+
+impl Drop for ListedChunks {
+    fn drop(&mut self) {
+        if self.registry.watches() != self.watches {
+            self.registry
+                .add_stored_chunks(&self.collection, &self.chunks);
+        }
+    }
+}
+
+/// Call this before `rows` are stored in `collection`, and keep the result
+/// until they are.
+#[must_use]
 pub(crate) fn list_chunks_of_new_rows<'a>(
     db: &RedDB,
     collection: &str,
     rows: impl IntoIterator<Item = &'a UnifiedEntity>,
-) {
+) -> Option<ListedChunks> {
     let registry = db.hypertables();
-    let Some(spec) = registry.get(collection) else {
-        return;
-    };
+    let spec = registry.get(collection)?;
+    let watches = registry.watches();
     let schema = db
         .store()
         .get_collection(collection)
         .and_then(|manager| manager.column_schema());
-    registry.list_rows(&spec, rows, schema.as_ref().map(|names| names.as_slice()));
+    let schema = schema.as_ref().map(|names| names.as_slice());
+    let chunks = registry.list_rows(&spec, rows, schema);
+    Some(ListedChunks {
+        registry: registry.clone(),
+        collection: collection.to_string(),
+        chunks,
+        watches,
+    })
 }
 
 impl RedDBRuntime {

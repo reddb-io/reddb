@@ -287,10 +287,11 @@ pub(super) fn retention_snapshot(
                 .collection_default_ttl_ms(&collection.name)
                 .filter(|_| chunked.is_some() || is_metrics);
             let retention_ms = lifetime_ms.or(declared_ms);
-            let chunk_ttl_ms = chunked
-                .and_then(|spec| spec.default_ttl_ns)
-                .map(|ttl_ns| ttl_ns / 1_000_000);
+            let chunk_ttl_ns = chunked.and_then(|spec| spec.default_ttl_ns);
+            let chunk_ttl_ms = chunk_ttl_ns.map(|ttl_ns| ttl_ns / 1_000_000);
             let deletes = (lifetime_ms.is_some() && !is_metrics)
+                || (chunk_ttl_ns.is_some()
+                    && super::super::chunk_expiry::is_confirmed(&db, &collection.name)?)
                 || (declared_ms.is_some()
                     && ts_column.is_some()
                     && contract.as_ref().is_some_and(|c| !c.is_ledger()));
@@ -314,7 +315,16 @@ pub(super) fn retention_snapshot(
                 )
             });
             let mut oldest_ts: Option<i64> = None;
-            let mut expired_count: u64 = 0;
+            // Rows only expire with their whole chunk.
+            let mut expired_count = match chunk_ttl_ns {
+                Some(ttl_ns) if retention_ms.is_none() => {
+                    let now_ns = u64::try_from(now_ms)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(1_000_000);
+                    super::super::chunk_expiry::expired_rows(&db, &collection.name, now_ns, ttl_ns)
+                }
+                _ => 0,
+            };
             if let Some(manager) = store.get_collection(&collection.name) {
                 manager.try_scan_for_each(None, usize::MAX, |entity| {
                     let ts = match ts_column.as_deref() {

@@ -606,13 +606,13 @@ impl<'rt> MutationEngine<'rt> {
             )?;
         }
 
-        if hypertable_ts_col_idx.is_some() {
+        let _listed = hypertable_ts_col_idx.is_some().then(|| {
             crate::runtime::chunk_list::list_chunks_of_new_rows(
                 &self.runtime.db(),
                 &collection,
                 &entities,
-            );
-        }
+            )
+        });
 
         let publication = self
             .runtime
@@ -1066,14 +1066,16 @@ impl<'rt> MutationEngine<'rt> {
         // A plain insert only has to cover the window between its row and its
         // index entries. A keyed write replaces a row and its entries.
         let index_store = self.runtime.index_store_ref();
-        let publication = if self.keyed_previous.is_some() {
-            index_store.begin_indexed_mutation(&collection)
-        } else {
+        let _listed = self.keyed_previous.is_none().then(|| {
             crate::runtime::chunk_list::list_chunks_of_new_rows(
                 &self.runtime.db(),
                 &collection,
                 [&entity],
-            );
+            )
+        });
+        let publication = if self.keyed_previous.is_some() {
+            index_store.begin_indexed_mutation(&collection)
+        } else {
             index_store.begin_insert_publication(&collection, writer_xid)
         };
         let cdc_item_kind =
@@ -1538,7 +1540,7 @@ impl<'rt> MutationEngine<'rt> {
                 &[],
             )?;
         }
-        crate::runtime::chunk_list::list_chunks_of_new_rows(
+        let _listed = crate::runtime::chunk_list::list_chunks_of_new_rows(
             &self.runtime.db(),
             &collection,
             &entities,

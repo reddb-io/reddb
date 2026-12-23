@@ -1447,6 +1447,8 @@ struct RuntimeInner {
     /// In-memory only; resets across restart.
     pub(crate) retention_sweeper:
         parking_lot::RwLock<crate::runtime::retention_sweeper::RetentionSweeperState>,
+    /// Where the deletion of expired chunks stands.
+    chunk_expiry: parking_lot::Mutex<crate::runtime::chunk_expiry::ChunkExpiry>,
     /// Per-connection transaction contexts, local tenant overrides, and the
     /// shared MVCC snapshot manager behind the Transaction State interface.
     transaction_state: crate::runtime::transaction_state::TransactionState,
@@ -2123,6 +2125,7 @@ pub(crate) use authz::denied_columns::DENIED_COLUMN;
 mod background_tasks;
 pub mod batch_insert;
 pub mod blockchain_kind;
+mod chunk_expiry;
 pub(crate) mod chunk_list;
 mod collection_contract;
 mod collection_description_enrichment;

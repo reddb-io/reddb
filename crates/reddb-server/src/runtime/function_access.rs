@@ -9,7 +9,7 @@ use super::RedDBRuntime;
 use crate::auth::{Role, UserId};
 use crate::storage::RedDB;
 use crate::{RedDBError, RedDBResult};
-use reddb_rql::ast::{QueryExpr, TableQuery};
+use reddb_rql::ast::{DeleteQuery, QueryExpr, TableQuery};
 use reddb_types::Value;
 
 const CHECKED: &[&str] = &[
@@ -80,7 +80,12 @@ pub(super) fn check_function_access(db: &RedDB, name: &str, args: &[Value]) -> R
             .hypertables()
             .list()
             .iter()
-            .try_for_each(|table| caller.may_change("alter", &table.name)),
+            .try_for_each(|table| caller.may_delete_chunks(&table.name)),
+        // Without a TTL no row expires.
+        ("HYPERTABLE_SET_TTL", Some(table)) if matches!(args.get(1), None | Some(Value::Null)) => {
+            caller.may_change("alter", table)
+        }
+        (name, Some(table)) if name.starts_with("HYPERTABLE_") => caller.may_delete_chunks(table),
         (_, Some(object)) => caller.may_change("alter", object),
         (_, None) => Ok(()),
     }
@@ -146,6 +151,19 @@ impl Caller<'_> {
             names.extend([column.to_string(), column.to_ascii_lowercase()]);
         }
         runtime.check_insert_conflict_select_columns(table, names)
+    }
+
+    fn may_delete_chunks(&self, table: &str) -> RedDBResult<()> {
+        self.may_change("alter", table)?;
+        let delete = QueryExpr::Delete(DeleteQuery {
+            table: table.to_string(),
+            source: None,
+            where_expr: None,
+            filter: None,
+            returning: None,
+            suppress_events: false,
+        });
+        self.runtime.check_query_privilege(&delete).map_err(denied)
     }
 
     fn may_change(&self, action: &str, object: &str) -> RedDBResult<()> {

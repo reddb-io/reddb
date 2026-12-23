@@ -679,6 +679,7 @@ impl RedDBRuntime {
                 retention_sweeper: parking_lot::RwLock::new(
                     crate::runtime::retention_sweeper::RetentionSweeperState::new(),
                 ),
+                chunk_expiry: parking_lot::Mutex::default(),
                 transaction_state: crate::runtime::transaction_state::TransactionState::new(),
                 env_config_overrides,
                 lock_manager: Arc::new({
@@ -1810,6 +1811,9 @@ impl RedDBRuntime {
                             }
                         }
                         if rt.write_gate().is_read_only() {
+                            // Its chunk list follows the rows that the primary
+                            // deletes.
+                            rt.expire_chunks_tick_at(crate::utils::now_unix_millis());
                             continue;
                         }
                         rt.sweep_retention_tick(

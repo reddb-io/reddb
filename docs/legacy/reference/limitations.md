@@ -24,7 +24,7 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Partition pruning in the planner | Library ready, DDL wiring pending | Pruner (`src/storage/query/planner/partition_pruning.rs`) ships RANGE / LIST / HASH rules with AND tightening + OR widening + conservative fallback. Planner call-site lands in the sprint that follows B5 projections. |
 | Append-only tables | Shipped | `CREATE TABLE ... APPEND ONLY` (or `WITH (append_only = true)`) rejects UPDATE / DELETE at parse time. |
 | Hypertables (time-range partitioning) | Time column and chunk interval | Use `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d'`. [Supply fields on insert](../data-models/hypertables.md#sample-fields). |
-| `TTL` on a hypertable | Doesn't delete rows | Expired chunks leave the list of chunks, but their rows stay stored. [Delete old rows with `DELETE`](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable). |
+| `TTL` on a hypertable | Deletes whole chunks | A `TTL` from an older version [needs your confirmation](../data-models/partition-ttl.md#confirm-the-ttl-after-an-upgrade) first. |
 | Continuous aggregates | Scalar functions | [Register and refresh one measure per name](../data-models/continuous-aggregates.md). Use a materialized view for grouped SQL results. |
 | ClickHouse-style projections | Matcher shipped, maintenance pending | `pick_projection` matcher ships; CDC-driven maintenance + `ALTER TABLE ADD PROJECTION` DDL land in follow-on. |
 | Columnar batch execution + SIMD | Library shipped, planner wiring pending | `ColumnBatch` + operators + AVX2 reducers + rayon parallel reducer pool are unit-tested; planner chooser lands next sprint. |
@@ -1584,34 +1584,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
   UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL;
   ```
 
-- **The `TTL` of a hypertable never deletes old rows** (not new: measured in v1.62.23, not
-  fixed in v1.62.24). `TTL`, `HYPERTABLE_SET_TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE` leave
-  all rows stored. `COUNT(*)` and `SUM` still include them, but a `SELECT` with a filter on
-  the time column can leave them out. There is no error. The functions `drop_chunks` and
-  `add_retention_policy`, which earlier versions of this documentation named, don't exist.
-
-  **For a new hypertable, use `RETENTION` instead.** It deletes each row 90 days after its
-  insertion, not by its time column (tested in v1.62.24):
-
-  ```sql
-  CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' RETENTION 90 d;
-  ```
-
-  **In an existing hypertable, delete the rows yourself:**
-
-  ```sql
-  ALTER TABLE access_log SET APPEND_ONLY = false;
-  DELETE FROM access_log WHERE ts < 1714000000000000000;
-  ALTER TABLE access_log SET APPEND_ONLY = true;
-  ```
-
-  `CREATE TIMESERIES … RETENTION` also deletes rows, counted from their insertion.
-  To keep all rows, leave `RETENTION` out. **In v1.62.24 and earlier, never use `RETENTION 0`
-  or a negative value:** every new row disappears at once, without an error.
-  `CREATE METRICS … RETENTION` deletes samples only when you call `POST /retention/apply`.
-  In v1.62.24 and earlier, `ALTER COLLECTION … SET RETENTION` on a time series and
-  `POST /logs/{name}/retention` succeed without an error, but delete nothing.
+- **Some settings for old rows deleted nothing in v1.62.24 and earlier:** the `TTL` of a
+  hypertable, `HYPERTABLE_DROP_CHUNKS_BEFORE`, `ALTER COLLECTION … SET RETENTION` on a time
+  series and `POST /logs/{name}/retention`. After an upgrade,
+  [confirm the `TTL`](../data-models/partition-ttl.md#confirm-the-ttl-after-an-upgrade) and
+  run the others again. In these versions, never use `RETENTION 0` or a negative value:
+  every new row disappears at once, without an error. `CREATE METRICS … RETENTION` still
+  deletes samples only when you call `POST /retention/apply`.
   See [Expiry and Retention](../data-models/partition-ttl.md).
+
 - **`SUM` over a time range of a hypertable can change from a whole number to a `FLOAT`**
   (in versions since v1.62.20; a fix is planned). The sum itself stays right. But once newer
   rows have started the next chunk and a checkpoint has run, a calculation with the sum can

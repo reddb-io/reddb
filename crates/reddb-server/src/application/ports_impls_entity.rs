@@ -1478,7 +1478,7 @@ impl RedDBRuntime {
         }
 
         let db = self.db();
-        crate::runtime::chunk_list::list_chunks_of_new_rows(
+        let _listed = crate::runtime::chunk_list::list_chunks_of_new_rows(
             &db,
             &applied[0].collection,
             applied.iter().map(|item| &item.entity),
@@ -2272,9 +2272,9 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
         })
         .collect();
 
-    if hypertable_ts_col_idx.is_some() {
-        crate::runtime::chunk_list::list_chunks_of_new_rows(&db, &collection, &entities);
-    }
+    let _listed = hypertable_ts_col_idx
+        .is_some()
+        .then(|| crate::runtime::chunk_list::list_chunks_of_new_rows(&db, &collection, &entities));
     let ids = store
         .bulk_insert(&collection, entities)
         .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
@@ -3785,9 +3785,9 @@ impl RedDBRuntime {
         // table locks across B-tree seeks or pin index trees during checkpoints.
         let pk_published_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
 
-        if hypertable_ts_col_idx.is_some() {
-            crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities);
-        }
+        let _listed = hypertable_ts_col_idx.is_some().then(|| {
+            crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, &entities)
+        });
 
         // ── PHASE 2: MICRO-CRITICAL SECTION (~20 µs) ────────────────────────
         let constraint_lock =

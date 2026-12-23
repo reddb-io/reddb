@@ -452,13 +452,7 @@ impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeE
         }
         if matches!(
             name,
-            "HYPERTABLE_DROP_CHUNKS_BEFORE"
-                | "HYPERTABLE_SWEEP_EXPIRED"
-                | "HYPERTABLE_SHOW_CHUNKS"
-                | "HYPERTABLE_SWEEP_ALL_EXPIRED"
-                | "HYPERTABLE_SET_TTL"
-                | "HYPERTABLE_GET_TTL"
-                | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
+            "HYPERTABLE_SHOW_CHUNKS" | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
         ) {
             if let Some(db) = self.db {
                 return dispatch_hypertable_retention(db, name, args);
@@ -490,11 +484,13 @@ pub(super) fn try_dispatch_checked_function(
     args: &[Value],
 ) -> crate::RedDBResult<Option<Value>> {
     check_function_access(db, name, args)?;
+    if name.starts_with("HYPERTABLE_") {
+        return super::chunk_expiry::call(db, name, args);
+    }
     Ok(match name {
         "TS_ADAPTIVE_WINDOW" => dispatch_ts_adaptive_function(db, name, args),
         "MODEL_REGISTER" | "MODEL_DROP" => dispatch_model_function(db, name, args),
-        name if name.starts_with("CA_") => dispatch_ca_function(db, name, args),
-        name => dispatch_hypertable_retention(db, name, args),
+        name => dispatch_ca_function(db, name, args),
     })
 }
 
@@ -954,40 +950,12 @@ pub(super) fn dispatch_hypertable_retention_public(
     dispatch_hypertable_retention(db, name, args)
 }
 
-/// Retention + introspection scalars on top of HypertableRegistry.
+/// The functions that only read the chunk list; `chunk_expiry` has the others.
 ///
 /// * `HYPERTABLE_SHOW_CHUNKS(name)` — array of `"name:start_ns"` for
 ///   every chunk of the hypertable.
-/// * `HYPERTABLE_DROP_CHUNKS_BEFORE(name, cutoff_ns)` — drops every
-///   chunk whose `max_ts_ns <= cutoff`. Returns the drop count.
-/// * `HYPERTABLE_SWEEP_EXPIRED(name [, now_ns])` — drops every chunk
-///   whose effective TTL has fired. Returns the count.
 fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     let registry = db.hypertables();
-
-    // HYPERTABLE_SWEEP_ALL_EXPIRED takes an optional now_ns and
-    // doesn't need a hypertable name — handle before the per-name
-    // dispatch path.
-    if name == "HYPERTABLE_SWEEP_ALL_EXPIRED" {
-        if db.is_replica_role() {
-            return Some(Value::Integer(0));
-        }
-        let now_ns = args
-            .first()
-            .and_then(|v| match v {
-                Value::Integer(n) | Value::BigInt(n) => Some(*n as u64),
-                Value::UnsignedInteger(n) => Some(*n),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0)
-            });
-        let dropped = registry.sweep_all_expired(now_ns).len();
-        return Some(Value::Integer(dropped as i64));
-    }
 
     let ht_name = match args.first()? {
         Value::Text(s) => s.to_string(),
@@ -1001,56 +969,6 @@ fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Opti
                 .map(|c| Value::text(format!("{}:{}", c.id.hypertable, c.id.start_ns)))
                 .collect(),
         )),
-        "HYPERTABLE_DROP_CHUNKS_BEFORE" => {
-            if db.is_replica_role() {
-                return Some(Value::Integer(0));
-            }
-            let cutoff = match args.get(1)? {
-                Value::Integer(n) | Value::BigInt(n) => *n as u64,
-                Value::UnsignedInteger(n) => *n,
-                _ => return Some(Value::Null),
-            };
-            let dropped = registry.drop_chunks_before(&ht_name, cutoff).len();
-            Some(Value::Integer(dropped as i64))
-        }
-        "HYPERTABLE_SWEEP_EXPIRED" => {
-            if db.is_replica_role() {
-                return Some(Value::Integer(0));
-            }
-            let now_ns = args
-                .get(1)
-                .and_then(|v| match v {
-                    Value::Integer(n) | Value::BigInt(n) => Some(*n as u64),
-                    Value::UnsignedInteger(n) => Some(*n),
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0)
-                });
-            let dropped = registry.sweep_expired(&ht_name, now_ns).len();
-            Some(Value::Integer(dropped as i64))
-        }
-        "HYPERTABLE_SET_TTL" => {
-            if db.is_replica_role() {
-                return Some(Value::Boolean(false));
-            }
-            // HYPERTABLE_SET_TTL(name, duration | null)
-            let ttl_ns = match args.get(1)? {
-                Value::Null => None,
-                Value::Text(s) => {
-                    Some(crate::storage::timeseries::retention::parse_duration_ns(s)?)
-                }
-                Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                Value::UnsignedInteger(n) => Some(*n),
-                _ => return Some(Value::Null),
-            };
-            Some(Value::Boolean(
-                registry.set_default_ttl_ns(&ht_name, ttl_ns),
-            ))
-        }
         "HYPERTABLE_GET_TTL" => {
             let spec = registry.get(&ht_name)?;
             Some(match spec.default_ttl_ns {

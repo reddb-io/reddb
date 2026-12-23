@@ -245,7 +245,7 @@ Points that are already stored keep their lifetime.
 To keep all points, leave `RETENTION` out. `RETENTION 0` means the same, but in v1.62.24
 and earlier it made every new point disappear at once.
 
-In a hypertable, `RETENTION` works the same way, but a `TTL` doesn't delete rows. See
+In a hypertable, `RETENTION` works the same way. A `TTL` counts from the time column. See
 [Expiry and Retention](./partition-ttl.md).
 
 ## Scaling out — hypertables + continuous aggregates

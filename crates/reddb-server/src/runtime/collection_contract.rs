@@ -95,7 +95,8 @@ impl CollectionContractGate {
                     return Err(RedDBError::Query(format!(
                         "table '{}' is APPEND ONLY — DELETE is rejected. \
                          Drop the APPEND ONLY clause (ALTER TABLE ... SET APPEND_ONLY = false) \
-                         or use a retention policy / drop_chunks for time-series.",
+                         or let old rows expire: SET RETENTION on a table or time series, \
+                         HYPERTABLE_SET_TTL or HYPERTABLE_DROP_CHUNKS_BEFORE on a hypertable.",
                         table
                     )));
                 }

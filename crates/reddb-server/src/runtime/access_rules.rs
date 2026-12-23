@@ -815,6 +815,7 @@ fn settings_of(
     }
     for prefix in [
         format!("collection.{name}.signed_writes."),
+        format!("hypertable.{name}."),
         format!("metrics.{name}."),
         format!("partition.{name}."),
         format!("queue.{name}."),
@@ -976,6 +977,7 @@ fn apply_definition(
             }
         }
         if let Some((column, chunk_ns, ttl_ns)) = &definition.time_axis {
+            db.hypertables().expiry_settings_changed();
             let known = db.hypertables().get(table);
             if known.is_some_and(|spec| spec.default_ttl_ns != *ttl_ns) {
                 db.hypertables().set_default_ttl_ns(table, *ttl_ns);
@@ -2055,6 +2057,18 @@ mod tests {
             assert_eq!(chunks(&primary).len(), 2, "{name}");
             assert_eq!(chunks(&replica), chunks(&primary), "{name}");
         }
+        // The replica needs these when it takes over.
+        run("SELECT HYPERTABLE_SET_TTL('readings', '900d') AS ok");
+        run("SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('readings', 5) AS n");
+        for key in ["ttl_deletes", "dropped"] {
+            let key = format!("hypertable.readings.{key}");
+            let setting = |runtime: &RedDBRuntime| {
+                let stored = runtime.db().store().try_get_config(&key);
+                stored.expect("setting")
+            };
+            assert_eq!(setting(&replica), setting(&primary), "{key}");
+        }
+        assert!(chunk_expiry::is_confirmed(&replica.db(), "readings").expect("setting"));
         run("INSERT INTO book (id, v) VALUES (1, 'a')");
 
         run("CREATE TABLE notes (id INT, at TIMESTAMP NOT NULL)");

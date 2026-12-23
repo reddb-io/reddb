@@ -139,6 +139,15 @@ impl RedDBRuntime {
             );
         }
         save_timeseries_metadata(store.as_ref(), query)?;
+        // An older version can have dropped a table with this name.
+        chunk_expiry::forget(&self.inner.db.snapshot(), &query.name)?;
+        if query
+            .hypertable
+            .as_ref()
+            .is_some_and(|table| table.default_ttl_ns.is_some())
+        {
+            chunk_expiry::confirm(&self.inner.db.snapshot(), &query.name)?;
+        }
 
         let spec = match &query.hypertable {
             Some(ht) => {
@@ -277,6 +286,7 @@ impl RedDBRuntime {
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_timeseries_records(store.as_ref(), &query.name);
+        chunk_expiry::forget(&self.inner.db.snapshot(), &query.name)?;
         self.invalidate_result_cache();
         self.inner
             .db

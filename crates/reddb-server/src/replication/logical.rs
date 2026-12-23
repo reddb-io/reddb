@@ -1917,7 +1917,7 @@ impl LogicalChangeApplier {
                     }
                 }
 
-                crate::runtime::chunk_list::list_chunks_of_new_rows(
+                let _listed = crate::runtime::chunk_list::list_chunks_of_new_rows(
                     db,
                     &record.collection,
                     [&entity],

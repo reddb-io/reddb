@@ -216,13 +216,7 @@ fn dispatch_scalar_function(
     }
     if matches!(
         func_name.to_ascii_uppercase().as_str(),
-        "HYPERTABLE_DROP_CHUNKS_BEFORE"
-            | "HYPERTABLE_SWEEP_EXPIRED"
-            | "HYPERTABLE_SHOW_CHUNKS"
-            | "HYPERTABLE_SWEEP_ALL_EXPIRED"
-            | "HYPERTABLE_SET_TTL"
-            | "HYPERTABLE_GET_TTL"
-            | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
+        "HYPERTABLE_SHOW_CHUNKS" | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
     ) {
         let resolved: Vec<Value> = (0..args.len())
             .map(|i| resolve_scalar_arg(args, i, source).unwrap_or(Value::Null))
