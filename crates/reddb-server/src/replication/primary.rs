@@ -1061,6 +1061,9 @@ pub struct PrimaryReplication {
     last_pruned_wal_segment: std::sync::atomic::AtomicU64,
     last_spool_pruned_lsn: std::sync::atomic::AtomicU64,
     pg_slots: parking_lot::Mutex<pg_slots::PgSlots>,
+    /// Snapshot position of each replica that lost its place and is being
+    /// rebuilt. Locked after `slots`.
+    rebuild_pins: parking_lot::Mutex<BTreeMap<String, u64>>,
     slot_timeline: reddb_file::TimelineId,
     slot_retention_max_lag_lsn: u64,
     slot_idle_timeout_ms: u64,
@@ -1444,6 +1447,7 @@ impl PrimaryReplication {
             pinned_snapshots: Mutex::new(HashMap::new()),
             primary_replica_wal_lock: Arc::new(Mutex::new(())),
             pg_slots: Default::default(),
+            rebuild_pins: Default::default(),
             slots: Arc::new(RwLock::new(slots)),
             slots_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slots_last_persisted_lsn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1552,6 +1556,16 @@ impl PrimaryReplication {
                 .map_err(io::Error::other)?;
             if stored_catalog.as_deref() != Some(bytes.as_slice()) {
                 super::metadata::write(&store, super::metadata::SLOTS, &bytes)?;
+            }
+            for slot in slots.values().filter(|s| s.invalidation_reason.is_some()) {
+                let key = replica_rebootstrap_proof_key(&slot.replica_id);
+                let stored = super::metadata::read(&store, &key)?.filter(|b| !b.is_empty());
+                // A damaged proof only means that this replica starts again.
+                let proof = stored.and_then(|b| ReplicaRebootstrapProof::decode(&b).ok());
+                if let Some(proof) = proof.filter(|p| p.timeline == primary.slot_timeline.0) {
+                    let pins = primary.rebuild_pins.get_mut();
+                    pins.insert(slot.replica_id.clone(), proof.checkpoint_lsn);
+                }
             }
         }
         for path in [&primary.slot_catalog_path, &primary.slot_path]
@@ -2892,8 +2906,10 @@ impl PrimaryReplication {
         }
         slots
             .values()
-            .filter(|slot| slot.invalidation_reason.is_none())
-            .map(|slot| slot.restart_lsn)
+            .filter_map(|slot| match slot.invalidation_reason {
+                None => Some(slot.restart_lsn),
+                Some(_) => self.rebuild_pins.lock().get(&slot.replica_id).copied(),
+            })
             .chain(self.pg_slots.lock().floor())
             .min()
     }
@@ -3262,6 +3278,11 @@ impl PrimaryReplication {
         }
         let bytes = proof.encode()?;
         super::metadata::write(store, &key, &bytes)?;
+        // From here on the log keeps what follows this snapshot. Otherwise a
+        // replica that is rebuilt during many writes would never catch up.
+        self.rebuild_pins
+            .lock()
+            .insert(replica_id.to_string(), checkpoint_lsn);
         Ok(true)
     }
 
@@ -3348,6 +3369,7 @@ impl PrimaryReplication {
             .map_err(io::Error::other)?;
         super::metadata::write(store, super::metadata::SLOTS, &bytes)?;
         *slots = repaired;
+        self.rebuild_pins.lock().remove(replica_id);
         drop(slots);
         self.set_replica_rebootstrapping(replica_id, false);
         Ok(true)
