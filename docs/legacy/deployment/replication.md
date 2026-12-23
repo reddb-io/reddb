@@ -284,6 +284,18 @@ Replica status includes operational fields beyond role and LSN:
 - `last_error`: latest replication failure reason, when present
 - `last_seen_primary_lsn` and `last_seen_oldest_lsn`: the last frontier advertised by the primary
 
+### A replica reports `stalled_gap`
+
+**A replica that reports `stalled_gap` has stopped.** Check `GET /replication/status` on
+each replica. A replica in this state gets no more changes, and it can miss changes that the
+primary confirmed. The primary keeps them all. **Don't promote this replica.** Do this, in
+this order:
+
+1. Make sure that the primary has free disk space.
+2. Restart the primary.
+3. Build every replica again from an empty folder. See
+   [Before you start a new replica](#before-you-start-a-new-replica).
+
 ### Replication Snapshot
 
 Get a full snapshot for bootstrapping a new replica:
@@ -335,9 +347,9 @@ The replica drives a `LogicalChangeApplier` that tracks LSN
 contiguity. Three failure modes are surfaced as typed errors and as
 `reddb_replica_apply_errors_total{kind=…}`:
 
-- `gap` — incoming LSN is greater than `last_applied + 1`. Replica
-  pauses apply, expects the operator to widen WAL retention or
-  re-bootstrap from a snapshot covering the gap.
+- `gap` — incoming LSN is greater than `last_applied + 1`. The replica
+  stops and reports `stalled_gap`. See
+  [what to do](#a-replica-reports-stalled_gap).
 - `divergence` — same LSN with a different payload than recorded.
   This is page-the-operator immediately: split-brain or corruption.
   Apply stops and the replica refuses promotion.

@@ -389,6 +389,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   [the promotion steps](../operations/runbook.md#3-failover-and-promotion). Without
   the new term, a server gets no new rows. Its status is `connecting`, with
   `incoming term 1 is behind current term 2`, but `/health/ready` still answers `200`.
+- **A replica that reports `stalled_gap` has stopped** (measured in v1.62.23). Check `GET /replication/status` on
+  each replica. A replica in this state gets no more changes, and it can miss changes that the
+  primary confirmed. The primary keeps them all. **Don't promote this replica.** Do this, in
+  this order:
+  1. Make sure that the primary has free disk space.
+  2. Restart the primary.
+  3. Build every replica again from an empty folder. See
+     [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 - **After a crash of the primary, a replica can keep old or deleted rows** (measured in
   v1.62.23, not fixed in v1.62.24). If the primary stops suddenly while it runs a single
   `UPDATE` or `DELETE`, the replica can miss that change for good. Later confirmed
