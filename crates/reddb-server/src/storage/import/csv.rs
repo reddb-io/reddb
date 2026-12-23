@@ -40,6 +40,7 @@
 use crate::storage::Store;
 use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
 use reddb_types::types::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -154,14 +155,22 @@ impl CsvImporter {
             .read_to_string(&mut buf)
             .map_err(|e| CsvError::Io(e.to_string()))?;
 
-        let records = parse_records(&buf, self.config.delimiter, self.config.quote)
-            .map_err(CsvError::Parse)?;
+        let records = CsvRecords::new(
+            &buf,
+            char::from(self.config.delimiter),
+            char::from(self.config.quote),
+        )
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(CsvError::Parse)?;
         let mut iter = records.into_iter();
 
         // Resolve column names.
         let headers: Vec<String> = if self.config.has_header {
             match iter.next() {
-                Some(row) => row,
+                Some(row) => row
+                    .into_iter()
+                    .map(|field| field.text.into_owned())
+                    .collect(),
                 None => {
                     stats.duration_ms = start.elapsed().as_millis() as u64;
                     return Ok(stats);
@@ -206,13 +215,13 @@ impl CsvImporter {
     fn insert_row(
         &self,
         columns: &[String],
-        values: Vec<String>,
+        values: Vec<CsvField<'_>>,
         store: &Store,
     ) -> Result<(), String> {
         let mut named: HashMap<String, Value> = HashMap::with_capacity(values.len());
-        for (i, raw) in values.into_iter().enumerate() {
+        for (i, field) in values.iter().enumerate() {
             let name = columns.get(i).cloned().unwrap_or_else(|| format!("c{i}"));
-            named.insert(name, coerce_field(&raw, self.config.treat_empty_as_null));
+            named.insert(name, guess_value(field, self.config.treat_empty_as_null));
         }
 
         let entity_id = store.next_entity_id();
@@ -236,70 +245,99 @@ impl CsvImporter {
     }
 }
 
-/// Parse an entire CSV buffer into records.
+/// One field of a CSV file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CsvField<'a> {
+    pub(crate) text: Cow<'a, str>,
+    /// An empty field is a missing value only without quotes.
+    pub(crate) quoted: bool,
+}
+
+/// The records of a CSV text, one after the other.
 ///
 /// Handles RFC 4180 quoting: a field wrapped in `"` may contain the
 /// delimiter, newlines, and literal `"` escaped as `""`.
-fn parse_records(input: &str, delimiter: u8, quote: u8) -> Result<Vec<Vec<String>>, String> {
-    let bytes = input.as_bytes();
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut i = 0;
-    let len = bytes.len();
+#[derive(Clone)]
+pub(crate) struct CsvRecords<'a> {
+    rest: &'a str,
+    delimiter: char,
+    quote: char,
+}
 
-    while i < len {
-        let b = bytes[i];
-        if in_quotes {
-            if b == quote {
-                if i + 1 < len && bytes[i + 1] == quote {
-                    // Escaped quote.
-                    field.push(quote as char);
-                    i += 2;
-                } else {
-                    in_quotes = false;
-                    i += 1;
-                }
-            } else {
-                field.push(b as char);
-                i += 1;
-            }
-        } else {
-            if b == quote && field.is_empty() {
-                in_quotes = true;
-                i += 1;
-            } else if b == delimiter {
-                current_row.push(std::mem::take(&mut field));
-                i += 1;
-            } else if b == b'\r' {
-                // Treat \r alone or \r\n as end of record.
-                current_row.push(std::mem::take(&mut field));
-                records.push(std::mem::take(&mut current_row));
-                i += 1;
-                if i < len && bytes[i] == b'\n' {
-                    i += 1;
-                }
-            } else if b == b'\n' {
-                current_row.push(std::mem::take(&mut field));
-                records.push(std::mem::take(&mut current_row));
-                i += 1;
-            } else {
-                field.push(b as char);
-                i += 1;
-            }
+impl<'a> CsvRecords<'a> {
+    pub(crate) fn new(text: &'a str, delimiter: char, quote: char) -> Self {
+        Self {
+            rest: text,
+            delimiter,
+            quote,
         }
     }
 
-    if in_quotes {
-        return Err("unterminated quoted field".to_string());
+    fn field(&mut self) -> Result<CsvField<'a>, String> {
+        let ends = [self.delimiter, '\n', '\r'];
+        let Some(mut rest) = self.rest.strip_prefix(self.quote) else {
+            let end = self.rest.find(ends).unwrap_or(self.rest.len());
+            let (text, rest) = self.rest.split_at(end);
+            self.rest = rest;
+            return Ok(CsvField {
+                text: Cow::Borrowed(text),
+                quoted: false,
+            });
+        };
+        let mut text = Cow::Borrowed("");
+        loop {
+            let Some(end) = rest.find(self.quote) else {
+                return Err("unterminated quoted field".to_string());
+            };
+            text += &rest[..end];
+            rest = &rest[end + self.quote.len_utf8()..];
+            let Some(more) = rest.strip_prefix(self.quote) else {
+                break;
+            };
+            text += &rest[..self.quote.len_utf8()];
+            rest = more;
+        }
+        let end = rest.find(ends).unwrap_or(rest.len());
+        text += &rest[..end];
+        self.rest = &rest[end..];
+        Ok(CsvField { text, quoted: true })
     }
-    // Flush trailing record (no final newline).
-    if !field.is_empty() || !current_row.is_empty() {
-        current_row.push(field);
-        records.push(current_row);
+}
+
+impl<'a> Iterator for CsvRecords<'a> {
+    type Item = Result<Vec<CsvField<'a>>, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let mut record = Vec::new();
+        loop {
+            match self.field() {
+                Ok(field) => record.push(field),
+                Err(error) => {
+                    self.rest = "";
+                    return Some(Err(error));
+                }
+            }
+            let mut rest = self.rest.chars();
+            let end = rest.next();
+            self.rest = rest.as_str();
+            if end == Some(self.delimiter) {
+                continue;
+            }
+            // A line ends with \n, \r\n or \r alone.
+            if end == Some('\r') {
+                self.rest = self.rest.strip_prefix('\n').unwrap_or(self.rest);
+            }
+            return Some(Ok(record));
+        }
     }
-    Ok(records)
+}
+
+/// The value of a field whose column has no declared type.
+pub(crate) fn guess_value(field: &CsvField<'_>, treat_empty_as_null: bool) -> Value {
+    coerce_field(&field.text, treat_empty_as_null && !field.quoted)
 }
 
 /// Coerce a raw CSV field string into the best-matching Value.
@@ -333,6 +371,46 @@ fn coerce_field(raw: &str, treat_empty_as_null: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_records(input: &str, delimiter: u8, quote: u8) -> Result<Vec<Vec<String>>, String> {
+        CsvRecords::new(input, char::from(delimiter), char::from(quote))
+            .map(|record| Ok(record?.into_iter().map(|f| f.text.into_owned()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn text_keeps_its_letters_with_and_without_quotes() {
+        let input = "name,note\né ü 日本,\"ç, \"\"ã\"\" 🦀\"\n";
+        let records = parse_records(input, b',', b'"').unwrap();
+        assert_eq!(records[1], vec!["é ü 日本", "ç, \"ã\" 🦀"]);
+    }
+
+    #[test]
+    fn only_an_empty_field_without_quotes_is_null() {
+        let record = CsvRecords::new("a,,\"\",", ',', '"')
+            .next()
+            .unwrap()
+            .unwrap();
+        let values: Vec<Value> = record.iter().map(|f| guess_value(f, true)).collect();
+        assert_eq!(
+            values,
+            [
+                Value::text("a"),
+                Value::Null,
+                Value::text(String::new()),
+                Value::Null
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_may_end_with_a_carriage_return_alone() {
+        let records = parse_records("a,b\r1,\"x\ny\"\r\r\n2,", b',', b'"').unwrap();
+        assert_eq!(
+            records,
+            [vec!["a", "b"], vec!["1", "x\ny"], vec![""], vec!["2", ""]]
+        );
+    }
 
     #[test]
     fn parse_simple_csv() {
