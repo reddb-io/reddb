@@ -2134,6 +2134,7 @@ pub mod continuous_materialized_view;
 mod control_event_index;
 pub mod control_events;
 pub(crate) mod control_events_retention;
+mod copy_from;
 mod correlated_scalar;
 pub(crate) mod ddl;
 mod delete_publication;
