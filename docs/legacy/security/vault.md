@@ -979,11 +979,11 @@ generated:
 ### Rotation procedure
 
 A database keeps its certificate for life. To get a new one, create a new
-database and move the tables. Settings, users, rights, views, API keys and secrets don't
-move with them. Neither do graph properties and
-connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](../operations/cli-logical-export.md#what-the-export-leaves-out).
+database and move the rows. Table definitions, indexes, tenancy, masks, policies,
+settings, users, API keys and secrets don't move with them. Neither do graph properties and
+connections, or the values of `SECRET` and `PASSWORD` columns. See [what the export leaves out](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md#what-the-export-leaves-out).
 
-Use the same current version of `red` for all steps. Exports from v1.61.0 to v1.62.23 can
+Use v1.62.24 or newer to export the rows. Exports from v1.61.0 to v1.62.23 can
 miss rows.
 
 ```bash
@@ -994,20 +994,25 @@ miss rows.
 REDDB_CERTIFICATE_FILE=old-cert.txt \
   red dump --path ./copy/data.rdb -o all.jsonl
 
-# 3. Leave out the old settings and the old vault
-grep -v -e '^{"blob"' -e '^{"collection":"red\.' all.jsonl > rows.jsonl
+# 3. Keep only your own tables, for example customers and orders. The other
+#    lines are the old settings and the old vault.
+jq -c 'select(.collection == "customers" or .collection == "orders")' \
+  all.jsonl > rows.jsonl
 
 # 4. Create the new database, and save its certificate
 red bootstrap --path ./new/data.rdb --vault --username admin \
   --password-stdin --print-certificate < admin-password.txt > new-cert.txt
 
-# 5. Import the tables and their rows
+# 5. Start a server on it. Create the tables and indexes again, and then
+#    tenancy, masks and row policies. Then stop it.
+
+# 6. Import the rows
 REDDB_CERTIFICATE_FILE=new-cert.txt \
   red restore --path ./new/data.rdb -i rows.jsonl
 
-# 6. Start the new database, and set your changed settings again.
+# 7. Start the new database, and set your changed settings again.
 #    Compare the row counts with the old one, and create the users, their rights,
-#    views, API keys and secrets again. Check with one ordinary user, and only then
+#    API keys and secrets again. Check with one ordinary user, and only then
 #    switch your applications over.
 ```
 

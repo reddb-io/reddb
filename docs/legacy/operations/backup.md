@@ -249,6 +249,6 @@ It brings a database back to its latest state, not to a chosen time.
 
 ## `red dump` is not a backup
 
-It exports rows and the definitions of their tables, without users, rights, views
-and secrets. See
-[CLI logical JSON export](cli-logical-export.md).
+It exports rows only, without table definitions, indexes, users, secrets, `TTL` and
+`RETENTION`. See
+[CLI logical JSON export](https://github.com/reddb-io/reddb/blob/v1.62.24/docs/legacy/operations/cli-logical-export.md).
