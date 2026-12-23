@@ -46,12 +46,12 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]
-fn cluster_scatter_read_scoped(table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(table: &str) -> bool {
     crate::cluster::live_coordinator::is_cluster_scatter_read_scoped(table)
 }
 #[cfg(target_family = "wasm")]
 #[inline]
-fn cluster_scatter_read_scoped(_table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(_table: &str) -> bool {
     false
 }
 
@@ -66,7 +66,7 @@ fn cluster_scatter_read_reset(_table: &str) {}
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]
-fn cluster_scatter_read_accepts(
+pub(super) fn cluster_scatter_read_accepts(
     table: &str,
     entity: &UnifiedEntity,
     fallback_schema: Option<&[String]>,
@@ -79,7 +79,7 @@ fn cluster_scatter_read_accepts(
 }
 #[cfg(target_family = "wasm")]
 #[inline]
-fn cluster_scatter_read_accepts(
+pub(super) fn cluster_scatter_read_accepts(
     _table: &str,
     _entity: &UnifiedEntity,
     _fallback_schema: Option<&[String]>,
@@ -89,12 +89,12 @@ fn cluster_scatter_read_accepts(
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]
-fn cluster_scatter_read_mark_enforced(table: &str) {
+pub(super) fn cluster_scatter_read_mark_enforced(table: &str) {
     crate::cluster::live_coordinator::mark_cluster_scatter_read_enforced(table);
 }
 #[cfg(target_family = "wasm")]
 #[inline]
-fn cluster_scatter_read_mark_enforced(_table: &str) {}
+pub(super) fn cluster_scatter_read_mark_enforced(_table: &str) {}
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]

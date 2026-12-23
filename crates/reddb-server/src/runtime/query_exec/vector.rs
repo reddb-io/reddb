@@ -154,6 +154,15 @@ pub(crate) fn runtime_vector_matches(
         .store()
         .get_collection(&query.collection)
         .ok_or_else(|| RedDBError::NotFound(query.collection.clone()))?;
+    // A search over every server of a cluster asks each one for the vectors that
+    // it owns. Its copies of other vectors are left to their owners.
+    let owned_only = table::cluster_scatter_read_scoped(&query.collection);
+    if owned_only {
+        table::cluster_scatter_read_mark_enforced(&query.collection);
+    }
+    let is_owned = |entity: &UnifiedEntity| {
+        !owned_only || table::cluster_scatter_read_accepts(&query.collection, entity, None)
+    };
 
     // Issue #693 — `vector.turbo` SEARCH goes through the
     // TurboQuantIndex, which dispatches scoring through
@@ -225,11 +234,15 @@ pub(crate) fn runtime_vector_matches(
         // An RLS predicate can reject every normally overfetched candidate.
         // Consider the whole index before authorizing and exact ranking;
         // limiting first would lose lower-scoring records the caller may read.
-        let search_k = if rls_enabled || effective_vector_filter(query).is_some() {
+        let overfetch = k.saturating_mul(RERANK_OVERFETCH);
+        let every_candidate = rls_enabled || effective_vector_filter(query).is_some();
+        let search_k = if every_candidate || owned_only {
             collection_count
         } else {
-            k.saturating_mul(RERANK_OVERFETCH).min(collection_count)
+            overfetch.min(collection_count)
         };
+        // The nearest come first, so the owned ones can be counted off.
+        let mut owned_left = (owned_only && !every_candidate).then_some(overfetch);
         let raw = {
             let index = state.index.read();
             stats.approximate_distance_evaluations = index.len() as u64;
@@ -250,6 +263,9 @@ pub(crate) fn runtime_vector_matches(
             crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
         let needs_metadata = rls_enabled || filter.is_some();
         for hit in raw {
+            if owned_left == Some(0) {
+                break;
+            }
             crate::runtime::function_budget::charge(1)?;
             stats.candidates_examined += 1;
             let (entity, metadata) = if needs_metadata {
@@ -280,10 +296,13 @@ pub(crate) fn runtime_vector_matches(
             // physical version (`xmax != 0`) even in autocommit (where
             // there is no captured snapshot context) — so a deleted or
             // version-superseded vector never reaches the results.
-            if !crate::runtime::impl_core::entity_visible_under_current_snapshot(&entity) {
+            if !crate::runtime::impl_core::entity_visible_under_current_snapshot(&entity)
+                || !is_owned(&entity)
+            {
                 stats.visibility_rejected += 1;
                 continue;
             }
+            owned_left = owned_left.map(|left| left - 1);
             if rls_enabled
                 && !runtime.search_entity_rls_allowed_with_metadata(
                     &query.collection,
@@ -508,6 +527,7 @@ pub(crate) fn runtime_vector_matches(
                                     snapshot.as_ref(),
                                     entity,
                                 )
+                                && is_owned(entity)
                         };
                         let mut rank = |entity: &UnifiedEntity| {
                             let EntityData::Vector(data) = &entity.data else {
@@ -647,7 +667,7 @@ pub(crate) fn runtime_vector_matches(
                 }
             }
         }
-        if !visible {
+        if !visible || !is_owned(entity) {
             stats.visibility_rejected += 1;
             return Ok(());
         }
