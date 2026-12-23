@@ -307,6 +307,10 @@ database has a vault, an encrypted copy of it. [Leave both out](#export-and-impo
 when you import into another database, and set the settings and vault secrets that you
 need again.
 
+A dump has no users, so restore also leaves out the mark that the database
+already has its first administrator. Create one when you start the new server.
+A database that already has one keeps it.
+
 ## Check the import
 
 Restore continues past bad records, checkpoints successful imports, reports
