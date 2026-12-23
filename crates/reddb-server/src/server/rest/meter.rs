@@ -161,7 +161,10 @@ fn shared_increment(origin: &str, token: &str, key: &str, seconds: u64) -> Optio
     let body = serde_json::json!({"by": 1, "expire_ms": seconds * 2000}).to_string();
     let mut response = agent
         .post(&endpoint)
-        .header("Authorization", format!("Bearer {token}"))
+        .header(
+            "Authorization",
+            reddb_wire::auth::bearer_authorization_value(token),
+        )
         .header("Content-Type", "application/json")
         .send(body.as_bytes())
         .ok()?;
