@@ -1331,6 +1331,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   **After a crash, copy the data folder before you start the server again.** The newer rows
   are in that copy. To read them, start a server on it without `RED_LEASE_REQUIRED`.
 
+  **This also happens with `RED_SERVERLESS_WAL_ARCHIVE=true`.** The server then starts with a
+  copy that can be a few seconds older, and the newest confirmed rows may be missing. In our
+  tests with a vault, the data folder still had them after the restart. If you have already
+  restarted, stop the server, copy the data folder, and start a server without
+  `RED_LEASE_REQUIRED` on the copy to read them.
+
   **After another server has taken over, don't start the old server on its old data folder.**
   Changes that it hadn't published can overwrite rows that the new server has already
   confirmed. Keep the old folder as a backup and start the old server with an empty one.
