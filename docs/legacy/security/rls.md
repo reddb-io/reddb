@@ -75,8 +75,7 @@ ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
 ```
 
 This is the same rule as in `WHERE`; see
-[Known Issues](../reference/limitations.md#known-issues). It applies to tables,
-documents and vectors.
+[Known Issues](../reference/limitations.md#known-issues).
 
 ### Role-scoped policies
 
