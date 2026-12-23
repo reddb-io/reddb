@@ -858,8 +858,7 @@ impl RedDBRuntime {
 
     /// Visit the visible rows of a collection, from disk and memory, until
     /// `visit` returns false.
-    fn visit_search_rows(
-        &self,
+    pub(crate) fn visit_search_rows(
         store: &crate::storage::UnifiedStore,
         manager: &crate::storage::unified::manager::SegmentManager,
         snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
@@ -959,7 +958,7 @@ impl RedDBRuntime {
                     let Some(manager) = store.get_collection(&collection) else {
                         continue;
                     };
-                    self.visit_search_rows(&store, &manager, snapshot.as_ref(), |entity| {
+                    Self::visit_search_rows(&store, &manager, snapshot.as_ref(), |entity| {
                         if !self.search_entity_allowed(
                             &collection,
                             &entity,
@@ -1467,7 +1466,7 @@ impl RedDBRuntime {
                     let Some(manager) = store.get_collection(collection_name) else {
                         continue;
                     };
-                    self.visit_search_rows(&store, &manager, snap_ctx.as_ref(), |entity| {
+                    Self::visit_search_rows(&store, &manager, snap_ctx.as_ref(), |entity| {
                         if scored.contains_key(&entity.id.raw()) {
                             return true;
                         }
@@ -7407,6 +7406,32 @@ mod search_scan_tests {
             .collect()
     }
 
+    fn text(
+        runtime: &RedDBRuntime,
+        query: &str,
+        collections: Option<&[&str]>,
+        limit: usize,
+    ) -> Vec<(String, u64)> {
+        runtime
+            .search_text(
+                query.into(),
+                owned(collections),
+                None,
+                None,
+                None,
+                Some(limit),
+                false,
+            )
+            .expect("text search")
+            .matches
+            .into_iter()
+            .map(|found| {
+                let id = found.entity.id;
+                (collection_of(runtime, id), id.raw())
+            })
+            .collect()
+    }
+
     fn collection_of(runtime: &RedDBRuntime, id: EntityId) -> String {
         let store = runtime.db().store();
         let mut collections = store.list_collections().into_iter();
@@ -7538,7 +7563,7 @@ mod search_scan_tests {
 
     #[test]
     fn b188_checkpoint_during_the_scan_does_not_lose_rows() {
-        for search in ["context", "multimodal"] {
+        for search in ["context", "multimodal", "text"] {
             let directory = tempfile::tempdir().expect("temporary database");
             let runtime = open_paged(&directory.path().join("search.rdb"));
             execute(&runtime, "CREATE TABLE people (name TEXT)");
@@ -7550,6 +7575,7 @@ mod search_scan_tests {
             let scope = Some(&["people"][..]);
             let found = match search {
                 "context" => context(&runtime, "needle", scope, 25),
+                "text" => text(&runtime, "needle", scope, 25),
                 _ => multimodal(&runtime, "needle", scope, None, 25),
             };
             assert!(BEFORE_MEMORY_SCAN.take().is_none(), "{search}: memory scan");
@@ -7623,6 +7649,92 @@ mod search_scan_tests {
         execute(&runtime, "ALTER TABLE people ENABLE ROW LEVEL SECURITY");
         check("full", None, &["links", "notes", "settings"]);
         check("full", Some(&["people"]), &[]);
+    }
+
+    /// `SEARCH TEXT` read rows in memory only, so it found nothing after a
+    /// checkpoint or a restart.
+    #[test]
+    fn b326_text_search_finds_rows_on_disk() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let path = directory.path().join("search.rdb");
+        // Text search does not look into documents.
+        const MODELS: [&str; 4] = ["faces", "links", "people", "settings"];
+        let check = |runtime: &RedDBRuntime, stage: &str| {
+            assert_eq!(
+                collections(text(runtime, "needle", None, 25)),
+                MODELS,
+                "{stage}"
+            );
+            for collection in MODELS {
+                assert_eq!(
+                    collections(text(runtime, "needle", Some(&[collection]), 25)),
+                    [collection],
+                    "{stage}"
+                );
+            }
+            assert!(text(runtime, "absentword", None, 25).is_empty(), "{stage}");
+        };
+        let runtime = open_paged(&path);
+        insert_every_model(&runtime);
+        execute(&runtime, "CREATE VECTOR faces DIM 2 METRIC cosine");
+        for content in ["needle", "hay"] {
+            execute(
+                &runtime,
+                &format!(
+                    "INSERT INTO faces VECTOR (embedding, content) VALUES ([1.0, 0.0], '{content}')"
+                ),
+            );
+        }
+        check(&runtime, "in memory");
+        runtime.checkpoint().expect("move rows to disk");
+        for collection in MODELS {
+            assert_eq!(rows_on_disk(&runtime, collection), 2, "{collection}");
+        }
+        check(&runtime, "on disk");
+        drop(runtime);
+        let runtime = open_paged(&path);
+        check(&runtime, "reopened");
+
+        // Changes in memory replace the rows on disk.
+        execute(&runtime, "INSERT INTO people (name) VALUES ('new needle')");
+        execute(
+            &runtime,
+            "UPDATE people SET name = 'pin' WHERE name = 'needle'",
+        );
+        execute(
+            &runtime,
+            "UPDATE people SET name = 'needle' WHERE name = 'hay'",
+        );
+        execute(&runtime, "DELETE FROM links WHERE label = 'needle'");
+        let changed = ["faces", "people", "people", "settings"];
+        for stage in ["disk and memory", "on disk again"] {
+            assert_eq!(
+                collections(text(&runtime, "needle", None, 25)),
+                changed,
+                "{stage}"
+            );
+            assert_eq!(collections(text(&runtime, "pin", None, 25)), ["people"]);
+            runtime.checkpoint().expect("move rows to disk");
+        }
+    }
+
+    #[test]
+    fn b326_text_search_limits_keep_the_best_matches() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime = ranking_fixture(&directory.path().join("search.rdb"));
+        // Settings of the database itself can contain "one" too.
+        let scope: &[&str] = &["links", "people"];
+        let search = |limit| text(&runtime, "one two three", Some(scope), limit);
+        let full = search(200);
+        assert_eq!(full.len(), 120);
+        for on_disk in [0, 60] {
+            assert_eq!(rows_on_disk(&runtime, "people"), on_disk);
+            assert_eq!(search(200), full);
+            for limit in [1, 7, 25, 45] {
+                assert_eq!(search(limit), full[..limit], "limit {limit}, {on_disk}");
+            }
+            runtime.checkpoint().expect("move rows to disk");
+        }
     }
 
     #[test]
