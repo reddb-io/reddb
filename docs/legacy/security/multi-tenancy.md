@@ -328,20 +328,13 @@ When a connection has no `SET TENANT`, no `SET LOCAL TENANT`, and no
 
 | Operation                             | Result                                    |
 |---------------------------------------|-------------------------------------------|
-| `SELECT` on a `TENANT BY` table       | 0 rows (RLS deny-default)                 |
-| `UPDATE` / `DELETE` on a `TENANT BY` table | Affects 0 rows (RLS gate)            |
+| `SELECT` on a `TENANT BY` table       | No rows that belong to a tenant           |
+| `UPDATE` / `DELETE` on a `TENANT BY` table | Changes no rows that belong to a tenant |
 | `INSERT` into a `TENANT BY` table without naming the tenant column | **Error** — loud failure |
 | `INSERT` into a `TENANT BY` table naming the tenant column explicitly | Without login: succeeds with the named value. With login: refused by row-level security |
 | Any operation on a non-tenant table   | Works normally                            |
 
-Why deny-default: `current_tenant()` returns `NULL`, so the auto-policy
-predicate becomes `tenant_id = NULL`. Per SQL three-valued logic that
-evaluates to `UNKNOWN`, never `TRUE`, so no row passes the filter. The
-behaviour matches every other RLS policy gated on a missing identity.
-
-The loud INSERT error is intentional — silently writing rows with
-`NULL` tenant ids would leak into a "global" bucket no other session
-could see. Better to fail and force the caller to pick a tenant.
+The error on `INSERT` is intentional: the caller must name a tenant.
 
 To write the first rows of a tenant on a server with login, use a
 [user of the tenant](#users-of-a-tenant). Without login:
