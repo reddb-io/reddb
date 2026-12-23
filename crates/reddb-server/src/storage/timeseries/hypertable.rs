@@ -758,9 +758,10 @@ impl HypertableRegistry {
     /// `cutoff_ns`. The chunk that also has a later row keeps all its rows.
     pub(crate) fn expired_before(&self, hypertable: &str, cutoff_ns: u64) -> u64 {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        chunks_of(&guard.chunks, hypertable)
+        let kept = chunks_of(&guard.chunks, hypertable)
             .find(|chunk| chunk.id.start_ns <= cutoff_ns && cutoff_ns < chunk.max_ts_ns)
-            .map_or(cutoff_ns.saturating_add(1), |chunk| chunk.id.start_ns)
+            .map(|chunk| chunk.id.start_ns);
+        kept.unwrap_or(cutoff_ns.saturating_add(1))
     }
 
     /// How many chunks have only rows before `before_ns`, and how many rows

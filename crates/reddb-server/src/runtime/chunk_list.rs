@@ -2,6 +2,8 @@
 //! a time range that no listed chunk covers without reading a row, so a chunk
 //! that is missing there hides its rows.
 
+use std::sync::Arc;
+
 use super::RedDBRuntime;
 use crate::storage::timeseries::hypertable::{HypertableRegistry, StoredChunks};
 use crate::storage::{RedDB, StoreError, UnifiedEntity};
@@ -9,7 +11,7 @@ use crate::storage::{RedDB, StoreError, UnifiedEntity};
 /// The chunks of rows that are being stored. Until they are, the expiry can
 /// find a chunk empty and take it off the list, so this lists it again.
 pub(crate) struct ListedChunks {
-    registry: HypertableRegistry,
+    registry: Arc<HypertableRegistry>,
     collection: String,
     chunks: StoredChunks,
     watches: u64,
