@@ -1295,6 +1295,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   backup, never only the `.rdb` file: such a copy can open without an error and
   have fewer rows. Online backup works only for a single file without a vault,
   and restores only to the moment of a backup. Official builds have no S3.
+- **A prepared statement stops working after a change of definitions** (measured in v1.62.23
+  and v1.62.24; a fix is planned). Over the PostgreSQL port and RedWire, a statement that was
+  prepared before a `CREATE TABLE`, `DROP TABLE` or a similar change fails with
+  `prepared_needs_replan`, also if the change was in a different table. Running it again
+  doesn't help: prepare it again, or reconnect. Connection pools that keep prepared
+  statements may have to reconnect too.
 - **`SET TENANT` does not last over a network connection** (measured in
   v1.62.23). Over HTTP, RedWire and the PostgreSQL port the server answers with
   success, but the next statement has no tenant: it finds no rows, and an
