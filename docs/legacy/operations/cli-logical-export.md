@@ -14,7 +14,8 @@ database, use a [stopped copy of the whole data folder](backup.md).
 
 ```sh
 red dump --path source.rdb -o all.jsonl
-grep -v -e '^{"blob"' -e '^{"collection":"red\.' all.jsonl > rows.jsonl
+grep -v -e '^{"blob"' -e '^{"collection":"red\.' -e '^{"collection":"red_config"' \
+  -e '^{"collection":"red_index_registry"' -e '^{"collection":"red_stats"' all.jsonl > rows.jsonl
 red restore --path scratch.rdb -i rows.jsonl
 ```
 
@@ -306,17 +307,14 @@ line errors, and exits nonzero if any record failed. In `--json` mode a partial
 restore emits the CLI error envelope on stderr. The import can leave partial results.
 Use a fresh destination and check the exit status before using it.
 
-**A database from an old version, such as v1.26.7:** export it with v1.62.24 or
-later. The import can then show about a hundred lines like this and exit with 1:
+**A database from an old version, such as v1.26.7:** export it with v1.62.24 or later, not
+with the old version. In an export made with v1.26.7, the values of rows from an `INSERT`
+with several rows are missing. First [copy the whole data folder](backup.md): the old
+version can't open the folder after a command of the new version has used it.
 
-```text
-line 106: query error: permission denied: query error: collection name `red_config` is reserved (retired); ...
-```
-
-They are the old database's settings, under a name that is no longer used. Your
-rows are imported when no other error is listed. The old settings aren't, so set
-the ones you changed again. To avoid the messages, export only your own
-collections with `--collection NAME`.
+The old settings aren't imported, so set the ones you changed again. If the import shows
+errors about the name `red_config`, use the complete `grep` line from
+[the first section](#export-and-import-rows).
 
 Regression command (build `red` first):
 
