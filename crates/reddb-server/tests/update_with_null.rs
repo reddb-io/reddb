@@ -97,7 +97,8 @@ fn an_update_stores_what_a_select_shows() {
             let shown = run(&runtime, &format!("SELECT id, {expr} AS v FROM t"));
             let case = format!("{kind}, {expr}");
             assert_eq!(shown.len(), 3, "{case}");
-            assert!(!shown[0].1.is_null(), "{case}: {shown:?}");
+            let null = expr.contains("NULL");
+            assert_eq!(shown[0].1.is_null(), null, "{case}: {shown:?}");
             let returned = run(
                 &runtime,
                 &format!("UPDATE t SET v = {expr} RETURNING id, v"),
