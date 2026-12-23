@@ -43,14 +43,19 @@ REDDB_GRPC_MAX_MESSAGE_BYTES=1073741824
 If the primary is already running, restart it once with this setting. Then start the
 replica.
 
-A new replica gets the whole database file from the primary in one message. By default,
-a message can have 32 MiB, and this message is about twice as large as the file. In
-v1.62.23, a new replica started with up to 8 MB of rows on the primary. With 10 MB or
+A new replica gets the whole database from the primary in one message. By default, a
+message can have 32 MiB. This message is about twice as large as the data. Don't go by
+the size of `data.rdb`: the newest rows can still be in the files next to it.
+
+In v1.62.23, a new replica started with up to 8 MB of rows on the primary. With 10 MB or
 more, it stopped with this error:
 
 ```text
 encoded message length too large: found … bytes, the limit is: 33554432 bytes
 ```
+
+**Both servers need the setting.** If only the primary has it, the replica stops with
+`decoded message length too large`.
 
 With the setting, all rows arrived in our tests with 20 MB and 80 MB of rows. We haven't
 tested larger databases. The setting also raises the limit for
