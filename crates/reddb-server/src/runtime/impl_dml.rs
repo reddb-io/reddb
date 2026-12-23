@@ -2976,6 +2976,7 @@ impl RedDBRuntime {
             self.check_query_privilege(&self.rewrite_view_refs((**subquery).clone()))
                 .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
         }
+        self.refuse_wrong_subqueries(predicate)?;
         let target = written_table(&query.table, None);
         let mut outer = OuterScope::of([&target]);
         outer.names.push("excluded".to_string());
@@ -2996,8 +2997,10 @@ impl RedDBRuntime {
         let Some(filter) = effective_update_filter(query) else {
             return Ok(None);
         };
+        let predicate = reddb_rql::sql_lowering::filter_to_expr(&filter);
+        self.refuse_wrong_subqueries(&predicate)?;
         let predicate = self.resolve_where_subqueries(
-            reddb_rql::sql_lowering::filter_to_expr(&filter),
+            predicate,
             &OuterScope::of([&written_table(&query.table, None)]),
             &self.ai_scope(),
         )?;

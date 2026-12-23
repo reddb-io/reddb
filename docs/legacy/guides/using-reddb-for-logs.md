@@ -444,11 +444,17 @@ of the newest samples in each chunk. A chunk stays while it contains
 samples inside the retention period.
 
 **Q: I need `DELETE FROM log WHERE user_id = ...` for GDPR.**
-Append-only blocks ad-hoc DELETEs. The GDPR-compatible pattern is:
-keep a separate "redactions" table keyed by `user_id`, and
-left-anti-join at query time. When the retention window expires,
-the data disappears with the chunk. If you need active erase,
-declare the table without `APPEND ONLY` and accept the UPDATE cost.
+An append-only table refuses `DELETE`. There are two ways to take the rows out
+of query results:
+
+- Keep a separate "redactions" table keyed by `user_id`, and leave those users
+  out with an anti-join in every query. When the retention window ends, the
+  chunk is dropped, and its rows no longer appear in any query.
+- Declare the table without `APPEND ONLY`, and use `DELETE`.
+
+**Neither way is proof that the values are gone.** We haven't confirmed that they
+leave the database files, the write-ahead log or backups, so treat those as still
+containing them. We can't promise that either way meets the GDPR.
 
 ---
 

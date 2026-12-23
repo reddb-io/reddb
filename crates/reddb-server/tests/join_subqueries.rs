@@ -567,7 +567,13 @@ fn exists_in_a_nested_select_is_an_error() {
     let before = sorted(rows(&runtime, all));
     for sql in refused {
         let error = answer(&runtime, &sql, &[]).expect_err(&sql);
-        assert!(error.contains("EXISTS in the WHERE"), "{sql}: {error}");
+        // An UPDATE refuses the view before it looks inside.
+        let reason = if sql.starts_with("UPDATE") && sql.contains("v_exists") {
+            "the view 'v_exists'"
+        } else {
+            "EXISTS in the WHERE"
+        };
+        assert!(error.contains(reason), "{sql}: {error}");
         assert_eq!(sorted(rows(&runtime, all)), before, "{sql}");
         assert!(
             rows(&runtime, "SELECT pid FROM nothing").is_empty(),
