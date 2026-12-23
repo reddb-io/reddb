@@ -135,6 +135,8 @@ pub(crate) struct StorageSnapshot {
     /// Total and caller-available bytes on the local volume, sampled together.
     /// Other databases may share this volume.
     pub(crate) volume_bytes: Option<(u64, u64)>,
+    /// Bytes on disk per kind of file. Empty without a local database file.
+    pub(crate) disk_used_bytes: Vec<(&'static str, u64)>,
     /// Remote backend identifier (`s3`, `fs`, `http`, ...) when one
     /// is configured. `None` for purely local storage.
     pub(crate) remote_backend: Option<String>,
@@ -454,6 +456,20 @@ fn storage_json(storage: &StorageSnapshot) -> JsonValue {
             None => unavailable_json("local_volume_not_measured"),
         },
     );
+    let disk_used = &storage.disk_used_bytes;
+    object.insert(
+        "disk_used_bytes".to_string(),
+        if disk_used.is_empty() {
+            unavailable_json("db_size_not_file_backed")
+        } else {
+            JsonValue::Object(
+                disk_used
+                    .iter()
+                    .map(|&(kind, bytes)| (kind.to_string(), JsonValue::Number(bytes as f64)))
+                    .collect(),
+            )
+        },
+    );
     object.insert(
         "remote_backend".to_string(),
         match &storage.remote_backend {
@@ -720,6 +736,7 @@ mod tests {
             storage: StorageSnapshot {
                 db_size_bytes: Some(4096),
                 volume_bytes: Some((50_000_000_000, 0)),
+                disk_used_bytes: vec![("data", 4096), ("wal", 512)],
                 remote_backend: None,
                 encryption_state: "off".to_string(),
                 encryption_error: None,
@@ -828,6 +845,9 @@ mod tests {
         assert_eq!(n(st.get("db_size_bytes").unwrap()), 4096.0);
         assert_eq!(n(st.get("volume_total_bytes").unwrap()), 50_000_000_000.0);
         assert_eq!(n(st.get("volume_available_bytes").unwrap()), 0.0);
+        let used = obj(st.get("disk_used_bytes").unwrap());
+        assert_eq!(n(used.get("data").unwrap()), 4096.0);
+        assert_eq!(n(used.get("wal").unwrap()), 512.0);
         assert!(matches!(st.get("remote_backend").unwrap(), JsonValue::Null));
         assert_eq!(
             s(obj(st.get("encryption_at_rest").unwrap())

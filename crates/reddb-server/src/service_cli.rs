@@ -2016,7 +2016,14 @@ fn build_runtime_with_bootstrap(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
-        crate::runtime::disk_space_monitor::DiskSpaceMonitor::new(watch_dir, 90).spawn();
+        use crate::runtime::disk_space_monitor::{
+            DiskSpaceMonitor, CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT,
+        };
+        let config = runtime.clone();
+        DiskSpaceMonitor::new(watch_dir, move || {
+            config.config_u64(CRITICAL_PCT_KEY, DEFAULT_CRITICAL_PCT)
+        })
+        .spawn();
     }
 
     // #214 — inotify config hot-reload watcher. Watches the config file
@@ -2901,7 +2908,7 @@ fn persist_bootstrap_state(
 /// config whenever the CLI-derived default diverged from
 /// `TelemetryConfig::default()` (e.g. path-derived `log_dir`,
 /// non-TTY `format`) and that silently overrode `--no-log-file`.
-fn merge_telemetry_with_config(
+pub(crate) fn merge_telemetry_with_config(
     mut cli: crate::telemetry::TelemetryConfig,
     runtime: &RedDBRuntime,
 ) -> crate::telemetry::TelemetryConfig {
