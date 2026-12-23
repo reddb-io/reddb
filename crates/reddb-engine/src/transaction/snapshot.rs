@@ -272,14 +272,23 @@ impl WriterScope {
 
 struct OpenTransaction {
     since: std::time::Instant,
-    changed: HashSet<Arc<str>>,
+    changed: HashMap<Arc<str>, FirstChange>,
+}
+
+/// The place of a transaction's first change of a collection among all the
+/// writers of that collection.
+struct FirstChange {
+    /// Its number in [`ManagerState::last_scoped`].
+    began: Xid,
+    /// The number that stood there before.
+    previous: Xid,
 }
 
 impl ManagerState {
     /// Whether the writer `xid` can have changed `collection`.
     fn may_change(&self, xid: Xid, collection: &str) -> bool {
         match self.transactions.get(&xid) {
-            Some(transaction) => transaction.changed.contains(collection),
+            Some(transaction) => transaction.changed.contains_key(collection),
             None => self
                 .scopes
                 .get(&xid)
@@ -313,7 +322,8 @@ impl ManagerState {
     /// A snapshot can hide a transaction after its end.
     fn finish_transaction(&mut self, xid: Xid) {
         if let Some(transaction) = self.transactions.remove(&xid) {
-            self.remember_scope(xid, WriterScope::Many(transaction.changed));
+            let changed = transaction.changed.into_keys().collect();
+            self.remember_scope(xid, WriterScope::Many(changed));
         }
     }
 }
@@ -452,7 +462,7 @@ impl SnapshotManager {
             xid,
             OpenTransaction {
                 since: std::time::Instant::now(),
-                changed: HashSet::new(),
+                changed: HashMap::new(),
             },
         );
         state.active.insert(xid);
@@ -474,7 +484,7 @@ impl SnapshotManager {
             state
                 .transactions
                 .get(&xid)
-                .is_none_or(|transaction| transaction.changed.contains(collection))
+                .is_none_or(|transaction| transaction.changed.contains_key(collection))
         };
         if known(&self.state.read()) {
             return;
@@ -484,15 +494,19 @@ impl SnapshotManager {
             return;
         }
         let name = state.scoped_name(collection);
-        if let Some(transaction) = state.transactions.get_mut(&xid) {
-            transaction.changed.insert(Arc::clone(&name));
-        }
         // For a reader, a transaction that makes its first change here is a
         // writer that begins now: snapshots taken before are older than this
         // number, and later ones are not. No row carries it.
         let began = self.next_xid.fetch_add(1, Ordering::Relaxed);
         self.last_real_xid.fetch_max(began, Ordering::Release);
-        state.last_scoped.insert(name, began);
+        let previous = state.last_scoped.insert(Arc::clone(&name), began);
+        if let Some(transaction) = state.transactions.get_mut(&xid) {
+            let first = FirstChange {
+                began,
+                previous: previous.unwrap_or(0),
+            };
+            transaction.changed.insert(name, first);
+        }
         self.visibility_revision.fetch_add(1, Ordering::Release);
     }
 
@@ -767,6 +781,67 @@ impl SnapshotManager {
                 .last_scoped
                 .get(collection)
                 .is_some_and(|xid| *xid > snapshot.xid)
+    }
+
+    /// [`snapshot_hides_real_writers_of`](Self::snapshot_hides_real_writers_of)
+    /// and [`real_writer_of_began_after`](Self::real_writer_of_began_after)
+    /// for a statement inside of a transaction, whose numbers are `own`:
+    /// whether anybody else can have changed index entries of `collection`
+    /// that `snapshot` still needs. The changes of the transaction itself are
+    /// in the indexes and are what its statements must see.
+    ///
+    /// A transaction can stay open for long, so everything unknown counts as a
+    /// change: a writer that named no collection, one that is no longer in the
+    /// bounded history, and a savepoint that was rolled back.
+    pub fn others_changed(
+        &self,
+        snapshot: &Snapshot,
+        own: &HashSet<Xid>,
+        collection: &str,
+    ) -> bool {
+        if self.replays_changes.load(Ordering::Acquire) {
+            return true;
+        }
+        let state = self.state.read();
+        if self.last_unscoped_xid.load(Ordering::Acquire) > snapshot.xid
+            || own.iter().any(|xid| !state.transactions.contains_key(xid))
+        {
+            return true;
+        }
+        {
+            let pool = self.autocommit_pool.lock();
+            if snapshot.in_progress.iter().any(|xid| {
+                !own.contains(xid) && !pool.reserved(*xid) && state.may_change(*xid, collection)
+            }) {
+                return true;
+            }
+        }
+        // The newest writers of the collection may be the transaction itself.
+        let mut newest = state.last_scoped.get(collection).copied().unwrap_or(0);
+        while newest > snapshot.xid {
+            let first_change = own.iter().find_map(|xid| {
+                state
+                    .transactions
+                    .get(xid)?
+                    .changed
+                    .get(collection)
+                    .filter(|first| first.began == newest)
+            });
+            match first_change {
+                Some(first) => newest = first.previous,
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// An index of `collection` is built now. For the snapshots taken before,
+    /// that is like a change of the collection: the index can lack the entry
+    /// of a row version that only they still see. Call it before the first
+    /// entry can be read; see [`will_change`](Self::will_change).
+    pub fn index_built(&self, collection: &str) {
+        let xid = self.begin_in(collection);
+        self.commit(xid);
     }
 
     /// [`allocate_committed_xid`](Self::allocate_committed_xid) for a
@@ -1663,6 +1738,58 @@ mod tests {
         assert!(m.snapshot_hides_real_writers_of(&during, "orders"));
         assert!(!m.snapshot_hides_real_writers_of(&during, "customers"));
         assert!(!m.snapshot_hides_real_writers(&m.fresh_read_snapshot()));
+    }
+
+    #[test]
+    fn a_transaction_tells_its_own_changes_from_those_of_others() {
+        let m = SnapshotManager::new();
+        m.commit(m.begin_in("orders"));
+        let earlier = m.begin_transaction();
+        m.will_change(earlier, "items");
+
+        let me = m.begin_transaction();
+        let snapshot = m.snapshot(me);
+        let mut own = HashSet::from([me]);
+        let others = |own: &HashSet<Xid>, name| m.others_changed(&snapshot, own, name);
+        assert!(!others(&own, "orders"));
+        assert!(others(&own, "items"), "changed before and still open");
+        m.commit(earlier);
+        assert!(others(&own, "items"), "hidden after its end, too");
+
+        // Its own first changes, also those of its savepoints.
+        m.will_change(me, "orders");
+        let savepoint = m.begin_transaction();
+        own.insert(savepoint);
+        m.will_change(savepoint, "orders");
+        assert!(!others(&own, "orders"));
+        // A newer view has the transaction itself among the open ones.
+        let now = |own: &HashSet<Xid>, name| m.others_changed(&m.fresh_read_snapshot(), own, name);
+        assert!(!now(&own, "orders"));
+        assert!(!now(&own, "items"));
+
+        // Somebody else, before and after an own change.
+        m.commit(m.begin_in("customers"));
+        m.will_change(me, "customers");
+        assert!(others(&own, "customers"));
+        m.will_change(me, "stock");
+        assert!(!others(&own, "stock"));
+        m.index_built("stock");
+        assert!(others(&own, "stock"));
+
+        // What a savepoint changed before it was undone counts as foreign.
+        m.rollback(savepoint);
+        own.remove(&savepoint);
+        assert!(others(&own, "orders"));
+        assert!(!now(&own, "orders"));
+
+        // Autocommit inserts only add entries. A writer without a name counts
+        // for every collection, and so does an unknown number.
+        assert!(!others(&own, "quiet"));
+        m.allocate_committed_xid();
+        assert!(!others(&own, "quiet"));
+        assert!(others(&HashSet::from([me, 9_999]), "quiet"));
+        m.commit(m.begin());
+        assert!(others(&own, "quiet"));
     }
 
     #[test]

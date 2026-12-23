@@ -93,9 +93,7 @@ pub(super) fn try_inputs(
     };
     if snapshot.branch.is_some()
         || snapshot.serializable_reader.is_some()
-        || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-            &snapshot, collection,
-        )
+        || snapshot.index_is_behind(collection)
     {
         return Ok(None);
     }
@@ -103,9 +101,7 @@ pub(super) fn try_inputs(
     let current = || {
         !indexes.indexed_mutation_active_for(collection)
             && generation == indexes.indexed_mutation_generation_for(collection)
-            && !snapshot
-                .manager
-                .real_writer_of_began_after(&snapshot.snapshot, collection)
+            && !snapshot.writer_began_after(collection)
     };
     if !current() || !indexes.await_insert_publications(collection, Some(&snapshot.snapshot)) {
         return Ok(None);
