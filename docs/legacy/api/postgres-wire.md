@@ -60,7 +60,9 @@ psql 'postgres://alice@localhost:5432/reddb?sslmode=verify-full&sslrootcert=root
 
 Supply the password through libpq's prompt or password file. An incorrect
 password returns SQLSTATE `28P01`. Each authenticated session has the RedDB
-user, role and tenant of that principal.
+user, role and tenant of that principal. A user that belongs to a tenant has to
+send `tenant` as a startup parameter next to `user`. `psql` and other clients
+built on `libpq` can't do that.
 
 - **With no auth store configured**, the listener falls back to *trust* auth
   **for loopback binds only** (`127.0.0.1` / `::1` / `localhost`): any local
@@ -251,7 +253,9 @@ Every PG-wire connection gets its own thread context, so session-local
 state isolated per connection:
 
 - `BEGIN` / `COMMIT` / `ROLLBACK` are per-connection
-- `SET TENANT 'acme'` binds only this session
+- `SET TENANT 'acme'` has no effect on later statements yet, although the server
+  accepts it. Log in as a
+  [user of the tenant](../security/multi-tenancy.md#users-of-a-tenant) instead
 - `SAVEPOINT` stacks are per-connection
 
 ## Event workflow primitives
