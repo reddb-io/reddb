@@ -457,7 +457,7 @@ red tick [--bind 127.0.0.1:5000] [--operations maintenance,retention,checkpoint]
 | Flag | Short | Default | Description |
 |:-----|:------|:--------|:------------|
 | `--bind` | `-b` | `127.0.0.1:5000` | HTTP server address |
-| `--operations` | | `maintenance,retention,checkpoint` | Comma-separated operations |
+| `--operations` | | `maintenance,retention,checkpoint` | Comma-separated operations. Use `checkpoint` while no updates are running |
 | `--dry-run` | | `false` | Validate operation plan without applying |
 
 ## red replica
@@ -599,5 +599,5 @@ red server --path ./data/reddb.rdb --grpc-bind 127.0.0.1:55055 --http-bind 127.0
 curl -X POST http://127.0.0.1:5000/collections/users/rows -H 'content-type: application/json' -d '{"fields":{"name":"Alice","age":30}}'
 red connect --query "SELECT * FROM users" 127.0.0.1:55055
 red health --http --bind 127.0.0.1:5000
-red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint
+red tick --bind 127.0.0.1:5000 --operations maintenance,retention
 ```

@@ -491,7 +491,7 @@ administrator. Don't use it as a health check that restarts the container. See
 | `SIGKILL`  | Process dies immediately. WAL replay on next start recovers any in-flight commits. |
 
 Don't send `SIGUSR1`: the server doesn't handle it, and the operating system then stops
-the process. For a checkpoint, call `POST /checkpoint`.
+the process. For a checkpoint, call `POST /checkpoint` while no updates are running.
 
 The default termination grace period in the example compose file is
 30 seconds. For workloads with large WAL queues, bump it via
