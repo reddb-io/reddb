@@ -474,7 +474,6 @@ mod tests {
             }
             runtime.inner.mvcc_maintenance.lock().next_checkpoint = None;
             store.expire_heavy_sorted_cooldown_for_test();
-            runtime.checkpoint_for_waiting_reclaim();
             checkpoints += 1;
             let mut state = runtime.inner.mvcc_maintenance.lock();
             if state.next_checkpoint.is_some() {
