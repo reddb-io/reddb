@@ -43,7 +43,6 @@ kill_timeout = "60s"
   RED_S3_PATH_STYLE = "true"
 
   RED_AUTO_RESTORE = "true"
-  RED_BACKUP_ON_SHUTDOWN = "true"
   # This setup makes no online backups. See docs/legacy/operations/backup.md
 
   RED_MAX_DB_SIZE_BYTES = "10737418240"

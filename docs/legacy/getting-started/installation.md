@@ -115,8 +115,8 @@ For 32-bit ARM, build from source and set `REDDB_BIN` to that binary.
 
 ### macOS
 
-`red-macos-aarch64` targets Apple Silicon and depends only on system libraries
-present on supported macOS versions. Intel Macs require a source build.
+Current releases have no file for macOS. [Build `red` yourself](#building-red-yourself),
+also on Apple Silicon. To use it with the npm packages, set `REDDB_BIN` to that binary.
 
 ### Windows
 
@@ -185,7 +185,7 @@ If `connect()` says the binary was not found, the platform package was not insta
 
 - **Optional dependencies were skipped** (`npm install --omit=optional`, `pnpm install --no-optional`, or a
   config that sets `optional=false`). Reinstall with optional dependencies enabled.
-- **Your platform has no prebuilt package.** Supported: Linux x64/arm64 (glibc and musl), macOS arm64, and Windows x64.
+- **Your platform has no prebuilt package.** Supported: Linux x64/arm64 (glibc and musl) and Windows x64.
 - **An old package manager** that ignores the `libc` field installs both Linux variants; that is harmless, the
   resolver tries the matching one first.
 

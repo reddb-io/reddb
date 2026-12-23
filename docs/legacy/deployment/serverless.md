@@ -197,18 +197,22 @@ that maps the same gates onto exit codes.
 
 ## Reference deployment manifests
 
-End-to-end examples live in `examples/`. All set
-`RED_LEASE_REQUIRED=true`:
+The examples live in `examples/`. Those with `RED_BACKEND=s3` set
+`RED_LEASE_REQUIRED=true` and need your own image with the Cargo feature
+`backend-s3`: the official images don't include S3 and don't start with these
+settings.
+
+App Runner and Cloud Run have no volume, so only the copy in the bucket survives a
+restart. Read the warning at the top of these two files first.
 
 | Platform | Manifest |
 |----------|----------|
 | AWS ECS Fargate | `examples/aws-ecs/task-definition.json` |
 | AWS App Runner | `examples/aws-app-runner/apprunner.yaml` |
-| AWS Lambda + EFS (read replica) | `examples/aws-lambda/template.yaml` |
-| Azure Container Apps | `examples/azure-container-apps/manifest.yaml` |
-| Cloudflare Containers (Workers + D1) | `examples/cloudflare/wrangler.toml` |
+| AWS Lambda + EFS (read replica) | `examples/aws-lambda-efs/README.md` |
+| Azure Container Apps | `examples/azure-container-apps/containerapp.yaml` |
 | Fly Machines | `examples/fly/fly.toml` |
-| Google Cloud Run | `examples/gcp-cloud-run/service.yaml` |
+| Google Cloud Run | `examples/google-cloud-run/service.yaml` |
 | HashiCorp Nomad | `examples/nomad/reddb.nomad.hcl` |
 | Kubernetes (StatefulSet + PVC) | `examples/kubernetes/reddb.yaml` |
 

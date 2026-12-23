@@ -1313,6 +1313,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **After a crash, copy the data folder before you start the server again.** The newer rows
   are in that copy. To read them, start a server on it without `RED_LEASE_REQUIRED`.
+
+  **After another server has taken over, don't start the old server on its old data folder.**
+  Changes that it hadn't published can overwrite rows that the new server has already
+  confirmed. Keep the old folder as a backup and start the old server with an empty one.
 - **You have no regular backups if you relied on `RED_BACKUP_INTERVAL_SECS`** (not new:
   measured in v1.62.23 and v1.62.24). This variable has no effect, although several of our
   examples used it. Check the date of your newest `.snapshot` file. Where an online backup
@@ -1436,6 +1440,25 @@ when `id` has a `BTREE` or `UNIQUE` index.
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart). Don't
   change an existing queue to `VOLATILE` while workers still hold messages, see the entry
   above.
+- **After a restart, some `red.*` views are empty or incomplete, although the data is
+  complete** (not new: measured in v1.62.23 and v1.62.24; a fix is planned). This happens
+  with the default and the `embedded` storage preset, not with `serverless`.
+
+  **To look for stuck messages, use `QUEUE PENDING <queue> GROUP <group>`,** not
+  `red.queue_pending`. After a restart, that view can be empty while messages are pending,
+  and `red.queues` then shows `total_pending` 0.
+
+  These also show wrong numbers after a restart:
+
+  - `red.graphs`: 0 nodes and no labels
+  - `red.documents`: 0 documents
+  - `red.columns`: the fields of documents are missing
+  - `red.timeseries`: `downsample_policies` is `NULL`
+  - `red.stats` and `SHOW STATS`: rows are missing
+  - `GET /catalog`: 0 entities
+
+  After new writes, the numbers can look right again but count only what was added since the
+  restart. To count rows, use `SELECT COUNT(*)` on the collection.
 - **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
   in v1.62.24). The change is stored, and there is no error:
   - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;

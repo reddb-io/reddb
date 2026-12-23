@@ -1,3 +1,7 @@
+# WARNING: ALL DATA IS LOST WHEN KUBERNETES REPLACES THE POD.
+# /data is an emptyDir, and RedDB makes no copy elsewhere in this setup. Use this
+# example only to try RedDB out. To keep data, use ../reddb.yaml, which has a volume.
+#
 # RedDB Serverless — Deployment + Bounded Memory + Fast Shutdown + Client Service + NetworkPolicy
 ---
 apiVersion: v1
@@ -30,8 +34,6 @@ data:
   # Explicit bounded-disk-residency budget (parseable MiB/GiB format)
   REDDB_MEMORY_BUDGET: "256MiB"
   # Fast shutdown / drain for scale-to-zero and rapid rescheduling
-  RED_AUTO_RESTORE: "true"
-  RED_BACKUP_ON_SHUTDOWN: "true"
   RED_DRAIN_TIMEOUT_SECS: "10"
   RED_SHUTDOWN_TIMEOUT_SECS: "15"
   RED_LEASE_REQUIRED: "false"
