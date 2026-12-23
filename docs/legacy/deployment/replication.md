@@ -32,6 +32,30 @@ red server \
   --http-bind 0.0.0.0:5000
 ```
 
+### Before you start a new replica
+
+**Set this on the primary and on the new replica:**
+
+```bash
+REDDB_GRPC_MAX_MESSAGE_BYTES=1073741824
+```
+
+If the primary is already running, restart it once with this setting. Then start the
+replica.
+
+A new replica gets the whole database file from the primary in one message. By default,
+a message can have 32 MiB, and this message is about twice as large as the file. In
+v1.62.23, a new replica started with up to 8 MB of rows on the primary. With 10 MB or
+more, it stopped with this error:
+
+```text
+encoded message length too large: found … bytes, the limit is: 33554432 bytes
+```
+
+With the setting, all rows arrived in our tests with 20 MB and 80 MB of rows. We haven't
+tested larger databases. The setting also raises the limit for
+[a single row or document](#binary-wal-data-plane).
+
 ### Replica
 
 ```bash

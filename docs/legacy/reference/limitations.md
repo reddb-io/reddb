@@ -39,6 +39,22 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Bulk insert > 100K entities | Use bulk endpoints, not individual inserts |
 | WAL accumulation | Force periodic checkpoints in long-running servers |
 
+## Size of a statement
+
+One SQL statement can have at most 8,192 words, values and punctuation marks. A longer
+one fails with `parser token limit exceeded` and changes nothing. In v1.62.23,
+`IN (...)` with 4,000 values worked, and with 4,200 it didn't. You can split a long
+`IN` list into several statements.
+
+**Don't split a `NOT IN` list into several `DELETE`s or `UPDATE`s.** Each one also changes
+the rows that only the other lists name. `DELETE ... WHERE id NOT IN (1, 2)` followed by
+`DELETE ... WHERE id NOT IN (3, 4)` deletes every row. Read the IDs first, choose the rows
+to delete in your application, and use `IN` with those.
+
+An `INSERT` with three columns works up to about 1,000 rows between `BEGIN` and `COMMIT`.
+Without `BEGIN`, 10,000 rows in one `INSERT` worked. See also
+[the limits of the parser](../security/parser-limits.md).
+
 ## Known Issues
 
 **Before a `DELETE` or `UPDATE` with a condition from this list, choose the rows by
@@ -145,6 +161,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   SELECT id FROM users AS OF TAG 'v1';     -- returns 1 and 3
   DELETE FROM users WHERE id IN (1, 3);
   ```
+
+  A long list can be [too long for one statement](#size-of-a-statement). Don't split a
+  `NOT IN` list: each part would delete the rows of the other parts.
 
   In a `JOIN`, `AS OF` is a syntax error. `INSERT INTO ... SELECT ... AS OF` gives an
   error too, and inserts nothing.
@@ -260,6 +279,24 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   **To notice it, check `/health/ready`, not `/health/live`.** `/health/live` still
   answers `200`. `/health/ready` answers `503`, but only after requests have timed out.
+- **With the default settings, a new replica only starts while the primary is small**
+  (measured in v1.62.23, not fixed in v1.62.24). With up to 8 MB of rows it started. With
+  10 MB or more it stopped with
+  `encoded message length too large: found … bytes, the limit is: 33554432 bytes`.
+  This also affects a replica that you build again with an empty folder.
+
+  Set `REDDB_GRPC_MAX_MESSAGE_BYTES=1073741824` on the primary and on the new replica,
+  and restart the primary once before you start the replica. We tested this with up to
+  80 MB of rows. See
+  [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
+- **On a replica, a read of a large table can miss a few rows while `UPDATE`s arrive from
+  the primary** (measured in v1.62.23, not fixed in v1.62.24). In a table with 100,000
+  rows, 3 of 30 reads missed one to four rows, without an error. The table itself was
+  complete, and a later read showed all rows. `COUNT(*)` was right every time.
+
+  We didn't see this with 200 or 5,000 rows, and never on a primary or a standalone
+  server. **Read from the primary when every row matters,** for example for an export or
+  for bills.
 - **Automatic failover can lose confirmed rows. Don't set `REDDB_SUPERVISOR_PEERS`
   for a primary with replicas** (measured in v1.62.23, with three servers and the
   default times). Two servers can accept writes as primary at the same time.
