@@ -254,7 +254,7 @@ fn no_statement_leaves_a_secret_in_plain_text() {
 
 /// Write the entries that wait in memory to the database file now.
 fn flush_result_cache(runtime: &RedDBRuntime) {
-    for _ in 0..50 {
+    for _ in 0..2_000 {
         {
             let mut cache = runtime.inner.result_blob_entries.write();
             if cache.4.is_empty() {
@@ -262,7 +262,9 @@ fn flush_result_cache(runtime: &RedDBRuntime) {
             }
             cache.5 = Some(std::time::Instant::now());
         }
+        // It writes nothing while a background write runs.
         runtime.promote_volatile_result_cache_entry();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     panic!("the result cache still waits to write an entry");
 }
