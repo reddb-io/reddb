@@ -21,7 +21,8 @@ impl RedDBRuntime {
         let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
             return false;
         };
-        self.reclaim_history_tick_count(&mut state).is_some()
+        self.reclaim_history_tick_count(&mut state, usize::MAX)
+            .is_some()
     }
 
     /// Background maintenance burst: advances past clean collections and drains
@@ -29,19 +30,34 @@ impl RedDBRuntime {
     /// tables in Cluster/Serverless/Embedded deployments) within a strict
     /// wall-clock and tick cap while honoring `maintenance_allowance` so
     /// checkpoints remain sparse deltas (B-33).
+    ///
+    /// Each tick holds the publication fence once, for about two
+    /// milliseconds. Several in a row held a statement for all of them; the
+    /// pause lets it through after one (B-516).
     pub(super) fn try_reclaim_history_burst(&self) -> usize {
-        const MAX_PRODUCTIVE_TICKS: usize = 8;
+        const MAX_PRODUCTIVE_TICKS: usize = 16;
         const MAX_EMPTY_SCANS: usize = 16;
-        const MAX_BURST_WALL: Duration = Duration::from_millis(15);
+        const MAX_BURST_WALL: Duration = Duration::from_millis(150);
+        const PAUSE: Duration = Duration::from_millis(10);
+        // A tick shorter than this found next to nothing to read or remove.
+        const PAUSE_AFTER: Duration = Duration::from_millis(1);
 
-        let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
-            return 0;
-        };
         let started = Instant::now();
         let mut total_reclaimed = 0usize;
         let mut productive_ticks = 0usize;
         let mut empty_scans = 0usize;
-        while let Some(reclaimed) = self.reclaim_history_tick_count(&mut state) {
+        loop {
+            let tick_started = Instant::now();
+            // Not held during the pause: statements under memory pressure
+            // share the cursor.
+            let Some(reclaimed) = self
+                .inner
+                .mvcc_maintenance
+                .try_lock()
+                .and_then(|mut state| self.reclaim_history_tick_count(&mut state, 1))
+            else {
+                break;
+            };
             total_reclaimed = total_reclaimed.saturating_add(reclaimed);
             if reclaimed > 0 {
                 productive_ticks += 1;
@@ -59,11 +75,18 @@ impl RedDBRuntime {
             {
                 break;
             }
+            if tick_started.elapsed() >= PAUSE_AFTER {
+                std::thread::sleep(PAUSE);
+            }
         }
         total_reclaimed
     }
 
-    fn reclaim_history_tick_count(&self, state: &mut MvccMaintenance) -> Option<usize> {
+    fn reclaim_history_tick_count(
+        &self,
+        state: &mut MvccMaintenance,
+        slices_max: usize,
+    ) -> Option<usize> {
         let db = self.db();
         let options = db.options();
         // PrimaryReplica needs a distributed replica low-water mark before
@@ -133,6 +156,7 @@ impl RedDBRuntime {
             },
             scan_budget,
             reclaim_budget,
+            slices_max,
         );
         match result {
             Ok(reclaimed) => {
@@ -266,6 +290,91 @@ mod tests {
         assert_eq!(
             result.result.records[0].get("n").unwrap().display_string(),
             "0"
+        );
+    }
+
+    /// Reclaim took a fixed share of each checkpoint. Statements that changed
+    /// more rows than that between two checkpoints left old versions behind
+    /// for good, and every scan of the table read them (B-516).
+    #[test]
+    fn reclaim_keeps_pace_with_steady_updates_of_a_large_table() {
+        use crate::storage::unified::store::{
+            take_republished_collections, DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
+        };
+        const PER_STATEMENT: usize = 2_500;
+        const STATEMENTS: usize = 12;
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("steady.rdb"))
+                .with_memory_budget(256 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        drop(runtime.background_tasks.take());
+        runtime
+            .execute_query("CREATE TABLE steady (id INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        let rows = MAINTENANCE_PACED_FROM_ROWS as usize + 7_232;
+        for start in (0..rows).step_by(500) {
+            let values = (start..start + 500)
+                .map(|id| format!("({id}, 0)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!("INSERT INTO steady (id, n) VALUES {values}"))
+                .unwrap();
+        }
+        runtime.checkpoint().unwrap();
+        take_republished_collections();
+
+        let store = runtime.db().store();
+        let manager = store.get_collection("steady").unwrap();
+        assert_eq!(manager.count(), rows);
+        for statement in 0..STATEMENTS {
+            let from = statement * PER_STATEMENT % rows;
+            runtime
+                .execute_query(&format!(
+                    "UPDATE steady SET n = n + 1 WHERE id >= {from} AND id < {}",
+                    from + PER_STATEMENT
+                ))
+                .unwrap();
+            // What the periodic worker does between two statements.
+            let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
+            for _ in 0..1_000 {
+                store
+                    .reclaim_mvcc_tick(
+                        &mut cursor,
+                        &runtime.snapshot_manager(),
+                        runtime.mvcc_vacuum_cutoff_xid(),
+                        4096,
+                        1024,
+                    )
+                    .unwrap();
+                if cursor.finished() {
+                    break;
+                }
+            }
+            assert!(cursor.finished(), "the pass over the table did not end");
+        }
+        let left = manager.count() - rows;
+        assert!(
+            left <= DELTA_CHECKPOINT_ROWS,
+            "{left} old versions left after {} updates",
+            STATEMENTS * PER_STATEMENT
+        );
+        let copied: Vec<_> = take_republished_collections()
+            .into_iter()
+            .filter(|collection| collection.starts_with("steady:"))
+            .collect();
+        assert!(copied.is_empty(), "a checkpoint copied {copied:?}");
+        let result = runtime
+            .execute_query("SELECT COUNT(*) AS c, SUM(n) AS s FROM steady")
+            .unwrap();
+        let record = &result.result.records[0];
+        assert_eq!(record.get("c").unwrap().display_string(), rows.to_string());
+        assert_eq!(
+            record.get("s").unwrap().display_string(),
+            (STATEMENTS * PER_STATEMENT).to_string()
         );
     }
 

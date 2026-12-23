@@ -357,6 +357,7 @@ impl UnifiedStore {
             |_| Ok(cutoff),
             scan_budget,
             reclaim_budget,
+            usize::MAX,
         )
     }
 
@@ -380,6 +381,7 @@ impl UnifiedStore {
         mut cutoff: impl FnMut(&str) -> Result<u64, StoreError>,
         scan_budget: usize,
         reclaim_budget: usize,
+        slices_max: usize,
     ) -> Result<usize, StoreError> {
         let tick_started = std::time::Instant::now();
         let read_limit = self.mvcc_reclaim_read_limit();
@@ -392,7 +394,9 @@ impl UnifiedStore {
         while scan_left > 0 && reclaim_left > 0 && decoded_bytes < read_limit && !cursor.finished()
         {
             if slice_index > 0 {
-                if tick_started.elapsed() >= RECLAIM_TOTAL_SLICE_WALL_MAX {
+                if slice_index >= slices_max
+                    || tick_started.elapsed() >= RECLAIM_TOTAL_SLICE_WALL_MAX
+                {
                     break;
                 }
                 std::thread::yield_now();
@@ -607,10 +611,11 @@ impl UnifiedStore {
             if !reclaim.is_empty() {
                 reclaim.sort_unstable();
                 reclaim.dedup();
+                let before = self.mutations_since_checkpoint(&cursor.collection);
                 let reclaimed = self
                     .delete_batch_between_walks(&cursor.collection, &reclaim)?
                     .len();
-                self.charge_maintenance(&cursor.collection, reclaimed);
+                self.charge_maintenance(&cursor.collection, reclaimed, before);
                 total_reclaimed = total_reclaimed.saturating_add(reclaimed);
                 reclaim_left = reclaim_left.saturating_sub(reclaimed);
             }
@@ -1171,6 +1176,7 @@ mod tests {
                     |_| Ok(runtime.mvcc_vacuum_cutoff_xid()),
                     8_192,
                     1_024,
+                    usize::MAX,
                 )
                 .expect("sliced reclaim tick");
             reclaimed_total += reclaimed;
@@ -1431,6 +1437,7 @@ mod tests {
                     |_| Ok(cutoff_read.load(Ordering::SeqCst)),
                     512,
                     512,
+                    usize::MAX,
                 )
                 .unwrap();
             slice_test_hooks::reset();
