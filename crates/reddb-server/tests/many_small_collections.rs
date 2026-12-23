@@ -1,26 +1,31 @@
 //! One page lists the native search artifacts, another one the roots of the
 //! collections. More collections than they hold must not stop the store.
 use reddb_server::api::DurabilityMode;
+use reddb_server::storage::compact::scrub_paged;
 use reddb_server::storage::engine::{Page, PageType, HEADER_SIZE};
-use reddb_server::storage::{scrub_paged, UnifiedStore, UnifiedStoreConfig};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::storage::{UnifiedStore, UnifiedStoreConfig};
+use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const CHILD_PATH: &str = "REDDB_TEST_MANY_SMALL_COLLECTIONS";
-/// Two descriptors of 71 bytes and more for each: the page lists 105 of them.
+/// The page lists the descriptors of 115 of them.
 const VECTOR_COLLECTIONS: usize = 150;
 
+/// The numbers have no leading zeros, so a new name moves the end of the page to
+/// another part of a descriptor. Only a cut inside a name made the list unreadable.
 fn vectors(number: usize) -> String {
-    format!("vectors_{number:03}_{}", "x".repeat(28))
+    format!("vectors_{number}_{}", "x".repeat(28))
 }
 
 fn open(path: &Path) -> RedDBRuntime {
     RedDBRuntime::with_options(
+        // The rows stay in memory: only those get stored search artifacts.
         RedDBOptions::persistent(path)
-            .with_bounded_disk_residency(true)
+            .with_storage_profile(StorageDeployPreset::Serverless.selection())
+            .expect("paged profile")
             .with_durability_mode(DurabilityMode::Strict),
     )
     .expect("open")
