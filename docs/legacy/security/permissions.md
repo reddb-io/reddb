@@ -417,6 +417,28 @@ CREATE POLICY own_docs ON docs
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 ```
 
+A mask covers one top-level field of a document. It doesn't cover a field with the same
+name inside an object, such as `deep.email`. To protect that field, mask the whole object
+(`deep`), or deny the column `column:docs.deep.email`.
+
+Mask the whole object:
+
+```sql
+ALTER TABLE docs ADD COLUMN deep TEXT MASKED WITH REDACT;
+```
+
+Users without `UNMASK` then can't read or filter the other fields of `deep` either. Searches
+such as `SEARCH CONTEXT` leave out a collection with a mask, for administrators too.
+
+Or deny the column, with this statement in the policy of the user:
+
+```json
+{ "effect": "deny", "actions": ["select"], "resources": ["column:docs.deep.email"] }
+```
+
+`SELECT *` and `SELECT deep` are then refused for this user. The other fields can still be
+read by name, such as `SELECT deep.city FROM docs`.
+
 ### Key-value
 
 KV is a user-facing model over the collection layer.
