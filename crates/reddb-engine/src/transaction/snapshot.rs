@@ -146,6 +146,9 @@ pub struct SnapshotManager {
     visibility_revision: CachePadded<AtomicU64>,
     /// Reader-hot MVCC active/aborted snapshot state.
     state: CachePadded<parking_lot::RwLock<ManagerState>>,
+    /// Active xids with all their changes in the log already, see
+    /// [`note_logged`](Self::note_logged). Taken after `state`.
+    logged: parking_lot::Mutex<HashSet<Xid>>,
     /// Newest xid handed out by `begin`, never one from the autocommit pool.
     last_real_xid: AtomicU64,
     /// Newest of those that did not name the one collection it changes.
@@ -284,6 +287,7 @@ impl SnapshotManager {
             autocommit_pool: CachePadded::new(parking_lot::Mutex::new(AutocommitPool::default())),
             visibility_revision: CachePadded::new(AtomicU64::new(0)),
             state: CachePadded::new(parking_lot::RwLock::new(ManagerState::default())),
+            logged: parking_lot::Mutex::new(HashSet::new()),
             last_real_xid: AtomicU64::new(0),
             last_unscoped_xid: AtomicU64::new(0),
             replays_changes: std::sync::atomic::AtomicBool::new(false),
@@ -687,6 +691,7 @@ impl SnapshotManager {
     /// future snapshots; earlier snapshots keep their own view.
     pub fn commit(&self, xid: Xid) {
         let mut state = self.state.write();
+        self.logged.lock().remove(&xid);
         state.contested_predecessors.remove(&xid);
         let was_active = state.active.remove(&xid);
         state.cache_coherent_updates.remove(&xid);
@@ -760,6 +765,7 @@ impl SnapshotManager {
     /// before honouring a row's `xmin`.
     pub fn rollback(&self, xid: Xid) {
         let mut state = self.state.write();
+        self.logged.lock().remove(&xid);
         state.contested_predecessors.remove(&xid);
         state.snapshot_horizons.remove(&xid);
         let was_active = state.active.remove(&xid);
@@ -927,6 +933,17 @@ impl SnapshotManager {
         self.state.read().aborted.contains(&xid)
     }
 
+    /// The commit record of `xid` is in the log, and the writer commits as soon
+    /// as it is on disk. A checkpoint cuts that record from the log, so it must
+    /// save the changes as committed. Readers still do not see them.
+    ///
+    /// Call it in the same hold of the publication lock as the changes and their
+    /// record: a checkpoint in between would save neither, and the next one would
+    /// not notice the mark.
+    pub fn note_logged(&self, xid: Xid) {
+        self.logged.lock().insert(xid);
+    }
+
     /// Unfinished writers must be rolled back in a crash-recoverable checkpoint,
     /// without changing their live transaction state or their readers.
     pub fn checkpoint_excluded_state(&self) -> (u64, HashSet<Xid>) {
@@ -937,7 +954,9 @@ impl SnapshotManager {
     pub fn checkpoint_projection_state(&self) -> (u64, HashSet<Xid>, u64) {
         let state = self.state.read();
         let mut excluded = state.aborted.clone();
-        excluded.extend(state.active.iter().copied());
+        let logged = self.logged.lock();
+        excluded.extend(state.active.iter().filter(|xid| !logged.contains(*xid)));
+        drop(logged);
         (
             self.visibility_revision.load(Ordering::Acquire),
             excluded,
