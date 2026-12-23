@@ -3816,11 +3816,12 @@ impl AuthStore {
             .ok()
             .and_then(|g| g.get(&uid).cloned())
             .unwrap_or_default();
-        let any_user_grants = self
+        // `UNMASK` for one user must not take the role's rights from the rest.
+        let any_access_grants = self
             .grants
             .read()
             .ok()
-            .map(|g| g.values().any(|list| !list.is_empty()))
+            .map(|g| g.values().flatten().any(Grant::gives_access))
             .unwrap_or(false);
         let public_grants = self
             .public_grants
@@ -3828,7 +3829,7 @@ impl AuthStore {
             .ok()
             .map(|p| p.clone())
             .unwrap_or_default();
-        if user_grants.is_empty() && public_grants.is_empty() && any_user_grants {
+        if user_grants.is_empty() && public_grants.is_empty() && any_access_grants {
             return Err(AuthzError::PermissionDenied {
                 action,
                 resource: resource.clone(),
@@ -6605,6 +6606,43 @@ mod tests {
         // An allowed check fills the cache for this user.
         assert!(select("orders") && select("orders"));
         assert!(!select("acme_catalog"), "another tenant's PUBLIC grant");
+    }
+
+    #[test]
+    fn b393_only_a_grant_that_opens_an_object_ends_the_role_rights() {
+        let store = AuthStore::new(test_config());
+        let grant = |actions: Vec<Action>, columns: Option<Vec<String>>| {
+            store
+                .grant_with_columns(
+                    &UserId::platform("root"),
+                    Role::Admin,
+                    GrantPrincipal::User(UserId::platform("ann")),
+                    Resource::table_from_name("people"),
+                    actions,
+                    false,
+                    None,
+                    columns,
+                )
+                .expect("grant");
+        };
+        let ben = |action: Action| {
+            let ctx = AuthzContext {
+                principal: "ben",
+                effective_role: Role::Write,
+                tenant: None,
+            };
+            store
+                .check_grant(&ctx, action, &Resource::table_from_name("people"))
+                .is_ok()
+        };
+
+        grant(vec![Action::Unmask], Some(vec!["email".to_string()]));
+        grant(vec![Action::Unmask], None);
+        assert!(ben(Action::Select) && ben(Action::Update));
+        assert!(!ben(Action::Unmask));
+
+        grant(vec![Action::Select, Action::Unmask], None);
+        assert!(!ben(Action::Select) && !ben(Action::Update));
     }
 
     #[test]

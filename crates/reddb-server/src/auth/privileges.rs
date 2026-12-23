@@ -235,6 +235,12 @@ impl Grant {
         }
     }
 
+    /// Whether this grant opens an object. `UNMASK` alone only changes how
+    /// values that the user can already read are shown.
+    pub fn gives_access(&self) -> bool {
+        self.actions.iter().any(|action| *action != Action::Unmask)
+    }
+
     /// True iff this grant authorises `action` on `resource` for the
     /// given `tenant`. `Action::All` never implies `Action::Unmask`.
     pub fn authorises(&self, action: Action, resource: &Resource, tenant: Option<&str>) -> bool {
@@ -372,9 +378,8 @@ pub fn check_grant(
     //    upgraded instance keeps working (and granting UNMASK alone never
     //    breaks legacy Read/Write access). UNMASK itself never falls back.
     if action != Action::Unmask {
-        let has_access_grant = |g: &Grant| g.actions.iter().any(|a| *a != Action::Unmask);
-        let no_access_grants = !grants.user_grants.iter().any(has_access_grant)
-            && !grants.public_grants.iter().any(has_access_grant);
+        let no_access_grants = !grants.user_grants.iter().any(Grant::gives_access)
+            && !grants.public_grants.iter().any(Grant::gives_access);
         if no_access_grants {
             let allowed = match action {
                 Action::Select | Action::Usage | Action::Execute => {
