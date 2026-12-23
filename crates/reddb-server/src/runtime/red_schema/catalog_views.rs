@@ -2325,7 +2325,9 @@ mod scoped_collection_introspection_io_tests {
     #[test]
     fn red_columns_for_one_collection_does_not_read_the_documents_of_others() {
         let directory = tempfile::tempdir().expect("folder");
-        let options = crate::RedDBOptions::persistent(directory.path().join("columns.rdb"));
+        let options = crate::RedDBOptions::persistent(directory.path().join("columns.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
             for (name, count) in [("small", 1_u64), ("large", 2_000)] {
