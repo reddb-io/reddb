@@ -6163,7 +6163,7 @@ mod tests {
             ("v BETWEEN 100 AND 299", (100..300).collect::<Vec<_>>(), 200),
             ("v > 1980", (1981..2000).collect(), 19),
             ("v IN (7, 3, 900)", vec![3, 7, 900], 3),
-            ("v BETWEEN 100 AND 299 AND id = 150", vec![150], 200),
+            ("v BETWEEN 100 AND 299 AND id % 200 = 150", vec![150], 200),
             (
                 "v BETWEEN 100 AND 299 ORDER BY id DESC LIMIT 2",
                 vec![298, 299],
