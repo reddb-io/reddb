@@ -1253,7 +1253,7 @@ enum UnfencedEntities {
 /// empty one the catalog records for a table when it is created. A table that
 /// crashes before its first checkpoint reopens with that empty base and every
 /// row replayed into memory, exactly like a table with no base at all.
-fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
+pub(super) fn no_rows_on_disk(manager: &crate::storage::unified::SegmentManager) -> bool {
     manager.backing_root_page().unwrap_or(0) == 0
 }
 
