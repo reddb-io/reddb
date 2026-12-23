@@ -9,8 +9,8 @@ use crate::catalog::CollectionModel;
 use crate::physical::{CollectionContract, DeclaredColumnContract};
 use crate::{RedDB, RedDBError, RedDBResult};
 use reddb_rql::ast::{
-    BinOp, Expr, FieldRef, Filter, JoinQuery, OnConflictAction, QueryExpr, TableQuery, TableSource,
-    UnaryOp,
+    BinOp, Expr, FieldRef, Filter, JoinQuery, OnConflictAction, QueryExpr, SelectItem, TableQuery,
+    TableSource, UnaryOp,
 };
 use reddb_rql::sql_lowering::filter_to_expr;
 use reddb_types::value_compare::{is_unreadable, number_as_moment, number_as_type, text_as_type};
@@ -189,7 +189,8 @@ pub(super) fn bind_join_filter(db: &RedDB, query: &JoinQuery) -> RedDBResult<Opt
     fn bind(db: &RedDB, side: &QueryExpr, filter: &mut Filter) -> RedDBResult<()> {
         match side {
             QueryExpr::Table(table)
-                if matches!(table.source, None | Some(TableSource::Name(_))) =>
+                if matches!(table.source, None | Some(TableSource::Name(_)))
+                    && table.select_items.iter().all(keeps_its_name) =>
             {
                 let alias = table.alias.as_deref().unwrap_or(&table.table);
                 super::query_exec::bind_typed_filter(db, &table.table, alias, filter);
@@ -201,6 +202,24 @@ pub(super) fn bind_join_filter(db: &RedDB, query: &JoinQuery) -> RedDBResult<Opt
                 bind(db, &join.right, filter)
             }
             _ => Ok(()),
+        }
+    }
+    // A view and a WITH arrive as their table with a list of their own, where
+    // `CAST(n AS TEXT) AS status` is not the column `status`.
+    fn keeps_its_name(item: &SelectItem) -> bool {
+        match item {
+            SelectItem::Wildcard => true,
+            SelectItem::Expr { expr, alias } => match (expr, alias) {
+                (Expr::Column { .. }, None) => true,
+                (
+                    Expr::Column {
+                        field: FieldRef::TableColumn { column, .. },
+                        ..
+                    },
+                    Some(alias),
+                ) => alias == column,
+                _ => false,
+            },
         }
     }
     let Some(mut filter) = query.filter.clone() else {
@@ -248,7 +267,7 @@ fn find(columns: &ColumnTypes<'_>, expr: &Expr, only_order: bool) -> Option<RedD
         Expr::InList { target, values, .. } => values.iter().find_map(|value| equal(target, value)),
         Expr::FunctionCall { name, args, .. } => match (name.as_str(), args.as_slice()) {
             (
-                "LIKE" | "STARTS_WITH" | "ENDS_WITH" | "CONTAINS",
+                "LIKE" | "ILIKE" | "STARTS_WITH" | "ENDS_WITH" | "CONTAINS",
                 [Expr::Column { field, .. }, _],
             ) if columns.get(field) == Some(DataType::Enum) => Some(RedDBError::Query(format!(
                 "{name} cannot search an ENUM column. Compare it with its values"
@@ -273,9 +292,17 @@ fn refusal(
         } => operand,
         literal => literal,
     };
-    let (Expr::Column { field, .. }, Expr::Literal { value: literal, .. }) = (column, literal)
-    else {
+    let Expr::Literal { value: literal, .. } = literal else {
         return None;
+    };
+    let Expr::Column { field, .. } = column else {
+        let target = type_of(columns, column).filter(|target| *target != DataType::Enum)?;
+        return (!only_enum && is_unreadable(literal, target)).then(|| {
+            let shown = shown(literal);
+            RedDBError::Query(format!(
+                "an expression of type {target} cannot be compared with {shown}"
+            ))
+        });
     };
     let target = columns.get(field)?;
     let column = columns.name_of(field)?;
@@ -286,13 +313,50 @@ fn refusal(
         !only_enum && is_unreadable(literal, target)
     };
     is_refused.then(|| {
-        let shown = match literal {
-            Value::Text(text) => format!("'{}'", text.chars().take(64).collect::<String>()),
-            number => number.to_string(),
-        };
+        let shown = shown(literal);
         RedDBError::Query(format!(
             "column '{column}' cannot be compared with {shown}, which is not a value of type \
              {target}"
         ))
     })
+}
+
+/// The type of `n + 1` and of `COALESCE(n, 0)`, if the columns say it.
+fn type_of(columns: &ColumnTypes<'_>, expr: &Expr) -> Option<DataType> {
+    let is_number = |expr: &Expr| {
+        let data_type = match expr {
+            Expr::Literal { value, .. } => Some(value.data_type()),
+            expr => type_of(columns, expr),
+        };
+        matches!(
+            data_type,
+            Some(
+                DataType::Integer
+                    | DataType::UnsignedInteger
+                    | DataType::BigInt
+                    | DataType::Float
+                    | DataType::Decimal
+            )
+        )
+    };
+    match expr {
+        Expr::Column { field, .. } => columns.get(field),
+        Expr::BinaryOp {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+            lhs,
+            rhs,
+            ..
+        } => (is_number(lhs) && is_number(rhs)).then_some(DataType::Float),
+        Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
+            type_of(columns, args.first()?)
+        }
+        _ => None,
+    }
+}
+
+fn shown(literal: &Value) -> String {
+    match literal {
+        Value::Text(text) => format!("'{}'", text.chars().take(64).collect::<String>()),
+        number => number.to_string(),
+    }
 }

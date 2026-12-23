@@ -4783,6 +4783,7 @@ fn an_enum_compares_with_the_names_of_its_values() {
         ("status <> 'paid'".to_owned(), vec![1, 3]),
         ("NOT (status = 'paid')".to_owned(), vec![1, 3]),
         ("'paid' <> status".to_owned(), vec![1, 3]),
+        ("(status = 'paid') = FALSE".to_owned(), vec![1, 3]),
         ("status NOT IN ('new', 'paid')".to_owned(), vec![3]),
         (
             "status NOT IN (SELECT status FROM parts)".to_owned(),
@@ -4838,6 +4839,7 @@ fn an_enum_compares_with_the_names_of_its_values() {
         "status = 1",
         "status NOT IN ('paid', 'late')",
         "status NOT LIKE 'pa%'",
+        "NOT (status ILIKE 'pa%')",
         "COALESCE(status, status) <> 'paid'",
         "COALESCE(status, status) NOT IN ('paid')",
         "id IN (SELECT q.id FROM (SELECT id, status FROM orders) q WHERE q.status <> 'paid')",
@@ -4864,6 +4866,15 @@ fn an_enum_compares_with_the_names_of_its_values() {
         assert!(rt.execute_query(sql).is_err(), "{sql}");
     }
     assert_eq!(ids("SELECT id FROM orders"), [1, 2, 3]);
+
+    // This `status` is a column of the WITH, not the one of the table.
+    let named_alike = "WITH orders AS (SELECT id, CAST(id AS TEXT) AS status FROM orders)";
+    for sql in [
+        "SELECT id FROM orders WHERE status = '2'",
+        "SELECT p.id AS id FROM orders o JOIN parts p ON o.id = p.order_id WHERE status = '2'",
+    ] {
+        assert_eq!(ids(&format!("{named_alike} {sql}")), [2], "{sql}");
+    }
 }
 
 /// `NOT IN` and an outer join select the rows without a partner. A partner of
@@ -5149,6 +5160,10 @@ fn text_that_is_no_value_of_the_column_type_is_refused() {
         "n < 'many'",
         "NOT (cost > 5)",
         "cost <> -5",
+        "NOT (n + 1 > 'many')",
+        "NOT (COALESCE(n, 0) > 'many')",
+        "COALESCE(n, 0) NOT IN ('many')",
+        "COALESCE(created, created) <> 'soon'",
     ] {
         for sql in [
             format!("DELETE FROM orders WHERE {condition}"),

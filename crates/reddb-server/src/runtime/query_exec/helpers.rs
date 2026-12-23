@@ -148,9 +148,36 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
             *value = bound;
         }
     }
-    // An expression keeps its lists: `NOT IN (SELECT ...)` after its subquery ran.
-    fn visit_lists(expr: &mut Expr, columns: &ColumnTypes<'_>) {
+    // A condition can stay one expression: `NOT IN (SELECT ...)` after its
+    // subquery ran.
+    fn visit_expr(expr: &mut Expr, columns: &ColumnTypes<'_>) {
         match expr {
+            Expr::BinaryOp {
+                op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                lhs,
+                rhs,
+                ..
+            } => match (lhs.as_mut(), rhs.as_mut()) {
+                (Expr::Column { field, .. }, Expr::Literal { value, .. })
+                | (Expr::Literal { value, .. }, Expr::Column { field, .. }) => {
+                    bind(value, field, columns);
+                }
+                (lhs, rhs) => {
+                    visit_expr(lhs, columns);
+                    visit_expr(rhs, columns);
+                }
+            },
+            Expr::Between {
+                target, low, high, ..
+            } => {
+                if let Expr::Column { field, .. } = target.as_ref() {
+                    for bound in [low, high] {
+                        if let Expr::Literal { value, .. } = bound.as_mut() {
+                            bind(value, field, columns);
+                        }
+                    }
+                }
+            }
             Expr::InList { target, values, .. } => {
                 if let Expr::Column { field, .. } = target.as_ref() {
                     for value in values {
@@ -160,10 +187,10 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                     }
                 }
             }
-            Expr::UnaryOp { operand, .. } => visit_lists(operand, columns),
+            Expr::UnaryOp { operand, .. } => visit_expr(operand, columns),
             Expr::BinaryOp { lhs, rhs, .. } => {
-                visit_lists(lhs, columns);
-                visit_lists(rhs, columns);
+                visit_expr(lhs, columns);
+                visit_expr(rhs, columns);
             }
             _ => {}
         }
@@ -211,8 +238,8 @@ pub(crate) fn bind_typed_filter(db: &RedDB, table: &str, alias: &str, filter: &m
                     bind(value, field, columns);
                 }
                 (lhs, rhs) => {
-                    visit_lists(lhs, columns);
-                    visit_lists(rhs, columns);
+                    visit_expr(lhs, columns);
+                    visit_expr(rhs, columns);
                 }
             },
             Filter::And(left, right) | Filter::Or(left, right) => {
