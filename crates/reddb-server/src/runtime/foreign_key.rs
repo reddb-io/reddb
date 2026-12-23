@@ -13,6 +13,31 @@ fn keys(contract: &CollectionContract) -> impl Iterator<Item = &Constraint> {
         .filter(|key| key.constraint_type.is_foreign_key())
 }
 
+/// How to find the rows of `child` whose parent is missing. `NOT EXISTS` also
+/// works when the parent table is empty.
+fn orphan_query(child: &str, key: &Constraint) -> String {
+    use reddb_rql::renderer::render_identifier as name;
+    let columns = key.columns.iter();
+    let remote = key.ref_columns.iter().flatten();
+    let present: Vec<_> = columns
+        .clone()
+        .map(|column| format!("{} IS NOT NULL", name(column)))
+        .collect();
+    let same: Vec<_> = columns
+        .zip(remote)
+        .map(|(column, remote)| format!("p.{} = {}.{}", name(remote), name(child), name(column)))
+        .collect();
+    format!(
+        "Add the parents, or remove these rows with one DELETE. Until then, other changes to \
+         this table fail. To find them: SELECT * FROM {} WHERE {} AND NOT EXISTS (SELECT 1 FROM \
+         {} AS p WHERE {}). Rows:",
+        name(child),
+        present.join(" AND "),
+        name(key.ref_table.as_deref().unwrap_or_default()),
+        same.join(" AND "),
+    )
+}
+
 impl RedDBRuntime {
     pub(crate) fn participates_in_foreign_key(&self, table: &str) -> bool {
         self.db().has_foreign_keys(Some(table))
@@ -146,9 +171,68 @@ impl RedDBRuntime {
         removed: &[EntityId],
     ) -> RedDBResult<()> {
         let db = self.db();
-        if !db.has_foreign_keys(changed) {
+        if !db.has_foreign_keys(changed) || changed.is_some_and(|t| self.importing_dump(t)) {
             return Ok(());
         }
+        self.visit_broken_references(changed, added, removed, |child, key, _| {
+            Err(RedDBError::Query(format!(
+                "foreign key violation: constraint '{}' on '{child}' references '{}'",
+                key.name,
+                key.ref_table.as_deref().unwrap_or_default()
+            )))
+        })
+    }
+
+    /// Check every foreign key once, after [`Self::import_dump_row`]. For each
+    /// key that doesn't hold, an error says which rows, and how to find them.
+    pub fn check_imported_references(&self) -> RedDBResult<()> {
+        const NAMED: usize = 20;
+        if !self.db().has_foreign_keys(None) {
+            return Ok(());
+        }
+        let mut broken = std::collections::BTreeMap::<(String, String), (usize, String)>::new();
+        self.visit_broken_references(None, &[], &[], |child, key, entity| {
+            let (count, message) = broken
+                .entry((child.to_owned(), key.name.clone()))
+                .or_insert_with(|| (0, orphan_query(child, key)));
+            *count += 1;
+            if *count <= NAMED {
+                let row = entity.data.as_row();
+                let id = (!key.columns.iter().any(|column| column == "id")).then_some("id");
+                let fields: Vec<_> = id
+                    .into_iter()
+                    .chain(key.columns.iter().map(String::as_str))
+                    .filter_map(|name| {
+                        let value = row?.get_field(name)?;
+                        Some(format!("{name} = {value}"))
+                    })
+                    .collect();
+                message.push_str(&format!(" ({})", fields.join(", ")));
+            } else if *count == NAMED + 1 {
+                message.push_str(" and more");
+            }
+            Ok(())
+        })?;
+        if broken.is_empty() {
+            return Ok(());
+        }
+        let messages: Vec<_> = broken
+            .into_iter()
+            .map(|((child, key), (count, message))| {
+                format!("{count} row(s) of '{child}' have no parent (constraint {key}). {message}")
+            })
+            .collect();
+        Err(RedDBError::Query(messages.join("; ")))
+    }
+
+    fn visit_broken_references(
+        &self,
+        changed: Option<&str>,
+        added: &[&UnifiedEntity],
+        removed: &[EntityId],
+        mut broken: impl FnMut(&str, &Constraint, &UnifiedEntity) -> RedDBResult<()>,
+    ) -> RedDBResult<()> {
+        let db = self.db();
         let catalog = db.contract_cache_map();
         let relevant = |child: &str, key: &Constraint| {
             changed.is_none() || changed == Some(child) || changed == key.ref_table.as_deref()
@@ -182,7 +266,7 @@ impl RedDBRuntime {
                 changed,
                 added,
                 &removed,
-                |bytes| {
+                |_, bytes| {
                     if !parents.contains(&bytes) {
                         reservations.push(
                             self.try_reserve_query_buffer_from_sample(
@@ -206,14 +290,11 @@ impl RedDBRuntime {
                 changed,
                 added,
                 &removed,
-                |bytes| {
+                |entity, bytes| {
                     if parents.contains(&bytes) {
                         return Ok(());
                     }
-                    Err(RedDBError::Query(format!(
-                        "foreign key violation: constraint '{}' on '{child}' references '{parent}'",
-                        key.name
-                    )))
+                    broken(child, key, entity)
                 },
             )?;
         }
@@ -228,7 +309,7 @@ impl RedDBRuntime {
         changed: Option<&str>,
         added: &[&UnifiedEntity],
         removed: &HashSet<EntityId>,
-        mut visit: impl FnMut(Vec<u8>) -> RedDBResult<()>,
+        mut visit: impl FnMut(&UnifiedEntity, Vec<u8>) -> RedDBResult<()>,
     ) -> RedDBResult<()> {
         let store = self.db().store();
         let manager = store
@@ -237,7 +318,7 @@ impl RedDBRuntime {
         let (_memory, max_bytes) = self.reserve_index_scan(&manager)?;
         let mut read_key = |entity: &UnifiedEntity| -> RedDBResult<()> {
             if let Some(key) = reference_key(entity, columns, max_bytes)? {
-                visit(key)?;
+                visit(entity, key)?;
             }
             Ok(())
         };
