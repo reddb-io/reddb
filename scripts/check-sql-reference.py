@@ -18,9 +18,9 @@ def rust_strings(text: str) -> list[str]:
 
 
 def lexer_keywords() -> list[str]:
-    text = LEXER.read_text()
+    text = LEXER.read_text(encoding="utf-8")
     match = re.search(
-        r"let token = match upper \{(?P<body>.*?)_\s*=>\s*return Ok\(TokenRef::Ident",
+        r"let token = match upper \{(?P<body>.*?)\s_\s*=>\s*return None",
         text,
         re.S,
     )
@@ -30,7 +30,7 @@ def lexer_keywords() -> list[str]:
 
 
 def top_level_sql_commands() -> list[str]:
-    text = SQL.read_text().split("pub fn parse_sql_command(", 1)[-1]
+    text = SQL.read_text(encoding="utf-8").split("pub fn parse_sql_command(", 1)[-1]
     matches = list(
         re.finditer(
             r"other\s*=>\s*Err\(ParseError::expected\(\s*vec!\[(?P<body>[^\]]*)\],\s*&?other,",
@@ -62,7 +62,7 @@ def replace_block(doc: str, name: str, body: str) -> str:
 
 
 def rendered_doc() -> str:
-    doc = DOC.read_text()
+    doc = DOC.read_text(encoding="utf-8")
     doc = replace_block(
         doc,
         "lexer-keywords",
@@ -82,9 +82,9 @@ def main() -> int:
     args = parser.parse_args()
 
     expected = rendered_doc()
-    current = DOC.read_text()
+    current = DOC.read_text(encoding="utf-8")
     if args.write:
-        DOC.write_text(expected)
+        DOC.write_text(expected, encoding="utf-8", newline="\n")
         return 0
     if current != expected:
         print("docs/legacy/reference/sql-1-0-x.md generated blocks are stale")

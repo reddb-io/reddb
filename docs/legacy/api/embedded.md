@@ -116,7 +116,7 @@ let rows = db
 
 let hits = db
     .query_with(
-        "SEARCH SIMILAR $1 IN embeddings K $2",
+        "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2",
         &[Value::Vector(vec![0.12, 0.91, 0.44]), Value::Int(5)],
     )
     .await?;

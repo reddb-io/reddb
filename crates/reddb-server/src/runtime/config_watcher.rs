@@ -4,10 +4,11 @@
 //! via `REDDB_CONFIG_FILE`) for changes and applies hot-reloadable keys
 //! to `red.config` without a server restart.
 //!
-//! **Hot-reloadable:** `logging.*`, `slow_query.*`, `disk_space.critical_pct`.
+//! **Hot-reloadable:** `disk_space.critical_pct`.
 //!
 //! **Restart-required:** everything else. Detected changes to non-hot-reloadable
-//! fields emit `OperatorEvent::ConfigChangeRequiresRestart` and are NOT applied.
+//! fields emit `OperatorEvent::ConfigChangeRequiresRestart` and don't change the
+//! running server. Changes to `logging.*` are stored for the next start.
 //! Hot-reloadable fields in the same reload ARE applied.
 //!
 //! Atomicity: if JSON parse fails, nothing is applied (parse-then-apply).
@@ -20,22 +21,36 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::disk_space_monitor::CRITICAL_PCT_KEY;
 use crate::serde_json::Value as JsonValue;
 use crate::storage::UnifiedStore;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Fields updatable in a live process without restart.
-const HOT_RELOAD_WHITELIST: &[&str] = &[
+/// Fields updatable in a live process without restart. Only names that the
+/// running server reads again belong here.
+const HOT_RELOAD_WHITELIST: &[&str] = &[CRITICAL_PCT_KEY];
+
+/// Fields read once at start. A change is stored right away, because at start
+/// the file only fills in names that `red.config` doesn't have yet.
+const STORED_FOR_NEXT_START: &[&str] = &[
     "logging.level",
     "logging.format",
     "logging.keep_days",
     "logging.dir",
     "logging.file_prefix",
-    "slow_query.threshold_ms",
-    "slow_query.sample_pct",
-    "disk_space.critical_pct",
 ];
+
+/// The variable to use for a setting that is only read from the environment.
+fn environment_variable(key: &str) -> Option<&'static str> {
+    match key {
+        "slow_query.threshold_ms" | "slow_query_threshold_ms" => {
+            Some("RED_SLOW_QUERY_THRESHOLD_MS")
+        }
+        "slow_query.sample_pct" | "slow_query_sample_pct" => Some("RED_SLOW_QUERY_SAMPLE_PCT"),
+        _ => None,
+    }
+}
 
 /// Background watcher that hot-reloads the server config file on change.
 pub struct ConfigWatcher {
@@ -196,12 +211,13 @@ fn run_poll(
 // Hot-reload logic
 // ---------------------------------------------------------------------------
 
-fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) {
+/// Returns the changed fields that need a restart.
+fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) => {
             tracing::warn!(path = %path.display(), error = %err, "config watcher: read failed");
-            return;
+            return Vec::new();
         }
     };
 
@@ -214,7 +230,7 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) {
                 error = %err,
                 "config watcher: JSON parse failed — not applying"
             );
-            return;
+            return Vec::new();
         }
     };
     let JsonValue::Object(_) = &parsed else {
@@ -222,7 +238,7 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) {
             path = %path.display(),
             "config watcher: root must be JSON object — not applying"
         );
-        return;
+        return Vec::new();
     };
 
     let mut flat: Vec<(String, JsonValue)> = Vec::new();
@@ -232,17 +248,27 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) {
     let mut non_hot: Vec<String> = Vec::new();
 
     for (key, new_json) in flat {
+        if let Some(variable) = environment_variable(&key) {
+            tracing::warn!("{key} has no effect in the config file; set {variable} and restart");
+            continue;
+        }
         let new_str = json_to_str(&new_json);
-        if HOT_RELOAD_WHITELIST.contains(&key.as_str()) {
-            let old_str = store
-                .get_config(&key)
-                .as_ref()
-                .map(schema_value_to_str)
-                .unwrap_or_default();
-            if old_str == new_str {
+        let old_str = store
+            .get_config(&key)
+            .as_ref()
+            .map(schema_value_to_str)
+            .unwrap_or_default();
+        if old_str == new_str {
+            continue;
+        }
+        let hot = HOT_RELOAD_WHITELIST.contains(&key.as_str());
+        if hot || STORED_FOR_NEXT_START.contains(&key.as_str()) {
+            if let Err(error) = store.try_set_config_tree(&key, &new_json) {
+                tracing::warn!(%key, %error, "config watcher: cannot store the new value");
                 continue;
             }
-            store.set_config_tree(&key, &new_json);
+        }
+        if hot {
             crate::telemetry::operator_event::OperatorEvent::ConfigChanged {
                 key,
                 old_value: old_str,
@@ -251,15 +277,7 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) {
             }
             .emit_global();
         } else {
-            // Non-hot-reloadable: warn if the value actually changed.
-            let old_str = store
-                .get_config(&key)
-                .as_ref()
-                .map(schema_value_to_str)
-                .unwrap_or_default();
-            if old_str != new_str {
-                non_hot.push(key);
-            }
+            non_hot.push(key);
         }
     }
 
@@ -269,6 +287,7 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) {
         }
         .emit_global();
     }
+    non_hot
 }
 
 fn json_to_str(v: &JsonValue) -> String {
@@ -309,12 +328,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hot_reload_whitelist_contains_expected_keys() {
-        assert!(HOT_RELOAD_WHITELIST.contains(&"logging.level"));
-        assert!(HOT_RELOAD_WHITELIST.contains(&"logging.format"));
-        assert!(HOT_RELOAD_WHITELIST.contains(&"slow_query.threshold_ms"));
-        assert!(HOT_RELOAD_WHITELIST.contains(&"slow_query.sample_pct"));
-        assert!(HOT_RELOAD_WHITELIST.contains(&"disk_space.critical_pct"));
+    fn every_listed_setting_has_a_reader() {
+        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let folder = tempfile::tempdir().expect("folder");
+        let file = folder.path().join("config.json");
+        std::fs::write(
+            &file,
+            r#"{
+                "disk_space": {"critical_pct": 42},
+                "logging": {
+                    "level": "debug", "format": "json", "keep_days": 3,
+                    "dir": "/logs", "file_prefix": "other.log"
+                },
+                "slow_query": {"threshold_ms": 5, "sample_pct": 50}
+            }"#,
+        )
+        .expect("config file");
+
+        let mut restart = apply_hot_reload(&file, &runtime.db().store());
+
+        let logging = crate::service_cli::merge_telemetry_with_config(
+            crate::telemetry::TelemetryConfig::default(),
+            &runtime,
+        );
+        for name in HOT_RELOAD_WHITELIST.iter().chain(STORED_FOR_NEXT_START) {
+            let new_value_is_read = match *name {
+                CRITICAL_PCT_KEY => runtime.config_u64(CRITICAL_PCT_KEY, 90) == 42,
+                "logging.level" => logging.level_filter == "debug",
+                "logging.format" => logging.format == crate::telemetry::LogFormat::Json,
+                "logging.keep_days" => logging.rotation_keep_days == 3,
+                "logging.dir" => logging.log_dir.as_deref() == Some(std::path::Path::new("/logs")),
+                "logging.file_prefix" => logging.file_prefix == "other.log",
+                other => panic!("nothing reads {other}"),
+            };
+            assert!(new_value_is_read, "{name}");
+        }
+
+        // What the running server doesn't read again is reported as such.
+        let mut expected = STORED_FOR_NEXT_START.to_vec();
+        expected.sort_unstable();
+        restart.sort_unstable();
+        assert_eq!(restart, expected);
     }
 
     #[test]

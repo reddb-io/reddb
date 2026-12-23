@@ -884,6 +884,85 @@ fn logical_wal_spool_append_batch_is_idempotent_and_windows_safe_on_prune() {
 }
 
 #[test]
+fn a_part_of_a_record_is_removed_before_the_next_append() {
+    type Append = fn(&LogicalWalSpool) -> io::Result<()>;
+    let appends: [(&str, Append); 3] = [
+        ("one", |spool| {
+            spool.append_batch_buffered(&[(2, b"two".as_slice())])
+        }),
+        ("several", |spool| {
+            spool.append_batch_buffered(&[(2, b"two".as_slice()), (3, b"three".as_slice())])
+        }),
+        ("synced", |spool| spool.append(2, b"two")),
+    ];
+    let record = reddb_file::encode_logical_wal_v3(1, None, 2, 0, b"two").expect("record");
+    for (name, append) in appends {
+        // The part can also be shorter than the first field of a record.
+        for part in [2, 20, record.len() - 1] {
+            let data_path = temp_data_path(&format!("spool_part_{name}_{part}"));
+            let spool_path = LogicalWalSpool::path_for(&data_path);
+            let spool = LogicalWalSpool::open(&data_path).expect("open spool");
+            spool.append(1, b"first").expect("first record");
+            // The part that arrived, and a handle that makes the write fail.
+            OpenOptions::new()
+                .append(true)
+                .open(&spool_path)
+                .and_then(|mut file| file.write_all(&record[..part]))
+                .expect("part of a record");
+            spool.state.lock().expect("state").writer =
+                Some(File::open(&spool_path).expect("read-only handle"));
+            append(&spool).expect_err("the write fails");
+            assert_eq!(spool.current_lsn(), 1);
+
+            append(&spool).expect("the same records again");
+            spool.append(9, b"last").expect("a later record");
+            let written = spool.read_since(0, usize::MAX).expect("read");
+            assert_eq!(
+                written.last().map(|(lsn, _)| *lsn),
+                Some(9),
+                "{name} {part}"
+            );
+            drop(spool);
+            let reopened = LogicalWalSpool::open(&data_path).expect("reopen");
+            assert_eq!(
+                reopened.read_since(0, usize::MAX).expect("read again"),
+                written,
+                "{name} {part}"
+            );
+            let _ = fs::remove_file(spool_path);
+        }
+    }
+}
+
+#[test]
+fn a_failed_append_does_not_forget_the_sync_of_earlier_records() {
+    type Append = fn(&LogicalWalSpool) -> io::Result<()>;
+    let appends: [Append; 3] = [
+        |spool| spool.append_batch_buffered(&[(2, b"two".as_slice())]),
+        |spool| spool.append_batch_buffered(&[(2, b"two".as_slice()), (3, b"three".as_slice())]),
+        |spool| spool.append(2, b"two"),
+    ];
+    for (index, append) in appends.into_iter().enumerate() {
+        let data_path = temp_data_path(&format!("spool_unsynced_{index}"));
+        let spool_path = LogicalWalSpool::path_for(&data_path);
+        let spool = LogicalWalSpool::open(&data_path).expect("open spool");
+        spool
+            .append_batch_buffered(&[(1, b"first".as_slice())])
+            .expect("a record without a sync");
+        spool.state.lock().expect("state").writer =
+            Some(File::open(&spool_path).expect("read-only handle"));
+        append(&spool).expect_err("the write fails");
+        assert!(spool.state.lock().expect("state").dirty, "{index}");
+
+        spool.sync_data().expect("sync with a new handle");
+        assert!(!spool.state.lock().expect("state").dirty, "{index}");
+        assert_eq!(spool.read_since(0, usize::MAX).expect("read").len(), 1);
+        drop(spool);
+        let _ = fs::remove_file(spool_path);
+    }
+}
+
+#[test]
 fn rpc_ack_wakes_commit_waiter_immediately_and_flushes_dirty_slots() {
     let data_path = temp_data_path("rpc_ack_dirty_slots");
     let primary = PrimaryReplication::new(Some(&data_path));
@@ -950,4 +1029,118 @@ fn automatic_spool_pruning_respects_replica_slot_and_fork_floors() {
     let _ = fs::remove_dir_all(PrimaryReplication::primary_replica_root_for(&data_path));
     let _ = fs::remove_file(PrimaryReplication::slot_path_for(&data_path));
     let _ = fs::remove_file(LogicalWalSpool::path_for(&data_path));
+}
+
+fn b554_send(primary: &PrimaryReplication, lsns: &[u64]) -> io::Result<()> {
+    let mut records: Vec<_> = lsns.iter().map(|&lsn| (lsn, vec![lsn as u8])).collect();
+    primary.try_append_logical_records_outbox_backed(&mut records)
+}
+
+fn b554_assert_both_files(primary: &PrimaryReplication, last: u64) {
+    let expected: Vec<_> = (1..=last).map(|lsn| (lsn, vec![lsn as u8])).collect();
+    let spool = primary.logical_wal_spool.as_ref().expect("spool");
+    assert_eq!(spool.read_since(0, 100).expect("read spool"), expected);
+    let plan = primary.primary_replica_file_plan.as_ref().expect("plan");
+    let segment = reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
+        .expect("read segment");
+    let written: Vec<_> = segment
+        .records
+        .into_iter()
+        .map(|record| (record.lsn, record.payload))
+        .collect();
+    assert_eq!(written, expected);
+}
+
+/// B-554: both files only grow at their end. A record that is written after a
+/// failed batch leaves a gap that no repair can fill.
+#[test]
+fn nothing_is_written_after_a_failed_background_write_until_the_repair() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let _stream = primary.register_active_wal_stream();
+    b554_send(&primary, &[1]).unwrap();
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 1);
+    {
+        // The next batch arrives while the worker has one that the segment
+        // refuses.
+        let _busy = primary.primary_replica_wal_lock.lock().unwrap();
+        b554_send(&primary, &[2, 2]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        b554_send(&primary, &[3]).unwrap();
+    }
+    assert!(primary.sync_durable_projections().is_err());
+    assert!(primary.needs_boot_projection_reconcile());
+    // The error is reported once. A later sync must not count what is missing.
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 1);
+    b554_assert_both_files(&primary, 1);
+    assert!(primary
+        .try_append_logical_records(&mut [(4, vec![4])])
+        .is_err());
+
+    primary.begin_projection_repair();
+    primary
+        .try_append_logical_records(&mut [(2, vec![2]), (3, vec![3]), (4, vec![4])])
+        .unwrap();
+    primary.sync_durable_projections().unwrap();
+    primary.mark_boot_projection_reconciled();
+    b554_send(&primary, &[5]).unwrap();
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 5);
+    b554_assert_both_files(&primary, 5);
+}
+
+/// B-554: without a connected replica, a record is written directly. Earlier
+/// ones can still wait for the background worker.
+#[test]
+fn a_direct_write_waits_for_the_records_in_the_background() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let stream = primary.register_active_wal_stream();
+    b554_send(&primary, &[1]).unwrap();
+    primary.sync_durable_projections().unwrap();
+
+    let busy = primary.primary_replica_wal_lock.lock().unwrap();
+    b554_send(&primary, &[2]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    b554_send(&primary, &[3]).unwrap();
+    drop(stream);
+    std::thread::scope(|scope| {
+        let direct = scope.spawn(|| b554_send(&primary, &[4]));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(busy);
+        direct.join().unwrap().unwrap();
+    });
+    // Nothing waits any more, so the next direct write goes on at once.
+    let waiting = || {
+        primary
+            .waiting_projections
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    assert_eq!(waiting(), 0);
+    b554_send(&primary, &[5]).unwrap();
+    assert_eq!(waiting(), 0);
+    primary.sync_durable_projections().unwrap();
+    b554_assert_both_files(&primary, 5);
+}
+
+/// B-554: the outbox may forget a record only when both files have it.
+#[test]
+fn a_sync_does_not_count_records_that_still_wait_in_the_background() {
+    let directory = tempfile::tempdir().expect("fixture");
+    let primary = PrimaryReplication::new(Some(&directory.path().join("data.rdb")));
+    let _stream = primary.register_active_wal_stream();
+    b554_send(&primary, &[1]).unwrap();
+    primary.sync_durable_projections().unwrap();
+    {
+        let _busy = primary.primary_replica_wal_lock.lock().unwrap();
+        b554_send(&primary, &[2]).unwrap();
+        assert_eq!(primary.current_logical_lsn(), 2);
+        primary.sync_durable_projections_locked().unwrap();
+        assert_eq!(primary.durable_projection_lsn(), 1);
+    }
+    primary.sync_durable_projections().unwrap();
+    assert_eq!(primary.durable_projection_lsn(), 2);
+    b554_assert_both_files(&primary, 2);
 }

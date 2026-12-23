@@ -1,16 +1,24 @@
 # Python driver (embedded, PyO3)
 
-The `reddb` PyPI package ships the **engine compiled into a Python wheel** via [pyo3](https://pyo3.rs). `import reddb` gives you the database in-process — no server, no subprocess. The same package also speaks gRPC for remote use.
+The `reddb` package ships the **engine compiled into a Python wheel** via [pyo3](https://pyo3.rs). `import reddb` gives you the database in-process — no server, no subprocess. The same package also speaks gRPC for remote use.
 
-- **Package:** [`reddb`](https://pypi.org/project/reddb/) on PyPI
+- **Package:** `reddb`, not published yet
 - **Source:** [`drivers/python/`](https://github.com/reddb-io/reddb/tree/main/drivers/python)
 - **Status:** Preview
 - **Sibling:** for a pure-asyncio, native-build-free driver, use [`reddb-asyncio`](./python-asyncio.md).
 
 ## Install
 
+This package is not published yet. Install it from the source. You need a working Rust toolchain:
+
 ```bash
-pip install reddb
+git clone --depth 1 https://github.com/reddb-io/reddb.git
+cd reddb/drivers/python
+python3 -m venv .venv
+source .venv/bin/activate
+pip install maturin
+maturin develop --release
+python -c "import reddb; print(reddb.connect('memory://').version())"
 ```
 
 The wheel statically links the engine (~10 MB+ per arch).
@@ -73,23 +81,23 @@ SQL-injection footgun. The cross-driver contract is tracked in
 [ADR #352](https://github.com/reddb-io/reddb/issues/352):
 
 ```python
-# Scalar params: int / text / null
+# Scalar params: int / text
 rows = db.query(
-    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
-    42, "acme", None,
+    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
+    42, "acme",
 )["rows"]
 
 # Vector param (HNSW / IVF similarity search):
 rows = db.query(
-    "SEARCH SIMILAR $1 IN embeddings K 5",
+    "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5",
     [0.1, 0.2, 0.3],
 )["rows"]
 
 # `params=` kwarg form is byte-equivalent — useful when composing dynamic
 # bind lists:
-binds = [42, "acme", None]
+binds = [42, "acme"]
 rows = db.query(
-    "SELECT id FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
+    "SELECT id FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
     params=binds,
 )["rows"]
 ```
@@ -135,21 +143,6 @@ Raised as `ValueError("[CODE] message")`. Stable codes:
 | `FEATURE_DISABLED`   | Path gated behind a Cargo feature              |
 | `CLIENT_CLOSED`      | Method called after `close()`                   |
 | `PARAMS_UNSUPPORTED` | Bind values sent to a backend that lacks `FEATURE_PARAMS` (e.g. gRPC today) |
-
-## Build from source
-
-If a prebuilt wheel isn't available for your platform:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install maturin
-cd drivers/python
-maturin develop --release
-python -c "import reddb; print(reddb.connect('memory://').version())"
-```
-
-Requires a working Rust toolchain.
 
 ## Limits
 

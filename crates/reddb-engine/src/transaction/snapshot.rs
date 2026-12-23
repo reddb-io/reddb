@@ -477,6 +477,21 @@ impl SnapshotManager {
         Arc::new(self.fresh_read_snapshot_locked(&state))
     }
 
+    /// A [`fresh_read_snapshot`](Self::fresh_read_snapshot) that hides only
+    /// transactions in flight: the numbers reserved for later autocommit
+    /// inserts are given up first, as [`begin`](Self::begin) does.
+    pub fn fresh_snapshot_of_active(&self) -> Snapshot {
+        let state = self.state.read();
+        let mut pool = self.autocommit_pool.lock();
+        pool.next = pool.end;
+        // A cached snapshot still lists the numbers.
+        self.autocommit_issued.fetch_add(1, Ordering::Release);
+        Snapshot {
+            xid: self.next_xid.load(Ordering::Relaxed).saturating_sub(1),
+            in_progress: state.active.clone(),
+        }
+    }
+
     fn fresh_read_snapshot_locked(&self, state: &ManagerState) -> Snapshot {
         let pool = self.autocommit_pool.lock();
         // Visibility uses an inclusive bound. The allocator points at the
@@ -1365,6 +1380,28 @@ mod tests {
         m.commit(writer);
         assert!(m.snapshot_hides_writers(&concurrent));
         assert!(!m.snapshot_hides_writers(&m.fresh_read_snapshot()));
+    }
+
+    #[test]
+    fn a_snapshot_of_active_transactions_lists_no_reserved_numbers() {
+        let m = SnapshotManager::new();
+        let insert = m.allocate_committed_xid();
+        assert!(!m.fresh_read_snapshot().in_progress.is_empty());
+        let quiet = m.fresh_snapshot_of_active();
+        assert!(quiet.in_progress.is_empty());
+        assert!(quiet.sees(insert, XID_NONE));
+        assert!(m.fresh_read_snapshot().in_progress.is_empty());
+        // A later insert is newer than the snapshot, so it stays hidden.
+        let later = m.allocate_committed_xid();
+        assert!(later > quiet.xid);
+        assert!(!quiet.sees(later, XID_NONE));
+
+        let writer = m.begin();
+        m.allocate_committed_xid();
+        let busy = m.fresh_snapshot_of_active();
+        assert_eq!(busy.in_progress, HashSet::from([writer]));
+        m.commit(writer);
+        assert!(m.fresh_snapshot_of_active().in_progress.is_empty());
     }
 
     #[test]

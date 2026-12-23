@@ -37,14 +37,14 @@ use super::retention::parse_duration_ns;
 
 /// Column to aggregate + aggregation type. Matches the
 /// `AggregationType` surface the time-bucket code already uses.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContinuousAggregateColumn {
     pub alias: String,
     pub source_column: String,
     pub agg: AggregationType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContinuousAggregateSpec {
     pub name: String,
     /// Source time-series / hypertable this aggregate reads from.

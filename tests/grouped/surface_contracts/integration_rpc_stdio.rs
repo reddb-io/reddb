@@ -242,7 +242,7 @@ fn question_params_cover_select_insert_update_delete_over_stdio() {
 }
 
 #[test]
-fn ddl_invalidates_stdio_prepared_statements() {
+fn stdio_prepared_statements_survive_a_definition_change() {
     let mut s = StdioSession::spawn();
     let prepared = s.send(
         r#"{"jsonrpc":"2.0","id":1,"method":"prepare","params":{"sql":"SELECT 1 AS value"}}"#,
@@ -263,8 +263,8 @@ fn ddl_invalidates_stdio_prepared_statements() {
         r#"{{"jsonrpc":"2.0","id":3,"method":"execute_prepared","params":{{"prepared_id":{prepared_id},"binds":[1]}}}}"#
     ));
     assert!(
-        execute.contains("prepared_needs_replan"),
-        "DDL must invalidate the prepared statement: {execute}"
+        !execute.contains("\"error\""),
+        "the statement is planned again: {execute}"
     );
     s.close();
 }

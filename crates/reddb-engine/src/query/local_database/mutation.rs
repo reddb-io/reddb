@@ -251,7 +251,11 @@ pub(super) fn plan(
                 let mut fields: BTreeMap<_, _> = final_fields[index].iter().cloned().collect();
                 // All RHS expressions see the same row pre-image.
                 for (name, expression) in &update.assignment_exprs {
-                    fields.insert(name.clone(), context.evaluate(expression, original)?);
+                    let value = context.evaluate(expression, original)?;
+                    enforcer
+                        .ensure_assigned_vector(name, &value)
+                        .map_err(contract_error)?;
+                    fields.insert(name.clone(), value);
                 }
                 let fields = enforcer
                     .normalize_update_at(fields.into_iter().collect(), now_ms)

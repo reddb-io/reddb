@@ -4,6 +4,9 @@ Detect cycles (circular paths) in the graph. Useful for dependency analysis, dea
 
 ## Usage
 
+**Over HTTP, [declare the analysis](../api/http.md#graph-analytics) once before the first call.** Without it,
+the answer is `409`. The SQL commands don't need this.
+
 ```bash
 curl -X POST http://127.0.0.1:5000/graph/analytics/cycles \
   -H 'content-type: application/json' \
@@ -24,19 +27,22 @@ curl -X POST http://127.0.0.1:5000/graph/analytics/cycles \
 
 ```json
 {
-  "ok": true,
   "cycles": [
     {
-      "nodes": ["alice", "bob", "charlie", "alice"],
-      "length": 3,
+      "hop_count": 3,
       "edges": [
-        {"from_rid": 102, "to_rid": 103, "label": "FOLLOWS"},
-        {"from_rid": 103, "to_rid": 104, "label": "FOLLOWS"},
-        {"from_rid": 104, "to_rid": 102, "label": "FOLLOWS"}
+        {"source": "1024", "target": "1025", "edge_type": "follows", "weight": 1},
+        {"source": "1025", "target": "1026", "edge_type": "follows", "weight": 1},
+        {"source": "1026", "target": "1024", "edge_type": "follows", "weight": 1}
+      ],
+      "nodes": [
+        {"id": "1024", "label": "alice", "node_type": "person"},
+        {"id": "1025", "label": "bob", "node_type": "person"},
+        {"id": "1026", "label": "charlie", "node_type": "person"}
       ]
     }
   ],
-  "cycle_count": 1
+  "limit_reached": false
 }
 ```
 
@@ -59,7 +65,7 @@ curl -X POST http://127.0.0.1:5000/graph/analytics/topological-sort \
   -d '{}'
 ```
 
-Topological sort fails if the graph contains cycles. Use cycle detection first to verify.
+If the graph contains a cycle, the answer has `"acyclic": false` and an empty `ordered_nodes`, without an error.
 
 ## Clustering Coefficient
 

@@ -290,6 +290,12 @@ impl<'a> DmlTargetScan<'a> {
                     }
                     candidates => candidates,
                 };
+                let candidates = match candidates {
+                    None if self.limit.is_none() => {
+                        index_store.paged_btree_wide_lookup(self.table, filter)?
+                    }
+                    candidates => candidates,
+                };
                 if let Some(ids) = candidates {
                     let result = self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                     if !index_store.indexed_mutation_active_for(self.table)
@@ -779,10 +785,13 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         } else {
-            // Retain the resident batched-fetch fast path.
-            for entity in manager.get_many(entity_ids).into_iter().flatten() {
-                if !visit(entity)? {
-                    break;
+            // Retain the resident batched-fetch fast path, with a bounded
+            // number of row copies at a time.
+            'batches: for batch in entity_ids.chunks(1024) {
+                for entity in manager.get_many(batch).into_iter().flatten() {
+                    if !visit(entity)? {
+                        break 'batches;
+                    }
                 }
             }
         }

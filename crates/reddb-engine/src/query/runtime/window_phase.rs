@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::{Projection, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowSpec};
+use reddb_rql::projection_literal::decode_projection_literal;
 use reddb_rql::sql_lowering::projection_to_expr;
 use reddb_types::{value_to_canonical_key, CanonicalKey, Value};
 
@@ -102,17 +103,8 @@ fn eval_projection_constant<H: WindowHost>(
         return Ok(None);
     }
     if let Projection::Column(s) = proj {
-        if let Some(lit) = s.strip_prefix("LIT:") {
-            if lit.is_empty() {
-                return Ok(Some(Value::Null));
-            }
-            if let Ok(v) = lit.parse::<i64>() {
-                return Ok(Some(Value::Integer(v)));
-            }
-            if let Ok(v) = lit.parse::<f64>() {
-                return Ok(Some(Value::Float(v)));
-            }
-            return Ok(Some(Value::text(lit.to_string())));
+        if let Some(value) = decode_projection_literal(s) {
+            return Ok(Some(value));
         }
     }
     // Preserve the lowered unary-minus form used by LAG/LEAD defaults.

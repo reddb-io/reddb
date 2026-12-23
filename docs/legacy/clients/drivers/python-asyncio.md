@@ -2,7 +2,7 @@
 
 `reddb-asyncio` is a **pure-Python asyncio driver** for remote RedDB servers — no native build, no PyO3. It speaks RedWire (TCP / TLS) and HTTP REST. Use it when you want an async API and don't need to embed the engine.
 
-- **Package:** [`reddb-asyncio`](https://pypi.org/project/reddb-asyncio/) on PyPI
+- **Package:** `reddb-asyncio`, not published yet
 - **Source:** [`drivers/python-asyncio/`](https://github.com/reddb-io/reddb/tree/main/drivers/python-asyncio)
 - **Status:** Preview
 - **Python:** 3.10+
@@ -10,9 +10,12 @@
 
 ## Install
 
+This package is not published yet. Install it from the source:
+
 ```bash
-pip install reddb-asyncio          # core
-pip install reddb-asyncio[zstd]    # + zstandard (RedWire frame compression)
+git clone --depth 1 https://github.com/reddb-io/reddb.git
+pip install ./reddb/drivers/python-asyncio            # core
+pip install "./reddb/drivers/python-asyncio[zstd]"    # + zstandard (RedWire frame compression)
 ```
 
 ## Quickstart
@@ -23,14 +26,16 @@ from reddb_asyncio import connect
 
 async def main():
     async with await connect("http://localhost:5000") as db:
+        await db.query(
+            "INSERT INTO users (name, age) VALUES ($1, $2)",
+            ["alice", 30],
+        )
         rows = await db.query(
             "SELECT * FROM users WHERE name = $1",
             ["alice"],
         )
         print(rows)
-        await db.insert("users", {"name": "alice", "age": 30})
-        print(await db.get("users", "alice"))
-        await db.delete("users", "alice")
+        await db.query("DELETE FROM users WHERE name = $1", ["alice"])
 
 asyncio.run(main())
 ```
@@ -102,15 +107,15 @@ SQL-injection footgun. The cross-driver contract is tracked in
 [ADR #352](https://github.com/reddb-io/reddb/issues/352).
 
 ```python
-# Scalar params: int / text / null
+# Scalar params: int / text
 rows = await db.query(
-    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS $3",
-    [42, "acme", None],
+    "SELECT id, name FROM users WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL",
+    [42, "acme"],
 )
 
 # Vector param (HNSW / IVF similarity search)
 hits = await db.query(
-    "SEARCH SIMILAR $1 IN embeddings K 5",
+    "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5",
     [[0.1, 0.2, 0.3]],
 )
 ```

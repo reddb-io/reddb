@@ -132,6 +132,141 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
     );
 }
 
+/// B-593: a replica gets its rows from the primary. A checkpoint, a merge or a
+/// reset of its own hides rows that arrive later, also after a takeover.
+#[test]
+fn replica_rejects_every_change_of_branches_and_checkpoints() {
+    use reddb::application::{
+        Author, CreateBranchInput, CreateCommitInput, CreateTagInput, MergeInput, MergeOpts,
+        ResetInput, ResetMode, VcsUseCases,
+    };
+    const REFUSED: &str = "run it on the primary";
+    let author = || Author {
+        name: "test".into(),
+        email: "test@reddb.io".into(),
+    };
+    let path = support::temp_db_file("replica-branches");
+    let exec = |rt: &RedDBRuntime, sql: &str| {
+        rt.execute_query(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let count = |rt: &RedDBRuntime, sql: &str| exec(rt, sql).result.records.len();
+    let (first, second) = {
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("primary open");
+        let checkpoint = |message: &str| {
+            VcsUseCases::new(&rt)
+                .commit(CreateCommitInput {
+                    connection_id: 0,
+                    message: message.into(),
+                    author: author(),
+                    committer: None,
+                    amend: false,
+                    allow_empty: true,
+                })
+                .expect("checkpoint")
+                .hash
+        };
+        exec(&rt, "CREATE TABLE items (id INT)");
+        exec(&rt, "ALTER TABLE items SET VERSIONED = true");
+        exec(&rt, "INSERT INTO items (id) VALUES (1)");
+        let first = checkpoint("first");
+        exec(&rt, "CREATE BRANCH 'work'");
+        exec(&rt, "CREATE TAG 'one'");
+        exec(&rt, "INSERT INTO items (id) VALUES (2)");
+        let second = checkpoint("second");
+        (first, second)
+    };
+    let rt = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path)
+            .with_bounded_disk_residency(false)
+            .with_replication(ReplicationConfig::replica("http://primary:55055")),
+    )
+    .expect("replica open");
+    let vcs = VcsUseCases::new(&rt);
+    let refs = || {
+        let mut all = vcs.branch_list().expect("branches");
+        all.extend(vcs.tag_list().expect("tags"));
+        let mut all: Vec<_> = all.into_iter().map(|r| (r.name, r.target)).collect();
+        all.sort();
+        all
+    };
+    let before = refs();
+    assert_eq!(before.len(), 3, "main, work and one: {before:?}");
+
+    for sql in [
+        "CHECKPOINT 'own'".to_string(),
+        "MERGE work".to_string(),
+        format!("RESET SOFT TO {first}"),
+        format!("RESET MIXED TO {first}"),
+        format!("RESET HARD TO {first}"),
+        format!("CHERRY PICK {second}"),
+        format!("REVERT {second}"),
+        "RESOLVE CONFLICT 'items/1' USING OURS".to_string(),
+        "CREATE BRANCH 'own'".to_string(),
+        "CREATE TAG 'own'".to_string(),
+        "DROP BRANCH 'work'".to_string(),
+        "DROP TAG 'one'".to_string(),
+    ] {
+        assert_read_only_err(rt.execute_query(&sql), &sql, REFUSED);
+        assert_eq!(count(&rt, "SELECT id FROM items"), 2, "rows after {sql}");
+        assert_eq!(refs(), before, "branches and tags after {sql}");
+    }
+
+    let commit = vcs.commit(CreateCommitInput {
+        connection_id: 0,
+        message: "own".into(),
+        author: author(),
+        committer: None,
+        amend: false,
+        allow_empty: true,
+    });
+    assert_read_only_err(commit, "commit", REFUSED);
+    let branch = vcs.branch_create(CreateBranchInput {
+        name: "own".into(),
+        from: None,
+        connection_id: 0,
+    });
+    assert_read_only_err(branch, "branch_create", REFUSED);
+    let tag = vcs.tag(CreateTagInput {
+        name: "own".into(),
+        target: first.clone(),
+        annotation: None,
+    });
+    assert_read_only_err(tag, "tag", REFUSED);
+    let merge = vcs.merge(MergeInput {
+        connection_id: 0,
+        from: "work".into(),
+        opts: MergeOpts::default(),
+        author: author(),
+    });
+    assert_read_only_err(merge, "merge", REFUSED);
+    let reset = vcs.reset(ResetInput {
+        connection_id: 0,
+        target: first.clone(),
+        mode: ResetMode::Hard,
+    });
+    assert_read_only_err(reset, "reset", REFUSED);
+    let pick = vcs.cherry_pick(0, &second, author());
+    assert_read_only_err(pick, "cherry_pick", REFUSED);
+    assert_read_only_err(vcs.revert(0, &second, author()), "revert", REFUSED);
+    let resolve = vcs.conflict_resolve("items/1", reddb::json::Value::String("ours".into()));
+    assert_read_only_err(resolve, "conflict_resolve", REFUSED);
+    assert_read_only_err(vcs.branch_delete("work"), "branch_delete", REFUSED);
+    assert_read_only_err(vcs.tag_delete("one"), "tag_delete", REFUSED);
+    assert_eq!(refs(), before);
+
+    // Reading a branch or an old checkpoint stays possible.
+    let old = format!("SELECT id FROM items AS OF COMMIT '{first}'");
+    assert_eq!(count(&rt, &old), 1);
+    exec(&rt, "CHECKOUT work");
+    assert_eq!(count(&rt, "SELECT id FROM items"), 1);
+    exec(&rt, "CHECKOUT main");
+    assert_eq!(count(&rt, "SELECT id FROM items"), 2);
+}
+
 #[test]
 fn explicit_read_only_flag_rejects_writes_on_standalone() {
     let path = support::temp_db_file("readonly-flag");

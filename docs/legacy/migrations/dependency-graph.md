@@ -197,23 +197,12 @@ FROM red_migration_deps d
 JOIN red_migrations m ON m.name = d.migration_id
 WHERE d.migration_id = 'build_leaderboard_view';
 
--- Migrations with no dependencies (roots of the DAG)
-SELECT name FROM red_migrations
-WHERE name NOT IN (SELECT migration_id FROM red_migration_deps)
-AND status = 'pending';
-
--- Migrations that are ready to apply right now
--- (all dependencies satisfied, none still pending)
-SELECT m.name
-FROM red_migrations m
-WHERE m.status = 'pending'
-AND NOT EXISTS (
-  SELECT 1
-  FROM red_migration_deps d
-  JOIN red_migrations dep ON dep.name = d.depends_on_id
-  WHERE d.migration_id = m.name
-  AND dep.status != 'applied'
-);
+-- Migrations that still wait for another one, and for which one.
+-- Every other pending migration is ready to apply.
+SELECT d.migration_id, d.depends_on_id
+FROM red_migration_deps d
+JOIN red_migrations dep ON dep.name = d.depends_on_id
+WHERE dep.status != 'applied';
 ```
 
 ---

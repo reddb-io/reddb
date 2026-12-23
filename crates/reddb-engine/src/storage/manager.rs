@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::entity::{EntityId, EntityKind, UnifiedEntity};
-use super::metadata::{Metadata, MetadataFilter, MetadataValue};
+use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataValue};
 use super::segment::{
     GraphEntityKind, GrowingSegment, SegmentConfig, SegmentError, SegmentId, SegmentScanCursor,
     SegmentState, UnifiedSegment, ZoneColPred,
@@ -2171,11 +2171,21 @@ impl SegmentManager {
     /// The callback must not re-enter storage or runtime memory admission.
     #[doc(hidden)]
     pub fn get_with<T>(&self, id: EntityId, visit: impl FnOnce(&UnifiedEntity) -> T) -> Option<T> {
+        self.get_with_metadata(id, |entity, _| visit(entity))
+    }
+
+    /// [`Self::get_with`], with a look-up for the entity's metadata fields.
+    #[doc(hidden)]
+    pub fn get_with_metadata<T>(
+        &self,
+        id: EntityId,
+        visit: impl for<'a> FnOnce(&'a UnifiedEntity, &dyn Fn() -> Option<&'a MetadataFields>) -> T,
+    ) -> Option<T> {
         // Growing segment first (most likely for recent inserts)
         if let Some(growing_arc) = self.growing.read().as_ref() {
             let growing = growing_arc.read();
             if let Some(entity) = growing.get(id) {
-                return Some(visit(entity));
+                return Some(visit(entity, &|| growing.metadata_fields(id)));
             }
         }
 
@@ -2184,7 +2194,7 @@ impl SegmentManager {
         for segment in sealed.iter() {
             let seg = segment.read();
             if let Some(entity) = seg.get(id) {
-                return Some(visit(entity));
+                return Some(visit(entity, &|| seg.metadata_fields(id)));
             }
         }
 

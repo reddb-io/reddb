@@ -82,7 +82,7 @@ hand.
 |------|---------|---------|
 | `--log-dir <path>` | parent dir of `--path` + `/logs` | Directory for rotating daily log files |
 | `--log-level <level>` | `info` | trace / debug / info / warn / error (or RUST_LOG expression) |
-| `--log-format <fmt>` | `pretty` on TTY, `json` otherwise | `pretty` (coloured) or `json` (NDJSON) |
+| `--log-format <fmt>` | `pretty` | `pretty` (coloured) or `json` (NDJSON) |
 | `--log-keep-days <N>` | `14` | How many rotated files to keep — janitor purges older |
 | `--no-log-file` | off | Disables file output, stderr-only |
 
@@ -172,7 +172,7 @@ support directory next to the data file (`<data>.red/`):
 
 | Path | Contents |
 |---|---|
-| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives |
+| `<data>.red/logs/audit.log` | Audit log (hash-chained JSON lines) and its rotated `audit.log.<ts>.zst` archives. On a primary or a replica, it is `.audit.log` in the folder of the data file |
 | `<data>.red/tmp/` | Scratch: aggregation spill batches, backup and WAL-archive staging, lease and snapshot staging, credential and control-record transfers |
 
 Both directories are created with mode `0700`. At startup the server locks the
@@ -256,7 +256,7 @@ red replica \
 Check replication status:
 
 ```bash
-red status --bind primary-host:55055
+curl http://primary-host:5000/replication/status
 ```
 
 ## Global CLI Flags
@@ -290,7 +290,7 @@ curl -X POST http://127.0.0.1:5000/config \
   -d '{"ai":{"inference":{"provider":"ollama"},"embeddings":{"provider":"ollama"},"providers":{"ollama":{"models":{"inference":"llama3","embeddings":"nomic-embed-text"}}}}}'
 ```
 
-See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a complete example with all defaults.
+See [`examples/config.json`](https://github.com/reddb-io/reddb/blob/main/examples/config.json) for a longer example.
 
 ### SQL Commands
 
@@ -298,8 +298,8 @@ You can read and write configuration directly from the query engine:
 
 ```sql
 -- Set a config value
-SET CONFIG ai.inference.provider = 'groq'
-SET CONFIG storage.hnsw.ef_search = 100
+SET CONFIG ai.inference.provider = 'groq';
+SET CONFIG storage.hnsw.ef_search = 100;
 
 -- Show all config
 SHOW CONFIG

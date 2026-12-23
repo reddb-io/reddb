@@ -50,10 +50,12 @@ For production, use bulk insert:
 ```bash
 curl -X POST http://127.0.0.1:5000/collections/articles/bulk/vectors \
   -H 'content-type: application/json' \
-  -d '[
-    {"dense": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], "content": "Doc 1", "metadata": {"cat": "a"}},
-    {"dense": [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], "content": "Doc 2", "metadata": {"cat": "b"}}
-  ]'
+  -d '{
+    "items": [
+      {"dense": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], "content": "Doc 1", "metadata": {"cat": "a"}},
+      {"dense": [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], "content": "Doc 2", "metadata": {"cat": "b"}}
+    ]
+  }'
 ```
 
 ## 4. Search
@@ -164,6 +166,9 @@ full-precision reranking:
 VECTOR SEARCH articles SIMILAR TO [0.15,0.42,0.75,0.20,0.58,0.85,0.30,0.65]
 MODE APPROXIMATE LIMIT 5;
 ```
+
+On a replica, use `MODE EXACT`. The approximate search can
+[miss new vectors there](../reference/limitations.md#known-issues).
 
 Approximate candidate selection can miss a true nearest neighbor. Its packed
 scorer still visits the entire index; a small reranking candidate count does not
