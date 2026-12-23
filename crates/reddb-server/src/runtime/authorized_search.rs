@@ -656,6 +656,38 @@ mod frame_regression_tests {
         }
     }
 
+    /// The number of collections is the same before and after.
+    #[test]
+    fn a_table_that_takes_the_place_of_a_dropped_one_can_be_searched_at_once() {
+        use crate::runtime::masking::tests::{as_user, setup_auth_runtime};
+
+        let (runtime, _auth) = setup_auth_runtime();
+        let create = |table: &str| {
+            as_user("admin", Role::Admin, || {
+                for sql in [
+                    format!("CREATE TABLE {table} (body TEXT)"),
+                    format!("INSERT INTO {table} (body) VALUES ('needle')"),
+                ] {
+                    runtime.execute_query(&sql).expect(&sql);
+                }
+            });
+        };
+        let search = |table: &str| {
+            let sql = format!("SEARCH TEXT 'needle' COLLECTION {table}");
+            let found = as_user("analyst", Role::Read, || runtime.execute_query(&sql));
+            assert_eq!(found.expect(&sql).result.records.len(), 1, "{sql}");
+        };
+        create("old_table");
+        search("old_table");
+        let before = runtime.db().store().list_collections().len();
+        as_user("admin", Role::Admin, || {
+            runtime.execute_query("DROP TABLE old_table").expect("drop");
+        });
+        create("new_table");
+        assert_eq!(runtime.db().store().list_collections().len(), before);
+        search("new_table");
+    }
+
     #[test]
     fn search_text_uses_frame_allowlist_and_identity_before_limit() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
