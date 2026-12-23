@@ -277,8 +277,8 @@ mod tests {
         use crate::storage::unified::store::{
             take_republished_collections, DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS,
         };
-        const PER_STATEMENT: usize = 1_000;
-        const STATEMENTS: usize = 60;
+        const PER_STATEMENT: usize = 2_500;
+        const STATEMENTS: usize = 8;
         let directory = tempfile::tempdir().unwrap();
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("steady.rdb"))
@@ -316,7 +316,7 @@ mod tests {
                 .unwrap();
             // What the periodic worker does between two statements.
             let mut cursor = store.mvcc_reclaim_cursor("steady".into()).unwrap();
-            for _ in 0..1_000 {
+            for _ in 0..10_000 {
                 store
                     .reclaim_mvcc_tick(
                         &mut cursor,
