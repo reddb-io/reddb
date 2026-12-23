@@ -137,9 +137,8 @@ docker compose -f docker-compose.vault.yml logs -f
 Then log in:
 
 ```bash
-curl -s http://127.0.0.1:5000/auth/login \
-  -H 'content-type: application/json' \
-  -d "{\"username\": \"admin\", \"password\": \"$(cat secrets/admin_password.txt)\"}"
+jq -R '{username: "admin", password: .}' secrets/admin_password.txt |
+  curl -s http://127.0.0.1:5000/auth/login -H 'content-type: application/json' -d @-
 ```
 
 If the answer has a `token`, the server is ready.
@@ -366,17 +365,18 @@ volumes:
 ```bash
 docker compose -f docker-compose.replica-vault.yml up -d primary
 
-TOKEN=$(curl -s http://127.0.0.1:5000/auth/login \
-  -H 'content-type: application/json' \
-  -d "{\"username\": \"admin\", \"password\": \"$(cat secrets/admin_password.txt)\"}" | jq -r .token)
+TOKEN=$(jq -R '{username: "admin", password: .}' secrets/admin_password.txt |
+  curl -s http://127.0.0.1:5000/auth/login -H 'content-type: application/json' -d @- |
+  jq -r .token)
 ```
 
 **4. Create the replica's user, with only the two rights for replication, and its key:**
 
 ```bash
-curl -sX POST http://127.0.0.1:5000/auth/users \
-  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d "{\"username\": \"replica1\", \"password\": \"$(openssl rand -base64 24)\", \"role\": \"read\"}"
+openssl rand -base64 24 > secrets/replica1_password.txt
+jq -R '{username: "replica1", password: ., role: "read"}' secrets/replica1_password.txt |
+  curl -sX POST http://127.0.0.1:5000/auth/users \
+    -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d @-
 
 curl -sX PUT http://127.0.0.1:5000/admin/policies/replication \
   -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
