@@ -502,11 +502,20 @@ operational-directory
 
 {{- define "reddb.replicationEnv" -}}
 {{- if eq .Values.mode "primary-replica" }}
-{{- with .Values.replication.commitPolicy }}
+{{- $policy := toString .Values.replication.commitPolicy }}
+{{- $ackN := int .Values.replication.commitAckN }}
+{{- if and (eq $policy "ack_n") (lt $ackN 1) }}
+{{- fail "replication.commitPolicy=ack_n needs replication.commitAckN: how many replicas must confirm a write" }}
+{{- else if and $ackN (ne $policy "ack_n") }}
+{{- fail "replication.commitAckN needs replication.commitPolicy=ack_n" }}
+{{- else if eq $policy "ack_n" }}
+{{- $policy = printf "ack_n=%d" $ackN }}
+{{- end }}
+{{- with $policy }}
 - name: RED_PRIMARY_COMMIT_POLICY
   value: {{ . | quote }}
 {{- end }}
-{{- if eq (toString .Values.replication.commitPolicy) "quorum" }}
+{{- if eq $policy "quorum" }}
 # The quorum policy rejects writes without these. The minimum is a majority of
 # all nodes, counting the primary.
 - name: RED_REPLICATION_QUORUM_MODE
@@ -514,13 +523,9 @@ operational-directory
 - name: RED_REPLICATION_QUORUM_MIN_REPLICAS
   value: {{ max 1 (div (add1 (int .Values.replica.replicaCount)) 2) | quote }}
 {{- end }}
-{{- with .Values.replication.commitAckN }}
-- name: RED_PRIMARY_COMMIT_ACK_N
-  value: {{ . | quote }}
-{{- end }}
 {{- with .Values.replication.commitDeadlineMs }}
-- name: RED_PRIMARY_COMMIT_DEADLINE_MS
-  value: {{ . | quote }}
+- name: RED_REPLICATION_ACK_TIMEOUT_MS
+  value: {{ int . | quote }}
 {{- end }}
 {{- end }}
 {{- end -}}
