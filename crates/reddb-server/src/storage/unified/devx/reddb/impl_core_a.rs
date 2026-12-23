@@ -12,18 +12,18 @@ fn flush_local_only_qualification_phase(started: &std::time::Instant, name: &str
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn write_optional_snapshot_sidecar(
-    json: &crate::json::Value,
-    field: &str,
+    bytes: Option<&[u8]>,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(value_hex) = json.get(field).and_then(crate::json::Value::as_str) else {
+    let Some(bytes) = bytes else {
         return Ok(());
     };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, hex::decode(value_hex)?)?;
+    std::fs::write(path, bytes)?;
     Ok(())
 }
 
@@ -436,55 +436,55 @@ impl RedDB {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let mut request = request_auth.request(crate::grpc::proto::Empty {});
-        request.metadata_mut().insert(
-            "x-reddb-replica-id",
-            replica_id.parse().map_err(|_| "invalid replica identity")?,
+        let folder = local_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(folder)?;
+        // A replica that was stopped during the copy leaves its part behind.
+        let prefix = format!(
+            "{}.first-copy-",
+            local_path.file_name().unwrap_or_default().to_string_lossy()
         );
-        let payload = runtime.block_on(async move {
+        for entry in std::fs::read_dir(folder)?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
+        let mut image = tempfile::Builder::new()
+            .prefix(&prefix)
+            .tempfile_in(folder)?;
+        let copy = runtime.block_on(async {
             use crate::grpc::proto::red_db_client::RedDbClient;
             let max_message_bytes = crate::transport::grpc_max_message_bytes();
             let mut client = RedDbClient::connect(endpoint)
                 .await?
                 .max_decoding_message_size(max_message_bytes)
                 .max_encoding_message_size(max_message_bytes);
-            let response = client.replication_snapshot(request).await?;
-            Ok::<String, Box<dyn std::error::Error>>(response.into_inner().payload)
+            crate::replication::replica::fetch_first_copy(
+                &mut client,
+                replica_id,
+                request_auth,
+                image.as_file_mut(),
+            )
+            .await
         })?;
-
-        let json = crate::json::from_str::<crate::json::Value>(&payload)?;
-        let Some(snapshot_hex) = json
-            .get("snapshot_hex")
-            .and_then(crate::json::Value::as_str)
-        else {
+        let Some(copy) = copy else {
             return Ok(None);
         };
-        let snapshot_lsn = json
-            .get("snapshot_lsn")
-            .and_then(crate::json::Value::as_u64)
+        let snapshot_lsn = copy
+            .snapshot_lsn
             .ok_or("replication snapshot omitted its WAL position")?;
-
-        let bytes = hex::decode(snapshot_hex)?;
-        if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Publish the image last. Its presence tells the next boot it can skip bootstrap.
-        let mut image = tempfile::NamedTempFile::new_in(
-            local_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?;
-        std::io::Write::write_all(image.as_file_mut(), &bytes)?;
         image.as_file().sync_all()?;
 
         let metadata_binary_path =
             crate::physical::PhysicalMetadataFile::metadata_binary_path_for(local_path);
-        write_optional_snapshot_sidecar(&json, "metadata_binary_hex", &metadata_binary_path)?;
+        write_optional_snapshot_sidecar(copy.metadata_binary.as_deref(), &metadata_binary_path)?;
 
         let metadata_json_path =
             crate::physical::PhysicalMetadataFile::metadata_path_for(local_path);
-        write_optional_snapshot_sidecar(&json, "metadata_json_hex", &metadata_json_path)?;
+        write_optional_snapshot_sidecar(copy.metadata_json.as_deref(), &metadata_json_path)?;
         image.persist_noclobber(local_path)?;
         Ok(Some(snapshot_lsn))
     }
