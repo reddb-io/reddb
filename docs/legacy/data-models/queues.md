@@ -54,6 +54,9 @@ success waits for durability; other modes retain their configured guarantees.
 WORK retires messages and their metadata; FANOUT retires only that group's state.
 Inside an explicit transaction, the existing queue transaction behavior applies:
 rollback restores message availability for redelivery, not the old reservation.
+**For now, run `QUEUE ACK` outside a transaction:** after a crash, messages that a transaction
+acknowledged can be delivered again. See the
+[known issue](../reference/limitations.md#known-issues).
 Single-message ACK syntax remains supported.
 
 ## Joining queued messages with business data
@@ -120,7 +123,7 @@ CREATE QUEUE tasks WORK
 -- FANOUT mode
 CREATE QUEUE notifications FANOUT
 
--- Bounded queue (stops accepting when full)
+-- Bounded queue (stops accepting when full, see "Size limit")
 CREATE QUEUE tasks MAX_SIZE 10000
 
 -- With message TTL (messages expire after 24 h)
@@ -320,6 +323,13 @@ write to the audit log. Significant overrides (≥ 60 s, or any
 override that lands on a DLQ promotion or drop) emit a
 `queue/nack/override` audit event so operators see decisions that
 re-shape operational risk.
+
+### Size limit
+
+`MAX_SIZE` is exact while one connection writes. A write doesn't count messages that other
+connections are still writing, so with several writers the queue can hold more. Usually that
+is one message more for each other writer. But it is a whole batch, or all messages of an
+open transaction, if that is what the other writer adds.
 
 ### Deliveries after a restart
 
@@ -629,7 +639,7 @@ ALTER TABLE jobs ENABLE TENANCY ON (payload.tenant)
 ```
 
 Or write [row policies](../security/rls.md) for its messages with
-`CREATE POLICY ... ON MESSAGES OF jobs` and enable them with
+`CREATE POLICY ... ON jobs` and enable them with
 `ALTER TABLE jobs ENABLE ROW LEVEL SECURITY`.
 
 Every queue command then acts only on messages that the logged-in user may see:

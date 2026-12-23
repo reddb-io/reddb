@@ -65,7 +65,7 @@
   - [Time-Series](/data-models/timeseries.md)
   - [Hypertables](/data-models/hypertables.md)
   - [Continuous Aggregates](/data-models/continuous-aggregates.md)
-  - [Partition TTL](/data-models/partition-ttl.md)
+  - [Expiry and Retention](/data-models/partition-ttl.md)
   - [Queues & Deques](/data-models/queues.md)
   - [Events](/data-models/events.md)
   - [Event Workflow](/data-models/event-workflow.md)

@@ -216,8 +216,7 @@ Same rules apply: capture the certificate once, never again.
 > proxy, gets `403` until a token is configured. Never expose
 > `/auth/bootstrap` to the public internet during the bootstrap window.
 
-After bootstrap, both endpoints refuse to run again until the vault is
-re-initialized from scratch.
+Always start this server with its certificate and with `--require-auth`.
 
 ---
 

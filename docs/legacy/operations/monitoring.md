@@ -13,6 +13,10 @@ callers. In containers without that capability, the monitor falls back to a
 
 **Non-Linux (macOS, etc.):** Always uses the 30-second poll loop.
 
+**A queue can fill the disk.** An [event queue](../data-models/events.md) without a
+`MAX_SIZE` and without a reader grows without a limit. That includes the queue RedDB creates
+for you.
+
 ### Threshold
 
 Default: emit `OperatorEvent::DiskSpaceCritical` when used% ≥ **90%**.  

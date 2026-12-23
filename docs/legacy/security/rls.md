@@ -171,7 +171,7 @@ CREATE POLICY tenant_vecs ON articles
   USING (metadata.tenant = CURRENT_TENANT());
 
 -- queue messages (payload-scoped)
-CREATE POLICY my_jobs ON MESSAGES OF jobs
+CREATE POLICY my_jobs ON jobs
   USING (payload.user_id = CURRENT_USER());
 
 -- timeseries points (tag-scoped)
@@ -191,9 +191,25 @@ kinds with this problem.
 Separate policies `ON <collection>` combine with `OR`, and each one applies to nodes
 and edges alike. So write one policy for a graph.
 
-At the moment, a policy with `IN (SELECT ...)` doesn't work on a table or a time series:
-it hides every row, or the statement fails. List the values, or compare a column with
-`CURRENT_TENANT()` or `CURRENT_USER()`.
+From v1.62.24, a policy can use `IN` with a subquery that stands on its own:
+
+```sql
+CREATE POLICY own_projects ON tasks
+USING (project_id IN (SELECT project_id FROM members WHERE user_name = CURRENT_USER()));
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+```
+
+Every user needs the `SELECT` right on the table in the subquery, here `members`. Without
+it, every statement on the protected table gives `403`.
+
+- `EXISTS` or `NOT EXISTS` directly in a policy: `CREATE POLICY` gives an error.
+- `EXISTS` inside the subquery, or a column of the protected table inside it: you can create
+  the policy, but every `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the table then gives an
+  error.
+
+Up to v1.62.23, a policy with `IN (SELECT ...)` hides every row of a table, a document
+collection or a time series, and refuses every `INSERT`. List the values there, or compare a
+column with `CURRENT_TENANT()` or `CURRENT_USER()`.
 
 The predicate evaluates against the entity's native fields —
 `metadata` for vectors, `payload` JSON for queue messages, `tags`

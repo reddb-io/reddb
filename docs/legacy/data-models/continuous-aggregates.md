@@ -11,7 +11,8 @@ a [materialized view](../query/views.md) instead.
 
 Run these statements against the **same running server**. Registration
 lives in memory. Opening the file in a new process for each command loses
-the registration.
+the registration. After a restart, `CA_QUERY` returns `NULL` without an error until you
+register and refresh the aggregate again.
 
 ```sql
 CREATE TABLE cpu_samples (

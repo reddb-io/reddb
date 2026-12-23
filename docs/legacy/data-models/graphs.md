@@ -354,7 +354,12 @@ FROM ANY WHERE kind = 'edge' AND collection = 'social' LIMIT 20
 Under ADR 0087, `CollectionModel::Graph` supports two typed profiles surfaced in `red.collections` (`model = 'graph'`):
 
 - **`standard`** (`CREATE GRAPH <name>`): general property graph with nodes, directed weighted edges, traversals, pathfinding, and graph analytics.
-- **`tree`** (`CREATE TREE <name>`): hierarchical tree profile over the same graph storage core.
+- **`tree`** (`CREATE TREE <name> IN <graph> ROOT LABEL <label> MAX_CHILDREN <n>`): hierarchical tree profile over the same graph storage core.
+
+> [!WARNING]
+> **Tree commands stop working after a restart** with the default or the `embedded` storage
+> preset. No data is lost. After each start, run two `UPDATE` statements before you use a
+> tree. See the [known issue](../reference/limitations.md#known-issues).
 
 Graph collections participate in Universal TTL (`WITH TTL` / `WITH EXPIRES AT`). When a `GraphNode` expires, the deadline sweeper automatically cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate. In cluster mode, sweeps run strictly on the Range Owner and replicate node + cascaded edge deletes to hot mirrors.
 

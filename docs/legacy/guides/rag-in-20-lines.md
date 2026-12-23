@@ -134,6 +134,9 @@ every version when you're done. On a server with login, both need a
 user with write access; where policies are in force, the `alter` or `drop`
 action on `collection:<model name>`.
 
+**A registered model is gone after a restart.** `ML_CLASSIFY` then returns `NULL` without an
+error. Keep the JSON, and run `MODEL_REGISTER` again after every start.
+
 ## What you get for free
 
 | You don't have to | Because |

@@ -29,9 +29,10 @@ CREATE COLLECTION order_events KIND stream;
 -- Attach ordered retention (swept strictly on Range Owners in cluster mode)
 ALTER COLLECTION order_events SET RETENTION 7 d;
 
--- Append events via ordinary SQL INSERT
-INSERT INTO order_events (order_id, status) VALUES ('ord-42', 'placed');
-INSERT INTO order_events (order_id, status) VALUES ('ord-42', 'paid');
+-- Append events via ordinary SQL INSERT. With a retention period, always set created_at:
+-- without it, the row is stored but doesn't appear in SELECT.
+INSERT INTO order_events (created_at, order_id, status) VALUES (NOW(), 'ord-42', 'placed');
+INSERT INTO order_events (created_at, order_id, status) VALUES (NOW(), 'ord-42', 'paid');
 
 -- Read in order
 SELECT rid, created_at, order_id, status

@@ -97,8 +97,12 @@ so the writer-lease contract still works without an external service.
 ```bash
 export RED_BACKEND=fs
 export RED_FS_PATH=/var/lib/reddb/backend
+export REDDB_LOCAL_BACKEND_ROOT=/
 red server --path /var/lib/reddb/data.rdb --http-bind 0.0.0.0:5000
 ```
+
+Without `REDDB_LOCAL_BACKEND_ROOT=/`, backups go to the wrong folder. See
+[Check where your online backups are](../operations/backup.md#check-where-your-online-backups-are).
 
 The directory needs to be writable by the RedDB process and durable
 across restarts. Don't point this at NFS / EFS — POSIX advisory

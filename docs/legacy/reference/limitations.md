@@ -24,7 +24,7 @@ RedDB v0.1 (Beta) has the following known limitations:
 | Partition pruning in the planner | Library ready, DDL wiring pending | Pruner (`src/storage/query/planner/partition_pruning.rs`) ships RANGE / LIST / HASH rules with AND tightening + OR widening + conservative fallback. Planner call-site lands in the sprint that follows B5 projections. |
 | Append-only tables | Shipped | `CREATE TABLE ... APPEND ONLY` (or `WITH (append_only = true)`) rejects UPDATE / DELETE at parse time. |
 | Hypertables (time-range partitioning) | Time column and chunk interval | Use `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '1d'`. [Supply fields on insert](../data-models/hypertables.md#sample-fields). |
-| Partition TTL | Shipped via `TTL` keyword | `CREATE HYPERTABLE ... TTL '90d'` attaches a default TTL to each new chunk. Per-chunk overrides + `chunks_expiring_within` preview live on the `HypertableRegistry` programmatic API. See [Partition TTL](../data-models/partition-ttl.md). |
+| `TTL` on a hypertable | Doesn't delete rows | Expired chunks leave the list of chunks, but their rows stay stored. [Delete old rows with `DELETE`](../data-models/partition-ttl.md#delete-old-rows-from-a-hypertable). |
 | Continuous aggregates | Scalar functions | [Register and refresh one measure per name](../data-models/continuous-aggregates.md). Use a materialized view for grouped SQL results. |
 | ClickHouse-style projections | Matcher shipped, maintenance pending | `pick_projection` matcher ships; CDC-driven maintenance + `ALTER TABLE ADD PROJECTION` DDL land in follow-on. |
 | Columnar batch execution + SIMD | Library shipped, planner wiring pending | `ColumnBatch` + operators + AVX2 reducers + rayon parallel reducer pool are unit-tested; planner chooser lands next sprint. |
@@ -112,7 +112,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
 - **After `ALTER TABLE ... ADD COLUMN`, a `DELETE` that sorts by the new column can
   remove the wrong rows, until you restart the server** (measured in v1.62.23, fixed in
-  the next version). There is no error. v1.52.0 doesn't have this problem. This should remove
+  v1.62.24). There is no error. v1.52.0 doesn't have this problem. This should remove
   the user with the lowest phone number. **It removed another one in 23 of our 24
   tests:**
 
@@ -124,7 +124,7 @@ when `id` has a `BTREE` or `UNIQUE` index.
     SELECT id FROM users WHERE id > 4 ORDER BY phone LIMIT 1);
   ```
 
-  **The safe order is: `ADD COLUMN`, restart the server, then write.** With the restart
+  **Up to v1.62.23, the safe order is: `ADD COLUMN`, restart the server, then write.** With the restart
   first, all 24 tests were right, and so were the queries below. Restart again after
   every new `ADD COLUMN`.
 
@@ -150,7 +150,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
   ```
 
   With `NOT IN`, it deletes nothing. An `UPDATE` is affected too: in v1.62.23, it changed
-  every row with `NOT IN`, and none with `IN`. In the same way,
+  every row with `NOT IN`, and none with `IN`. **From v1.62.24, an `UPDATE` or
+  `ON CONFLICT DO UPDATE ... WHERE` with `AS OF` in a subquery is an error and changes
+  nothing.** In the same way,
   `SELECT email FROM (SELECT email FROM users AS OF TAG 'v1') u` returns the current
   values, and so does `AS OF` in a subquery in the select list.
 
@@ -363,6 +365,23 @@ when `id` has a `BTREE` or `UNIQUE` index.
   The old primary reports `healthy` as a replica, although its data is different. If
   a failover has already happened on your servers, compare their rows and don't rely
   on that status.
+- **With `VERSIONED` tables and other `VERSIONED` collections, work on a branch, `MERGE` and
+  `RESET` leave wrong data in `main` on replicas** (measured in v1.62.23 and v1.62.24; a fix
+  is planned). Rows that you update or delete on a branch disappear from `main` there. Merged
+  rows don't arrive. After a `RESET`, the table can look empty after the next change, and new
+  rows stay hidden. If the replica takes over, it stays like that. The primary isn't affected.
+
+  After each of these, start each replica again with an empty data folder and wait until it
+  has caught up. **After a `RESET`, or a `MERGE` into a `main` that has no new checkpoint of
+  its own, even the new replica is only right at its start:** rows that you update or delete
+  later stay there in their old form. Don't read these collections from a replica then, and
+  start it again with an empty folder right before a planned takeover.
+- **Run branch commands only on the primary** (measured in v1.62.23 and v1.62.24; a fix is
+  planned). A replica accepts `CHECKPOINT`, `MERGE`, `RESET` and `REVERT` and changes its own
+  copy. Later changes from the primary can stay hidden there, also after the replica becomes
+  the primary. If one of these commands ran on a replica, build that replica again from an
+  empty folder before a takeover. Reading a branch with `CHECKOUT` and reading an old
+  checkpoint with `AS OF` are safe on a replica.
 - **After a manual promotion, a replica can miss rows and still report `healthy`**
   (measured in v1.62.23). This happens if it keeps its old folder, gets the new term,
   and has rows that the promoted server never received. Start every other server with
@@ -370,6 +389,14 @@ when `id` has a `BTREE` or `UNIQUE` index.
   [the promotion steps](../operations/runbook.md#3-failover-and-promotion). Without
   the new term, a server gets no new rows. Its status is `connecting`, with
   `incoming term 1 is behind current term 2`, but `/health/ready` still answers `200`.
+- **A replica that reports `stalled_gap` has stopped** (measured in v1.62.23). Check `GET /replication/status` on
+  each replica. A replica in this state gets no more changes, and it can miss changes that the
+  primary confirmed. The primary keeps them all. **Don't promote this replica.** Do this, in
+  this order:
+  1. Make sure that the primary has free disk space.
+  2. Restart the primary.
+  3. Build every replica again from an empty folder. See
+     [Before you start a new replica](../deployment/replication.md#before-you-start-a-new-replica).
 - **After a crash of the primary, a replica can keep old or deleted rows** (measured in
   v1.62.23, not fixed in v1.62.24). If the primary stops suddenly while it runs a single
   `UPDATE` or `DELETE`, the replica can miss that change for good. Later confirmed
@@ -765,6 +792,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   DELETE FROM docs WHERE docs.body.deep.org NOT IN ('globex', 'umbra')
   ```
 
+  This still deletes documents without the field. To keep them, add
+  `AND docs.body.deep.org IS NOT NULL`. The same is true for the examples in the next two
+  entries.
+
   In a `SELECT` that gives the table an alias, write the alias instead, such as
   `d.body.deep.org`. Use this form only if your documents don't have their own field
   called `body`.
@@ -794,12 +825,26 @@ when `id` has a `BTREE` or `UNIQUE` index.
     WHERE docs.body.deep.org NOT IN ('globex', 'umbra'))
   ```
 
+  From v1.62.24, an `UPDATE` with the first subquery changes every such document too. Up to
+  v1.62.23, it changes nothing.
+
   `JSON` columns in tables have the same problem in a `JOIN`. Write only the table name or
   alias there, without `body.`: `orders.info.city`.
 
   Use the same form in `ORDER BY`, with and without a `JOIN`. `ORDER BY deep.n` can sort
   documents in the wrong order, and a `DELETE` with `ORDER BY` and `LIMIT` in its subquery
   then removes the wrong ones. `ORDER BY docs.body.deep.n` is right.
+
+  **In a `JOIN`, this form isn't enough for `GROUP BY` and for functions.** `GROUP BY
+  docs.body.address.city` returns one group with `NULL`, `SUM` and `AVG` return `NULL`, and
+  `COUNT` returns 0. Take the fields out of the object before the `JOIN`:
+
+  ```sql
+  SELECT d.city AS city, COUNT(*) AS c, SUM(d.n) AS total
+  FROM (SELECT no, docs.body.address.city AS city, docs.body.address.n AS n FROM docs) d
+  JOIN sales s ON s.doc_no = d.no
+  GROUP BY d.city
+  ```
 
   **With three or more tables in the `JOIN`, this form alone isn't enough.** See the next
   entry.
@@ -817,6 +862,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     JOIN stores t ON t.id = s.store_id
     WHERE d.body.deep.org NOT IN ('globex', 'umbra'))
   ```
+
+  From v1.62.24, an `UPDATE` with this subquery changes every such document too. Up to
+  v1.62.23, it changes nothing.
 
   **Take the field out of the object before the `JOIN`:**
 
@@ -1187,18 +1235,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   restart and `red compact` don't change that. A new column with the same name
   shows the old values again.
 
-  To remove the values, empty the column too. This also works if you dropped it
+  To hide the values from queries, empty the column too. This also works if you dropped it
   long ago:
 
   ```sql
   UPDATE users SET phone = NULL;
   ALTER TABLE users DROP COLUMN phone;
-  VACUUM users;
   ```
 
-  After the `UPDATE`, queries no longer show the values, but they can stay in the
-  database file until the `VACUUM`. Some values can stay in the file after that too, so
-  treat the folder and its backups as still containing them. Two places still keep them:
+  After the `UPDATE`, queries no longer show the values. **Old values can stay in the
+  database file, also after `red compact`, and we have no tested way to remove them
+  from it yet.** Treat the data folder as still containing them. Two other places also
+  keep them:
   - **Backups** from before. Delete those yourself.
   - **A table with `VERSIONED = true`.** `AS OF` still shows the old values, and
     they stay in the file, also after `VACUUM FULL` and `red compact`. To hide them
@@ -1214,6 +1262,27 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `INSERT INTO c DOCUMENT ... ON CONFLICT`, some statements fail with
   `serialization conflict` and change nothing. Run a failed statement again.
   With 8 clients writing to one key, about 28% of the statements failed this way.
+- **Trees stop working after a restart** (not new: measured in v1.62.23 and v1.62.24; a fix
+  is planned). With the default or the `embedded` storage preset, the tree calls of a graph
+  (`TREE VALIDATE`, inserting, moving or deleting tree nodes) fail after the server was
+  restarted. The message says that the root node is missing. No nodes or edges are lost, and
+  normal reads of the graph return them. The `serverless` preset isn't affected.
+
+  **After each start, change every node and every edge of the graph once, before you use the
+  tree:**
+
+  ```sql
+  UPDATE forest NODES SET touched = 1;
+  UPDATE forest EDGES SET touched = 1;
+  ```
+
+  Replace `forest` with the name of your graph. `touched` is a new property; any name that
+  you don't use is fine. Run both statements without a `WHERE`. Then check the result with
+  `TREE VALIDATE forest.org`, where `org` is the name of your tree. The property stays in
+  every node and edge. Setting it again after the next start changes nothing else.
+
+  **Don't run `DROP TREE` after a restart before you have run the two `UPDATE` statements.**
+  It reports success, but leaves the nodes in the graph.
 - **Up to v1.62.23, a condition on a column that was added to a graph can read it
   as `NULL`.** After `ALTER TABLE g ADD COLUMN town TEXT`, `WHERE town = 'Rio'`
   finds nothing in `SELECT`, `UPDATE` and `DELETE`.
@@ -1227,10 +1296,39 @@ when `id` has a `BTREE` or `UNIQUE` index.
 - A unique index on a graph does not reject a second node with the same value.
   `INSERT INTO g NODE ... ON CONFLICT` adds another node instead of using the
   existing one.
+- **Online backups with `RED_BACKEND=fs` or `nfs` can be in the wrong folder** (not new:
+  measured in v1.62.23 and v1.62.24; a fix is planned). With an absolute path, such as
+  `RED_FS_PATH=/mnt/backups/reddb`, only a copy of the newest backup arrives there. All
+  snapshots go to the folder where the server was started, followed by that path. They can
+  then be on the same disk as the database, and be lost together with it. The server still
+  answers `"uploaded": true`. Look for the `.snapshot` files in
+  `/mnt/backups/reddb/clusters/dev/snapshots`. If they aren't there, copy them from the start
+  folder to a safe place and set `REDDB_LOCAL_BACKEND_ROOT=/`. Windows paths with a drive
+  letter aren't affected. See
+  [Check where your online backups are](../operations/backup.md#check-where-your-online-backups-are).
+- **With `RED_LEASE_REQUIRED=true`, a restart after a crash can drop the newest rows** (not
+  new: measured in v1.62.23 and v1.62.24, with a folder as the store). The server can load
+  the older copy from the remote store over newer rows on its own disk. There is no error.
+  A normal stop is safe: it updates the copy first.
+
+  **After a crash, copy the data folder before you start the server again.** The newer rows
+  are in that copy. To read them, start a server on it without `RED_LEASE_REQUIRED`.
+- **You have no regular backups if you relied on `RED_BACKUP_INTERVAL_SECS`** (not new:
+  measured in v1.62.23 and v1.62.24). This variable has no effect, although several of our
+  examples used it. Check the date of your newest `.snapshot` file. Where an online backup
+  works, [turn on regular backups with two settings](../operations/backup.md#make-online-backups-regularly).
+  Everywhere else, copy the stopped server regularly. The server never removes old online
+  backups, and each one is a full copy, so delete old ones yourself before they fill the disk.
 - Use a [stopped copy of the whole data folder](../operations/backup.md) as your
   backup, never only the `.rdb` file: such a copy can open without an error and
   have fewer rows. Online backup works only for a single file without a vault,
   and restores only to the moment of a backup. Official builds have no S3.
+- **A prepared statement stops working after a change of definitions** (measured in v1.62.23
+  and v1.62.24; a fix is planned). Over the PostgreSQL port and RedWire, a statement that was
+  prepared before a `CREATE TABLE`, `DROP TABLE` or a similar change fails with
+  `prepared_needs_replan`, also if the change was in a different table. Running it again
+  doesn't help: prepare it again, or reconnect. Connection pools that keep prepared
+  statements may have to reconnect too.
 - **`SET TENANT` does not last over a network connection** (measured in
   v1.62.23). Over HTTP, RedWire and the PostgreSQL port the server answers with
   success, but the next statement has no tenant: it finds no rows, and an
@@ -1308,6 +1406,36 @@ when `id` has a `BTREE` or `UNIQUE` index.
   already happened, change the queue to `DURABLE` again. The messages are delivered once
   their deadline has passed. See
   [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart).
+- **A crash can bring back queue messages that a transaction had already removed** (not new:
+  measured in v1.62.23 and v1.62.24). `QUEUE ACK`, `QUEUE POP`, `QUEUE PURGE` and
+  `QUEUE MOVE` inside `BEGIN … COMMIT` can be lost if the server is killed or loses power
+  after the `COMMIT`. This also applies to a `QUEUE NACK` that uses up the last attempt. After
+  the restart, the messages are delivered again. Other changes in the same transaction, such as
+  an `INSERT`, are kept, so the same work can be done twice.
+
+  On a single server, this happens when it stops right after the `COMMIT`. On a primary, it
+  can still happen much later. A normal stop is safe.
+
+  **Store the result first, then run `QUEUE ACK` outside a transaction.** If the server stops
+  between the two steps, the message is delivered again. So save its ID with the result, and
+  skip messages that you have already handled.
+- **On a primary with replicas, a queue read can fail and still use up a delivery** (not
+  new: measured in v1.62.23; a fix is planned). This happens when the primary can't write its
+  replication log, for example because the disk is full. `QUEUE READ` then answers `404` with
+  `queue '...' not found`, but the server has already counted the delivery. The message
+  comes back when its lock ends, by default after 30 seconds, with one attempt used.
+  After as many failed reads as the queue allows attempts, 3 by default, the message goes to
+  the dead-letter queue. Without a dead-letter queue, it is removed, although no consumer has
+  seen it. `QUEUE ACK` can give the same error although the message is acknowledged.
+
+  Free disk space first, and give queues with important messages a dead-letter queue.
+
+  A `WORK` queue created with `LEASE_DURABILITY VOLATILE` doesn't have this problem when it
+  is read. But after a restart, every message that was received and not acknowledged is
+  delivered again at once, and its attempts start again at 1. See
+  [Deliveries after a restart](../data-models/queues.md#deliveries-after-a-restart). Don't
+  change an existing queue to `VOLATILE` while workers still hold messages, see the entry
+  above.
 - **Some changes send no event to a subscribed queue** (measured in v1.62.23, not fixed
   in v1.62.24). The change is stored, and there is no error:
   - an inserted document, with `INSERT` or over HTTP, one at a time or in bulk;
@@ -1331,6 +1459,18 @@ when `id` has a `BTREE` or `UNIQUE` index.
   that field to detect a repeated message.
 - `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an
   error. [Compare the counts](../query/events.md).
+- **Over RedWire, a `QueryBinary` request can miss rows on a server without a login**
+  (measured in v1.52.0 and v1.62.23, not fixed in v1.62.24). It can happen to:
+  - rows that you inserted one at a time with a column left out, after the next restart
+  - rows that you inserted after `DROP COLUMN` and `ADD COLUMN`
+
+  `SELECT ... WHERE id = 2` then finds nothing, although the row exists. After
+  `DROP COLUMN` and `ADD COLUMN`, a query can also return the wrong rows if the table has
+  an index on two columns and the query has a condition on a third column and sorts by it
+  with `DESC`. We saw this on an in-memory server.
+
+  The stored data is right. Use HTTP or `QueryWithParams` requests, as the current
+  JavaScript client does. Rebuilding the index or restarting the server doesn't help.
 - After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their
   IDs, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
 - `ROLLBACK MIGRATION` is always refused. To undo a migration, write a new one
@@ -1342,6 +1482,10 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `POST /checkpoint`, also after a restart (measured in v1.62.23). Reads and
   writes still work, but a load balancer may stop sending requests. Send
   `POST /checkpoint` right after the rebuild.
+- After `POST /export`, `/health` and `/ready` answer 503 until the next
+  `POST /checkpoint`, also after a restart (not new: measured in v1.62.23, not fixed in
+  v1.62.24). Reads and writes still work, and `/health/ready` and `/health/live` still answer
+  200. Send `POST /checkpoint` right after every export.
 - `POST /indexes/{name}/warmup` always fails for a graph or vector index, and
   marks it as `failed` (measured in v1.62.23). Searches still work. The next
   write followed by a checkpoint clears the mark.
@@ -1358,6 +1502,45 @@ when `id` has a `BTREE` or `UNIQUE` index.
   SELECT id FROM kb WHERE embedding IS NULL;
   UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL;
   ```
+
+- **Hypertables never delete old rows by themselves** (not new: measured in v1.62.23, not
+  fixed in v1.62.24). `TTL`, `HYPERTABLE_SET_TTL` and `HYPERTABLE_DROP_CHUNKS_BEFORE` leave
+  all rows stored. `COUNT(*)` and `SUM` still include them, but a `SELECT` with a filter on
+  the time column can leave them out. There is no error. The functions `drop_chunks` and
+  `add_retention_policy`, which earlier versions of this documentation named, don't exist.
+
+  **Delete the rows yourself:**
+
+  ```sql
+  ALTER TABLE access_log SET APPEND_ONLY = false;
+  DELETE FROM access_log WHERE ts < 1714000000000000000;
+  ALTER TABLE access_log SET APPEND_ONLY = true;
+  ```
+
+  `CREATE TIMESERIES … RETENTION` does delete rows, counted from their insertion.
+  `CREATE METRICS … RETENTION` deletes samples only when you call `POST /retention/apply`.
+  `ALTER COLLECTION … SET RETENTION` on a time series and `POST /logs/{name}/retention`
+  succeed without an error, but delete nothing.
+  See [Expiry and Retention](../data-models/partition-ttl.md).
+- **`SUM` over a time range of a hypertable can change from a whole number to a `FLOAT`**
+  (in versions since v1.62.20; a fix is planned). The sum itself stays right. But once newer
+  rows have started the next chunk and a checkpoint has run, a calculation with the sum can
+  give another result: `270 / 4` is `67` before that and `67.5` after it. Dividing by `4.0`
+  doesn't avoid this. Give the sum a fixed type in an outer query:
+
+  ```sql
+  SELECT CAST(s AS FLOAT) / 4 AS quarter
+  FROM (SELECT SUM(value) AS s FROM cpu WHERE ts BETWEEN 2 AND 7) x;
+  ```
+
+  Use `CAST(s AS INTEGER)` if you want a whole number.
+- **In a stream with a retention period, a row without `created_at` doesn't appear in
+  `SELECT`** (not new: measured in v1.62.23, not fixed in v1.62.24). The row is stored, and
+  `COUNT(*)` includes it. Always write `created_at` in the `INSERT`, with `NOW()`.
+- **Aggregates from `CA_REGISTER` and models from `MODEL_REGISTER` are gone after a restart**
+  (not new: measured in v1.62.23, not fixed in v1.62.24). `CA_QUERY` and `ML_CLASSIFY` then
+  return `NULL` without an error. Register both again after every start, and run
+  `CA_REFRESH`.
 
 Window functions, CTEs (including recursive), and basic aggregates
 are **landed** — earlier revisions of this doc listed them as

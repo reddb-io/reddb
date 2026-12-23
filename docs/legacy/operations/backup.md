@@ -10,6 +10,20 @@ below.
 > it. A copy without them can open normally and have fewer rows, without an
 > error.
 
+> [!WARNING]
+> **Do you make online backups with `RED_BACKEND=fs` or `nfs`? Your older backups can be
+> in the wrong folder.** With a path like `RED_FS_PATH=/mnt/backups/reddb`, only the newest
+> backup arrives there. All the others are in the folder where the server was started, often
+> on the same disk as the database. The answer still says `"uploaded": true`.
+> With our Docker image, the wrong folder is on the data volume.
+> [Check your online backups](#check-where-your-online-backups-are) now.
+
+> [!WARNING]
+> **`RED_BACKUP_INTERVAL_SECS` has no effect.** If you relied on it, you have no regular
+> backups. Check the date of your newest `.snapshot` file, and
+> [turn on regular online backups](#make-online-backups-regularly) or copy the stopped server
+> regularly.
+
 ## Make a backup
 
 ### With systemd or a plain binary
@@ -102,6 +116,7 @@ This example uses a folder on another disk or machine as the remote store:
 ```bash
 export RED_BACKEND=fs
 export RED_FS_PATH=/mnt/backups/reddb
+export REDDB_LOCAL_BACKEND_ROOT=/
 red server --path /var/lib/reddb/data.rdb --storage-preset embedded \
   --http --http-bind 127.0.0.1:5000
 curl -X POST http://127.0.0.1:5000/admin/backup
@@ -112,6 +127,28 @@ answer is `"ok": true` with `"uploaded": false`, and no copy has left the
 server. From v1.62.24, the request fails if the store in `RED_BACKEND` can't be
 used. Earlier versions also answered `"ok": true` then.
 
+**On Linux and macOS, always set `REDDB_LOCAL_BACKEND_ROOT=/` with an absolute
+`RED_FS_PATH`.** Without it, the backups go to the wrong folder. On Windows, a path with a
+drive letter, such as `D:\backups`, goes to the right folder. Don't set the variable to `/`
+there: the server then doesn't start. After the first backup, look for a file that ends in
+`.snapshot`:
+
+```bash
+ls /mnt/backups/reddb/clusters/dev/snapshots
+```
+
+With the unit of `scripts/install-systemd-service.sh`, the server can only write to its data
+folder. Run `sudo systemctl edit reddb`, add these lines, and restart the server. Without
+`ReadWritePaths`, the backup fails with `Read-only file system`:
+
+```ini
+[Service]
+ReadWritePaths=/mnt/backups/reddb
+Environment=RED_BACKEND=fs
+Environment=RED_FS_PATH=/mnt/backups/reddb
+Environment=REDDB_LOCAL_BACKEND_ROOT=/
+```
+
 The refused setups answer with status 500 and `online backup of paged or
 operational-directory stores requires a checkpoint-consistent physical bundle`.
 Use a stopped copy there.
@@ -119,6 +156,71 @@ Use a stopped copy there.
 **The official builds don't include S3.** `RED_BACKEND=s3` needs your own build
 with the Cargo feature `backend-s3`. The official builds support `fs`, `nfs` and
 `http`.
+
+### Check where your online backups are
+
+This concerns every server with `RED_BACKEND=fs` or `nfs` and an absolute `RED_FS_PATH`, if
+`REDDB_LOCAL_BACKEND_ROOT` isn't set. In this example, `RED_FS_PATH` is
+`/mnt/backups/reddb`, and the server was started in `/var/lib/reddb`.
+
+1. **Look for the snapshots:** `ls /mnt/backups/reddb/clusters/dev/snapshots`. If the folder
+   is missing or the last backup isn't in it, your server is affected. A file `data.rdb` in
+   `/mnt/backups/reddb/clusters/dev` doesn't prove the opposite: it is a copy of the newest
+   backup only, and each backup replaces it.
+2. **Find the other backups.** They are in the start folder, followed by the whole path of
+   `RED_FS_PATH`: `/var/lib/reddb/mnt/backups/reddb`. With our Docker image, that is
+   `/data` and the path, for example `/data/backups`. With our systemd unit, the start folder
+   is the data folder. If you don't know it, search for the files:
+   `find / -name '*.snapshot' 2>/dev/null`.
+3. **Copy them to a safe place,** on another disk or machine, before you change anything:
+
+   ```bash
+   cp -a /var/lib/reddb/mnt/backups/reddb /safe/place/reddb-online-backups
+   ```
+
+4. Stop the server. Copy the same files to the right folder, so that you can list and restore
+   them together with the new ones:
+
+   ```bash
+   cp -a /var/lib/reddb/mnt/backups/reddb/. /mnt/backups/reddb/
+   ```
+
+5. Set `REDDB_LOCAL_BACKEND_ROOT=/` and start the server.
+6. Make a backup, and check that a new file is in
+   `/mnt/backups/reddb/clusters/dev/snapshots`. Delete the files in the start folder only
+   after that.
+
+### Make online backups regularly
+
+The server can repeat the online backup by itself, but only in a setup where an online backup
+works. **First make one with `POST /admin/backup` and check where it is.** Then turn on one
+backup a day (86400 seconds):
+
+```bash
+curl -X PUT http://127.0.0.1:5000/config/backup.enabled -d '{"value": true}'
+curl -X PUT http://127.0.0.1:5000/config/backup.interval_secs -d '{"value": 86400}'
+```
+
+**Restart the server after that.** The settings have no effect before. Then
+`curl http://127.0.0.1:5000/backup/status` must show `"running":true` and
+`"interval_secs":86400`.
+
+- **The first backup is made one whole interval after the start.** Each restart begins the
+  wait again. A server that restarts every night never makes a daily backup this way: call
+  `POST /admin/backup` from your own job instead.
+- **Watch `total_failures` in `/backup/status`.** A failed backup is counted there, and the
+  server tries again only after the next interval.
+- **The server never removes old backups, and each one is a full copy.** They fill the disk if
+  you don't delete them. Use your own daily job. This one keeps the newest 14:
+
+  ```bash
+  cd /mnt/backups/reddb/clusters/dev/snapshots &&
+    ls -t *.snapshot | tail -n +15 |
+    while read -r f; do rm -- "$f" "$f.manifest.json"; done
+  ```
+
+The environment variable `RED_BACKUP_INTERVAL_SECS` has no effect.
+`SET CONFIG backup.interval_secs` doesn't change the interval either: use `PUT /config`.
 
 ### Restore an online backup
 

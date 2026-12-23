@@ -228,6 +228,36 @@ LIMIT 20
 
 This works best when the fields you need are at the top level of the document body.
 
+### Fields inside an object
+
+Write the full name of such a field everywhere: the table name or its alias, then `body.`,
+then the path.
+
+```sql
+SELECT id, events.body.address.city AS city
+FROM events
+WHERE events.body.address.city = 'Rome'
+ORDER BY id
+```
+
+`<>`, `NOT IN`, `NOT (...)` and `NOT LIKE` also match documents without this field. In an
+`UPDATE` or `DELETE`, leave those documents out with `IS NOT NULL`:
+
+```sql
+DELETE FROM events
+WHERE events.body.address.city NOT IN ('Rome')
+  AND events.body.address.city IS NOT NULL
+```
+
+- Use the form with `body.` only if your documents don't have their own field called `body`.
+- In a `JOIN`, this form isn't enough for `GROUP BY` and `SUM`, or with three or more tables.
+  Take the field out in a subquery first, as shown in
+  [Known Issues](../reference/limitations.md#known-issues).
+- For a `JSON` column in a table, leave out `body.`: `orders.info.city`. A function around
+  such a field in `WHERE` gives an error if `info` is `NULL` in a row, and nothing changes.
+  Leave those rows out first:
+  `WHERE orders.info IS NOT NULL AND UPPER(orders.info.city) = 'ROME'`.
+
 Via HTTP:
 
 ```bash
@@ -351,9 +381,8 @@ LIMIT 100
 RETURNING rid
 ```
 
-`WHERE` and `SET` see top-level body fields plus the public envelope. Nested
-paths (e.g. `body.details.x`) are not part of the first multi-model update
-version — use the JSON-patch endpoint above for those. Compound assignment
+`WHERE` and `SET` see top-level body fields plus the public envelope. In `WHERE`, write
+the [full name](#fields-inside-an-object) of a field inside an object. Compound assignment
 requires an existing, non-null numeric field; missing, null, non-numeric, or
 arithmetic errors abort the whole statement.
 

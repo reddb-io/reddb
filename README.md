@@ -57,7 +57,7 @@ CREATE TIMESERIES cpu_metrics RETENTION 90 d
 INSERT INTO cpu_metrics (metric, value, tags) VALUES ('cpu.idle', 95.2, {"host": "srv1"})
 
 -- 📦 Hypertables (logs, events, telemetry)
-CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d'
+CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d'
 
 -- 📑 Append-only (audit, ledger, immutable)
 CREATE TABLE audit_log (id BIGINT, action TEXT) APPEND ONLY
