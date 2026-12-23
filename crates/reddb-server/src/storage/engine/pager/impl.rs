@@ -1728,6 +1728,10 @@ mod tests {
             }
             pager.sync().expect("sync() should succeed");
         }
+        // Without the list of recently used pages: only a page on disk gets a hint.
+        let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            &path,
+        ));
 
         // Reopen cold and exercise split readahead_distance / combine_distance.
         {
