@@ -702,7 +702,7 @@ pub(super) fn collections_snapshot(
             .collect::<Vec<_>>(),
     );
     let store = runtime.db().store();
-    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref());
+    let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
     let needs_on_disk_bytes = collections_query_needs_column(query, "on_disk_bytes");
     let needs_entities = collections_query_needs_column(query, "entities");
 
@@ -961,16 +961,16 @@ pub(super) fn stats_snapshot(
 
         match collection.model {
             CollectionModel::TABLE => {
-                append_table_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_table_stats(&mut rows, &schema, store.as_ref(), &collection.name)?;
             }
             CollectionModel::Document => {
-                append_document_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_document_stats(&mut rows, &schema, store.as_ref(), &collection.name)?;
             }
             CollectionModel::KV => {
-                append_kv_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_kv_stats(&mut rows, &schema, store.as_ref(), &collection.name)?;
             }
             CollectionModel::GRAPH => {
-                append_graph_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_graph_stats(&mut rows, &schema, store.as_ref(), &collection.name)?;
             }
             CollectionModel::Vector => {
                 append_vector_stats(
@@ -980,7 +980,7 @@ pub(super) fn stats_snapshot(
                     &collection.name,
                     collection.vector_dimension,
                     collection.vector_metric,
-                );
+                )?;
             }
             CollectionModel::Queue => {
                 let attempts =
@@ -992,10 +992,10 @@ pub(super) fn stats_snapshot(
                     store.as_ref(),
                     &collection.name,
                     &attempts,
-                );
+                )?;
             }
             CollectionModel::TIME_SERIES => {
-                append_timeseries_stats(&mut rows, &schema, store.as_ref(), &collection.name);
+                append_timeseries_stats(&mut rows, &schema, store.as_ref(), &collection.name)?;
             }
             _ => {}
         }
@@ -1298,11 +1298,11 @@ fn append_table_stats(
     schema: &Arc<Vec<Arc<str>>>,
     store: &UnifiedStore,
     collection: &str,
-) {
+) -> RedDBResult<()> {
     let Some(analyzed) =
-        crate::storage::query::planner::stats_catalog::analyze_collection(store, collection)
+        crate::storage::query::planner::stats_catalog::analyze_collection(store, collection)?
     else {
-        return;
+        return Ok(());
     };
 
     rows.push(stats_row(
@@ -1335,6 +1335,7 @@ fn append_table_stats(
             Value::Array(most_common_values(column.mcv.as_ref())),
         ));
     }
+    Ok(())
 }
 
 /// Legacy positional records get names from the collection schema without
@@ -1361,17 +1362,17 @@ fn append_document_stats(
     schema: &Arc<Vec<Arc<str>>>,
     store: &UnifiedStore,
     collection: &str,
-) {
+) -> RedDBResult<()> {
     let mut row_count = 0usize;
     let mut field_names = std::collections::BTreeSet::new();
     let mut key_counts = BTreeMap::<String, u64>::new();
     let mut type_counts = BTreeMap::<String, BTreeMap<&'static str, u64>>::new();
 
     let Some(manager) = store.get_collection(collection) else {
-        return;
+        return Ok(());
     };
     let column_schema = manager.column_schema();
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
@@ -1401,7 +1402,7 @@ fn append_document_stats(
         }
         field_names.extend(body_fields.into_iter().map(|(name, _)| name));
         true
-    });
+    })?;
 
     rows.push(stats_row(
         schema,
@@ -1410,41 +1411,41 @@ fn append_document_stats(
         "row_count",
         Value::UnsignedInteger(row_count as u64),
     ));
-    for name in field_names {
-        // Revisit borrowed rows for one column at a time. The analyzer bounds
-        // its samples; decoded document fields live for just one row, never
-        // alongside a materialized copy of every document in the collection.
-        let column = crate::storage::query::planner::stats_catalog::analyze_column_scan(
-            &name,
-            row_count,
-            |visit| {
-                manager.for_each_entity(|entity| {
-                    let EntityData::Row(row) = &entity.data else {
-                        return true;
-                    };
-                    if let Some(value) =
-                        stats_row_field(row, column_schema.as_deref().map(Vec::as_slice), &name)
-                    {
-                        visit(Some(value));
-                    } else {
-                        let body_fields = stats_row_field(
-                            row,
-                            column_schema.as_deref().map(Vec::as_slice),
-                            "body",
-                        )
+    // Decoded document fields live for just one row, never alongside a
+    // materialized copy of every document in the collection.
+    let field_names: Vec<String> = field_names.into_iter().collect();
+    let columns = crate::storage::query::planner::stats_catalog::analyze_columns(
+        &manager,
+        &field_names,
+        row_count,
+        |entity, names, observe| {
+            let EntityData::Row(row) = &entity.data else {
+                return false;
+            };
+            let columns = column_schema.as_deref().map(Vec::as_slice);
+            let mut body_fields = None;
+            for (index, name) in names.iter().enumerate() {
+                if let Some(value) = stats_row_field(row, columns, name) {
+                    observe(index, Some(value));
+                    continue;
+                }
+                let body_fields = body_fields.get_or_insert_with(|| {
+                    stats_row_field(row, columns, "body")
                         .and_then(document_body_top_level_fields)
-                        .unwrap_or_default();
-                        visit(
-                            body_fields
-                                .iter()
-                                .find(|(field, _)| field == &name)
-                                .map(|(_, value)| value),
-                        );
-                    }
-                    true
+                        .unwrap_or_default()
                 });
-            },
-        );
+                observe(
+                    index,
+                    body_fields
+                        .iter()
+                        .find(|(field, _)| field == name)
+                        .map(|(_, value)| value),
+                );
+            }
+            true
+        },
+    )?;
+    for column in columns {
         rows.push(stats_row(
             schema,
             collection,
@@ -1493,6 +1494,7 @@ fn append_document_stats(
             }
         }
     }
+    Ok(())
 }
 
 fn append_kv_stats(
@@ -1500,17 +1502,17 @@ fn append_kv_stats(
     schema: &Arc<Vec<Arc<str>>>,
     store: &UnifiedStore,
     collection: &str,
-) {
+) -> RedDBResult<()> {
     let mut entry_count = 0u64;
     let mut total_key_bytes = 0u64;
     let mut total_value_bytes = 0u64;
     let mut type_counts = BTreeMap::<&'static str, u64>::new();
 
     let Some(manager) = store.get_collection(collection) else {
-        return;
+        return Ok(());
     };
     let column_schema = manager.column_schema();
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::Row(row) = &entity.data else {
             return true;
         };
@@ -1527,7 +1529,7 @@ fn append_kv_stats(
             *type_counts.entry(value_type_name(value)).or_default() += 1;
         }
         true
-    });
+    })?;
 
     rows.push(stats_row(
         schema,
@@ -1559,6 +1561,7 @@ fn append_kv_stats(
             Value::UnsignedInteger(count),
         ));
     }
+    Ok(())
 }
 
 fn append_graph_stats(
@@ -1566,7 +1569,7 @@ fn append_graph_stats(
     schema: &Arc<Vec<Arc<str>>>,
     store: &UnifiedStore,
     collection: &str,
-) {
+) -> RedDBResult<()> {
     let mut node_count = 0u64;
     let mut edge_count = 0u64;
     let mut degree = BTreeMap::<String, u64>::new();
@@ -1574,9 +1577,9 @@ fn append_graph_stats(
     let mut edge_labels = BTreeMap::<String, u64>::new();
 
     let Some(manager) = store.get_collection(collection) else {
-        return;
+        return Ok(());
     };
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         match &entity.kind {
             crate::storage::unified::EntityKind::GraphNode(node) => {
                 node_count += 1;
@@ -1592,7 +1595,7 @@ fn append_graph_stats(
             _ => {}
         }
         true
-    });
+    })?;
 
     let max_degree = degree.values().copied().max().unwrap_or(0);
     let avg_degree = degree
@@ -1647,6 +1650,7 @@ fn append_graph_stats(
             Value::UnsignedInteger(count),
         ));
     }
+    Ok(())
 }
 
 fn append_vector_stats(
@@ -1656,15 +1660,15 @@ fn append_vector_stats(
     collection: &str,
     declared_dimension: Option<usize>,
     declared_metric: Option<crate::storage::engine::distance::DistanceMetric>,
-) {
+) -> RedDBResult<()> {
     let mut vector_count = 0u64;
     let mut observed_dimension = None;
     let mut hybrid_count = 0u64;
 
     let Some(manager) = store.get_collection(collection) else {
-        return;
+        return Ok(());
     };
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::Vector(vector) = &entity.data else {
             return true;
         };
@@ -1674,7 +1678,7 @@ fn append_vector_stats(
             hybrid_count += 1;
         }
         true
-    });
+    })?;
 
     rows.push(stats_row(
         schema,
@@ -1706,6 +1710,7 @@ fn append_vector_stats(
         "hybrid_vector_count",
         Value::UnsignedInteger(hybrid_count),
     ));
+    Ok(())
 }
 
 fn append_queue_stats(
@@ -1714,7 +1719,7 @@ fn append_queue_stats(
     store: &UnifiedStore,
     collection: &str,
     recorded_attempts: &HashMap<u64, u64>,
-) {
+) -> RedDBResult<()> {
     let mut message_count = 0u64;
     let mut pending_count = 0u64;
     let mut delivered_count = 0u64;
@@ -1722,9 +1727,9 @@ fn append_queue_stats(
     let mut max_attempts_seen = 0u64;
 
     let Some(manager) = store.get_collection(collection) else {
-        return;
+        return Ok(());
     };
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::QueueMessage(message) = &entity.data else {
             return true;
         };
@@ -1743,7 +1748,7 @@ fn append_queue_stats(
             delivered_count += 1;
         }
         true
-    });
+    })?;
 
     rows.push(stats_row(
         schema,
@@ -1780,6 +1785,7 @@ fn append_queue_stats(
         "max_attempts_seen",
         Value::UnsignedInteger(max_attempts_seen),
     ));
+    Ok(())
 }
 
 fn append_timeseries_stats(
@@ -1787,7 +1793,7 @@ fn append_timeseries_stats(
     schema: &Arc<Vec<Arc<str>>>,
     store: &UnifiedStore,
     collection: &str,
-) {
+) -> RedDBResult<()> {
     let mut point_count = 0u64;
     let mut series_keys = std::collections::BTreeSet::<String>::new();
     let mut metric_counts = BTreeMap::<String, u64>::new();
@@ -1795,9 +1801,9 @@ fn append_timeseries_stats(
     let mut newest = None::<u64>;
 
     let Some(manager) = store.get_collection(collection) else {
-        return;
+        return Ok(());
     };
-    manager.for_each_entity(|entity| {
+    manager.try_for_each_entity(usize::MAX, |entity| {
         let EntityData::TimeSeries(point) = &entity.data else {
             return true;
         };
@@ -1811,7 +1817,7 @@ fn append_timeseries_stats(
             current.max(point.timestamp_ns)
         }));
         true
-    });
+    })?;
 
     rows.push(stats_row(
         schema,
@@ -1850,6 +1856,7 @@ fn append_timeseries_stats(
             Value::UnsignedInteger(count),
         ));
     }
+    Ok(())
 }
 
 fn stats_row(
@@ -2035,7 +2042,7 @@ pub(super) fn columns_snapshot(
                 runtime,
                 &collection.name,
                 Arc::clone(&schema),
-            ));
+            )?);
         }
     }
 
@@ -2091,23 +2098,28 @@ struct InferredColumn {
     saw_null: bool,
 }
 
+/// How many documents tell which fields a collection has, besides those in
+/// memory. Drivers and `ASK` read this view often, so it must stay fast when most
+/// documents are only on disk.
+const DOCUMENTS_FOR_COLUMNS: usize = 20_000;
+
 fn infer_document_columns(
     runtime: &RedDBRuntime,
     collection: &str,
     schema: Arc<Vec<Arc<str>>>,
-) -> Vec<UnifiedRecord> {
+) -> RedDBResult<Vec<UnifiedRecord>> {
     let mut fields: BTreeMap<String, InferredColumn> = BTreeMap::new();
     let mut document_count = 0usize;
 
     let Some(manager) = runtime.db().store().get_collection(collection) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let snapshot = crate::runtime::execution_context::capture_current_snapshot();
     let _row_policies = crate::runtime::rls_injection::admitted(
         runtime.prepare_row_policies(collection, &[reddb_rql::ast::PolicyAction::Select]),
     );
     let mut policies = HashMap::new();
-    manager.for_each_entity(|entity| {
+    let mut visit = |entity: &UnifiedEntity| {
         if !runtime.search_entity_allowed(collection, entity, snapshot.as_ref(), &mut policies) {
             return true;
         }
@@ -2158,13 +2170,23 @@ fn infer_document_columns(
             }
         }
         true
-    });
-
-    if document_count == 0 {
-        return Vec::new();
+    };
+    let mut read = 0usize;
+    manager.try_for_each_entity(usize::MAX, |entity| {
+        read += 1;
+        read <= DOCUMENTS_FOR_COLUMNS && visit(entity)
+    })?;
+    if read > DOCUMENTS_FOR_COLUMNS {
+        // A document that is read twice changes neither a type nor whether a
+        // field is always there.
+        manager.for_each_entity(visit);
     }
 
-    fields
+    if document_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    Ok(fields
         .into_iter()
         .map(|(name, inferred)| {
             let data_type = inferred
@@ -2186,7 +2208,7 @@ fn infer_document_columns(
                 false,
             )
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -2265,12 +2287,13 @@ mod scoped_stats_memory_tests {
         );
         let observe = || {
             let mut rows = Vec::new();
-            append_document_stats(&mut rows, &schema, &store, "target");
-            append_kv_stats(&mut rows, &schema, &store, "target");
-            append_graph_stats(&mut rows, &schema, &store, "target");
-            append_vector_stats(&mut rows, &schema, &store, "target", None, None);
-            append_queue_stats(&mut rows, &schema, &store, "target", &HashMap::new());
-            append_timeseries_stats(&mut rows, &schema, &store, "target");
+            append_document_stats(&mut rows, &schema, &store, "target").expect("stats");
+            append_kv_stats(&mut rows, &schema, &store, "target").expect("stats");
+            append_graph_stats(&mut rows, &schema, &store, "target").expect("stats");
+            append_vector_stats(&mut rows, &schema, &store, "target", None, None).expect("stats");
+            append_queue_stats(&mut rows, &schema, &store, "target", &HashMap::new())
+                .expect("stats");
+            append_timeseries_stats(&mut rows, &schema, &store, "target").expect("stats");
             rows
         };
         let (before, baseline) = measure_allocations(observe);
@@ -2334,7 +2357,8 @@ mod scoped_stats_memory_tests {
                         .map(|name| Arc::<str>::from(*name))
                         .collect(),
                 );
-                append_document_stats(&mut stats, &schema, runtime.db().store().as_ref(), "target");
+                append_document_stats(&mut stats, &schema, runtime.db().store().as_ref(), "target")
+                    .expect("stats");
                 let documents = crate::runtime::red_schema::model_views::documents_snapshot(
                     &runtime,
                     None,
