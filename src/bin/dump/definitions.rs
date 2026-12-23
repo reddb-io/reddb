@@ -278,7 +278,13 @@ impl Contents {
         for (definition, statements) in &parsed {
             let name = definition.collection.as_str();
             if !exists(name) {
-                let makes_it = matches!(statements.first(), Some((_, QueryExpr::CreateTable(_))));
+                let makes_it = matches!(
+                    statements.first(),
+                    Some((
+                        _,
+                        QueryExpr::CreateTable(_) | QueryExpr::CreateTimeSeries(_)
+                    ))
+                );
                 if !makes_it && !statements.is_empty() {
                     rt.create_undeclared_table(name)
                         .map_err(|error| format!("create '{name}': {error}"))?;
@@ -330,6 +336,7 @@ fn allowed(collection: &str, sql: &str) -> Result<QueryExpr, String> {
         {
             &create.name
         }
+        QueryExpr::CreateTimeSeries(create) if create.hypertable.is_some() => &create.name,
         QueryExpr::CreateIndex(index) => &index.table,
         QueryExpr::CreatePolicy(policy) => &policy.table,
         QueryExpr::AlterTable(alter)
@@ -339,7 +346,7 @@ fn allowed(collection: &str, sql: &str) -> Result<QueryExpr, String> {
                     AlterOperation::AddColumn(_)
                         | AlterOperation::SetVersioned(true)
                         | AlterOperation::SetRetention { .. }
-                        | AlterOperation::SetAppendOnly(true)
+                        | AlterOperation::SetAppendOnly(_)
                         | AlterOperation::SetSchemaMode(_)
                         | AlterOperation::EnableRowLevelSecurity
                         | AlterOperation::EnableTenancy { .. }
@@ -456,6 +463,7 @@ impl Definitions {
                         _ => "CREATE TABLE ".to_string(),
                     }
                 }
+                QueryExpr::CreateTimeSeries(_) => "CREATE HYPERTABLE ".to_string(),
                 QueryExpr::AlterTable(_) => "ALTER TABLE ".to_string(),
                 QueryExpr::CreateIndex(index) => format!(
                     "CREATE {}INDEX {} ON ",

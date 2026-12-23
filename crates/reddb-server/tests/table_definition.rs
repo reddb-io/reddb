@@ -165,6 +165,48 @@ fn indexes_versions_and_retention_survive() {
 }
 
 #[test]
+fn a_hypertable_stays_a_hypertable() {
+    let rt = runtime();
+    for sql in [
+        "CREATE HYPERTABLE plain TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+        r#"CREATE HYPERTABLE complete TIME_COLUMN "timestamp" CHUNK_INTERVAL '1d' NO COLUMNAR TTL '90d' RETENTION 1.5 h"#,
+        "ALTER TABLE complete ADD COLUMN host TEXT",
+        "ALTER TABLE complete SET APPEND_ONLY = false",
+        "CREATE INDEX hosts ON complete (host) USING HASH",
+    ] {
+        run(&rt, sql);
+    }
+    assert_eq!(
+        script(&rt, "plain"),
+        "CREATE HYPERTABLE plain TIME_COLUMN ts CHUNK_INTERVAL '3600000ms';"
+    );
+    let ddl = script(&rt, "complete");
+    for part in [
+        "CHUNK_INTERVAL '86400000ms' NO COLUMNAR TTL '7776000000ms' RETENTION 5400000 ms;
+",
+        "ALTER TABLE complete ADD COLUMN host TEXT",
+        "ALTER TABLE complete SET APPEND_ONLY = false",
+        "CREATE INDEX hosts ON complete (host) USING HASH",
+    ] {
+        assert!(ddl.contains(part), "{part} is missing in {ddl}");
+    }
+    for table in ["plain", "complete"] {
+        let made = copy(&rt, table);
+        let (made, own) = (made.db(), rt.db());
+        let spec = made.hypertables().get(table).expect("a hypertable");
+        let own = own.hypertables().get(table).expect("a hypertable");
+        assert_eq!(spec.time_column, own.time_column);
+        assert_eq!(spec.chunk_interval_ns, own.chunk_interval_ns);
+        assert_eq!(spec.default_ttl_ns, own.default_ttl_ns);
+    }
+
+    // The name can go to an ordinary table later.
+    run(&rt, "DROP TABLE plain");
+    run(&rt, "CREATE TABLE plain (id INT)");
+    assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");
+}
+
+#[test]
 fn protections_survive_and_only_an_administrator_sees_them() {
     let rt = runtime();
     for sql in [
