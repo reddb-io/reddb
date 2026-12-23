@@ -383,6 +383,25 @@ impl HardwareGovernor {
         Some(self.evaluate_sample(sample, memory_utilization_ratio, elapsed_secs))
     }
 
+    /// Busy from here on: no live sample is due while the test runs.
+    #[cfg(test)]
+    pub(crate) fn stay_busy_for_test(&self) {
+        let busy = PsiMetric {
+            some_avg10: 90.0,
+            ..PsiMetric::default()
+        };
+        self.inner.lock().last_sample_at = Some(Instant::now() + Duration::from_secs(3_600));
+        self.evaluate_sample(
+            HostPressureSample {
+                cpu_psi: Some(busy),
+                ..HostPressureSample::default()
+            },
+            0.0,
+            2.0,
+        );
+        assert!(self.should_shed_background());
+    }
+
     /// Deterministic state-machine evaluation used by both live ticks and unit tests.
     pub fn evaluate_sample(
         &self,
