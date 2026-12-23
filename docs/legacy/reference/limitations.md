@@ -41,6 +41,26 @@ RedDB v0.1 (Beta) has the following known limitations:
 
 ## Known Issues
 
+- **A condition on a date, a decimal or another typed column can match the wrong
+  rows** (measured in v1.62.23). The server compares the stored number with your
+  text character by character, without an error.
+  **`DELETE FROM t WHERE created < '2025-06-01'` deletes every row when `created`
+  is a `TIMESTAMP`, `TIMESTAMPTZ` or `TIMESTAMP_MS` column**, also with `$1`.
+  `SELECT` is wrong in the same way: `created >= '2025-06-01'` finds nothing. The
+  built-in `created_at` and `updated_at` behave like this too. Until the fix:
+
+  | Column | Wrong | Write this instead |
+  |---|---|---|
+  | `TIMESTAMP`, `created_at` | `created < '2025-06-01'` | seconds since 1970: `created < 1748736000` |
+  | `TIMESTAMPTZ`, `TIMESTAMP_MS` | `created < '2025-06-01'` | milliseconds since 1970: `created < 1748736000000` |
+  | `DATE` | `d < '2025-06-01'`, `d = '2025-06-01'` | `d < CAST('2025-06-01' AS DATE)` |
+  | `DECIMAL`, `NUMERIC` | `amount < 50`, `amount = 50`, `ORDER BY amount` | `CAST(amount AS FLOAT) < 50`, `ORDER BY CAST(amount AS FLOAT)` |
+  | `INT`, `BIGINT` | `n < '50'` | `n < 50`, without quotes |
+
+  `MIN` and `MAX` of a `DECIMAL` are wrong as well. With the amounts 100, 200 and
+  7, `amount < 50` matches 100 and 200. `<`, `>`, `BETWEEN` and `ORDER BY` are also
+  wrong for `MONEY`, `PORT`, `PHONE`, `SEMVER`, `LATITUDE`, `LONGITUDE`, IP
+  addresses and networks. Don't use them in a `DELETE` or `UPDATE` there.
 - **A repeated statement can use the wrong values** (at least v1.60.0 to v1.62.23).
   The first run is right. A later run with the same text, or with other values,
   can read, change or delete the wrong rows, and there is no error. Another
@@ -102,6 +122,14 @@ RedDB v0.1 (Beta) has the following known limitations:
   `COUNT(*)`, `MAX` and `GROUP BY` are wrong in the same way. There is no error.
   If you already have such a column, write `COALESCE(c1, '') = 'x'` in the
   condition, and `COALESCE(c1, '') = ''` instead of `c1 IS NULL`.
+- **After `ALTER TABLE ... RENAME COLUMN`, the existing rows show `NULL` under the
+  new name** (measured in v1.62.23). The values are not lost: the rows keep them
+  under the old name, also after an `UPDATE`, a restart or `red compact`. To
+  rename a column, use the steps in
+  [Rename a column safely](../migrations/cookbook.md#rename-a-column-safely)
+  instead. If you already renamed `a` to `b`, copy the values:
+  `UPDATE t SET b = a WHERE b IS NULL AND a IS NOT NULL`. This also fills rows
+  whose `b` was set to `NULL` after the rename.
 - The SQL planner does not yet support arbitrary subqueries (`SELECT ... FROM (SELECT ...) AS alias` works; correlated subqueries in `WHERE` are partial).
 - Natural language queries are best-effort and may misinterpret complex intent.
 - Graph analytics compute over the full graph unless a projection is specified.

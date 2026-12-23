@@ -235,7 +235,8 @@ that every `after` object has the same set of keys forever.
 Backfill is the bootstrap/replay path for existing rows:
 
 ```sql
-EVENTS BACKFILL users WHERE created_at >= '2026-01-01' TO audit_log LIMIT 10000;
+-- 1767225600 is 2026-01-01 00:00 UTC, in seconds
+EVENTS BACKFILL users WHERE created_at >= 1767225600 TO audit_log LIMIT 10000;
 ```
 
 > [!WARNING]

@@ -143,7 +143,8 @@ SELECT * FROM users;                      -- zero rows (policy hides all)
 ```sql
 -- day 1 — table exists without tenancy
 CREATE TABLE orders (id INT, amount DECIMAL, org TEXT);
-INSERT INTO orders VALUES (1, 100, 'acme'), (2, 200, 'globex');
+INSERT INTO orders (id, amount, org)
+  VALUES (1, 100, 'acme'), (2, 200, 'globex');
 
 -- day 2 — enable tenancy without dropping data
 ALTER TABLE orders ENABLE TENANCY ON (org);
@@ -155,6 +156,27 @@ SELECT * FROM orders;     -- only (1, 100, 'acme')
 -- later — turn off
 ALTER TABLE orders DISABLE TENANCY;
 ```
+
+### Tenancy with your own policies
+
+`TENANT BY` or `ENABLE TENANCY` is enough: each user sees only the rows of their
+tenant. You don't need `ENABLE ROW LEVEL SECURITY`.
+
+If you run it anyway, or create a policy of your own on the table, the table
+needs one of your policies from then on. Without one, the users of a tenant see
+no rows. This also happens after `DROP POLICY` on your last policy, because
+**`DROP POLICY` leaves row level security on**. Turning tenancy off and on again
+doesn't change that.
+
+- To replace a policy, create the new one first, then drop the old one.
+- If you need no extra rule any more, keep a policy that allows the rows of the
+  tenant:
+
+```sql
+CREATE POLICY own_tenant ON orders USING (org = CURRENT_TENANT());
+```
+
+Your own policies can't show rows of another tenant while tenancy is on.
 
 ## Persistence across restart
 
@@ -387,7 +409,9 @@ filter degrades to a full scan. The index is skipped when:
 
 When a query unexpectedly returns zero rows on a `TENANT BY` table,
 check `SHOW TENANT` first — an unbound session is the most common
-cause and the deny-default explains the silent empty result.
+cause and the deny-default explains the silent empty result. If a tenant
+is bound, check whether the table needs a policy of your own: see
+[Tenancy with your own policies](#tenancy-with-your-own-policies).
 
 ## See also
 
