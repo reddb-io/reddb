@@ -56,7 +56,7 @@ Companion docs:
 | `POST /ai/*` transport surface | [docs/api/http.md](../api/http.md) | Proven — `crates/reddb-server/tests/ai_transport.rs` |
 | `GET /backup/status`, `POST /backup/start`, `POST /backup/restore` | [docs/api/http.md](../api/http.md) | Proven — handlers in `crates/reddb-server/src/server/handlers_backup.rs`; recovery covered by `tests/e2e_backup_restore.rs`. Endpoint-level smoke tracked in [#517](https://github.com/reddb-io/reddb/issues/517). |
 | Prometheus `/metrics` exposition format | [docs/reference/metrics.md](metrics.md) | Proven — `tests/e2e_metrics_prometheus_*.rs` (histogram, counter, query, query_range, aggregation), `tests/e2e_metrics_grafana_compat_smoke.rs` |
-| Prometheus remote-write ingest | [docs/api/ingest.md](../api/ingest.md) | Proven — `tests/e2e_metrics_remote_write.rs` |
+| Prometheus remote-write ingest | [docs/operations/metrics-compatibility.md](../operations/metrics-compatibility.md) | Proven — `tests/e2e_metrics_remote_write.rs` |
 | Tenant-isolated metrics | [docs/reference/metrics.md](metrics.md) | Proven — `tests/e2e_metrics_tenant_isolation.rs` |
 | Readiness / bind-collision behavior | [docs/reference/health.md](health.md) | Unsupported / planned — PSC-007, FB-NEW-30. No automated bind-collision test yet. |
 

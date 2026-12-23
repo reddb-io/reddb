@@ -50,12 +50,12 @@ Final slice: JS SDK embedded-engine ASK integration landed.
 
 Verification (final slice):
 - `cargo build --bin red`
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red node drivers/js/test/smoke.test.mjs`
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red node drivers/js/test/smoke.test.mjs`
 - `cargo test -p reddb-io-server --lib rpc_stdio::tests::ask_query_result_uses_canonical_envelope`
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red node --test drivers/js/test/ask.test.mjs`
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red node --test drivers/js/test/ask.test.mjs`
 - `git diff --check`
 - `cargo check -p reddb-io-server`
-- `REDDB_BINARY_PATH=/home/cyber/.cache/cargo-target/debug/red pnpm test`
+- `REDDB_BINARY_PATH=/home/user/.cache/cargo-target/debug/red pnpm test`
 - `pnpm typecheck` (nonzero wrapper despite `TypeScript: No errors found`)
 
 Slice 2: embedded stdio JSON-RPC non-streaming envelope adapter landed.

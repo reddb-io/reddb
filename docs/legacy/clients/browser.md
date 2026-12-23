@@ -272,7 +272,5 @@ and eviction policies apply. Applications can request persistent storage with
 | `@reddb-io/client` | Remote RedDB connection, including its browser transport |
 | `@reddb-io/sdk` | Node.js/TS SDK with native embedded/runtime support |
 
-In `labs-crimson-bytes`, the future RedDB adapter belongs behind `SaveBackend`.
-In `labs-trickster`, it belongs behind `GameStorage` through Dart/JS interop.
-Existing saves and IndexedDB implementations need migration and transactional
-parity before replacement. This release does not migrate either game.
+An application that already stores data in IndexedDB needs a migration and
+transactional parity before it replaces that storage.

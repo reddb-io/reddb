@@ -241,7 +241,10 @@ for the full period after the import.
 Set `RETENTION` when you create the time series. `ALTER COLLECTION … SET RETENTION` is
 accepted later, but deletes nothing in a time series.
 
-Hypertables work differently: their `TTL` doesn't delete rows. See
+Don't use `RETENTION 0`: every new point disappears at once. To keep all points, leave
+`RETENTION` out.
+
+In a hypertable, `RETENTION` works the same way, but a `TTL` doesn't delete rows. See
 [Expiry and Retention](./partition-ttl.md).
 
 ## Scaling out — hypertables + continuous aggregates

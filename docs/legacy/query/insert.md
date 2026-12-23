@@ -106,8 +106,8 @@ curl -X POST http://127.0.0.1:5000/collections/graph/edges \
   -H 'content-type: application/json' \
   -d '{
     "label": "FOLLOWS",
-    "from_rid": 102,
-    "to_rid": 103,
+    "from": 1024,
+    "to": 1025,
     "weight": 1.0
   }'
 ```
@@ -143,26 +143,32 @@ For high-throughput ingestion, use the bulk endpoints:
 # Bulk rows
 curl -X POST http://127.0.0.1:5000/collections/users/bulk/rows \
   -H 'content-type: application/json' \
-  -d '[
-    {"fields": {"name": "Alice", "age": 30}},
-    {"fields": {"name": "Bob", "age": 25}}
-  ]'
+  -d '{
+    "items": [
+      {"fields": {"name": "Alice", "age": 30}},
+      {"fields": {"name": "Bob", "age": 25}}
+    ]
+  }'
 
 # Bulk nodes
 curl -X POST http://127.0.0.1:5000/collections/graph/bulk/nodes \
   -H 'content-type: application/json' \
-  -d '[
-    {"label": "alice", "node_type": "person"},
-    {"label": "bob", "node_type": "person"}
-  ]'
+  -d '{
+    "items": [
+      {"label": "alice", "node_type": "person"},
+      {"label": "bob", "node_type": "person"}
+    ]
+  }'
 
 # Bulk vectors
 curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
   -H 'content-type: application/json' \
-  -d '[
-    {"dense": [0.1, 0.2, 0.3], "content": "Doc A"},
-    {"dense": [0.4, 0.5, 0.6], "content": "Doc B"}
-  ]'
+  -d '{
+    "items": [
+      {"dense": [0.1, 0.2, 0.3], "content": "Doc A"},
+      {"dense": [0.4, 0.5, 0.6], "content": "Doc B"}
+    ]
+  }'
 ```
 
 ### Bulk Insert with AUTO EMBED
@@ -217,7 +223,7 @@ Sets a relative expiration on the entity. After the specified duration, RedDB au
 
 ```sql
 INSERT INTO sessions (token, user_id) VALUES ($1, $2) WITH TTL 1 h
-INSERT INTO cache (key, value) VALUES ($1, $2) WITH TTL 30 m
+INSERT INTO cache ("key", value) VALUES ($1, $2) WITH TTL 30 m
 ```
 
 ### WITH EXPIRES AT
@@ -308,7 +314,8 @@ Bulk insert:
 ```
 
 > [!TIP]
-> Collections are created automatically on first insert for generic row-style data. Model-specific
+> Collections are created automatically on first insert for generic row-style data. In a cluster,
+> create the table first with `CREATE TABLE`: rows of the first `INSERT` can be lost otherwise. Model-specific
 > collections such as `CREATE TIMESERIES` and `CREATE QUEUE` should still be declared explicitly so
 > RedDB can enforce the correct native semantics.
 

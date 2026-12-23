@@ -1150,8 +1150,32 @@ See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backu
 | `POST` | `/graph/analytics/hits` | HITS algorithm |
 | `POST` | `/graph/analytics/cycles` | Cycle detection |
 | `POST` | `/graph/analytics/topological-sort` | Topological ordering |
+| `POST` | `/graph/analytics/properties` | Graph properties |
 | `GET` | `/graph/projections` | List projections |
 | `GET` | `/graph/jobs` | List analytics jobs |
+| `POST` | `/graph/jobs` | Declare an analytics job |
+
+**Declare an analysis before you call its `/graph/analytics/` path.** Without it, the answer is `409`
+with `is not declared in physical metadata`. The SQL commands, such as
+`GRAPH CENTRALITY ALGORITHM pagerank`, don't need this.
+
+```bash
+curl -X POST http://127.0.0.1:5000/graph/jobs \
+  -H 'content-type: application/json' \
+  -d '{"kind": "graph.centrality.pagerank"}'
+```
+
+| Analysis | `kind` |
+|:---------|:-------|
+| Centrality | `graph.centrality.<algorithm>`, such as `graph.centrality.pagerank` |
+| Community | `graph.community.<algorithm>`, such as `graph.community.louvain` |
+| Components | `graph.components` |
+| Clustering coefficient | `graph.clustering` |
+| Cycles | `graph.cycles` |
+| HITS | `graph.hits` |
+| Personalized PageRank | `graph.pagerank.personalized` |
+| Properties | `graph.properties` |
+| Topological sort | `graph.topological_sort` |
 
 ## Snapshots & Operations
 

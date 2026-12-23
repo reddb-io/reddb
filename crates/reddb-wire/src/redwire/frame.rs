@@ -52,6 +52,14 @@ impl Frame {
     pub fn encoded_len(&self) -> u32 {
         (FRAME_HEADER_SIZE + self.payload.len()) as u32
     }
+
+    /// The encoded size without compression, or `None` above [`MAX_FRAME_SIZE`].
+    pub fn encoded_len_within_limit(&self) -> Option<usize> {
+        self.payload
+            .len()
+            .checked_add(FRAME_HEADER_SIZE)
+            .filter(|size| *size <= MAX_FRAME_SIZE as usize)
+    }
 }
 
 /// Single-byte message-kind discriminator. Numeric values are

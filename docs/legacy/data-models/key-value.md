@@ -52,16 +52,12 @@ LIMIT 50
 #### **HTTP**
 
 ```bash
-curl -X POST http://127.0.0.1:5000/collections/config/kv \
+curl -X PUT http://127.0.0.1:5000/collections/config/kvs/max_retries \
   -H 'content-type: application/json' \
-  -d '{
-    "key": "max_retries",
-    "value": 5,
-    "metadata": {
-      "updated_by": "admin"
-    }
-  }'
+  -d '{"value": 5}'
 ```
+
+The answer is `201` for a new key and `200` for a changed one.
 
 #### **MCP (AI Agent)**
 
@@ -86,7 +82,7 @@ curl -X POST http://127.0.0.1:5000/collections/config/kv \
 #### **HTTP**
 
 ```bash
-curl "http://127.0.0.1:5000/collections/config/kv/max_retries"
+curl http://127.0.0.1:5000/collections/config/kvs/max_retries
 ```
 
 Response:
@@ -94,11 +90,10 @@ Response:
 ```json
 {
   "ok": true,
+  "collection": "config",
+  "id": 1027,
   "key": "max_retries",
-  "value": 5,
-  "metadata": {
-    "updated_by": "admin"
-  }
+  "value": 5
 }
 ```
 
@@ -206,7 +201,7 @@ for the full error envelope.
 ## Deleting a Key
 
 ```bash
-curl -X DELETE http://127.0.0.1:5000/collections/config/kv/max_retries
+curl -X DELETE http://127.0.0.1:5000/collections/config/kvs/max_retries
 ```
 
 Delete through the query engine:
