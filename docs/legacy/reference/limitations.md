@@ -128,6 +128,12 @@ RedDB v0.1 (Beta) has the following known limitations:
   `ON NODES OF g`, also blocks rows that it allows. `UPDATE` and `DELETE` change
   nothing, and `SELECT` on a graph or a time series returns nothing. There is no
   error. Write `ON c` instead, which covers every kind of data in the collection.
+- **Priority queues ignore the priority.** Messages come in the order they arrived.
+  For urgent messages, use [a second queue or `QUEUE LPUSH`](../data-models/queues.md#priority-queues).
+- `EVENTS BACKFILL` can miss rows after a restart or a checkpoint, without an
+  error. [Compare the counts](../query/events.md).
+- After a restart, `INSERT INTO g EDGE` doesn't find nodes by label. Use their
+  IDs, [as in the quickstart](../getting-started/quickstart-graph.md#3-connect-them-with-weighted-edges).
 - `ROLLBACK MIGRATION` is always refused. To undo a migration, write a new one
   that reverses the change. Up to v1.62.23, the command could also remove rows
   that others had written to versioned tables. If you used it, compare those

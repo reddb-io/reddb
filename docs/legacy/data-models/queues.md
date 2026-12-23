@@ -126,7 +126,7 @@ CREATE QUEUE tasks MAX_SIZE 10000
 -- With message TTL (messages expire after 24 h)
 CREATE QUEUE events WITH TTL 24h
 
--- Priority queue (highest priority dequeued first)
+-- Priority queue (the priority is ignored for now, see "Priority Queues")
 CREATE QUEUE urgent_tasks PRIORITY
 
 -- With dead-letter queue (after 3 failed attempts)
@@ -550,11 +550,16 @@ QUEUE PUSH alerts {"level":"info"}     PRIORITY 1
 QUEUE PUSH alerts {"level":"warning"}  PRIORITY 5
 QUEUE PUSH alerts {"level":"critical"} PRIORITY 10
 
--- Returns critical → warning → info
+-- Should return critical → warning → info. See the warning below.
 QUEUE POP alerts
 QUEUE POP alerts
 QUEUE POP alerts
 ```
+
+> [!WARNING]
+> **The priority is ignored for now.** `QUEUE POP`, `READ` and `PEEK` return the
+> messages in the order they arrived. For urgent messages, use a second queue that
+> your workers read first, or put them at the front with `QUEUE LPUSH`.
 
 ## Dead-Letter Queue
 
