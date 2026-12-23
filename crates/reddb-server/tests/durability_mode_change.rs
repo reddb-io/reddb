@@ -187,6 +187,16 @@ fn one_client_from_grouped_to_strict_and_back() {
     );
 }
 
+/// Also the rows between the two changes.
+#[test]
+fn one_client_from_strict_to_grouped_and_back() {
+    keeps_confirmed_rows(
+        "one_client_from_strict_to_grouped_and_back",
+        1,
+        &["strict", "grouped", "strict"],
+    );
+}
+
 /// `async` may lose its last rows at a kill, so it isn't the last mode.
 #[test]
 fn eight_clients_through_every_mode_to_grouped() {
