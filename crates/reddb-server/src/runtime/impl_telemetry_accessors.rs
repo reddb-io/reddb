@@ -310,7 +310,7 @@ impl RedDBRuntime {
         let current = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if current > limit {
             return Err(RedDBError::QuotaExceeded(format!(
-                "max_db_size_bytes:{current}:{limit}"
+                "storage:max_db_size_bytes:{current}:{limit}"
             )));
         }
         Ok(())
@@ -572,5 +572,35 @@ impl RedDBRuntime {
         &self,
     ) -> Vec<crate::runtime::MetricsTenantActivityStats> {
         self.inner.metrics_tenant_activity_stats.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::resource_limits::ResourceLimits;
+    use crate::{RedDBOptions, RedDBRuntime};
+
+    #[test]
+    fn a_database_above_its_size_limit_answers_507() {
+        let folder = tempfile::tempdir().expect("folder");
+        let runtime = RedDBRuntime::with_pool_and_limits(
+            RedDBOptions::persistent(folder.path().join("data.rdb")),
+            crate::runtime::ConnectionPoolConfig::default(),
+            ResourceLimits {
+                max_db_size_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE t (id INTEGER)")
+            .expect("table");
+        runtime.checkpoint().expect("checkpoint");
+        let answer = crate::server::RedDBServer::new(runtime)
+            .handle_query(br#"{"query":"INSERT INTO t (id) VALUES (1)"}"#.to_vec());
+        // 429 would tell the client to send the same request again later.
+        let text = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 507, "{text}");
+        assert!(text.contains("max_db_size_bytes"), "{text}");
     }
 }
