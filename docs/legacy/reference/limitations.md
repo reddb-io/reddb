@@ -245,6 +245,35 @@ when `id` has a `BTREE` or `UNIQUE` index.
   [the promotion steps](../operations/runbook.md#3-failover-and-promotion). Without
   the new term, a server gets no new rows. Its status is `connecting`, with
   `incoming term 1 is behind current term 2`, but `/health/ready` still answers `200`.
+- **After a crash of the primary, a replica can keep old or deleted rows** (measured in
+  v1.62.23, not fixed in v1.62.24). If the primary stops suddenly while it runs a single
+  `UPDATE` or `DELETE`, the replica can miss that change for good. Later confirmed
+  changes to the same rows can be missing there too. The replication status doesn't show
+  it, and a restart of the replica doesn't repair it. If the crash came during the
+  `INSERT` of a single document, the replica can also have a document that the primary
+  doesn't have.
+
+  **After a crash of the primary, build each replica again, before you promote one:**
+  1. Stop the replica and move its data folder away. Don't delete it yet.
+  2. Start the replica with the same settings and an empty folder. It copies everything
+     from the primary.
+  3. Compare the number of rows in your tables with the primary. Then delete the old
+     folder.
+
+  **If the primary doesn't come back,** you can't do this first. The replica that you
+  promote can then have old or deleted rows, so check your important data.
+
+  Changes inside a transaction aren't affected. Use one for an `UPDATE` or `DELETE` that
+  a replica must not miss:
+
+  ```sql
+  BEGIN;
+  DELETE FROM users WHERE id = 5;
+  COMMIT;
+  ```
+
+  We tested this only over RedWire, with all three statements on the
+  [same connection](../query/transactions.md).
 - **Up to v1.62.23, a `DELETE` with `LIKE` can delete every row.** In some places
   `LIKE` is false for every row, without an error. Both of these statements empty
   the table:

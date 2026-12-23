@@ -146,6 +146,10 @@ RedDB v1 ships **manual** promotion. Auto-promotion lives in a future release af
 > [!WARNING]
 > **Rows that only the old primary had are not on the promoted server.** Copy the
 > folder of the old primary before you empty it (step 4).
+>
+> **After a crash of the primary, a replica can also have old or deleted rows,** and its
+> status doesn't show it. If the primary can start again, build the replicas again before
+> you promote one. See the [known issue](../reference/limitations.md#known-issues).
 
 ### Promote a replica
 
