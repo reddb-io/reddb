@@ -164,7 +164,8 @@ fn keeps_confirmed_rows(test: &str, clients: u64, modes: &[&str]) {
             .checkpoint()
             .unwrap_or_else(|error| panic!("checkpoint in {mode}: {error}"));
     }
-    runtime.graceful_shutdown(false).expect("shutdown");
+    let report = runtime.graceful_shutdown(false).expect("shutdown");
+    assert!(report.final_checkpoint, "{report:?}");
     drop(runtime);
     assert_eq!(stored(&open(&path, last)), expected, "after a normal stop");
 }
@@ -249,6 +250,7 @@ fn a_normal_stop_after_a_change_keeps_every_row() {
             (0..2 * ROWS).collect::<Vec<_>>(),
             "{modes:?}: {stopped:?}"
         );
-        assert!(stopped.is_ok(), "{modes:?}: {stopped:?}");
+        let report = stopped.expect("shutdown");
+        assert!(report.final_checkpoint, "{modes:?}: {report:?}");
     }
 }
