@@ -169,9 +169,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   In a `JOIN`, `AS OF` is a syntax error. `INSERT INTO ... SELECT ... AS OF` gives an
   error too, and inserts nothing.
-- **Constants in a select list can change. `INSERT ... SELECT` then stores the changed
-  value, and a `DELETE` or `UPDATE` with such a subquery can hit the wrong rows**
-  (measured in v1.62.23, not fixed in v1.62.24). There is no error. It happens to text
+- **Up to v1.62.24, constants in a select list can change. `INSERT ... SELECT` then
+  stores the changed value, and a `DELETE` or `UPDATE` with such a subquery can hit the
+  wrong rows** (measured in v1.62.23). There is no error. It happens to text
   that can be read as a number (also `nan` and `infinity`), to empty text, and to
   numbers with only zeros after the point, like `2.0`:
 
@@ -195,8 +195,12 @@ when `id` has a `BTREE` or `UNIQUE` index.
   In a subquery, `DELETE FROM c WHERE phone NOT IN (SELECT '+5511999990000' FROM t)`
   also removes the rows with that phone number. `NOT IN ('+5511999990000')` is right.
 
-  **From v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
+  **In v1.62.24, an `UPDATE` or `ON CONFLICT DO UPDATE` with such a subquery in `WHERE`
   is an error:** see the next entry.
+
+  The upgrade doesn't repair values that are already stored. A column that got its name
+  from such a constant can have another name after it: the subquery `(SELECT '007')`
+  gave a column `LIT:7`, and now gives `LIT:007`. Use `AS` to choose the name.
 
   On one table, `GROUP BY` and functions in `HAVING` and `ORDER BY` use the changed
   value too: `GROUP BY n / 2.0` puts 2 and 3 in one group, and
@@ -222,15 +226,15 @@ when `id` has a `BTREE` or `UNIQUE` index.
 
   | In the subquery | Write instead |
   |---|---|
-  | text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
-  | a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
-  | another subquery in the select list | run it first and use its value |
+  | only in v1.62.24: text like `'007'` or `''` in the select list, also in `CASE` or a function | `TRIM('007 ')`, `TRIM(' ')` |
+  | only in v1.62.24: a number like `2.0` in the select list | `CAST(2 AS FLOAT)` |
+  | only in v1.62.24: another subquery in the select list | run it first and use its value |
   | a window function in `ORDER BY` | `SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY n DESC) AS r FROM g) s ORDER BY r LIMIT 1` |
   | a view, except a materialized one | read its tables directly |
 
   The first three rows also apply to `GROUP BY` and to functions in `HAVING` and
-  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` still accept all of these, and
-  can use the wrong rows.
+  `ORDER BY`. `SELECT`, `DELETE` and `INSERT ... SELECT` accept all of these. They can use
+  the wrong rows, up to v1.62.24 also with the first three.
 - **Over HTTP, a parameter like `2.0` counts as an integer, so a division with it can
   lose its fraction** (measured in v1.62.23, not fixed in v1.62.24). There is no error.
   With `n` = 5 in an `INT` column and `"params": [2.0]`, `n / $1` is 2 instead of 2.5,
@@ -243,8 +247,8 @@ when `id` has a `BTREE` or `UNIQUE` index.
   `SELECT`, `WHERE` and `UPDATE ... SET` all use the wrong result. A `DELETE` with
   `f IN (SELECT n / $1 FROM t)` deletes the rows with 2 and keeps those with 2.5. **From
   v1.62.24, an `UPDATE` with this subquery changes the wrong rows in the same way.** Up
-  to v1.62.23 it changed none. It isn't refused like `n / 2.0`, because the server only
-  receives the integer.
+  to v1.62.23 it changed none. There is no error, because the server only receives the
+  integer.
 
   Write `n / CAST($1 AS FLOAT)`. It was right in the `SELECT`, `WHERE`, `DELETE` and
   `SET` in both versions, and in the `UPDATE` with the subquery from v1.62.24.
