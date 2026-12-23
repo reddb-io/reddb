@@ -365,22 +365,27 @@ impl<'a> Parser<'a> {
         } else if matches!(self.peek(), Token::Ident(_)) || !allow_keyword {
             self.expect_ident()
         } else {
-            let spelling = self.peek().to_string();
-            if !spelling.starts_with(|ch: char| ch.is_ascii_alphabetic())
-                || !spelling
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                || matches!(self.peek(), Token::String(_) | Token::JsonLiteral(_))
-            {
-                return Err(ParseError::expected(
-                    vec!["collection name segment"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            self.expect_ident_or_keyword()
+            self.collection_name_keyword()
                 .map(|name| name.to_ascii_lowercase())
         }
+    }
+
+    /// A collection name that is a keyword, spelled as `KV PUT` stores it.
+    pub(crate) fn collection_name_keyword(&mut self) -> Result<String, ParseError> {
+        let spelling = self.peek().to_string();
+        if !spelling.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            || !spelling
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            || matches!(self.peek(), Token::String(_) | Token::JsonLiteral(_))
+        {
+            return Err(ParseError::expected(
+                vec!["collection name segment"],
+                self.peek(),
+                self.position(),
+            ));
+        }
+        self.expect_ident_or_keyword()
     }
 
     pub(crate) fn finish_collection_name(

@@ -37,7 +37,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::LParen)?;
         let mut columns = Vec::new();
         loop {
-            columns.push(self.parse_index_column_path()?);
+            columns.push(self.parse_field_ref_tail()?);
             let _ = self.consume(&Token::Asc)? || self.consume(&Token::Desc)?;
             if (self.consume(&Token::Nulls)? || self.consume_ident_ci("NULLS")?)
                 && !self.consume(&Token::First)?
@@ -203,15 +203,6 @@ impl<'a> Parser<'a> {
         };
         self.expect(Token::RParen)?;
         Ok(resolution)
-    }
-
-    fn parse_index_column_path(&mut self) -> Result<String, ParseError> {
-        let mut column = self.expect_ident_or_keyword()?;
-        while self.consume(&Token::Dot)? {
-            column.push('.');
-            column.push_str(&self.expect_ident_or_keyword()?);
-        }
-        Ok(column)
     }
 }
 

@@ -8530,3 +8530,52 @@ fn dex_utf8_bytea_default_is_a_literal() {
         assert!(parse(sql).is_err(), "{sql}");
     }
 }
+
+/// A name that is also a keyword is stored in the case a condition looks for:
+/// lower case without quotes, exactly as written with quotes.
+#[test]
+fn keyword_names_are_stored_as_conditions_read_them() {
+    for (written, stored) in [
+        ("key", "key"),
+        ("KEY", "key"),
+        ("\"key\"", "key"),
+        ("\"KEY\"", "KEY"),
+        ("data", "data"),
+        ("path.Order", "path.order"),
+        ("\"Path\".\"Order\"", "Path.Order"),
+        ("Code", "Code"),
+    ] {
+        let sql = format!("CREATE UNIQUE INDEX i ON t ({written}, other)");
+        let QueryExpr::CreateIndex(index) = parse(&sql).expect(&sql) else {
+            panic!("{sql}")
+        };
+        assert_eq!(index.columns, [stored, "other"], "{sql}");
+    }
+}
+
+/// Without quotes, every `KV` command must mean the same collection.
+#[test]
+fn kv_list_reads_the_collection_that_kv_put_writes() {
+    use crate::ast::KvCommand;
+
+    for name in ["k", "K", "key", "data", "count", "code", "\"k\"", "\"key\""] {
+        for kind in ["KV", "VAULT"] {
+            let sql = format!("{kind} PUT {name}.a = 'one'");
+            let QueryExpr::KvCommand(KvCommand::Put {
+                collection: written,
+                ..
+            }) = parse(&sql).expect(&sql)
+            else {
+                panic!("{sql}")
+            };
+            for sql in [format!("{kind} LIST {name}"), format!("LIST {kind} {name}")] {
+                let QueryExpr::KvCommand(KvCommand::List { collection, .. }) =
+                    parse(&sql).expect(&sql)
+                else {
+                    panic!("{sql}")
+                };
+                assert_eq!(collection, written, "{sql}");
+            }
+        }
+    }
+}

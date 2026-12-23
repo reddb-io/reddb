@@ -916,7 +916,7 @@ impl<'a> Parser<'a> {
         if self.consume(&Token::Weight)? {
             return Ok("weight".to_string());
         }
-        self.expect_ident_or_keyword()
+        self.parse_field_ref_segment()
     }
 
     /// Parse: ASK 'question' [USING provider] [MODEL 'model'] [DEPTH n]
@@ -1136,7 +1136,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Vec<String>, ParseError> {
         let mut count = 0;
         loop {
-            let name = self.expect_ident_or_keyword()?;
+            let name = self.parse_field_ref_segment()?;
             if let Some(slot) = idents.get_mut(count) {
                 *slot = name;
             } else {

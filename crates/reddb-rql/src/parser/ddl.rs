@@ -1370,7 +1370,7 @@ impl<'a> Parser<'a> {
                 let unit = self.parse_duration_unit()?;
                 let column = self
                     .consume(&Token::On)?
-                    .then(|| self.expect_ident_or_keyword())
+                    .then(|| self.parse_field_ref_segment())
                     .transpose()?;
                 Ok(AlterOperation::SetRetention {
                     duration_ms: (value * unit) as u64,
