@@ -826,7 +826,9 @@ impl StatementExecutionFrame {
             // A JSON object or array is a single AST literal. Its inner
             // numbers and strings are separate lexical binds, even when
             // the counts happen to match. Reuse only the exact SQL here.
-            if shape.contains(['-', '{', '[']) {
+            // A backslash can change a string, or keep it open after a quote.
+            // Only the parser decodes that.
+            if shape.contains(['-', '{', '[']) || query.contains('\\') {
                 (query.to_owned(), Vec::new())
             } else {
                 (shape, binds)
@@ -841,46 +843,20 @@ impl StatementExecutionFrame {
             //
             // peek() is a non-mutating probe: no LRU promotion, no touch().
             // This lets concurrent readers proceed without blocking each other.
-            // On hit we bind literals if needed and return immediately.
+            // The same text gets its stored statement. Other values are filled
+            // in only when that gives what the parser would give (B-353).
             // Only on miss do we drop to a write lock to parse + insert.
-            let hit = {
-                let plan_cache = runtime.inner.query_cache.read();
-                plan_cache.peek(&cache_key).map(|cached| {
-                    let parameter_count = cached.parameter_count;
-                    let optimized = cached.plan.optimized.clone();
-                    let exact_query = cached.exact_query.clone();
-                    (parameter_count, optimized, exact_query)
-                })
-            };
+            let cached = runtime
+                .inner
+                .query_cache
+                .read()
+                .peek(&cache_key)
+                .map(|cached| cached.statement_for(query, &prescan_binds));
 
-            if let Some((parameter_count, optimized, exact_query)) = hit {
-                if parameter_count > 0 {
-                    // Shape hit: use the binds extracted during normalise.
-                    let shape_binds = prescan_binds.clone();
-                    if let Some(bound) =
-                        crate::storage::query::planner::shape::bind_parameterized_query(
-                            &optimized,
-                            &shape_binds,
-                            parameter_count,
-                        )
-                    {
-                        bound
-                    } else {
-                        // A failed bind leaves placeholders in the cached AST,
-                        // even for the same exact SQL. Never execute it unbound.
-                        parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
-                    }
-                } else {
-                    // No parameters means either there truly are no literals,
-                    // or this statement type does not participate in shape
-                    // parameterization (for example graph/queue commands).
-                    // Reusing a normalized-cache hit across a different exact
-                    // query can therefore leak stale literals into execution.
-                    if exact_query.as_deref() == Some(query) {
-                        optimized
-                    } else {
-                        parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
-                    }
+            if let Some(statement) = cached {
+                match statement {
+                    Some(statement) => statement,
+                    None => parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?,
                 }
             } else {
                 // Cache miss — parse, parameterize, store.
