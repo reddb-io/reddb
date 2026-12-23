@@ -12,7 +12,7 @@ pub(crate) fn create_row_reply(
 ) -> Result<EntityReply, Status> {
     let payload = parse_json_payload(&request.payload_json)?;
     let input =
-        crate::application::entity_payload::parse_create_row_input(request.collection, &payload)
+        crate::application::entity_payload::parse_client_row_input(request.collection, &payload)
             .map_err(entity_error_to_status)?;
 
     runtime
@@ -206,7 +206,7 @@ pub(crate) fn bulk_create_rows_fast(
     for payload_json in request.payload_json {
         let payload = parse_json_payload(&payload_json)?;
         rows.push(
-            crate::application::entity_payload::parse_create_row_input(
+            crate::application::entity_payload::parse_client_row_input(
                 collection.clone(),
                 &payload,
             )

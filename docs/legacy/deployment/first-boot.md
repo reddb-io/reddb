@@ -14,7 +14,7 @@ Every `red server` boot follows this order:
 3. Build the auth store. If `--vault` is active, open the encrypted vault from
    `REDDB_CERTIFICATE` or `REDDB_VAULT_PASSPHRASE` and their `_FILE` companions.
 4. If `--no-auth` or `--dev` is active, skip every auth bootstrap path.
-5. Otherwise apply `REDDB_BOOTSTRAP_MANIFEST` when set, or the configured
+5. Otherwise apply the manifest from `--bootstrap-manifest`, or the configured
    bootstrap preset.
 
 The bootstrap preset is selected by `--bootstrap-preset` /
@@ -83,7 +83,8 @@ red server \
   --bootstrap-manifest /run/secrets/reddb-bootstrap-manifest.json
 ```
 
-With a manifest, set the path of the certificate with the variable, as shown here.
+**Give the manifest with the option, and the path of the certificate with the variable,** as
+shown here.
 
 The manifest path is read only while applying the first boot. After the
 completion marker is durable, a restart can run with the same manifest still
@@ -112,7 +113,29 @@ comes from explicit allow/deny statements (see [policy-first bootstrap](#policy-
 | `cloud` | Two: a head/platform admin (`--cloud-head-admin`) and a customer admin (`--customer-admin`) | Yes, attached to both | Yes | `system.cloud.protect-managed`; `red.config.cloud.*` registered managed |
 | `regulated` | None | — | No | `system.regulated.protect-managed`; audit / evidence / query-audit config registered managed; query-audit infrastructure enabled |
 
-`regulated` doesn't turn on the login.
+`regulated` doesn't turn on the login. Add `--vault --require-auth`, then create the first
+administrator with `POST /auth/bootstrap` before you open the port to others. Keep the
+`certificate` from the answer: you need it at every later start.
+**Create the administrator before you stop the server for the first time.** If you
+stopped a new server too early and its next start is refused, start it with a new, empty data folder.
+`REDDB_USERNAME` and `REDDB_PASSWORD` have no effect with this preset.
+
+```bash
+red server --path ./data.rdb --http-bind 127.0.0.1:5000 \
+  --bootstrap-preset regulated --vault --require-auth
+
+# In a second terminal:
+curl -X POST http://127.0.0.1:5000/auth/bootstrap \
+  -H 'content-type: application/json' \
+  -d '{"username": "root", "password": "<password>"}'
+```
+
+Later starts use the certificate and the same login options:
+
+```bash
+REDDB_CERTIFICATE='<certificate>' red server --path ./data.rdb \
+  --http-bind 127.0.0.1:5000 --vault --require-auth
+```
 
 Admin credentials are supplied per preset:
 

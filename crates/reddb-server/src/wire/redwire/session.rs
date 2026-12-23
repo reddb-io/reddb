@@ -3500,6 +3500,22 @@ fn param_to_request_value(value: RedWireParamValue) -> Result<ParamValue, String
     })
 }
 
+/// Run a write command and reply when the configured commit policy is met.
+pub(super) fn reply_after_commit_policy(
+    runtime: &RedDBRuntime,
+    frame: &Frame,
+    write: impl FnOnce() -> Frame,
+) -> Frame {
+    let confirmed =
+        runtime.write_under_commit_policy(write, |reply| reply.kind != MessageKind::Error);
+    confirmed.unwrap_or_else(|error| {
+        build_error_frame_lossy(
+            frame.correlation_id,
+            &crate::api::client_facing_message(&error),
+        )
+    })
+}
+
 fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let request = match decode_typed_insert(&frame.payload) {
         Ok(request) => request,
@@ -3582,6 +3598,10 @@ where
 }
 
 fn run_insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
+    reply_after_commit_policy(runtime, frame, || insert_dispatch(runtime, frame))
+}
+
+fn insert_dispatch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let request = match decode_insert_dispatch_payload(&frame.payload) {
         Ok(request) => request,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
@@ -3796,6 +3816,10 @@ fn run_get(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
 /// Bridges to `DELETE FROM <coll> WHERE rid = <id>`.
 /// Reply: DeleteOk frame with `{ affected }`.
 fn run_delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
+    reply_after_commit_policy(runtime, frame, || delete(runtime, frame))
+}
+
+fn delete(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let request = match decode_delete_payload(&frame.payload) {
         Ok(request) => request,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),

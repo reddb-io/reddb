@@ -38,6 +38,8 @@ pub(crate) use super::deque::QueueSide;
 pub(crate) enum QueueStoreError {
     UnknownDelivery(DeliveryId),
     UnknownQueue(QueueId),
+    /// The change is stored, but not the record that replicas need for it.
+    NotRecorded,
 }
 
 impl std::fmt::Display for QueueStoreError {
@@ -45,6 +47,7 @@ impl std::fmt::Display for QueueStoreError {
         match self {
             Self::UnknownDelivery(id) => write!(f, "unknown delivery {id}"),
             Self::UnknownQueue(q) => write!(f, "unknown queue {q}"),
+            Self::NotRecorded => write!(f, "the record for the replicas could not be stored"),
         }
     }
 }
