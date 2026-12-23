@@ -486,11 +486,11 @@ For a container environment override, set
 
 ### Auth (`auth.*`)
 
+To require a login, start the server with `--require-auth`.
+
 | Key | Default | Description |
 |:----|:--------|:------------|
-| `auth.enabled` | `false` | Enable authentication |
 | `auth.session_ttl_secs` | `3600` | Session token lifetime, 60 s to 30 days (`REDDB_AUTH_SESSION_TTL_SECS`) |
-| `auth.require_auth` | `false` | Require auth for all operations |
 | `auth.login.*` | see below | Login rate limit, source bans and account delay |
 
 Every `auth.*` key is admin-only. The login-protection keys and

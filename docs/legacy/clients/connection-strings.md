@@ -54,7 +54,7 @@ const db = await connect('https://reddb.example.com:55555', {
 const db = await connect('red://reddb.example.com:5050', {
   auth: { token: 'sk-abc' },                            // bearer
 })
-// Or anonymous (server has auth.enabled=false):
+// Or without a login (server started without --require-auth):
 const db = await connect('red://reddb.example.com:5050')
 ```
 
