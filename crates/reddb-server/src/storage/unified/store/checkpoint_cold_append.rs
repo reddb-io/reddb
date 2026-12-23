@@ -352,6 +352,8 @@ pub(crate) struct PreparedSparseDelta {
     previous_segments: Vec<(u64, u64)>,
     snapshot_revisions: Vec<(u64, u64)>,
     untracked_visibility_revision: u64,
+    /// Transactions that were open or rolled back during the preparation. It
+    /// left their rows out.
     excluded_xids: std::collections::HashSet<u64>,
     pending_vault: std::collections::HashSet<EntityId>,
     base_max_id: Option<u64>,
@@ -367,6 +369,18 @@ pub(crate) struct PreparedSparseDelta {
     /// Ownership epoch opened during off-lock overflow prewrite (`B-114b-2`),
     /// if overflow pages were streamed directly to disk before lock acquisition.
     prewrite_epoch: Option<u64>,
+}
+
+impl PreparedSparseDelta {
+    /// Whether every prepared row may be published although `excluded`, the
+    /// transactions open or rolled back at the fence, are not the ones the
+    /// preparation knew. Writers have their own transaction, so under load the
+    /// two sets always differ (B-730).
+    fn no_row_is_excluded_by(&self, excluded: &std::collections::HashSet<u64>) -> bool {
+        excluded
+            .iter()
+            .all(|xid| *xid > self.changed_xid_high_water_mark || self.excluded_xids.contains(xid))
+    }
 }
 
 struct PreparedSecondaryTree {
@@ -410,7 +424,7 @@ impl UnifiedStore {
             previous_segments,
             snapshot_revisions,
             untracked_visibility_revision,
-            excluded_xids,
+            mut excluded_xids,
             pending_vault,
             base_max_id,
             data_tree,
@@ -772,6 +786,11 @@ impl UnifiedStore {
         let mut pending_ids = ids;
 
         for pass in 0..=MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES {
+            // Rows of the transactions open now are left to the fence. The
+            // rows of this pass are older than any transaction that begins later.
+            if let Some(manager) = self.snapshot_manager.get() {
+                excluded_xids.extend(manager.checkpoint_projection_state().1);
+            }
             // Snapshot only lightweight WAL references under a brief read lock and
             // drop `checkpoint_durable_rows` IMMEDIATELY so concurrent writers
             // calling `remember_precomputed_checkpoint_rows` (`write()`) never
@@ -1356,7 +1375,7 @@ impl UnifiedStore {
                                 && prep.previous_segments == previous.segments
                                 && prep.untracked_visibility_revision
                                     == current.untracked_visibility_revision
-                                && prep.excluded_xids == *current.excluded_xids
+                                && prep.no_row_is_excluded_by(&current.excluded_xids)
                                 && prep.pending_vault == *current.pending_vault
                                 && prep.base_max_id == base_max_id
                                 && prep.prewrite_epoch.is_none_or(|epoch| {
