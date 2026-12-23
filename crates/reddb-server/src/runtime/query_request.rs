@@ -962,9 +962,8 @@ fn commit_statement_kind(
     if prepared.is_none() && is_strict_simple_pk_select(inner, parameter_count) {
         return Ok((false, false));
     }
-    if prepared.is_none() && super::impl_fast_path::is_strict_fast_literal_batch_insert(inner) {
-        #[cfg(test)]
-        TEST_B114A_BIND_FAST_BATCH_INSERT_HITS.with(|c| c.set(c.get() + 1));
+    // The first word is enough here, however long the values behind it are.
+    if super::statement_frame::statement_is_write(inner) {
         return Ok((true, false));
     }
     let parsed = if prepared.is_some() {
@@ -975,7 +974,6 @@ fn commit_statement_kind(
     let expr = prepared.or(parsed.as_ref());
     let write = matches!(expr, Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_)))
         || matches!(expr, Some(QueryExpr::CreateTable(create)) if create.collection_model == crate::catalog::CollectionModel::KV)
-        || super::statement_frame::statement_is_write(inner)
         // Extension dispatch may accept a statement absent from parse_multi.
         // Validate conservatively before such a statement can mutate data.
         || expr.is_none();
@@ -1682,8 +1680,7 @@ mod fast_classify_tests {
     fn b114a_single_pass_batch_insert_skips_double_parse_and_preserves_policy_auth_rls_readonly_fallback(
     ) {
         use super::super::impl_fast_path::{
-            b114a_batch_insert_counters, is_strict_fast_literal_batch_insert,
-            reset_b114a_batch_insert_counters,
+            b114a_batch_insert_counters, reset_b114a_batch_insert_counters,
         };
 
         // 1. Classifier oracle parity on valid, WITHIN-wrapped, and adversarial inputs.
@@ -1708,10 +1705,15 @@ mod fast_classify_tests {
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'a'); DROP TABLE bulk_t",
             "INSERT INTO bulk_t (id, payload) VALUES (1, 'a') -- comment",
             "INSERT INTO kv_s KV (key, value) VALUES ('k', 'v')",
+            "INSERT INTO d DOCUMENT (body) VALUES ({\"a\": \"COMMIT\"})",
+            "-- COMMIT\nINSERT INTO bulk_t (id) VALUES (1)",
+            "/* note */ UPDATE bulk_t SET payload = 'a' WHERE id = 1",
+            "WITHIN TENANT 'acme' DELETE FROM bulk_t WHERE id = 1",
+            "INSERT INTO bulk_t (id, payload) VALUES (",
+            "BEGIN",
             "COMMIT",
         ];
         for sql in non_strict {
-            assert!(!is_strict_fast_literal_batch_insert(sql));
             assert_eq!(
                 commit_statement_kind(sql, None, 0).expect("fallback kind"),
                 slow_commit_statement_kind(sql).expect("slow oracle"),
@@ -1823,11 +1825,6 @@ mod fast_classify_tests {
                 ))
                 .expect("rls allowed row");
             assert_eq!(rls_ok.statement_type, "insert");
-            assert_eq!(
-                b114a_bind_fast_batch_insert_hits(),
-                1,
-                "zero-alloc strict insert classifier should still skip parse_multi under auth"
-            );
             assert_eq!(
                 b114a_batch_insert_counters(),
                 (0, 0),
