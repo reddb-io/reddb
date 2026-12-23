@@ -4858,7 +4858,6 @@ fn an_enum_compares_with_the_names_of_its_values() {
         assert_eq!(ids("SELECT id FROM orders WHERE hit = 0"), [1, 2, 3]);
     }
     for sql in [
-        "SELECT * FROM all_orders WHERE status <> 'paid'",
         "SELECT status, COUNT(*) AS c FROM orders GROUP BY status HAVING status <> 'paid'",
         "DELETE FROM orders USING parts WHERE orders.id = parts.order_id \
          AND orders.status NOT IN ('paid')",
@@ -4866,6 +4865,11 @@ fn an_enum_compares_with_the_names_of_its_values() {
         assert!(rt.execute_query(sql).is_err(), "{sql}");
     }
     assert_eq!(ids("SELECT id FROM orders"), [1, 2, 3]);
+    // A plain view reads its table together with the condition.
+    assert_eq!(
+        ids("SELECT * FROM all_orders WHERE status <> 'paid'"),
+        [1, 3]
+    );
 
     // This `status` is a column of the WITH, not the one of the table.
     let named_alike = "WITH orders AS (SELECT id, CAST(id AS TEXT) AS status FROM orders)";

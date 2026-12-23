@@ -189,9 +189,9 @@ RedDB v0.1 (Beta) has the following known limitations:
 
   Still open in those versions:
 
-  - On a view or a subquery, and in `HAVING`, write a number for an `INT` or
-    `FLOAT` column without quotes, and compare `created_at` with seconds. An
-    `ENUM` column gives an error there. Put its condition into the view.
+  - On a subquery and in `HAVING`, write a number for an `INT` or `FLOAT` column
+    without quotes, and compare `created_at` with seconds. An `ENUM` column gives
+    an error there. Put its condition into the subquery.
   - A join of a `TEXT` column with a number finds only text that is written like
     the number: `'7'`, but not `'7.0'`.
   - A join of two `ENUM` columns compares the positions in their lists. Use it
