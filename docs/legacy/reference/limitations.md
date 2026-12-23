@@ -800,7 +800,9 @@ when `id` has a `BTREE` or `UNIQUE` index.
     WHERE d.body.deep.org NOT IN ('globex', 'umbra'))
   ```
 
-  Top-level fields and ordinary columns aren't affected.
+  For a `JSON` column in a table, leave out `body.`:
+  `SELECT id, orders.info.city AS city FROM orders`. Top-level fields and ordinary columns
+  aren't affected.
 - **A table name or alias in another case than in `FROM` isn't recognized. A `DELETE` can
   then remove every row** (not new: measured in v1.52.0 to v1.62.23; a fix is planned).
   Upper and lower case count. After `FROM orders o`, `O.status` and `Orders.status` have no
