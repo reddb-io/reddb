@@ -34,6 +34,10 @@ CREATE UNIQUE INDEX users_email ON users (email) USING HASH;
 After the import, insert a row with an `email` that already exists. The server must
 refuse it.
 
+**The dump doesn't contain users, rights, row policies, masks, tenancy or views.** Create
+them again before you open the new database to users. Follow
+[these steps](#move-tables-to-a-new-database).
+
 **Did you already import without the tables?**
 
 1. Export the new database with `red dump`, so that later changes are included.
@@ -55,9 +59,47 @@ runtime execution frame, preserving field names, quotes, backslashes and
 Unicode without SQL-literal escaping. Earlier dumps containing SQL-formatted strings cannot be
 unambiguously repaired: regenerate them from the original database.
 
+## Move tables to a new database
+
+**Until the last step, only the administrator may reach the new database.**
+
+1. On the old database, list what the dump leaves out. Use the version that the database
+   runs on now:
+
+   | What | Command |
+   |---|---|
+   | Tables and indexes | `SHOW CREATE TABLE users`, for each table |
+   | Tenancy | `SHOW CONFIG tenant_tables` |
+   | Row policies | `SHOW POLICIES` |
+   | Users | `GET /auth/users` |
+   | Rights of a user | `SHOW POLICIES FOR USER ann` |
+   | Masks and views | No command shows them. Check your own setup scripts. |
+
+   **`SHOW CREATE TABLE` doesn't show masks, tenancy or row policies either.**
+   `SHOW POLICIES` also lists policies named `__tenant_iso`. Tenancy creates them itself.
+2. In the new database, run the answers of `SHOW CREATE TABLE`. If a `DATE` column has a
+   default, put the date in quotes first: `DEFAULT = '2025-01-01'`. Then create a `HASH`
+   index for each `UNIQUE` column.
+3. Stop both servers. Export the rows and import them, as shown above.
+4. Start the new server. Bring back tenancy, masks, row policies and views, and then the
+   users and their rights:
+
+   ```sql
+   ALTER TABLE orders ENABLE TENANCY ON (tenant_id);
+   ALTER TABLE users ALTER COLUMN email SET MASKED WITH EMAIL;
+   CREATE POLICY own_rows ON notes USING (owner = CURRENT_USER());
+   ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+   ```
+
+   Create views again [after each restart](../query/views.md), too.
+5. Log in as an ordinary user, with one user for each tenant. Check that each one sees
+   the same rows and the same masked values as in the old database.
+6. Only then open the new database to your users.
+
 ## What the export leaves out
 
-- Table definitions, indexes, tenancy and permissions are absent.
+- Table definitions, indexes, tenancy, masks, row policies, views, users and rights are
+  absent. [Create them again](#move-tables-to-a-new-database).
 - Typed `SECRET` and `PASSWORD` values serialize as `***`. Import cannot recover
   those values, and a table that declares such a column rejects the row. Ordinary text can still contain sensitive data.
 - Graphs, vectors, time series, queues and `CONFIG` collections can't be
