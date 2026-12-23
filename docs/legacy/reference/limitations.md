@@ -75,6 +75,56 @@ DELETE FROM t WHERE id = 2;
 without an index. `id IN (2, 3)` never changed too many rows, but it can miss some
 when `id` has a `BTREE` or `UNIQUE` index.
 
+- **With many vector collections, a primary can stop saving. After the next stop, it
+  doesn't start again** (measured in v1.62.23 and v1.62.24; a fix is being written). In our
+  tests this began at 159 to 215 vector collections with one row each, and at 317 graphs with
+  edges. Longer names lower the number. Empty collections don't count.
+
+  We have seen this only on servers started with `--role primary`. A server without that role
+  had no error with 700 vector collections. We haven't tested clusters. Tables, documents and
+  graphs without edges had no error with 700 collections of each kind.
+
+  **How to notice it:** `CREATE` fails with `truncated native string payload`,
+  `POST /checkpoint` answers `500`, and `GET /health` answers `503`. `/health/ready` still
+  answered `200` in our test.
+
+  **How to avoid it:** stay well below 100 vector collections and graphs with edges. Keep the
+  vectors of several groups in one collection, and tell them apart in the metadata:
+
+  ```sql
+  CREATE VECTOR articles DIM 2 METRIC cosine;
+  INSERT INTO articles VECTOR (dense, content, metadata) VALUES
+    ([0.8, 0.2], 'Account recovery', {"team": "support"}),
+    ([0.9, 0.1], 'Billing', {"team": "finance"});
+  VECTOR SEARCH articles SIMILAR TO [1, 0] WHERE team = 'support' LIMIT 5;
+  ```
+
+  **If you see this error, don't stop the server.** Stop writing to it, and copy your data
+  out first. Reads still work. Dropping collections doesn't help any more.
+
+  - Tables and documents: use `SELECT`.
+  - Vectors: use `GET /collections/articles/scan?offset=0&limit=100`, and continue with
+    `next_offset` until it is `null`. `SELECT` doesn't return the numbers of a vector.
+    Neither of them returns the metadata, so take that from your own source.
+
+  **If the server no longer starts,** keep a copy of the whole data folder and don't delete
+  anything. You can still export tables, one at a time. With a vault, set
+  `REDDB_CERTIFICATE` too:
+
+  ```sh
+  red dump --path data.rdb -c orders -o orders.jsonl
+  ```
+
+  In our test, all confirmed rows of the tables were in the export. `red dump` can't export
+  vectors or graphs.
+- **With many tables, `GET /health` can answer `503` permanently, although the server works**
+  (measured in v1.62.24; a fix is being written). In our test this began at about 320 tables
+  with names of 40 letters. Longer names lower the number. Queries, `CREATE` and checkpoints
+  still work, and a restart doesn't change it.
+
+  **If your platform restarts the server when a check fails, let it check `/health/live`.** To
+  decide whether to send requests, use `/health/ready`. Both answered `200` in this state.
+  `GET /ready` answers `503` too.
 - **Don't join a view. A `JOIN` with a view gives wrong rows, and a `DELETE` that uses
   one can delete every row** (not fixed in v1.62.24). There is no error. In v1.62.23, 50
   of the 55 simple joins with a view that we tried were wrong, also with a view like

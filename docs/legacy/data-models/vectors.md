@@ -2,6 +2,11 @@
 
 RedDB includes a native vector engine for similarity search, supporting HNSW, IVF, product quantization, and hybrid retrieval. Vectors live alongside rows and graph entities in the same database.
 
+> [!WARNING]
+> Stay well below 100 vector collections. With more, a server started with `--role primary`
+> can stop saving, and **after the next stop it doesn't start again**. Keep several groups in
+> one collection instead, and read the [known issue](../reference/limitations.md#known-issues).
+
 ## SQL First
 
 If you want to work with vectors from the query language, RedDB exposes search commands directly in SQL-style syntax:
