@@ -623,17 +623,22 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
     other["collections"][1]["statements"][0] = "DELETE FROM more".into();
     let mut wrong_target = good.clone();
     wrong_target["collections"][1]["statements"][0] = "CREATE TABLE elsewhere (id INT)".into();
+    let mut incomplete = good.clone();
+    incomplete["collections"]
+        .as_array_mut()
+        .expect("collections")
+        .retain(|definition| definition["collection"] != "more");
     let edited = fixture.path("edited.jsonl");
     for (number, (definitions, expected)) in [
-        (None, "more, notes"),
-        (Some(&broken), "NO_SUCH_TYPE"),
-        (Some(&other), "DELETE FROM more"),
-        (Some(&wrong_target), "elsewhere"),
+        (&broken, "NO_SUCH_TYPE"),
+        (&other, "DELETE FROM more"),
+        (&wrong_target, "elsewhere"),
+        (&incomplete, "more"),
     ]
     .into_iter()
     .enumerate()
     {
-        with_definitions(&file, &edited, definitions);
+        with_definitions(&file, &edited, Some(definitions));
         let target = fixture.path(&format!("target{number}.rdb"));
         run(&target, &["CREATE TABLE before (id INT)"]);
         let output = restore(&target, &edited, &[]);
@@ -647,10 +652,19 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
     }
 
     with_definitions(&file, &edited, None);
-    let target = fixture.path("untyped.rdb");
-    let output = restore(&target, &edited, &["--without-definitions"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(rows(&target, "SELECT id FROM notes").len(), 1);
+    // Earlier versions write no definitions. Such a dump is imported as before.
+    for (number, flags) in [vec![], vec!["--without-definitions"]].iter().enumerate() {
+        let target = fixture.path(&format!("untyped{number}.rdb"));
+        let output = restore(&target, &edited, flags);
+        let text = stderr(&output);
+        assert!(output.status.success(), "{text}");
+        assert_eq!(rows(&target, "SELECT id FROM notes").len(), 1);
+        assert_eq!(
+            text.contains("has no table definitions"),
+            flags.is_empty(),
+            "{text}"
+        );
+    }
 }
 
 #[test]
