@@ -582,8 +582,11 @@ pub(crate) fn table_side_context(expr: &QueryExpr) -> Option<JoinTableSide> {
         QueryExpr::Table(table)
             if !matches!(
                 table.source,
+                // A nested SELECT checks the tables it reads when it runs.
                 Some(
-                    reddb_rql::ast::TableSource::Values { .. }
+                    reddb_rql::ast::TableSource::Subquery(_)
+                        | reddb_rql::ast::TableSource::SetOperation { .. }
+                        | reddb_rql::ast::TableSource::Values { .. }
                         | reddb_rql::ast::TableSource::Unnest { .. }
                         | reddb_rql::ast::TableSource::Recursive { .. }
                 )

@@ -1,6 +1,6 @@
 use super::*;
 use crate::storage::query::evaluator;
-use reddb_rql::ast::{BinOp, Expr, SelectItem};
+use reddb_rql::ast::{BinOp, Expr, SelectItem, TableSource};
 use reddb_rql::sql_lowering::{
     effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
     effective_table_projections,
@@ -201,6 +201,12 @@ fn execute_runtime_table_query_materialized_with_exists(
         || !effective_group_by.is_empty()
         || effective_having.is_some()
     {
+        if matches!(
+            query.source,
+            Some(TableSource::Subquery(_) | TableSource::Values { .. })
+        ) {
+            return enhanced_select::execute_derived_aggregate(db, query, index_store, exists);
+        }
         return dashboard_dedupe::execute_aggregate_with_dedupe(
             db,
             query,
@@ -730,7 +736,10 @@ pub(super) fn execute_runtime_canonical_expr_node(
             {
                 // HYBRID's structured lane and vector-source subqueries must
                 // not bypass the relational authorization entry point.
-                return Ok(runtime.execute_query_expr(expr.clone())?.result.records);
+                let mut side = table.clone();
+                super::view_select::name_columns(&mut side, true);
+                let side = QueryExpr::Table(side);
+                return Ok(runtime.execute_query_expr(side)?.result.records);
             }
             let table_name = table.table.as_str();
             let table_alias = table.alias.as_deref().unwrap_or(table_name);

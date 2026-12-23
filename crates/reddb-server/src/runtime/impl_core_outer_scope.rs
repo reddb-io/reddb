@@ -8,15 +8,19 @@ pub(super) fn relation_scopes_for_query(query: &QueryExpr) -> Vec<String> {
     scopes
 }
 
+/// The names that a nested SELECT can give to a row of `table`.
+pub(super) fn table_scopes(table: &TableQuery) -> Vec<String> {
+    let mut scopes = Vec::from_iter(table.alias.clone());
+    if !table.table.is_empty() {
+        scopes.push(table.table.clone());
+    }
+    scopes
+}
+
 fn collect_relation_scopes(query: &QueryExpr, scopes: &mut Vec<String>) {
     match query {
         QueryExpr::Table(table) => {
-            if !table.table.is_empty() {
-                scopes.push(table.table.clone());
-            }
-            if let Some(alias) = &table.alias {
-                scopes.push(alias.clone());
-            }
+            scopes.extend(table_scopes(table));
         }
         QueryExpr::Join(join) => {
             collect_relation_scopes(&join.left, scopes);

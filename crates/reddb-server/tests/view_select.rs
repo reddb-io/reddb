@@ -1,0 +1,395 @@
+//! A SELECT over a view gives the rows that it gives over a table with the same
+//! rows (B-350).
+
+use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_types::Value;
+
+/// The rows that `base` and `s` hold.
+const SETUP: &[&str] = &[
+    "CREATE TABLE base (o_id INT, note TEXT, n INT, hidden TEXT)",
+    "INSERT INTO base (o_id, note, n, hidden) VALUES (7, 'c', 1, 'h1'), (8, 'a', 2, 'h2'), (9, 'b', 3, 'h3'), (10, 'b', 3, 'h4')",
+    "CREATE TABLE s (id INT, w INT)",
+    "INSERT INTO s (id, w) VALUES (1, 7), (2, 9), (3, 11)",
+];
+
+/// A name, the columns and rows of the table to compare with, and the view.
+const VIEWS: &[(&str, &str, &str, &str)] = &[
+    ("plain", "o_id INT, note TEXT, n INT", "(8, 'a', 2), (9, 'b', 3), (10, 'b', 3)", "SELECT o_id, note, n FROM base WHERE o_id > 7"),
+    ("star", "o_id INT, note TEXT, n INT, hidden TEXT", "(7, 'c', 1, 'h1'), (8, 'a', 2, 'h2'), (9, 'b', 3, 'h3'), (10, 'b', 3, 'h4')", "SELECT * FROM base"),
+    ("alias", "o_id INT, n INT", "(9, 3), (10, 3)", "SELECT b.o_id, b.n FROM base b WHERE b.n > 2"),
+    ("renamed", "o_id INT, n INT", "(1, 7), (2, 8), (3, 9), (3, 10)", "SELECT n AS o_id, o_id AS n FROM base"),
+    ("computed", "o_id INT, n INT", "(7, 2), (8, 4), (9, 6), (10, 6)", "SELECT o_id, n * 2 AS n FROM base"),
+    ("sorted", "o_id INT, note TEXT, n INT", "(10, 'b', 3), (9, 'b', 3), (8, 'a', 2), (7, 'c', 1)", "SELECT o_id, note, n FROM base ORDER BY o_id DESC"),
+    ("group", "o_id INT, note TEXT, n INT", "(7, 'c', 1), (8, 'a', 1), (9, 'b', 2)", "SELECT MIN(o_id) AS o_id, note, COUNT(*) AS n FROM base GROUP BY note"),
+    ("having", "o_id INT, note TEXT, n INT", "(9, 'b', 2)", "SELECT MIN(b.o_id) AS o_id, b.note, COUNT(*) AS n FROM base b GROUP BY b.note HAVING COUNT(*) > 1"),
+    ("distinct", "o_id INT, n INT", "(7, 1), (8, 2), (9, 3)", "SELECT DISTINCT n + 6 AS o_id, n FROM base"),
+    ("limit", "o_id INT, n INT", "(10, 3), (9, 3), (8, 2)", "SELECT o_id, n FROM base ORDER BY o_id DESC LIMIT 3"),
+    ("window", "o_id INT, n INT", "(7, 1), (8, 2), (9, 3), (10, 4)", "SELECT o_id, ROW_NUMBER() OVER (ORDER BY o_id) AS n FROM base"),
+    ("nested", "o_id INT, n INT", "(9, 3), (10, 3)", "SELECT o_id, n FROM v_plain WHERE n > 2"),
+    ("nested_group", "o_id INT, note TEXT, n INT", "(9, 'b', 2)", "SELECT o_id, note, n FROM v_group WHERE n > 1"),
+    ("exists", "o_id INT, n INT", "(7, 1), (8, 2), (9, 3), (10, 3)", "SELECT o_id, n FROM base WHERE EXISTS (SELECT 1 FROM s WHERE s.id = base.n)"),
+    ("scalar", "o_id INT, n INT", "(7, 11), (8, 11), (9, 11), (10, 11)", "SELECT o_id, (SELECT MAX(w) FROM s) AS n FROM base"),
+    ("join", "o_id INT, n INT", "(7, 1), (9, 3)", "SELECT b.o_id AS o_id, b.n AS n FROM base b JOIN s ON s.w = b.o_id"),
+    ("join_names", "o_id INT, n INT", "(7, 1), (9, 3)", "SELECT b.o_id, b.n FROM base b JOIN s ON s.w = b.o_id"),
+    ("union", "o_id INT, n INT", "(7, 1), (10, 3)", "SELECT o_id, n FROM base WHERE o_id = 7 UNION ALL SELECT o_id, n FROM base WHERE o_id = 10"),
+];
+
+/// `{}` is the view or the table.
+const SELECTS: &[&str] = &[
+    "SELECT * FROM {}",
+    "SELECT * FROM {} y",
+    "SELECT * FROM {} WHERE n > 2",
+    "SELECT * FROM {} WHERE {}.n > 2",
+    "SELECT * FROM {} y WHERE y.n > 2",
+    "SELECT * FROM {} WHERE n > 2 AND n < 9 OR n = 1",
+    "SELECT * FROM {} WHERE n * 2 > 5",
+    "SELECT * FROM {} WHERE o_id = 9 AND n > 1",
+    "SELECT * FROM {} WHERE n BETWEEN 2 AND 3",
+    "SELECT * FROM {} WHERE note LIKE 'b%'",
+    "SELECT * FROM {} LIMIT 1",
+    "SELECT * FROM {} OFFSET 1",
+    "SELECT * FROM {} LIMIT 2 OFFSET 2",
+    "SELECT * FROM {} WHERE n > 1 LIMIT 1",
+    "SELECT * FROM {} ORDER BY n DESC, o_id",
+    "SELECT * FROM {} ORDER BY n DESC, o_id LIMIT 1",
+    "SELECT * FROM {} y WHERE y.n > 1 ORDER BY y.n, y.o_id LIMIT 2 OFFSET 1",
+    "SELECT n FROM {}",
+    "SELECT {}.n FROM {}",
+    "SELECT y.n FROM {} y",
+    "SELECT n AS x FROM {}",
+    "SELECT n + 1 AS x FROM {}",
+    "SELECT CASE WHEN n > 2 THEN 'big' ELSE 'small' END AS size FROM {}",
+    "SELECT n FROM {} LIMIT 1",
+    "SELECT n FROM {} WHERE n > 2 LIMIT 1",
+    "SELECT n AS x FROM {} WHERE n > 2 ORDER BY x DESC",
+    "SELECT n AS o_id FROM {} ORDER BY o_id DESC",
+    "SELECT n + 1 AS x FROM {} ORDER BY x DESC LIMIT 2",
+    "SELECT DISTINCT n FROM {}",
+    "SELECT DISTINCT n FROM {} ORDER BY n DESC LIMIT 1 OFFSET 1",
+    "SELECT DISTINCT ON (n) n FROM {} ORDER BY n",
+    "SELECT COUNT(*) AS c FROM {}",
+    "SELECT COUNT(*) FROM {}",
+    "SELECT COUNT(*) AS c FROM {} WHERE n > 2",
+    "SELECT COUNT(DISTINCT n) AS c FROM {}",
+    "SELECT SUM(n) AS c, MAX(n) AS m FROM {} WHERE n > 1",
+    "SELECT SUM({}.n) AS c FROM {}",
+    "SELECT MIN(y.n) AS c FROM {} y",
+    "SELECT MAX(n) AS c FROM {} WHERE n > 100",
+    "SELECT n, COUNT(*) AS c FROM {} GROUP BY n",
+    "SELECT y.n, COUNT(*) AS c FROM {} y GROUP BY y.n",
+    "SELECT n AS x, COUNT(*) AS c FROM {} GROUP BY x",
+    "SELECT n, COUNT(*) AS c FROM {} GROUP BY n HAVING COUNT(*) > 1",
+    "SELECT n, COUNT(*) AS c FROM {} GROUP BY n ORDER BY c DESC, n LIMIT 1",
+    "SELECT n, COUNT(*) AS c FROM {} GROUP BY ROLLUP(n)",
+    "SELECT n, ROW_NUMBER() OVER (ORDER BY o_id) AS r FROM {} ORDER BY r DESC",
+    "SELECT * FROM {} WHERE n IN (SELECT id FROM s)",
+    "SELECT COUNT(*) AS c FROM {} WHERE n IN (SELECT id FROM s)",
+    "SELECT id FROM s WHERE id IN (SELECT n FROM {})",
+    "SELECT id FROM s WHERE id = (SELECT MAX(n) FROM {})",
+    "SELECT n FROM {} UNION SELECT id FROM s",
+    "SELECT n FROM (SELECT n FROM {}) q WHERE n > 1",
+    "SELECT * FROM {} WHERE EXISTS (SELECT 1 FROM s WHERE s.id = {}.n)",
+    "SELECT n FROM {} WHERE EXISTS (SELECT 1 FROM s WHERE s.id = n)",
+    "SELECT COUNT(*) AS c FROM {} y WHERE NOT EXISTS (SELECT 1 FROM s WHERE s.id = y.n)",
+    "SELECT n, COUNT(*) AS c FROM {} WHERE EXISTS (SELECT 1 FROM s WHERE s.id = n) AND n IN (SELECT id FROM s) GROUP BY n ORDER BY n",
+    "SELECT n, (SELECT MAX(w) FROM s WHERE s.id = {}.n) AS x FROM {}",
+    "SELECT id FROM s WHERE EXISTS (SELECT 1 FROM {} WHERE {}.n = s.id)",
+    "SELECT nope FROM {}",
+    "SELECT * FROM {} WHERE nope = 1",
+];
+
+const JOINS: &[&str] = &[
+    "SELECT s.id FROM s JOIN {} ON s.id = {}.n",
+    "SELECT s.id, {}.n FROM s JOIN {} ON s.id = {}.n",
+    "SELECT s.id, y.n FROM s JOIN {} y ON s.id = y.n",
+    "SELECT y.n FROM {} y JOIN s ON s.id = y.n",
+    "SELECT s.id, n FROM s JOIN {} ON s.id = n",
+    "SELECT s.id FROM s JOIN {} y ON s.id = y.n WHERE y.n > 1",
+    "SELECT s.id, y.n FROM s LEFT JOIN {} y ON s.id = y.n",
+    "SELECT s.id, y.n FROM s JOIN {} y ON s.id = y.n ORDER BY y.n DESC, s.id",
+    "SELECT COUNT(*) AS c FROM s JOIN {} y ON s.id = y.n",
+    "SELECT y.n, COUNT(*) AS c FROM s JOIN {} y ON s.id = y.n GROUP BY y.n",
+    "SELECT s.id, y.n FROM s CROSS JOIN {} y",
+    "SELECT * FROM s JOIN {} y ON s.id = y.n",
+    "SELECT * FROM {} y JOIN s ON s.id = y.n",
+];
+
+fn runtime() -> RedDBRuntime {
+    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    for sql in SETUP {
+        run(&runtime, sql);
+    }
+    for (name, columns, rows, view) in VIEWS {
+        run(&runtime, &format!("CREATE TABLE t_{name} ({columns})"));
+        let names: Vec<&str> = columns
+            .split(", ")
+            .filter_map(|column| column.split(' ').next())
+            .collect();
+        let names = names.join(", ");
+        run(
+            &runtime,
+            &format!("INSERT INTO t_{name} ({names}) VALUES {rows}"),
+        );
+        run(&runtime, &format!("CREATE VIEW v_{name} AS {view}"));
+    }
+    runtime
+}
+
+fn run(runtime: &RedDBRuntime, sql: &str) {
+    if let Err(error) = runtime.execute_query(sql) {
+        panic!("{sql}: {error}");
+    }
+}
+
+/// The rows without the columns that every table has, in order if `select` asks
+/// for one.
+fn answer(
+    runtime: &RedDBRuntime,
+    select: &str,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<String>, String> {
+    const OWN: &[&str] = &[
+        "o_id", "note", "n", "hidden", "id", "w", "x", "c", "m", "r", "size", "nope", "count",
+    ];
+    let result = if params.is_empty() {
+        runtime.execute_query(sql)
+    } else {
+        runtime.execute_query_with_params(sql, params)
+    };
+    let result = result.map_err(|error| error.to_string())?;
+    let mut rows: Vec<String> = result
+        .result
+        .records
+        .iter()
+        .map(|record| {
+            let mut fields: Vec<String> = record
+                .iter_fields()
+                .map(|(name, value)| (name.rsplit('.').next().unwrap_or(name).to_string(), value))
+                .filter(|(name, _)| {
+                    OWN.contains(&name.to_lowercase().as_str()) || name.contains('(')
+                })
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            fields.sort();
+            fields.join(" ")
+        })
+        .collect();
+    if !select.contains("ORDER BY") || select.contains("DISTINCT ON") {
+        rows.sort();
+    }
+    Ok(rows)
+}
+
+/// Without ORDER BY, LIMIT may keep any rows.
+fn count(rows: &[String]) -> Vec<String> {
+    let names = |row: &String| {
+        let fields = row.split(' ').map(|field| field.split('=').next());
+        format!("{:?}", fields.collect::<Vec<_>>())
+    };
+    rows.iter().map(names).collect()
+}
+
+/// Runs `select` over each view and over its table, and lists what differs.
+fn differences(runtime: &RedDBRuntime, selects: &[&str], params: &[Value]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, _, _, view) in VIEWS {
+        for select in selects {
+            let table = select.replace("{}", &format!("t_{name}"));
+            let table = answer(runtime, select, &table, params);
+            let sources = [
+                select.replace("{}", &format!("v_{name}")),
+                format!(
+                    "WITH c_{name} AS ({view}) {}",
+                    select.replace("{}", &format!("c_{name}"))
+                ),
+            ];
+            // A join reads the SELECT of a WITH as it did before.
+            let sources = if select.contains("JOIN") {
+                &sources[..1]
+            } else {
+                &sources[..]
+            };
+            for sql in sources {
+                let got = answer(runtime, select, sql, params);
+                let same = match (&table, &got) {
+                    (Ok(table), Ok(got)) => {
+                        let any_rows = (select.contains("LIMIT") || select.contains("OFFSET"))
+                            && !select.contains("ORDER BY");
+                        table == got || any_rows && count(table) == count(got)
+                    }
+                    (Err(_), Err(_)) => true,
+                    // EXISTS reads a collection only.
+                    (Ok(_), Err(_)) => select.contains("EXISTS (SELECT 1 FROM {}"),
+                    (Err(_), Ok(_)) => false,
+                };
+                if !same {
+                    wrong.push(format!("{sql}\n    table {table:?}\n    view  {got:?}"));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+fn assert_none(wrong: Vec<String>) {
+    assert!(
+        wrong.is_empty(),
+        "{} differ\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_select_over_a_view_gives_the_rows_of_the_view() {
+    assert_none(differences(&runtime(), SELECTS, &[]));
+}
+
+#[test]
+fn a_join_with_a_view_gives_the_rows_of_the_view() {
+    assert_none(differences(&runtime(), JOINS, &[]));
+}
+
+#[test]
+fn values_reach_a_select_over_a_view() {
+    let selects = [
+        "SELECT * FROM {} WHERE n > $1",
+        "SELECT n FROM {} WHERE {}.n > $1 ORDER BY n",
+        "SELECT COUNT(*) AS c FROM {} WHERE n > $1",
+        "SELECT * FROM {} LIMIT $1",
+        "SELECT n FROM {} ORDER BY n LIMIT $1",
+        "SELECT n, COUNT(*) AS c FROM {} GROUP BY n HAVING COUNT(*) >= $1",
+    ];
+    let runtime = runtime();
+    for value in [1, 2] {
+        assert_none(differences(&runtime, &selects, &[Value::Integer(value)]));
+    }
+}
+
+#[test]
+fn a_view_does_not_give_the_columns_it_leaves_out() {
+    let runtime = runtime();
+    for name in ["plain", "alias", "computed", "sorted", "limit", "nested"] {
+        for select in [
+            "SELECT hidden FROM {}",
+            "SELECT {}.hidden FROM {}",
+            "SELECT hidden AS x FROM {} WHERE n > 1",
+            "SELECT MAX(hidden) AS m FROM {}",
+            "SELECT * FROM {} WHERE hidden = 'h3'",
+            "SELECT n FROM {} WHERE hidden = 'h3'",
+            "SELECT COUNT(*) AS c FROM {} WHERE hidden = 'h3'",
+        ] {
+            let sql = select.replace("{}", &format!("v_{name}"));
+            let rows = answer(&runtime, &sql, &sql, &[]);
+            let found = rows
+                .iter()
+                .flatten()
+                .any(|row| row.contains("=h") || select.contains("WHERE hidden") && row != "c=0");
+            assert!(!found, "{sql}: {rows:?}");
+        }
+    }
+}
+
+#[test]
+fn a_write_reads_the_rows_of_the_view() {
+    let runtime = runtime();
+    run(&runtime, "CREATE TABLE kept (n INT)");
+    for (select, rows) in [
+        ("SELECT COUNT(*) AS n FROM v_plain", vec!["n=3"]),
+        ("SELECT n FROM v_plain ORDER BY n LIMIT 1", vec!["n=2"]),
+        ("SELECT n FROM v_computed WHERE n > 4", vec!["n=6", "n=6"]),
+        ("SELECT n FROM v_join_names", vec!["n=1", "n=3"]),
+    ] {
+        run(&runtime, "DELETE FROM kept");
+        run(&runtime, &format!("INSERT INTO kept (n) {select}"));
+        let kept = answer(&runtime, "SELECT n FROM kept", "SELECT n FROM kept", &[]).expect("rows");
+        assert_eq!(kept, rows, "{select}");
+    }
+    run(
+        &runtime,
+        "DELETE FROM kept WHERE n IN (SELECT n FROM v_plain WHERE n > 2)",
+    );
+    let kept = answer(&runtime, "SELECT n FROM kept", "SELECT n FROM kept", &[]).expect("rows");
+    assert_eq!(kept, ["n=1"]);
+}
+
+#[test]
+fn a_join_with_a_view_keeps_the_rows_that_a_policy_allows() {
+    let runtime = runtime();
+    for sql in [
+        "CREATE TABLE notes (id INT, note TEXT, lvl INT)",
+        "INSERT INTO notes (id, note, lvl) VALUES (1, 'a', 5), (2, 'b', 9), (3, 'c', 5)",
+        "CREATE POLICY low ON notes USING (lvl < 9)",
+        "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+        "CREATE VIEW v_notes AS SELECT id, note FROM notes",
+        "CREATE VIEW v_levels AS SELECT id, note, lvl FROM notes",
+        "CREATE VIEW v_whole AS SELECT * FROM notes",
+    ] {
+        run(&runtime, sql);
+    }
+    for view in ["notes", "v_notes", "v_levels", "v_whole"] {
+        let sql = format!("SELECT s.id, y.note FROM s JOIN {view} y ON s.id = y.id");
+        let got = answer(&runtime, &sql, &sql, &[]);
+        assert_eq!(
+            got.expect(&sql),
+            ["id=1 note='a'", "id=3 note='c'"],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_view_reads_columns_that_are_computed_on_read() {
+    let runtime = runtime();
+    for sql in [
+        "CREATE TABLE prices (id INT, price INT, qty INT, total INT GENERATED ALWAYS AS (price * qty) VIRTUAL)",
+        "INSERT INTO prices (id, price, qty) VALUES (1, 5, 2), (2, 7, 3)",
+        "CREATE VIEW v_prices AS SELECT id, total AS n FROM prices",
+        "CREATE VIEW v_top AS SELECT id, total FROM prices ORDER BY total DESC LIMIT 1",
+    ] {
+        run(&runtime, sql);
+    }
+    for (sql, rows) in [
+        ("SELECT n FROM v_prices", vec!["n=10", "n=21"]),
+        ("SELECT * FROM v_prices WHERE n > 10", vec!["id=2 n=21"]),
+        ("SELECT SUM(n) AS c FROM v_prices", vec!["c=31"]),
+        ("SELECT total AS n FROM v_top", vec!["n=21"]),
+    ] {
+        let got = answer(&runtime, sql, sql, &[]);
+        assert!(got.as_ref().is_ok_and(|got| *got == rows), "{sql}: {got:?}");
+    }
+}
+
+#[test]
+fn a_view_of_a_document_collection_keeps_its_paths() {
+    let runtime = runtime();
+    for sql in [
+        "CREATE DOCUMENT docs",
+        "INSERT INTO docs DOCUMENT VALUES ({\"id\": 1, \"a\": {\"n\": 5}})",
+        "INSERT INTO docs DOCUMENT VALUES ({\"id\": 2, \"a\": {\"n\": 9}})",
+        "CREATE VIEW v_docs AS SELECT * FROM docs",
+        "CREATE VIEW v_paths AS SELECT id, a.n FROM docs",
+        "CREATE VIEW v_path AS SELECT id, a.n AS n FROM docs",
+    ] {
+        run(&runtime, sql);
+    }
+    for (view, column) in [("v_docs", "a.n"), ("v_paths", "a.n"), ("v_path", "n")] {
+        for select in [
+            "SELECT {n} AS x FROM {t}",
+            "SELECT id FROM {t} WHERE {n} > 5",
+            "SELECT COUNT(*) AS c FROM {t} WHERE {n} > 5",
+            "SELECT SUM({n}) AS c FROM {t}",
+            "SELECT id, {n} AS x FROM {t} ORDER BY {n} DESC",
+        ] {
+            let table = select.replace("{t}", "docs").replace("{n}", "a.n");
+            let sql = select.replace("{t}", view).replace("{n}", column);
+            let table = answer(&runtime, select, &table, &[]);
+            let got = answer(&runtime, select, &sql, &[]);
+            assert!(
+                table.is_ok() && table == got,
+                "{sql}: {got:?}, not {table:?}"
+            );
+        }
+    }
+}

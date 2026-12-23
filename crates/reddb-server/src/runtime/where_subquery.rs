@@ -1,15 +1,17 @@
 //! Run the subqueries of a WHERE clause once, before any row is read.
 
 use super::authz::policy_columns::returning_public_envelope_column;
-use super::impl_core_outer_scope::relation_scopes_for_query;
+use super::having_exists::rewrite_expr;
+use super::impl_core_outer_scope::{query_references_outer_scope, relation_scopes_for_query};
 use super::join_filter::may_have_undeclared_field;
 use super::statement_frame::ReadFrame;
 use super::RedDBRuntime;
+use crate::physical::CollectionContract;
 use crate::{RedDBError, RedDBResult};
 use reddb_engine::query::parameters::visit_expr;
 use reddb_rql::ast::{
-    BinOp, CompareOp, Expr, FieldRef, Filter, JoinQuery, QueryExpr, SelectItem, Span, TableSource,
-    UnaryOp, EXISTS_EXPR,
+    BinOp, CompareOp, Expr, FieldRef, Filter, JoinQuery, QueryExpr, SelectItem, Span, TableQuery,
+    TableSource, UnaryOp, EXISTS_EXPR,
 };
 use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
 use reddb_types::Value;
@@ -227,18 +229,30 @@ impl RedDBRuntime {
         }
         let db = self.inner.db.snapshot();
         let declares = |table: &str, name: &str| {
-            db.collection_contract_arc(table).map(|contract| {
-                contract
-                    .declared_columns
-                    .iter()
-                    .any(|column| column.name.eq_ignore_ascii_case(name))
-            })
+            db.collection_contract_arc(table)
+                .is_some_and(|contract| declares(&contract, name))
         };
-        let Some(contract) = db
-            .collection_contract_arc(&inner.table)
-            .filter(|contract| !contract.declared_columns.is_empty())
+        for name in &self.names_from_outside(inner) {
+            if let Some(outer) = outer_scopes.iter().find(|outer| declares(outer, name)) {
+                return Err(RedDBError::Query(format!(
+                    "NOT_YET_SUPPORTED: correlated subqueries are not supported yet: column '{name}' is declared in '{outer}' but not in '{inner}'; write '{inner}.{name}' to read it from '{inner}'",
+                    inner = inner.alias.as_deref().unwrap_or(&inner.table),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The unqualified names in `inner` that its own table does not know.
+    fn names_from_outside(&self, inner: &TableQuery) -> BTreeSet<String> {
+        let db = self.inner.db.snapshot();
+        let contract = match inner.source {
+            None | Some(TableSource::Name(_)) => db.collection_contract_arc(&inner.table),
+            _ => None,
+        };
+        let Some(contract) = contract.filter(|contract| !contract.declared_columns.is_empty())
         else {
-            return Ok(());
+            return BTreeSet::new();
         };
 
         let mut names = BTreeSet::new();
@@ -265,23 +279,119 @@ impl RedDBRuntime {
         }
         names.extend(grouped.difference(&aliases).cloned());
 
-        for name in &names {
-            if is_row_field(name)
-                || declares(&inner.table, name) == Some(true)
-                || may_have_undeclared_field(&db, &contract, name)
-            {
-                continue;
+        names.retain(|name| {
+            !is_row_field(name)
+                && !declares(&contract, name)
+                && !may_have_undeclared_field(&db, &contract, name)
+        });
+        names
+    }
+
+    /// Whether a nested SELECT in `expr` reads the current row of `scopes`.
+    pub(super) fn reads_outer_row(&self, expr: &Expr, scopes: &[String]) -> bool {
+        any_part(expr, |part| match part {
+            Expr::FunctionCall { name, .. } => name == EXISTS_EXPR,
+            Expr::Subquery { query, .. } => {
+                query_references_outer_scope(&query.query, scopes)
+                    || matches!(query.query.as_ref(), QueryExpr::Table(inner)
+                        if !self.names_from_outside(inner).is_empty())
             }
-            if let Some(outer) = outer_scopes
+            _ => false,
+        })
+    }
+
+    /// Puts the values of `row` into the nested SELECTs of `expr`, and answers
+    /// each EXISTS.
+    pub(super) fn bind_outer_row(
+        &self,
+        expr: &mut Expr,
+        relation: &str,
+        columns: &[String],
+        row: &[Expr],
+        frame: &dyn ReadFrame,
+    ) -> RedDBResult<()> {
+        // A join can name its columns `b.n`.
+        let ends_with = |column: &String, name: &str| {
+            column
+                .rsplit_once('.')
+                .is_some_and(|(_, last)| last == name)
+        };
+        let value = |name: &str| {
+            let position = columns.iter().position(|column| column == name);
+            position.or_else(|| columns.iter().position(|column| ends_with(column, name)))
+        };
+        rewrite_expr(expr, &mut |part| {
+            let exists = matches!(part, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR);
+            let subquery = match part {
+                Expr::FunctionCall { args, .. } if exists => match args.as_mut_slice() {
+                    [Expr::Subquery { query, .. }] => query,
+                    _ => return Err(RedDBError::Query("EXISTS requires a SELECT".into())),
+                },
+                Expr::Subquery { query, .. } => query,
+                _ => return Ok(false),
+            };
+            let QueryExpr::Table(inner) = subquery.query.as_mut() else {
+                return Err(RedDBError::Query(
+                    "correlated subqueries of derived rows require a single inner table".into(),
+                ));
+            };
+            let from_outside = self.names_from_outside(inner);
+            let is_own_name = inner.alias.as_deref().unwrap_or(&inner.table) == relation;
+            if let Some(predicate) = &mut inner.where_expr {
+                rewrite_expr(predicate, &mut |part| {
+                    let Expr::Column {
+                        field: FieldRef::TableColumn { table, column },
+                        ..
+                    } = part
+                    else {
+                        return Ok(false);
+                    };
+                    let index = if table == relation && !is_own_name {
+                        Some(value(column).ok_or_else(|| {
+                            RedDBError::Query(format!("unknown column {relation}.{column}"))
+                        })?)
+                    } else if table.is_empty() && from_outside.contains(column) {
+                        value(column)
+                    } else {
+                        None
+                    };
+                    if let Some(index) = index {
+                        *part = row[index].clone();
+                    }
+                    Ok(index.is_some())
+                })?;
+                inner.filter = None;
+            }
+            if let Some(name) = self
+                .names_from_outside(inner)
                 .iter()
-                .find(|outer| declares(outer, name) == Some(true))
+                .find(|name| value(name).is_some())
             {
                 return Err(RedDBError::Query(format!(
-                    "NOT_YET_SUPPORTED: correlated subqueries are not supported yet: column '{name}' is declared in '{outer}' but not in '{inner}'; write '{inner}.{name}' to read it from '{inner}'",
-                    inner = inner.alias.as_deref().unwrap_or(&inner.table),
+                    "a subquery can read the outer column '{name}' only in WHERE"
                 )));
             }
-        }
-        Ok(())
+            if exists {
+                inner.limit = Some(inner.limit.unwrap_or(1).min(1));
+            }
+            self.check_query_privilege(&subquery.query)
+                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+            if exists {
+                let rows = self.execute_expr_subquery_values(
+                    subquery.clone(),
+                    &[relation.to_owned()],
+                    frame,
+                )?;
+                *part = Expr::lit(Value::Boolean(!rows.is_empty()));
+            }
+            Ok(true)
+        })
     }
+}
+
+fn declares(contract: &CollectionContract, name: &str) -> bool {
+    contract
+        .declared_columns
+        .iter()
+        .any(|column| column.name.eq_ignore_ascii_case(name))
 }

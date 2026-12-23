@@ -218,6 +218,21 @@ pub(super) fn execute_distinct_on(
     Ok(result(records, columns))
 }
 
+/// Groups the rows of a subquery or of VALUES, which no collection holds.
+pub(super) fn execute_derived_aggregate(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: Option<&IndexStore>,
+    exists: Option<&ExistsEvaluator<'_>>,
+) -> RedDBResult<UnifiedResult> {
+    let inputs = relational_inputs(db, query, index_store)?;
+    crate::runtime::materialization_limit::guard(db, "aggregation", inputs.len())?;
+    let mut grouped = query.clone();
+    grouped.filter = None;
+    grouped.where_expr = None;
+    super::aggregate::aggregate_materialized_records(db, &grouped, &inputs, exists)
+}
+
 pub(super) fn execute_grouping_sets(
     db: &RedDB,
     query: &TableQuery,
