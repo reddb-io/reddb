@@ -1676,26 +1676,38 @@ impl LogicalChangeApplier {
             if matches!(entity.kind, EntityKind::TableRow { .. })
                 && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
             {
-                // Scan both resident segments AND the paged disk base so MVCC
-                // updates after a checkpoint/restart still supersede the prior
-                // cold physical version instead of leaving duplicate live rows.
-                store
-                    .try_for_each_table_row_version(
-                        &record.collection,
-                        entity.logical_id(),
-                        |version| {
-                            if version.id != entity.id
-                                && (version.xmax == 0
-                                    || runtime.is_some_and(|runtime| {
-                                        runtime.snapshot_manager().is_aborted(version.xmax)
-                                    }))
-                            {
-                                previous.push(version.clone());
-                            }
-                            true
-                        },
-                    )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                let is_aborted =
+                    |xid| runtime.is_some_and(|runtime| runtime.snapshot_manager().is_aborted(xid));
+                // The store usually knows the live version. It can't be used
+                // when it comes from an earlier attempt at this change, because
+                // the version before that one is then live again.
+                let head = store
+                    .try_live_table_row_head(&record.collection, entity.logical_id())
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .filter(|head| head.id != entity.id && !is_aborted(head.xmin));
+                if let Some(head) = head {
+                    previous.push(head);
+                } else {
+                    // Scan both resident segments AND the paged disk base so MVCC
+                    // updates after a checkpoint/restart still supersede the prior
+                    // cold physical version instead of leaving duplicate live rows.
+                    // The scan also finds the live versions of the other rows, so
+                    // their next change needs none.
+                    store
+                        .try_for_each_table_row_version(
+                            &record.collection,
+                            entity.logical_id(),
+                            |version| {
+                                if version.id != entity.id
+                                    && (version.xmax == 0 || is_aborted(version.xmax))
+                                {
+                                    previous.push(version.clone());
+                                }
+                                true
+                            },
+                        )
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                }
             }
         }
         // Only stage fresh rows in an existing collection. A failed combined
@@ -2544,6 +2556,92 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(applier.last_applied_lsn(), 2);
+    }
+
+    /// B-749: every update read the whole table for the version before it.
+    #[test]
+    fn updates_do_not_read_the_whole_table_for_each_row() {
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+
+        const ROWS: u64 = 40;
+        let (db, path) = open_db();
+        let version = |lsn: u64, id: u64, row: u64, text: &str| {
+            let mut change = record(lsn, text.as_bytes());
+            let mut entity = UnifiedStore::deserialize_entity(
+                change.entity_bytes.as_ref().expect("payload"),
+                crate::api::REDDB_FORMAT_VERSION,
+            )
+            .expect("entity");
+            entity.id = EntityId::new(id);
+            entity.set_logical_id(EntityId::new(row));
+            change.entity_id = id;
+            change.entity_bytes = Some(UnifiedStore::serialize_entity(
+                &entity,
+                crate::api::REDDB_FORMAT_VERSION,
+            ));
+            if id != row {
+                change.operation = ChangeOperation::Update;
+            }
+            change
+        };
+        let live = |db: &RedDB| {
+            let mut rows = Vec::new();
+            db.store()
+                .get_collection("users")
+                .expect("users")
+                .try_for_each_entity(usize::MAX, |row| {
+                    if row.xmax == 0 {
+                        rows.push((row.logical_id().raw(), row.id.raw()));
+                    }
+                    true
+                })
+                .expect("read");
+            rows.sort_unstable();
+            rows
+        };
+        let apply = |db: &RedDB, applier: &LogicalChangeApplier, lsn: u64, id: u64, row: u64| {
+            applier
+                .apply(db, &version(lsn, id, row, "x"), ApplyMode::Replica)
+                .expect("apply");
+        };
+
+        let applier = LogicalChangeApplier::new(0);
+        for row in 1..=ROWS {
+            apply(&db, &applier, row, row, row);
+        }
+        ROW_VERSION_WALKS.with(|walks| walks.set(0));
+        let mut lsn = ROWS;
+        for round in 1..=3 {
+            for row in 1..=ROWS {
+                lsn += 1;
+                apply(&db, &applier, lsn, round * 1000 + row, row);
+            }
+        }
+        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 0);
+        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 3000 + row)).collect();
+        assert_eq!(live(&db), expected);
+
+        // After a restart nothing is known, but one look is enough for all rows.
+        db.flush().expect("flush");
+        drop(db);
+        let db = RedDB::open(&path).expect("reopen");
+        let applier = LogicalChangeApplier::new(lsn);
+        for row in 1..=ROWS {
+            lsn += 1;
+            apply(&db, &applier, lsn, 4000 + row, row);
+        }
+        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
+        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 4000 + row)).collect();
+        assert_eq!(live(&db), expected);
+
+        // The same changes once more, as after a lost position.
+        let applier = LogicalChangeApplier::new(lsn - ROWS);
+        for row in 1..=ROWS {
+            apply(&db, &applier, lsn - ROWS + row, 4000 + row, row);
+        }
+        assert_eq!(live(&db), expected);
+        drop(db);
+        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
     }
 
     #[test]

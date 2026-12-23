@@ -8,6 +8,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read a whole collection for the versions of one row.
+    pub(crate) static ROW_VERSION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl UnifiedStore {
     pub(crate) fn canonical_collection(name: &str) -> &str {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
@@ -2196,6 +2202,8 @@ impl UnifiedStore {
         let Some(manager) = self.get_collection(collection) else {
             return Ok(());
         };
+        #[cfg(test)]
+        ROW_VERSION_WALKS.with(|walks| walks.set(walks.get() + 1));
         // The walk passes every row of the collection, not only this one.
         // Hints live in memory, so after a restart every row whose live
         // version sits in the disk base has none: without this, each of them
