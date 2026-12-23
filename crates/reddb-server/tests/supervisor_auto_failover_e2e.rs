@@ -370,6 +370,30 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     witness.stop();
 }
 
+/// The newest change of a primary is in the log of its current timeline, and
+/// in no other timeline's log.
+async fn assert_logged_in_current_timeline(node: &RedDBRuntime, timeline: u64) {
+    let plan = node.primary_replica_file_plan().expect("file plan");
+    assert_eq!(plan.timeline, reddb_file::TimelineId(timeline));
+    let head = node.primary_logical_head_lsn();
+    let logged = |timeline| {
+        let plan = reddb_file::PrimaryReplicaFilePlan::new(
+            plan.root.clone(),
+            reddb_file::TimelineId(timeline),
+        );
+        reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(head))
+            .is_ok_and(|segment| segment.records.iter().any(|record| record.lsn == head))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !logged(timeline) {
+        assert!(Instant::now() < deadline, "{head} is not in the log");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for other in (1..=timeline + 1).filter(|other| *other != timeline) {
+        assert!(!logged(other), "{head} is in the log of timeline {other}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived_ex_primary() {
     let dir = tempfile::tempdir().expect("3-node tempdir");
@@ -459,6 +483,7 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
             ))
             .expect("post-failover write on winner");
     }
+    assert_logged_in_current_timeline(&new_primary.runtime, 2).await;
 
     // Surviving replica MUST automatically re-point to the new primary WITHOUT
     // restarting and converge on all 20 rows!
