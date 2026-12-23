@@ -677,6 +677,9 @@ fn bind_delete_query(query: &DeleteQuery, binds: &[Value]) -> Option<DeleteQuery
 }
 
 fn parameterize_vector_query(query: &VectorQuery, next_index: &mut usize) -> Option<VectorQuery> {
+    if query.params.indices().next().is_some() {
+        return None;
+    }
     Some(VectorQuery {
         mode: query.mode,
         alias: query.alias.clone(),
@@ -693,6 +696,7 @@ fn parameterize_vector_query(query: &VectorQuery, next_index: &mut usize) -> Opt
         threshold: query
             .threshold
             .map(|_| encode_f32_placeholder(allocate_param_index(next_index))),
+        params: Default::default(),
     })
 }
 
@@ -713,6 +717,7 @@ fn bind_vector_query(query: &VectorQuery, binds: &[Value]) -> Option<VectorQuery
         threshold: query
             .threshold
             .and_then(|value| bind_placeholder_f32(value, binds)),
+        params: query.params.clone(),
     })
 }
 
